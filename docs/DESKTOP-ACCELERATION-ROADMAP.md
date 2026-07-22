@@ -271,18 +271,31 @@ has no valid consumer; offscreen non‑RGBA8 targets are served by the non‑cac
 Changing the perf‑critical size‑keyed scratch‑cache key for a format no production caller can present would
 add 3D‑submit hot‑path risk for zero upside, so it was deliberately left alone.
 
-Remaining item‑9 work is **wire‑ABI + guest‑ICD**, and needs a **live GPU VM** to validate end‑to‑end (the
-current VM is `DEVICE_LOST` from the old `glReadPixels` delivery wall and needs a restart):
-1. Carry a render‑target / texture **format** on the forwarded‑submit wire (today none: the device server
-   calls `render_forwarded(w,h,bg,draw)` → host renders RGBA8) so the guest can select the fp16/RG/integer
-   targets the host can now back; the device server routes it to `render_forwarded_format`.
-2. Non‑RGBA8 **texture pixels** on the wire (`TextureDescWire` / replay `Texture` are RGBA8‑only) so sampled
-   float/RG/integer textures (the `ARB_texture_float` / `texture_rg` / `EXT_texture_integer` family) work.
+Remaining item‑9 work is **wire‑ABI + guest‑ICD**; the pieces that touch the guest runtime need a **live
+GPU VM** to validate end‑to‑end (the current VM is `DEVICE_LOST` from the old `glReadPixels` delivery wall
+and needs a restart), but each is IMPLEMENTED + built + unit/host‑tested where possible:
+
+2. **Non‑RGBA8 texture pixels on the wire — DONE (commit `7b10a4a`).** `TextureDescWire` grew a `format`
+   (ABI 0.16, 20 B; `tex_format` module; `data_len = w*h*bytes_per_pixel`); the guest maps the app's
+   VkFormat → tag and forwards real pixels (was RGBA8‑only), the device decodes/size‑checks by bpp and
+   maps tag → VkFormat (`infinigpu_replay::map_tex_format`), and the host uploads/samples the image in
+   that format. **Host‑validated on the A5000** (`forwarded_samples_non_rgba8_texture_on_gpu` samples an
+   `R8G8_UNORM` texture through the real forwarded path) + guest‑C→host interop round‑trips.
+4a. **Guest advertises the SAMPLED formats — DONE (commit `44a9990`).** `infinigpu_physical_device.c`
+   advertises `SAMPLED_IMAGE` (+ `FILTER_LINEAR` for ≤16‑bit) for the wire `tex_format` set so zink exposes
+   `ARB_texture_float`/`texture_rg`; deliberately **not** `COLOR_ATTACHMENT` (rejects render‑target usage) so
+   zink can't pick a non‑RGBA8 default FB the host can't back. Compiles clean; runtime pends the VM.
+
+Still TODO:
+1. Carry a render‑target **format** on the forwarded‑submit wire (today none: the device server calls
+   `render_forwarded(w,h,bg,draw)` → host renders RGBA8) so the guest can select the fp16/RG readback / FBO
+   targets the host can now back; route it to `render_forwarded_format`. **Linchpin** for advertising the
+   non‑RGBA8 formats as COLOR_ATTACHMENT and for the GL3.0 version bump.
 3. FBO **resource references** on the wire (bind offscreen target of draw A as the sampled input of draw B)
    — the guest‑ICD side of the render‑to‑texture datapath the host now proves.
-4. Guest **re‑advertise**: format‑props for the float/RG/integer/packed formats **and** `sampleCounts ≥ 4`
-   in the ICD's reported limits (the follow‑on reverted earlier because the host couldn't yet back the caps
-   — now it can, in the correct "host backs it first" order).
+4b. Guest advertise `sampleCounts ≥ 4` (limits) — SAFE only once the forwarded submit path renders MSAA
+   (host has `render_triangle_msaa` but it isn't wired into `render_forwarded` yet), else advertise==implement
+   is violated (an MSAA FBO would mismatch the host's single‑sample render pass → DEVICE_LOST).
 
 - **Files:** host DONE — `crates/infinigpu-replay/src/lib.rs` (`render_clear_format`,
   `render_forwarded_format`, `render_triangle_msaa`, `render_to_sampled_texture` + `FboScratch`).
