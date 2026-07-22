@@ -137,6 +137,18 @@ only dma‑buf **v3** and no `wl_drm` — the signature of a renderer that isn't
 dma‑buf. The zink override (`/etc/profile.d/90-infinigpu-zink.sh`) is currently **`.off`**, so mutter's
 GL is on llvmpipe.
 
+**CONFIRMED BLOCKER (nested‑shell test, session `013bXZVtMfRFoVnvKj13cBGU`) → item 6 needs item 9 (GLES3).**
+A safe headless `gnome-shell --headless --virtual-monitor` on zink→infinigpu (live session untouched)
+got *most* of the way: mutter **selects our device** (`Added device '/dev/dri/renderD128' (infinigpu)`,
+`Created gbm renderer`, `GPU … selected as primary`) — so device selection + GBM are fine — but then
+`Failed to setup: The GPU /dev/dri/renderD128 chosen as primary is not supported by EGL`. With
+`EGL_LOG_LEVEL=debug` the cause is exact: `attribute 0x3040 (EGL_RENDERABLE_TYPE) value 0xd
+(ES1|ES2|GL) did not meet criteria 0x40 (EGL_OPENGL_ES3_BIT)` — **mutter demands GLES3, zink→infinigpu
+only advertises GLES2.** It also logs `No DRI config supports native format R8/R16/GR88/…/fp16/10‑bit`
+(the format‑props gap). So **item 6 is blocked on item 9**, and the true critical path to the desktop
+is **item 9 (GLES3 + format‑props) → item 6 (compositor advertises HW device + dma‑buf v4) → item 2
+(windowed present works)**. Device selection/GBM/KMS‑master are NOT blockers.
+
 The whole desktop on the GPU: mutter renders the composited framebuffer on zink→infinigpu and
 page‑flips to KMS scanout (the already‑proven single‑consumer delivery the host encoder reads). GBM
 EGL already loads zink→infinigpu. Sub‑blockers: (a) mutter's GBM/KMS *scanout* surface (not
@@ -172,9 +184,14 @@ scanout path (item 2) proves insufficient, and for a correct mutter import (item
 - **Files:** `guest/icd/infinigpu_physical_device.c`, `guest/icd/infinigpu_image.c`,
   possibly the host replay for modifier‑tiled images.
 
-## 9. Broaden render: GL 2.1→3.0 / GLES 2.0→3.0  ☐  (Effort L, Risk med)
+## 9. Broaden render: GL 2.1→3.0 / GLES 2.0→3.0  ☐  (Effort XL, Risk med)  ← NOW THE KEYSTONE
 
-Format‑property expansion so zink advertises GL 3.0 / GLES 3.0 (modern GNOME/apps may require it).
+**Promoted to critical path (item 6's nested‑shell test):** mutter refuses our device with
+`EGL_RENDERABLE_TYPE 0xd (ES1|ES2|GL) did not meet 0x40 (EGL_OPENGL_ES3_BIT)` — it demands **GLES3**,
+and zink→infinigpu tops out at **GLES2 / GL 2.1**. So GLES3 is the gate for a GPU compositor (item 6),
+which is the gate for windowed present (item 2). No longer a "lower‑risk fill‑in": it is the unblock.
+
+Format‑property expansion so zink advertises GL 3.0 / GLES 3.0 (modern GNOME/apps require it).
 Mesa's `ver_3_0` gate needs: `ARB_texture_float`, `ARB_texture_rg`, `ARB_depth_buffer_float`,
 `ARB_texture_compression_rgtc`, `EXT_packed_float`, `EXT_texture_shared_exponent`,
 `EXT_texture_integer`, `EXT_texture_array`, `EXT_framebuffer_sRGB`, `EXT_transform_feedback`,
