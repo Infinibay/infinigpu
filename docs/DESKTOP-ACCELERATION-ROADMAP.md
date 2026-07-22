@@ -195,8 +195,30 @@ Format‑property expansion so zink advertises GL 3.0 / GLES 3.0 (modern GNOME/a
 Mesa's `ver_3_0` gate needs: `ARB_texture_float`, `ARB_texture_rg`, `ARB_depth_buffer_float`,
 `ARB_texture_compression_rgtc`, `EXT_packed_float`, `EXT_texture_shared_exponent`,
 `EXT_texture_integer`, `EXT_texture_array`, `EXT_framebuffer_sRGB`, `EXT_transform_feedback`,
-`NV_conditional_render` + limits `MaxColorAttachments ≥ 4`, `MaxSamples ≥ 4`. Most come from
-expanding `GetPhysicalDeviceFormatProperties2` (the "expand format‑props incl fp16" work).
+`NV_conditional_render` + limits `MaxColorAttachments ≥ 4`, `MaxSamples ≥ 4`.
+
+**MEASURED IN‑GUEST (session `013bXZVtMfRFoVnvKj13cBGU`, zink forced surfaceless):** baseline is GL 2.1 /
+GLES 2.0. A surgical audit (`glGetString(GL_EXTENSIONS)` + limits) showed the ONLY missing `ver_3_0`
+pieces are the **format‑driven extensions** (`texture_float`, `texture_rg`, `packed_float`,
+`shared_exponent`, `texture_integer`, `rgtc`) and **`MaxSamples ≥ 4`** (reported 0). Adding those
+VkFormats to `GetPhysicalDeviceFormatProperties2` (fp16/fp32, R/RG unorm, integer, packed‑float,
+shared‑exp) **enabled ALL the missing extensions** (verified: every one flipped to YES, incl.
+`ARB_color_buffer_float`, `ARB_half_float_vertex`). So after that change the SOLE remaining `ver_3_0`
+gate is **`MaxSamples ≥ 4`**.
+
+**BUT — that guest‑only change is UNSAFE and was reverted.** Advertising the new formats as
+`COLOR_ATTACHMENT` lets zink RENDER to them, but the host forwarded‑render executor hardcodes
+`R8G8B8A8_UNORM` (`crates/infinigpu-replay/src/lib.rs:2069` & `:2739`, plus RGBA8 texture views). A
+forwarded draw to a non‑RGBA8 target mismatches the host → `VK_ERROR_DEVICE_LOST` (observed: a
+surfaceless pbuffer whose config selection picked a new format lost the device; also confirms the
+existing guest `glReadPixels` "delivery wall"). **So item 9 is genuinely host‑side XL:** prerequisites
+are (a) a **format‑flexible forwarded‑render** (build the render pass + color image from the forwarded
+format, not a hardcoded RGBA8) so float/RG/integer render targets work; (b) **MSAA** render pass +
+resolve to report `MaxSamples ≥ 4`; (c) **wire support for non‑RGBA8 texture pixels** (today
+`TextureDescWire` is RGBA8‑only, so sampled float/integer textures aren't representable). Only with the
+host backing them is it safe to advertise the formats. The guest‑side format table (which extensions
+each VkFormat unlocks) is now known exactly, so the guest half is a 30‑line follow‑on once the host
+lands.
 
 - **Files:** `guest/icd/infinigpu_physical_device.c`.
 
