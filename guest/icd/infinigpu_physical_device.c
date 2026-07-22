@@ -660,6 +660,48 @@ infinigpu_vertex_format_supported(VkFormat format)
    }
 }
 
+/* Sampled-ONLY non-RGBA8 formats (ABI 0.16): the GLES3 sampled-texture families the wire can now carry
+ * (float / RG / single-channel — see the `tex_format` mirror in infinigpu_forwarded.h and the host's
+ * map_tex_format). The host uploads + samples these on the A5000, so advertising SAMPLED for them lets
+ * zink expose ARB_texture_float / ARB_texture_rg. Deliberately NOT COLOR_ATTACHMENT: a forwarded draw's
+ * render target still goes through the RGBA8 path (no wire render-target format yet), so advertising
+ * these as render targets would let zink pick a non-RGBA8 default framebuffer the host can't back
+ * (the exact DEVICE_LOST that reverted the first attempt). Keep this set == the wire tex_format set
+ * (advertise == implement). */
+static bool
+infinigpu_sampled_format_supported(VkFormat format)
+{
+   switch (format) {
+   case VK_FORMAT_R8_UNORM:
+   case VK_FORMAT_R8G8_UNORM:
+   case VK_FORMAT_R16_SFLOAT:
+   case VK_FORMAT_R16G16_SFLOAT:
+   case VK_FORMAT_R16G16B16A16_SFLOAT:
+   case VK_FORMAT_R32_SFLOAT:
+   case VK_FORMAT_R32G32_SFLOAT:
+   case VK_FORMAT_R32G32B32A32_SFLOAT:
+      return true;
+   default:
+      return false;
+   }
+}
+
+/* Linear filtering is honest for the 8/16-bit float+unorm formats (the host sampler does bilinear);
+ * 32-bit-float linear filtering is commonly unsupported HW-side and GL gates on it, so advertise only
+ * NEAREST-capable SAMPLED for the 32F trio (still fully usable, just not GL_LINEAR). */
+static bool
+infinigpu_sampled_format_filter_linear(VkFormat format)
+{
+   switch (format) {
+   case VK_FORMAT_R32_SFLOAT:
+   case VK_FORMAT_R32G32_SFLOAT:
+   case VK_FORMAT_R32G32B32A32_SFLOAT:
+      return false;
+   default:
+      return true;
+   }
+}
+
 VKAPI_ATTR void VKAPI_CALL
 infinigpu_GetPhysicalDeviceFormatProperties2(
    VkPhysicalDevice physicalDevice,
@@ -699,6 +741,19 @@ infinigpu_GetPhysicalDeviceFormatProperties2(
       p->optimalTilingFeatures |= dfeats;
       p->linearTilingFeatures |= dfeats;
    }
+   if (infinigpu_sampled_format_supported(format)) {
+      /* Sampled input only (ABI 0.16 GLES3 texture families) — NOT a render target. The host uploads
+       * the pixels in this format (wire tex_format) and samples them; no COLOR_ATTACHMENT/BLEND. */
+      VkFormatFeatureFlags sfeats =
+         VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT |
+         VK_FORMAT_FEATURE_BLIT_SRC_BIT |
+         VK_FORMAT_FEATURE_TRANSFER_SRC_BIT |
+         VK_FORMAT_FEATURE_TRANSFER_DST_BIT;
+      if (infinigpu_sampled_format_filter_linear(format))
+         sfeats |= VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT;
+      p->optimalTilingFeatures |= sfeats;
+      p->linearTilingFeatures |= sfeats;
+   }
    if (infinigpu_vertex_format_supported(format))
       p->bufferFeatures |= VK_FORMAT_FEATURE_VERTEX_BUFFER_BIT;
 
@@ -731,8 +786,17 @@ infinigpu_GetPhysicalDeviceImageFormatProperties2(
    VkImageFormatProperties2 *pImageFormatProperties)
 {
    if ((!infinigpu_format_supported(pImageFormatInfo->format) &&
-        !infinigpu_depth_format_supported(pImageFormatInfo->format)) ||
+        !infinigpu_depth_format_supported(pImageFormatInfo->format) &&
+        !infinigpu_sampled_format_supported(pImageFormatInfo->format)) ||
        pImageFormatInfo->type != VK_IMAGE_TYPE_2D)
+      return VK_ERROR_FORMAT_NOT_SUPPORTED;
+
+   /* A sampled-only format must not be requested as a colour attachment (the host can't back a
+    * non-RGBA8 render target yet) — reject that usage so zink never picks it as a render target. */
+   if (infinigpu_sampled_format_supported(pImageFormatInfo->format) &&
+       !infinigpu_format_supported(pImageFormatInfo->format) &&
+       (pImageFormatInfo->usage & (VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
+                                   VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT)))
       return VK_ERROR_FORMAT_NOT_SUPPORTED;
 
    pImageFormatProperties->imageFormatProperties = (VkImageFormatProperties){
