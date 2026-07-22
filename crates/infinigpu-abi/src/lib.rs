@@ -136,6 +136,29 @@ mod tests {
     }
 
     #[test]
+    fn raster_flags_blend_equation_round_trips() {
+        use wire::raster_flags as RF;
+        // ABI 0.15: the six blend sub-fields (VkBlendFactor/VkBlendOp values stored directly) pack
+        // into bits 4–30 and unpack byte-exactly, disjoint from cull (bits 0–1) / front-face (bit 2) /
+        // blend-enable (bit 3). Use max representable values (factor 0x1f, op 0x7) to catch overlap.
+        let blend = RF::pack_blend(0x1f, 0x1f, 0x7, 0x1f, 0x1f, 0x7);
+        let flags = RF::pack(wire::cull_mode::BACK, true, true) | blend;
+        assert_eq!(RF::cull(flags), wire::cull_mode::BACK, "cull disjoint from blend bits");
+        assert_ne!(flags & RF::FRONT_FACE_CW, 0, "front-face disjoint");
+        assert_ne!(flags & RF::BLEND, 0, "blend-enable disjoint");
+        assert!(RF::has_custom_blend(flags), "BLEND_CUSTOM set");
+        assert_eq!(RF::blend_src_color(flags), 0x1f);
+        assert_eq!(RF::blend_dst_color(flags), 0x1f);
+        assert_eq!(RF::blend_color_op(flags), 0x7);
+        assert_eq!(RF::blend_src_alpha(flags), 0x1f);
+        assert_eq!(RF::blend_dst_alpha(flags), 0x1f);
+        assert_eq!(RF::blend_alpha_op(flags), 0x7);
+        // A zero equation with only BLEND set (older guest / advanced op) must NOT read as custom.
+        let plain = RF::pack(wire::cull_mode::NONE, false, true);
+        assert!(!RF::has_custom_blend(plain), "BLEND without BLEND_CUSTOM stays the default path");
+    }
+
+    #[test]
     fn device_id_avoids_qxl_collision() {
         // ERRATA #6: 0x0100 is QXL under vendor 0x1B36; we must not use it.
         assert_ne!(PCI_DEVICE_ID, 0x0100);

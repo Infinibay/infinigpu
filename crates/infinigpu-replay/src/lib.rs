@@ -311,6 +311,29 @@ fn map_cull_mode(rf: u32) -> vk::CullModeFlags {
     }
 }
 
+/// Map a wire blend-factor sub-field (a `VkBlendFactor` value stored directly, ABI 0.15) to
+/// `vk::BlendFactor`. The guest only packs the basic factors `VK_BLEND_FACTOR_ZERO`..
+/// `ONE_MINUS_SRC1_ALPHA` (0–18); anything outside that range is a malformed wire, so fall back to
+/// the supplied default rather than trusting `from_raw` on a bad value.
+fn map_blend_factor(v: u32, default: vk::BlendFactor) -> vk::BlendFactor {
+    if v <= vk::BlendFactor::ONE_MINUS_SRC1_ALPHA.as_raw() as u32 {
+        vk::BlendFactor::from_raw(v as i32)
+    } else {
+        default
+    }
+}
+
+/// Map a wire blend-op sub-field (a basic `VkBlendOp` value stored directly, ABI 0.15) to
+/// `vk::BlendOp`. Only ADD/SUBTRACT/REVERSE_SUBTRACT/MIN/MAX (0–4) are representable; advanced
+/// (`_EXT`) ops are never packed by the guest, so out-of-range ⇒ the supplied default.
+fn map_blend_op(v: u32, default: vk::BlendOp) -> vk::BlendOp {
+    if v <= vk::BlendOp::MAX.as_raw() as u32 {
+        vk::BlendOp::from_raw(v as i32)
+    } else {
+        default
+    }
+}
+
 impl<'a> ForwardedDraw<'a> {
     /// The built-in RGB triangle (the embedded [`shaders::TRIANGLE_SPV`], entries
     /// `vs_main`/`fs_main`, 3 vertices, triangle-list) — used to drive the host executor
@@ -1757,18 +1780,45 @@ impl HostGpu {
             .line_width(1.0);
         let multisample = vk::PipelineMultisampleStateCreateInfo::default()
             .rasterization_samples(vk::SampleCountFlags::TYPE_1);
-        // Standard src-alpha-over blending when requested; the source alpha the shader outputs drives
-        // the composite (colour = src.rgb·src.a + dst.rgb·(1−src.a)). Off ⇒ opaque overwrite (default).
-        let blend_on = rf & infinigpu_abi::wire::raster_flags::BLEND != 0;
+        // Blending. When `BLEND` is set the guest may also pack the FULL equation (ABI 0.15,
+        // `BLEND_CUSTOM`): six VkBlendFactor/VkBlendOp sub-fields carrying the app's real state.
+        // Without `BLEND_CUSTOM` (older guest, or an advanced/unrepresentable op the guest declined to
+        // pack) we keep the historical src-alpha-over default — colour = src.rgb·src.a + dst.rgb·(1−src.a).
+        // Off ⇒ opaque overwrite. The default factors/ops below double as the fallbacks for a bad field.
+        use infinigpu_abi::wire::raster_flags as RF;
+        let blend_on = rf & RF::BLEND != 0;
+        let custom = blend_on && RF::has_custom_blend(rf);
+        let (def_sc, def_dc, def_co) = (
+            vk::BlendFactor::SRC_ALPHA,
+            vk::BlendFactor::ONE_MINUS_SRC_ALPHA,
+            vk::BlendOp::ADD,
+        );
+        let (def_sa, def_da, def_ao) = (
+            vk::BlendFactor::ONE,
+            vk::BlendFactor::ONE_MINUS_SRC_ALPHA,
+            vk::BlendOp::ADD,
+        );
+        let (src_color, dst_color, color_op, src_alpha, dst_alpha, alpha_op) = if custom {
+            (
+                map_blend_factor(RF::blend_src_color(rf), def_sc),
+                map_blend_factor(RF::blend_dst_color(rf), def_dc),
+                map_blend_op(RF::blend_color_op(rf), def_co),
+                map_blend_factor(RF::blend_src_alpha(rf), def_sa),
+                map_blend_factor(RF::blend_dst_alpha(rf), def_da),
+                map_blend_op(RF::blend_alpha_op(rf), def_ao),
+            )
+        } else {
+            (def_sc, def_dc, def_co, def_sa, def_da, def_ao)
+        };
         let blend_attach = [vk::PipelineColorBlendAttachmentState::default()
             .color_write_mask(vk::ColorComponentFlags::RGBA)
             .blend_enable(blend_on)
-            .src_color_blend_factor(vk::BlendFactor::SRC_ALPHA)
-            .dst_color_blend_factor(vk::BlendFactor::ONE_MINUS_SRC_ALPHA)
-            .color_blend_op(vk::BlendOp::ADD)
-            .src_alpha_blend_factor(vk::BlendFactor::ONE)
-            .dst_alpha_blend_factor(vk::BlendFactor::ONE_MINUS_SRC_ALPHA)
-            .alpha_blend_op(vk::BlendOp::ADD)];
+            .src_color_blend_factor(src_color)
+            .dst_color_blend_factor(dst_color)
+            .color_blend_op(color_op)
+            .src_alpha_blend_factor(src_alpha)
+            .dst_alpha_blend_factor(dst_alpha)
+            .alpha_blend_op(alpha_op)];
         let blend = vk::PipelineColorBlendStateCreateInfo::default().attachments(&blend_attach);
         // Phase-2d depth-stencil state: present iff the mesh requested a depth attachment (test or
         // write). The pipeline's depth config MUST agree with the render pass's attachment presence.

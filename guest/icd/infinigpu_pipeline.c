@@ -203,8 +203,35 @@ infinigpu_graphics_pipeline_init(struct infinigpu_device *dev,
    }
    const VkPipelineColorBlendStateCreateInfo *cb = ci->pColorBlendState;
    if (cb && cb->attachmentCount > 0 && cb->pAttachments &&
-       cb->pAttachments[0].blendEnable)
+       cb->pAttachments[0].blendEnable) {
       rf |= INFINIGPU_RASTER_BLEND;
+      /* ABI 0.15: forward the FULL blend equation, not just "blend on" (the host used to hardcode
+       * src-alpha-over). VkBlendFactor (0–18) and the basic VkBlendOp (ADD/SUB/RSUB/MIN/MAX = 0–4)
+       * are stored directly, exactly as the CULL field mirrors VkCullModeFlagBits. Only pack the
+       * equation when it fits our sub-fields: basic ops (≤ VK_BLEND_OP_MAX) and 5-bit factors. An
+       * advanced blend op (VK_BLEND_OP_*_EXT, ≥ 1000148000) leaves BLEND_CUSTOM clear ⇒ the host
+       * keeps its safe src-alpha-over default rather than misinterpreting a truncated enum. */
+      const VkPipelineColorBlendAttachmentState *a0 = &cb->pAttachments[0];
+      if (a0->colorBlendOp <= VK_BLEND_OP_MAX && a0->alphaBlendOp <= VK_BLEND_OP_MAX &&
+          a0->srcColorBlendFactor <= INFINIGPU_BLEND_FACTOR_MASK &&
+          a0->dstColorBlendFactor <= INFINIGPU_BLEND_FACTOR_MASK &&
+          a0->srcAlphaBlendFactor <= INFINIGPU_BLEND_FACTOR_MASK &&
+          a0->dstAlphaBlendFactor <= INFINIGPU_BLEND_FACTOR_MASK) {
+         rf |= INFINIGPU_RASTER_BLEND_CUSTOM;
+         rf |= ((uint32_t)a0->srcColorBlendFactor & INFINIGPU_BLEND_FACTOR_MASK)
+               << INFINIGPU_BLEND_SRC_COLOR_SHIFT;
+         rf |= ((uint32_t)a0->dstColorBlendFactor & INFINIGPU_BLEND_FACTOR_MASK)
+               << INFINIGPU_BLEND_DST_COLOR_SHIFT;
+         rf |= ((uint32_t)a0->colorBlendOp & INFINIGPU_BLEND_OP_MASK)
+               << INFINIGPU_BLEND_COLOR_OP_SHIFT;
+         rf |= ((uint32_t)a0->srcAlphaBlendFactor & INFINIGPU_BLEND_FACTOR_MASK)
+               << INFINIGPU_BLEND_SRC_ALPHA_SHIFT;
+         rf |= ((uint32_t)a0->dstAlphaBlendFactor & INFINIGPU_BLEND_FACTOR_MASK)
+               << INFINIGPU_BLEND_DST_ALPHA_SHIFT;
+         rf |= ((uint32_t)a0->alphaBlendOp & INFINIGPU_BLEND_OP_MASK)
+               << INFINIGPU_BLEND_ALPHA_OP_SHIFT;
+      }
+   }
    p->raster_flags = rf;
 
    /* Extended-dynamic-state (EDS1, core Vulkan 1.3): note which of the states we forward the app

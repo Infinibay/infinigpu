@@ -59,6 +59,19 @@
 #define INFINIGPU_CULL_MASK 0x3u
 #define INFINIGPU_RASTER_FRONT_FACE_CW 0x4u
 #define INFINIGPU_RASTER_BLEND 0x8u
+/* Full colour-blend equation (ABI 0.15) — rides in bits 4–30 when BLEND_CUSTOM is set. Six sub-fields
+ * carry the VkBlendFactor/VkBlendOp values DIRECTLY (like the CULL field mirrors VkCullModeFlagBits):
+ * factors are 5 bits (VkBlendFactor 0–18), ops 3 bits (basic VkBlendOp 0–4). BLEND without
+ * BLEND_CUSTOM keeps the pre-0.15 meaning (host src-alpha-over default). */
+#define INFINIGPU_RASTER_BLEND_CUSTOM (1u << 30)
+#define INFINIGPU_BLEND_FACTOR_MASK 0x1fu
+#define INFINIGPU_BLEND_OP_MASK 0x7u
+#define INFINIGPU_BLEND_SRC_COLOR_SHIFT 4u
+#define INFINIGPU_BLEND_DST_COLOR_SHIFT 9u
+#define INFINIGPU_BLEND_COLOR_OP_SHIFT 14u
+#define INFINIGPU_BLEND_SRC_ALPHA_SHIFT 17u
+#define INFINIGPU_BLEND_DST_ALPHA_SHIFT 22u
+#define INFINIGPU_BLEND_ALPHA_OP_SHIFT 27u
 /* Mirror of infinigpu_abi::wire::cull_mode (the CULL sub-field values). */
 #define INFINIGPU_CULL_NONE 0u
 #define INFINIGPU_CULL_FRONT 1u

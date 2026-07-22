@@ -238,16 +238,19 @@ void infinigpu_resolve_forwarded_state(
 
 	uint32_t raster = static_raster;
 	if (dm & (INFINIGPU_DYN_CULL_MODE | INFINIGPU_DYN_FRONT_FACE)) {
-		uint32_t cull = (static_raster >> INFINIGPU_CULL_SHIFT) & INFINIGPU_CULL_MASK;
-		uint32_t front_cw = (static_raster & INFINIGPU_RASTER_FRONT_FACE_CW) ? 1u : 0u;
-		uint32_t blend = (static_raster & INFINIGPU_RASTER_BLEND) ? 1u : 0u;
-		if (dm & INFINIGPU_DYN_CULL_MODE)
-			cull = dyn_cull & INFINIGPU_CULL_MASK;
-		if (dm & INFINIGPU_DYN_FRONT_FACE)
-			front_cw = dyn_front_cw ? 1u : 0u;
-		raster = (cull << INFINIGPU_CULL_SHIFT) |
-		         (front_cw ? INFINIGPU_RASTER_FRONT_FACE_CW : 0u) |
-		         (blend ? INFINIGPU_RASTER_BLEND : 0u);
+		/* Only the cull field and the front-face bit are dynamic; mutate them in place so every
+		 * OTHER sub-field survives — blend enable (bit 3) and, since ABI 0.15, the full blend
+		 * equation packed in bits 4–30. Rebuilding raster_flags from scratch (as this once did)
+		 * silently dropped that equation whenever a pipeline mixed dynamic cull with custom blend. */
+		if (dm & INFINIGPU_DYN_CULL_MODE) {
+			raster &= ~(INFINIGPU_CULL_MASK << INFINIGPU_CULL_SHIFT);
+			raster |= (dyn_cull & INFINIGPU_CULL_MASK) << INFINIGPU_CULL_SHIFT;
+		}
+		if (dm & INFINIGPU_DYN_FRONT_FACE) {
+			raster &= ~INFINIGPU_RASTER_FRONT_FACE_CW;
+			if (dyn_front_cw)
+				raster |= INFINIGPU_RASTER_FRONT_FACE_CW;
+		}
 	}
 
 	uint32_t depth = static_depth;

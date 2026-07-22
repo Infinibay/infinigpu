@@ -440,11 +440,17 @@ pub mod cull_mode {
     pub const FRONT_AND_BACK: u32 = 3;
 }
 
-/// Bit layout of [`ForwardedCmdListTail::raster_flags`] (Phase-2d A5, ABI 0.12) — the static
-/// fixed-function rasterization + blend state the host's `build_pipeline` used to hardcode (cull
-/// NONE, front-face CCW, blend off). `0` reproduces that exact default, so a pre-0.12 guest is
-/// byte- and semantics-identical. Only cull/front-face/blend live here; MSAA (needs a multisample
-/// render pass + resolve) and blend *factors* (beyond standard src-alpha-over) are deferred.
+/// Bit layout of [`ForwardedCmdListTail::raster_flags`] (Phase-2d A5, ABI 0.12; blend equation added
+/// in 0.15) — the static fixed-function rasterization + blend state the host's `build_pipeline` used to
+/// hardcode (cull NONE, front-face CCW, blend off). `0` reproduces that exact default, so a pre-0.12
+/// guest is byte- and semantics-identical.
+///
+/// Cull/front-face/blend-enable occupy bits 0–3. When `BLEND` is set, the FULL colour-blend equation
+/// optionally rides in bits 4–30 (`BLEND_CUSTOM`): six sub-fields carrying the `VkBlendFactor`/
+/// `VkBlendOp` values DIRECTLY (identical to the Vulkan enums, exactly like `cull` mirrors
+/// `VkCullModeFlagBits`) — factors are 5 bits (VkBlendFactor 0–18), ops 3 bits (basic VkBlendOp 0–4).
+/// `BLEND` WITHOUT `BLEND_CUSTOM` is the pre-0.15 meaning: standard src-alpha-over (so an older guest,
+/// or one whose blend op is an unrepresentable advanced op, is unchanged). MSAA is still deferred.
 pub mod raster_flags {
     /// Bit offset of the [`cull_mode`] sub-field (bits 0–1).
     pub const CULL_SHIFT: u32 = 0;
@@ -452,8 +458,22 @@ pub mod raster_flags {
     pub const CULL_MASK: u32 = 0x3;
     /// Front face is clockwise when set; counter-clockwise (the pre-0.12 default) when clear.
     pub const FRONT_FACE_CW: u32 = 1 << 2;
-    /// Enable standard alpha blending (src-alpha over one-minus-src-alpha) on the colour attachment.
+    /// Enable blending on the colour attachment. Without `BLEND_CUSTOM`, standard src-alpha-over.
     pub const BLEND: u32 = 1 << 3;
+
+    /// A full blend equation (the six sub-fields below) is present in bits 4–30 (ABI 0.15). Only
+    /// meaningful with `BLEND` set. Clear ⇒ the host uses its pre-0.15 src-alpha-over default.
+    pub const BLEND_CUSTOM: u32 = 1 << 30;
+    /// 5-bit `VkBlendFactor` sub-fields and 3-bit `VkBlendOp` sub-fields (values stored directly).
+    pub const FACTOR_MASK: u32 = 0x1f;
+    pub const OP_MASK: u32 = 0x7;
+    pub const SRC_COLOR_SHIFT: u32 = 4; //  bits 4–8   srcColorBlendFactor
+    pub const DST_COLOR_SHIFT: u32 = 9; //  bits 9–13  dstColorBlendFactor
+    pub const COLOR_OP_SHIFT: u32 = 14; //  bits 14–16 colorBlendOp
+    pub const SRC_ALPHA_SHIFT: u32 = 17; // bits 17–21 srcAlphaBlendFactor
+    pub const DST_ALPHA_SHIFT: u32 = 22; // bits 22–26 dstAlphaBlendFactor
+    pub const ALPHA_OP_SHIFT: u32 = 27; //  bits 27–29 alphaBlendOp
+
     /// Pack a `(cull, front_face_cw, blend)` triple into the field.
     pub const fn pack(cull: u32, front_face_cw: bool, blend: bool) -> u32 {
         ((cull & CULL_MASK) << CULL_SHIFT)
@@ -463,6 +483,45 @@ pub mod raster_flags {
     /// Extract the [`cull_mode`] value.
     pub const fn cull(flags: u32) -> u32 {
         (flags >> CULL_SHIFT) & CULL_MASK
+    }
+    /// Pack the six blend sub-fields + the `BLEND_CUSTOM` marker (assumes `BLEND` set separately).
+    pub const fn pack_blend(
+        src_color: u32,
+        dst_color: u32,
+        color_op: u32,
+        src_alpha: u32,
+        dst_alpha: u32,
+        alpha_op: u32,
+    ) -> u32 {
+        BLEND_CUSTOM
+            | ((src_color & FACTOR_MASK) << SRC_COLOR_SHIFT)
+            | ((dst_color & FACTOR_MASK) << DST_COLOR_SHIFT)
+            | ((color_op & OP_MASK) << COLOR_OP_SHIFT)
+            | ((src_alpha & FACTOR_MASK) << SRC_ALPHA_SHIFT)
+            | ((dst_alpha & FACTOR_MASK) << DST_ALPHA_SHIFT)
+            | ((alpha_op & OP_MASK) << ALPHA_OP_SHIFT)
+    }
+    /// True when a full blend equation is packed (bits 4–30) rather than the default src-alpha-over.
+    pub const fn has_custom_blend(flags: u32) -> bool {
+        flags & BLEND_CUSTOM != 0
+    }
+    pub const fn blend_src_color(flags: u32) -> u32 {
+        (flags >> SRC_COLOR_SHIFT) & FACTOR_MASK
+    }
+    pub const fn blend_dst_color(flags: u32) -> u32 {
+        (flags >> DST_COLOR_SHIFT) & FACTOR_MASK
+    }
+    pub const fn blend_color_op(flags: u32) -> u32 {
+        (flags >> COLOR_OP_SHIFT) & OP_MASK
+    }
+    pub const fn blend_src_alpha(flags: u32) -> u32 {
+        (flags >> SRC_ALPHA_SHIFT) & FACTOR_MASK
+    }
+    pub const fn blend_dst_alpha(flags: u32) -> u32 {
+        (flags >> DST_ALPHA_SHIFT) & FACTOR_MASK
+    }
+    pub const fn blend_alpha_op(flags: u32) -> u32 {
+        (flags >> ALPHA_OP_SHIFT) & OP_MASK
     }
 }
 
@@ -615,7 +674,11 @@ pub struct ForwardedCmdListTail {
     /// Static fixed-function rasterization + blend state (ABI 0.12) as a [`raster_flags`] bitfield:
     /// `(cull << CULL_SHIFT) | FRONT_FACE_CW? | BLEND?`. `0` ⇒ cull NONE / front-face CCW / blend off
     /// — the exact state `build_pipeline` hardcoded before 0.12, so a pre-0.12 guest (this field
-    /// zero) renders identically. The host reads it as an opaque bitfield (no trailing bytes) and maps
+    /// zero) renders identically. Since ABI 0.15, when `BLEND` is set the guest may ALSO pack the full
+    /// colour-blend equation into the previously-reserved bits 4–30 (`BLEND_CUSTOM` + six
+    /// VkBlendFactor/VkBlendOp sub-fields); a host that predates that still reads only `BLEND` and
+    /// applies its src-alpha-over default, so the tail size is unchanged and the field stays
+    /// backward-compatible. The host reads it as an opaque bitfield (no trailing bytes) and maps
     /// unknown bits to safe defaults; nothing here needs bounds-checking.
     pub raster_flags: u32,
     /// Byte length of the storage-buffer (SSBO) block (ABI 0.13) — a fixed-length byte blob appended

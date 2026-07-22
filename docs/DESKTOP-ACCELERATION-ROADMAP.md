@@ -169,13 +169,31 @@ expanding `GetPhysicalDeviceFormatProperties2` (the "expand format‑props incl 
 
 - **Files:** `guest/icd/infinigpu_physical_device.c`.
 
-## 10. Forward per‑pipeline BLEND state  ☐  (Effort M, Risk low)
+## 10. Forward per‑pipeline BLEND state  ☑  (Effort M, Risk low) — DONE
 
-`independentBlend` is advertised (item done) but `raster_flags` only carries a single blend‑enable
-bit. An app using separate RGB/alpha or per‑attachment blend gets the default. Forward the real blend
-state (equation/factors per attachment) on the wire.
+`independentBlend` is advertised (item done) but `raster_flags` used to carry a single blend‑enable
+bit, so the host hardcoded src‑alpha‑over. Any app using a different equation/factors (additive,
+premultiplied, min/max, separate RGB vs alpha) got the wrong composite.
 
-- **Files:** `guest/icd/infinigpu_pipeline.c`, `guest/icd/infinigpu_sync.c`, ABI + host replay.
+**Done (ABI 0.15, no tail‑size change):** the six colour‑blend params (srcColor/dstColor/colorOp +
+srcAlpha/dstAlpha/alphaOp) now ride in the previously‑reserved bits 4–30 of `raster_flags` as
+`VkBlendFactor`/`VkBlendOp` values stored directly (mirroring how the cull field carries
+`VkCullModeFlagBits`). A `BLEND_CUSTOM` marker (bit 30) distinguishes "full equation packed" from the
+legacy "blend on, default equation" — so an older host, or a pipeline whose op is an advanced/
+unrepresentable `_EXT` op, safely keeps the src‑alpha‑over default. The guest guards on basic ops
+(`≤ VK_BLEND_OP_MAX`) + 5‑bit factors before packing. The host `build_pipeline` unpacks with
+range‑checked fallbacks. Also fixed a latent bug: the EDS1 resolver (`infinigpu_resolve_forwarded_state`)
+rebuilt `raster_flags` from scratch when cull/front‑face were dynamic, which would have wiped the packed
+equation — it now mutates only the cull/front bits in place. Attachment 0 only (single colour target);
+true per‑attachment `independentBlend` is deferred (needs MRT on the wire).
+
+- **Files:** `crates/infinigpu-abi/src/wire.rs` (`raster_flags` module + struct doc),
+  `guest/icd/infinigpu_forwarded.h` (macro mirror), `guest/icd/infinigpu_pipeline.c` (capture),
+  `guest/icd/infinigpu_forwarded.c` (resolver preserve‑bits fix), `crates/infinigpu-replay/src/lib.rs`
+  (`map_blend_factor`/`map_blend_op` + `build_pipeline` unpack).
+- **Tests:** `infinigpu-abi` pack/unpack round‑trip; `infinigpu-guest-conformance`
+  `dynamic_cull_preserves_packed_blend_equation` (drives the real C resolver). Runtime A5000 validation
+  folded into item 13.
 
 ## 11. Forward depth‑clip / border‑color / line‑rasterization state  ☐  (Effort M, Risk low)
 

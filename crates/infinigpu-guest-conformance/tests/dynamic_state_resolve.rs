@@ -49,6 +49,29 @@ fn dynamic_cull_overrides_only_cull_and_preserves_siblings() {
 }
 
 #[test]
+fn dynamic_cull_preserves_packed_blend_equation() {
+    // ABI 0.15 regression: a pipeline can pack the FULL blend equation into raster_flags bits 4–30
+    // (BLEND_CUSTOM) AND declare cull dynamic. The resolver's cull-override must NOT wipe those upper
+    // bits — the earlier rebuild-from-scratch dropped them, silently reverting real blend to the
+    // src-alpha-over default. Pack a distinctive equation, override cull, and assert every sub-field.
+    let blend = raster_flags::pack_blend(
+        /* src_color */ 1, /* dst_color */ 6, /* color_op */ 2,
+        /* src_alpha */ 7, /* dst_alpha */ 4, /* alpha_op */ 1,
+    );
+    let sr = raster_flags::pack(cull_mode::NONE, false, true) | blend;
+    let (r, _, _) = resolve_forwarded_state(sr, 0, 0, DYN_CULL, DYN_CULL, cull_mode::BACK, 0, 0, 0, 0, 0);
+    assert_eq!(raster_flags::cull(r), cull_mode::BACK, "dynamic cull applied");
+    assert_ne!(r & raster_flags::BLEND, 0, "blend-enable preserved");
+    assert!(raster_flags::has_custom_blend(r), "BLEND_CUSTOM marker preserved through the repack");
+    assert_eq!(raster_flags::blend_src_color(r), 1, "srcColorFactor preserved");
+    assert_eq!(raster_flags::blend_dst_color(r), 6, "dstColorFactor preserved");
+    assert_eq!(raster_flags::blend_color_op(r), 2, "colorBlendOp preserved");
+    assert_eq!(raster_flags::blend_src_alpha(r), 7, "srcAlphaFactor preserved");
+    assert_eq!(raster_flags::blend_dst_alpha(r), 4, "dstAlphaFactor preserved");
+    assert_eq!(raster_flags::blend_alpha_op(r), 1, "alphaBlendOp preserved");
+}
+
+#[test]
 fn dynamic_front_face_overrides_only_winding() {
     // Static front-face CW + cull BACK; app dynamically flips front-face to CCW (bit clear). Cull stays.
     let sr = raster_flags::pack(cull_mode::BACK, true, false);
