@@ -1,0 +1,206 @@
+# Desktop Acceleration Roadmap — remaining work
+
+**Goal:** everything drawn to the screen inside a GPU‑VM is accelerated on the host A5000 via
+the guest zink→infinigpu stack (NOT passthrough), shared across many VMs. This file tracks
+*everything still missing* to get there, ordered by leverage, and is worked **one item at a time**.
+
+Last updated: 2026‑07‑22 (session `013bXZVtMfRFoVnvKj13cBGU`).
+
+---
+
+## Where we are (what already works)
+
+Render path for real GL/GLES apps is **solved** and validated on the A5000 (guest `glReadPixels`
++ host `nvidia-smi` + forwarded draws to `infinigpu-device`):
+
+| Commit | Unblocked |
+|---|---|
+| `a94cb11` | Multiple UBOs per draw (ABI 0.14) |
+| `3720d3e` | **Multi‑binding vertex gather** — real multi‑attribute shaders (pos+normal+uv…) render |
+| `3533dcb` | **`independentBlend`** — GL 1.5→2.1 + **GLES 2.0** configs (was the whole‑desktop‑on‑CPU cause) |
+| `2f661a9` | **`VK_EXT_depth_clip_enable`** — removes the per‑context mis‑render warning |
+| `6cae301` | **Wayland WSI platform + `VK_KHR_wayland_surface`** — windowed apps now *render* on the A5000 |
+
+Proven: GLES2 and desktop‑GL (2.1; GLSL up to 4.60 with `MESA_GL_VERSION_OVERRIDE`) shader
+triangles/quads, interleaved **and** separate‑VBO attributes, indexed + non‑indexed, render
+pixel‑perfect on the A5000 through zink→infinigpu.
+
+## The wall (what's missing)
+
+**Render is on the GPU; on‑screen DELIVERY is not.** A windowed Wayland app renders frame 1 on
+the A5000 then **deadlocks** on a software `wl_shm` present (single‑buffered, ~0.08 fps). The native
+dmabuf swapchain is gated by EGL's `dri2_setup_device`. The compositor (gnome‑shell) itself runs on
+llvmpipe. Details per item below.
+
+Legend — **Effort**: S/M/L/XL. **Risk**: low/med/high. **Status**: ☐ todo / ◐ in‑progress / ☑ done.
+
+---
+
+## 1. Get the guest's real Mesa 26.0.3 source  ☑ DONE  (Effort S, Risk low)  ← PREREQUISITE
+Cloned mesa‑26.0.3 (exact guest tag) at `~/.cache/infinigpu/mesa-2603` (read‑only reference).
+
+
+We can only read Mesa **25.0.7** on the host (`~/.cache/infinigpu/mesa`), but the guest runs
+**Mesa 26.0.3‑1ubuntu1** (Ubuntu *plucky*). The EGL‑Wayland / kopper / WSI code paths differ enough
+that the 25.0.7 tree gives contradictions when reasoning about item 2. Fetch the exact source.
+
+- **Steps:** clone Mesa at the matching tag/branch, or `apt-get source` the plucky `mesa` package,
+  into `~/.cache/infinigpu/mesa-2603` (read‑only reference — do NOT build against it).
+- **Verify:** the file:line for `dri2_setup_device`, `dri2_initialize_wayland*`, and the kopper
+  swrast‑vs‑native decision match the guest runtime behavior observed via strace/WAYLAND_DEBUG.
+- **Files:** none in‑repo (reference checkout only).
+
+## 2. Windowed native dmabuf present — crack the zink/kopper/EGL shm fallback  ◐  (Effort L, Risk med)  ← CRITICAL
+
+**REFRAMED by item 5:** the native Vulkan Wayland present path WORKS end‑to‑end on the A5000 via
+dmabuf (`vkcube --wsi wayland` presents 180 frames, dmabuf buffers, proper releases, clean exit) —
+so our WSI, guest DRM PRIME export, and dmabuf handling are all correct. The es2gears deadlock is
+therefore **purely in the zink→kopper→EGL layer**, which chooses the software `wl_shm` present
+instead of creating a native Vulkan swapchain on the Wayland surface. Narrowed target: why kopper
+does not take the native path on the EGL Wayland platform (use the `mesa-2603` source now).
+
+Windowed GL apps render on the A5000 but present via software `wl_shm` (single‑buffered → deadlock).
+EGL logs `DRI2: failed to setup EGLDevice`; `dri2_initialize_wayland_drm` fails at `dri2_setup_device`
+(egl_dri2.c) → falls back to `dri2_initialize_wayland_swrast` (shm). The native Vulkan swapchain is
+never created for the GL/zink path.
+
+**Investigation (26.0.3 source `mesa-2603` + guest runtime) — everything checks out yet it still
+fails, so the last step needs instrumented libEGL:**
+- `dri2_dpy->kopper` IS set true for zink (`dri2_detect_swrast_kopper`: driver_name=="zink"), so it
+  *wants* the native path — but `dri2_setup_device` returning false forces the swrast fallback.
+- `dri2_setup_device` → `loader_is_device_render_capable(card0)` returns TRUE (our device has a render
+  node) → `_eglFindDevice(card0)` must match an entry in `_eglGlobal.DeviceList`.
+- Verified at runtime: `drmGetDevice2(card0)` = PCI `0000:00:05.0`, render node present;
+  `drmGetDevices2()` (what `_eglDeviceRefreshList` uses) returns our device with correct PCI +
+  primary=card0 + render=renderD128; EGL enumerates it (`eglQueryDevicesEXT` → 2 devices, ours with
+  `render_node=/dev/dri/renderD128`). `eglInitialize` calls `_eglDeviceRefreshList()` first, and
+  `_eglAddDRMDevice` has no rejection filter. So `_eglFindDevice` *should* return our device.
+- The contradiction (all preconditions pass, but `dri2_setup_device` still fails) can only be resolved
+  by instrumenting the stripped guest libEGL — ltrace is absent and the functions are static.
+- **NEXT:** build a debug libEGL from `mesa-2603` with a print in `dri2_setup_device`/`_eglFindDevice`
+  (or a minimal EGL‑Wayland reproducer that pre‑calls `eglQueryDevicesEXT` to test a device‑list race);
+  OR sidestep via item 6 (compositor on the same GPU may make same‑GPU client present just work).
+- NOTE the client opens `/dev/dri/card0` (primary, following gnome‑shell's advertised device), never
+  renderD128 — consistent with `loader_is_device_render_capable(card0)`==true using card0 directly.
+
+- **Hypotheses to test (with item 1's source):** (a) `loader_is_device_render_capable(card0)` /
+  `dri_query_compatible_render_only_device_fd` behavior for our primary node; (b) whether the client
+  must use renderD128; (c) whether gnome‑shell‑on‑llvmpipe's `dmabuf_feedback` `main_device`
+  advertisement blocks the client's HW device match; (d) whether kopper even attempts
+  `vkCreateWaylandSurfaceKHR` now that it's advertised (add an IGPU_TRACE / breakpoint).
+- **Verify (success):** `WAYLAND_DEBUG` shows `zwp_linux_buffer_params` (dmabuf), NOT
+  `wl_shm_pool.create_buffer`; interactive fps; draws keep climbing.
+- **Files:** `guest/icd/infinigpu_wsi.c`, `guest/icd/infinigpu_memory.c`, possibly
+  `guest/linux/infinigpu.c` (render‑node/PRIME) and env/loader knobs.
+
+## 3. Runtime‑verify guest DRM PRIME export  ☑ DONE  (Effort S, Risk low)
+Validated indirectly + strongly by item 5: `vkcube --wsi wayland` creates dmabuf swapchain buffers
+(`zwp_linux_buffer_params`), the compositor imports them and sends `wl_buffer.release` (174×) — so
+`vkGetMemoryFdKHR`→PRIME‑export of the dumb BO returns a usable, importable, coherent fd. (A direct
+mmap round‑trip test can still be added if a regression is suspected.)
+
+
+`vkGetMemoryFdKHR` → `DRM_IOCTL_PRIME_HANDLE_TO_FD` on a `MODE_CREATE_DUMB` handle is *asserted* to
+work (`DRM_GEM_DMA_DRIVER_OPS` carries PRIME export) but never smoke‑tested. The whole native‑present
+path (item 2) depends on it returning a usable, host‑mappable, coherent fd.
+
+- **Steps:** minimal in‑guest test — allocate a device‑local image, `vkGetMemoryFdKHR`, `mmap` the
+  fd, cross‑check the bytes the host wrote (reuse the forward‑to‑image blit that `glReadPixels`
+  already proves coherent).
+- **Files:** `guest/icd/infinigpu_kmd.c`, `guest/icd/infinigpu_memory.c`, `guest/linux/infinigpu.c`.
+
+## 4. Harden the native present round‑trip  ☐  (Effort M, Risk med)  ← after 2
+
+Once native present is selected, make it robust: verify `wsi_wl_use_explicit_sync` degrades to
+implicit `wl_buffer.release` sync given `infinigpu_sync.c`'s syncobj support and the compositor's
+`wp_linux_drm_syncobj` advertisement; verify `same_gpu` (client+compositor on the one infinigpu
+device) so no cross‑GPU blit is attempted; confirm mutter accepts the INVALID‑modifier LINEAR
+`wl_buffer` (else emit explicit modifier‑0 → pulls in item 8).
+
+- **Files:** `guest/icd/infinigpu_sync.c`, `guest/icd/infinigpu_wsi.c`.
+
+## 5. Vulkan‑native windowed apps (games) — `vkcube --wsi wayland`  ☑ DONE  (Effort S, Risk low)
+
+**WORKS.** `vkcube --wsi wayland` creates a native Wayland Vulkan surface + swapchain, presents 180
+frames via **dmabuf** (0 shm), buffers cycle with releases + presentation feedback, clean exit — all
+on the A5000 through our ICD. This is the DXVK/VKD3D games path (windowed); fullscreen already works
+via `VK_KHR_display`. Confirms `6cae301` and the whole native present pipeline.
+
+## 6. mutter/gnome‑shell compositing on the A5000  ☐  (Effort XL, Risk high)  ← ULTIMATE GOAL
+
+The whole desktop on the GPU: mutter renders the composited framebuffer on zink→infinigpu and
+page‑flips to KMS scanout (the already‑proven single‑consumer delivery the host encoder reads). GBM
+EGL already loads zink→infinigpu. Sub‑blockers: (a) mutter's GBM/KMS *scanout* surface (not
+surfaceless) on zink; (b) importing client dmabufs on the GPU is blocked by item 7 (`driverID`);
+(c) it needs GLES3 (item 9?) — TBD. **Test SAFELY first** (`gnome-shell --headless
+--virtual-monitor`, or `--nested`) before touching the live session (risk: black console).
+
+- **Files:** none in‑repo initially (config/experiment); then likely `infinigpu_physical_device.c`.
+
+## 7. Unblock zink INVALID‑modifier dmabuf import (`driverID`)  ☐  (Effort S–XL, Risk med)
+
+zink refuses INVALID‑modifier dmabuf **import** unless `driverID ∈ {LLVMPIPE,TURNIP,NVK}`
+(`can_do_invalid_linear_modifier`); we report `driverID=(VkDriverId)0`. Needed for a GPU‑accelerated
+mutter (item 6) to import client windows. **Quick experiment:** spoof `VK_DRIVER_ID_MESA_LLVMPIPE`
+(hacky — may drag in llvmpipe assumptions). **Proper fix:** item 8.
+
+- **Files:** `guest/icd/infinigpu_physical_device.c` (`.driverID` at ~:312).
+
+## 8. Implement `VK_EXT_image_drm_format_modifier`  ☐  (Effort XL, Risk high)
+
+The clean way to do explicit‑modifier (LINEAR) dmabuf export/import — needed if the no‑modifier
+scanout path (item 2) proves insufficient, and for a correct mutter import (item 7). Requires:
+`GetPhysicalDeviceFormatProperties2` → `VkDrmFormatModifierPropertiesListEXT`;
+`GetPhysicalDeviceImageFormatProperties2` honoring `VkPhysicalDeviceImageDrmFormatModifierInfoEXT`;
+`VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT` + `VkImageDrmFormatModifier{List,Explicit}CreateInfoEXT` in
+`CreateImage`; `vkGetImageDrmFormatModifierPropertiesEXT`; set `wsi_device.supports_modifiers`.
+
+- **Files:** `guest/icd/infinigpu_physical_device.c`, `guest/icd/infinigpu_image.c`,
+  possibly the host replay for modifier‑tiled images.
+
+## 9. Broaden render: GL 2.1→3.0 / GLES 2.0→3.0  ☐  (Effort L, Risk med)
+
+Format‑property expansion so zink advertises GL 3.0 / GLES 3.0 (modern GNOME/apps may require it).
+Mesa's `ver_3_0` gate needs: `ARB_texture_float`, `ARB_texture_rg`, `ARB_depth_buffer_float`,
+`ARB_texture_compression_rgtc`, `EXT_packed_float`, `EXT_texture_shared_exponent`,
+`EXT_texture_integer`, `EXT_texture_array`, `EXT_framebuffer_sRGB`, `EXT_transform_feedback`,
+`NV_conditional_render` + limits `MaxColorAttachments ≥ 4`, `MaxSamples ≥ 4`. Most come from
+expanding `GetPhysicalDeviceFormatProperties2` (the "expand format‑props incl fp16" work).
+
+- **Files:** `guest/icd/infinigpu_physical_device.c`.
+
+## 10. Forward per‑pipeline BLEND state  ☐  (Effort M, Risk low)
+
+`independentBlend` is advertised (item done) but `raster_flags` only carries a single blend‑enable
+bit. An app using separate RGB/alpha or per‑attachment blend gets the default. Forward the real blend
+state (equation/factors per attachment) on the wire.
+
+- **Files:** `guest/icd/infinigpu_pipeline.c`, `guest/icd/infinigpu_sync.c`, ABI + host replay.
+
+## 11. Forward depth‑clip / border‑color / line‑rasterization state  ☐  (Effort M, Risk low)
+
+Three features are advertised to unblock zink but their STATE isn't forwarded yet (defaults applied):
+`depthClipEnable` (clip‑vs‑clamp), `customBorderColor`, line‑rasterization mode. Forward each so apps
+that use them render correctly.
+
+- **Files:** `guest/icd/infinigpu_pipeline.c`, `guest/icd/infinigpu_sync.c`, ABI + host replay.
+
+## 12. Build/deploy reproducibility for the Wayland WSI  ☐  (Effort S, Risk low)
+
+`build.sh` auto‑detects a local extracted‑deb wayland prefix; make the deploy path (`iby gpu build`)
+either install `libwayland-dev`+`wayland-protocols` in its builder or bundle the prefix, so a clean
+machine builds the Wayland‑enabled ICD without manual steps.
+
+- **Files:** `deploy/build-into.sh`, `deploy/Dockerfile.builder`, `guest/icd/build.sh`.
+
+## 13. End‑to‑end runtime validation  ☐  (Effort M, Risk low)  ← last
+
+Once delivery works: validate the full desktop under multi‑VM load — a real app windowed +
+accelerated + streamed to the web console, and (goal) the whole gnome desktop composited on the
+A5000. Capture fps and confirm zero‑copy where claimed.
+
+---
+
+### Suggested execution order
+1 → 2 → 3 → 5 (quick win) → 4 → 7 (quick experiment) → 6 → 9 → 8 → 10 → 11 → 12 → 13.
+Items 9/10/11 are independent of the delivery wall and can be done anytime as lower‑risk fill‑in.
