@@ -249,12 +249,27 @@ adds partial‑coverage edge pixels the hard edge can't (measured: single‑samp
 **AA edge gain = 75 px** around the perimeter). This is the Vulkan capability zink reads `GL_MAX_SAMPLES`
 from, so with the guest advertising `sampleCounts ≥ 4` the `MaxSamples ≥ 4` gate is satisfied.
 
+**Increment 4 done + validated — render‑to‑texture / FBO datapath (the "architecturally deep" piece):**
+the host now proves the core GLES3 framebuffer‑object flow on the A5000 — the output of one pass becomes
+the texture input of the next, in VRAM. New self‑contained `HostGpu::render_to_sampled_texture(...)`:
+**pass 1** draws the built‑in triangle into an offscreen image created `COLOR_ATTACHMENT | SAMPLED`, whose
+render‑pass `finalLayout = SHADER_READ_ONLY_OPTIMAL` + a subpass dependency into `FRAGMENT_SHADER` hands
+it to **pass 2** (a textured fullscreen quad that `textureSample`s the offscreen image) with no manual
+barrier and no readback between passes. A dedicated `FboScratch` (+ type‑generic `Drop`) owns the ~two‑pass
+object set (2 images/views, 2 render passes/framebuffers/pipelines/layouts, a descriptor set‑layout + pool
++ sampler, quad vertex/index buffers, 3 shader modules) so every early `?` frees on the shared device.
+GPU test `render_to_sampled_texture_on_gpu` asserts the composite reproduces all three triangle vertex
+colours (red=762 / green=753 / blue=753 px) over the pass‑1 dark background (13 496 px) with the pass‑2
+magenta clear **fully overdrawn** (0 leftover px) — i.e. the quad really sampled the GPU‑rendered FBO.
+
 Remaining host work to finish item 9: thread the format through the CACHED present hot‑path
 (`render_forwarded_cached_present` — needs the format in the size‑keyed scratch cache + readback bpp);
-render‑to‑texture/FBO in the forwarded model (a GLES3 app renders to an off‑screen target then samples
-it — the architecturally deep piece); non‑RGBA8 texture pixels on the wire. Then the guest‑side re‑add:
+non‑RGBA8 texture pixels on the wire (`TextureDescWire` is RGBA8‑only). Then the guest‑side re‑add:
 format‑props for the float/RG/integer/packed formats **and** `sampleCounts ≥ 4` in the ICD's reported
 limits (the ~30‑line follow‑on that was reverted because the host couldn't yet back the advertised caps).
+The remaining pieces are wire‑ABI + guest work that needs a **live GPU VM** to validate end‑to‑end (the
+current VM is `DEVICE_LOST` from the old `glReadPixels` delivery wall and needs a restart) — the four host
+capabilities behind them are now all proven on the A5000 directly.
 
 - **Files:** `guest/icd/infinigpu_physical_device.c`.
 

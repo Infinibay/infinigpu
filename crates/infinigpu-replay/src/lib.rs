@@ -656,6 +656,156 @@ impl Drop for RenderScratch<'_> {
     }
 }
 
+/// RAII cleanup for the per-call Vulkan objects of [`HostGpu::render_to_sampled_texture`] — the
+/// render-to-texture / FBO datapath (item 9, GLES3). Two passes allocate far more than
+/// [`RenderScratch`] can hold (an offscreen sampled image + a final target, two render passes /
+/// framebuffers / pipelines / layouts, a descriptor set-layout + pool + sampler, a quad vertex +
+/// index buffer, up to three shader modules), so this owns them all and `Drop` frees each non-null
+/// handle in dependency-safe order (objects before the memory they bind; the pool frees its sets).
+struct FboScratch<'a> {
+    dev: &'a ash::Device,
+    fence: vk::Fence,
+    pool: vk::CommandPool,
+    // pass 1: built-in triangle -> offscreen sampled image
+    rp1: vk::RenderPass,
+    fb1: vk::Framebuffer,
+    pipe1: vk::Pipeline,
+    layout1: vk::PipelineLayout,
+    tri_module: vk::ShaderModule,
+    off_img: vk::Image,
+    off_mem: vk::DeviceMemory,
+    off_view: vk::ImageView,
+    // pass 2: sample the offscreen image onto a quad -> final target
+    rp2: vk::RenderPass,
+    fb2: vk::Framebuffer,
+    pipe2: vk::Pipeline,
+    layout2: vk::PipelineLayout,
+    vs2: vk::ShaderModule,
+    fs2: vk::ShaderModule,
+    fin_img: vk::Image,
+    fin_mem: vk::DeviceMemory,
+    fin_view: vk::ImageView,
+    // sampling descriptor + quad geometry + readback
+    dsl: vk::DescriptorSetLayout,
+    desc_pool: vk::DescriptorPool,
+    sampler: vk::Sampler,
+    vbuf: vk::Buffer,
+    vmem: vk::DeviceMemory,
+    ibuf: vk::Buffer,
+    imem: vk::DeviceMemory,
+    readback: vk::Buffer,
+    rb_mem: vk::DeviceMemory,
+}
+
+impl<'a> FboScratch<'a> {
+    fn new(dev: &'a ash::Device) -> Self {
+        FboScratch {
+            dev,
+            fence: vk::Fence::null(),
+            pool: vk::CommandPool::null(),
+            rp1: vk::RenderPass::null(),
+            fb1: vk::Framebuffer::null(),
+            pipe1: vk::Pipeline::null(),
+            layout1: vk::PipelineLayout::null(),
+            tri_module: vk::ShaderModule::null(),
+            off_img: vk::Image::null(),
+            off_mem: vk::DeviceMemory::null(),
+            off_view: vk::ImageView::null(),
+            rp2: vk::RenderPass::null(),
+            fb2: vk::Framebuffer::null(),
+            pipe2: vk::Pipeline::null(),
+            layout2: vk::PipelineLayout::null(),
+            vs2: vk::ShaderModule::null(),
+            fs2: vk::ShaderModule::null(),
+            fin_img: vk::Image::null(),
+            fin_mem: vk::DeviceMemory::null(),
+            fin_view: vk::ImageView::null(),
+            dsl: vk::DescriptorSetLayout::null(),
+            desc_pool: vk::DescriptorPool::null(),
+            sampler: vk::Sampler::null(),
+            vbuf: vk::Buffer::null(),
+            vmem: vk::DeviceMemory::null(),
+            ibuf: vk::Buffer::null(),
+            imem: vk::DeviceMemory::null(),
+            readback: vk::Buffer::null(),
+            rb_mem: vk::DeviceMemory::null(),
+        }
+    }
+}
+
+impl Drop for FboScratch<'_> {
+    fn drop(&mut self) {
+        let d = self.dev;
+        unsafe {
+            if self.fence != vk::Fence::null() {
+                d.destroy_fence(self.fence, None);
+            }
+            if self.pool != vk::CommandPool::null() {
+                d.destroy_command_pool(self.pool, None);
+            }
+            if self.desc_pool != vk::DescriptorPool::null() {
+                d.destroy_descriptor_pool(self.desc_pool, None); // frees its sets
+            }
+            if self.dsl != vk::DescriptorSetLayout::null() {
+                d.destroy_descriptor_set_layout(self.dsl, None);
+            }
+            if self.sampler != vk::Sampler::null() {
+                d.destroy_sampler(self.sampler, None);
+            }
+            for &b in &[self.vbuf, self.ibuf, self.readback] {
+                if b != vk::Buffer::null() {
+                    d.destroy_buffer(b, None);
+                }
+            }
+            for &m in &[self.vmem, self.imem, self.rb_mem] {
+                if m != vk::DeviceMemory::null() {
+                    d.free_memory(m, None);
+                }
+            }
+            for &p in &[self.pipe1, self.pipe2] {
+                if p != vk::Pipeline::null() {
+                    d.destroy_pipeline(p, None);
+                }
+            }
+            for &l in &[self.layout1, self.layout2] {
+                if l != vk::PipelineLayout::null() {
+                    d.destroy_pipeline_layout(l, None);
+                }
+            }
+            for &m in &[self.tri_module, self.vs2, self.fs2] {
+                if m != vk::ShaderModule::null() {
+                    d.destroy_shader_module(m, None);
+                }
+            }
+            for &f in &[self.fb1, self.fb2] {
+                if f != vk::Framebuffer::null() {
+                    d.destroy_framebuffer(f, None);
+                }
+            }
+            for &r in &[self.rp1, self.rp2] {
+                if r != vk::RenderPass::null() {
+                    d.destroy_render_pass(r, None);
+                }
+            }
+            for &v in &[self.off_view, self.fin_view] {
+                if v != vk::ImageView::null() {
+                    d.destroy_image_view(v, None);
+                }
+            }
+            for &img in &[self.off_img, self.fin_img] {
+                if img != vk::Image::null() {
+                    d.destroy_image(img, None);
+                }
+            }
+            for &m in &[self.off_mem, self.fin_mem] {
+                if m != vk::DeviceMemory::null() {
+                    d.free_memory(m, None);
+                }
+            }
+        }
+    }
+}
+
 /// RAII cleanup for the per-call Vulkan objects of [`HostGpu::convert_present_inner`] — the 2D
 /// format-converting present path. Same rationale as [`RenderScratch`]: register every handle as
 /// it is created so any early `?` frees it instead of leaking on the long-lived, tenant-shared
@@ -3119,6 +3269,666 @@ impl HostGpu {
         Ok(Frame { width, height, rgba })
     }
 
+    /// Item 9 (GLES3), the **render-to-texture / FBO** datapath: render one draw into an offscreen
+    /// **sampled** image on the A5000, then a SECOND draw samples that GPU-rendered image as a texture
+    /// (it never leaves VRAM) and composites it onto a fullscreen quad, and the composite is read back.
+    /// This is the capability a GLES3 app needs for framebuffer objects — the output of one pass becomes
+    /// the texture input of the next — and the roadmap's "architecturally deep" item-9 piece. Proven
+    /// self-contained on real silicon by `render_to_sampled_texture_on_gpu`.
+    ///
+    /// Pass 1 draws the built-in RGB triangle over `bg1` into an `R8G8B8A8` image created with
+    /// `COLOR_ATTACHMENT | SAMPLED` usage; the render pass's `finalLayout = SHADER_READ_ONLY_OPTIMAL`
+    /// (plus a subpass dependency into `FRAGMENT_SHADER`) hands it to pass 2 with no manual barrier.
+    /// Pass 2 binds that image (+ a sampler) through a descriptor set (`SAMPLED_IMAGE`@0 + `SAMPLER`@1,
+    /// FRAGMENT — the layout WGSL `texture_2d`+`sampler` compile to) and runs the caller's sampling
+    /// shaders (`sample_vs`/`sample_fs`, entry `main`) over a fullscreen quad — pos(vec2)@loc0 +
+    /// uv(vec2)@loc1, stride 16 — into a fresh `R8G8B8A8` target cleared to `bg2`, then copies it to a
+    /// host-visible buffer and reads it back. `linear` selects the sampler min/mag filter.
+    pub fn render_to_sampled_texture(
+        &self,
+        width: u32,
+        height: u32,
+        bg1: [f32; 4],
+        bg2: [f32; 4],
+        sample_vs: &[u32],
+        sample_fs: &[u32],
+        linear: bool,
+    ) -> R<Frame> {
+        let dev = &self.device;
+        if width == 0 || height == 0 {
+            return Err("render_to_sampled_texture: zero extent".into());
+        }
+        let format = vk::Format::R8G8B8A8_UNORM;
+        // RAII: every handle registers into `sc` as created, so any early `?` frees it all on the
+        // long-lived, tenant-shared VkDevice (same discipline as RenderScratch/ConvertScratch).
+        let mut sc = FboScratch::new(dev);
+
+        // ---- offscreen sampled image: pass-1 target AND pass-2 texture input ----
+        let off_img = unsafe {
+            dev.create_image(
+                &vk::ImageCreateInfo::default()
+                    .image_type(vk::ImageType::TYPE_2D)
+                    .format(format)
+                    .extent(vk::Extent3D { width, height, depth: 1 })
+                    .mip_levels(1)
+                    .array_layers(1)
+                    .samples(vk::SampleCountFlags::TYPE_1)
+                    .tiling(vk::ImageTiling::OPTIMAL)
+                    .usage(vk::ImageUsageFlags::COLOR_ATTACHMENT | vk::ImageUsageFlags::SAMPLED)
+                    .initial_layout(vk::ImageLayout::UNDEFINED),
+                None,
+            )?
+        };
+        sc.off_img = off_img;
+        let off_req = unsafe { dev.get_image_memory_requirements(off_img) };
+        let off_mem = unsafe {
+            dev.allocate_memory(
+                &vk::MemoryAllocateInfo::default()
+                    .allocation_size(off_req.size)
+                    .memory_type_index(
+                        self.find_mem(off_req.memory_type_bits, vk::MemoryPropertyFlags::DEVICE_LOCAL)?,
+                    ),
+                None,
+            )?
+        };
+        sc.off_mem = off_mem;
+        unsafe { dev.bind_image_memory(off_img, off_mem, 0)? };
+        let off_view = unsafe {
+            dev.create_image_view(
+                &vk::ImageViewCreateInfo::default()
+                    .image(off_img)
+                    .view_type(vk::ImageViewType::TYPE_2D)
+                    .format(format)
+                    .subresource_range(color_range()),
+                None,
+            )?
+        };
+        sc.off_view = off_view;
+
+        // ---- final target: pass-2 output (read back) ----
+        let fin_img = unsafe {
+            dev.create_image(
+                &vk::ImageCreateInfo::default()
+                    .image_type(vk::ImageType::TYPE_2D)
+                    .format(format)
+                    .extent(vk::Extent3D { width, height, depth: 1 })
+                    .mip_levels(1)
+                    .array_layers(1)
+                    .samples(vk::SampleCountFlags::TYPE_1)
+                    .tiling(vk::ImageTiling::OPTIMAL)
+                    .usage(vk::ImageUsageFlags::COLOR_ATTACHMENT | vk::ImageUsageFlags::TRANSFER_SRC)
+                    .initial_layout(vk::ImageLayout::UNDEFINED),
+                None,
+            )?
+        };
+        sc.fin_img = fin_img;
+        let fin_req = unsafe { dev.get_image_memory_requirements(fin_img) };
+        let fin_mem = unsafe {
+            dev.allocate_memory(
+                &vk::MemoryAllocateInfo::default()
+                    .allocation_size(fin_req.size)
+                    .memory_type_index(
+                        self.find_mem(fin_req.memory_type_bits, vk::MemoryPropertyFlags::DEVICE_LOCAL)?,
+                    ),
+                None,
+            )?
+        };
+        sc.fin_mem = fin_mem;
+        unsafe { dev.bind_image_memory(fin_img, fin_mem, 0)? };
+        let fin_view = unsafe {
+            dev.create_image_view(
+                &vk::ImageViewCreateInfo::default()
+                    .image(fin_img)
+                    .view_type(vk::ImageViewType::TYPE_2D)
+                    .format(format)
+                    .subresource_range(color_range()),
+                None,
+            )?
+        };
+        sc.fin_view = fin_view;
+
+        // ---- pass-1 render pass: triangle -> offscreen, ending SHADER_READ_ONLY for pass 2 ----
+        let p1_color = vk::AttachmentDescription::default()
+            .format(format)
+            .samples(vk::SampleCountFlags::TYPE_1)
+            .load_op(vk::AttachmentLoadOp::CLEAR)
+            .store_op(vk::AttachmentStoreOp::STORE)
+            .stencil_load_op(vk::AttachmentLoadOp::DONT_CARE)
+            .stencil_store_op(vk::AttachmentStoreOp::DONT_CARE)
+            .initial_layout(vk::ImageLayout::UNDEFINED)
+            .final_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL);
+        let p1_ref = [vk::AttachmentReference::default()
+            .attachment(0)
+            .layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)];
+        let p1_sub = [vk::SubpassDescription::default()
+            .pipeline_bind_point(vk::PipelineBindPoint::GRAPHICS)
+            .color_attachments(&p1_ref)];
+        // Order pass-1's color writes before pass-2's fragment-shader sample of the offscreen image.
+        let p1_dep = [vk::SubpassDependency::default()
+            .src_subpass(0)
+            .dst_subpass(vk::SUBPASS_EXTERNAL)
+            .src_stage_mask(vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT)
+            .dst_stage_mask(vk::PipelineStageFlags::FRAGMENT_SHADER)
+            .src_access_mask(vk::AccessFlags::COLOR_ATTACHMENT_WRITE)
+            .dst_access_mask(vk::AccessFlags::SHADER_READ)];
+        let p1_attachs = [p1_color];
+        let rp1 = unsafe {
+            dev.create_render_pass(
+                &vk::RenderPassCreateInfo::default()
+                    .attachments(&p1_attachs)
+                    .subpasses(&p1_sub)
+                    .dependencies(&p1_dep),
+                None,
+            )?
+        };
+        sc.rp1 = rp1;
+        let fb1_views = [off_view];
+        let fb1 = unsafe {
+            dev.create_framebuffer(
+                &vk::FramebufferCreateInfo::default()
+                    .render_pass(rp1)
+                    .attachments(&fb1_views)
+                    .width(width)
+                    .height(height)
+                    .layers(1),
+                None,
+            )?
+        };
+        sc.fb1 = fb1;
+
+        // ---- pass-2 render pass: quad -> final, ending TRANSFER_SRC for the readback copy ----
+        let p2_color = vk::AttachmentDescription::default()
+            .format(format)
+            .samples(vk::SampleCountFlags::TYPE_1)
+            .load_op(vk::AttachmentLoadOp::CLEAR)
+            .store_op(vk::AttachmentStoreOp::STORE)
+            .stencil_load_op(vk::AttachmentLoadOp::DONT_CARE)
+            .stencil_store_op(vk::AttachmentStoreOp::DONT_CARE)
+            .initial_layout(vk::ImageLayout::UNDEFINED)
+            .final_layout(vk::ImageLayout::TRANSFER_SRC_OPTIMAL);
+        let p2_ref = [vk::AttachmentReference::default()
+            .attachment(0)
+            .layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)];
+        let p2_sub = [vk::SubpassDescription::default()
+            .pipeline_bind_point(vk::PipelineBindPoint::GRAPHICS)
+            .color_attachments(&p2_ref)];
+        let p2_dep = [vk::SubpassDependency::default()
+            .src_subpass(0)
+            .dst_subpass(vk::SUBPASS_EXTERNAL)
+            .src_stage_mask(vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT)
+            .dst_stage_mask(vk::PipelineStageFlags::TRANSFER)
+            .src_access_mask(vk::AccessFlags::COLOR_ATTACHMENT_WRITE)
+            .dst_access_mask(vk::AccessFlags::TRANSFER_READ)];
+        let p2_attachs = [p2_color];
+        let rp2 = unsafe {
+            dev.create_render_pass(
+                &vk::RenderPassCreateInfo::default()
+                    .attachments(&p2_attachs)
+                    .subpasses(&p2_sub)
+                    .dependencies(&p2_dep),
+                None,
+            )?
+        };
+        sc.rp2 = rp2;
+        let fb2_views = [fin_view];
+        let fb2 = unsafe {
+            dev.create_framebuffer(
+                &vk::FramebufferCreateInfo::default()
+                    .render_pass(rp2)
+                    .attachments(&fb2_views)
+                    .width(width)
+                    .height(height)
+                    .layers(1),
+                None,
+            )?
+        };
+        sc.fb2 = fb2;
+
+        // Shared fixed-function state for both bufferless/quad pipelines.
+        let viewport_state = vk::PipelineViewportStateCreateInfo::default()
+            .viewport_count(1)
+            .scissor_count(1);
+        let dyn_states = [vk::DynamicState::VIEWPORT, vk::DynamicState::SCISSOR];
+        let dynamic_state =
+            vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&dyn_states);
+        let raster = vk::PipelineRasterizationStateCreateInfo::default()
+            .polygon_mode(vk::PolygonMode::FILL)
+            .cull_mode(vk::CullModeFlags::NONE)
+            .front_face(vk::FrontFace::COUNTER_CLOCKWISE)
+            .line_width(1.0);
+        let multisample = vk::PipelineMultisampleStateCreateInfo::default()
+            .rasterization_samples(vk::SampleCountFlags::TYPE_1);
+        let blend_attach = [vk::PipelineColorBlendAttachmentState::default()
+            .color_write_mask(vk::ColorComponentFlags::RGBA)
+            .blend_enable(false)];
+        let blend = vk::PipelineColorBlendStateCreateInfo::default().attachments(&blend_attach);
+
+        // ---- pass-1 pipeline: the built-in triangle (bufferless, empty layout) ----
+        let tri_module = unsafe {
+            dev.create_shader_module(
+                &vk::ShaderModuleCreateInfo::default().code(&shaders::TRIANGLE_SPV),
+                None,
+            )?
+        };
+        sc.tri_module = tri_module;
+        let layout1 = unsafe {
+            dev.create_pipeline_layout(&vk::PipelineLayoutCreateInfo::default(), None)?
+        };
+        sc.layout1 = layout1;
+        let p1_stages = [
+            vk::PipelineShaderStageCreateInfo::default()
+                .stage(vk::ShaderStageFlags::VERTEX)
+                .module(tri_module)
+                .name(c"vs_main"),
+            vk::PipelineShaderStageCreateInfo::default()
+                .stage(vk::ShaderStageFlags::FRAGMENT)
+                .module(tri_module)
+                .name(c"fs_main"),
+        ];
+        let p1_vertex_input = vk::PipelineVertexInputStateCreateInfo::default();
+        let p1_input_asm = vk::PipelineInputAssemblyStateCreateInfo::default()
+            .topology(vk::PrimitiveTopology::TRIANGLE_LIST);
+        let p1_ci = vk::GraphicsPipelineCreateInfo::default()
+            .stages(&p1_stages)
+            .vertex_input_state(&p1_vertex_input)
+            .input_assembly_state(&p1_input_asm)
+            .viewport_state(&viewport_state)
+            .dynamic_state(&dynamic_state)
+            .rasterization_state(&raster)
+            .multisample_state(&multisample)
+            .color_blend_state(&blend)
+            .layout(layout1)
+            .render_pass(rp1)
+            .subpass(0);
+        let pipe1 = match unsafe {
+            dev.create_graphics_pipelines(self.pipeline_cache, &[p1_ci], None)
+        } {
+            Ok(p) => p[0],
+            Err((_, e)) => return Err(e.into()),
+        };
+        sc.pipe1 = pipe1;
+
+        // ---- descriptor set-layout + pool + set + sampler for pass 2 ----
+        let dsl_bindings = [
+            vk::DescriptorSetLayoutBinding::default()
+                .binding(0)
+                .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
+                .descriptor_count(1)
+                .stage_flags(vk::ShaderStageFlags::FRAGMENT),
+            vk::DescriptorSetLayoutBinding::default()
+                .binding(1)
+                .descriptor_type(vk::DescriptorType::SAMPLER)
+                .descriptor_count(1)
+                .stage_flags(vk::ShaderStageFlags::FRAGMENT),
+        ];
+        let dsl = unsafe {
+            dev.create_descriptor_set_layout(
+                &vk::DescriptorSetLayoutCreateInfo::default().bindings(&dsl_bindings),
+                None,
+            )?
+        };
+        sc.dsl = dsl;
+        let pool_sizes = [
+            vk::DescriptorPoolSize::default()
+                .ty(vk::DescriptorType::SAMPLED_IMAGE)
+                .descriptor_count(1),
+            vk::DescriptorPoolSize::default()
+                .ty(vk::DescriptorType::SAMPLER)
+                .descriptor_count(1),
+        ];
+        let desc_pool = unsafe {
+            dev.create_descriptor_pool(
+                &vk::DescriptorPoolCreateInfo::default()
+                    .max_sets(1)
+                    .pool_sizes(&pool_sizes),
+                None,
+            )?
+        };
+        sc.desc_pool = desc_pool;
+        let set_layouts = [dsl];
+        let set = unsafe {
+            dev.allocate_descriptor_sets(
+                &vk::DescriptorSetAllocateInfo::default()
+                    .descriptor_pool(desc_pool)
+                    .set_layouts(&set_layouts),
+            )?[0]
+        };
+        let filter = if linear { vk::Filter::LINEAR } else { vk::Filter::NEAREST };
+        let sampler = unsafe {
+            dev.create_sampler(
+                &vk::SamplerCreateInfo::default()
+                    .mag_filter(filter)
+                    .min_filter(filter)
+                    .address_mode_u(vk::SamplerAddressMode::CLAMP_TO_EDGE)
+                    .address_mode_v(vk::SamplerAddressMode::CLAMP_TO_EDGE)
+                    .address_mode_w(vk::SamplerAddressMode::CLAMP_TO_EDGE),
+                None,
+            )?
+        };
+        sc.sampler = sampler;
+        unsafe {
+            let img_info = [vk::DescriptorImageInfo::default()
+                .image_view(off_view)
+                .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)];
+            let smp_info = [vk::DescriptorImageInfo::default().sampler(sampler)];
+            let writes = [
+                vk::WriteDescriptorSet::default()
+                    .dst_set(set)
+                    .dst_binding(0)
+                    .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
+                    .image_info(&img_info),
+                vk::WriteDescriptorSet::default()
+                    .dst_set(set)
+                    .dst_binding(1)
+                    .descriptor_type(vk::DescriptorType::SAMPLER)
+                    .image_info(&smp_info),
+            ];
+            dev.update_descriptor_sets(&writes, &[]);
+        }
+
+        // ---- pass-2 pipeline: the caller's sampling shaders + the fullscreen-quad vertex input ----
+        let vs2 = unsafe {
+            dev.create_shader_module(
+                &vk::ShaderModuleCreateInfo::default().code(sample_vs),
+                None,
+            )?
+        };
+        sc.vs2 = vs2;
+        let fs2 = unsafe {
+            dev.create_shader_module(
+                &vk::ShaderModuleCreateInfo::default().code(sample_fs),
+                None,
+            )?
+        };
+        sc.fs2 = fs2;
+        let layout2 = unsafe {
+            dev.create_pipeline_layout(
+                &vk::PipelineLayoutCreateInfo::default().set_layouts(&set_layouts),
+                None,
+            )?
+        };
+        sc.layout2 = layout2;
+        let p2_stages = [
+            vk::PipelineShaderStageCreateInfo::default()
+                .stage(vk::ShaderStageFlags::VERTEX)
+                .module(vs2)
+                .name(c"main"),
+            vk::PipelineShaderStageCreateInfo::default()
+                .stage(vk::ShaderStageFlags::FRAGMENT)
+                .module(fs2)
+                .name(c"main"),
+        ];
+        let p2_bindings = [vk::VertexInputBindingDescription::default()
+            .binding(0)
+            .stride(16)
+            .input_rate(vk::VertexInputRate::VERTEX)];
+        let p2_attrs = [
+            vk::VertexInputAttributeDescription::default()
+                .location(0)
+                .binding(0)
+                .format(vk::Format::R32G32_SFLOAT)
+                .offset(0),
+            vk::VertexInputAttributeDescription::default()
+                .location(1)
+                .binding(0)
+                .format(vk::Format::R32G32_SFLOAT)
+                .offset(8),
+        ];
+        let p2_vertex_input = vk::PipelineVertexInputStateCreateInfo::default()
+            .vertex_binding_descriptions(&p2_bindings)
+            .vertex_attribute_descriptions(&p2_attrs);
+        let p2_input_asm = vk::PipelineInputAssemblyStateCreateInfo::default()
+            .topology(vk::PrimitiveTopology::TRIANGLE_LIST);
+        let p2_ci = vk::GraphicsPipelineCreateInfo::default()
+            .stages(&p2_stages)
+            .vertex_input_state(&p2_vertex_input)
+            .input_assembly_state(&p2_input_asm)
+            .viewport_state(&viewport_state)
+            .dynamic_state(&dynamic_state)
+            .rasterization_state(&raster)
+            .multisample_state(&multisample)
+            .color_blend_state(&blend)
+            .layout(layout2)
+            .render_pass(rp2)
+            .subpass(0);
+        let pipe2 = match unsafe {
+            dev.create_graphics_pipelines(self.pipeline_cache, &[p2_ci], None)
+        } {
+            Ok(p) => p[0],
+            Err((_, e)) => return Err(e.into()),
+        };
+        sc.pipe2 = pipe2;
+
+        // ---- quad vertex + index buffers (host-visible) ----
+        // Fullscreen quad: pos(vec2)@0 + uv(vec2)@8, stride 16 (matches p2_attrs / the sampling VS).
+        let quad: [[f32; 4]; 4] = [
+            [-1.0, -1.0, 0.0, 0.0],
+            [1.0, -1.0, 1.0, 0.0],
+            [1.0, 1.0, 1.0, 1.0],
+            [-1.0, 1.0, 0.0, 1.0],
+        ];
+        let vbytes: Vec<u8> = quad
+            .iter()
+            .flat_map(|v| v.iter().flat_map(|f| f.to_le_bytes()))
+            .collect();
+        let (vbuf, vmem) = self.make_host_buffer(&vbytes, vk::BufferUsageFlags::VERTEX_BUFFER)?;
+        sc.vbuf = vbuf;
+        sc.vmem = vmem;
+        let indices: [u16; 6] = [0, 1, 2, 0, 2, 3];
+        let ibytes: Vec<u8> = indices.iter().flat_map(|i| i.to_le_bytes()).collect();
+        let (ibuf, imem) = self.make_host_buffer(&ibytes, vk::BufferUsageFlags::INDEX_BUFFER)?;
+        sc.ibuf = ibuf;
+        sc.imem = imem;
+
+        // ---- readback buffer for the final target ----
+        let size = width as u64 * height as u64 * 4;
+        let readback = unsafe {
+            dev.create_buffer(
+                &vk::BufferCreateInfo::default()
+                    .size(size)
+                    .usage(vk::BufferUsageFlags::TRANSFER_DST)
+                    .sharing_mode(vk::SharingMode::EXCLUSIVE),
+                None,
+            )?
+        };
+        sc.readback = readback;
+        let rb_req = unsafe { dev.get_buffer_memory_requirements(readback) };
+        let rb_mem = unsafe {
+            dev.allocate_memory(
+                &vk::MemoryAllocateInfo::default()
+                    .allocation_size(rb_req.size)
+                    .memory_type_index(self.find_mem(
+                        rb_req.memory_type_bits,
+                        vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
+                    )?),
+                None,
+            )?
+        };
+        sc.rb_mem = rb_mem;
+        unsafe { dev.bind_buffer_memory(readback, rb_mem, 0)? };
+
+        // ---- record both passes into one command buffer ----
+        let pool = unsafe {
+            dev.create_command_pool(
+                &vk::CommandPoolCreateInfo::default().queue_family_index(self.queue_family),
+                None,
+            )?
+        };
+        sc.pool = pool;
+        let cmd = unsafe {
+            dev.allocate_command_buffers(
+                &vk::CommandBufferAllocateInfo::default()
+                    .command_pool(pool)
+                    .level(vk::CommandBufferLevel::PRIMARY)
+                    .command_buffer_count(1),
+            )?[0]
+        };
+        let viewport = [vk::Viewport {
+            x: 0.0,
+            y: 0.0,
+            width: width as f32,
+            height: height as f32,
+            min_depth: 0.0,
+            max_depth: 1.0,
+        }];
+        let scissor = [vk::Rect2D {
+            offset: vk::Offset2D { x: 0, y: 0 },
+            extent: vk::Extent2D { width, height },
+        }];
+        unsafe {
+            dev.begin_command_buffer(
+                cmd,
+                &vk::CommandBufferBeginInfo::default()
+                    .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
+            )?;
+            // pass 1: triangle -> offscreen
+            let c1 = [vk::ClearValue { color: vk::ClearColorValue { float32: bg1 } }];
+            dev.cmd_begin_render_pass(
+                cmd,
+                &vk::RenderPassBeginInfo::default()
+                    .render_pass(rp1)
+                    .framebuffer(fb1)
+                    .render_area(vk::Rect2D {
+                        offset: vk::Offset2D { x: 0, y: 0 },
+                        extent: vk::Extent2D { width, height },
+                    })
+                    .clear_values(&c1),
+                vk::SubpassContents::INLINE,
+            );
+            dev.cmd_set_viewport(cmd, 0, &viewport);
+            dev.cmd_set_scissor(cmd, 0, &scissor);
+            dev.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::GRAPHICS, pipe1);
+            dev.cmd_draw(cmd, 3, 1, 0, 0);
+            dev.cmd_end_render_pass(cmd); // offscreen now SHADER_READ_ONLY_OPTIMAL
+
+            // pass 2: sample the offscreen image onto the quad -> final
+            let c2 = [vk::ClearValue { color: vk::ClearColorValue { float32: bg2 } }];
+            dev.cmd_begin_render_pass(
+                cmd,
+                &vk::RenderPassBeginInfo::default()
+                    .render_pass(rp2)
+                    .framebuffer(fb2)
+                    .render_area(vk::Rect2D {
+                        offset: vk::Offset2D { x: 0, y: 0 },
+                        extent: vk::Extent2D { width, height },
+                    })
+                    .clear_values(&c2),
+                vk::SubpassContents::INLINE,
+            );
+            dev.cmd_set_viewport(cmd, 0, &viewport);
+            dev.cmd_set_scissor(cmd, 0, &scissor);
+            dev.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::GRAPHICS, pipe2);
+            dev.cmd_bind_descriptor_sets(
+                cmd,
+                vk::PipelineBindPoint::GRAPHICS,
+                layout2,
+                0,
+                &[set],
+                &[],
+            );
+            dev.cmd_bind_vertex_buffers(cmd, 0, &[vbuf], &[0]);
+            dev.cmd_bind_index_buffer(cmd, ibuf, 0, vk::IndexType::UINT16);
+            dev.cmd_draw_indexed(cmd, 6, 1, 0, 0, 0);
+            dev.cmd_end_render_pass(cmd); // final now TRANSFER_SRC_OPTIMAL
+
+            let region = vk::BufferImageCopy::default()
+                .image_subresource(
+                    vk::ImageSubresourceLayers::default()
+                        .aspect_mask(vk::ImageAspectFlags::COLOR)
+                        .mip_level(0)
+                        .base_array_layer(0)
+                        .layer_count(1),
+                )
+                .image_extent(vk::Extent3D { width, height, depth: 1 });
+            dev.cmd_copy_image_to_buffer(
+                cmd,
+                fin_img,
+                vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                readback,
+                &[region],
+            );
+            dev.end_command_buffer(cmd)?;
+        }
+
+        let fence = unsafe { dev.create_fence(&vk::FenceCreateInfo::default(), None)? };
+        sc.fence = fence;
+        let cmds = [cmd];
+        let submit = [vk::SubmitInfo::default().command_buffers(&cmds)];
+        unsafe { dev.queue_submit(self.queue, &submit, fence)? };
+        self.wait_fence(fence)?;
+
+        let rgba = unsafe {
+            let ptr = dev.map_memory(rb_mem, 0, size, vk::MemoryMapFlags::empty())? as *const u8;
+            let out = std::slice::from_raw_parts(ptr, size as usize).to_vec();
+            dev.unmap_memory(rb_mem);
+            out
+        };
+        Ok(Frame { width, height, rgba })
+    }
+
+    /// Small helper for the FBO path: a host-visible, host-coherent buffer of `usage` filled with
+    /// `bytes` (quad vertices / indices). Returns the (buffer, memory) for the caller to register into
+    /// its RAII scratch. Frees its own partials on any error so nothing leaks on the shared device.
+    fn make_host_buffer(
+        &self,
+        bytes: &[u8],
+        usage: vk::BufferUsageFlags,
+    ) -> R<(vk::Buffer, vk::DeviceMemory)> {
+        let dev = &self.device;
+        let buf = unsafe {
+            dev.create_buffer(
+                &vk::BufferCreateInfo::default()
+                    .size(bytes.len() as u64)
+                    .usage(usage)
+                    .sharing_mode(vk::SharingMode::EXCLUSIVE),
+                None,
+            )?
+        };
+        let req = unsafe { dev.get_buffer_memory_requirements(buf) };
+        let mem = match self.find_mem(
+            req.memory_type_bits,
+            vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
+        ) {
+            Ok(t) => unsafe {
+                dev.allocate_memory(
+                    &vk::MemoryAllocateInfo::default()
+                        .allocation_size(req.size)
+                        .memory_type_index(t),
+                    None,
+                )
+            },
+            Err(e) => {
+                unsafe { dev.destroy_buffer(buf, None) };
+                return Err(e);
+            }
+        };
+        let mem = match mem {
+            Ok(m) => m,
+            Err(e) => {
+                unsafe { dev.destroy_buffer(buf, None) };
+                return Err(e.into());
+            }
+        };
+        unsafe {
+            if let Err(e) = dev.bind_buffer_memory(buf, mem, 0) {
+                dev.destroy_buffer(buf, None);
+                dev.free_memory(mem, None);
+                return Err(e.into());
+            }
+            let ptr = match dev.map_memory(mem, 0, bytes.len() as u64, vk::MemoryMapFlags::empty()) {
+                Ok(p) => p as *mut u8,
+                Err(e) => {
+                    dev.destroy_buffer(buf, None);
+                    dev.free_memory(mem, None);
+                    return Err(e.into());
+                }
+            };
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(), ptr, bytes.len());
+            dev.unmap_memory(mem);
+        }
+        Ok((buf, mem))
+    }
+
     /// Replay a **forwarded** guest draw ([`ForwardedDraw`]) on the physical GPU: compile the
     /// forwarded SPIR-V with the real driver, build the pipeline, clear to `bg`, draw, and read
     /// the `R8G8B8A8` result back. This is the host half of the Phase-1 own-ICD 3D path — the
@@ -5543,6 +6353,78 @@ mod tests {
             "render_triangle_msaa_on_gpu: OK (ss bg/bright/blend={ss_bg}/{ss_bright}/{ss_blend}, \
              ms={ms_bg}/{ms_bright}/{ms_blend}; AA edge gain={})",
             ms_blend as i64 - ss_blend as i64
+        );
+    }
+
+    /// Item 9 (GLES3) — the render-to-texture / FBO datapath. A GLES3 app renders to an off-screen
+    /// framebuffer object, then samples that result as a texture in a later pass. Prove the A5000 does
+    /// exactly that through our executor: pass 1 draws the built-in RGB triangle into an offscreen
+    /// SAMPLED image; pass 2 samples that GPU-rendered image (it never leaves VRAM — a render pass
+    /// finalLayout + subpass dependency hands it to the fragment shader) onto a fullscreen quad. The
+    /// composite must reproduce the triangle's three vertex colours over the pass-1 background, and must
+    /// NOT be the pass-2 clear colour (which would mean the sample read nothing). This is the host half
+    /// of framebuffer-object support — the roadmap's "architecturally deep" item-9 piece.
+    #[test]
+    #[ignore = "needs a Vulkan GPU"]
+    fn render_to_sampled_texture_on_gpu() {
+        let gpu = match HostGpu::open() {
+            Ok(g) => g,
+            Err(e) => {
+                eprintln!("skipping: no GPU ({e})");
+                return;
+            }
+        };
+        // Pass-2 sampling shaders (compiled here via naga; the executor takes SPIR-V, as on the wire).
+        let vs = compile_wgsl(
+            "struct VOut { @builtin(position) pos: vec4<f32>, @location(0) uv: vec2<f32> };\n\
+             @vertex fn main(@location(0) p: vec2<f32>, @location(1) uv: vec2<f32>) -> VOut {\n\
+               return VOut(vec4<f32>(p, 0.0, 1.0), uv);\n}",
+            naga::ShaderStage::Vertex,
+        );
+        let fs = compile_wgsl(
+            "@group(0) @binding(0) var tex: texture_2d<f32>;\n\
+             @group(0) @binding(1) var samp: sampler;\n\
+             @fragment fn main(@location(0) uv: vec2<f32>) -> @location(0) vec4<f32> {\n\
+               return textureSample(tex, samp, uv);\n}",
+            naga::ShaderStage::Fragment,
+        );
+        let (w, h) = (128u32, 128u32);
+        let bg1 = [0.05f32, 0.05, 0.05, 1.0]; // pass-1 (offscreen) clear — dark
+        let bg2 = [1.0f32, 0.0, 1.0, 1.0]; // pass-2 clear — magenta sentinel (must NOT dominate)
+        let frame = gpu
+            .render_to_sampled_texture(w, h, bg1, bg2, &vs, &fs, false)
+            .expect("render-to-texture then sample on the A5000");
+        assert_eq!(frame.rgba.len(), (w * h * 4) as usize);
+
+        // Classify: the triangle's three vertex colours (red/green/blue-dominant), the dark pass-1
+        // background, or the magenta pass-2 sentinel (high R AND high B, low G).
+        let (mut red, mut green, mut blue, mut dark, mut magenta) = (0u32, 0u32, 0u32, 0u32, 0u32);
+        for p in frame.rgba.chunks_exact(4) {
+            let (r, g, b) = (p[0], p[1], p[2]);
+            if r > 150 && b > 150 && g < 80 {
+                magenta += 1;
+            } else if r > 120 && g < 120 && b < 120 {
+                red += 1;
+            } else if g > 120 && r < 120 && b < 120 {
+                green += 1;
+            } else if b > 120 && r < 120 && g < 120 {
+                blue += 1;
+            } else if r < 40 && g < 40 && b < 40 {
+                dark += 1;
+            }
+        }
+        // The offscreen triangle must have been sampled through: all three vertex colours appear...
+        assert!(red > 30, "sampled FBO must show the red vertex ({red} px)");
+        assert!(green > 30, "sampled FBO must show the green vertex ({green} px)");
+        assert!(blue > 30, "sampled FBO must show the blue vertex ({blue} px)");
+        // ...over the dark pass-1 background (the quad samples the whole offscreen image)...
+        assert!(dark > 500, "sampled FBO must carry the pass-1 dark background ({dark} px)");
+        // ...and the pass-2 magenta clear must be fully overdrawn by the fullscreen quad (a stray
+        // magenta pixel would mean the quad didn't cover / the sample failed).
+        assert!(magenta < 20, "pass-2 clear must be overdrawn by the sampled quad ({magenta} px)");
+        eprintln!(
+            "render_to_sampled_texture_on_gpu: OK (red={red}, green={green}, blue={blue}, \
+             dark_bg={dark}, leftover_magenta={magenta})"
         );
     }
 
