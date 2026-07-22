@@ -88,8 +88,9 @@ mod layout_asserts {
     const _: () = assert!(offset_of!(ForwardedCmdListTail, raster_flags) == 68);
     const _: () = assert!(offset_of!(ForwardedCmdListTail, ssbo_len) == 72);
     const _: () = assert!(offset_of!(ForwardedCmdListTail, ssbo_binding) == 76);
-    const _: () = assert!(size_of::<TextureDescWire>() == 16);
+    const _: () = assert!(size_of::<TextureDescWire>() == 20); // 0.16: + format
     const _: () = assert!(align_of::<TextureDescWire>() == 4);
+    const _: () = assert!(offset_of!(TextureDescWire, format) == 16);
     const _: () = assert!(size_of::<VertexAttrWire>() == 12);
     const _: () = assert!(align_of::<VertexAttrWire>() == 4);
     const _: () = assert!(size_of::<DrawCmdWire>() == 32);

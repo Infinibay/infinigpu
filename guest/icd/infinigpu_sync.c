@@ -323,6 +323,27 @@ infinigpu_vformat_size(uint32_t fmt)
    }
 }
 
+/* Map a guest texture's VkFormat → wire tex_format tag (ABI 0.16). Returns INFINIGPU_TEX_FORMAT_
+ * UNSUPPORTED for a format the wire can't carry yet, so the caller forwards a placeholder rather than
+ * mis-tagging the pixels. Mirrors infinigpu-replay's map_tex_format + the Rust tex_format module. */
+static uint32_t
+infinigpu_vkformat_to_tex_format(VkFormat f)
+{
+   switch (f) {
+   case VK_FORMAT_R8G8B8A8_UNORM:       return INFINIGPU_TEX_FORMAT_RGBA8_UNORM;
+   case VK_FORMAT_R8G8B8A8_SRGB:        return INFINIGPU_TEX_FORMAT_R8G8B8A8_SRGB;
+   case VK_FORMAT_R8_UNORM:             return INFINIGPU_TEX_FORMAT_R8_UNORM;
+   case VK_FORMAT_R8G8_UNORM:           return INFINIGPU_TEX_FORMAT_R8G8_UNORM;
+   case VK_FORMAT_R16_SFLOAT:           return INFINIGPU_TEX_FORMAT_R16_SFLOAT;
+   case VK_FORMAT_R16G16_SFLOAT:        return INFINIGPU_TEX_FORMAT_R16G16_SFLOAT;
+   case VK_FORMAT_R16G16B16A16_SFLOAT:  return INFINIGPU_TEX_FORMAT_R16G16B16A16_SFLOAT;
+   case VK_FORMAT_R32_SFLOAT:           return INFINIGPU_TEX_FORMAT_R32_SFLOAT;
+   case VK_FORMAT_R32G32_SFLOAT:        return INFINIGPU_TEX_FORMAT_R32G32_SFLOAT;
+   case VK_FORMAT_R32G32B32A32_SFLOAT:  return INFINIGPU_TEX_FORMAT_R32G32B32A32_SFLOAT;
+   default:                             return INFINIGPU_TEX_FORMAT_UNSUPPORTED;
+   }
+}
+
 /* Phase-2b/2c: forward a real mesh (bound vertex/index buffers + multi-draw) via the command-list
  * encoder. The bound pipeline captured a non-zero vertex stride, so the app reads a vertex buffer;
  * we GATHER every attribute (across all bindings zink split them into) into one interleaved buffer,
@@ -510,36 +531,48 @@ infinigpu_replay_cmdlist(struct infinigpu_device *dev, struct infinigpu_cmd_buff
          }
       }
       if (ok) {
-         /* Total pixel bytes: real w*h*4 for a 4-bpp mapped image, else 4 (a 1×1 placeholder). */
+         /* ABI 0.16: forward a texture in its OWN format (float / RG / single-channel unlock the GLES3
+          * sampled families), not only RGBA8. `fwd` iff the image is mapped, its VkFormat maps to a wire
+          * tex_format tag, and it is tightly packed for that format's bytes-per-pixel; else a 1×1 RGBA8
+          * white placeholder. `total` and the fill loop must agree on the per-texture size. */
          size_t total = 0;
          for (uint32_t i = 0; i < n; i++) {
             struct infinigpu_image *ti = sorted[i]->image->image;
-            bool fwd = ti->mem && ti->mem->map && ti->row_pitch == ti->vk.extent.width * 4u;
-            total += fwd ? (size_t)ti->vk.extent.width * ti->vk.extent.height * 4u : 4u;
+            uint32_t tag = infinigpu_vkformat_to_tex_format(ti->vk.format);
+            uint32_t bpp = vk_format_get_blocksize(ti->vk.format);
+            bool fwd = ti->mem && ti->mem->map && tag != INFINIGPU_TEX_FORMAT_UNSUPPORTED &&
+                       bpp != 0u && ti->row_pitch == ti->vk.extent.width * bpp;
+            total += fwd ? (size_t)ti->vk.extent.width * ti->vk.extent.height * bpp : 4u;
          }
          texpix = malloc(total ? total : 1);
          if (texpix) {
             size_t off = 0;
             for (uint32_t i = 0; i < n; i++) {
                struct infinigpu_image *ti = sorted[i]->image->image;
-               bool fwd = ti->mem && ti->mem->map && ti->row_pitch == ti->vk.extent.width * 4u;
+               uint32_t tag = infinigpu_vkformat_to_tex_format(ti->vk.format);
+               uint32_t bpp = vk_format_get_blocksize(ti->vk.format);
+               bool fwd = ti->mem && ti->mem->map && tag != INFINIGPU_TEX_FORMAT_UNSUPPORTED &&
+                          bpp != 0u && ti->row_pitch == ti->vk.extent.width * bpp;
                if (fwd) {
                   uint32_t tw = ti->vk.extent.width;
                   uint32_t th = ti->vk.extent.height;
-                  uint32_t bytes = tw * th * 4u;
+                  uint32_t bytes = tw * th * bpp;
                   memcpy(texpix + off, (const uint8_t *)ti->mem->map + ti->mem_offset, bytes);
                   off += bytes;
                   texs[i].width = tw;
                   texs[i].height = th;
                   texs[i].data_len = bytes;
+                  texs[i].format = tag;
                } else {
-                  /* 1×1 opaque-white placeholder — keeps this binding present in the host layout so a
-                   * non-4-bpp map degrades to a default rather than mis-binding a later texture. */
+                  /* 1×1 opaque-white RGBA8 placeholder — keeps this binding present in the host layout so
+                   * an unsupported/non-tightly-packed map degrades to a default rather than mis-binding a
+                   * later texture. */
                   texpix[off] = texpix[off + 1] = texpix[off + 2] = texpix[off + 3] = 255;
                   off += 4;
                   texs[i].width = 1;
                   texs[i].height = 1;
                   texs[i].data_len = 4;
+                  texs[i].format = INFINIGPU_TEX_FORMAT_RGBA8_UNORM;
                }
                texs[i].sampler_flags = 0;
                struct infinigpu_sampler *smp = sorted[i]->sampler;

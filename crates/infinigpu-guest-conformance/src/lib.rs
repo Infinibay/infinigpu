@@ -202,7 +202,7 @@ pub fn encode_forwarded_cmdlist(
         + fspirv.len() * 4
         + attrs.len() * 12
         + draws.len() * 32
-        + texs.len() * 16
+        + std::mem::size_of_val(texs) // TextureDescWire is 20 B since ABI 0.16 (was 16)
         + vertex_data.len()
         + index_data.len()
         + push_const.len()

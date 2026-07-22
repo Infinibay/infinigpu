@@ -81,7 +81,7 @@ fn c_cmdlist_encoder_decodes_through_the_host_decoder() {
     ];
 
     // Depth: TEST | WRITE | (LESS_OR_EQUAL << COMPARE_SHIFT) — exercises the Phase-2d bitfield too.
-    use infinigpu_abi::wire::{depth_compare, depth_flags, sampler_flags, TextureDescWire};
+    use infinigpu_abi::wire::{depth_compare, depth_flags, sampler_flags, tex_format, TextureDescWire};
     let df = depth_flags::pack(true, true, depth_compare::LESS_OR_EQUAL);
     // A 2×2 RGBA8 texture with nearest+clamp sampling (exercises the Phase-2c texdesc + pixel region).
     let texpix: Vec<u8> = vec![
@@ -92,6 +92,7 @@ fn c_cmdlist_encoder_decodes_through_the_host_decoder() {
         height: 2,
         data_len: texpix.len() as u32,
         sampler_flags: sampler_flags::LINEAR, // linear filtering, clamp addressing
+        format: tex_format::RGBA8_UNORM,
     }];
     // A UBO at binding 0 composing with the texture at image@1 / sampler@2 (tex_binding=1) — exercises
     // the Phase-2c UBO byte blob (after push-const, before texpix) + the binding-composition fields.
@@ -177,7 +178,7 @@ fn c_cmdlist_encoder_decodes_through_the_host_decoder() {
 /// byte, one texture would be dropped or its pixels scrambled.
 #[test]
 fn c_cmdlist_encoder_two_textures_decode() {
-    use infinigpu_abi::wire::{sampler_flags, vk_vformat, DrawCmdWire, TextureDescWire, VertexAttrWire};
+    use infinigpu_abi::wire::{sampler_flags, tex_format, vk_vformat, DrawCmdWire, TextureDescWire, VertexAttrWire};
 
     let vspirv: [u32; 2] = [SPIRV_MAGIC, 0x11];
     let fspirv: [u32; 2] = [SPIRV_MAGIC, 0x22];
@@ -191,8 +192,8 @@ fn c_cmdlist_encoder_two_textures_decode() {
     texpix.extend_from_slice(&t0);
     texpix.extend_from_slice(&t1);
     let texs = [
-        TextureDescWire { width: 1, height: 1, data_len: 4, sampler_flags: 0 },
-        TextureDescWire { width: 2, height: 1, data_len: 8, sampler_flags: sampler_flags::LINEAR },
+        TextureDescWire { width: 1, height: 1, data_len: 4, sampler_flags: 0, format: tex_format::RGBA8_UNORM },
+        TextureDescWire { width: 2, height: 1, data_len: 8, sampler_flags: sampler_flags::LINEAR, format: tex_format::RGBA8_UNORM },
     ];
     let payload = guest::encode_forwarded_cmdlist(
         64, 64, [0.0; 4], 0, &vspirv, &fspirv, c"m", c"m", 8, &attrs, &vertex_data, &[], false, 0, 0,

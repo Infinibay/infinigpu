@@ -48,6 +48,23 @@
 #define INFINIGPU_VFORMAT_R8G8B8A8_UNORM 4u
 #define INFINIGPU_VFORMAT_R32_UINT 5u
 
+/* Mirror of infinigpu_abi::wire::tex_format (ABI 0.16 — TextureDescWire.format). Sampled-texture pixel
+ * formats; 0 = RGBA8_UNORM (the pre-0.16 default, so a zero field is byte-compatible). data_len =
+ * width*height*bytes_per_pixel. Keep in sync with the Rust `tex_format` module + `map_tex_format`. */
+#define INFINIGPU_TEX_FORMAT_RGBA8_UNORM 0u
+#define INFINIGPU_TEX_FORMAT_R8_UNORM 1u
+#define INFINIGPU_TEX_FORMAT_R8G8_UNORM 2u
+#define INFINIGPU_TEX_FORMAT_R16_SFLOAT 3u
+#define INFINIGPU_TEX_FORMAT_R16G16_SFLOAT 4u
+#define INFINIGPU_TEX_FORMAT_R16G16B16A16_SFLOAT 5u
+#define INFINIGPU_TEX_FORMAT_R32_SFLOAT 6u
+#define INFINIGPU_TEX_FORMAT_R32G32_SFLOAT 7u
+#define INFINIGPU_TEX_FORMAT_R32G32B32A32_SFLOAT 8u
+#define INFINIGPU_TEX_FORMAT_R8G8B8A8_SRGB 9u
+/* Sentinel returned by infinigpu_vkformat_to_tex_format() for a format the wire can't represent yet
+ * (⇒ forward a placeholder rather than mis-tagging). Never sent on the wire. */
+#define INFINIGPU_TEX_FORMAT_UNSUPPORTED 0xffffffffu
+
 /* Mirror of infinigpu_abi::wire::sampler_flags (Phase-2c — TextureDescWire.sampler_flags). */
 #define INFINIGPU_SAMPLER_LINEAR 0x1u
 #define INFINIGPU_SAMPLER_REPEAT 0x2u

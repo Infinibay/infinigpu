@@ -705,17 +705,53 @@ pub struct ForwardedCmdListTail {
 }
 
 /// One sampled texture in a [`ForwardedCmdListTail`] (in the fixed-array region after the draws).
-/// Its `data_len == width*height*4` RGBA8 pixels live in the trailing pixel region, concatenated in
-/// texture order. 16 bytes, 4-aligned.
+/// Its `data_len == width*height*bytes_per_pixel([format])` pixels live in the trailing pixel region,
+/// concatenated in texture order. 20 bytes, 4-aligned.
 #[derive(Debug, Clone, Copy, FromBytes, IntoBytes, Immutable, KnownLayout)]
 #[repr(C)]
 pub struct TextureDescWire {
     pub width: u32,
     pub height: u32,
-    /// RGBA8 byte length (`width*height*4`); the host validates the product.
+    /// Pixel byte length (`width*height*bytes_per_pixel(format)`); the host validates the product.
     pub data_len: u32,
     /// [`sampler_flags`].
     pub sampler_flags: u32,
+    /// Pixel format ([`tex_format`], ABI 0.16). `0` = `RGBA8_UNORM`, the pre-0.16 default — a zero
+    /// field reproduces the historical RGBA8-only path, so an older guest that never set it stays
+    /// byte-compatible. Non-zero unlocks the GLES3 sampled-texture families (`ARB_texture_float`,
+    /// `ARB_texture_rg`, `EXT_texture_integer`, …): float / RG / single-channel formats the host now
+    /// backs (it uploads + samples the image in this format instead of a hardcoded `R8G8B8A8_UNORM`).
+    /// The host maps an unknown tag fail-closed (rejects the submit) rather than mis-sizing the copy.
+    pub format: u32,
+}
+
+/// Sampled-texture pixel formats on the wire ([`TextureDescWire::format`], ABI 0.16). Our own small
+/// enum, NOT fourcc / `VkFormat`. `RGBA8_UNORM` is `0` so a zero field ⇒ the historical RGBA8 path.
+/// `data_len == width * height * bytes_per_pixel(tag)`.
+pub mod tex_format {
+    pub const RGBA8_UNORM: u32 = 0;
+    pub const R8_UNORM: u32 = 1;
+    pub const R8G8_UNORM: u32 = 2;
+    pub const R16_SFLOAT: u32 = 3;
+    pub const R16G16_SFLOAT: u32 = 4;
+    pub const R16G16B16A16_SFLOAT: u32 = 5;
+    pub const R32_SFLOAT: u32 = 6;
+    pub const R32G32_SFLOAT: u32 = 7;
+    pub const R32G32B32A32_SFLOAT: u32 = 8;
+    pub const R8G8B8A8_SRGB: u32 = 9;
+
+    /// Bytes per pixel for a `tex_format` tag; `0` ⇒ **unknown** (callers fail-closed on it rather than
+    /// mis-sizing the pixel copy). Keep in sync with the host's `map_tex_format` in infinigpu-replay.
+    pub const fn bytes_per_pixel(tag: u32) -> u32 {
+        match tag {
+            RGBA8_UNORM | R8G8B8A8_SRGB | R32_SFLOAT | R16G16_SFLOAT => 4,
+            R8_UNORM => 1,
+            R8G8_UNORM | R16_SFLOAT => 2,
+            R16G16B16A16_SFLOAT | R32G32_SFLOAT => 8,
+            R32G32B32A32_SFLOAT => 16,
+            _ => 0,
+        }
+    }
 }
 
 /// Sampler configuration bits ([`TextureDescWire::sampler_flags`]).

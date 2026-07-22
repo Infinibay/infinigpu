@@ -247,15 +247,41 @@ pub struct SamplerCfg {
     pub border: u8,
 }
 
-/// A sampled texture forwarded from the guest: tightly-packed `R8G8B8A8_UNORM` pixels + a sampler
-/// config. The host uploads the pixels to a device-local image, transitions it to shader-read, and
-/// binds it (plus a sampler) through a descriptor set for the fragment shader to `textureSample`.
+/// A sampled texture forwarded from the guest: tightly-packed pixels (`width*height*format_bpp(format)`
+/// bytes) + a pixel `format` + a sampler config. The host uploads the pixels to a device-local image in
+/// that `format`, transitions it to shader-read, and binds it (plus a sampler) through a descriptor set
+/// for the fragment shader to `textureSample`. ABI 0.16 lifted this from RGBA8-only to the GLES3 sampled
+/// families (float / RG / single-channel); `format == R8G8B8A8_UNORM` reproduces the historical path.
 pub struct Texture<'a> {
     pub width: u32,
     pub height: u32,
-    /// `width*height*4` RGBA8 bytes.
+    /// Tightly-packed pixels, `width*height*format_bpp(format)` bytes.
     pub rgba: &'a [u8],
+    /// The pixel format of `rgba` (the image is created + viewed in this format). Use
+    /// [`vk::Format::R8G8B8A8_UNORM`] for the classic RGBA8 texture.
+    pub format: vk::Format,
     pub sampler: SamplerCfg,
+}
+
+/// Map a wire [`infinigpu_abi::wire::tex_format`] tag → `VkFormat` for a sampled texture (ABI 0.16).
+/// The host owns the ash types, so the device crate calls this instead of naming `vk::Format`. Unknown
+/// tags fall back to `R8G8B8A8_UNORM` (the device decoder already fail-closed on an unknown tag via its
+/// bytes-per-pixel==0 check, so this fallback is only ever reached for the historical `0` = RGBA8).
+/// Keep in sync with `tex_format::bytes_per_pixel` and [`format_bpp`].
+pub fn map_tex_format(tag: u32) -> vk::Format {
+    use infinigpu_abi::wire::tex_format as T;
+    match tag {
+        T::R8_UNORM => vk::Format::R8_UNORM,
+        T::R8G8_UNORM => vk::Format::R8G8_UNORM,
+        T::R16_SFLOAT => vk::Format::R16_SFLOAT,
+        T::R16G16_SFLOAT => vk::Format::R16G16_SFLOAT,
+        T::R16G16B16A16_SFLOAT => vk::Format::R16G16B16A16_SFLOAT,
+        T::R32_SFLOAT => vk::Format::R32_SFLOAT,
+        T::R32G32_SFLOAT => vk::Format::R32G32_SFLOAT,
+        T::R32G32B32A32_SFLOAT => vk::Format::R32G32B32A32_SFLOAT,
+        T::R8G8B8A8_SRGB => vk::Format::R8G8B8A8_SRGB,
+        _ => vk::Format::R8G8B8A8_UNORM,
+    }
 }
 
 /// Wire `vk_topology` u32 → `VkPrimitiveTopology`. Unknown values fall back to a triangle list
@@ -1245,6 +1271,9 @@ fn tex_key(t: &Texture) -> u64 {
     h ^= (t.sampler.repeat as u64) << 3;
     h ^= (t.sampler.clamp_to_border as u64) << 4;
     h ^= (t.sampler.border as u64) << 5;
+    // Fold the pixel format (ABI 0.16): same bytes reinterpreted in a different format are a distinct
+    // texture, so they must not collide in the resident-texture cache.
+    h ^= (t.format.as_raw() as u64) << 20;
     h
 }
 
@@ -4308,10 +4337,13 @@ impl HostGpu {
         };
         for (i, tex) in textures.iter().enumerate() {
             let (w, h) = (tex.width, tex.height);
-            let expected = (w as usize).checked_mul(h as usize).and_then(|p| p.checked_mul(4));
+            // ABI 0.16: texel size follows tex.format (RGBA8 ⇒ 4) — the cached resource path mirrors the
+            // per-frame upload's size check.
+            let bpp = format_bpp(tex.format) as usize;
+            let expected = (w as usize).checked_mul(h as usize).and_then(|p| p.checked_mul(bpp));
             if w == 0 || h == 0 || w > 16384 || h > 16384 || expected != Some(tex.rgba.len()) {
                 free_pending(&pending);
-                return Err(format!("bad texture {w}x{h} ({} bytes)", tex.rgba.len()).into());
+                return Err(format!("bad texture {w}x{h} fmt {:?} ({} bytes)", tex.format, tex.rgba.len()).into());
             }
             let binding = tex_base + 2 * i as u32;
             let key = tex_key(tex);
@@ -4429,11 +4461,12 @@ impl HostGpu {
                 std::ptr::copy_nonoverlapping(tex.rgba.as_ptr(), ptr as *mut u8, tex.rgba.len());
                 dev.unmap_memory(staging_mem);
 
-                // Device-local sampled image (populated later by the shared upload submit).
+                // Device-local sampled image (populated later by the shared upload submit); ABI 0.16:
+                // in the texture's own format, not fixed RGBA8.
                 image = dev.create_image(
                     &vk::ImageCreateInfo::default()
                         .image_type(vk::ImageType::TYPE_2D)
-                        .format(vk::Format::R8G8B8A8_UNORM)
+                        .format(tex.format)
                         .extent(vk::Extent3D { width: w, height: h, depth: 1 })
                         .mip_levels(1)
                         .array_layers(1)
@@ -4455,7 +4488,7 @@ impl HostGpu {
                     &vk::ImageViewCreateInfo::default()
                         .image(image)
                         .view_type(vk::ImageViewType::TYPE_2D)
-                        .format(vk::Format::R8G8B8A8_UNORM)
+                        .format(tex.format)
                         .subresource_range(color_range()),
                     None,
                 )?;
@@ -4702,9 +4735,13 @@ impl HostGpu {
     ) -> R<TextureGpu> {
         let dev = &self.device;
         let (w, h) = (tex.width, tex.height);
-        let expected = (w as usize).checked_mul(h as usize).and_then(|p| p.checked_mul(4));
+        // ABI 0.16: the texel size follows tex.format (RGBA8 ⇒ 4). Fail-closed on an unknown format
+        // (format_bpp returns 4 for unknown, but the device decoder already rejected an unknown wire tag,
+        // so a bad format here would only be a caller bug — the size check still guards it).
+        let bpp = format_bpp(tex.format) as usize;
+        let expected = (w as usize).checked_mul(h as usize).and_then(|p| p.checked_mul(bpp));
         if w == 0 || h == 0 || w > 16384 || h > 16384 || expected != Some(tex.rgba.len()) {
-            return Err(format!("bad texture {w}x{h} ({} bytes)", tex.rgba.len()).into());
+            return Err(format!("bad texture {w}x{h} fmt {:?} ({} bytes)", tex.format, tex.rgba.len()).into());
         }
         // Track partial allocations so any early return frees exactly what was built (no leak on the
         // long-lived shared device). The pool/set are the caller's (build_frame_descriptors) — not ours.
@@ -4739,11 +4776,11 @@ impl HostGpu {
                 std::ptr::copy_nonoverlapping(tex.rgba.as_ptr(), ptr as *mut u8, tex.rgba.len());
                 dev.unmap_memory(staging_mem);
 
-                // Device-local sampled image.
+                // Device-local sampled image (ABI 0.16: in the texture's own format, not fixed RGBA8).
                 image = dev.create_image(
                     &vk::ImageCreateInfo::default()
                         .image_type(vk::ImageType::TYPE_2D)
-                        .format(vk::Format::R8G8B8A8_UNORM)
+                        .format(tex.format)
                         .extent(vk::Extent3D { width: w, height: h, depth: 1 })
                         .mip_levels(1)
                         .array_layers(1)
@@ -4765,7 +4802,7 @@ impl HostGpu {
                     &vk::ImageViewCreateInfo::default()
                         .image(image)
                         .view_type(vk::ImageViewType::TYPE_2D)
-                        .format(vk::Format::R8G8B8A8_UNORM)
+                        .format(tex.format)
                         .subresource_range(color_range()),
                     None,
                 )?;
@@ -6428,6 +6465,111 @@ mod tests {
         );
     }
 
+    /// Item 9 (GLES3), non-RGBA8 sampled textures (`ARB_texture_rg` / `ARB_texture_float` /
+    /// `EXT_texture_integer` family, ABI 0.16). The host texture-upload path used to hardcode
+    /// `R8G8B8A8_UNORM`; now [`Texture::format`] drives the uploaded image + view format so a forwarded
+    /// draw can sample a float / RG / single-channel texture. Prove it end-to-end on the A5000 with an
+    /// **`R8G8_UNORM`** (2 bytes/pixel) texture: a 2×2 RG image sampled onto a fullscreen quad must land
+    /// each texel's (R,G) in its screen quadrant, with B forced 0 (RG has no blue channel). This is the
+    /// SAME `upload_texture_into` the guest→host wire feeds, so it validates the wire `format` path's
+    /// host half without a VM.
+    #[test]
+    #[ignore = "needs a Vulkan GPU"]
+    fn forwarded_samples_non_rgba8_texture_on_gpu() {
+        let gpu = match HostGpu::open() {
+            Ok(g) => g,
+            Err(e) => {
+                eprintln!("skipping: no GPU ({e})");
+                return;
+            }
+        };
+        let vs = compile_wgsl(
+            "struct VOut { @builtin(position) pos: vec4<f32>, @location(0) uv: vec2<f32> };\n\
+             @vertex fn main(@location(0) p: vec2<f32>, @location(1) uv: vec2<f32>) -> VOut {\n\
+               return VOut(vec4<f32>(p, 0.0, 1.0), uv);\n}",
+            naga::ShaderStage::Vertex,
+        );
+        let fs = compile_wgsl(
+            "@group(0) @binding(0) var tex: texture_2d<f32>;\n\
+             @group(0) @binding(1) var samp: sampler;\n\
+             @fragment fn main(@location(0) uv: vec2<f32>) -> @location(0) vec4<f32> {\n\
+               return textureSample(tex, samp, uv);\n}",
+            naga::ShaderStage::Fragment,
+        );
+        use infinigpu_abi::wire::vk_vformat as V;
+        let attrs = [
+            VertexAttr { location: 0, format: V::R32G32_SFLOAT, offset: 0 },
+            VertexAttr { location: 1, format: V::R32G32_SFLOAT, offset: 8 },
+        ];
+        let quad: [[f32; 4]; 4] = [
+            [-1.0, -1.0, 0.0, 0.0],
+            [1.0, -1.0, 1.0, 0.0],
+            [1.0, 1.0, 1.0, 1.0],
+            [-1.0, 1.0, 0.0, 1.0],
+        ];
+        let verts: Vec<u8> = quad.iter().flat_map(|v| v.iter().flat_map(|f| f.to_le_bytes())).collect();
+        let indices: [u16; 6] = [0, 1, 2, 0, 2, 3];
+        let index_data: Vec<u8> = indices.iter().flat_map(|i| i.to_le_bytes()).collect();
+        // 2×2 R8G8 (2 bpp, 8 bytes total): four distinct (R,G) texels.
+        let tex_px: [u8; 8] = [
+            255, 0, /* row0: (255,0)   */ 0, 255, /* (0,255)   */
+            255, 255, /* row1: (255,255) */ 0, 0, /* (0,0)     */
+        ];
+        let draws = [DrawCmd { count: 6, instance_count: 1, first: 0, vertex_offset: 0, viewport: [0.0; 4] }];
+        let draw = ForwardedDraw {
+            vertex_spirv: &vs,
+            vertex_entry: c"main",
+            fragment_spirv: &fs,
+            fragment_entry: c"main",
+            vertex_count: 0,
+            topology: 0,
+            geometry: Some(Geometry {
+                vertex_data: &verts,
+                vertex_stride: 16,
+                attrs: &attrs,
+                index_data: &index_data,
+                index_u32: false,
+                draws: &draws,
+                depth: None,
+                push_constants: &[],
+                textures: &[Texture {
+                    width: 2,
+                    height: 2,
+                    rgba: &tex_px,
+                    format: vk::Format::R8G8_UNORM,
+                    sampler: SamplerCfg { linear: false, repeat: false, ..Default::default() },
+                }],
+                tex_binding: 0,
+                uniforms: vec![],
+                storage: None,
+                raster_flags: 0,
+            }),
+        };
+        let (w, h) = (128u32, 128u32);
+        let bg = [0.0, 0.0, 0.0, 1.0];
+        let frame = gpu.render_forwarded(w, h, bg, &draw).expect("RG8 textured render");
+
+        // Each texel maps to a screen quadrant under nearest sampling; RG8 has no blue, so B==0 always.
+        // Count pixels for the two saturated texels: (255,0)→red-only and (0,255)→green-only.
+        let (mut red_only, mut green_only, mut any_blue) = (0u32, 0u32, 0u32);
+        for px in frame.rgba.chunks_exact(4) {
+            if px[2] > 20 {
+                any_blue += 1; // an RG8 sample must never produce blue
+            }
+            if px[0] > 200 && px[1] < 60 {
+                red_only += 1;
+            } else if px[1] > 200 && px[0] < 60 {
+                green_only += 1;
+            }
+        }
+        assert_eq!(any_blue, 0, "R8G8 texture must yield zero blue ({any_blue} px had blue)");
+        assert!(red_only > 500, "the (255,0) RG8 texel must fill a quadrant ({red_only} px)");
+        assert!(green_only > 500, "the (0,255) RG8 texel must fill a quadrant ({green_only} px)");
+        eprintln!(
+            "forwarded_samples_non_rgba8_texture_on_gpu: OK (red_only={red_only}, green_only={green_only}, blue=0)"
+        );
+    }
+
     // Phase-1 host half: the FORWARDED-SPIR-V path must produce the same GPU render as the
     // fixed embedded path. Drives `render_forwarded` with the built-in triangle blob (i.e. the
     // SPIR-V arrives as a parameter, not a hardcoded const) and asserts it (a) draws a real
@@ -7119,6 +7261,7 @@ fn main(@location(0) c: vec3<f32>) -> @location(0) vec4<f32> {
                     width: 2,
                     height: 2,
                     rgba: &tex_px,
+                    format: vk::Format::R8G8B8A8_UNORM,
                     sampler: SamplerCfg { linear: false, repeat: false, ..Default::default() },
                 }],
                 tex_binding: 0,
@@ -7232,6 +7375,7 @@ fn main(@location(0) c: vec3<f32>) -> @location(0) vec4<f32> {
                 width: 2,
                 height: 2,
                 rgba: px,
+                format: vk::Format::R8G8B8A8_UNORM,
                 sampler: SamplerCfg { linear: false, repeat: false, ..Default::default() },
             }];
             let draw = ForwardedDraw {
@@ -7630,6 +7774,7 @@ fn main(@location(0) c: vec3<f32>) -> @location(0) vec4<f32> {
                         width: 2,
                         height: 2,
                         rgba: &tex_px,
+                        format: vk::Format::R8G8B8A8_UNORM,
                         sampler: SamplerCfg { linear: false, repeat: false, ..Default::default() },
                     }],
                     tex_binding: 1, // image@1, sampler@2 — composes with the UBO@0
@@ -8050,7 +8195,7 @@ fn main(@location(0) c: vec3<f32>) -> @location(0) vec4<f32> {
                     draws: &draws,
                     depth: None,
                     push_constants: &[],
-                    textures: &[Texture { width: 1, height: 1, rgba: &red_px, sampler: cfg }],
+                    textures: &[Texture { width: 1, height: 1, rgba: &red_px, format: vk::Format::R8G8B8A8_UNORM, sampler: cfg }],
                     tex_binding: 0,
                     uniforms: vec![],
                     storage: None,
@@ -8141,8 +8286,8 @@ fn main(@location(0) c: vec3<f32>) -> @location(0) vec4<f32> {
         let bg = [0.0, 0.0, 0.0, 1.0];
         let nearest = SamplerCfg { linear: false, repeat: false, ..Default::default() };
         let textures = [
-            Texture { width: 1, height: 1, rgba: &red, sampler: nearest },
-            Texture { width: 1, height: 1, rgba: &blue, sampler: nearest },
+            Texture { width: 1, height: 1, rgba: &red, format: vk::Format::R8G8B8A8_UNORM, sampler: nearest },
+            Texture { width: 1, height: 1, rgba: &blue, format: vk::Format::R8G8B8A8_UNORM, sampler: nearest },
         ];
         let draw = ForwardedDraw {
             vertex_spirv: &vs,

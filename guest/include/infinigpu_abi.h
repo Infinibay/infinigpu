@@ -534,13 +534,13 @@ struct ForwardedCmdListTail {
    * The block is `ubo_count` back-to-back records, each `[binding: u32][len: u32][len bytes]`; the
    * host uploads each record's bytes into a `UNIFORM_BUFFER` bound at descriptor set 0 binding
    * `binding` (VERTEX|FRAGMENT). This lets a draw carry SEVERAL uniform blocks at distinct bindings
-   * (e.g. an MVP matrix at binding 0 read by the VS + a material/colour block at binding 4 read by the
-   * FS) — zink's fixed-function path binds >=2, and dropping any collapses gl_Position. (ABI <=0.13
-   * carried a single raw UBO here + its binding in the field now named `ubo_count`.)
+   * (e.g. an MVP matrix at binding 0 read by the VS + a material/colour block at binding 4 read by
+   * the FS) — zink's fixed-function path binds ≥2, and dropping any collapses `gl_Position`.
+   * (ABI ≤0.13 carried a single raw UBO here + its binding in the field now named `ubo_count`.)
    */
   uint32_t ubo_len;
   /**
-   * Number of UBO records packed in the UBO block (ABI 0.14; the field was `ubo_binding` in <=0.13,
+   * Number of UBO records packed in the UBO block (ABI 0.14; the field was `ubo_binding` in ≤0.13,
    * which carried the single UBO's binding — each record now carries its own). `0` ⇒ no UBOs. Each
    * record's binding must not collide with the SSBO (`ssbo_binding`) nor the texture range
    * `[tex_binding .. tex_binding + 2*tex_count)`.
@@ -557,7 +557,11 @@ struct ForwardedCmdListTail {
    * Static fixed-function rasterization + blend state (ABI 0.12) as a [`raster_flags`] bitfield:
    * `(cull << CULL_SHIFT) | FRONT_FACE_CW? | BLEND?`. `0` ⇒ cull NONE / front-face CCW / blend off
    * — the exact state `build_pipeline` hardcoded before 0.12, so a pre-0.12 guest (this field
-   * zero) renders identically. The host reads it as an opaque bitfield (no trailing bytes) and maps
+   * zero) renders identically. Since ABI 0.15, when `BLEND` is set the guest may ALSO pack the full
+   * colour-blend equation into the previously-reserved bits 4–30 (`BLEND_CUSTOM` + six
+   * VkBlendFactor/VkBlendOp sub-fields); a host that predates that still reads only `BLEND` and
+   * applies its src-alpha-over default, so the tail size is unchanged and the field stays
+   * backward-compatible. The host reads it as an opaque bitfield (no trailing bytes) and maps
    * unknown bits to safe defaults; nothing here needs bounds-checking.
    */
   uint32_t raster_flags;
@@ -641,18 +645,27 @@ struct DrawCmdWire {
 
 /**
  * One sampled texture in a [`ForwardedCmdListTail`] (in the fixed-array region after the draws).
- * Its `data_len == width*height*4` RGBA8 pixels live in the trailing pixel region, concatenated in
- * texture order. 16 bytes, 4-aligned.
+ * Its `data_len == width*height*bytes_per_pixel([format])` pixels live in the trailing pixel region,
+ * concatenated in texture order. 20 bytes, 4-aligned.
  */
 struct TextureDescWire {
   uint32_t width;
   uint32_t height;
   /**
-   * RGBA8 byte length (`width*height*4`); the host validates the product.
+   * Pixel byte length (`width*height*bytes_per_pixel(format)`); the host validates the product.
    */
   uint32_t data_len;
   /**
    * [`sampler_flags`].
    */
   uint32_t sampler_flags;
+  /**
+   * Pixel format ([`tex_format`], ABI 0.16). `0` = `RGBA8_UNORM`, the pre-0.16 default — a zero
+   * field reproduces the historical RGBA8-only path, so an older guest that never set it stays
+   * byte-compatible. Non-zero unlocks the GLES3 sampled-texture families (`ARB_texture_float`,
+   * `ARB_texture_rg`, `EXT_texture_integer`, …): float / RG / single-channel formats the host now
+   * backs (it uploads + samples the image in this format instead of a hardcoded `R8G8B8A8_UNORM`).
+   * The host maps an unknown tag fail-closed (rejects the submit) rather than mis-sizing the copy.
+   */
+  uint32_t format;
 };

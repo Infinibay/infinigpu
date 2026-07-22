@@ -22,7 +22,7 @@ _Static_assert(offsetof(struct VulkanWorkload, scanout_addr) == 32, "scanout_add
 _Static_assert(sizeof(struct ForwardedCmdListTail) == 80, "ForwardedCmdListTail is 80 bytes");
 _Static_assert(sizeof(struct VertexAttrWire) == 12, "VertexAttrWire is 12 bytes");
 _Static_assert(sizeof(struct DrawCmdWire) == 32, "DrawCmdWire is 32 bytes");
-_Static_assert(sizeof(struct TextureDescWire) == 16, "TextureDescWire is 16 bytes");
+_Static_assert(sizeof(struct TextureDescWire) == 20, "TextureDescWire is 20 bytes"); /* 0.16: + format */
 
 size_t infinigpu_encode_forwarded(uint8_t *out, size_t cap,
                                   uint32_t width, uint32_t height,

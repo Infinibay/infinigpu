@@ -337,7 +337,11 @@ pub struct OwnedGeometry {
 pub struct OwnedTexture {
     pub width: u32,
     pub height: u32,
+    /// Tightly-packed pixels; `width*height*bytes_per_pixel(format)` bytes (named `rgba` for history —
+    /// it is RGBA8 iff `format == tex_format::RGBA8_UNORM`, the ABI ≤0.15 default).
     pub rgba: Vec<u8>,
+    /// Wire pixel format tag ([`tex_format`], ABI 0.16); `0` = `RGBA8_UNORM`.
+    pub format: u32,
     pub linear: bool,
     pub repeat: bool,
     /// Clamp-to-border addressing (ABI 0.15); overrides `repeat`.
@@ -371,6 +375,9 @@ impl OwnedForwardedDraw {
                     width: t.width,
                     height: t.height,
                     rgba: &t.rgba,
+                    // ABI 0.16: map the wire tag → VkFormat host-side (infinigpu-replay owns the ash
+                    // types); an unknown tag maps to RGBA8 — but the decoder already fail-closed on it.
+                    format: infinigpu_replay::map_tex_format(t.format),
                     sampler: SamplerCfg {
                         linear: t.linear,
                         repeat: t.repeat,
@@ -510,7 +517,7 @@ const SPIRV_MAGIC: u32 = 0x0723_0203;
 /// off-VM conformance test can drive it with the guest encoder's bytes.
 pub fn decode_forwarded_cmdlist(payload: &[u8], max_bytes: usize) -> Option<OwnedForwardedDraw> {
     use infinigpu_abi::wire::{
-        DrawCmdWire, ForwardedCmdListTail, TextureDescWire, VertexAttrWire, VulkanWorkload,
+        tex_format, DrawCmdWire, ForwardedCmdListTail, TextureDescWire, VertexAttrWire, VulkanWorkload,
     };
     use zerocopy::FromBytes;
 
@@ -718,7 +725,13 @@ pub fn decode_forwarded_cmdlist(payload: &[u8], max_bytes: usize) -> Option<Owne
             if w == 0 || h == 0 {
                 return None;
             }
-            let expect = w.checked_mul(h)?.checked_mul(4)?;
+            // ABI 0.16: the texel size follows the wire `format` (RGBA8=4 when the field is 0). An
+            // unknown format tag has bpp 0 ⇒ fail-closed (a hostile/newer guest can't mis-size the copy).
+            let bpp = tex_format::bytes_per_pixel(td.format) as usize;
+            if bpp == 0 {
+                return None;
+            }
+            let expect = w.checked_mul(h)?.checked_mul(bpp)?;
             if data_len != expect || data_len > max_bytes || data_len > pix.len() {
                 return None;
             }
@@ -728,6 +741,7 @@ pub fn decode_forwarded_cmdlist(payload: &[u8], max_bytes: usize) -> Option<Owne
                 width: td.width,
                 height: td.height,
                 rgba: texpix_b.to_vec(),
+                format: td.format,
                 linear: td.sampler_flags & SF::LINEAR != 0,
                 repeat: td.sampler_flags & SF::REPEAT != 0,
                 clamp_to_border: td.sampler_flags & SF::CLAMP_TO_BORDER != 0,
@@ -3809,7 +3823,7 @@ mod tests {
             DrawCmdWire { count: 3, instance_count: 2, first: 0, vertex_offset: 1, vp_x: 8.0, vp_y: 9.0, vp_w: 10.0, vp_h: 11.0 },
         ];
         use infinigpu_abi::wire::{
-            cull_mode, depth_compare, depth_flags, raster_flags, sampler_flags, TextureDescWire,
+            cull_mode, depth_compare, depth_flags, raster_flags, sampler_flags, tex_format, TextureDescWire,
         };
         let df = depth_flags::pack(true, false, depth_compare::GREATER); // test on, write off
         // A 2×2 RGBA8 texture (4 distinct texels) with linear+repeat sampling.
@@ -3821,6 +3835,7 @@ mod tests {
             height: 2,
             data_len: texpix.len() as u32,
             sampler_flags: sampler_flags::LINEAR | sampler_flags::REPEAT,
+            format: tex_format::RGBA8_UNORM,
         }];
         // A 64-byte UBO at binding 0 composing with the texture at image@1 / sampler@2 (tex_binding=1).
         let ubo: Vec<u8> = (0u8..64).collect();
@@ -3917,7 +3932,7 @@ mod tests {
     /// texture order is preserved, off-hardware.
     #[test]
     fn forwarded_cmdlist_decodes_two_textures() {
-        use infinigpu_abi::wire::{sampler_flags, vk_vformat, DrawCmdWire, TextureDescWire, VertexAttrWire};
+        use infinigpu_abi::wire::{sampler_flags, tex_format, vk_vformat, DrawCmdWire, TextureDescWire, VertexAttrWire};
         const CAP: usize = 64 * 1024 * 1024;
         const MAGIC: u32 = 0x0723_0203;
         let vspirv: [u32; 2] = [MAGIC, 0x11];
@@ -3932,8 +3947,8 @@ mod tests {
         texpix.extend_from_slice(&t0);
         texpix.extend_from_slice(&t1);
         let texs = [
-            TextureDescWire { width: 1, height: 1, data_len: 4, sampler_flags: sampler_flags::LINEAR },
-            TextureDescWire { width: 2, height: 1, data_len: 8, sampler_flags: 0 },
+            TextureDescWire { width: 1, height: 1, data_len: 4, sampler_flags: sampler_flags::LINEAR, format: tex_format::RGBA8_UNORM },
+            TextureDescWire { width: 2, height: 1, data_len: 8, sampler_flags: 0, format: tex_format::RGBA8_UNORM },
         ];
         let payload = encode_forwarded_cmdlist(
             8, 8, [0.0; 4], 0, &vspirv, &fspirv, c"m", c"m", 8, &attrs, &vdata, &[], false, 0, 0, &[],

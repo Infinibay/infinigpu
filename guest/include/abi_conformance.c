@@ -65,7 +65,7 @@ _Static_assert(offsetof(struct ForwardedCmdListTail, draw_count) == 36, "Forward
 _Static_assert(offsetof(struct ForwardedCmdListTail, push_const_len) == 48, "ForwardedCmdListTail.push_const_len offset");
 _Static_assert(offsetof(struct ForwardedCmdListTail, tex_count) == 52, "ForwardedCmdListTail.tex_count offset");
 _Static_assert(offsetof(struct ForwardedCmdListTail, ubo_len) == 56, "ForwardedCmdListTail.ubo_len offset");
-_Static_assert(offsetof(struct ForwardedCmdListTail, ubo_binding) == 60, "ForwardedCmdListTail.ubo_binding offset");
+_Static_assert(offsetof(struct ForwardedCmdListTail, ubo_count) == 60, "ForwardedCmdListTail.ubo_count offset");
 _Static_assert(offsetof(struct ForwardedCmdListTail, tex_binding) == 64, "ForwardedCmdListTail.tex_binding offset");
 _Static_assert(offsetof(struct ForwardedCmdListTail, raster_flags) == 68, "ForwardedCmdListTail.raster_flags offset");
 _Static_assert(offsetof(struct ForwardedCmdListTail, ssbo_len) == 72, "ForwardedCmdListTail.ssbo_len offset");
@@ -73,8 +73,9 @@ _Static_assert(offsetof(struct ForwardedCmdListTail, ssbo_binding) == 76, "Forwa
 _Static_assert(sizeof(struct VertexAttrWire) == 12, "VertexAttrWire size");
 _Static_assert(sizeof(struct DrawCmdWire) == 32, "DrawCmdWire size");
 _Static_assert(offsetof(struct DrawCmdWire, vp_x) == 16, "DrawCmdWire.vp_x offset");
-_Static_assert(sizeof(struct TextureDescWire) == 16, "TextureDescWire size");
+_Static_assert(sizeof(struct TextureDescWire) == 20, "TextureDescWire size"); /* 0.16: + format */
 _Static_assert(offsetof(struct TextureDescWire, data_len) == 8, "TextureDescWire.data_len offset");
 _Static_assert(offsetof(struct TextureDescWire, sampler_flags) == 12, "TextureDescWire.sampler_flags offset");
+_Static_assert(offsetof(struct TextureDescWire, format) == 16, "TextureDescWire.format offset");
 
 int main(void) { return 0; }
