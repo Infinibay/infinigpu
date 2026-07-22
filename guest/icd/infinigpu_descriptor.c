@@ -16,6 +16,7 @@
  */
 
 #include "infinigpu_private.h"
+#include "infinigpu_forwarded.h" /* INFINIGPU_SAMPLER_BORDER_* presets */
 
 #include "vk_alloc.h"
 #include "vk_descriptor_update_template.h"
@@ -96,9 +97,30 @@ infinigpu_CreateSampler(VkDevice _device, const VkSamplerCreateInfo *pCreateInfo
    if (!s)
       return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
 
-   /* The wire carries only linear-vs-nearest + repeat-vs-clamp (see sampler_flags). */
+   /* The wire carries linear-vs-nearest + repeat/clamp-edge/clamp-border addressing (see sampler_flags).
+    * CLAMP_TO_BORDER (ABI 0.15) also carries a border-colour PRESET: map the app's VkBorderColor to one
+    * of the three standard FLOAT presets (transparent/opaque black, opaque white). A custom float/int
+    * border colour degrades to opaque-black — the safest neutral (never bleeds the edge texel). */
    s->linear = (pCreateInfo->magFilter == VK_FILTER_LINEAR);
    s->repeat = (pCreateInfo->addressModeU == VK_SAMPLER_ADDRESS_MODE_REPEAT);
+   s->clamp_to_border =
+      (pCreateInfo->addressModeU == VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER);
+   s->border = INFINIGPU_SAMPLER_BORDER_TRANSPARENT_BLACK;
+   if (s->clamp_to_border) {
+      switch (pCreateInfo->borderColor) {
+      case VK_BORDER_COLOR_FLOAT_OPAQUE_WHITE:
+      case VK_BORDER_COLOR_INT_OPAQUE_WHITE:
+         s->border = INFINIGPU_SAMPLER_BORDER_OPAQUE_WHITE;
+         break;
+      case VK_BORDER_COLOR_FLOAT_TRANSPARENT_BLACK:
+      case VK_BORDER_COLOR_INT_TRANSPARENT_BLACK:
+         s->border = INFINIGPU_SAMPLER_BORDER_TRANSPARENT_BLACK;
+         break;
+      default: /* FLOAT/INT_OPAQUE_BLACK and any custom-border-colour EXT value */
+         s->border = INFINIGPU_SAMPLER_BORDER_OPAQUE_BLACK;
+         break;
+      }
+   }
 
    *pSampler = infinigpu_sampler_to_handle(s);
    return VK_SUCCESS;

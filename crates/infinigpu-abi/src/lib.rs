@@ -159,6 +159,22 @@ mod tests {
     }
 
     #[test]
+    fn sampler_flags_border_preset_round_trips() {
+        use wire::sampler_flags as SF;
+        // ABI 0.15: CLAMP_TO_BORDER + a 2-bit border preset (bits 3–4) pack disjoint from LINEAR (bit 0)
+        // / REPEAT (bit 1). Filtering + border coexist; the preset decodes back exactly.
+        let f = SF::LINEAR | SF::CLAMP_TO_BORDER | (SF::BORDER_OPAQUE_WHITE << SF::BORDER_SHIFT);
+        assert_ne!(f & SF::LINEAR, 0, "linear disjoint from border bits");
+        assert_ne!(f & SF::CLAMP_TO_BORDER, 0, "clamp-to-border set");
+        assert_eq!(f & SF::REPEAT, 0, "repeat untouched");
+        assert_eq!(SF::border(f), SF::BORDER_OPAQUE_WHITE, "border preset decodes");
+        // Default (no border) reads transparent-black (0) and no clamp-to-border bit.
+        let plain = SF::LINEAR | SF::REPEAT;
+        assert_eq!(plain & SF::CLAMP_TO_BORDER, 0);
+        assert_eq!(SF::border(plain), SF::BORDER_TRANSPARENT_BLACK);
+    }
+
+    #[test]
     fn device_id_avoids_qxl_collision() {
         // ERRATA #6: 0x0100 is QXL under vendor 0x1B36; we must not use it.
         assert_ne!(PCI_DEVICE_ID, 0x0100);

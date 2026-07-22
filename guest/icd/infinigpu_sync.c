@@ -548,6 +548,12 @@ infinigpu_replay_cmdlist(struct infinigpu_device *dev, struct infinigpu_cmd_buff
                      texs[i].sampler_flags |= INFINIGPU_SAMPLER_LINEAR;
                   if (smp->repeat)
                      texs[i].sampler_flags |= INFINIGPU_SAMPLER_REPEAT;
+                  if (smp->clamp_to_border) {
+                     texs[i].sampler_flags |= INFINIGPU_SAMPLER_CLAMP_TO_BORDER;
+                     texs[i].sampler_flags |=
+                        (smp->border & INFINIGPU_SAMPLER_BORDER_MASK)
+                        << INFINIGPU_SAMPLER_BORDER_SHIFT;
+                  }
                }
             }
             texpix_len = (uint32_t)total;

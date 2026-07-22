@@ -51,6 +51,15 @@
 /* Mirror of infinigpu_abi::wire::sampler_flags (Phase-2c — TextureDescWire.sampler_flags). */
 #define INFINIGPU_SAMPLER_LINEAR 0x1u
 #define INFINIGPU_SAMPLER_REPEAT 0x2u
+/* Clamp-to-border addressing + 2-bit border-colour preset (ABI 0.15). CLAMP_TO_BORDER takes
+ * precedence over REPEAT; the preset (bits 3–4) is one of the three standard VkBorderColor FLOAT
+ * presets (no custom-border EXT). */
+#define INFINIGPU_SAMPLER_CLAMP_TO_BORDER 0x4u
+#define INFINIGPU_SAMPLER_BORDER_SHIFT 3u
+#define INFINIGPU_SAMPLER_BORDER_MASK 0x3u
+#define INFINIGPU_SAMPLER_BORDER_TRANSPARENT_BLACK 0u
+#define INFINIGPU_SAMPLER_BORDER_OPAQUE_BLACK 1u
+#define INFINIGPU_SAMPLER_BORDER_OPAQUE_WHITE 2u
 
 /* Mirror of infinigpu_abi::wire::raster_flags (Phase-2d-A5 — the ForwardedCmdListTail.raster_flags
  * bitfield: (cull << CULL_SHIFT) | FRONT_FACE_CW? | BLEND?). 0 = cull NONE / front-face CCW / blend
@@ -72,6 +81,9 @@
 #define INFINIGPU_BLEND_SRC_ALPHA_SHIFT 17u
 #define INFINIGPU_BLEND_DST_ALPHA_SHIFT 22u
 #define INFINIGPU_BLEND_ALPHA_OP_SHIFT 27u
+/* Disable depth clipping / clamp fragment depth to [near,far] (ABI 0.15) — the pipeline's
+ * depthClampEnable (bit 31, disjoint from the blend field). */
+#define INFINIGPU_RASTER_DEPTH_CLAMP (1u << 31)
 /* Mirror of infinigpu_abi::wire::cull_mode (the CULL sub-field values). */
 #define INFINIGPU_CULL_NONE 0u
 #define INFINIGPU_CULL_FRONT 1u

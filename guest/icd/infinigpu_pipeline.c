@@ -200,6 +200,17 @@ infinigpu_graphics_pipeline_init(struct infinigpu_device *dev,
       rf |= ((uint32_t)rs->cullMode & INFINIGPU_CULL_MASK) << INFINIGPU_CULL_SHIFT;
       if (rs->frontFace == VK_FRONT_FACE_CLOCKWISE)
          rf |= INFINIGPU_RASTER_FRONT_FACE_CW;
+      /* Depth clamp (ABI 0.15): the app either sets depthClampEnable, or chains a
+       * VkPipelineRasterizationDepthClipStateCreateInfoEXT that turns clipping OFF. Both mean the same
+       * to us — keep & clamp geometry past near/far instead of clipping it (skyboxes, shadow/decal
+       * volumes). The host maps the bit to depthClampEnable, which also disables clip in core Vulkan. */
+      bool depth_clamp = rs->depthClampEnable == VK_TRUE;
+      const VkPipelineRasterizationDepthClipStateCreateInfoEXT *dclip = vk_find_struct_const(
+         rs->pNext, PIPELINE_RASTERIZATION_DEPTH_CLIP_STATE_CREATE_INFO_EXT);
+      if (dclip && dclip->depthClipEnable == VK_FALSE)
+         depth_clamp = true;
+      if (depth_clamp)
+         rf |= INFINIGPU_RASTER_DEPTH_CLAMP;
    }
    const VkPipelineColorBlendStateCreateInfo *cb = ci->pColorBlendState;
    if (cb && cb->attachmentCount > 0 && cb->pAttachments &&

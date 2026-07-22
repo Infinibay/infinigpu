@@ -206,6 +206,8 @@ struct infinigpu_sampler {
    struct vk_sampler vk;   /* MUST be first (runtime base) */
    bool linear;            /* magFilter == VK_FILTER_LINEAR */
    bool repeat;            /* addressModeU == VK_SAMPLER_ADDRESS_MODE_REPEAT */
+   bool clamp_to_border;   /* addressModeU == VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER (ABI 0.15) */
+   uint32_t border;        /* INFINIGPU_SAMPLER_BORDER_* preset (ABI 0.15) */
 };
 
 struct infinigpu_descriptor_set_layout {

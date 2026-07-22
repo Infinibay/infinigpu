@@ -474,6 +474,15 @@ pub mod raster_flags {
     pub const DST_ALPHA_SHIFT: u32 = 22; // bits 22–26 dstAlphaBlendFactor
     pub const ALPHA_OP_SHIFT: u32 = 27; //  bits 27–29 alphaBlendOp
 
+    /// Disable depth clipping and clamp fragment depth to `[near, far]` instead (ABI 0.15) — the
+    /// pipeline's `depthClampEnable`, or an explicit `VkPipelineRasterizationDepthClipStateCreateInfoEXT`
+    /// that turns clipping off. Clear ⇒ the default (clip primitives at the near/far planes). The host
+    /// sets `depthClampEnable(true)`, which in core Vulkan also disables depth *clipping* (clip defaults
+    /// to `!clamp` without VK_EXT_depth_clip_enable) — so geometry past the planes is kept and clamped
+    /// rather than dropped (skyboxes, shadow/decal volumes). Bit 31, disjoint from the blend field
+    /// (bits 4–30); survives the EDS1 repack like every other sub-field.
+    pub const DEPTH_CLAMP: u32 = 1 << 31;
+
     /// Pack a `(cull, front_face_cw, blend)` triple into the field.
     pub const fn pack(cull: u32, front_face_cw: bool, blend: bool) -> u32 {
         ((cull & CULL_MASK) << CULL_SHIFT)
@@ -715,6 +724,25 @@ pub mod sampler_flags {
     pub const LINEAR: u32 = 1 << 0;
     /// Repeat/wrap addressing; clear ⇒ clamp-to-edge.
     pub const REPEAT: u32 = 1 << 1;
+    /// Clamp-to-border addressing (ABI 0.15) — takes precedence over [`REPEAT`]: samples outside `[0,1)`
+    /// return the border colour in [`BORDER_SHIFT`] instead of the edge texel. `VK_SAMPLER_ADDRESS_MODE_`
+    /// `CLAMP_TO_BORDER` (GL `CLAMP_TO_BORDER`) used to silently degrade to clamp-to-edge, so a shadow
+    /// map / decal atlas that relies on a border colour bled the edge texel across the whole margin.
+    pub const CLAMP_TO_BORDER: u32 = 1 << 2;
+    /// 2-bit border-colour preset (bits 3–4), meaningful only with [`CLAMP_TO_BORDER`]. The three
+    /// standard `VkBorderColor` FLOAT presets — no custom-border-colour EXT needed. Values below.
+    pub const BORDER_SHIFT: u32 = 3;
+    pub const BORDER_MASK: u32 = 0x3;
+    /// (0,0,0,0) — GL's default border, `VK_BORDER_COLOR_FLOAT_TRANSPARENT_BLACK`.
+    pub const BORDER_TRANSPARENT_BLACK: u32 = 0;
+    /// (0,0,0,1) — `VK_BORDER_COLOR_FLOAT_OPAQUE_BLACK`.
+    pub const BORDER_OPAQUE_BLACK: u32 = 1;
+    /// (1,1,1,1) — `VK_BORDER_COLOR_FLOAT_OPAQUE_WHITE`.
+    pub const BORDER_OPAQUE_WHITE: u32 = 2;
+    /// Extract the border-colour preset (one of the `BORDER_*` values above).
+    pub const fn border(flags: u32) -> u32 {
+        (flags >> BORDER_SHIFT) & BORDER_MASK
+    }
 }
 
 /// One vertex attribute in a [`ForwardedCmdListTail`] (follows the tail). Describes one input the

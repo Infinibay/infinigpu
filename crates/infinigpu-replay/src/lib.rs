@@ -233,12 +233,18 @@ pub struct StorageBlock<'a> {
 }
 
 /// Sampler configuration for a forwarded [`Texture`].
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Default)]
 pub struct SamplerCfg {
     /// Linear min+mag filtering; `false` ⇒ nearest.
     pub linear: bool,
-    /// Repeat/wrap addressing; `false` ⇒ clamp-to-edge.
+    /// Repeat/wrap addressing; `false` ⇒ clamp-to-edge. Ignored when [`clamp_to_border`](Self::clamp_to_border).
     pub repeat: bool,
+    /// Clamp-to-border addressing (ABI 0.15) — overrides `repeat`. Samples outside `[0,1)` return the
+    /// [`border`](Self::border) colour rather than the edge texel (shadow maps, decal atlases).
+    pub clamp_to_border: bool,
+    /// Border-colour preset when [`clamp_to_border`](Self::clamp_to_border): one of the
+    /// `sampler_flags::BORDER_*` values (0 = transparent black, 1 = opaque black, 2 = opaque white).
+    pub border: u8,
 }
 
 /// A sampled texture forwarded from the guest: tightly-packed `R8G8B8A8_UNORM` pixels + a sampler
@@ -331,6 +337,26 @@ fn map_blend_op(v: u32, default: vk::BlendOp) -> vk::BlendOp {
         vk::BlendOp::from_raw(v as i32)
     } else {
         default
+    }
+}
+
+/// Map a [`SamplerCfg`]'s addressing to a `VkSamplerAddressMode` + the matching `VkBorderColor`
+/// (ABI 0.15). Clamp-to-border wins over repeat; its border preset picks one of the three standard
+/// FLOAT presets (no custom-border-colour EXT). Without clamp-to-border the border colour is unused,
+/// so a neutral opaque-black is returned. Both host sampler-creation sites share this.
+fn map_sampler_address(s: &SamplerCfg) -> (vk::SamplerAddressMode, vk::BorderColor) {
+    use infinigpu_abi::wire::sampler_flags as SF;
+    if s.clamp_to_border {
+        let bc = match s.border as u32 {
+            SF::BORDER_OPAQUE_WHITE => vk::BorderColor::FLOAT_OPAQUE_WHITE,
+            SF::BORDER_OPAQUE_BLACK => vk::BorderColor::FLOAT_OPAQUE_BLACK,
+            _ => vk::BorderColor::FLOAT_TRANSPARENT_BLACK,
+        };
+        (vk::SamplerAddressMode::CLAMP_TO_BORDER, bc)
+    } else if s.repeat {
+        (vk::SamplerAddressMode::REPEAT, vk::BorderColor::FLOAT_OPAQUE_BLACK)
+    } else {
+        (vk::SamplerAddressMode::CLAMP_TO_EDGE, vk::BorderColor::FLOAT_OPAQUE_BLACK)
     }
 }
 
@@ -1039,12 +1065,15 @@ fn geom_key(g: &Geometry) -> u64 {
 }
 
 /// Content key for a cached texture: the RGBA bytes, the dimensions, and the sampler mode (a linear
-/// vs. nearest / repeat vs. clamp change produces a different sampler, so it is part of the key).
+/// vs. nearest / repeat vs. clamp-edge/clamp-border / border-colour change produces a different
+/// sampler, so it is part of the key — else a re-sample with new addressing reuses a stale sampler).
 fn tex_key(t: &Texture) -> u64 {
     let mut h = content_hash(t.rgba);
     h ^= ((t.width as u64) << 40) ^ ((t.height as u64) << 8);
     h ^= (t.sampler.linear as u64) << 2;
     h ^= (t.sampler.repeat as u64) << 3;
+    h ^= (t.sampler.clamp_to_border as u64) << 4;
+    h ^= (t.sampler.border as u64) << 5;
     h
 }
 
@@ -1769,8 +1798,14 @@ impl HostGpu {
         // front-face winding, alpha-blend enable). `0` reproduces the pre-A5 hardcoded default
         // (cull NONE / CCW / blend off), so bufferless / older draws are unchanged.
         let rf = raster_flags_of(draw);
+        // Depth clamp (ABI 0.15): the guest set `DEPTH_CLAMP` from the pipeline's depthClampEnable (or an
+        // explicit depth-clip-disable). Enabling core `depthClampEnable` also disables depth *clipping*
+        // (clip defaults to `!clamp` without VK_EXT_depth_clip_enable), so geometry past near/far is kept
+        // and clamped. Requires the core `depthClamp` feature, which the host enables (full A5000 set).
+        let depth_clamp = rf & infinigpu_abi::wire::raster_flags::DEPTH_CLAMP != 0;
         let raster = vk::PipelineRasterizationStateCreateInfo::default()
             .polygon_mode(vk::PolygonMode::FILL)
+            .depth_clamp_enable(depth_clamp)
             .cull_mode(map_cull_mode(rf))
             .front_face(if rf & infinigpu_abi::wire::raster_flags::FRONT_FACE_CW != 0 {
                 vk::FrontFace::CLOCKWISE
@@ -3171,18 +3206,15 @@ impl HostGpu {
                     None,
                 )?;
                 let filter = if tex.sampler.linear { vk::Filter::LINEAR } else { vk::Filter::NEAREST };
-                let addr = if tex.sampler.repeat {
-                    vk::SamplerAddressMode::REPEAT
-                } else {
-                    vk::SamplerAddressMode::CLAMP_TO_EDGE
-                };
+                let (addr, border_color) = map_sampler_address(&tex.sampler);
                 sampler = dev.create_sampler(
                     &vk::SamplerCreateInfo::default()
                         .mag_filter(filter)
                         .min_filter(filter)
                         .address_mode_u(addr)
                         .address_mode_v(addr)
-                        .address_mode_w(addr),
+                        .address_mode_w(addr)
+                        .border_color(border_color),
                     None,
                 )?;
 
@@ -3484,18 +3516,15 @@ impl HostGpu {
                     None,
                 )?;
                 let filter = if tex.sampler.linear { vk::Filter::LINEAR } else { vk::Filter::NEAREST };
-                let addr = if tex.sampler.repeat {
-                    vk::SamplerAddressMode::REPEAT
-                } else {
-                    vk::SamplerAddressMode::CLAMP_TO_EDGE
-                };
+                let (addr, border_color) = map_sampler_address(&tex.sampler);
                 sampler = dev.create_sampler(
                     &vk::SamplerCreateInfo::default()
                         .mag_filter(filter)
                         .min_filter(filter)
                         .address_mode_u(addr)
                         .address_mode_v(addr)
-                        .address_mode_w(addr),
+                        .address_mode_w(addr)
+                        .border_color(border_color),
                     None,
                 )?;
 
@@ -5604,7 +5633,7 @@ fn main(@location(0) c: vec3<f32>) -> @location(0) vec4<f32> {
                     width: 2,
                     height: 2,
                     rgba: &tex_px,
-                    sampler: SamplerCfg { linear: false, repeat: false },
+                    sampler: SamplerCfg { linear: false, repeat: false, ..Default::default() },
                 }],
                 tex_binding: 0,
                 uniforms: vec![],
@@ -5717,7 +5746,7 @@ fn main(@location(0) c: vec3<f32>) -> @location(0) vec4<f32> {
                 width: 2,
                 height: 2,
                 rgba: px,
-                sampler: SamplerCfg { linear: false, repeat: false },
+                sampler: SamplerCfg { linear: false, repeat: false, ..Default::default() },
             }];
             let draw = ForwardedDraw {
                 vertex_spirv: &vs,
@@ -6115,7 +6144,7 @@ fn main(@location(0) c: vec3<f32>) -> @location(0) vec4<f32> {
                         width: 2,
                         height: 2,
                         rgba: &tex_px,
-                        sampler: SamplerCfg { linear: false, repeat: false },
+                        sampler: SamplerCfg { linear: false, repeat: false, ..Default::default() },
                     }],
                     tex_binding: 1, // image@1, sampler@2 — composes with the UBO@0
                     uniforms: vec![UniformBlock { binding: 0, bytes: &ubo }],
@@ -6361,7 +6390,7 @@ fn main(@location(0) c: vec3<f32>) -> @location(0) vec4<f32> {
         let draws = [DrawCmd { count: 6, instance_count: 1, first: 0, vertex_offset: 0, viewport: [0.0; 4] }];
         let (w, h) = (64u32, 64u32);
         let bg = [0.0, 0.0, 0.0, 1.0];
-        let nearest = SamplerCfg { linear: false, repeat: false };
+        let nearest = SamplerCfg { linear: false, repeat: false, ..Default::default() };
         let textures = [
             Texture { width: 1, height: 1, rgba: &red, sampler: nearest },
             Texture { width: 1, height: 1, rgba: &blue, sampler: nearest },

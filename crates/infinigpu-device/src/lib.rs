@@ -340,6 +340,10 @@ pub struct OwnedTexture {
     pub rgba: Vec<u8>,
     pub linear: bool,
     pub repeat: bool,
+    /// Clamp-to-border addressing (ABI 0.15); overrides `repeat`.
+    pub clamp_to_border: bool,
+    /// Border-colour preset (`sampler_flags::BORDER_*`) when `clamp_to_border`.
+    pub border: u8,
 }
 
 /// Owning form of a decoded Phase-2c uniform buffer: the descriptor-set-0 binding + the raw bytes.
@@ -367,7 +371,12 @@ impl OwnedForwardedDraw {
                     width: t.width,
                     height: t.height,
                     rgba: &t.rgba,
-                    sampler: SamplerCfg { linear: t.linear, repeat: t.repeat },
+                    sampler: SamplerCfg {
+                        linear: t.linear,
+                        repeat: t.repeat,
+                        clamp_to_border: t.clamp_to_border,
+                        border: t.border,
+                    },
                 })
                 .collect(),
             None => Vec::new(),
@@ -721,6 +730,8 @@ pub fn decode_forwarded_cmdlist(payload: &[u8], max_bytes: usize) -> Option<Owne
                 rgba: texpix_b.to_vec(),
                 linear: td.sampler_flags & SF::LINEAR != 0,
                 repeat: td.sampler_flags & SF::REPEAT != 0,
+                clamp_to_border: td.sampler_flags & SF::CLAMP_TO_BORDER != 0,
+                border: SF::border(td.sampler_flags) as u8,
             });
         }
         out

@@ -195,13 +195,37 @@ true per‑attachment `independentBlend` is deferred (needs MRT on the wire).
   `dynamic_cull_preserves_packed_blend_equation` (drives the real C resolver). Runtime A5000 validation
   folded into item 13.
 
-## 11. Forward depth‑clip / border‑color / line‑rasterization state  ☐  (Effort M, Risk low)
+## 11. Forward depth‑clip / border‑color / line‑rasterization state  ◐  (Effort M, Risk low) — 2 of 3 DONE
 
-Three features are advertised to unblock zink but their STATE isn't forwarded yet (defaults applied):
-`depthClipEnable` (clip‑vs‑clamp), `customBorderColor`, line‑rasterization mode. Forward each so apps
-that use them render correctly.
+Three features are advertised to unblock zink but their STATE wasn't forwarded (defaults applied):
+`depthClipEnable` (clip‑vs‑clamp), `customBorderColor`, line‑rasterization mode.
 
-- **Files:** `guest/icd/infinigpu_pipeline.c`, `guest/icd/infinigpu_sync.c`, ABI + host replay.
+**Done — depth clamp/clip (ABI 0.15):** the guest captures `depthClampEnable` (and an explicit
+`VkPipelineRasterizationDepthClipStateCreateInfoEXT` that disables clip) into `raster_flags` bit 31
+(`DEPTH_CLAMP`, disjoint from the blend field). The host sets `depthClampEnable`, which in core Vulkan
+also disables depth clipping — geometry past near/far is kept & clamped (skyboxes, shadow/decal
+volumes) instead of dropped. Uses only the core `depthClamp` feature (already enabled), no EXT.
+
+**Done — clamp‑to‑border + border colour (ABI 0.15):** `sampler_flags` gained a `CLAMP_TO_BORDER` bit
++ a 2‑bit border‑colour preset (bits 3–4) for the three standard `VkBorderColor` FLOAT presets
+(transparent/opaque black, opaque white). `CLAMP_TO_BORDER` used to silently degrade to
+clamp‑to‑edge, bleeding the edge texel across the margin (visible in shadow maps / decal atlases). The
+guest `CreateSampler` maps the app's border colour to a preset (custom float/int borders → opaque
+black, the safe neutral); the host applies the real address mode + border colour at both sampler sites
+and folds them into the texture‑cache key. No `TextureDescWire` size change. Custom (non‑preset) border
+colours via `VK_EXT_custom_border_color` are deferred (needs the colour on the wire — a texdesc growth).
+
+**Deferred — line rasterization:** the device feature is enabled but forwarding the mode needs
+`VkPipelineRasterizationLineStateCreateInfoEXT` on the pipeline **and** a line‑topology draw; desktop
+compositors / zink's fill path don't use smooth/Bresenham lines, so this is the lowest‑value slice and
+is left for a dedicated pass if a real app needs it.
+
+- **Files:** `crates/infinigpu-abi/src/wire.rs` (`raster_flags::DEPTH_CLAMP`, `sampler_flags` border),
+  `guest/icd/infinigpu_forwarded.h` (mirrors), `guest/icd/infinigpu_pipeline.c` (depth‑clamp capture),
+  `guest/icd/infinigpu_descriptor.c` (border capture), `guest/icd/infinigpu_sync.c` (pack),
+  `crates/infinigpu-device/src/lib.rs` (decode → `OwnedTexture`/`SamplerCfg`),
+  `crates/infinigpu-replay/src/lib.rs` (`map_sampler_address`, `build_pipeline` depth‑clamp, cache key).
+- **Tests:** `infinigpu-abi` sampler‑border round‑trip. Runtime A5000 validation folded into item 13.
 
 ## 12. Build/deploy reproducibility for the Wayland WSI  ☐  (Effort S, Risk low)
 
