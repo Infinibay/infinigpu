@@ -6344,6 +6344,269 @@ fn main(@location(0) c: vec3<f32>) -> @location(0) vec4<f32> {
         eprintln!("forwarded_alpha_blend_composites_over_background: OK (opaque={opaque:?}, blended={blended:?})");
     }
 
+    /// ABI 0.15 custom blend equation (roadmap item 10): the guest forwards the FULL blend equation via
+    /// `raster_flags` bits 4–30, not just a "blend on" bit. Draw blue (fragment alpha 0.5) over a solid
+    /// red background with **additive** blend (src ONE + dst ONE, op ADD): the result must be the SUM
+    /// red+blue = magenta (R≈255, B≈255) — which the pre-0.15 hardcoded src-alpha-over path (≈128/128,
+    /// alpha-weighted) can NOT produce. Also confirms alpha is ignored by an ONE/ONE equation. Proves
+    /// the packed VkBlendFactor/VkBlendOp values survive guest→wire→host `build_pipeline` onto the A5000.
+    #[test]
+    #[ignore = "needs a Vulkan GPU"]
+    fn forwarded_custom_blend_equation_additive() {
+        let gpu = match HostGpu::open() {
+            Ok(g) => g,
+            Err(e) => {
+                eprintln!("skipping: no GPU ({e})");
+                return;
+            }
+        };
+        let vs = compile_wgsl(
+            "@vertex fn main(@location(0) p: vec2<f32>) -> @builtin(position) vec4<f32> {\n\
+               return vec4<f32>(p, 0.0, 1.0);\n}",
+            naga::ShaderStage::Vertex,
+        );
+        let fs = compile_wgsl(
+            "@fragment fn main() -> @location(0) vec4<f32> { return vec4<f32>(0.0, 0.0, 1.0, 0.5); }",
+            naga::ShaderStage::Fragment,
+        );
+        use infinigpu_abi::wire::{raster_flags, vk_vformat as V};
+        let attrs = [VertexAttr { location: 0, format: V::R32G32_SFLOAT, offset: 0 }];
+        let tri: [[f32; 2]; 3] = [[0.0, -0.8], [-0.8, 0.8], [0.8, 0.8]];
+        let verts: Vec<u8> = tri.iter().flat_map(|v| v.iter().flat_map(|f| f.to_le_bytes())).collect();
+        let draws = [DrawCmd { count: 3, instance_count: 1, first: 0, vertex_offset: 0, viewport: [0.0; 4] }];
+        let (w, h) = (64u32, 64u32);
+        let bg = [1.0, 0.0, 0.0, 1.0]; // red background
+
+        // Additive: src·1 + dst·1, ADD, for both colour and alpha — the packed equation the host must
+        // apply verbatim instead of its src-alpha-over default. VkBlendFactor::ONE / VkBlendOp::ADD are
+        // stored directly on the wire (matching how the cull field carries VkCullModeFlagBits).
+        let additive = raster_flags::BLEND
+            | raster_flags::pack_blend(
+                vk::BlendFactor::ONE.as_raw() as u32,
+                vk::BlendFactor::ONE.as_raw() as u32,
+                vk::BlendOp::ADD.as_raw() as u32,
+                vk::BlendFactor::ONE.as_raw() as u32,
+                vk::BlendFactor::ONE.as_raw() as u32,
+                vk::BlendOp::ADD.as_raw() as u32,
+            );
+        let draw = ForwardedDraw {
+            vertex_spirv: &vs,
+            vertex_entry: c"main",
+            fragment_spirv: &fs,
+            fragment_entry: c"main",
+            vertex_count: 0,
+            topology: 0,
+            geometry: Some(Geometry {
+                vertex_data: &verts,
+                vertex_stride: 8,
+                attrs: &attrs,
+                index_data: &[],
+                index_u32: false,
+                draws: &draws,
+                depth: None,
+                push_constants: &[],
+                textures: &[],
+                tex_binding: 0,
+                uniforms: vec![],
+                storage: None,
+                raster_flags: additive,
+            }),
+        };
+        let frame = gpu.render_forwarded(w, h, bg, &draw).expect("additive blend render");
+        let idx = ((h / 2) * w + w / 2) as usize * 4;
+        let out = [frame.rgba[idx], frame.rgba[idx + 1], frame.rgba[idx + 2], frame.rgba[idx + 3]];
+        // src(blue) + dst(red) = magenta: R and B both saturate, G stays ~0. The alpha-weighted
+        // src-alpha-over default would give R≈128/B≈128 — this asserts the equation was actually applied.
+        assert!(
+            out[0] > 200 && out[2] > 200 && out[1] < 40,
+            "additive blend must SUM red+blue to magenta (R,B≈255), got {out:?} — equation not forwarded?"
+        );
+        eprintln!("forwarded_custom_blend_equation_additive: OK (magenta={out:?})");
+    }
+
+    /// ABI 0.15 depth clamp (roadmap item 11): a triangle emitted ENTIRELY beyond the far plane
+    /// (clip-space z=2, w=1 ⇒ fails Vulkan's `0 ≤ z_c ≤ w_c` far test) is clipped away by default, but
+    /// with `raster_flags::DEPTH_CLAMP` the host sets `depthClampEnable`, which in core Vulkan disables
+    /// near/far *clipping* — so the primitive rasterizes (depth clamped to far) instead of vanishing.
+    /// Discriminates cleanly: clamp OFF ⇒ background at centre; clamp ON ⇒ the triangle's colour.
+    #[test]
+    #[ignore = "needs a Vulkan GPU"]
+    fn forwarded_depth_clamp_keeps_geometry_past_far_plane() {
+        let gpu = match HostGpu::open() {
+            Ok(g) => g,
+            Err(e) => {
+                eprintln!("skipping: no GPU ({e})");
+                return;
+            }
+        };
+        // Vertex shader forces clip-space z=2.0 with w=1.0 → NDC z=2.0, past the far plane.
+        let vs = compile_wgsl(
+            "@vertex fn main(@location(0) p: vec2<f32>) -> @builtin(position) vec4<f32> {\n\
+               return vec4<f32>(p, 2.0, 1.0);\n}",
+            naga::ShaderStage::Vertex,
+        );
+        let fs = compile_wgsl(
+            "@fragment fn main() -> @location(0) vec4<f32> { return vec4<f32>(0.0, 1.0, 0.0, 1.0); }",
+            naga::ShaderStage::Fragment,
+        );
+        use infinigpu_abi::wire::{raster_flags, vk_vformat as V};
+        let attrs = [VertexAttr { location: 0, format: V::R32G32_SFLOAT, offset: 0 }];
+        let tri: [[f32; 2]; 3] = [[0.0, -0.8], [-0.8, 0.8], [0.8, 0.8]];
+        let verts: Vec<u8> = tri.iter().flat_map(|v| v.iter().flat_map(|f| f.to_le_bytes())).collect();
+        let draws = [DrawCmd { count: 3, instance_count: 1, first: 0, vertex_offset: 0, viewport: [0.0; 4] }];
+        let (w, h) = (64u32, 64u32);
+        let bg = [1.0, 0.0, 0.0, 1.0]; // red background
+
+        let centre = |rf: u32| -> [u8; 4] {
+            let draw = ForwardedDraw {
+                vertex_spirv: &vs,
+                vertex_entry: c"main",
+                fragment_spirv: &fs,
+                fragment_entry: c"main",
+                vertex_count: 0,
+                topology: 0,
+                geometry: Some(Geometry {
+                    vertex_data: &verts,
+                    vertex_stride: 8,
+                    attrs: &attrs,
+                    index_data: &[],
+                    index_u32: false,
+                    draws: &draws,
+                    depth: None,
+                    push_constants: &[],
+                    textures: &[],
+                    tex_binding: 0,
+                    uniforms: vec![],
+                    storage: None,
+                    raster_flags: rf,
+                }),
+            };
+            let frame = gpu.render_forwarded(w, h, bg, &draw).expect("depth-clamp render");
+            let idx = ((h / 2) * w + w / 2) as usize * 4;
+            [frame.rgba[idx], frame.rgba[idx + 1], frame.rgba[idx + 2], frame.rgba[idx + 3]]
+        };
+        let clipped = centre(0); // clamp off ⇒ far-plane clip removes the whole triangle
+        let clamped = centre(raster_flags::DEPTH_CLAMP); // clamp on ⇒ triangle survives
+        assert!(
+            clipped[1] < 40 && clipped[0] > 200,
+            "clamp OFF: geometry past far must be clipped away (background red at centre), got {clipped:?}"
+        );
+        assert!(
+            clamped[1] > 200 && clamped[0] < 40,
+            "clamp ON: geometry past far must rasterize (green at centre), got {clamped:?}"
+        );
+        eprintln!("forwarded_depth_clamp_keeps_geometry_past_far_plane: OK (clipped={clipped:?}, clamped={clamped:?})");
+    }
+
+    /// ABI 0.15 clamp-to-border sampler (roadmap item 11): a quad whose UVs run OUTSIDE `[0,1]` over a
+    /// 1×1 red texture. Default clamp-to-edge returns the (only) red texel everywhere; `CLAMP_TO_BORDER`
+    /// with the opaque-white preset returns WHITE for the out-of-range region and red only where the UV
+    /// is inside `[0,1]`. Screen corners sample far outside → the discriminator. Before this, the wire
+    /// had no way to express border addressing, so `CLAMP_TO_BORDER` silently degraded to clamp-to-edge.
+    #[test]
+    #[ignore = "needs a Vulkan GPU"]
+    fn forwarded_clamp_to_border_returns_border_colour() {
+        let gpu = match HostGpu::open() {
+            Ok(g) => g,
+            Err(e) => {
+                eprintln!("skipping: no GPU ({e})");
+                return;
+            }
+        };
+        let vs = compile_wgsl(
+            "struct VOut { @builtin(position) pos: vec4<f32>, @location(0) uv: vec2<f32> };\n\
+             @vertex fn main(@location(0) p: vec2<f32>, @location(1) uv: vec2<f32>) -> VOut {\n\
+               return VOut(vec4<f32>(p, 0.0, 1.0), uv);\n}",
+            naga::ShaderStage::Vertex,
+        );
+        let fs = compile_wgsl(
+            "@group(0) @binding(0) var tex: texture_2d<f32>;\n\
+             @group(0) @binding(1) var samp: sampler;\n\
+             @fragment fn main(@location(0) uv: vec2<f32>) -> @location(0) vec4<f32> {\n\
+               return textureSample(tex, samp, uv);\n}",
+            naga::ShaderStage::Fragment,
+        );
+        use infinigpu_abi::wire::{sampler_flags, vk_vformat as V};
+        let attrs = [
+            VertexAttr { location: 0, format: V::R32G32_SFLOAT, offset: 0 },
+            VertexAttr { location: 1, format: V::R32G32_SFLOAT, offset: 8 },
+        ];
+        // Fullscreen quad, but UV spans [-1,2] so the centre samples inside [0,1] and the corners far
+        // outside — where the border colour (not the edge texel) must show under clamp-to-border.
+        let quad: [[f32; 4]; 4] = [
+            [-1.0, -1.0, -1.0, -1.0],
+            [1.0, -1.0, 2.0, -1.0],
+            [1.0, 1.0, 2.0, 2.0],
+            [-1.0, 1.0, -1.0, 2.0],
+        ];
+        let verts: Vec<u8> = quad.iter().flat_map(|v| v.iter().flat_map(|f| f.to_le_bytes())).collect();
+        let indices: [u16; 6] = [0, 1, 2, 0, 2, 3];
+        let index_data: Vec<u8> = indices.iter().flat_map(|i| i.to_le_bytes()).collect();
+        let red_px: [u8; 4] = [255, 0, 0, 255]; // 1×1 red texture
+        let draws = [DrawCmd { count: 6, instance_count: 1, first: 0, vertex_offset: 0, viewport: [0.0; 4] }];
+        let (w, h) = (64u32, 64u32);
+        let bg = [0.0, 0.0, 0.0, 1.0];
+
+        let sample = |cfg: SamplerCfg| -> ([u8; 4], [u8; 4]) {
+            let draw = ForwardedDraw {
+                vertex_spirv: &vs,
+                vertex_entry: c"main",
+                fragment_spirv: &fs,
+                fragment_entry: c"main",
+                vertex_count: 0,
+                topology: 0,
+                geometry: Some(Geometry {
+                    vertex_data: &verts,
+                    vertex_stride: 16,
+                    attrs: &attrs,
+                    index_data: &index_data,
+                    index_u32: false,
+                    draws: &draws,
+                    depth: None,
+                    push_constants: &[],
+                    textures: &[Texture { width: 1, height: 1, rgba: &red_px, sampler: cfg }],
+                    tex_binding: 0,
+                    uniforms: vec![],
+                    storage: None,
+                    raster_flags: 0,
+                }),
+            };
+            let frame = gpu.render_forwarded(w, h, bg, &draw).expect("border render");
+            let px = |x: u32, y: u32| {
+                let i = (y * w + x) as usize * 4;
+                [frame.rgba[i], frame.rgba[i + 1], frame.rgba[i + 2], frame.rgba[i + 3]]
+            };
+            (px(1, 1), px(w / 2, h / 2)) // (corner far outside [0,1], centre inside)
+        };
+
+        let edge = SamplerCfg { linear: false, repeat: false, ..Default::default() };
+        let border = SamplerCfg {
+            linear: false,
+            repeat: false,
+            clamp_to_border: true,
+            border: sampler_flags::BORDER_OPAQUE_WHITE as u8,
+        };
+        let (edge_corner, _edge_centre) = sample(edge);
+        let (border_corner, border_centre) = sample(border);
+        // Clamp-to-edge: the lone red texel bleeds everywhere, so the corner is red.
+        assert!(
+            edge_corner[0] > 200 && edge_corner[1] < 60 && edge_corner[2] < 60,
+            "clamp-to-edge corner must be the red edge texel, got {edge_corner:?}"
+        );
+        // Clamp-to-border: the corner (UV outside [0,1]) is the opaque-white border, the centre stays red.
+        assert!(
+            border_corner[0] > 200 && border_corner[1] > 200 && border_corner[2] > 200,
+            "clamp-to-border corner must be the white border colour, got {border_corner:?}"
+        );
+        assert!(
+            border_centre[0] > 200 && border_centre[1] < 60 && border_centre[2] < 60,
+            "clamp-to-border centre (UV inside [0,1]) must still sample red, got {border_centre:?}"
+        );
+        eprintln!(
+            "forwarded_clamp_to_border_returns_border_colour: OK (edge_corner={edge_corner:?}, border_corner={border_corner:?}, border_centre={border_centre:?})"
+        );
+    }
+
     /// Phase-2c multi-texture: TWO sampled textures bound into ONE descriptor set at distinct bindings
     /// (image@0/sampler@1 and image@2/sampler@3) both sample correctly — the gate for real material
     /// shaders (albedo + normal + …). The FS picks texture 0 on the left half of the quad and texture 1

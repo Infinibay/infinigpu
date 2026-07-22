@@ -192,8 +192,9 @@ true per‑attachment `independentBlend` is deferred (needs MRT on the wire).
   `guest/icd/infinigpu_forwarded.c` (resolver preserve‑bits fix), `crates/infinigpu-replay/src/lib.rs`
   (`map_blend_factor`/`map_blend_op` + `build_pipeline` unpack).
 - **Tests:** `infinigpu-abi` pack/unpack round‑trip; `infinigpu-guest-conformance`
-  `dynamic_cull_preserves_packed_blend_equation` (drives the real C resolver). Runtime A5000 validation
-  folded into item 13.
+  `dynamic_cull_preserves_packed_blend_equation` (drives the real C resolver). **Runtime‑validated on
+  the A5000:** `forwarded_custom_blend_equation_additive` (src ONE + dst ONE renders magenta = red+blue
+  sum, which the old hardcoded src‑alpha‑over could never produce).
 
 ## 11. Forward depth‑clip / border‑color / line‑rasterization state  ◐  (Effort M, Risk low) — 2 of 3 DONE
 
@@ -225,7 +226,10 @@ is left for a dedicated pass if a real app needs it.
   `guest/icd/infinigpu_descriptor.c` (border capture), `guest/icd/infinigpu_sync.c` (pack),
   `crates/infinigpu-device/src/lib.rs` (decode → `OwnedTexture`/`SamplerCfg`),
   `crates/infinigpu-replay/src/lib.rs` (`map_sampler_address`, `build_pipeline` depth‑clamp, cache key).
-- **Tests:** `infinigpu-abi` sampler‑border round‑trip. Runtime A5000 validation folded into item 13.
+- **Tests:** `infinigpu-abi` sampler‑border round‑trip. **Runtime‑validated on the A5000:**
+  `forwarded_depth_clamp_keeps_geometry_past_far_plane` (a triangle at clip‑z=2 is clipped away with
+  clamp off, rasterizes green with clamp on) and `forwarded_clamp_to_border_returns_border_colour`
+  (UV outside `[0,1]` returns the white border under clamp‑to‑border, the red edge texel otherwise).
 
 ## 12. Build/deploy reproducibility for the Wayland WSI  ☑  (Effort S, Risk low) — DONE
 
@@ -246,11 +250,18 @@ build, not in `Dockerfile.builder`.
 
 - **Files:** `guest/icd/provision-wayland-deps.sh` (new), `guest/icd/build.sh` (best‑effort call).
 
-## 13. End‑to‑end runtime validation  ☐  (Effort M, Risk low)  ← last
+## 13. End‑to‑end runtime validation  ◐  (Effort M, Risk low)  ← last
 
 Once delivery works: validate the full desktop under multi‑VM load — a real app windowed +
 accelerated + streamed to the web console, and (goal) the whole gnome desktop composited on the
 A5000. Capture fps and confirm zero‑copy where claimed.
+
+**Partial (render‑path features, no VM needed):** the host replay runs directly on this host's A5000,
+so the new pipeline/sampler state from items 10–11 is runtime‑validated on real silicon via the
+`#[ignore]` GPU tests (`cargo test -p infinigpu-replay --release -- --ignored --test-threads=1`):
+custom additive blend → magenta sum, depth‑clamp keeps past‑far geometry, clamp‑to‑border returns the
+border colour — each discriminating against the pre‑change default. **Remaining (needs a live GPU VM +
+the delivery wall, item 2):** the full windowed‑app‑streamed‑to‑console and composited‑desktop runs.
 
 ---
 
