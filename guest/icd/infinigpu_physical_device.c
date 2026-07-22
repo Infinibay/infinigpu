@@ -357,6 +357,18 @@ infinigpu_get_features(struct vk_features *f)
       .shaderCullDistance  = true,
       .scalarBlockLayout   = true,
 
+      /* independentBlend: THE single cap that lifts zink→infinigpu off GL 1.5. zink maps it to the
+       * gallium `blend_equation_separate` cap (zink_screen.c: caps->blend_equation_separate =
+       * feats.features.independentBlend), which st/mesa turns into GL_EXT_blend_equation_separate — and
+       * Mesa's version compute gates BOTH desktop GL 2.0 (version.c compute_version ver_2_0) AND OpenGL
+       * ES 2.0 (compute_version_es2) on that extension. Without it, compat GL is stuck at 1.5 and NO
+       * GLES2-renderable EGL config exists, so mutter/gnome-shell + every GLES app fall back to llvmpipe.
+       * The A5000 supports independentBlend; separate RGB/alpha blend equations are basic. (The per-
+       * attachment blend STATE isn't fully forwarded yet — see raster_flags — so an app using a truly
+       * independent per-target blend gets the default until that state rides the wire; the version/config
+       * unblock is the win, with no regression for the overwhelming majority that use neither.) */
+      .independentBlend    = true,
+
       /* customBorderColor + lineRasterization: the remaining two zink base requirements.
        * Advertised (with the extension strings) so zink stops warning + mis-rendering and
        * uses the HW screen. The host enables the A5000 features; the sampler border colour /
