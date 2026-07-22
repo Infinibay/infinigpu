@@ -28,9 +28,13 @@ pixel‑perfect on the A5000 through zink→infinigpu.
 ## The wall (what's missing)
 
 **Render is on the GPU; on‑screen DELIVERY is not.** A windowed Wayland app renders frame 1 on
-the A5000 then **deadlocks** on a software `wl_shm` present (single‑buffered, ~0.08 fps). The native
-dmabuf swapchain is gated by EGL's `dri2_setup_device`. The compositor (gnome‑shell) itself runs on
-llvmpipe. Details per item below.
+the A5000 then **deadlocks** on a software `wl_shm` present (single‑buffered, ~0.08 fps).
+**Root cause found (item 2):** the swrast fallback is caused by the **compositor** advertising only
+`zwp_linux_dmabuf` **v3** (no v4 feedback) and no `wl_drm`, so the EGL/zink client can't learn a
+render device (`fd_render_gpu` stays −1) and `dri2_setup_device` fails. The device match itself is
+fine (proven by `guest/diagnostics/egl_device_probe.c`), and the ICD/WSI is fine (`vkcube` presents
+via dmabuf). The real fix is getting the **compositor** onto zink→infinigpu (item 6); the zink
+override is currently `.off`, so the whole desktop is on llvmpipe. Details per item below.
 
 Legend — **Effort**: S/M/L/XL. **Risk**: low/med/high. **Status**: ☐ todo / ◐ in‑progress / ☑ done.
 
@@ -50,48 +54,45 @@ that the 25.0.7 tree gives contradictions when reasoning about item 2. Fetch the
   swrast‑vs‑native decision match the guest runtime behavior observed via strace/WAYLAND_DEBUG.
 - **Files:** none in‑repo (reference checkout only).
 
-## 2. Windowed native dmabuf present — crack the zink/kopper/EGL shm fallback  ◐  (Effort L, Risk med)  ← CRITICAL
+## 2. Windowed native dmabuf present — ROOT CAUSE FOUND: it's the COMPOSITOR, not the client  ◐  (Effort L, Risk med)  ← now depends on item 6
 
-**REFRAMED by item 5:** the native Vulkan Wayland present path WORKS end‑to‑end on the A5000 via
-dmabuf (`vkcube --wsi wayland` presents 180 frames, dmabuf buffers, proper releases, clean exit) —
-so our WSI, guest DRM PRIME export, and dmabuf handling are all correct. The es2gears deadlock is
-therefore **purely in the zink→kopper→EGL layer**, which chooses the software `wl_shm` present
-instead of creating a native Vulkan swapchain on the Wayland surface. Narrowed target: why kopper
-does not take the native path on the EGL Wayland platform (use the `mesa-2603` source now).
+**BREAKTHROUGH (session `013bXZVtMfRFoVnvKj13cBGU`, live GPU VM):** the windowed‑GL swrast fallback is
+**not** a client/ICD bug and **not** the EGL device‑list match the earlier investigation suspected —
+it is the **compositor advertising no usable render device**. Chain, proven end‑to‑end:
 
-Windowed GL apps render on the A5000 but present via software `wl_shm` (single‑buffered → deadlock).
-EGL logs `DRI2: failed to setup EGLDevice`; `dri2_initialize_wayland_drm` fails at `dri2_setup_device`
-(egl_dri2.c) → falls back to `dri2_initialize_wayland_swrast` (shm). The native Vulkan swapchain is
-never created for the GL/zink path.
+1. **Disproved the device‑match hypothesis.** `guest/diagnostics/egl_device_probe.c` replays
+   `dri2_setup_device`'s exact libdrm decisions (`loader_is_device_render_capable` +
+   `_eglFindDevice`'s `drmDevicesEqual` loop). Run in the guest against card0 **and** renderD128:
+   both report `bustype=PCI 0000:00:05.0`, `available_nodes=0x5` (primary+render),
+   **`drmDevicesEqual = 1 → MATCH`** → `dri2_setup_device` *would* return TRUE. So the device match is
+   fine — the roadmap's whole "instrument libEGL to see why `_eglFindDevice` fails" plan was chasing a
+   non‑bug.
+2. **The real trigger (mesa‑2603 `platform_wayland.c`).** `dri2_initialize_wayland_drm_extensions`
+   only learns the render device from **dma‑buf feedback**, gated on `zwp_linux_dmabuf` **version ≥ 4**;
+   otherwise it needs **`wl_drm`**. Runtime `WAYLAND_DEBUG` shows our compositor advertises
+   `zwp_linux_dmabuf_v1` **version 3** and **no `wl_drm`** global. So `fd_render_gpu` is never set
+   (stays −1), and `dri2_setup_device(disp, false)` fails on fd −1 → **swrast/wl_shm fallback → the
+   single‑buffered deadlock**. `loader_get_user_preferred_fd` can't rescue it either — with input
+   `fd_render_gpu == −1`, `drm_get_id_path_tag_for_fd(−1)` is NULL → `err`, so even `DRI_PRIME` is a
+   dead end. **There is no client‑side workaround.**
+3. **Why `vkcube --wsi wayland` works but zink/EGL doesn't (item 5 vs 2).** Vulkan WSI (our ICD) picks
+   the infinigpu device **itself** and hands the compositor a dma‑buf to import (v3 import is fine).
+   EGL/zink instead **depends on the compositor to advertise the render device** — which a
+   software/limited compositor does not do.
 
-**Investigation (26.0.3 source `mesa-2603` + guest runtime) — everything checks out yet it still
-fails, so the last step needs instrumented libEGL:**
-- `dri2_dpy->kopper` IS set true for zink (`dri2_detect_swrast_kopper`: driver_name=="zink"), so it
-  *wants* the native path — but `dri2_setup_device` returning false forces the swrast fallback.
-- `dri2_setup_device` → `loader_is_device_render_capable(card0)` returns TRUE (our device has a render
-  node) → `_eglFindDevice(card0)` must match an entry in `_eglGlobal.DeviceList`.
-- Verified at runtime: `drmGetDevice2(card0)` = PCI `0000:00:05.0`, render node present;
-  `drmGetDevices2()` (what `_eglDeviceRefreshList` uses) returns our device with correct PCI +
-  primary=card0 + render=renderD128; EGL enumerates it (`eglQueryDevicesEXT` → 2 devices, ours with
-  `render_node=/dev/dri/renderD128`). `eglInitialize` calls `_eglDeviceRefreshList()` first, and
-  `_eglAddDRMDevice` has no rejection filter. So `_eglFindDevice` *should* return our device.
-- The contradiction (all preconditions pass, but `dri2_setup_device` still fails) can only be resolved
-  by instrumenting the stripped guest libEGL — ltrace is absent and the functions are static.
-- **NEXT:** build a debug libEGL from `mesa-2603` with a print in `dri2_setup_device`/`_eglFindDevice`
-  (or a minimal EGL‑Wayland reproducer that pre‑calls `eglQueryDevicesEXT` to test a device‑list race);
-  OR sidestep via item 6 (compositor on the same GPU may make same‑GPU client present just work).
-- NOTE the client opens `/dev/dri/card0` (primary, following gnome‑shell's advertised device), never
-  renderD128 — consistent with `loader_is_device_render_capable(card0)`==true using card0 directly.
+**So the delivery wall for windowed GL is the compositor.** The fix is **item 6**: put mutter's own
+GL renderer on zink→infinigpu so it advertises the hardware render device (dma‑buf feedback v4 / or
+`wl_drm`) to clients. NOTE also that `/etc/profile.d/90-infinigpu-zink.sh` is currently **`.off`**
+(disabled), so the whole desktop runs GL on llvmpipe today; re‑enabling zink for the compositor is the
+crux of item 6 and must be tested SAFELY (headless / nested — risk: black console).
 
-- **Hypotheses to test (with item 1's source):** (a) `loader_is_device_render_capable(card0)` /
-  `dri_query_compatible_render_only_device_fd` behavior for our primary node; (b) whether the client
-  must use renderD128; (c) whether gnome‑shell‑on‑llvmpipe's `dmabuf_feedback` `main_device`
-  advertisement blocks the client's HW device match; (d) whether kopper even attempts
-  `vkCreateWaylandSurfaceKHR` now that it's advertised (add an IGPU_TRACE / breakpoint).
-- **Verify (success):** `WAYLAND_DEBUG` shows `zwp_linux_buffer_params` (dmabuf), NOT
-  `wl_shm_pool.create_buffer`; interactive fps; draws keep climbing.
-- **Files:** `guest/icd/infinigpu_wsi.c`, `guest/icd/infinigpu_memory.c`, possibly
-  `guest/linux/infinigpu.c` (render‑node/PRIME) and env/loader knobs.
+- **Verify (success, unchanged):** `WAYLAND_DEBUG` shows `zwp_linux_buffer_params` (dmabuf), NOT
+  `wl_shm_pool.create_buffer`; the compositor advertises `zwp_linux_dmabuf_v1` **v4** with a
+  `main_device` = infinigpu; interactive fps.
+- **Diagnostic tool:** `guest/diagnostics/egl_device_probe.c` (build on host vs the extracted libdrm
+  prefix, run in guest) — re‑confirms the device match in seconds without a Mesa rebuild.
+- **Files:** now primarily item 6 (compositor renderer); the ICD/WSI (`infinigpu_wsi.c`) is NOT at
+  fault (item 5 proves it).
 
 ## 3. Runtime‑verify guest DRM PRIME export  ☑ DONE  (Effort S, Risk low)
 Validated indirectly + strongly by item 5: `vkcube --wsi wayland` creates dmabuf swapchain buffers
@@ -126,16 +127,29 @@ frames via **dmabuf** (0 shm), buffers cycle with releases + presentation feedba
 on the A5000 through our ICD. This is the DXVK/VKD3D games path (windowed); fullscreen already works
 via `VK_KHR_display`. Confirms `6cae301` and the whole native present pipeline.
 
-## 6. mutter/gnome‑shell compositing on the A5000  ☐  (Effort XL, Risk high)  ← ULTIMATE GOAL
+## 6. mutter/gnome‑shell compositing on the A5000  ☐  (Effort XL, Risk high)  ← ULTIMATE GOAL + now the key to item 2
+
+**Item 2's proof promotes this from "ultimate goal" to "the unblock for windowed present too":** a
+compositor on zink→infinigpu will advertise `zwp_linux_dmabuf` **v4 feedback** with a `main_device` =
+infinigpu (or `wl_drm`), which is exactly the render‑device advertisement windowed GL clients need to
+escape the swrast/shm fallback (item 2). Today mutter holds `card0` (KMS master, 4 fds) but advertises
+only dma‑buf **v3** and no `wl_drm` — the signature of a renderer that isn't doing hardware GL/EGL
+dma‑buf. The zink override (`/etc/profile.d/90-infinigpu-zink.sh`) is currently **`.off`**, so mutter's
+GL is on llvmpipe.
 
 The whole desktop on the GPU: mutter renders the composited framebuffer on zink→infinigpu and
 page‑flips to KMS scanout (the already‑proven single‑consumer delivery the host encoder reads). GBM
 EGL already loads zink→infinigpu. Sub‑blockers: (a) mutter's GBM/KMS *scanout* surface (not
 surfaceless) on zink; (b) importing client dmabufs on the GPU is blocked by item 7 (`driverID`);
-(c) it needs GLES3 (item 9?) — TBD. **Test SAFELY first** (`gnome-shell --headless
---virtual-monitor`, or `--nested`) before touching the live session (risk: black console).
+(c) it needs GLES3 (item 9?) — TBD. **Test SAFELY first** — the concrete next experiment: launch a
+**nested/headless** shell on zink and confirm it advertises dma‑buf v4 feedback:
+`env MESA_LOADER_DRIVER_OVERRIDE=zink GALLIUM_DRIVER=zink dbus-run-session -- gnome-shell --headless
+--virtual-monitor 1280x720` (or `--nested`), then run `es2gears_wayland` against THAT shell's
+`WAYLAND_DISPLAY` and check `WAYLAND_DEBUG` for `zwp_linux_buffer_params` (dmabuf) vs `wl_shm`. Never
+touch the live session first (risk: black console).
 
-- **Files:** none in‑repo initially (config/experiment); then likely `infinigpu_physical_device.c`.
+- **Files:** none in‑repo initially (config/experiment: the `.off` zink profile, a nested‑shell
+  harness); then likely `infinigpu_physical_device.c` (GLES3 / driverID for item 7).
 
 ## 7. Unblock zink INVALID‑modifier dmabuf import (`driverID`)  ☐  (Effort S–XL, Risk med)
 
