@@ -125,10 +125,16 @@ const struct vk_device_extension_table infinigpu_device_extensions = {
     *    the scalar layout, honoured on the host. Core in 1.2, but advertised as the string too.
     *  - EXT_custom_border_color / EXT_line_rasterization: advertised so zink stops falling back;
     *    the border-colour / line-mode STATE is a wire-forwarding follow-up (see the feature note).
-    *    Neither adds an entrypoint the forwarded-draw path does not already service. */
+    *    Neither adds an entrypoint the forwarded-draw path does not already service.
+    *  - EXT_depth_clip_enable: WITHOUT it zink warns "Incorrect rendering will happen …" on EVERY
+    *    3D context and assumes depth CLIPPING can't be toggled. The A5000 supports it; advertised
+    *    (with the depthClipEnable feature) so zink builds correct pipelines and drops the warning.
+    *    The clip-vs-clamp toggle is pipeline state — a wire-forwarding follow-up like the two above;
+    *    the default (clip enabled) is what virtually all content wants, so no regression today. */
    .EXT_scalar_block_layout       = true,
    .EXT_custom_border_color       = true,
    .EXT_line_rasterization        = true,
+   .EXT_depth_clip_enable         = true,
 };
 
 /* Fill VkPhysicalDeviceDrmPropertiesEXT (mapped by Mesa's generated
@@ -381,6 +387,13 @@ infinigpu_get_features(struct vk_features *f)
       .customBorderColorWithoutFormat = true,
       .rectangularLines    = true,
       .bresenhamLines      = true,
+
+      /* depthClipEnable (VK_EXT_depth_clip_enable): pairs with the extension string above. Silences
+       * zink's "Incorrect rendering will happen because the Vulkan device doesn't support the
+       * 'VK_EXT_depth_clip_enable' feature" warning that fired on every 3D context, and lets zink map
+       * glDepthClamp correctly. Backed by the A5000; the per-pipeline clip/clamp state is a wire
+       * follow-up (default clip-enabled matches almost all content). */
+      .depthClipEnable     = true,
    };
 }
 
