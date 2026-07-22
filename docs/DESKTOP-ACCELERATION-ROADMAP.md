@@ -225,12 +225,21 @@ machinery is now format‑parameterized — `HostGpu::render_clear_format(w, h, 
 (`render_clear` delegates to it with RGBA8/4, byte‑compatible). GPU test
 `render_clear_fp16_target_on_gpu` clears an `R16G16B16A16_SFLOAT` target and decodes the half‑float
 readback (`[0.5,0.25,1.0,1.0]` round‑trips), **proving the A5000 renders into and reads back a
-non‑RGBA8 (fp16) target** — exactly the capability the `DEVICE_LOST` above was missing. Remaining host
-work to finish item 9: thread a forwarded color‑format through `build_pipeline`/`build_render_pass` +
-the forwarded executors (they still pin `R8G8B8A8_UNORM` at `lib.rs:2069`/`:2739`/`:4108`) so a
-forwarded draw can target it; render‑to‑texture/FBO in the forwarded model (a GLES3 app renders to an
-off‑screen target then samples it); MSAA render pass + resolve for `MaxSamples ≥ 4`; non‑RGBA8 texture
-pixels on the wire.
+non‑RGBA8 (fp16) target** — exactly the capability the `DEVICE_LOST` above was missing.
+
+**Increment 2 done + validated:** the forwarded‑DRAW color format is now threaded through the
+non‑cached executor (`render_triangle_inner` + `format_bpp` + the public
+`HostGpu::render_forwarded_format(...)`; the four RGBA8 callers pass the scanout format, byte‑compatible).
+GPU test `render_forwarded_triangle_to_fp16_on_gpu` rasterizes the built‑in shader triangle onto an
+`R16G16B16A16_SFLOAT` target (bg=3374 / triangle=722 px), proving the pipeline + render‑pass + executor
+path — not just the attachment — is format‑flexible. Regression‑checked (RGBA8 forwarded / deterministic /
+dma‑buf export all still pass).
+
+Remaining host work to finish item 9: thread the format through the CACHED present hot‑path
+(`render_forwarded_cached_present` at `lib.rs:2739` — needs the format in the size‑keyed scratch cache
++ readback bpp); render‑to‑texture/FBO in the forwarded model (a GLES3 app renders to an off‑screen
+target then samples it — the architecturally deep piece); MSAA render pass + resolve for
+`MaxSamples ≥ 4`; non‑RGBA8 texture pixels on the wire.
 
 - **Files:** `guest/icd/infinigpu_physical_device.c`.
 

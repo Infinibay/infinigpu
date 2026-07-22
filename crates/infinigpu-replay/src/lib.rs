@@ -340,6 +340,27 @@ fn map_blend_op(v: u32, default: vk::BlendOp) -> vk::BlendOp {
     }
 }
 
+/// Bytes per texel for the color formats the forwarded render path can target (roadmap item 9). The
+/// scanout is RGBA8 (4 B); GLES3 render targets add fp16 (8 B) and single/dual-channel variants.
+/// Unknown formats fall back to 4 (the RGBA8 scanout size) — a safe default for the present path.
+fn format_bpp(format: vk::Format) -> u32 {
+    match format {
+        vk::Format::R8_UNORM | vk::Format::R8_UINT | vk::Format::R8_SINT => 1,
+        vk::Format::R8G8_UNORM | vk::Format::R16_UNORM | vk::Format::R16_SFLOAT => 2,
+        vk::Format::R8G8B8A8_UNORM
+        | vk::Format::R8G8B8A8_SRGB
+        | vk::Format::B8G8R8A8_UNORM
+        | vk::Format::B8G8R8A8_SRGB
+        | vk::Format::R16G16_SFLOAT
+        | vk::Format::R32_SFLOAT
+        | vk::Format::B10G11R11_UFLOAT_PACK32
+        | vk::Format::E5B9G9R9_UFLOAT_PACK32 => 4,
+        vk::Format::R16G16B16A16_SFLOAT | vk::Format::R32G32_SFLOAT => 8,
+        vk::Format::R32G32B32A32_SFLOAT => 16,
+        _ => 4,
+    }
+}
+
 /// Map a [`SamplerCfg`]'s addressing to a `VkSamplerAddressMode` + the matching `VkBorderColor`
 /// (ABI 0.15). Clamp-to-border wins over repeat; its border preset picks one of the three standard
 /// FLOAT presets (no custom-border-colour EXT). Without clamp-to-border the border colour is unused,
@@ -2690,7 +2711,30 @@ impl HostGpu {
     /// clear. Returns the read-back frame.
     pub fn render_triangle(&self, width: u32, height: u32, bg: [f32; 4]) -> R<Frame> {
         let (frame, _) =
-            self.render_triangle_inner(width, height, bg, &ForwardedDraw::builtin_triangle(), false)?;
+            self.render_triangle_inner(
+                width,
+                height,
+                bg,
+                &ForwardedDraw::builtin_triangle(),
+                false,
+                vk::Format::R8G8B8A8_UNORM,
+            )?;
+        Ok(frame)
+    }
+
+    /// Item 9: render a forwarded draw to a caller-chosen color `format` (fp16/RG/… — a GLES3 render
+    /// target) instead of the RGBA8 scanout, and read it back. Uses the non-cached executor; the
+    /// returned [`Frame::rgba`] is the raw target bytes (`width*height*format_bpp(format)`). Backward
+    /// compatible with [`render_forwarded`](Self::render_forwarded) at `R8G8B8A8_UNORM`.
+    pub fn render_forwarded_format(
+        &self,
+        width: u32,
+        height: u32,
+        bg: [f32; 4],
+        draw: &ForwardedDraw,
+        format: vk::Format,
+    ) -> R<Frame> {
+        let (frame, _) = self.render_triangle_inner(width, height, bg, draw, false, format)?;
         Ok(frame)
     }
 
@@ -2711,7 +2755,8 @@ impl HostGpu {
         if self.scratch_enabled {
             return self.render_forwarded_cached(width, height, bg, draw);
         }
-        let (frame, _) = self.render_triangle_inner(width, height, bg, draw, false)?;
+        let (frame, _) =
+            self.render_triangle_inner(width, height, bg, draw, false, vk::Format::R8G8B8A8_UNORM)?;
         Ok(frame)
     }
 
@@ -2732,7 +2777,8 @@ impl HostGpu {
         if self.scratch_enabled {
             return self.render_forwarded_cached_present(width, height, bg, draw, present);
         }
-        let (frame, _) = self.render_triangle_inner(width, height, bg, draw, false)?;
+        let (frame, _) =
+            self.render_triangle_inner(width, height, bg, draw, false, vk::Format::R8G8B8A8_UNORM)?;
         let tp = Instant::now();
         let presented = present(&frame.rgba);
         Ok(PresentStats {
@@ -4386,6 +4432,7 @@ impl HostGpu {
             [0.05, 0.05, 0.08, 1.0],
             &ForwardedDraw::builtin_triangle(),
             true,
+            vk::Format::R8G8B8A8_UNORM,
         )?;
         let export = export.ok_or("device does not support external-memory fd export")?;
         Ok((frame, export))
@@ -4398,13 +4445,15 @@ impl HostGpu {
         bg: [f32; 4],
         draw: &ForwardedDraw,
         export: bool,
+        format: vk::Format,
     ) -> R<(Frame, Option<DmaBufExport>)> {
         if export && self.external_fd.is_none() {
             return Err("device does not support external-memory fd export".into());
         }
-        const FORMAT: vk::Format = vk::Format::R8G8B8A8_UNORM;
+        // Item 9: the color target format is caller-chosen (RGBA8 scanout by default; fp16/RG/… for
+        // GLES3 render targets). `export` (dma-buf scanout) is only ever RGBA8, so bpp tracks `format`.
         let dev = &self.device;
-        let size = width as u64 * height as u64 * 4;
+        let size = width as u64 * height as u64 * format_bpp(format) as u64;
 
         // Everything created below is registered into `sc` and freed on Drop — so any early `?`
         // (e.g. a guest-forwarded pipeline that fails to compile) can't leak on the shared device.
@@ -4415,7 +4464,7 @@ impl HostGpu {
             dev.create_image(
                 &vk::ImageCreateInfo::default()
                     .image_type(vk::ImageType::TYPE_2D)
-                    .format(FORMAT)
+                    .format(format)
                     .extent(vk::Extent3D { width, height, depth: 1 })
                     .mip_levels(1)
                     .array_layers(1)
@@ -4445,7 +4494,7 @@ impl HostGpu {
                 &vk::ImageViewCreateInfo::default()
                     .image(image)
                     .view_type(vk::ImageViewType::TYPE_2D)
-                    .format(FORMAT)
+                    .format(format)
                     .subresource_range(color_range()),
                 None,
             )?
@@ -4454,7 +4503,7 @@ impl HostGpu {
 
         // ---- render pass + graphics pipeline (Fix A: memoized across submits when caching is
         // enabled; the pipeline uses dynamic viewport+scissor so one entry serves every size) ----
-        let (render_pass, pipeline, _layout) = self.pipeline_for(&mut sc, draw, FORMAT)?;
+        let (render_pass, pipeline, _layout) = self.pipeline_for(&mut sc, draw, format)?;
 
         // ---- framebuffer (per-frame; binds this frame's view to the render pass) ----
         let views = [view];
@@ -5002,6 +5051,55 @@ mod tests {
             assert!((g - c).abs() < 0.01, "fp16 channel {i}: got {g}, expected {c} (full readback {got:?})");
         }
         eprintln!("render_clear_fp16_target_on_gpu: OK (fp16 readback {got:?})");
+    }
+
+    /// Item 9, next step after the fp16 clear: a real forwarded DRAW (the built-in shader triangle)
+    /// rasterizes onto an `R16G16B16A16_SFLOAT` target on the A5000, not just a clear. Proves the
+    /// pipeline/render-pass/executor path (not only the attachment) is format-flexible — the missing
+    /// host capability behind GLES3 float render targets. Verifies the fp16 frame both keeps the
+    /// cleared background AND contains triangle-covered pixels that differ from it.
+    #[test]
+    #[ignore = "needs a Vulkan GPU"]
+    fn render_forwarded_triangle_to_fp16_on_gpu() {
+        let gpu = match HostGpu::open() {
+            Ok(g) => g,
+            Err(e) => {
+                eprintln!("skipping: no GPU ({e})");
+                return;
+            }
+        };
+        fn f16(h: u16) -> f32 {
+            let e = (h >> 10) & 0x1f;
+            let m = (h & 0x3ff) as f32;
+            if e == 0 {
+                m * 2f32.powi(-24)
+            } else if e == 0x1f {
+                f32::INFINITY
+            } else {
+                (1.0 + m / 1024.0) * 2f32.powi(e as i32 - 15)
+            }
+        }
+        let (w, h) = (64u32, 64u32);
+        let bg = [0.1f32, 0.1, 0.1, 1.0];
+        let frame = gpu
+            .render_forwarded_format(w, h, bg, &ForwardedDraw::builtin_triangle(), vk::Format::R16G16B16A16_SFLOAT)
+            .expect("forwarded triangle to fp16 target on the A5000");
+        assert_eq!(frame.rgba.len(), (w * h * 8) as usize, "fp16 = 8 bytes/pixel");
+        // Decode each pixel's RGB (fp16) and count background vs triangle-covered pixels.
+        let (mut bg_px, mut tri_px) = (0u32, 0u32);
+        for p in frame.rgba.chunks_exact(8) {
+            let r = f16(u16::from_le_bytes([p[0], p[1]]));
+            let g = f16(u16::from_le_bytes([p[2], p[3]]));
+            let b = f16(u16::from_le_bytes([p[4], p[5]]));
+            if (r - 0.1).abs() < 0.02 && (g - 0.1).abs() < 0.02 && (b - 0.1).abs() < 0.02 {
+                bg_px += 1;
+            } else if r + g + b > 0.25 {
+                tri_px += 1; // a lit, interpolated triangle fragment
+            }
+        }
+        assert!(bg_px > 100, "fp16 target must keep the cleared background ({bg_px} px)");
+        assert!(tri_px > 100, "a real triangle must rasterize onto the fp16 target ({tri_px} px)");
+        eprintln!("render_forwarded_triangle_to_fp16_on_gpu: OK (bg={bg_px}, triangle={tri_px})");
     }
 
     // Phase-1 host half: the FORWARDED-SPIR-V path must produce the same GPU render as the
