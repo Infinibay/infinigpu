@@ -213,8 +213,9 @@ forwarded draw to a non‑RGBA8 target mismatches the host → `VK_ERROR_DEVICE_
 surfaceless pbuffer whose config selection picked a new format lost the device; also confirms the
 existing guest `glReadPixels` "delivery wall"). **So item 9 is genuinely host‑side XL:** prerequisites
 are (a) a **format‑flexible forwarded‑render** (build the render pass + color image from the forwarded
-format, not a hardcoded RGBA8) so float/RG/integer render targets work; (b) **MSAA** render pass +
-resolve to report `MaxSamples ≥ 4`; (c) **wire support for non‑RGBA8 texture pixels** (today
+format, not a hardcoded RGBA8) so float/RG/integer render targets work — **DONE** (increments 1 & 2);
+(b) **MSAA** render pass + resolve to report `MaxSamples ≥ 4` — **DONE** (increment 3); (c) **wire
+support for non‑RGBA8 texture pixels** (today
 `TextureDescWire` is RGBA8‑only, so sampled float/integer textures aren't representable). Only with the
 host backing them is it safe to advertise the formats. The guest‑side format table (which extensions
 each VkFormat unlocks) is now known exactly, so the guest half is a 30‑line follow‑on once the host
@@ -235,11 +236,25 @@ GPU test `render_forwarded_triangle_to_fp16_on_gpu` rasterizes the built‑in sh
 path — not just the attachment — is format‑flexible. Regression‑checked (RGBA8 forwarded / deterministic /
 dma‑buf export all still pass).
 
+**Increment 3 done + validated — the last `ver_3_0` limit (`MaxSamples ≥ 4`):** the host now
+rasterizes + resolves **4× MSAA** on the A5000. New self‑contained `HostGpu::render_triangle_msaa(w, h,
+bg, samples)` builds an inline MSAA render pass (multisample color attachment 0 + a single‑sample
+**resolve** attachment 1, `resolve_attachments`), a pipeline with `rasterizationSamples = N`, draws the
+built‑in triangle, and the subpass end auto‑resolves into the readback target. Fail‑closed on
+`framebufferColorSampleCounts` (queried live). Kept off the cached single‑sample hot‑path on purpose
+(MSAA targets are created on demand, not per frame); cleanup reuses `RenderScratch`'s generic slots
+(resolve→`image`, MSAA→`depth_image`, both freed by the type‑generic `Drop`). GPU test
+`render_triangle_msaa_on_gpu` renders the triangle single‑sample **and** at 4× and asserts the resolve
+adds partial‑coverage edge pixels the hard edge can't (measured: single‑sample blend=50 → 4× blend=125,
+**AA edge gain = 75 px** around the perimeter). This is the Vulkan capability zink reads `GL_MAX_SAMPLES`
+from, so with the guest advertising `sampleCounts ≥ 4` the `MaxSamples ≥ 4` gate is satisfied.
+
 Remaining host work to finish item 9: thread the format through the CACHED present hot‑path
-(`render_forwarded_cached_present` at `lib.rs:2739` — needs the format in the size‑keyed scratch cache
-+ readback bpp); render‑to‑texture/FBO in the forwarded model (a GLES3 app renders to an off‑screen
-target then samples it — the architecturally deep piece); MSAA render pass + resolve for
-`MaxSamples ≥ 4`; non‑RGBA8 texture pixels on the wire.
+(`render_forwarded_cached_present` — needs the format in the size‑keyed scratch cache + readback bpp);
+render‑to‑texture/FBO in the forwarded model (a GLES3 app renders to an off‑screen target then samples
+it — the architecturally deep piece); non‑RGBA8 texture pixels on the wire. Then the guest‑side re‑add:
+format‑props for the float/RG/integer/packed formats **and** `sampleCounts ≥ 4` in the ICD's reported
+limits (the ~30‑line follow‑on that was reverted because the host couldn't yet back the advertised caps).
 
 - **Files:** `guest/icd/infinigpu_physical_device.c`.
 
