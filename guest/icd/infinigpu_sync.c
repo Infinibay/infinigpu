@@ -307,10 +307,26 @@ infinigpu_forward_to_image(struct infinigpu_device *dev, struct infinigpu_image 
    return VK_SUCCESS;
 }
 
+/* Byte size of one vertex-attribute element for a wire vk_vformat — the gather uses it to repack each
+ * attribute tightly. Unknown maps to the widest (16 B) to match the host's fail-safe format mapping. */
+static uint32_t
+infinigpu_vformat_size(uint32_t fmt)
+{
+   switch (fmt) {
+   case INFINIGPU_VFORMAT_R32_SFLOAT:          return 4;
+   case INFINIGPU_VFORMAT_R32G32_SFLOAT:       return 8;
+   case INFINIGPU_VFORMAT_R32G32B32_SFLOAT:    return 12;
+   case INFINIGPU_VFORMAT_R32G32B32A32_SFLOAT: return 16;
+   case INFINIGPU_VFORMAT_R8G8B8A8_UNORM:      return 4;
+   case INFINIGPU_VFORMAT_R32_UINT:            return 4;
+   default:                                    return 16;
+   }
+}
+
 /* Phase-2b/2c: forward a real mesh (bound vertex/index buffers + multi-draw) via the command-list
  * encoder. The bound pipeline captured a non-zero vertex stride, so the app reads a vertex buffer;
- * we read its host-mapped bytes (whole vertices from the bound offset to the buffer end), build the
- * attr/draw wire arrays, and encode — plus a bound descriptor set's sampled texture (Phase-2c). */
+ * we GATHER every attribute (across all bindings zink split them into) into one interleaved buffer,
+ * build the attr/draw wire arrays, and encode — plus a bound descriptor set's sampled texture (Phase-2c). */
 static VkResult
 infinigpu_replay_cmdlist(struct infinigpu_device *dev, struct infinigpu_cmd_buffer *cmd,
                          struct infinigpu_pipeline *p,
@@ -330,10 +346,18 @@ infinigpu_replay_cmdlist(struct infinigpu_device *dev, struct infinigpu_cmd_buff
          ? INFINIGPU_VK_TOPOLOGY_TRIANGLE_STRIP
          : INFINIGPU_VK_TOPOLOGY_TRIANGLE_LIST;
 
-   /* Vertex source: a MESH binds a vertex buffer (stride>0 → whole vertices from the
-    * CmdBindVertexBuffers offset to the buffer end); a BUFFERLESS draw (stride==0, e.g. vkcube pulling
+   /* Vertex source: a MESH binds vertex buffer(s); a BUFFERLESS draw (attr_count==0, e.g. vkcube pulling
     * vertices from a UBO by gl_VertexIndex) binds none — vdata=NULL, vlen=0, and the shader reads the
-    * forwarded UBO/SSBO captured below. The host's replay builds an empty vertex-input for stride==0. */
+    * forwarded UBO/SSBO captured below. The host's replay builds an empty vertex-input for stride==0.
+    *
+    * GATHER: zink maps each GL attribute to its own Vulkan binding (position→binding 0, colour→binding
+    * 1, …), so we cannot forward "binding 0" and call it done — every other attribute would read zero.
+    * Instead we repack ALL attributes from their source bindings/buffers into one tightly-interleaved
+    * buffer with a synthesized layout the existing single-binding host replays unchanged. `packed_off[a]`
+    * is attribute a's offset in the packed vertex; `packed_stride` is the packed vertex size. We gather
+    * the most whole vertices EVERY referenced binding can supply (mirrors the old whole-buffer capture, so
+    * any firstVertex / index / vertexOffset the draws use stays in range). A binding with no bound buffer
+    * or a zero stride contributes a ZEROED attribute rather than failing the whole draw. */
    struct infinigpu_buffer *vb = cmd->vbuf;
    IGPU_TRACE("cmdlist: stride=%u vbuf=%p map=%p total=%llu voff=%llu attrs=%u vs=%uB fs=%uB draws=%u",
               p->vertex_stride, (void *)vb, vb ? vb->map : NULL,
@@ -342,14 +366,65 @@ infinigpu_replay_cmdlist(struct infinigpu_device *dev, struct infinigpu_cmd_buff
               vs->spirv_size, fs->spirv_size, cmd->draw_count);
    const uint8_t *vdata = NULL;
    uint32_t vlen = 0;
-   if (p->vertex_stride > 0) {
-      if (!vb || !vb->map || cmd->vbuf_offset >= vb->total_size)
+   uint32_t packed_stride = 0;
+   uint8_t *packed = NULL;
+   struct VertexAttrWire attrs[INFINIGPU_MAX_ATTRS];
+   if (p->attr_count > 0) {
+      uint32_t packed_off[INFINIGPU_MAX_ATTRS];
+      uint32_t asize[INFINIGPU_MAX_ATTRS];
+      for (uint32_t a = 0; a < p->attr_count; a++) {
+         asize[a] = infinigpu_vformat_size(p->attrs[a].format);
+         packed_off[a] = packed_stride;
+         packed_stride += (asize[a] + 3u) & ~3u;   /* keep each attribute 4-aligned */
+      }
+      /* How many whole vertices each attribute can supply. The last vertex needs only
+       * `offset + attr.offset + size` bytes, NOT a trailing full stride — a tightly-packed buffer ends
+       * exactly at the last attribute's final byte, so counting whole strides would drop that vertex
+       * (e.g. a colour binding at bind-offset 8, stride 20 in a 60 B buffer holds 3 vec3s, not 2).
+       * An attribute whose binding is unbound/too small doesn't bound the count — it is zero-filled. */
+      uint32_t max_vert = UINT32_MAX;
+      bool any_valid = false;
+      for (uint32_t a = 0; a < p->attr_count; a++) {
+         uint32_t b = p->attrs[a].binding;
+         struct infinigpu_buffer *bb = cmd->vbufs[b];
+         uint32_t bstride = cmd->vbuf_strides[b] ? cmd->vbuf_strides[b] : p->binding_stride[b];
+         if (!bb || !bb->map || bstride == 0)
+            continue;
+         uint64_t first_byte = (uint64_t)cmd->vbuf_offsets[b] + p->attrs[a].offset;
+         if (first_byte + asize[a] > bb->total_size)
+            continue;   /* not even one vertex of this attribute fits — zero-fill it */
+         uint32_t vc = (uint32_t)((bb->total_size - first_byte - asize[a]) / bstride) + 1u;
+         if (vc < max_vert)
+            max_vert = vc;
+         any_valid = true;
+      }
+      if (!any_valid || max_vert == 0)
          return vk_errorf(dev, VK_ERROR_UNKNOWN, "cmdlist draw without a valid vertex buffer");
-      vdata = (const uint8_t *)vb->map + cmd->vbuf_offset;
-      uint64_t vavail = vb->total_size - cmd->vbuf_offset;
-      vlen = (uint32_t)((vavail / p->vertex_stride) * p->vertex_stride);
-      if (vlen == 0)
-         return vk_errorf(dev, VK_ERROR_UNKNOWN, "vertex buffer smaller than one vertex");
+      size_t total = (size_t)max_vert * packed_stride;
+      packed = malloc(total ? total : 1);
+      if (!packed)
+         return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
+      memset(packed, 0, total);   /* unbound / clamped attributes read as zero (fail-safe, never garbage) */
+      for (uint32_t a = 0; a < p->attr_count; a++) {
+         attrs[a].location = p->attrs[a].location;
+         attrs[a].format = p->attrs[a].format;
+         attrs[a].offset = packed_off[a];
+         uint32_t b = p->attrs[a].binding;
+         struct infinigpu_buffer *bb = cmd->vbufs[b];
+         uint32_t bstride = cmd->vbuf_strides[b] ? cmd->vbuf_strides[b] : p->binding_stride[b];
+         if (!bb || !bb->map || bstride == 0)
+            continue;   /* attribute left zeroed */
+         const uint8_t *base = (const uint8_t *)bb->map + cmd->vbuf_offsets[b];
+         const uint8_t *bend = (const uint8_t *)bb->map + bb->total_size;
+         for (uint32_t v = 0; v < max_vert; v++) {
+            const uint8_t *src = base + (uint64_t)v * bstride + p->attrs[a].offset;
+            if (src + asize[a] > bend)
+               continue;   /* clamp: never read past the source buffer */
+            memcpy(packed + (size_t)v * packed_stride + packed_off[a], src, asize[a]);
+         }
+      }
+      vdata = packed;
+      vlen = (uint32_t)total;
    }
 
    /* Index buffer: forwarded only if a draw is indexed (the host treats index presence as global,
@@ -364,24 +439,22 @@ infinigpu_replay_cmdlist(struct infinigpu_device *dev, struct infinigpu_cmd_buff
    uint32_t ilen = 0;
    if (any_indexed) {
       struct infinigpu_buffer *ib = cmd->ibuf;
-      if (!ib || !ib->map || cmd->ibuf_offset >= ib->total_size)
+      if (!ib || !ib->map || cmd->ibuf_offset >= ib->total_size) {
+         free(packed);
          return vk_errorf(dev, VK_ERROR_UNKNOWN, "indexed draw without a valid index buffer");
+      }
       uint32_t istride = (cmd->index_type == INFINIGPU_INDEX_TYPE_U32) ? 4u : 2u;
       idata = (const uint8_t *)ib->map + cmd->ibuf_offset;
       uint64_t iavail = ib->total_size - cmd->ibuf_offset;
       ilen = (uint32_t)((iavail / istride) * istride);
    }
 
-   /* Wire arrays: attrs from the pipeline's captured vertex-input, draws from the recorded list. */
-   struct VertexAttrWire attrs[INFINIGPU_MAX_ATTRS];
-   for (uint32_t a = 0; a < p->attr_count; a++) {
-      attrs[a].location = p->attrs[a].location;
-      attrs[a].format = p->attrs[a].format;
-      attrs[a].offset = p->attrs[a].offset;
-   }
+   /* Wire arrays: `attrs` was synthesized by the gather above (packed layout); draws from the recorded list. */
    struct DrawCmdWire *draws = malloc(sizeof(*draws) * cmd->draw_count);
-   if (!draws)
+   if (!draws) {
+      free(packed);
       return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
+   }
    for (uint32_t i = 0; i < cmd->draw_count; i++) {
       draws[i].count = cmd->draws[i].count;
       draws[i].instance_count = cmd->draws[i].instance_count;
@@ -543,6 +616,7 @@ infinigpu_replay_cmdlist(struct infinigpu_device *dev, struct infinigpu_cmd_buff
    if (!payload) {
       free(draws);
       free(texpix);
+      free(packed);
       return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
    }
 
@@ -570,7 +644,7 @@ infinigpu_replay_cmdlist(struct infinigpu_device *dev, struct infinigpu_cmd_buff
       payload, cap, width, height, bg, 0,
       vs->spirv, vs->spirv_size / 4, fs->spirv, fs->spirv_size / 4,
       vs->entrypoint, fs->entrypoint,
-      p->vertex_stride, attrs, p->attr_count,
+      packed_stride, attrs, p->attr_count,
       vdata, vlen, idata, ilen, cmd->index_type,
       topo_final, depth_flags,
       cmd->push_const, cmd->push_const_len,
@@ -581,6 +655,7 @@ infinigpu_replay_cmdlist(struct infinigpu_device *dev, struct infinigpu_cmd_buff
       raster_flags);
    free(draws);
    free(texpix);
+   free(packed);
    if (n == 0) {
       free(payload);
       return vk_errorf(dev, VK_ERROR_UNKNOWN, "cmdlist payload did not fit");

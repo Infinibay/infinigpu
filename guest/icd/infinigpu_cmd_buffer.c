@@ -29,6 +29,9 @@ infinigpu_cmd_reset_state(struct infinigpu_cmd_buffer *cmd)
    cmd->draw_count = 0;
    cmd->vbuf = NULL;
    cmd->vbuf_offset = 0;
+   memset(cmd->vbufs, 0, sizeof(cmd->vbufs));
+   memset(cmd->vbuf_offsets, 0, sizeof(cmd->vbuf_offsets));
+   memset(cmd->vbuf_strides, 0, sizeof(cmd->vbuf_strides));
    cmd->ibuf = NULL;
    cmd->ibuf_offset = 0;
    cmd->index_type = INFINIGPU_INDEX_TYPE_U16;
@@ -204,12 +207,19 @@ infinigpu_CmdBindVertexBuffers2(VkCommandBuffer commandBuffer, uint32_t firstBin
                                 const VkDeviceSize *pStrides)
 {
    VK_FROM_HANDLE(infinigpu_cmd_buffer, cmd, commandBuffer);
-   /* The wire carries a single interleaved binding 0; capture it, ignore higher bindings. */
+   /* Capture EVERY binding — the submit-time gather repacks them into the single interleaved wire buffer.
+    * pStrides (EDS/VK_EXT_extended_dynamic_state) overrides the pipeline's static stride when present. */
    for (uint32_t i = 0; i < bindingCount; i++) {
-      if (firstBinding + i != 0)
+      uint32_t b = firstBinding + i;
+      if (b >= INFINIGPU_MAX_VBINDINGS)
          continue;
-      cmd->vbuf = pBuffers ? infinigpu_buffer_from_handle(pBuffers[i]) : NULL;
-      cmd->vbuf_offset = pOffsets ? pOffsets[i] : 0;
+      cmd->vbufs[b] = pBuffers ? infinigpu_buffer_from_handle(pBuffers[i]) : NULL;
+      cmd->vbuf_offsets[b] = pOffsets ? pOffsets[i] : 0;
+      cmd->vbuf_strides[b] = pStrides ? (uint32_t)pStrides[i] : 0;
+      if (b == 0) {
+         cmd->vbuf = cmd->vbufs[0];         /* legacy binding-0 alias (trace + has-vbuf gate) */
+         cmd->vbuf_offset = cmd->vbuf_offsets[0];
+      }
    }
 }
 

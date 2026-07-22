@@ -65,10 +65,13 @@ extern "C" {
 /* A graphics pipeline forwards at most a vertex + fragment stage for now. */
 #define INFINIGPU_MAX_STAGES 2
 
-/* Phase-2b recording limits. The wire is single-binding (interleaved binding 0), so we capture
- * at most this many vertex-input attributes and this many draws per command buffer, and cap
- * push constants at the Vulkan hardware maximum (256 B). */
+/* Phase-2b recording limits. The wire is single-binding (interleaved binding 0), but real apps —
+ * and zink, which maps each GL attribute to its OWN Vulkan binding — bind attributes across many
+ * bindings/buffers, so we capture the layout of up to this many bindings and gather them into one
+ * packed vertex buffer at submit (infinigpu_sync.c). We capture at most this many vertex-input
+ * attributes and draws per command buffer, and cap push constants at the Vulkan maximum (256 B). */
 #define INFINIGPU_MAX_ATTRS 16
+#define INFINIGPU_MAX_VBINDINGS 16
 #define INFINIGPU_MAX_DRAWS 512
 #define INFINIGPU_MAX_PUSH_CONST 256
 
@@ -149,11 +152,15 @@ struct infinigpu_pipeline_stage {
    uint32_t spirv_size;          /* bytes */
 };
 
-/* One captured vertex-input attribute (binding 0), pre-mapped to a wire `vk_vformat`. */
+/* One captured vertex-input attribute, pre-mapped to a wire `vk_vformat`. `offset` is the attribute's
+ * offset WITHIN its source binding's stride (VkVertexInputAttributeDescription.offset); `binding` is the
+ * source binding index. The submit-time gather (infinigpu_sync.c) reads this attribute from binding
+ * `binding`'s bound buffer and repacks all attributes into one interleaved single-binding wire buffer. */
 struct infinigpu_vertex_attr {
    uint32_t location;
    uint32_t format;   /* infinigpu_abi vk_vformat (INFINIGPU_VFORMAT_*) */
    uint32_t offset;
+   uint32_t binding;
 };
 
 struct infinigpu_pipeline {
@@ -163,11 +170,15 @@ struct infinigpu_pipeline {
    uint32_t stage_count;
    struct infinigpu_pipeline_stage stages[INFINIGPU_MAX_STAGES];
 
-   /* Phase-2b vertex-input capture (binding 0 only — the wire is single-binding). `vertex_stride`
-    * 0 ⇒ the pipeline reads no vertex buffer, so submit uses the bufferless FORWARDED path. */
+   /* Phase-2b vertex-input capture. `vertex_stride` is binding 0's stride and gates the vertex path
+    * (0 ⇒ the pipeline reads no vertex buffer, so submit uses the bufferless FORWARDED path). Attributes
+    * are captured across ALL bindings (each carries its `.binding`); `binding_stride[b]` is binding b's
+    * stride (0 ⇒ that binding is unused, or its stride is dynamic and comes from CmdBindVertexBuffers2).
+    * At submit the gather reads each attribute from its binding's buffer and repacks them interleaved. */
    uint32_t vertex_stride;
    uint32_t attr_count;
    struct infinigpu_vertex_attr attrs[INFINIGPU_MAX_ATTRS];
+   uint32_t binding_stride[INFINIGPU_MAX_VBINDINGS];
    /* Phase-2d depth-test state, pre-packed as a ForwardedCmdListTail.depth_flags bitfield (0 ⇒ none). */
    uint32_t depth_flags;
    /* Phase-2d-A5 static rasterization+blend state, pre-packed as a ForwardedCmdListTail.raster_flags
@@ -296,9 +307,15 @@ struct infinigpu_cmd_buffer {
    uint32_t draw_vertex_count;                  /* last CmdDraw vertexCount (bufferless fallback path) */
    uint32_t draw_count;                         /* number of draws recorded (entries in draws[]) */
 
-   /* Phase-2b bound geometry (binding 0 + index buffer) + the multi-draw list. */
-   struct infinigpu_buffer *vbuf;               /* CmdBindVertexBuffers2 binding 0 */
+   /* Phase-2b bound geometry + the multi-draw list. Vertex buffers are captured per binding (zink binds
+    * each GL attribute to its own binding), then gathered at submit. `vbuf`/`vbuf_offset` alias binding 0
+    * so the trace + the has-vertex-buffer decision keep reading it. `vbuf_strides[b]` is the dynamic
+    * per-binding stride from CmdBindVertexBuffers2's pStrides (0 ⇒ use the pipeline's binding_stride[b]). */
+   struct infinigpu_buffer *vbuf;               /* CmdBindVertexBuffers2 binding 0 (alias of vbufs[0]) */
    uint64_t vbuf_offset;
+   struct infinigpu_buffer *vbufs[INFINIGPU_MAX_VBINDINGS];
+   uint64_t vbuf_offsets[INFINIGPU_MAX_VBINDINGS];
+   uint32_t vbuf_strides[INFINIGPU_MAX_VBINDINGS];
    struct infinigpu_buffer *ibuf;               /* CmdBindIndexBuffer2 */
    uint64_t ibuf_offset;
    uint32_t index_type;                         /* INFINIGPU_INDEX_TYPE_U16 / _U32 */

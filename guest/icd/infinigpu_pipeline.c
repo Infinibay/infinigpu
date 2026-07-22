@@ -139,26 +139,33 @@ infinigpu_graphics_pipeline_init(struct infinigpu_device *dev,
                     ? ci->pInputAssemblyState->topology
                     : VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
 
-   /* Phase-2b: capture the vertex-input layout (binding 0 only — the wire is single-binding).
-    * `vertex_stride` stays 0 when the pipeline reads no vertex buffer, which routes submit to the
-    * bufferless FORWARDED path (SM-generated vertices, e.g. a fullscreen triangle). */
+   /* Phase-2b: capture the vertex-input layout across ALL bindings. The wire is single-binding, but zink
+    * maps each GL attribute to its own Vulkan binding (position→binding 0, colour→binding 1, …), so
+    * capturing binding 0 alone silently drops every other attribute — the shader then reads zero for
+    * colour/normal/uv (a positioned but black triangle). We record every binding's stride and every
+    * attribute with its source binding; the submit-time gather (infinigpu_sync.c) reads each attribute
+    * from its binding's buffer and repacks them into one interleaved wire buffer. `vertex_stride` stays
+    * binding 0's stride: 0 ⇒ the pipeline reads no vertex buffer, routing submit to the bufferless
+    * FORWARDED path (SM-generated vertices, e.g. a fullscreen triangle). */
    const VkPipelineVertexInputStateCreateInfo *vi = ci->pVertexInputState;
    if (vi) {
       for (uint32_t b = 0; b < vi->vertexBindingDescriptionCount; b++) {
-         if (vi->pVertexBindingDescriptions[b].binding == 0) {
+         uint32_t bi = vi->pVertexBindingDescriptions[b].binding;
+         if (bi == 0)
             p->vertex_stride = vi->pVertexBindingDescriptions[b].stride;
-            break;
-         }
+         if (bi < INFINIGPU_MAX_VBINDINGS)
+            p->binding_stride[bi] = vi->pVertexBindingDescriptions[b].stride;
       }
       for (uint32_t a = 0; a < vi->vertexAttributeDescriptionCount; a++) {
          const VkVertexInputAttributeDescription *ad = &vi->pVertexAttributeDescriptions[a];
-         if (ad->binding != 0)
-            continue; /* multi-binding not on the wire yet — binding-0 attrs only */
+         if (ad->binding >= INFINIGPU_MAX_VBINDINGS)
+            continue; /* out of the bindings we can gather from — skip (fail-safe: a zeroed attribute) */
          if (p->attr_count >= INFINIGPU_MAX_ATTRS)
             return vk_errorf(dev, VK_ERROR_UNKNOWN, "too many vertex attributes");
          p->attrs[p->attr_count].location = ad->location;
          p->attrs[p->attr_count].format = infinigpu_map_vformat(ad->format);
          p->attrs[p->attr_count].offset = ad->offset;
+         p->attrs[p->attr_count].binding = ad->binding;
          p->attr_count++;
       }
    }
