@@ -71,9 +71,12 @@ infinigpu_deps = [
   idep_mesautil,
   idep_vulkan_util,
   idep_vulkan_lite_runtime,
-  # Common WSI (VK_KHR_surface/swapchain + headless/display present). link_whole
-  # inside the idep, so our weak entrypoint overloads resolve. Pulls only libdrm
-  # here (-Dplatforms= empty → no xcb/wayland); libudev is optional (hotplug).
+  # Common WSI (VK_KHR_surface/swapchain + headless/display present + the wsi_wl
+  # Wayland backend that provides vkCreateWaylandSurfaceKHR — the windowed present
+  # gate). link_whole inside the idep, so our weak entrypoint overloads resolve.
+  # With -Dplatforms=wayland this transitively pulls wayland-client; libudev is
+  # optional (hotplug). The .so then needs libwayland-client.so.0 at runtime,
+  # present in any Wayland guest (gnome-shell). See build.sh for the build deps.
   idep_vulkan_wsi,
 ]
 

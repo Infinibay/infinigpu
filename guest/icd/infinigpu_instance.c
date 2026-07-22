@@ -14,9 +14,12 @@
 /* Surface/WSI instance extensions. KHR_surface + KHR_get_surface_capabilities2
  * are the generic swapchain prerequisites (headless present is always compiled
  * in on non-Windows). KHR_display is added when the build has the KMS display
- * backend (VK_USE_PLATFORM_DISPLAY_KHR — the -Dplatforms= empty build defines it
- * whenever the host has KMS+libdrm). No xcb/xlib/wayland client libs are linked,
- * so those surface extensions are deliberately absent. The entrypoints backing
+ * backend (VK_USE_PLATFORM_DISPLAY_KHR). KHR_wayland_surface is added when the
+ * build links wayland-client (-Dplatforms=wayland): it is THE gate for windowed
+ * GPU present — modern zink presents GL-on-Wayland through kopper, which calls
+ * vkCreateWaylandSurfaceKHR directly; without this extension + the wsi_wl backend
+ * compiled in, kopper cannot create a native Wayland VkSurface and EGL falls back
+ * to swrast/llvmpipe (single-buffered wl_shm). The entrypoints backing all of
  * these come from wsi_instance_entrypoints, merged in infinigpu_CreateInstance. */
 const struct vk_instance_extension_table infinigpu_instance_extensions = {
    .KHR_surface                    = true,
@@ -24,6 +27,9 @@ const struct vk_instance_extension_table infinigpu_instance_extensions = {
    .EXT_headless_surface           = true,
 #ifdef VK_USE_PLATFORM_DISPLAY_KHR
    .KHR_display                    = true,
+#endif
+#ifdef VK_USE_PLATFORM_WAYLAND_KHR
+   .KHR_wayland_surface            = true,
 #endif
 };
 

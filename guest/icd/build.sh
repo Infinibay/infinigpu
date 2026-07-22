@@ -20,6 +20,25 @@ MESA_SRC="${MESA_SRC:-$HOME/.cache/infinigpu/mesa}"
 MESA_TAG="mesa-25.0.7"
 DST="$MESA_SRC/src/infinigpu"
 
+# Wayland WSI (-Dplatforms=wayland, for the windowed dmabuf present path) needs wayland-client +
+# wayland-scanner + wayland-protocols at build time. If no system dev packages are installed, a
+# local prefix of EXTRACTED debs works (mirrors the libdrm note above) — the pattern:
+#   apt-get download libwayland-dev libwayland-bin libwayland-client0 libwayland-server0 wayland-protocols
+#   dpkg-deb -x each into $WL/root, then sed -i 's|^prefix=/usr|prefix=$WL/root/usr|' the wayland-*.pc.
+# Auto-prepend that prefix here if present so `stage-icd.sh` / `iby gpu build` need no manual env.
+WL_DEPS="${INFINIGPU_WAYLAND_PREFIX:-$HOME/.cache/infinigpu/waylanddeps/root}"
+if [ -d "$WL_DEPS/usr/lib/x86_64-linux-gnu/pkgconfig" ]; then
+  export PKG_CONFIG_PATH="$WL_DEPS/usr/lib/x86_64-linux-gnu/pkgconfig:$WL_DEPS/usr/share/pkgconfig:${PKG_CONFIG_PATH:-}"
+  export PATH="$WL_DEPS/usr/bin:$PATH"
+  echo ">> using local wayland build deps at $WL_DEPS"
+fi
+# Local extracted libdrm prefix (the "extract the deb" path from the header note).
+DRM_DEPS="${INFINIGPU_LIBDRM_PREFIX:-$HOME/.cache/infinigpu/deps/drm-prefix}"
+if [ -d "$DRM_DEPS/usr/lib/x86_64-linux-gnu/pkgconfig" ]; then
+  export PKG_CONFIG_PATH="$DRM_DEPS/usr/lib/x86_64-linux-gnu/pkgconfig:${PKG_CONFIG_PATH:-}"
+  echo ">> using local libdrm build deps at $DRM_DEPS"
+fi
+
 die() { echo "!! $*" >&2; exit 1; }
 [ -d "$MESA_SRC/.git" ] || die "Mesa checkout not at $MESA_SRC — clone tag $MESA_TAG first (see README)"
 
@@ -59,13 +78,25 @@ if ! grep -q "subdir('infinigpu')" "$srcm"; then
 fi
 
 # --- configure + build ----------------------------------------------------------------
+# Wayland WSI (vkCreateWaylandSurfaceKHR — the windowed-present gate) needs wayland-client at build
+# time. Enable -Dplatforms=wayland only when it resolves (system pkg or the extracted-deb prefix
+# above); otherwise fall back to a headless/display-only build with a loud warning so a fresh
+# checkout without the deps still builds (it just can't do windowed GPU present).
+if pkg-config --exists wayland-client 2>/dev/null; then
+  PLATFORMS="wayland"
+else
+  PLATFORMS=""
+  echo "!! WARNING: wayland-client not found — building WITHOUT the Wayland WSI platform." >&2
+  echo "!!          Windowed GPU present will fall back to swrast/wl_shm. Install libwayland-dev" >&2
+  echo "!!          + wayland-protocols (or extract the debs, see the header note) to enable it." >&2
+fi
 BUILD="$MESA_SRC/build-infinigpu"
 if [ ! -d "$BUILD" ]; then
-  echo ">> meson setup (minimal, vulkan-only)"
+  echo ">> meson setup (minimal, vulkan-only; platforms=[${PLATFORMS:-none}])"
   meson setup "$BUILD" "$MESA_SRC" \
     -Dvulkan-drivers=infinigpu \
     -Dgallium-drivers= \
-    -Dplatforms= \
+    -Dplatforms="$PLATFORMS" \
     -Dglx=disabled -Degl=disabled -Dgbm=disabled -Dopengl=false \
     -Dllvm=disabled \
     -Dvulkan-layers= \
