@@ -262,16 +262,32 @@ GPU test `render_to_sampled_texture_on_gpu` asserts the composite reproduces all
 colours (red=762 / green=753 / blue=753 px) over the pass‑1 dark background (13 496 px) with the pass‑2
 magenta clear **fully overdrawn** (0 leftover px) — i.e. the quad really sampled the GPU‑rendered FBO.
 
-Remaining host work to finish item 9: thread the format through the CACHED present hot‑path
-(`render_forwarded_cached_present` — needs the format in the size‑keyed scratch cache + readback bpp);
-non‑RGBA8 texture pixels on the wire (`TextureDescWire` is RGBA8‑only). Then the guest‑side re‑add:
-format‑props for the float/RG/integer/packed formats **and** `sampleCounts ≥ 4` in the ICD's reported
-limits (the ~30‑line follow‑on that was reverted because the host couldn't yet back the advertised caps).
-The remaining pieces are wire‑ABI + guest work that needs a **live GPU VM** to validate end‑to‑end (the
-current VM is `DEVICE_LOST` from the old `glReadPixels` delivery wall and needs a restart) — the four host
-capabilities behind them are now all proven on the A5000 directly.
+**HOST FOUNDATION for item 9 is now COMPLETE** — the four host capabilities behind GLES3 are all
+proven on the A5000 directly (no VM): format‑flexible clear (inc. 1), format‑flexible forwarded draw
+to an offscreen non‑RGBA8 target (inc. 2), 4× MSAA render+resolve for `MaxSamples ≥ 4` (inc. 3), and
+render‑to‑texture/FBO (inc. 4). *Not* a remaining item: the **cached present** hot‑path stays RGBA8 on
+purpose — it copies pixels straight into the guest **scanout** (RGBA8/BGRA), so a non‑RGBA8 format there
+has no valid consumer; offscreen non‑RGBA8 targets are served by the non‑cached `render_forwarded_format`.
+Changing the perf‑critical size‑keyed scratch‑cache key for a format no production caller can present would
+add 3D‑submit hot‑path risk for zero upside, so it was deliberately left alone.
 
-- **Files:** `guest/icd/infinigpu_physical_device.c`.
+Remaining item‑9 work is **wire‑ABI + guest‑ICD**, and needs a **live GPU VM** to validate end‑to‑end (the
+current VM is `DEVICE_LOST` from the old `glReadPixels` delivery wall and needs a restart):
+1. Carry a render‑target / texture **format** on the forwarded‑submit wire (today none: the device server
+   calls `render_forwarded(w,h,bg,draw)` → host renders RGBA8) so the guest can select the fp16/RG/integer
+   targets the host can now back; the device server routes it to `render_forwarded_format`.
+2. Non‑RGBA8 **texture pixels** on the wire (`TextureDescWire` / replay `Texture` are RGBA8‑only) so sampled
+   float/RG/integer textures (the `ARB_texture_float` / `texture_rg` / `EXT_texture_integer` family) work.
+3. FBO **resource references** on the wire (bind offscreen target of draw A as the sampled input of draw B)
+   — the guest‑ICD side of the render‑to‑texture datapath the host now proves.
+4. Guest **re‑advertise**: format‑props for the float/RG/integer/packed formats **and** `sampleCounts ≥ 4`
+   in the ICD's reported limits (the follow‑on reverted earlier because the host couldn't yet back the caps
+   — now it can, in the correct "host backs it first" order).
+
+- **Files:** host DONE — `crates/infinigpu-replay/src/lib.rs` (`render_clear_format`,
+  `render_forwarded_format`, `render_triangle_msaa`, `render_to_sampled_texture` + `FboScratch`).
+  Remaining — `crates/infinigpu-abi/src/wire.rs`, `crates/infinigpu-device/src/lib.rs`,
+  `guest/icd/infinigpu_physical_device.c` (+ the forwarded‑submit guest path).
 
 ## 10. Forward per‑pipeline BLEND state  ☑  (Effort M, Risk low) — DONE
 
