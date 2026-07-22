@@ -2065,8 +2065,25 @@ impl HostGpu {
     /// render pass that clears it to `clear` (RGBA, 0.0–1.0), copy the result into a
     /// host-visible buffer, and read it back. Exercises instance/device/queue/
     /// command-buffer/render-pass/submit/fence/image-to-buffer-copy on real silicon.
+    /// Delegates to [`render_clear_format`](Self::render_clear_format) with the RGBA8 scanout format.
     pub fn render_clear(&self, width: u32, height: u32, clear: [f32; 4]) -> R<Frame> {
-        const FORMAT: vk::Format = vk::Format::R8G8B8A8_UNORM;
+        self.render_clear_format(width, height, clear, vk::Format::R8G8B8A8_UNORM, 4)
+    }
+
+    /// Format-parameterized [`render_clear`](Self::render_clear) — the foundation for GLES3
+    /// non-RGBA8 render targets (roadmap item 9). The forwarded present path still targets the RGBA8
+    /// scanout, but the host render/copy/readback machinery itself is format-agnostic: this proves the
+    /// A5000 can render into (and read back) an arbitrary color `format` (fp16/RG/integer/…), which is
+    /// the missing host capability behind GLES3 (mutter's `EGL_OPENGL_ES3_BIT`). `bytes_per_pixel` sizes
+    /// the readback (e.g. 4 for RGBA8, 8 for R16G16B16A16). Backward-compatible: RGBA8/4 == the old path.
+    pub fn render_clear_format(
+        &self,
+        width: u32,
+        height: u32,
+        clear: [f32; 4],
+        format: vk::Format,
+        bytes_per_pixel: u32,
+    ) -> R<Frame> {
         let dev = &self.device;
         // RAII cleanup: register each handle into `sc` as it is created so ANY early `?`
         // frees everything instead of leaking it on the long-lived, tenant-shared VkDevice.
@@ -2079,7 +2096,7 @@ impl HostGpu {
             dev.create_image(
                 &vk::ImageCreateInfo::default()
                     .image_type(vk::ImageType::TYPE_2D)
-                    .format(FORMAT)
+                    .format(format)
                     .extent(vk::Extent3D {
                         width,
                         height,
@@ -2117,7 +2134,7 @@ impl HostGpu {
                 &vk::ImageViewCreateInfo::default()
                     .image(image)
                     .view_type(vk::ImageViewType::TYPE_2D)
-                    .format(FORMAT)
+                    .format(format)
                     .subresource_range(color_range()),
                 None,
             )?
@@ -2126,7 +2143,7 @@ impl HostGpu {
 
         // ---- render pass: clear -> store, end in TRANSFER_SRC ----
         let attach = vk::AttachmentDescription::default()
-            .format(FORMAT)
+            .format(format)
             .samples(vk::SampleCountFlags::TYPE_1)
             .load_op(vk::AttachmentLoadOp::CLEAR)
             .store_op(vk::AttachmentStoreOp::STORE)
@@ -2166,9 +2183,9 @@ impl HostGpu {
         sc.framebuffer = framebuffer;
 
         // ---- host-visible readback buffer ----
-        // u64 arithmetic: width*height*4 overflows u32 for large geometries (a debug
+        // u64 arithmetic: width*height*bpp overflows u32 for large geometries (a debug
         // build would panic; callers also bound the geometry — verify-scheduler #1).
-        let size = width as u64 * height as u64 * 4;
+        let size = width as u64 * height as u64 * bytes_per_pixel as u64;
         let buffer = unsafe {
             dev.create_buffer(
                 &vk::BufferCreateInfo::default()
@@ -4940,6 +4957,51 @@ mod tests {
         let dup = unsafe { libc::dup(export.raw_fd()) };
         assert!(dup >= 0, "exported fd not dup-able");
         unsafe { libc::close(dup) };
+    }
+
+    /// Roadmap item 9 (GLES3) host foundation: the host render/copy/readback machinery must handle a
+    /// NON-RGBA8 color target on the A5000, since GLES 3.0 needs float/RG/integer render targets and
+    /// the forwarded executor currently pins RGBA8. Clear an `R16G16B16A16_SFLOAT` (fp16, 8 bpp) target
+    /// to known values and verify the half-float readback decodes back — proving the A5000 renders into
+    /// and reads back an fp16 target, the missing host capability behind mutter's `EGL_OPENGL_ES3_BIT`.
+    #[test]
+    #[ignore = "needs a Vulkan GPU"]
+    fn render_clear_fp16_target_on_gpu() {
+        let gpu = match HostGpu::open() {
+            Ok(g) => g,
+            Err(e) => {
+                eprintln!("skipping: no GPU ({e})");
+                return;
+            }
+        };
+        // IEEE-754 binary16 → f32 (enough for finite, non-negative test values).
+        fn f16_to_f32(h: u16) -> f32 {
+            let exp = (h >> 10) & 0x1f;
+            let mant = (h & 0x3ff) as f32;
+            let sign = if h & 0x8000 != 0 { -1.0 } else { 1.0 };
+            let mag = if exp == 0 {
+                mant * 2f32.powi(-24) // subnormal
+            } else if exp == 0x1f {
+                f32::INFINITY
+            } else {
+                (1.0 + mant / 1024.0) * 2f32.powi(exp as i32 - 15)
+            };
+            sign * mag
+        }
+        let (w, h) = (8u32, 8u32);
+        let clear = [0.5f32, 0.25, 1.0, 1.0]; // exactly representable in fp16
+        let frame = gpu
+            .render_clear_format(w, h, clear, vk::Format::R16G16B16A16_SFLOAT, 8)
+            .expect("fp16 clear render on the A5000");
+        assert_eq!(frame.rgba.len(), (w * h * 8) as usize, "fp16 = 8 bytes/pixel");
+        // Decode the centre pixel's four little-endian half-floats.
+        let idx = (((h / 2) * w + w / 2) * 8) as usize;
+        let chan = |o: usize| f16_to_f32(u16::from_le_bytes([frame.rgba[idx + o], frame.rgba[idx + o + 1]]));
+        let got = [chan(0), chan(2), chan(4), chan(6)];
+        for (i, (g, c)) in got.iter().zip(clear.iter()).enumerate() {
+            assert!((g - c).abs() < 0.01, "fp16 channel {i}: got {g}, expected {c} (full readback {got:?})");
+        }
+        eprintln!("render_clear_fp16_target_on_gpu: OK (fp16 readback {got:?})");
     }
 
     // Phase-1 host half: the FORWARDED-SPIR-V path must produce the same GPU render as the

@@ -220,6 +220,18 @@ host backing them is it safe to advertise the formats. The guest‑side format t
 each VkFormat unlocks) is now known exactly, so the guest half is a 30‑line follow‑on once the host
 lands.
 
+**Host groundwork STARTED + validated on the A5000 (no VM needed):** the host render/copy/readback
+machinery is now format‑parameterized — `HostGpu::render_clear_format(w, h, clear, format, bpp)`
+(`render_clear` delegates to it with RGBA8/4, byte‑compatible). GPU test
+`render_clear_fp16_target_on_gpu` clears an `R16G16B16A16_SFLOAT` target and decodes the half‑float
+readback (`[0.5,0.25,1.0,1.0]` round‑trips), **proving the A5000 renders into and reads back a
+non‑RGBA8 (fp16) target** — exactly the capability the `DEVICE_LOST` above was missing. Remaining host
+work to finish item 9: thread a forwarded color‑format through `build_pipeline`/`build_render_pass` +
+the forwarded executors (they still pin `R8G8B8A8_UNORM` at `lib.rs:2069`/`:2739`/`:4108`) so a
+forwarded draw can target it; render‑to‑texture/FBO in the forwarded model (a GLES3 app renders to an
+off‑screen target then samples it); MSAA render pass + resolve for `MaxSamples ≥ 4`; non‑RGBA8 texture
+pixels on the wire.
+
 - **Files:** `guest/icd/infinigpu_physical_device.c`.
 
 ## 10. Forward per‑pipeline BLEND state  ☑  (Effort M, Risk low) — DONE
