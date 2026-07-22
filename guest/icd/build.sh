@@ -22,10 +22,15 @@ DST="$MESA_SRC/src/infinigpu"
 
 # Wayland WSI (-Dplatforms=wayland, for the windowed dmabuf present path) needs wayland-client +
 # wayland-scanner + wayland-protocols at build time. If no system dev packages are installed, a
-# local prefix of EXTRACTED debs works (mirrors the libdrm note above) — the pattern:
-#   apt-get download libwayland-dev libwayland-bin libwayland-client0 libwayland-server0 wayland-protocols
-#   dpkg-deb -x each into $WL/root, then sed -i 's|^prefix=/usr|prefix=$WL/root/usr|' the wayland-*.pc.
-# Auto-prepend that prefix here if present so `stage-icd.sh` / `iby gpu build` need no manual env.
+# local prefix of EXTRACTED debs works (mirrors the libdrm note above). provision-wayland-deps.sh
+# automates that whole apt-get download + dpkg-deb -x + .pc prefix-rewrite dance (no sudo), so a clean
+# machine builds the Wayland-enabled ICD with no manual steps (roadmap item 12). Best-effort: if it
+# can't run (no apt-get / no network / a sandbox) we fall through to the headless build + warning below.
+# Opt out with INFINIGPU_NO_PROVISION=1 (e.g. a deliberately headless build).
+if [ "${INFINIGPU_NO_PROVISION:-0}" != "1" ]; then
+  bash "$ICD_SRC/provision-wayland-deps.sh" || echo "!! dep provisioning skipped/failed — see warning below if Wayland is missing" >&2
+fi
+# Auto-prepend the extracted prefix here if present so `stage-icd.sh` / `iby gpu build` need no manual env.
 WL_DEPS="${INFINIGPU_WAYLAND_PREFIX:-$HOME/.cache/infinigpu/waylanddeps/root}"
 if [ -d "$WL_DEPS/usr/lib/x86_64-linux-gnu/pkgconfig" ]; then
   export PKG_CONFIG_PATH="$WL_DEPS/usr/lib/x86_64-linux-gnu/pkgconfig:$WL_DEPS/usr/share/pkgconfig:${PKG_CONFIG_PATH:-}"

@@ -227,13 +227,24 @@ is left for a dedicated pass if a real app needs it.
   `crates/infinigpu-replay/src/lib.rs` (`map_sampler_address`, `build_pipeline` depth‑clamp, cache key).
 - **Tests:** `infinigpu-abi` sampler‑border round‑trip. Runtime A5000 validation folded into item 13.
 
-## 12. Build/deploy reproducibility for the Wayland WSI  ☐  (Effort S, Risk low)
+## 12. Build/deploy reproducibility for the Wayland WSI  ☑  (Effort S, Risk low) — DONE
 
-`build.sh` auto‑detects a local extracted‑deb wayland prefix; make the deploy path (`iby gpu build`)
-either install `libwayland-dev`+`wayland-protocols` in its builder or bundle the prefix, so a clean
-machine builds the Wayland‑enabled ICD without manual steps.
+`build.sh` auto‑detected a local extracted‑deb wayland prefix but a clean machine still needed the
+manual `apt-get download` + `dpkg-deb -x` + `.pc` prefix‑rewrite dance, or it silently built a
+headless ICD (windowed present → swrast/wl_shm).
 
-- **Files:** `deploy/build-into.sh`, `deploy/Dockerfile.builder`, `guest/icd/build.sh`.
+**Done:** `guest/icd/provision-wayland-deps.sh` automates that whole recipe — un‑privileged
+(`apt-get download` + `dpkg-deb -x` into `~/.cache/infinigpu/…`, `.pc` prefix rewrite), idempotent
+(no‑ops when the system `-dev` packages resolve or the prefix is already populated), and covers both
+the Wayland deps (libwayland‑dev/bin + the runtime `.so.N` + wayland‑protocols + libffi‑dev) and the
+libdrm prefix. `build.sh` calls it best‑effort before its pkg‑config gate (opt out with
+`INFINIGPU_NO_PROVISION=1`); if it can't run (no apt‑get / no network / a sandbox) the existing
+headless‑build‑with‑warning fallback still fires. So `stage-icd.sh` → `iby gpu build` on a clean host
+now produces the Wayland‑enabled ICD with zero manual steps. The ICD is a **host** artifact bundled by
+`deploy/build-into.sh` (not built inside the Docker builder), so provisioning belongs at the host
+build, not in `Dockerfile.builder`.
+
+- **Files:** `guest/icd/provision-wayland-deps.sh` (new), `guest/icd/build.sh` (best‑effort call).
 
 ## 13. End‑to‑end runtime validation  ☐  (Effort M, Risk low)  ← last
 
