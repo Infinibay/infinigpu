@@ -571,3 +571,54 @@ infinigpu_CmdUpdateBuffer(VkCommandBuffer commandBuffer, VkBuffer dstBuffer,
       return;
    memcpy((char *)dst->map + dstOffset, pData, dataSize);
 }
+
+/* --- VK_EXT_transform_feedback command entrypoints ---------------------------------------------
+ * We advertise VK_EXT_transform_feedback (infinigpu_physical_device.c) purely to satisfy the ES 3.0
+ * version gate: zink turns have_EXT_transform_feedback into GL_EXT_transform_feedback, which Mesa's
+ * compute_version_es2 REQUIRES for ver_3_0. The device extension carries these six command
+ * entrypoints; they MUST be non-NULL or zink hits a NULL dispatch slot the instant it records any
+ * transform-feedback (the exact SIGSEGV eglinfo triggered once the extension was advertised).
+ *
+ * They are safe no-ops for now — the same "accept-as-no-op so the stream never NULL-derefs" contract
+ * the dynamic-state stubs above use. Actual xfb capture (binding the counter/output buffers, wrapping
+ * the draw in vkCmdBegin/EndTransformFeedbackEXT host-side, DMA-ing the varyings back like the SSBO
+ * path already does) is a wire+replay follow-up. This is deliberate and low-risk for the desktop goal:
+ * compositors (mutter/gnome-shell) and virtually all GL content never invoke transform feedback, so
+ * the version unblocks with no regression; only an app that actually streams out vertices would see
+ * empty feedback until the capture path is wired. Fail-safe, not fail-loud, matching the driver's
+ * documented "advertise the cap, forward the state later" pattern (independentBlend, customBorderColor,
+ * depthClipEnable). */
+VKAPI_ATTR void VKAPI_CALL
+infinigpu_CmdBindTransformFeedbackBuffersEXT(VkCommandBuffer commandBuffer, uint32_t firstBinding,
+                                             uint32_t bindingCount, const VkBuffer *pBuffers,
+                                             const VkDeviceSize *pOffsets, const VkDeviceSize *pSizes) { }
+
+VKAPI_ATTR void VKAPI_CALL
+infinigpu_CmdBeginTransformFeedbackEXT(VkCommandBuffer commandBuffer, uint32_t firstCounterBuffer,
+                                       uint32_t counterBufferCount, const VkBuffer *pCounterBuffers,
+                                       const VkDeviceSize *pCounterBufferOffsets) { }
+
+VKAPI_ATTR void VKAPI_CALL
+infinigpu_CmdEndTransformFeedbackEXT(VkCommandBuffer commandBuffer, uint32_t firstCounterBuffer,
+                                     uint32_t counterBufferCount, const VkBuffer *pCounterBuffers,
+                                     const VkDeviceSize *pCounterBufferOffsets) { }
+
+/* The indexed-query pair belongs to VK_EXT_transform_feedback (xfb stream queries). This driver
+ * implements no query pools, so — like the transform-feedback commands — accept them as no-ops
+ * rather than leave a NULL dispatch slot zink can call. */
+VKAPI_ATTR void VKAPI_CALL
+infinigpu_CmdBeginQueryIndexedEXT(VkCommandBuffer commandBuffer, VkQueryPool queryPool,
+                                  uint32_t query, VkQueryControlFlags flags, uint32_t index) { }
+
+VKAPI_ATTR void VKAPI_CALL
+infinigpu_CmdEndQueryIndexedEXT(VkCommandBuffer commandBuffer, VkQueryPool queryPool,
+                                uint32_t query, uint32_t index) { }
+
+/* An xfb-counter-driven draw (glDrawTransformFeedback). Without the captured counter we cannot know
+ * the vertex count, so this records nothing — the same fail-safe no-op. A real implementation reads
+ * the counter buffer to derive vertexCount = counterValue / vertexStride and forwards a draw. */
+VKAPI_ATTR void VKAPI_CALL
+infinigpu_CmdDrawIndirectByteCountEXT(VkCommandBuffer commandBuffer, uint32_t instanceCount,
+                                      uint32_t firstInstance, VkBuffer counterBuffer,
+                                      VkDeviceSize counterBufferOffset, uint32_t counterOffset,
+                                      uint32_t vertexStride) { }

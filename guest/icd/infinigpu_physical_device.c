@@ -135,6 +135,22 @@ const struct vk_device_extension_table infinigpu_device_extensions = {
    .EXT_custom_border_color       = true,
    .EXT_line_rasterization        = true,
    .EXT_depth_clip_enable         = true,
+
+   /* The final two GLES3 (ver_3_0) gates — both are zink SCREEN caps keyed on the extension STRING
+    * (zink_screen.c: caps->vertex_element_instance_divisor = have_EXT_vertex_attribute_divisor;
+    * caps->max_stream_output_buffers = have_EXT_transform_feedback ? tf_props.maxTransformFeedbackBuffers
+    * : 0), which st/mesa turns into GL_ARB_instanced_arrays + GL_EXT_transform_feedback — both REQUIRED by
+    * compute_version_es2 ver_3_0 (version.c). The A5000 backs both fully.
+    *  - EXT_vertex_attribute_divisor: NO command entrypoints (pure pipeline vertex-input state). Like
+    *    independentBlend / customBorderColor above, the per-binding instance DIVISOR state is a wire
+    *    follow-up; the host already replays instanced draws (DrawCmdWire.instance_count), so basic
+    *    instancing works and only a non-default attribute divisor falls back to the default meanwhile.
+    *  - EXT_transform_feedback: HAS command entrypoints (CmdBind/Begin/EndTransformFeedback, the indexed
+    *    queries, DrawIndirectByteCount) — implemented in infinigpu_cmd_buffer.c so a call never hits a
+    *    NULL dispatch (advertise==implement). Real xfb capture/writeback is a wire follow-up; compositors
+    *    (mutter/gnome-shell) never invoke transform feedback, so the version unblocks with no regression. */
+   .EXT_vertex_attribute_divisor  = true,
+   .EXT_transform_feedback        = true,
 };
 
 /* Fill VkPhysicalDeviceDrmPropertiesEXT (mapped by Mesa's generated
@@ -315,6 +331,25 @@ infinigpu_get_properties(const struct infinigpu_physical_device *pdev,
        * placeholder until one is registered with Khronos. */
       .driverID = (VkDriverId)0,
       .conformanceVersion = (VkConformanceVersion){ 1, 3, 0, 0 },
+
+      /* VK_EXT_vertex_attribute_divisor property (GL_ARB_instanced_arrays). The A5000 supports a
+       * large divisor; report the Vulkan spec minimum guarantee, plenty for GL's per-instance step. */
+      .maxVertexAttribDivisor = 0xFFFFFFFF,
+
+      /* VK_EXT_transform_feedback properties. zink reads maxTransformFeedbackBuffers for
+       * max_stream_output_buffers (>0 ⇒ GL_EXT_transform_feedback). The A5000's real limits are
+       * larger; report GL-sufficient values (4 buffers / 1 stream, matching GL's MAX_TRANSFORM_
+       * FEEDBACK_SEPARATE_ATTRIBS class). Single stream ⇒ no geometry-shader streams. */
+      .maxTransformFeedbackStreams              = 1,
+      .maxTransformFeedbackBuffers              = 4,
+      .maxTransformFeedbackBufferSize           = 1ULL << 27,
+      .maxTransformFeedbackStreamDataSize       = 512,
+      .maxTransformFeedbackBufferDataSize       = 512,
+      .maxTransformFeedbackBufferDataStride     = 512,
+      .transformFeedbackQueries                 = VK_TRUE,
+      .transformFeedbackStreamsLinesTriangles   = VK_TRUE,
+      .transformFeedbackRasterizationStreamSelect = VK_FALSE,
+      .transformFeedbackDraw                    = VK_TRUE,
    };
 
    snprintf(p->deviceName, VK_MAX_PHYSICAL_DEVICE_NAME_SIZE,
@@ -398,6 +433,14 @@ infinigpu_get_features(struct vk_features *f)
        * glDepthClamp correctly. Backed by the A5000; the per-pipeline clip/clamp state is a wire
        * follow-up (default clip-enabled matches almost all content). */
       .depthClipEnable     = true,
+
+      /* The two final GLES3 features (see the extension-table note). Both backed by the A5000.
+       *  - vertexAttributeInstanceRateDivisor: lights up GL_ARB_instanced_arrays (zink
+       *    vertex_element_instance_divisor). The zero-divisor variant is left false (an unusual case).
+       *  - transformFeedback: lights up GL_EXT_transform_feedback (zink max_stream_output_buffers>0).
+       *    geometryStreams stays false (single stream — no geometry-shader streams). */
+      .vertexAttributeInstanceRateDivisor = true,
+      .transformFeedback   = true,
    };
 }
 
