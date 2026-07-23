@@ -742,15 +742,24 @@ infinigpu_GetPhysicalDeviceFormatProperties2(
       p->linearTilingFeatures |= dfeats;
    }
    if (infinigpu_sampled_format_supported(format)) {
-      /* Sampled input only (ABI 0.16 GLES3 texture families) — NOT a render target. The host uploads
-       * the pixels in this format (wire tex_format) and samples them; no COLOR_ATTACHMENT/BLEND. */
+      /* ABI 0.16 GLES3 formats — SAMPLED input AND (since the forwarded submit now carries a
+       * render-target format and the host renders it via render_forwarded_format) a RENDER TARGET.
+       * Advertising COLOR_ATTACHMENT here is what makes zink build the R8/R16/GR88/fp16 DRI configs
+       * mutter's GLES3 gate demands ("No DRI config supports native format …"). Safe now: the host
+       * actually backs the format (was the earlier DEVICE_LOST when it hardcoded RGBA8). */
       VkFormatFeatureFlags sfeats =
          VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT |
+         VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT |
          VK_FORMAT_FEATURE_BLIT_SRC_BIT |
+         VK_FORMAT_FEATURE_BLIT_DST_BIT |
          VK_FORMAT_FEATURE_TRANSFER_SRC_BIT |
          VK_FORMAT_FEATURE_TRANSFER_DST_BIT;
+      /* Linear filtering + colour blending are honest for the 8/16-bit float+unorm formats; the 32F
+       * trio commonly lacks HW linear filter / blend, so leave those off it (still a valid render
+       * target, just no GL_LINEAR / blending on 32F). */
       if (infinigpu_sampled_format_filter_linear(format))
-         sfeats |= VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT;
+         sfeats |= VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT |
+                   VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BLEND_BIT;
       p->optimalTilingFeatures |= sfeats;
       p->linearTilingFeatures |= sfeats;
    }
@@ -790,14 +799,8 @@ infinigpu_GetPhysicalDeviceImageFormatProperties2(
         !infinigpu_sampled_format_supported(pImageFormatInfo->format)) ||
        pImageFormatInfo->type != VK_IMAGE_TYPE_2D)
       return VK_ERROR_FORMAT_NOT_SUPPORTED;
-
-   /* A sampled-only format must not be requested as a colour attachment (the host can't back a
-    * non-RGBA8 render target yet) — reject that usage so zink never picks it as a render target. */
-   if (infinigpu_sampled_format_supported(pImageFormatInfo->format) &&
-       !infinigpu_format_supported(pImageFormatInfo->format) &&
-       (pImageFormatInfo->usage & (VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
-                                   VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT)))
-      return VK_ERROR_FORMAT_NOT_SUPPORTED;
+   /* ABI 0.16: the non-RGBA8 GLES3 formats are now full render targets (the host renders the guest's
+    * chosen format), so COLOR_ATTACHMENT usage is accepted — no longer rejected. */
 
    pImageFormatProperties->imageFormatProperties = (VkImageFormatProperties){
       .maxExtent = { 16384, 16384, 1 },
