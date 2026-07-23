@@ -72,7 +72,14 @@ extern "C" {
  * attributes and draws per command buffer, and cap push constants at the Vulkan maximum (256 B). */
 #define INFINIGPU_MAX_ATTRS 16
 #define INFINIGPU_MAX_VBINDINGS 16
-#define INFINIGPU_MAX_DRAWS 512
+/* A real compositor (mutter) records FAR more draws/copies per command buffer than a triangle test:
+ * a damage-heavy frame issues one copy per damage box (zink logs "> 100 copy boxes") plus many draws.
+ * The old caps (DRAWS 512, COPIES 4, UPLOADS 8) overflowed -> vkEndCommandBuffer returned
+ * VK_ERROR_OUT_OF_HOST_MEMORY -> zink discarded the frame -> black screen. Sized generously to clear a
+ * 4K compositor frame; still a fixed ceiling (a frame beyond it fails closed rather than corrupting).
+ * TODO(perf): make these grow dynamically + coalesce adjacent copy boxes, and cap present to ~60fps in
+ * the device server so the forwarded copy volume is bounded regardless of compositor repaint rate. */
+#define INFINIGPU_MAX_DRAWS 4096
 #define INFINIGPU_MAX_PUSH_CONST 256
 
 struct infinigpu_instance {
@@ -262,7 +269,7 @@ struct infinigpu_descriptor_set {
 
 /* A deferred image->buffer copy, executed at submit AFTER the draw so the host
  * writeback is already in the image's memory. Supports the common readback case. */
-#define INFINIGPU_MAX_COPIES 4
+#define INFINIGPU_MAX_COPIES 4096   /* was 4 — a compositor damages hundreds of boxes per frame */
 struct infinigpu_pending_copy {
    struct infinigpu_image *src;
    struct infinigpu_buffer *dst;
@@ -275,7 +282,7 @@ struct infinigpu_pending_copy {
 /* A deferred buffer->image copy (texture UPLOAD), executed at submit BEFORE the draw so a sampled
  * texture staged in a buffer is present in the image's (LINEAR-packed) memory when the forwarded
  * draw reads it. The mirror of infinigpu_pending_copy. */
-#define INFINIGPU_MAX_UPLOADS 8
+#define INFINIGPU_MAX_UPLOADS 1024   /* was 8 — compositor texture/glyph uploads per frame */
 struct infinigpu_pending_upload {
    struct infinigpu_buffer *src;
    struct infinigpu_image *dst;
