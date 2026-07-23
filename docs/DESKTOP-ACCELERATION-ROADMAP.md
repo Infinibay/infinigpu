@@ -137,8 +137,46 @@ frames via **dmabuf** (0 shm), buffers cycle with releases + presentation feedba
 on the A5000 through our ICD. This is the DXVK/VKD3D games path (windowed); fullscreen already works
 via `VK_KHR_display`. Confirms `6cae301` and the whole native present pipeline.
 
-## 6. mutter/gnome‑shell compositing on the A5000  ◐  (Effort XL, Risk high)  ← ULTIMATE GOAL — real blocker now = KMS AddFB
+## 6. mutter/gnome‑shell compositing on the A5000  ◐  (Effort XL, Risk high)  ← ULTIMATE GOAL — blocker chain; #4 root‑caused to the 1 MiB payload cap → fix = zero‑copy blob textures
 
+> **BLOCKER CHAIN (2026‑07‑24) — three gates CLEARED, now stuck on a HOST‑REPLAY GPU FAULT.** Getting the
+> real compositor onto the GPU is not one fix but a series; progress so far, each live‑validated on the A5000:
+> 1. ✅ gbm allocates GPU buffers — `VK_EXT_queue_family_foreign` (`4f4d2f7`).
+> 2. ✅ zink scanout buffer scans out — `VK_EXT_image_drm_format_modifier` (`4fcf8db`): `drmModeAddFB` on a
+>    zink gbm buffer went from 102 failures/boot to 0; gbm_bo_get_fd/handle now valid (isolated + live).
+> 3. ✅ command buffer holds a real frame — caps raised (`4878355`): COPIES 4→4096 etc.; `vkEndCommandBuffer
+>    VK_ERROR_OUT_OF_HOST_MEMORY` (the "> 100 copy boxes" overflow) went to 0.
+> 4. ❌ **DEVICE_LOST — ROOT CAUSE CONFIRMED (2026‑07‑23): the 1 MiB forwarded‑payload cap, NOT a GPU fault.**
+>    With 1–3 fixed the compositor actually forwards render work (device server logged one real
+>    `3D: replaying Vulkan workload op=3 1600x900 → scanout` — a light login frame), but the next
+>    texture‑laden submit returns **`VK_ERROR_DEVICE_LOST`** from vkQueueSubmit; the VkDevice is then lost so
+>    every following submit fails, zink SIGSEGVs in libgallium (doesn't handle DEVICE_LOST) and gnome‑shell
+>    crash‑loops. The A5000 is **NOT** faulted: host `kern.log` shows **zero NVIDIA Xid**, and the device
+>    server logs no error/panic (7000 stays up). The DEVICE_LOST is manufactured in the guest:
+>    `infinigpu_sync.c:280/306` returns it whenever the `SUBMIT_FORWARDED` ioctl returns non‑zero, and the
+>    ioctl returns **`-EINVAL`** because `args->payload_len > IGPU_FWD_MAX_PAYLOAD` (`guest/linux/infinigpu.c`
+>    :601 `= 1 MiB`; enforced :628‑630). WHY the payload exceeds 1 MiB: the ICD's texture gather
+>    (`infinigpu_sync.c:554‑576`) **inlines every sampled texture's FULL pixels** into the payload — one
+>    1080p window texture = 1920×1080×4 = **8.3 MiB ≫ 1 MiB**. A compositor frame samples window textures +
+>    wallpaper, so it can NEVER fit. The one submit that succeeded was the light login screen (no big textures).
+>
+>    **Why not just raise the cap:** the driver is a **PCI device** (`dma_set_mask_and_coherent(DMA_BIT_MASK(64))`
+>    :1220) and stages the payload in ONE `dma_alloc_coherent` (:644) — physically‑contiguous, buddy‑allocator
+>    capped at `MAX_ORDER` (~4 MiB, no CMA). Raising `IGPU_FWD_MAX_PAYLOAD` just trades `-EINVAL` for `-ENOMEM`,
+>    and re‑uploading every texture each frame is GB/s at 60fps — the wrong design.
+>
+>    **FIX (chosen): zero‑copy blob‑referenced textures — reuse the scanout coherency model.** Scanout FBs
+>    (8 MiB) already move guest→host zero‑copy via `CREATE_BLOB`+`ATTACH_BACKING` (`igpu_resource_register`
+>    :685) — guest backing pages mapped by the host, no contiguity needed. Make sampled textures ride the same
+>    path: register a texture's backing memory as a host blob ONCE, put its `res_id` in the wire instead of
+>    inline pixels; the host samples from the live‑mapped guest pages. This (a) drops the payload back under
+>    1 MiB → the existing contiguous staging path works with NO kernel cap change, (b) is zero‑copy so the
+>    host always reads current content → automatic coherency, no per‑frame generation tracking (same as
+>    scanout), and (c) IS the #1 perf win from the cmdstream‑optimization workflow. Spans guest ICD + guest
+>    kernel + host Rust + wire ABI (touchpoint map in progress). Desktop stays on llvmpipe until this lands.
+>
+> --- earlier analysis (KMS AddFB gate, now item 3 above — CLEARED) retained below ---
+>
 > **PARTIAL (2026‑07‑24, commit `4f4d2f7`) — one gate cleared, ONE MORE FOUND. The "DONE/live‑validated"
 > claim in an earlier revision of this file was RETRACTED.** What is actually true:
 >
