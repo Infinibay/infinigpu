@@ -17,6 +17,8 @@
 
 #include <stdlib.h>
 #include <string.h>
+#include <errno.h>
+#include <poll.h>
 
 #include "util/os_time.h"
 #include "util/timespec.h"
@@ -113,6 +115,55 @@ infinigpu_sync_wait(struct vk_device *vk_device, struct vk_sync *vk_sync,
    return VK_SUCCESS;
 }
 
+/* ---- exportable SYNC_FD support (VK_KHR_external_semaphore_fd) --------------
+ *
+ * zink scans out rendered dmabufs to KMS and attaches a per-export SIGNAL
+ * semaphore to each (zink_create_exportable_semaphore → vkCreateSemaphore with a
+ * VkExportSemaphoreCreateInfo{SYNC_FD} pNext). vk_common_CreateSemaphore only
+ * accepts that export-ci if some supported vk_sync_type advertises the SYNC_FD
+ * handle type, which (vk_semaphore.c: vk_sync_semaphore_{export,import}_types)
+ * requires BOTH export_sync_file AND import_sync_file to be non-NULL. If create
+ * returns NULL, zink's submit_queue appends nothing to bs->signal_semaphores yet
+ * still reads sem[i++] once per dmabuf export (zink_batch.c) → out-of-bounds read
+ * → the compositor SIGSEGVs a few frames into compositing. Providing these two
+ * callbacks is what makes create succeed and keeps the two counts aligned.
+ *
+ * Our submit is IMMEDIATE/synchronous (SUBMIT_FORWARDED blocks until the host GPU
+ * write completes — see the file header), so by the time GetSemaphoreFdKHR runs
+ * post-submit the sync is already signalled with NO outstanding GPU work. */
+static VkResult
+infinigpu_sync_export_sync_file(UNUSED struct vk_device *vk_device,
+                                UNUSED struct vk_sync *vk_sync, int *sync_file)
+{
+   /* fd == -1 is the canonical "already-signalled" sync_file: Vulkan explicitly
+    * lets vkGetSemaphoreFdKHR return -1 for a SYNC_FD export whose payload has no
+    * pending fence, and zink's importer tolerates it (DMA_BUF_IOCTL_IMPORT_SYNC_
+    * FILE → EINVAL → treated as success). Honest, not a stub: a synchronous submit
+    * genuinely leaves no work to fence. */
+   *sync_file = -1;
+   return VK_SUCCESS;
+}
+
+static VkResult
+infinigpu_sync_import_sync_file(struct vk_device *vk_device,
+                                struct vk_sync *vk_sync, int sync_file)
+{
+   /* Contract: after import the sync must signal when the file signals; sync_file
+    * == -1 means "signal immediately". We cannot defer a foreign fence into our
+    * CPU binary sync, so we resolve it HERE (best-effort, bounded poll) and then
+    * mark signalled. Only zink's external-buffer acquire path
+    * (zink_screen_export_dmabuf_semaphore) ever imports a real fd; the compositor
+    * render→scanout submit only exports. vk_common owns and closes the fd. */
+   if (sync_file >= 0) {
+      struct pollfd pfd = { .fd = sync_file, .events = POLLIN };
+      int r;
+      do {
+         r = poll(&pfd, 1, 1000 /* ms — bound so a stuck producer can't wedge us */);
+      } while (r < 0 && errno == EINTR);
+   }
+   return infinigpu_sync_signal(vk_device, vk_sync, 0);
+}
+
 const struct vk_sync_type infinigpu_sync_type = {
    .size = sizeof(struct infinigpu_sync),
    .features = VK_SYNC_FEATURE_BINARY |
@@ -132,6 +183,10 @@ const struct vk_sync_type infinigpu_sync_type = {
    .signal = infinigpu_sync_signal,
    .reset = infinigpu_sync_reset,
    .wait = infinigpu_sync_wait,
+   /* SYNC_FD export/import — advertises the SYNC_FD external-semaphore handle
+    * type so zink's dmabuf-export signal semaphores create successfully. */
+   .export_sync_file = infinigpu_sync_export_sync_file,
+   .import_sync_file = infinigpu_sync_import_sync_file,
 };
 
 /* ------------------------------------------------------------ queue submit */

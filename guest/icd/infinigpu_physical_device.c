@@ -97,6 +97,20 @@ const struct vk_device_extension_table infinigpu_device_extensions = {
    .KHR_external_memory           = true,
    .KHR_external_memory_fd        = true,
 
+   /* THE fix for the item-6 gate-5 compositor SIGSEGV. When zink scans a rendered
+    * buffer out to KMS it attaches a per-export SIGNAL semaphore created with a
+    * VkExportSemaphoreCreateInfo{SYNC_FD} (zink_create_exportable_semaphore). If we
+    * do NOT advertise external_semaphore_fd, that vkCreateSemaphore returns NULL and
+    * zink's submit_queue reads one semaphore per dmabuf export from an array it never
+    * appended to → OOB → gnome-shell core-dumps a few frames into compositing. With
+    * this advertised (and the SYNC_FD export/import callbacks on infinigpu_sync_type),
+    * create succeeds; our synchronous submit means the exported fence is already
+    * signalled, so vkGetSemaphoreFdKHR returns fd == -1 ("nothing to wait on"), which
+    * KMS import tolerates. KHR_external_semaphore is core in 1.3 but advertised here
+    * for the dependency, mirroring the KHR_external_memory pair above. */
+   .KHR_external_semaphore        = true,
+   .KHR_external_semaphore_fd     = true,
+
    /* M3 present path: the WSI DRM/display swapchain creates its images with the
     * dma-buf external handle type (wsi_configure_native_image passes
     * VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT), then exports each via

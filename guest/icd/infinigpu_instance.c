@@ -25,6 +25,9 @@ const struct vk_instance_extension_table infinigpu_instance_extensions = {
    .KHR_surface                    = true,
    .KHR_get_surface_capabilities2  = true,
    .EXT_headless_surface           = true,
+   /* Instance-side dependency of the device's KHR_external_semaphore_fd (which
+    * fixes the compositor SIGSEGV). Core in 1.1+, advertised here explicitly. */
+   .KHR_external_semaphore_capabilities = true,
 #ifdef VK_USE_PLATFORM_DISPLAY_KHR
    .KHR_display                    = true,
 #endif
