@@ -280,6 +280,10 @@ pub fn map_tex_format(tag: u32) -> vk::Format {
         T::R32G32_SFLOAT => vk::Format::R32G32_SFLOAT,
         T::R32G32B32A32_SFLOAT => vk::Format::R32G32B32A32_SFLOAT,
         T::R8G8B8A8_SRGB => vk::Format::R8G8B8A8_SRGB,
+        T::B10G11R11_UFLOAT => vk::Format::B10G11R11_UFLOAT_PACK32,
+        T::A2B10G10R10_UNORM => vk::Format::A2B10G10R10_UNORM_PACK32,
+        T::E5B9G9R9_UFLOAT => vk::Format::E5B9G9R9_UFLOAT_PACK32,
+        T::R8G8B8A8_SNORM => vk::Format::R8G8B8A8_SNORM,
         _ => vk::Format::R8G8B8A8_UNORM,
     }
 }
@@ -380,6 +384,8 @@ fn format_bpp(format: vk::Format) -> u32 {
         | vk::Format::R16G16_SFLOAT
         | vk::Format::R32_SFLOAT
         | vk::Format::B10G11R11_UFLOAT_PACK32
+        | vk::Format::A2B10G10R10_UNORM_PACK32
+        | vk::Format::R8G8B8A8_SNORM
         | vk::Format::E5B9G9R9_UFLOAT_PACK32 => 4,
         vk::Format::R16G16B16A16_SFLOAT | vk::Format::R32G32_SFLOAT => 8,
         vk::Format::R32G32B32A32_SFLOAT => 16,

@@ -61,6 +61,10 @@
 #define INFINIGPU_TEX_FORMAT_R32G32_SFLOAT 7u
 #define INFINIGPU_TEX_FORMAT_R32G32B32A32_SFLOAT 8u
 #define INFINIGPU_TEX_FORMAT_R8G8B8A8_SRGB 9u
+#define INFINIGPU_TEX_FORMAT_B10G11R11_UFLOAT 10u  /* GL_R11F_G11F_B10F -> GL_EXT_color_buffer_float */
+#define INFINIGPU_TEX_FORMAT_A2B10G10R10_UNORM 11u /* GL_RGB10_A2 -> GL_EXT_texture_type_2_10_10_10_REV */
+#define INFINIGPU_TEX_FORMAT_E5B9G9R9_UFLOAT 12u   /* GL_RGB9_E5  -> GL_EXT_texture_shared_exponent (ES3) */
+#define INFINIGPU_TEX_FORMAT_R8G8B8A8_SNORM 13u    /* GL_RGBA8_SNORM -> GL_EXT_texture_snorm (ES3) */
 /* Sentinel returned by infinigpu_vkformat_to_tex_format() for a format the wire can't represent yet
  * (⇒ forward a placeholder rather than mis-tagging). Never sent on the wire. */
 #define INFINIGPU_TEX_FORMAT_UNSUPPORTED 0xffffffffu

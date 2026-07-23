@@ -746,12 +746,25 @@ pub mod tex_format {
     pub const R32G32_SFLOAT: u32 = 7;
     pub const R32G32B32A32_SFLOAT: u32 = 8;
     pub const R8G8B8A8_SRGB: u32 = 9;
+    /// Packed 32-bit float `R11F_G11F_B10F` (`VK_FORMAT_B10G11R11_UFLOAT_PACK32`) — the renderable
+    /// format `GL_EXT_color_buffer_float` gates on. 4 bytes/pixel.
+    pub const B10G11R11_UFLOAT: u32 = 10;
+    /// Packed 10-bit `RGB10_A2` (`VK_FORMAT_A2B10G10R10_UNORM_PACK32`) — the texture format
+    /// `GL_EXT_texture_type_2_10_10_10_REV` gates on. 4 bytes/pixel.
+    pub const A2B10G10R10_UNORM: u32 = 11;
+    /// Packed shared-exponent `RGB9_E5` (`VK_FORMAT_E5B9G9R9_UFLOAT_PACK32`) — the sampled-only format
+    /// `GL_EXT_texture_shared_exponent` gates on (an ES 3.0 requirement). 4 bytes/pixel.
+    pub const E5B9G9R9_UFLOAT: u32 = 12;
+    /// `RGBA8_SNORM` (`VK_FORMAT_R8G8B8A8_SNORM`) — the sampled-only format `GL_EXT_texture_snorm`
+    /// gates on (an ES 3.0 requirement). 4 bytes/pixel.
+    pub const R8G8B8A8_SNORM: u32 = 13;
 
     /// Bytes per pixel for a `tex_format` tag; `0` ⇒ **unknown** (callers fail-closed on it rather than
     /// mis-sizing the pixel copy). Keep in sync with the host's `map_tex_format` in infinigpu-replay.
     pub const fn bytes_per_pixel(tag: u32) -> u32 {
         match tag {
-            RGBA8_UNORM | R8G8B8A8_SRGB | R32_SFLOAT | R16G16_SFLOAT => 4,
+            RGBA8_UNORM | R8G8B8A8_SRGB | R32_SFLOAT | R16G16_SFLOAT | B10G11R11_UFLOAT
+            | A2B10G10R10_UNORM | E5B9G9R9_UFLOAT | R8G8B8A8_SNORM => 4,
             R8_UNORM => 1,
             R8G8_UNORM | R16_SFLOAT => 2,
             R16G16B16A16_SFLOAT | R32G32_SFLOAT => 8,

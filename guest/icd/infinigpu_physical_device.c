@@ -278,6 +278,10 @@ infinigpu_get_properties(const struct infinigpu_physical_device *pdev,
       .maxFramebufferWidth                  = 16384,
       .maxFramebufferHeight                 = 16384,
       .maxFramebufferLayers                 = 2048,
+      /* Single-sample only for now. 4x MSAA (GL_MAX_SAMPLES>=4, an ES 3.1 concern — NOT in the ES 3.0
+       * ver_3_0 gate) waits until the forwarded-submit path carries a sample count: the host backs 4x
+       * (render_triangle_msaa, validated) but render_forwarded_format renders single-sample, so
+       * advertising 4x here would be an advertise-without-implement for a forwarded MSAA draw. */
       .framebufferColorSampleCounts         = VK_SAMPLE_COUNT_1_BIT,
       .framebufferDepthSampleCounts         = VK_SAMPLE_COUNT_1_BIT,
       .framebufferStencilSampleCounts       = VK_SAMPLE_COUNT_1_BIT,
@@ -680,25 +684,44 @@ infinigpu_sampled_format_supported(VkFormat format)
    case VK_FORMAT_R32_SFLOAT:
    case VK_FORMAT_R32G32_SFLOAT:
    case VK_FORMAT_R32G32B32A32_SFLOAT:
+   /* Packed formats that unblock the last two GLES3 texture extensions:
+    *   B10G11R11_UFLOAT_PACK32 == GL_R11F_G11F_B10F -> GL_EXT_color_buffer_float
+    *   A2B10G10R10_UNORM_PACK32 == GL_RGB10_A2      -> GL_EXT_texture_type_2_10_10_10_REV
+    * Both are renderable+sampled on the A5000; wire tags 10/11 carry them to the host. */
+   case VK_FORMAT_B10G11R11_UFLOAT_PACK32:
+   case VK_FORMAT_A2B10G10R10_UNORM_PACK32:
       return true;
    default:
       return false;
    }
 }
 
-/* Linear filtering is honest for the 8/16-bit float+unorm formats (the host sampler does bilinear);
- * 32-bit-float linear filtering is commonly unsupported HW-side and GL gates on it, so advertise only
- * NEAREST-capable SAMPLED for the 32F trio (still fully usable, just not GL_LINEAR). */
+/* Linear filtering is honest for EVERY sampled format we advertise: the host sampler runs on the
+ * A5000, which supports SAMPLED_IMAGE_FILTER_LINEAR on the 32-bit-float formats too (unlike the
+ * commodity-HW assumption GL gates on). Advertising 32F linear is what exposes GL_OES_texture_float_linear,
+ * the last of the three ES3 texture extensions. */
 static bool
 infinigpu_sampled_format_filter_linear(VkFormat format)
 {
+   (void)format;
+   return true;
+}
+
+/* Sampled-ONLY formats (ABI 0.16, wire tags 12/13): the two remaining ES 3.0 texture families that are
+ * NOT color-renderable on the A5000 — shared-exponent RGB9_E5 and RGBA8_SNORM. GL only needs them as
+ * SAMPLER inputs (st_extensions texture_mapping: EXT_texture_shared_exponent / EXT_texture_snorm), so
+ * advertise SAMPLED (+linear, the host sampler does bilinear) but deliberately NOT COLOR_ATTACHMENT:
+ * neither is renderable in Vulkan on NVIDIA, so letting zink pick one as a render target would fail
+ * render-pass creation host-side (DEVICE_LOST). Kept separate from the renderable set above. */
+static bool
+infinigpu_sampled_only_format_supported(VkFormat format)
+{
    switch (format) {
-   case VK_FORMAT_R32_SFLOAT:
-   case VK_FORMAT_R32G32_SFLOAT:
-   case VK_FORMAT_R32G32B32A32_SFLOAT:
-      return false;
-   default:
+   case VK_FORMAT_E5B9G9R9_UFLOAT_PACK32:
+   case VK_FORMAT_R8G8B8A8_SNORM:
       return true;
+   default:
+      return false;
    }
 }
 
@@ -763,6 +786,19 @@ infinigpu_GetPhysicalDeviceFormatProperties2(
       p->optimalTilingFeatures |= sfeats;
       p->linearTilingFeatures |= sfeats;
    }
+   if (infinigpu_sampled_only_format_supported(format)) {
+      /* SAMPLED input only (RGB9_E5 / RGBA8_SNORM) — no COLOR_ATTACHMENT (not renderable on the A5000).
+       * Linear filtering is honest (host sampler does bilinear). This is what exposes the ES3
+       * GL_EXT_texture_shared_exponent / GL_EXT_texture_snorm. */
+      const VkFormatFeatureFlags ofeats =
+         VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT |
+         VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT |
+         VK_FORMAT_FEATURE_BLIT_SRC_BIT |
+         VK_FORMAT_FEATURE_TRANSFER_SRC_BIT |
+         VK_FORMAT_FEATURE_TRANSFER_DST_BIT;
+      p->optimalTilingFeatures |= ofeats;
+      p->linearTilingFeatures |= ofeats;
+   }
    if (infinigpu_vertex_format_supported(format))
       p->bufferFeatures |= VK_FORMAT_FEATURE_VERTEX_BUFFER_BIT;
 
@@ -794,13 +830,20 @@ infinigpu_GetPhysicalDeviceImageFormatProperties2(
    const VkPhysicalDeviceImageFormatInfo2 *pImageFormatInfo,
    VkImageFormatProperties2 *pImageFormatProperties)
 {
+   bool sampled_only = infinigpu_sampled_only_format_supported(pImageFormatInfo->format);
    if ((!infinigpu_format_supported(pImageFormatInfo->format) &&
         !infinigpu_depth_format_supported(pImageFormatInfo->format) &&
-        !infinigpu_sampled_format_supported(pImageFormatInfo->format)) ||
+        !infinigpu_sampled_format_supported(pImageFormatInfo->format) &&
+        !sampled_only) ||
        pImageFormatInfo->type != VK_IMAGE_TYPE_2D)
       return VK_ERROR_FORMAT_NOT_SUPPORTED;
    /* ABI 0.16: the non-RGBA8 GLES3 formats are now full render targets (the host renders the guest's
-    * chosen format), so COLOR_ATTACHMENT usage is accepted — no longer rejected. */
+    * chosen format), so COLOR_ATTACHMENT usage is accepted — no longer rejected. The two sampled-only
+    * formats (RGB9_E5 / RGBA8_SNORM) are the exception: reject render-target usage the host can't back. */
+   if (sampled_only &&
+       (pImageFormatInfo->usage & (VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
+                                   VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT)))
+      return VK_ERROR_FORMAT_NOT_SUPPORTED;
 
    pImageFormatProperties->imageFormatProperties = (VkImageFormatProperties){
       .maxExtent = { 16384, 16384, 1 },
