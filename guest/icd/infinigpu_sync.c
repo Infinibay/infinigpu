@@ -344,6 +344,18 @@ infinigpu_vkformat_to_tex_format(VkFormat f)
    }
 }
 
+/* Render-target format tag for a forwarded submit's VulkanWorkload.color_format (ABI 0.16). Like the
+ * texture mapper, but an unsupported format — notably the BGRA8/RGBA8 window scanout, which the host's
+ * default path handles — maps to RGBA8_UNORM(0). So ONLY a genuine non-RGBA8 off-screen FBO target
+ * (fp16/RG/…) sets a non-zero tag and takes the host's format-aware render path; everything else stays
+ * on the untouched RGBA8 scanout/zero-copy path. */
+static uint32_t
+infinigpu_render_target_format(VkFormat f)
+{
+   uint32_t tag = infinigpu_vkformat_to_tex_format(f);
+   return tag == INFINIGPU_TEX_FORMAT_UNSUPPORTED ? INFINIGPU_TEX_FORMAT_RGBA8_UNORM : tag;
+}
+
 /* Phase-2b/2c: forward a real mesh (bound vertex/index buffers + multi-draw) via the command-list
  * encoder. The bound pipeline captured a non-zero vertex stride, so the app reads a vertex buffer;
  * we GATHER every attribute (across all bindings zink split them into) into one interleaved buffer,
@@ -678,9 +690,11 @@ infinigpu_replay_cmdlist(struct infinigpu_device *dev, struct infinigpu_cmd_buff
          : INFINIGPU_VK_TOPOLOGY_TRIANGLE_LIST,
       &raster_flags, &depth_flags, &topo_final);
 
-   /* scanout_addr=0: the KMD overwrites it with the target BO's dma_addr. */
+   /* scanout_addr=0: the KMD overwrites it with the target BO's dma_addr. color_format from the
+    * render-target image so an off-screen non-RGBA8 FBO (GLES3) is rendered in its own format. */
    const size_t n = infinigpu_encode_forwarded_cmdlist(
       payload, cap, width, height, bg, 0,
+      infinigpu_render_target_format(img->vk.format),
       vs->spirv, vs->spirv_size / 4, fs->spirv, fs->spirv_size / 4,
       vs->entrypoint, fs->entrypoint,
       packed_stride, attrs, p->attr_count,
@@ -774,9 +788,12 @@ infinigpu_replay_cmd_buffer(struct infinigpu_device *dev,
          if (!payload)
             return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
 
-         /* scanout_addr=0: the KMD overwrites it with the target BO's dma_addr. */
+         /* scanout_addr=0: the KMD overwrites it with the target BO's dma_addr. color_format from the
+          * render-target image (0=RGBA8 scanout default; non-zero = off-screen non-RGBA8 FBO). */
          const size_t n = infinigpu_encode_forwarded(
-            payload, cap, width, height, bg, 0, cmd->draw_vertex_count, topo,
+            payload, cap, width, height, bg, 0,
+            infinigpu_render_target_format(img->vk.format),
+            cmd->draw_vertex_count, topo,
             vs->spirv, vs->spirv_size / 4, fs->spirv, fs->spirv_size / 4,
             vs->entrypoint, fs->entrypoint);
          if (n == 0) {

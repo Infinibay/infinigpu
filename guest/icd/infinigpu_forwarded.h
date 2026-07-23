@@ -136,6 +136,7 @@ struct TextureDescWire;
 size_t infinigpu_encode_forwarded(uint8_t *out, size_t cap,
                                   uint32_t width, uint32_t height,
                                   const float bg[4], uint64_t scanout_addr,
+                                  uint32_t color_format,
                                   uint32_t vertex_count, uint32_t topology,
                                   const uint32_t *vspirv, uint32_t vspirv_words,
                                   const uint32_t *fspirv, uint32_t fspirv_words,
@@ -181,6 +182,7 @@ struct ForwardedUbo {
 size_t infinigpu_encode_forwarded_cmdlist(
     uint8_t *out, size_t cap,
     uint32_t width, uint32_t height, const float bg[4], uint64_t scanout_addr,
+    uint32_t color_format,
     const uint32_t *vspirv, uint32_t vspirv_words,
     const uint32_t *fspirv, uint32_t fspirv_words,
     const char *vertex_entry, const char *fragment_entry,

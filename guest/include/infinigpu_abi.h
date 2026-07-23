@@ -383,7 +383,16 @@ struct VulkanWorkload {
   uint32_t op;
   uint32_t width;
   uint32_t height;
-  uint32_t _pad;
+  /**
+   * Render-target colour format ([`tex_format`], ABI 0.16 — reuses the previously-`_pad` slot, so no
+   * size change and an older guest that left it `0` renders `RGBA8_UNORM` exactly as before). `0`
+   * (`RGBA8_UNORM`) is the scanout/default path (untouched, incl. the zero-copy fast path). A non-zero
+   * tag means the guest is rendering to an OFF-SCREEN target in that format (a GLES3 FBO: fp16/RG/…),
+   * so the host renders in it (`render_forwarded_format`) and DMA-writes `w*h*bytes_per_pixel` back to
+   * `scanout_addr` (the target BO). This is what makes advertising the non-RGBA8 renderable formats
+   * safe — the host actually backs the format instead of the old hardcoded `R8G8B8A8`.
+   */
+  uint32_t color_format;
   float bg[4];
   uint64_t scanout_addr;
 };

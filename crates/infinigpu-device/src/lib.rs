@@ -146,6 +146,42 @@ impl SharedGpu {
         }
     }
 
+    /// Item 9 (ABI 0.16): like [`Self::render_forwarded`] but renders into the caller's render-target
+    /// colour format (a wire [`infinigpu_abi::wire::tex_format`] tag → `VkFormat` host-side) instead of
+    /// the hardcoded RGBA8 — the host half of an off-screen GLES3 FBO (fp16/RG/…). Returns the raw
+    /// `w*h*bytes_per_pixel` target bytes for the caller to DMA into the target BO. `None` on
+    /// GPU-open/render failure (logged). Device stays ash-free (the tag→format map lives in replay).
+    pub fn render_forwarded_format(
+        &self,
+        width: u32,
+        height: u32,
+        bg: [f32; 4],
+        draw: &ForwardedDraw,
+        color_format_tag: u32,
+    ) -> Option<Frame> {
+        let mut g = self.gpu.lock().unwrap_or_else(|e| e.into_inner());
+        if g.is_none() {
+            match HostGpu::open() {
+                Ok(x) => {
+                    info!("replay GPU: {} ({:?})", x.device_name(), x.driver_id());
+                    *g = Some(x);
+                }
+                Err(e) => {
+                    log::error!("cannot open replay GPU: {e}");
+                    return None;
+                }
+            }
+        }
+        let fmt = infinigpu_replay::map_tex_format(color_format_tag);
+        match g.as_ref().unwrap().render_forwarded_format(width, height, bg, draw, fmt) {
+            Ok(f) => Some(f),
+            Err(e) => {
+                log::error!("forwarded format-render failed: {e}");
+                None
+            }
+        }
+    }
+
     /// Like [`Self::render_forwarded`] but hands the finished pixels to `present` (the guest-scanout
     /// dma-write) **directly from the readback mapping** — one CPU copy instead of two, and no
     /// per-frame `Frame` heap allocation (perf finding #5). Falls back to render-then-present when
@@ -1822,11 +1858,22 @@ impl InfinigpuBackend {
             self.ring_retired[ctx] = sc.seqno;
             return;
         };
+        // Render-target colour format (ABI 0.16, ex-`_pad`). `0` = RGBA8 = the scanout/default path
+        // (untouched, incl. zero-copy). Non-zero = an off-screen GLES3 FBO in that format: the host
+        // renders it and DMA-writes w*h*bpp back. Fail-closed on an unknown tag (bpp 0).
+        let cfmt_tag = wl.color_format;
+        let cfmt_bpp = infinigpu_abi::wire::tex_format::bytes_per_pixel(cfmt_tag) as u64;
+        let cfmt_is_rgba8 = cfmt_tag == 0;
+        if cfmt_bpp == 0 {
+            log::error!("vulkan submit ctx={ctx}: unknown render-target format {cfmt_tag}");
+            self.ring_retired[ctx] = sc.seqno;
+            return;
+        }
         // Validate guest-controlled geometry BEFORE the GPU sees it (fail-closed; same guard as
-        // render_clear_present — bound each dim and reject an overflowing width*height*4).
+        // render_clear_present — bound each dim and reject an overflowing width*height*bpp).
         let bytes = (wl.width as u64)
             .checked_mul(wl.height as u64)
-            .and_then(|px| px.checked_mul(4));
+            .and_then(|px| px.checked_mul(cfmt_bpp));
         if wl.width == 0
             || wl.height == 0
             || wl.width > 16384
@@ -1912,14 +1959,16 @@ impl InfinigpuBackend {
             decode_us = t_start.elapsed().as_micros() as u64;
 
             // Zero-copy scanout is bufferless-only (the mesh path uploads + frees vertex buffers per
-            // submit and goes through the one-copy present); force it off for a command list.
-            let use_zerocopy = use_zerocopy && fwd.geometry.is_none();
+            // submit and goes through the one-copy present); force it off for a command list. Also
+            // RGBA8-only — the zero-copy import + GPU DMA assume the 4-bpp scanout layout, so a
+            // non-RGBA8 FBO target takes the format-aware one-copy present path below.
+            let use_zerocopy = use_zerocopy && fwd.geometry.is_none() && cfmt_is_rgba8;
 
             // Fix D zero-copy: resolve the scanout to a page-aligned host pointer in guest RAM and
             // have the GPU DMA straight into it — no readback buffer, no CPU copy. The imported size
             // is rounded up to a page. Falls back to the one-copy present if the region isn't mapped
             // as a single page-aligned interval.
-            let aligned = (((w as u64) * (h as u64) * 4) + 4095) & !4095;
+            let aligned = (((w as u64) * (h as u64) * cfmt_bpp) + 4095) & !4095;
             let zc_ptr = if use_zerocopy {
                 // SAFETY: host_ptr bounds-checks [scanout_addr, +aligned) against a single mapping.
                 unsafe { self.dma.host_ptr(scanout_addr, aligned as usize) }
@@ -1961,6 +2010,30 @@ impl InfinigpuBackend {
             }
             match zc_result {
                 Some(t) => t,
+                None if !cfmt_is_rgba8 => {
+                    // ABI 0.16 non-RGBA8 render target (a GLES3 FBO: fp16/RG/…). Render in the guest's
+                    // format on the A5000 (render_forwarded_format — the format-flexible executor), then
+                    // DMA the w*h*bpp bytes into the target BO. Slower than the RGBA8 zero-copy/cached
+                    // present, but FBO renders are far rarer than scanout frames and this keeps the
+                    // RGBA8 hot path untouched. The write-back is host→guest-RAM (coherent, proven by
+                    // the device coherency test), and for the compositor the FBO is then sampled
+                    // GPU-side, never CPU-read.
+                    let gpu_f = Arc::clone(&self.shared_gpu);
+                    let dma = &self.dma;
+                    match self.ticket.as_ref().unwrap().run_timed(|| {
+                        gpu_f.render_forwarded_format(w, h, bg, &fwd.as_draw(&tv), cfmt_tag)
+                    }) {
+                        Ok((Some(frame), st)) => {
+                            let t_dma = std::time::Instant::now();
+                            let ok = scanout_addr == 0 || dma.write(scanout_addr, &frame.rgba);
+                            (st.wait_us, st.gpu_us, t_dma.elapsed().as_micros() as u64, ok)
+                        }
+                        _ => {
+                            self.ring_retired[ctx] = sc.seqno;
+                            return;
+                        }
+                    }
+                }
                 None => {
                     // One-copy present (the default, and the zero-copy fallback): dma-write straight
                     // from the GPU readback mapping into the guest scanout (no intermediate Frame Vec
@@ -2920,7 +2993,7 @@ mod tests {
             op: vk_op::CLEAR,
             width: 16,
             height: 16,
-            _pad: 0,
+            color_format: 0,
             bg: [0.0; 4],
             scanout_addr: 0,
         };
@@ -3132,7 +3205,7 @@ mod tests {
             op: vk_op::CLEAR,
             width: 16,
             height: 16,
-            _pad: 0,
+            color_format: 0,
             bg: [0.0; 4],
             scanout_addr: 0,
         };
@@ -3298,7 +3371,7 @@ mod tests {
             op: vk_op::CLEAR,
             width: 16,
             height: 16,
-            _pad: 0,
+            color_format: 0,
             bg: [0.0; 4],
             scanout_addr: 0,
         };
@@ -3381,7 +3454,7 @@ mod tests {
             op: vk_op::TRIANGLE,
             width: w,
             height: h,
-            _pad: 0,
+            color_format: 0,
             bg: [0.02, 0.02, 0.05, 1.0],
             scanout_addr,
         };
@@ -3455,7 +3528,7 @@ mod tests {
             op: vk_op::FORWARDED,
             width,
             height,
-            _pad: 0,
+            color_format: 0,
             bg,
             scanout_addr,
         };
@@ -3743,7 +3816,7 @@ mod tests {
             op: vk_op::FORWARDED_CMDLIST,
             width,
             height,
-            _pad: 0,
+            color_format: 0,
             bg,
             scanout_addr,
         };

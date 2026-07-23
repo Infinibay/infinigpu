@@ -12,6 +12,36 @@ use infinigpu_guest_conformance as guest;
 const CAP: usize = 64 * 1024 * 1024;
 const SPIRV_MAGIC: u32 = 0x0723_0203;
 
+/// ABI 0.16: the guest C encoder must place the render-target `color_format` in the `VulkanWorkload`
+/// header (ex-`_pad`, offset 12) so the host renders an off-screen non-RGBA8 FBO in its own format.
+/// Encode with an fp16 tag through BOTH C encoders and read the header back with the host struct.
+#[test]
+fn c_encoder_sets_render_target_color_format() {
+    use infinigpu_abi::wire::tex_format;
+    // VulkanWorkload layout: op(0) width(4) height(8) color_format(12) bg(16) scanout_addr(32).
+    let cfmt = |p: &[u8]| u32::from_ne_bytes([p[12], p[13], p[14], p[15]]);
+    let vspirv: [u32; 2] = [SPIRV_MAGIC, 0x1];
+    let fspirv: [u32; 2] = [SPIRV_MAGIC, 0x2];
+    let fmt = tex_format::R16G16B16A16_SFLOAT; // 5
+
+    // Bufferless encoder.
+    let p1 = guest::encode_forwarded(16, 16, [0.0; 4], 0, fmt, 3, 0, &vspirv, &fspirv, c"vs", c"fs");
+    assert_eq!(cfmt(&p1), fmt, "bufferless encoder must carry the render-target format");
+
+    // Command-list (mesh) encoder — bufferless variant (stride 0, no vertex data).
+    let draws = [infinigpu_abi::wire::DrawCmdWire {
+        count: 3, instance_count: 1, first: 0, vertex_offset: 0, vp_x: 0.0, vp_y: 0.0, vp_w: 0.0, vp_h: 0.0,
+    }];
+    let p2 = guest::encode_forwarded_cmdlist(
+        16, 16, [0.0; 4], 0, fmt, &vspirv, &fspirv, c"m", c"m", 0, &[], &[], &[], false, 0, 0, &[],
+        &draws, &[], &[], &[], 0, &[], 0, 0, 0,
+    );
+    assert_eq!(cfmt(&p2), fmt, "cmdlist encoder must carry the render-target format");
+    // A zero (default) tag stays zero — backward compatible with the pre-0.16 scanout path.
+    let p3 = guest::encode_forwarded(16, 16, [0.0; 4], 0, 0, 3, 0, &vspirv, &fspirv, c"vs", c"fs");
+    assert_eq!(cfmt(&p3), 0, "default RGBA8 tag round-trips as 0");
+}
+
 #[test]
 fn c_encoder_bytes_decode_through_the_host_decoder() {
     // Distinct vertex/fragment blobs (different content AND length) + distinct entries + a
@@ -23,6 +53,7 @@ fn c_encoder_bytes_decode_through_the_host_decoder() {
         200,
         [0.1, 0.2, 0.3, 1.0],
         0xDEAD_BEEF_0000,
+        0, // color_format = RGBA8 (scanout default)
         5,
         1, // vk_topology::TRIANGLE_STRIP
         &vspirv,
@@ -47,7 +78,7 @@ fn c_encoder_length_prefix_is_exact() {
     // so an over-long payload from the guest would carry unvalidated tail bytes.
     let vspirv: [u32; 2] = [SPIRV_MAGIC, 0x1234];
     let fspirv: [u32; 2] = [SPIRV_MAGIC, 0x5678];
-    let payload = guest::encode_forwarded(8, 8, [0.0; 4], 0, 3, 0, &vspirv, &fspirv, c"a", c"bb");
+    let payload = guest::encode_forwarded(8, 8, [0.0; 4], 0, 0, 3, 0, &vspirv, &fspirv, c"a", c"bb");
     // 40 (VulkanWorkload) + 24 (ForwardedDrawTail) + 8 + 8 + 2 ("a\0") + 3 ("bb\0") = 85.
     assert_eq!(payload.len(), 40 + 24 + 8 + 8 + 2 + 3);
     assert!(decode_forwarded(&payload, CAP).is_some(), "exact-length payload decodes");
@@ -105,6 +136,7 @@ fn c_cmdlist_encoder_decodes_through_the_host_decoder() {
         480,
         [0.1, 0.2, 0.3, 1.0],
         0xCAFE_0000,
+        0, // color_format = RGBA8
         &vspirv,
         &fspirv,
         c"vmain",
@@ -196,7 +228,7 @@ fn c_cmdlist_encoder_two_textures_decode() {
         TextureDescWire { width: 2, height: 1, data_len: 8, sampler_flags: sampler_flags::LINEAR, format: tex_format::RGBA8_UNORM },
     ];
     let payload = guest::encode_forwarded_cmdlist(
-        64, 64, [0.0; 4], 0, &vspirv, &fspirv, c"m", c"m", 8, &attrs, &vertex_data, &[], false, 0, 0,
+        64, 64, [0.0; 4], 0, 0, &vspirv, &fspirv, c"m", c"m", 8, &attrs, &vertex_data, &[], false, 0, 0,
         &[], &draws, &texs, &texpix, &[], 0, /*ssbo*/ &[], 0, /*tex_binding*/ 0, 0,
     );
     let o = decode_forwarded_cmdlist(&payload, CAP).expect("C two-texture cmdlist must decode");

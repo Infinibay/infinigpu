@@ -27,6 +27,7 @@ _Static_assert(sizeof(struct TextureDescWire) == 20, "TextureDescWire is 20 byte
 size_t infinigpu_encode_forwarded(uint8_t *out, size_t cap,
                                   uint32_t width, uint32_t height,
                                   const float bg[4], uint64_t scanout_addr,
+                                  uint32_t color_format,
                                   uint32_t vertex_count, uint32_t topology,
                                   const uint32_t *vspirv, uint32_t vspirv_words,
                                   const uint32_t *fspirv, uint32_t fspirv_words,
@@ -49,6 +50,7 @@ size_t infinigpu_encode_forwarded(uint8_t *out, size_t cap,
 	wl.op = INFINIGPU_VK_OP_FORWARDED;
 	wl.width = width;
 	wl.height = height;
+	wl.color_format = color_format; /* ABI 0.16: render-target format tag (0 = RGBA8 scanout default) */
 	memcpy(wl.bg, bg, sizeof wl.bg); /* float[4] clear/background colour */
 	wl.scanout_addr = scanout_addr;
 	memcpy(out + o, &wl, sizeof wl);
@@ -80,6 +82,7 @@ size_t infinigpu_encode_forwarded(uint8_t *out, size_t cap,
 size_t infinigpu_encode_forwarded_cmdlist(
     uint8_t *out, size_t cap,
     uint32_t width, uint32_t height, const float bg[4], uint64_t scanout_addr,
+    uint32_t color_format,
     const uint32_t *vspirv, uint32_t vspirv_words,
     const uint32_t *fspirv, uint32_t fspirv_words,
     const char *vertex_entry, const char *fragment_entry,
@@ -130,6 +133,7 @@ size_t infinigpu_encode_forwarded_cmdlist(
 	wl.op = INFINIGPU_VK_OP_FORWARDED_CMDLIST;
 	wl.width = width;
 	wl.height = height;
+	wl.color_format = color_format; /* ABI 0.16: render-target format tag (0 = RGBA8 scanout default) */
 	memcpy(wl.bg, bg, sizeof wl.bg);
 	wl.scanout_addr = scanout_addr;
 	memcpy(out + o, &wl, sizeof wl);
