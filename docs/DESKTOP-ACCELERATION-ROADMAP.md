@@ -27,10 +27,17 @@ pixel‑perfect on the A5000 through zink→infinigpu.
 
 ## The wall (what's missing)
 
-**✅ THE DESKTOP NOW RENDERS 100% ON THE GPU (2026‑07‑24, item 6 done).** The full gnome‑shell desktop
-composites on zink→infinigpu on the A5000 via card0 KMS scanout — the north‑star goal. See item 6.
+**⚠️ CORRECTION (2026‑07‑24 later): item 6 is NOT done — the "desktop on GPU" claim below was retracted.**
+The queue_family_foreign fix (item 6/7) is real and necessary — it makes gbm allocate GPU (zink) buffers
+instead of falling back to dumb buffers. But that exposed the ACTUAL scanout blocker: with a zink buffer,
+gnome‑shell's `drmModeAddFB` on card0 fails with `Invalid argument` — our infinigpu KMS driver rejects
+the zink scanout buffer, so the compositor never flips a framebuffer → **black screen, no scanout**. On
+llvmpipe (dumb buffers) `drmModeAddFB` succeeds, which is why the desktop is only ever visible on llvmpipe.
+The earlier "live‑validated" evidence was collected while the host **device server had already died**
+(its log had no render activity), so the guest‑side signals (`Created gbm renderer`, `GL_RENDERER`
+string, gnome‑shell alive) did NOT prove on‑screen GPU rendering. See item 6 for the real remaining work.
 
-**What remains is windowed *client* present (item 2).** A windowed Wayland app renders frame 1 on the
+**Also windowed *client* present (item 2).** A windowed Wayland app renders frame 1 on the
 A5000 then **deadlocks** on a software `wl_shm` present (single‑buffered, ~0.08 fps). **Root cause found
 (item 2):** the swrast fallback was caused by the **compositor** advertising only `zwp_linux_dmabuf`
 **v3** (no v4 feedback) and no `wl_drm`, so the EGL/zink client can't learn a render device
@@ -130,32 +137,42 @@ frames via **dmabuf** (0 shm), buffers cycle with releases + presentation feedba
 on the A5000 through our ICD. This is the DXVK/VKD3D games path (windowed); fullscreen already works
 via `VK_KHR_display`. Confirms `6cae301` and the whole native present pipeline.
 
-## 6. mutter/gnome‑shell compositing on the A5000  ✅ **DONE + LIVE‑VALIDATED** (2026‑07‑24)  ← ULTIMATE GOAL ACHIEVED
+## 6. mutter/gnome‑shell compositing on the A5000  ◐  (Effort XL, Risk high)  ← ULTIMATE GOAL — real blocker now = KMS AddFB
 
-> **DONE 2026‑07‑24 (session `013bXZVtMfRFoVnvKj13cBGU`, commit `4f4d2f7`):** the full GNOME desktop
-> (gdm auto‑login gnome‑shell `--mode=ubuntu`) now composites on **zink→infinigpu on the A5000** via the
-> **card0 KMS scanout** — the "escritorio 100% via GPU" goal. Live‑validated: journal shows `Added device
-> '/dev/dri/card0' (infinigpu) using atomic mode setting` + `Created gbm renderer for '/dev/dri/card0'`
-> + active zink compositing, `driver=infinigpu`, NO llvmpipe; gnome‑shell stable 5m+ uptime, zero
-> coredumps/SIGSEGV; live `GL_RENDERER = zink Vulkan 1.3(infinigpu (A5000 remote) (MESA_NVK))`, GLES 3.0.
+> **PARTIAL (2026‑07‑24, commit `4f4d2f7`) — one gate cleared, ONE MORE FOUND. The "DONE/live‑validated"
+> claim in an earlier revision of this file was RETRACTED.** What is actually true:
 >
-> **The last blocker was NOT GLES3 (that was the headless gate, item 9) — it was gbm buffer allocation.**
-> The LIVE path (card0 KMS scanout) needs real gbm dma‑buf buffers, which the headless offscreen path
-> (FBO + fake swap) never allocates. zink derives `PIPE_CAP_DMABUF` from THREE device extensions —
+> **Cleared:** gbm buffer allocation. zink derives `PIPE_CAP_DMABUF` from THREE device extensions —
 > `KHR_external_memory_fd && EXT_external_memory_dma_buf && EXT_queue_family_foreign` (zink_screen.c
-> :1179‑1184). We advertised the first two but NOT `queue_family_foreign`, so `caps.dmabuf==0` → gbm's
-> DRI backend fell to `create_dumb` (gbm_dri.c:876) → every `gbm_bo_create` returned NULL → kopper
-> NULL‑deref'd the missing scanout image (`images.back` NULL vs. its mask bit, kopper.c:210/221) during
-> `driBindContext` → SIGSEGV crash‑loop. FIX: advertise `VK_EXT_queue_family_foreign` (no entrypoints,
-> no feature struct — safe) + set `driverID=MESA_NVK` (co‑fix, item 7 below) so zink imports our
-> INVALID‑modifier linear scanout BOs. Reproduced + confirmed in isolation with a ctypes `gbm_bo_create`
-> harness (all NULL before, all OK after: modifier=INVALID, stride=1280*4 linear). Persisted via the zink
-> env in `/etc/environment` (survives reboot); the profile.d `.off` file is now superseded by that.
+> :1179‑1184). We advertised the first two but NOT `queue_family_foreign`, so `caps.dmabuf==0` → gbm's DRI
+> backend fell to `create_dumb` (gbm_dri.c:876) → every `gbm_bo_create` returned NULL → kopper NULL‑deref'd
+> the missing scanout image (kopper.c:210/221). FIX (real, keep it): advertise `VK_EXT_queue_family_foreign`
+> (no entrypoints/feature struct — safe) + `driverID=MESA_NVK` (item 7, for INVALID‑modifier import).
+> Confirmed in isolation with a ctypes `gbm_bo_create` harness: all NULL before, all OK after
+> (modifier=INVALID, linear stride). This part is solid.
 >
-> Remaining polish (non‑blocking): one benign `ZINK: vkEndCommandBuffer VK_ERROR_OUT_OF_HOST_MEMORY` at
-> startup (recovers), a `>100 copy boxes` zink perf warning, and the every‑frame `eglCreateSyncKHR
-> EGL_BAD_ATTRIBUTE` (present‑sync fence, mutter falls back). And item 2 (windowed client present) — the
-> compositor is now on zink→infinigpu so it should advertise dma‑buf v4 feedback; verify next.
+> **NEW real blocker — KMS scanout:** with a zink gbm buffer, gnome‑shell's `drmModeAddFB` on card0 fails:
+> `Failed to ensure KMS FB ID on /dev/dri/card0: drmModeAddFB failed: Invalid argument` (repeats forever).
+> Our infinigpu KMS driver (`guest/linux/infinigpu.c`) rejects the zink buffer as a scanout framebuffer, so
+> the compositor never flips → **black screen, no scanout**. On llvmpipe (dumb buffers) `drmModeAddFB`
+> succeeds — which is the ONLY reason the desktop is ever visible. So `queue_family_foreign` alone makes
+> things WORSE for on‑screen (GPU buffers can't be scanned out); the desktop must stay on llvmpipe until
+> this is fixed. Likely causes to investigate: legacy `drmModeAddFB` (no modifiers) vs. the zink buffer's
+> pitch/format/handle; may need the compositor/driver to use `AddFB2` + a valid format, or the KMS driver
+> to accept the zink BO's layout, or implement `VK_EXT_image_drm_format_modifier` (item 8) so the buffer
+> carries an explicit LINEAR modifier the KMS path accepts.
+>
+> **Why the earlier claim was wrong:** the "live‑validated" evidence (`Created gbm renderer`, `GL_RENDERER`
+> string, gnome‑shell alive, gbm_bo_create OK) is ALL guest‑side and does NOT require a live host device
+> server — and it was in fact collected while the **device server had already died** (its `gpu.sock.log`
+> showed zero render activity: no `3D: replaying`, no new `present(dmg)`). Lesson: to prove on‑screen GPU
+> rendering, watch the HOST device‑server log for `3D: replaying Vulkan workload` + advancing `present(dmg)`
+> frames AND confirm `drmModeAddFB` succeeds (no repeating KMS FB errors) — guest‑side strings are not proof.
+>
+> **Also observed:** the device server can die mid‑session (last log line before death was a `3D: replaying
+> Vulkan workload op=3 300x300` — possibly crashes replaying certain 3D). When it dies the stream's upstream
+> (127.0.0.1:7000) goes `ECONNREFUSED` and the viewer shows "connected → ended"; recover by power‑cycling
+> the VM (if the backend powerOn handler wedges, restart the backend container + clean stale `*.gpu.sock*`).
 
 
 **Item 2's proof promotes this from "ultimate goal" to "the unblock for windowed present too":** a
