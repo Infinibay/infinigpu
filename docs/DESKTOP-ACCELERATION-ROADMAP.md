@@ -127,7 +127,15 @@ frames via **dmabuf** (0 shm), buffers cycle with releases + presentation feedba
 on the A5000 through our ICD. This is the DXVK/VKD3D games path (windowed); fullscreen already works
 via `VK_KHR_display`. Confirms `6cae301` and the whole native present pipeline.
 
-## 6. mutter/gnome‑shell compositing on the A5000  ☐  (Effort XL, Risk high)  ← ULTIMATE GOAL + now the key to item 2
+## 6. mutter/gnome‑shell compositing on the A5000  ◐  (Effort XL, Risk high)  ← ULTIMATE GOAL + now the ACTIVE next step (item 9 unblock landed)
+
+> **UNBLOCKED 2026‑07‑23:** item 9 is done — zink→infinigpu now advertises **GLES 3.0**, clearing the
+> exact `EGL_OPENGL_ES3_BIT` gate this item died on. The re‑run of the safe headless test below is the
+> immediate next experiment (device selection + GBM renderer already worked last time — only the ES3
+> gate blocked). NOTE (2026‑07‑23): the GPU VM has been flaky to cold‑boot after a power cycle (QEMU
+> dies before the guest agent connects; GPU is free, device‑server binary is healthy) — the headless
+> test is pending a clean VM boot.
+
 
 **Item 2's proof promotes this from "ultimate goal" to "the unblock for windowed present too":** a
 compositor on zink→infinigpu will advertise `zwp_linux_dmabuf` **v4 feedback** with a `main_device` =
@@ -184,7 +192,21 @@ scanout path (item 2) proves insufficient, and for a correct mutter import (item
 - **Files:** `guest/icd/infinigpu_physical_device.c`, `guest/icd/infinigpu_image.c`,
   possibly the host replay for modifier‑tiled images.
 
-## 9. Broaden render: GL 2.1→3.0 / GLES 2.0→3.0  ☐  (Effort XL, Risk med)  ← NOW THE KEYSTONE
+## 9. Broaden render: GL 2.1→3.0 / GLES 2.0→3.0  ✅ **DONE + LIVE‑VALIDATED** (2026‑07‑23)
+
+**zink now reports `OpenGL ES profile version: OpenGL ES 3.0` on the A5000 remote in the GPU VM**
+(eglinfo, stderr clean). The whole `ver_3_0` gate (Mesa `version.c:488‑512`) is closed. Commits on
+`main`: `6aa8256` (last texture formats — wire tags 10‑13: `B10G11R11` renderable, `A2B10G10R10`,
+sampled‑only `E5B9G9R9`/`RGBA8_SNORM`) + `9590caf` (the final two gates: `VK_EXT_transform_feedback`
+→ `GL_EXT_transform_feedback` and `VK_EXT_vertex_attribute_divisor` → `GL_ARB_instanced_arrays`; the
+6 TF command entrypoints stubbed no‑op to avoid the NULL‑dispatch SIGSEGV that advertising alone
+triggered). **KEY CORRECTION:** `EXT_color_buffer_float` / `OES_texture_float_linear` are ES **3.2**
+(version.c 539/1132), NOT 3.0 — the real ver_3_0 list is 488‑512; don't chase the 3.2 ones for the
+desktop. Follow‑ups (NOT gating the desktop): real xfb capture/writeback, per‑binding instance
+divisor state, `sampleCounts≥4` (ES 3.1). **This unblocks item 6** — mutter's prior blocker was
+exactly `EGL_OPENGL_ES3_BIT`.
+
+<details><summary>Original item‑9 plan (kept for history)</summary>
 
 **Promoted to critical path (item 6's nested‑shell test):** mutter refuses our device with
 `EGL_RENDERABLE_TYPE 0xd (ES1|ES2|GL) did not meet 0x40 (EGL_OPENGL_ES3_BIT)` — it demands **GLES3**,
@@ -317,6 +339,12 @@ item 6 (mutter's GBM/KMS scanout surface on zink).
 - **Files:** host `crates/infinigpu-replay/src/lib.rs`; wire `crates/infinigpu-abi/src/wire.rs`; device
   `crates/infinigpu-device/src/lib.rs`; guest `guest/icd/{infinigpu_sync.c,infinigpu_forwarded.c,
   infinigpu_physical_device.c}`.
+
+</details>
+
+**✅ RESOLVED (2026‑07‑23):** the "next end‑to‑end step" above is DONE — the GPU VM booted, zink was
+forced, and eglinfo reported **OpenGL ES 3.0** (see the DONE banner at the top of this item). The
+`cmd_buffer.c` TF entrypoints joined the file list. **The critical path now advances to item 6.**
 
 ## 10. Forward per‑pipeline BLEND state  ☑  (Effort M, Risk low) — DONE
 
