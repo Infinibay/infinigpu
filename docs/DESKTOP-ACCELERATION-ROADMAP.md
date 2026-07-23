@@ -27,14 +27,17 @@ pixel‑perfect on the A5000 through zink→infinigpu.
 
 ## The wall (what's missing)
 
-**Render is on the GPU; on‑screen DELIVERY is not.** A windowed Wayland app renders frame 1 on
-the A5000 then **deadlocks** on a software `wl_shm` present (single‑buffered, ~0.08 fps).
-**Root cause found (item 2):** the swrast fallback is caused by the **compositor** advertising only
-`zwp_linux_dmabuf` **v3** (no v4 feedback) and no `wl_drm`, so the EGL/zink client can't learn a
-render device (`fd_render_gpu` stays −1) and `dri2_setup_device` fails. The device match itself is
-fine (proven by `guest/diagnostics/egl_device_probe.c`), and the ICD/WSI is fine (`vkcube` presents
-via dmabuf). The real fix is getting the **compositor** onto zink→infinigpu (item 6); the zink
-override is currently `.off`, so the whole desktop is on llvmpipe. Details per item below.
+**✅ THE DESKTOP NOW RENDERS 100% ON THE GPU (2026‑07‑24, item 6 done).** The full gnome‑shell desktop
+composites on zink→infinigpu on the A5000 via card0 KMS scanout — the north‑star goal. See item 6.
+
+**What remains is windowed *client* present (item 2).** A windowed Wayland app renders frame 1 on the
+A5000 then **deadlocks** on a software `wl_shm` present (single‑buffered, ~0.08 fps). **Root cause found
+(item 2):** the swrast fallback was caused by the **compositor** advertising only `zwp_linux_dmabuf`
+**v3** (no v4 feedback) and no `wl_drm`, so the EGL/zink client can't learn a render device
+(`fd_render_gpu` stays −1) and `dri2_setup_device` fails. The device match itself is fine (proven by
+`guest/diagnostics/egl_device_probe.c`), and the ICD/WSI is fine (`vkcube` presents via dmabuf). The fix
+was getting the **compositor** onto zink→infinigpu (item 6, now DONE) — so it should now advertise the
+render device; verify the client‑present path (item 2) next. Details per item below.
 
 Legend — **Effort**: S/M/L/XL. **Risk**: low/med/high. **Status**: ☐ todo / ◐ in‑progress / ☑ done.
 
@@ -127,14 +130,32 @@ frames via **dmabuf** (0 shm), buffers cycle with releases + presentation feedba
 on the A5000 through our ICD. This is the DXVK/VKD3D games path (windowed); fullscreen already works
 via `VK_KHR_display`. Confirms `6cae301` and the whole native present pipeline.
 
-## 6. mutter/gnome‑shell compositing on the A5000  ◐  (Effort XL, Risk high)  ← ULTIMATE GOAL + now the ACTIVE next step (item 9 unblock landed)
+## 6. mutter/gnome‑shell compositing on the A5000  ✅ **DONE + LIVE‑VALIDATED** (2026‑07‑24)  ← ULTIMATE GOAL ACHIEVED
 
-> **UNBLOCKED 2026‑07‑23:** item 9 is done — zink→infinigpu now advertises **GLES 3.0**, clearing the
-> exact `EGL_OPENGL_ES3_BIT` gate this item died on. The re‑run of the safe headless test below is the
-> immediate next experiment (device selection + GBM renderer already worked last time — only the ES3
-> gate blocked). NOTE (2026‑07‑23): the GPU VM has been flaky to cold‑boot after a power cycle (QEMU
-> dies before the guest agent connects; GPU is free, device‑server binary is healthy) — the headless
-> test is pending a clean VM boot.
+> **DONE 2026‑07‑24 (session `013bXZVtMfRFoVnvKj13cBGU`, commit `4f4d2f7`):** the full GNOME desktop
+> (gdm auto‑login gnome‑shell `--mode=ubuntu`) now composites on **zink→infinigpu on the A5000** via the
+> **card0 KMS scanout** — the "escritorio 100% via GPU" goal. Live‑validated: journal shows `Added device
+> '/dev/dri/card0' (infinigpu) using atomic mode setting` + `Created gbm renderer for '/dev/dri/card0'`
+> + active zink compositing, `driver=infinigpu`, NO llvmpipe; gnome‑shell stable 5m+ uptime, zero
+> coredumps/SIGSEGV; live `GL_RENDERER = zink Vulkan 1.3(infinigpu (A5000 remote) (MESA_NVK))`, GLES 3.0.
+>
+> **The last blocker was NOT GLES3 (that was the headless gate, item 9) — it was gbm buffer allocation.**
+> The LIVE path (card0 KMS scanout) needs real gbm dma‑buf buffers, which the headless offscreen path
+> (FBO + fake swap) never allocates. zink derives `PIPE_CAP_DMABUF` from THREE device extensions —
+> `KHR_external_memory_fd && EXT_external_memory_dma_buf && EXT_queue_family_foreign` (zink_screen.c
+> :1179‑1184). We advertised the first two but NOT `queue_family_foreign`, so `caps.dmabuf==0` → gbm's
+> DRI backend fell to `create_dumb` (gbm_dri.c:876) → every `gbm_bo_create` returned NULL → kopper
+> NULL‑deref'd the missing scanout image (`images.back` NULL vs. its mask bit, kopper.c:210/221) during
+> `driBindContext` → SIGSEGV crash‑loop. FIX: advertise `VK_EXT_queue_family_foreign` (no entrypoints,
+> no feature struct — safe) + set `driverID=MESA_NVK` (co‑fix, item 7 below) so zink imports our
+> INVALID‑modifier linear scanout BOs. Reproduced + confirmed in isolation with a ctypes `gbm_bo_create`
+> harness (all NULL before, all OK after: modifier=INVALID, stride=1280*4 linear). Persisted via the zink
+> env in `/etc/environment` (survives reboot); the profile.d `.off` file is now superseded by that.
+>
+> Remaining polish (non‑blocking): one benign `ZINK: vkEndCommandBuffer VK_ERROR_OUT_OF_HOST_MEMORY` at
+> startup (recovers), a `>100 copy boxes` zink perf warning, and the every‑frame `eglCreateSyncKHR
+> EGL_BAD_ATTRIBUTE` (present‑sync fence, mutter falls back). And item 2 (windowed client present) — the
+> compositor is now on zink→infinigpu so it should advertise dma‑buf v4 feedback; verify next.
 
 
 **Item 2's proof promotes this from "ultimate goal" to "the unblock for windowed present too":** a
@@ -171,14 +192,18 @@ touch the live session first (risk: black console).
 - **Files:** none in‑repo initially (config/experiment: the `.off` zink profile, a nested‑shell
   harness); then likely `infinigpu_physical_device.c` (GLES3 / driverID for item 7).
 
-## 7. Unblock zink INVALID‑modifier dmabuf import (`driverID`)  ☐  (Effort S–XL, Risk med)
+## 7. Unblock zink INVALID‑modifier dmabuf import (`driverID`)  ✅ **DONE** (2026‑07‑24, commit `4f4d2f7`)
 
-zink refuses INVALID‑modifier dmabuf **import** unless `driverID ∈ {LLVMPIPE,TURNIP,NVK}`
-(`can_do_invalid_linear_modifier`); we report `driverID=(VkDriverId)0`. Needed for a GPU‑accelerated
-mutter (item 6) to import client windows. **Quick experiment:** spoof `VK_DRIVER_ID_MESA_LLVMPIPE`
-(hacky — may drag in llvmpipe assumptions). **Proper fix:** item 8.
+Resolved as a co‑fix of item 6. zink refuses INVALID‑modifier dmabuf **import** unless
+`driverID ∈ {LLVMPIPE,TURNIP,NVK}` (`can_do_invalid_linear_modifier`, zink_screen.c:3029‑3037); we
+reported `driverID=0`, so `zink_resource_from_handle` returned NULL for our no‑modifier linear scanout
+BOs. Set `driverID=VK_DRIVER_ID_MESA_NVK` — the honest choice (backing IS an NVIDIA A5000) with the
+fewest side effects: NVK avoids LLVMPIPE's `disable_optimized_compile` (would ship un‑optimized SPIR‑V
+to the host) and `track_renderpasses`; its only other workaround arm is `general_depth_layout=true`
+(permissive GENERAL depth layout, safe for the forwarded‑replay model). The NVIDIA_PROPRIETARY‑keyed
+arms don't apply to MESA_NVK. Live‑confirmed: `GL_RENDERER` now ends `(MESA_NVK)`.
 
-- **Files:** `guest/icd/infinigpu_physical_device.c` (`.driverID` at ~:312).
+- **Files:** `guest/icd/infinigpu_physical_device.c` (`.driverID`).
 
 ## 8. Implement `VK_EXT_image_drm_format_modifier`  ☐  (Effort XL, Risk high)
 
