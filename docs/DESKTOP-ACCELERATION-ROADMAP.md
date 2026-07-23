@@ -271,36 +271,52 @@ has no valid consumer; offscreen non‑RGBA8 targets are served by the non‑cac
 Changing the perf‑critical size‑keyed scratch‑cache key for a format no production caller can present would
 add 3D‑submit hot‑path risk for zero upside, so it was deliberately left alone.
 
-Remaining item‑9 work is **wire‑ABI + guest‑ICD**; the pieces that touch the guest runtime need a **live
-GPU VM** to validate end‑to‑end (the current VM is `DEVICE_LOST` from the old `glReadPixels` delivery wall
-and needs a restart), but each is IMPLEMENTED + built + unit/host‑tested where possible:
+**IMPORTANT — the "delivery wall" is NOT a device coherency bug (disproven).**
+`guest/icd/infinigpu_coherency_test.c` ran on a live A5000 GPU VM (2026‑07‑22): a forwarded triangle
+rendered into a LINEAR dumb‑BO image, read back guest‑CPU via `vkMapMemory`, rewritten 8× — **8/8 fresh,
+0 stale.** Host‑write→guest‑CPU‑read is fully coherent (shared `memory‑backend‑memfd,share=on`; x86 PCIe
+writes snoop‑coherent). So windowed/compositor accel is **not** architecturally blocked; the real gate is
+this item (GLES3 advertise) → item 6 (mutter on zink) → item 2. The historical "zink glReadPixels stale"
+was a zink‑layer artifact off the compositor's path (a GL compositor **samples** its FBOs GPU‑side and
+page‑flips only the final composite to scanout — the proven single‑consumer delivery — so it never CPU‑reads
+render targets in the hot path).
 
-2. **Non‑RGBA8 texture pixels on the wire — DONE (commit `7b10a4a`).** `TextureDescWire` grew a `format`
-   (ABI 0.16, 20 B; `tex_format` module; `data_len = w*h*bytes_per_pixel`); the guest maps the app's
-   VkFormat → tag and forwards real pixels (was RGBA8‑only), the device decodes/size‑checks by bpp and
-   maps tag → VkFormat (`infinigpu_replay::map_tex_format`), and the host uploads/samples the image in
-   that format. **Host‑validated on the A5000** (`forwarded_samples_non_rgba8_texture_on_gpu` samples an
-   `R8G8_UNORM` texture through the real forwarded path) + guest‑C→host interop round‑trips.
-4a. **Guest advertises the SAMPLED formats — DONE (commit `44a9990`).** `infinigpu_physical_device.c`
-   advertises `SAMPLED_IMAGE` (+ `FILTER_LINEAR` for ≤16‑bit) for the wire `tex_format` set so zink exposes
-   `ARB_texture_float`/`texture_rg`; deliberately **not** `COLOR_ATTACHMENT` (rejects render‑target usage) so
-   zink can't pick a non‑RGBA8 default FB the host can't back. Compiles clean; runtime pends the VM.
+Remaining item‑9 work is **wire‑ABI + guest‑ICD**; each is IMPLEMENTED + built + unit/host‑tested, with the
+guest *runtime* validated once the VM is restarted:
+
+2. **Non‑RGBA8 texture pixels on the wire — DONE (`7b10a4a`).** `TextureDescWire.format` (ABI 0.16, 20 B;
+   `tex_format` module; `data_len = w*h*bpp`); guest forwards real pixels, device decodes/size‑checks by bpp
+   + `map_tex_format`, host uploads/samples in that format. **A5000‑validated**
+   (`forwarded_samples_non_rgba8_texture_on_gpu`, `R8G8`) + guest‑C→host interop.
+1. **Render‑target format on the forwarded‑submit wire — DONE (`cb39aa7`).** `VulkanWorkload`'s ex‑`_pad`
+   slot → `color_format`; both C encoders + the submit path pass the render‑target image's own format;
+   the device renders a non‑RGBA8 FBO via `render_forwarded_format` → `dma.write` (RGBA8 zero‑copy/cached
+   hot path untouched). Round‑trip test `c_encoder_sets_render_target_color_format`; 10‑tag format map
+   verified consistent (guest ↔ `map_tex_format`→`format_bpp` ↔ `bytes_per_pixel`). **Adversarially
+   reviewed (3 lenses) → SAFE.**
+4a. **Guest advertises the non‑RGBA8 formats as SAMPLED *and* RENDERABLE — DONE (`44a9990` + `55201b2`).**
+   With the host now rendering the guest's chosen format, `COLOR_ATTACHMENT` (+ BLIT_DST; + FILTER_LINEAR &
+   BLEND for ≤16‑bit) is advertised for the `tex_format` set — this is what makes zink build the
+   R8/R16/GR88/fp16 DRI configs mutter's GLES3 gate demands. Safe by construction (advertise==implement).
 
 Still TODO:
-1. Carry a render‑target **format** on the forwarded‑submit wire (today none: the device server calls
-   `render_forwarded(w,h,bg,draw)` → host renders RGBA8) so the guest can select the fp16/RG readback / FBO
-   targets the host can now back; route it to `render_forwarded_format`. **Linchpin** for advertising the
-   non‑RGBA8 formats as COLOR_ATTACHMENT and for the GL3.0 version bump.
-3. FBO **resource references** on the wire (bind offscreen target of draw A as the sampled input of draw B)
-   — the guest‑ICD side of the render‑to‑texture datapath the host now proves.
+3. FBO **resource references** on the wire (bind offscreen target of draw A as the sampled input of draw B,
+   keeping it host‑VRAM‑resident across submits — the host proves it intra‑submit via `render_to_sampled_
+   texture`). Optimization: today an offscreen FBO round‑trips through the guest BO (works, coherent — just
+   an extra copy vs. keeping it in host VRAM). Needs the per‑VM `ResourceTable` extended to color images.
 4b. Guest advertise `sampleCounts ≥ 4` (limits) — SAFE only once the forwarded submit path renders MSAA
    (host has `render_triangle_msaa` but it isn't wired into `render_forwarded` yet), else advertise==implement
    is violated (an MSAA FBO would mismatch the host's single‑sample render pass → DEVICE_LOST).
+- 10‑bit (`B10G11R11`) + `R16`/`GR88`‑unorm render‑target tags (the last of mutter's "native format" list)
+  are a mechanical follow‑on to the tex_format table.
 
-- **Files:** host DONE — `crates/infinigpu-replay/src/lib.rs` (`render_clear_format`,
-  `render_forwarded_format`, `render_triangle_msaa`, `render_to_sampled_texture` + `FboScratch`).
-  Remaining — `crates/infinigpu-abi/src/wire.rs`, `crates/infinigpu-device/src/lib.rs`,
-  `guest/icd/infinigpu_physical_device.c` (+ the forwarded‑submit guest path).
+**Next end‑to‑end step (needs the VM restarted):** boot the GPU VM, force zink→infinigpu, and check whether
+mutter now passes its `EGL_OPENGL_ES3_BIT` gate (the format‑props/DRI‑config it was missing) → then attempt
+item 6 (mutter's GBM/KMS scanout surface on zink).
+
+- **Files:** host `crates/infinigpu-replay/src/lib.rs`; wire `crates/infinigpu-abi/src/wire.rs`; device
+  `crates/infinigpu-device/src/lib.rs`; guest `guest/icd/{infinigpu_sync.c,infinigpu_forwarded.c,
+  infinigpu_physical_device.c}`.
 
 ## 10. Forward per‑pipeline BLEND state  ☑  (Effort M, Risk low) — DONE
 
