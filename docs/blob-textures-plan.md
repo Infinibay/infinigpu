@@ -58,6 +58,17 @@ Root cause + evidence: `docs/DESKTOP-ACCELERATION-ROADMAP.md` item 6, gate 4. Co
 - Single-segment backing only (contiguous CMA GEM). Multi-segment scatter is a later rung (host already
   parses it, `dispatch.rs:64-86`, but `present_resource_flush`/the new helper handle `[seg]` only).
 
+## Status (2026-07-23): steps 1–5 DONE + validated offline; only step 6 (deploy) remains
+Commits on `main` (local): `dca1d71` (wire ABI), `2e6aa35` (host decode+resolve + conformance test),
+`627220b` (guest kernel ioctl), `42aab31` (guest ICD). Every layer builds/tests green WITHOUT touching
+the VM: `infinigpu-abi` 9 tests (abi_version 0x0E), `infinigpu-device` 44 tests, the
+`c_cmdlist_encoder_pixels_by_resid_decode` conformance test (C↔Rust wire proven), the kernel module
+compiles vs 6.14 headers, and the ICD links into the Mesa substrate. The host change is
+backward-compatible (the by-resid branch only fires when `PIXELS_BY_RESID` is set, which the old ICD
+never does), so a new host device-server can run against the current old-ICD guest unchanged. Remaining:
+deploy BOTH sides on ABI 0.14 (host device-server rebuild + guest DKMS kernel reload + ICD push) and
+flip the guest to zink, then live-validate the desktop renders on the A5000 (needs a human at the screen).
+
 ## Build order (each step independently checkable)
 1. **Wire ABI** (`crates/infinigpu-abi`): add `sampler_flags::PIXELS_BY_RESID`; doc the `data_len`↔`res_id`
    reuse on `TextureDescWire`; reconcile+bump `ABI_MINOR`; update asserts; regen C header
