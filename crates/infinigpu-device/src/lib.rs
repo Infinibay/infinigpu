@@ -374,8 +374,13 @@ pub struct OwnedTexture {
     pub width: u32,
     pub height: u32,
     /// Tightly-packed pixels; `width*height*bytes_per_pixel(format)` bytes (named `rgba` for history —
-    /// it is RGBA8 iff `format == tex_format::RGBA8_UNORM`, the ABI ≤0.15 default).
+    /// it is RGBA8 iff `format == tex_format::RGBA8_UNORM`, the ABI ≤0.15 default). Empty at decode time
+    /// for a [`res_id`](Self::res_id) (texture-by-reference) texture — the caller fills it from the
+    /// referenced blob's guest pages before use (`resolve_resid_textures`).
     pub rgba: Vec<u8>,
+    /// `Some(res_id)` (ABI 0.14, [`sampler_flags::PIXELS_BY_RESID`]) when the pixels are NOT inline but
+    /// referenced by a blob in the per-VM `ResourceTable`; `None` for the classic inline-pixel form.
+    pub res_id: Option<u32>,
     /// Wire pixel format tag ([`tex_format`], ABI 0.16); `0` = `RGBA8_UNORM`.
     pub format: u32,
     pub linear: bool,
@@ -767,16 +772,26 @@ pub fn decode_forwarded_cmdlist(payload: &[u8], max_bytes: usize) -> Option<Owne
             if bpp == 0 {
                 return None;
             }
-            let expect = w.checked_mul(h)?.checked_mul(bpp)?;
-            if data_len != expect || data_len > max_bytes || data_len > pix.len() {
-                return None;
-            }
-            let (texpix_b, rest_pix) = pix.split_at(data_len);
-            pix = rest_pix;
+            // ABI 0.14 texture-by-reference: when PIXELS_BY_RESID is set, `data_len` is a res_id (not a
+            // pixel length) and NOTHING is carved from the trailing region — the caller fills `rgba` from
+            // the referenced blob's guest pages later (resolve_resid_textures). We still validate w/h/bpp
+            // (needed to size that read) but skip the inline-length/over-read checks.
+            let (rgba, res_id) = if td.sampler_flags & SF::PIXELS_BY_RESID != 0 {
+                (Vec::new(), Some(td.data_len))
+            } else {
+                let expect = w.checked_mul(h)?.checked_mul(bpp)?;
+                if data_len != expect || data_len > max_bytes || data_len > pix.len() {
+                    return None;
+                }
+                let (texpix_b, rest_pix) = pix.split_at(data_len);
+                pix = rest_pix;
+                (texpix_b.to_vec(), None)
+            };
             out.push(OwnedTexture {
                 width: td.width,
                 height: td.height,
-                rgba: texpix_b.to_vec(),
+                rgba,
+                res_id,
                 format: td.format,
                 linear: td.sampler_flags & SF::LINEAR != 0,
                 repeat: td.sampler_flags & SF::REPEAT != 0,
@@ -1810,6 +1825,58 @@ impl InfinigpuBackend {
         self.present_scanout_damaged(&sp, seqno, ctx);
     }
 
+    /// ABI 0.14 texture-by-reference (Tier B): for every `PIXELS_BY_RESID` texture in a decoded
+    /// forwarded draw, read its pixels from the referenced blob's guest-backed pages into the
+    /// [`OwnedTexture::rgba`] Vec, so the existing texture-upload path (which borrows `&rgba` via
+    /// [`OwnedForwardedDraw::textures_view`]) works unchanged. This is what lets a compositor forward a
+    /// full window texture (8+ MiB) that can't ride the guest kernel's 1 MiB contiguous-DMA payload cap:
+    /// the pixels travel by reference on the ring and are pulled here from the blob's mapped pages (the
+    /// same guest-page mapping scanout uses), not inlined in the submit. One host CPU copy remains;
+    /// eliminating it (import the pages as a sampled `VkImage`) is the Tier A follow-up. A resolve miss
+    /// degrades that texture to a 1×1 opaque-white placeholder — the draw still renders (never dropped).
+    fn resolve_resid_textures(&self, fwd: &mut OwnedForwardedDraw) {
+        use infinigpu_abi::wire::tex_format;
+        let Some(g) = fwd.geometry.as_mut() else { return };
+        for t in g.textures.iter_mut() {
+            let Some(res_id) = t.res_id else { continue };
+            let bpp = tex_format::bytes_per_pixel(t.format) as usize;
+            let len = (t.width as usize)
+                .checked_mul(t.height as usize)
+                .and_then(|n| n.checked_mul(bpp));
+            let ok = match len {
+                Some(len) if len != 0 => self.read_resource_pixels(res_id, len, &mut t.rgba),
+                _ => false,
+            };
+            if !ok {
+                // Fail-safe: a 1×1 opaque-white RGBA8 placeholder (matches the guest ICD's
+                // unmapped-slot fallback) — keeps the binding present so a later texture never
+                // mis-binds, and the draw renders untextured-ish rather than the frame being dropped.
+                t.width = 1;
+                t.height = 1;
+                t.format = tex_format::RGBA8_UNORM;
+                t.rgba = vec![255u8; 4];
+            }
+        }
+    }
+
+    /// Read exactly `len` bytes of a single-segment blob's guest-backed pixels into `out`. Fail-closed:
+    /// returns false on an unknown res_id, multi-segment / short backing, or an unmapped/OOB DMA range
+    /// (`DmaTable::read` bounds-checks the full range against one mapping). `out` is (re)sized to `len`.
+    fn read_resource_pixels(&self, res_id: u32, len: usize, out: &mut Vec<u8>) -> bool {
+        let Some(r) = self.resources.get(res_id) else {
+            return false;
+        };
+        // Single contiguous backing only (CMA GEM), covering the whole texture — same shortcut as
+        // present_resource_flush; multi-segment scatter is a later rung.
+        let addr = match r.backing.as_slice() {
+            [seg] if (seg.len as usize) >= len => seg.addr,
+            _ => return false,
+        };
+        out.clear();
+        out.resize(len, 0);
+        self.dma.read(addr, out)
+    }
+
     /// 3D command submission (`encoding::VULKAN_VENUSLIKE`) — the own-remoting datapath
     /// (`docs/adr/3D-ACCEL-IMPLEMENTATION.md`, Phase-0 Step 4/5). Decode the [`VulkanWorkload`]
     /// header the guest's thin ICD wrote (`vk_op` names one hand-rolled workload; a fuller ICD
@@ -1951,11 +2018,14 @@ impl InfinigpuBackend {
             } else {
                 decode_forwarded(payload, MAX_CMD_BYTES as usize)
             };
-            let Some(fwd) = decoded else {
+            let Some(mut fwd) = decoded else {
                 log::warn!("vulkan submit ctx={ctx}: malformed forwarded draw — dropped");
                 self.ring_retired[ctx] = sc.seqno;
                 return;
             };
+            // ABI 0.14: fill any texture-by-reference (PIXELS_BY_RESID) textures from their blobs'
+            // guest pages — so the rest of the path (textures_view/upload) is unchanged.
+            self.resolve_resid_textures(&mut fwd);
             decode_us = t_start.elapsed().as_micros() as u64;
 
             // Zero-copy scanout is bufferless-only (the mesh path uploads + frees vertex buffers per

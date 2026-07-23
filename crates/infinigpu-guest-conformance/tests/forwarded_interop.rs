@@ -241,3 +241,52 @@ fn c_cmdlist_encoder_two_textures_decode() {
     assert_eq!(g.textures[1].rgba, t1, "texture 1 pixels (green|blue) after texture 0");
     assert!(g.textures[1].linear, "texture 1 sampler (linear)");
 }
+
+/// ABI 0.14 texture-by-reference: a `sampler_flags::PIXELS_BY_RESID` texture carries a `res_id` in the
+/// `data_len` field and contributes ZERO bytes to the trailing inline-pixel region. This is the wire the
+/// compositor needs — a full window texture (8+ MiB) can't ride the guest kernel's 1 MiB payload cap, so
+/// it's referenced instead of inlined. Proves the C encoder + host decoder AGREE on the flag: the by-ref
+/// texture decodes to `res_id: Some(..)` with empty `rgba`, and — placed FIRST — it consumes nothing
+/// from the pixel region, so an INLINE neighbour placed after it still lands at pixel offset 0. (If the
+/// decoder wrongly treated `data_len` as a pixel length here, it would carve `res_id` bytes and scramble
+/// or reject the inline texture.)
+#[test]
+fn c_cmdlist_encoder_pixels_by_resid_decode() {
+    use infinigpu_abi::wire::{sampler_flags, tex_format, vk_vformat, DrawCmdWire, TextureDescWire, VertexAttrWire};
+
+    let vspirv: [u32; 2] = [SPIRV_MAGIC, 0x11];
+    let fspirv: [u32; 2] = [SPIRV_MAGIC, 0x22];
+    let attrs = [VertexAttrWire { location: 0, format: vk_vformat::R32G32_SFLOAT, offset: 0 }];
+    let vertex_data: Vec<u8> = (0u8..24).collect();
+    let draws = [DrawCmdWire { count: 3, instance_count: 1, first: 0, vertex_offset: 0, vp_x: 0.0, vp_y: 0.0, vp_w: 0.0, vp_h: 0.0 }];
+    // Texture 0: by-reference (res_id 42), 64×32 — its pixels are NOT in texpix. Texture 1: inline 2×1.
+    const RES_ID: u32 = 42;
+    let t1: [u8; 8] = [0, 255, 0, 255, 0, 0, 255, 255];
+    let texpix = t1.to_vec(); // ONLY the inline texture's pixels
+    let texs = [
+        TextureDescWire {
+            width: 64,
+            height: 32,
+            data_len: RES_ID, // reinterpreted as res_id because PIXELS_BY_RESID is set
+            sampler_flags: sampler_flags::PIXELS_BY_RESID | sampler_flags::LINEAR,
+            format: tex_format::RGBA8_UNORM,
+        },
+        TextureDescWire { width: 2, height: 1, data_len: 8, sampler_flags: sampler_flags::REPEAT, format: tex_format::RGBA8_UNORM },
+    ];
+    let payload = guest::encode_forwarded_cmdlist(
+        64, 64, [0.0; 4], 0, 0, &vspirv, &fspirv, c"m", c"m", 8, &attrs, &vertex_data, &[], false, 0, 0,
+        &[], &draws, &texs, &texpix, &[], 0, /*ssbo*/ &[], 0, /*tex_binding*/ 0, 0,
+    );
+    let o = decode_forwarded_cmdlist(&payload, CAP).expect("C by-resid cmdlist must decode");
+    let g = o.geometry.expect("geometry");
+    assert_eq!(g.textures.len(), 2, "both textures survive C→Rust");
+    // Texture 0: referenced by res_id, no inline pixels.
+    assert_eq!(g.textures[0].res_id, Some(RES_ID), "by-resid texture carries the res_id (from data_len)");
+    assert!(g.textures[0].rgba.is_empty(), "by-resid texture has NO inline pixels");
+    assert_eq!((g.textures[0].width, g.textures[0].height), (64, 32), "by-resid dims survive");
+    assert!(g.textures[0].linear, "by-resid sampler bits coexist with the resid bit (linear on)");
+    // Texture 1: inline — proves the by-resid texture consumed 0 bytes, so this landed at pixel offset 0.
+    assert_eq!(g.textures[1].res_id, None, "inline texture has no res_id");
+    assert_eq!(g.textures[1].rgba, t1, "inline texture after a by-resid one still decodes at offset 0");
+    assert!(g.textures[1].repeat, "inline sampler flags survive");
+}
