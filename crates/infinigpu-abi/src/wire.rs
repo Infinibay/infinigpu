@@ -720,6 +720,15 @@ pub struct TextureDescWire {
     pub width: u32,
     pub height: u32,
     /// Pixel byte length (`width*height*bytes_per_pixel(format)`); the host validates the product.
+    ///
+    /// **Overloaded (ABI 0.14):** when [`sampler_flags::PIXELS_BY_RESID`] is set this field is instead a
+    /// `u32` **`res_id`** into the per-VM `ResourceTable`, and the texture contributes ZERO bytes to the
+    /// trailing inline-pixel region — the host reads its pixels from the referenced blob's guest-backed
+    /// pages (`ResourceTable::get(res_id).backing[0].addr` → `DmaTable::host_ptr`). The struct stays 20
+    /// bytes, so the layout is byte-identical to the inline-pixel form; only the interpretation of this
+    /// field changes, selected by the flag (mirrors the `CursorUpdate.shape_ref` + `SHAPE_BY_RESID`
+    /// precedent). Lets a compositor forward a full window texture (8+ MiB, over the guest kernel's 1 MiB
+    /// contiguous-DMA payload cap) by reference instead of inlining it.
     pub data_len: u32,
     /// [`sampler_flags`].
     pub sampler_flags: u32,
@@ -799,6 +808,17 @@ pub mod sampler_flags {
     pub const fn border(flags: u32) -> u32 {
         (flags >> BORDER_SHIFT) & BORDER_MASK
     }
+    /// **ABI 0.14 — texture-by-reference.** When set, this texture's pixels are NOT inline: the
+    /// [`super::TextureDescWire::data_len`] field is reinterpreted as a `u32` `res_id` into the per-VM
+    /// `ResourceTable`, and the host reads the pixels from that blob's guest-backed pages instead of the
+    /// trailing inline-pixel region (which contributes 0 bytes for this texture). Lets a compositor
+    /// forward a full window texture by reference — the guest kernel's 1 MiB contiguous-DMA payload cap
+    /// can't carry an 8 MiB texture inline. The referenced blob must be `CREATE_BLOB`+`ATTACH_BACKING`'d
+    /// on the ring BEFORE this submit (same ring, FIFO-drained → ordered). Bit 5 (bits 0–4 are taken by
+    /// `LINEAR`/`REPEAT`/`CLAMP_TO_BORDER`/`BORDER` hi+lo). NOT ignore-safe: a peer that doesn't know this
+    /// bit reads `data_len` as a pixel length and over-reads the (absent) inline region → fail-closed
+    /// reject, never corruption. Gate on `negotiated_minor >= 14` before sending.
+    pub const PIXELS_BY_RESID: u32 = 1 << 5;
 }
 
 /// One vertex attribute in a [`ForwardedCmdListTail`] (follows the tail). Describes one input the

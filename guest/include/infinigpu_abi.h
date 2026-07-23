@@ -662,6 +662,15 @@ struct TextureDescWire {
   uint32_t height;
   /**
    * Pixel byte length (`width*height*bytes_per_pixel(format)`); the host validates the product.
+   *
+   * **Overloaded (ABI 0.14):** when [`sampler_flags::PIXELS_BY_RESID`] is set this field is instead a
+   * `u32` **`res_id`** into the per-VM `ResourceTable`, and the texture contributes ZERO bytes to the
+   * trailing inline-pixel region — the host reads its pixels from the referenced blob's guest-backed
+   * pages (`ResourceTable::get(res_id).backing[0].addr` → `DmaTable::host_ptr`). The struct stays 20
+   * bytes, so the layout is byte-identical to the inline-pixel form; only the interpretation of this
+   * field changes, selected by the flag (mirrors the `CursorUpdate.shape_ref` + `SHAPE_BY_RESID`
+   * precedent). Lets a compositor forward a full window texture (8+ MiB, over the guest kernel's 1 MiB
+   * contiguous-DMA payload cap) by reference instead of inlining it.
    */
   uint32_t data_len;
   /**

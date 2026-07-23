@@ -133,7 +133,7 @@ mod tests {
             abi_version(),
             (u32::from(ABI_MAJOR) << 16) | u32::from(ABI_MINOR)
         );
-        assert_eq!(abi_version(), 0x0000_000D);
+        assert_eq!(abi_version(), 0x0000_000E);
     }
 
     #[test]

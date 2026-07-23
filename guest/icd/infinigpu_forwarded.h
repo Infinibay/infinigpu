@@ -81,6 +81,11 @@
 #define INFINIGPU_SAMPLER_BORDER_TRANSPARENT_BLACK 0u
 #define INFINIGPU_SAMPLER_BORDER_OPAQUE_BLACK 1u
 #define INFINIGPU_SAMPLER_BORDER_OPAQUE_WHITE 2u
+/* Texture-by-reference (ABI 0.14): pixels are NOT inline — reinterpret TextureDescWire.data_len as a
+ * u32 res_id into the per-VM ResourceTable; the host reads the pixels from that blob's guest-backed
+ * pages. This texture contributes 0 bytes to the trailing texpix region. Bit 5. Keep in sync with the
+ * Rust `sampler_flags::PIXELS_BY_RESID`. */
+#define INFINIGPU_SAMPLER_PIXELS_BY_RESID 0x20u
 
 /* Mirror of infinigpu_abi::wire::raster_flags (Phase-2d-A5 — the ForwardedCmdListTail.raster_flags
  * bitfield: (cull << CULL_SHIFT) | FRONT_FACE_CW? | BLEND?). 0 = cull NONE / front-face CCW / blend

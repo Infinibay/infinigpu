@@ -70,7 +70,15 @@ pub const ABI_MAJOR: u16 = 0;
 /// the UBO's since `maxStorageBufferRange` ≥ 128 MiB. Since the tail size changed, gate on
 /// `negotiated_minor >= 13` before sending an SSBO command list (an older host would misparse the
 /// trailing sections). Single-SSBO only in v13 (last-write-wins); N-SSBO is a later additive step.
-pub const ABI_MINOR: u16 = 13;
+/// v14 added texture-by-reference (`sampler_flags::PIXELS_BY_RESID`): a `TextureDescWire` may reference
+/// its pixels by a `res_id` (reusing the `data_len` field) into the per-VM `ResourceTable` instead of
+/// inlining them in the trailing pixel region — the host reads them from the referenced blob's
+/// guest-backed pages (`ATTACH_BACKING` MemEntry → `DmaTable::host_ptr`), the same zero-copy path scanout
+/// uses. Lets a compositor forward a full window texture (8+ MiB) that can't fit the guest kernel's 1 MiB
+/// contiguous-DMA forwarded-payload cap. NO struct size change (the flag reinterprets an existing field),
+/// so the layout asserts are unchanged; but the bit is NOT ignore-safe (an unaware host reads `data_len`
+/// as a pixel length → fail-closed over-read reject), so gate on `negotiated_minor >= 14` before sending.
+pub const ABI_MINOR: u16 = 14;
 
 /// Packed `ABI_VERSION` register value (`major << 16 | minor`).
 pub const fn abi_version() -> u32 {
