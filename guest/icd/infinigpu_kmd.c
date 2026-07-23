@@ -103,3 +103,30 @@ infinigpu_submit_forwarded(int fd, uint32_t bo_handle, uint32_t width, uint32_t 
       return -errno;
    return 0;
 }
+
+int
+infinigpu_register_blob(int fd, uint32_t bo_handle, uint32_t offset, uint32_t size,
+                        uint32_t *res_id)
+{
+   struct drm_infinigpu_register_blob args;
+
+   memset(&args, 0, sizeof(args));
+   args.bo_handle = bo_handle;
+   args.offset = offset;
+   args.size = size;
+
+   if (drmIoctl(fd, DRM_IOCTL_INFINIGPU_REGISTER_BLOB, &args) != 0)
+      return -errno;
+   *res_id = args.res_id;
+   return 0;
+}
+
+void
+infinigpu_unregister_blob(int fd, uint32_t res_id)
+{
+   struct drm_infinigpu_unregister_blob args;
+
+   memset(&args, 0, sizeof(args));
+   args.res_id = res_id;
+   drmIoctl(fd, DRM_IOCTL_INFINIGPU_UNREGISTER_BLOB, &args);
+}

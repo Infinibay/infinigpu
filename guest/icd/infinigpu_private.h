@@ -136,6 +136,8 @@ struct infinigpu_image {
    uint32_t alignment;           /* memory-requirements alignment */
    struct infinigpu_device_memory *mem;  /* bound backing (NULL until BindImageMemory2) */
    uint64_t mem_offset;          /* VkBindImageMemoryInfo::memoryOffset */
+   uint32_t res_id;              /* host blob res_id for texture-by-reference (0 = not registered);
+                                  * lazily set on first sampled use, released in vkDestroyImage */
 };
 
 struct infinigpu_image_view {

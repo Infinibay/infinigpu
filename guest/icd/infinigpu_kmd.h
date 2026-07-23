@@ -51,6 +51,16 @@ int infinigpu_prime_handle_to_fd(int fd, uint32_t handle, int *out_fd);
 int infinigpu_submit_forwarded(int fd, uint32_t bo_handle, uint32_t width, uint32_t height,
                                const void *payload, uint32_t payload_len);
 
+/* Register a GEM buffer's backing [offset, offset+size) as a host blob and return its res_id (via
+ * DRM_IOCTL_INFINIGPU_REGISTER_BLOB). Lets a forwarded submit reference a sampled texture by res_id
+ * instead of inlining its pixels (an 8 MiB window texture can't fit the 1 MiB forwarded-payload cap).
+ * Returns 0 and fills *res_id on success, or a negative errno (caller falls back to inline pixels). */
+int infinigpu_register_blob(int fd, uint32_t bo_handle, uint32_t offset, uint32_t size,
+                            uint32_t *res_id);
+
+/* Release a res_id from infinigpu_register_blob (DRM_IOCTL_INFINIGPU_UNREGISTER_BLOB). Best-effort. */
+void infinigpu_unregister_blob(int fd, uint32_t res_id);
+
 #ifdef __cplusplus
 }
 #endif

@@ -9,6 +9,7 @@
  */
 
 #include "infinigpu_private.h"
+#include "infinigpu_kmd.h"   /* infinigpu_unregister_blob — release a texture-by-reference res_id */
 
 #include <drm_fourcc.h>
 
@@ -100,6 +101,10 @@ infinigpu_DestroyImage(VkDevice _device, VkImage _image,
 
    if (!image)
       return;
+   /* Release the host blob if this image was forwarded by reference (ABI 0.14), so the host's per-VM
+    * ResourceTable doesn't leak as window textures churn. Best-effort; res_id 0 ⇒ never registered. */
+   if (image->res_id != 0)
+      infinigpu_unregister_blob(device->physical_device->drm_fd, image->res_id);
    vk_image_destroy(&device->vk, pAllocator, &image->vk);
 }
 

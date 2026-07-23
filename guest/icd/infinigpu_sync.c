@@ -550,15 +550,46 @@ infinigpu_replay_cmdlist(struct infinigpu_device *dev, struct infinigpu_cmd_buff
          /* ABI 0.16: forward a texture in its OWN format (float / RG / single-channel unlock the GLES3
           * sampled families), not only RGBA8. `fwd` iff the image is mapped, its VkFormat maps to a wire
           * tex_format tag, and it is tightly packed for that format's bytes-per-pixel; else a 1×1 RGBA8
-          * white placeholder. `total` and the fill loop must agree on the per-texture size. */
-         size_t total = 0;
+          * white placeholder.
+          *
+          * ABI 0.14 texture-by-reference: a `fwd` texture backed by a real GEM buffer is registered ONCE
+          * as a host blob (cached on the image) and forwarded by res_id — it contributes ZERO bytes to
+          * texpix. This is what lets a compositor forward its window textures: an 8 MiB texture blows the
+          * kernel's 1 MiB contiguous-DMA payload cap if inlined. Decide the mode per texture FIRST so the
+          * size loop and the fill loop agree; fall back to inline on any registration failure. */
+         const int drm_fd = dev->physical_device->drm_fd;
+         uint8_t mode[INFINIGPU_MAX_SET_TEXTURES];   /* 0 placeholder (4 B), 1 inline (w*h*bpp), 2 by-resid (0 B) */
+         uint32_t rid[INFINIGPU_MAX_SET_TEXTURES];
          for (uint32_t i = 0; i < n; i++) {
             struct infinigpu_image *ti = sorted[i]->image->image;
             uint32_t tag = infinigpu_vkformat_to_tex_format(ti->vk.format);
             uint32_t bpp = vk_format_get_blocksize(ti->vk.format);
             bool fwd = ti->mem && ti->mem->map && tag != INFINIGPU_TEX_FORMAT_UNSUPPORTED &&
                        bpp != 0u && ti->row_pitch == ti->vk.extent.width * bpp;
-            total += fwd ? (size_t)ti->vk.extent.width * ti->vk.extent.height * bpp : 4u;
+            mode[i] = fwd ? 1 : 0;
+            rid[i] = 0;
+            /* Register the texture's backing sub-region [mem_offset, +w*h*bpp) as a host blob (once),
+             * unless it's SMOKE malloc memory (gem_handle 0) or an out-of-u32 bind offset. */
+            if (fwd && drm_fd >= 0 && ti->mem->gem_handle != 0 && ti->mem_offset <= 0xffffffffull) {
+               if (ti->res_id == 0) {
+                  uint32_t bytes = ti->vk.extent.width * ti->vk.extent.height * bpp;
+                  uint32_t got = 0;
+                  if (infinigpu_register_blob(drm_fd, ti->mem->gem_handle,
+                                              (uint32_t)ti->mem_offset, bytes, &got) == 0)
+                     ti->res_id = got;
+               }
+               if (ti->res_id != 0) {
+                  mode[i] = 2;
+                  rid[i] = ti->res_id;
+               }
+            }
+         }
+         size_t total = 0;
+         for (uint32_t i = 0; i < n; i++) {
+            struct infinigpu_image *ti = sorted[i]->image->image;
+            uint32_t bpp = vk_format_get_blocksize(ti->vk.format);
+            total += (mode[i] == 1) ? (size_t)ti->vk.extent.width * ti->vk.extent.height * bpp
+                                    : (mode[i] == 0 ? 4u : 0u);
          }
          texpix = malloc(total ? total : 1);
          if (texpix) {
@@ -567,9 +598,14 @@ infinigpu_replay_cmdlist(struct infinigpu_device *dev, struct infinigpu_cmd_buff
                struct infinigpu_image *ti = sorted[i]->image->image;
                uint32_t tag = infinigpu_vkformat_to_tex_format(ti->vk.format);
                uint32_t bpp = vk_format_get_blocksize(ti->vk.format);
-               bool fwd = ti->mem && ti->mem->map && tag != INFINIGPU_TEX_FORMAT_UNSUPPORTED &&
-                          bpp != 0u && ti->row_pitch == ti->vk.extent.width * bpp;
-               if (fwd) {
+               if (mode[i] == 2) {
+                  /* By-reference: no inline pixels — data_len carries the res_id, PIXELS_BY_RESID set. */
+                  texs[i].width = ti->vk.extent.width;
+                  texs[i].height = ti->vk.extent.height;
+                  texs[i].data_len = rid[i];
+                  texs[i].format = tag;
+                  texs[i].sampler_flags = INFINIGPU_SAMPLER_PIXELS_BY_RESID;
+               } else if (mode[i] == 1) {
                   uint32_t tw = ti->vk.extent.width;
                   uint32_t th = ti->vk.extent.height;
                   uint32_t bytes = tw * th * bpp;
@@ -579,6 +615,7 @@ infinigpu_replay_cmdlist(struct infinigpu_device *dev, struct infinigpu_cmd_buff
                   texs[i].height = th;
                   texs[i].data_len = bytes;
                   texs[i].format = tag;
+                  texs[i].sampler_flags = 0;
                } else {
                   /* 1×1 opaque-white RGBA8 placeholder — keeps this binding present in the host layout so
                    * an unsupported/non-tightly-packed map degrades to a default rather than mis-binding a
@@ -589,8 +626,8 @@ infinigpu_replay_cmdlist(struct infinigpu_device *dev, struct infinigpu_cmd_buff
                   texs[i].height = 1;
                   texs[i].data_len = 4;
                   texs[i].format = INFINIGPU_TEX_FORMAT_RGBA8_UNORM;
+                  texs[i].sampler_flags = 0;
                }
-               texs[i].sampler_flags = 0;
                struct infinigpu_sampler *smp = sorted[i]->sampler;
                if (smp) {
                   if (smp->linear)
