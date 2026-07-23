@@ -276,8 +276,11 @@ infinigpu_forward_to_image(struct infinigpu_device *dev, struct infinigpu_image 
    if (img->mem_offset == 0) {
       const int ret = infinigpu_submit_forwarded(drm_fd, img->mem->gem_handle, width, height,
                                                  payload, n);
-      if (ret != 0)
+      if (ret != 0) {
+         IGPU_TRACE("SUBMIT_FORWARDED failed: errno=%d payload=%uB %ux%u gem=%u", ret, n, width,
+                    height, img->mem->gem_handle);
          return vk_errorf(dev, VK_ERROR_DEVICE_LOST, "SUBMIT_FORWARDED failed (%d)", ret);
+      }
       return VK_SUCCESS;
    }
 

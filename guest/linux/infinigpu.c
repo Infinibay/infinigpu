@@ -595,10 +595,16 @@ static int igpu_submit_forwarded(struct igpu_device *idev, dma_addr_t staging_dm
 	return -ETIMEDOUT;
 }
 
-/* Largest forwarded body we stage in one physically-contiguous coherent buffer. Real vertex+fragment
- * SPIR-V for a first app (triangle, vkcube, small DXVK shaders) is a few KB; 1 MiB is generous while
- * bounding a hostile allocation. Larger shader sets are a scatter-gather follow-up. */
-#define IGPU_FWD_MAX_PAYLOAD (1u << 20)
+/* Largest forwarded body we stage in one physically-contiguous coherent buffer. With sampled textures
+ * now forwarded BY REFERENCE (ABI 0.14 res_id blobs, not inlined), a real compositor frame's payload is
+ * SPIR-V (a few KB) + its batched vertex/index/SSBO geometry — measured at ~1.006 MiB for a full-screen
+ * 1920x1080 GNOME-shell composite, which JUST overflowed the old 1 MiB cap (→ -EINVAL → the guest ICD
+ * manufactured VK_ERROR_DEVICE_LOST → black screen). 4 MiB covers that with headroom while staying
+ * within the buddy allocator's MAX_ORDER (the ~1 MiB payload rounds to an order-9 2 MiB alloc; 4 MiB is
+ * order-10, still reliably contiguous — the old 8 MiB inline-texture payloads that DIDN'T fit are gone).
+ * A frame that outgrows this needs the vertex/SSBO data moved by-reference too (a follow-up), not a
+ * bigger contiguous alloc. Still bounds a hostile allocation. */
+#define IGPU_FWD_MAX_PAYLOAD (4u << 20)
 
 /* DRM_IOCTL_INFINIGPU_SUBMIT_FORWARDED: the thin Mesa ICD's submit entrypoint. The caller hands us a
  * pre-serialized forwarded-draw body (VulkanWorkload + ForwardedDrawTail + the app's SPIR-V); we wrap
