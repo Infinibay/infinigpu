@@ -10,6 +10,8 @@
 
 #include "infinigpu_private.h"
 
+#include <drm_fourcc.h>
+
 #include "util/u_math.h"
 #include "vk_format.h"
 #include "vk_log.h"
@@ -33,6 +35,19 @@ infinigpu_image_create(VkDevice _device, const VkImageCreateInfo *pCreateInfo,
    /* Packed rows: pitch == width*bpp so the host's tightly-packed DMA writeback
     * lands exactly, and GetImageSubresourceLayout reports the same stride. */
    image->row_pitch = pCreateInfo->extent.width * bpp;
+
+   /* VK_EXT_image_drm_format_modifier import path: an EXPLICIT create info carries the exact
+    * plane layout (row pitch) the exporter used. Honour it so an imported dma-buf's stride
+    * matches what the other side wrote — otherwise the host DMA would land at the wrong pitch.
+    * We only ever back DRM_FORMAT_MOD_LINEAR, so a single plane 0 layout is all that applies. */
+   const VkImageDrmFormatModifierExplicitCreateInfoEXT *modx =
+      vk_find_struct_const(pCreateInfo->pNext,
+                           IMAGE_DRM_FORMAT_MODIFIER_EXPLICIT_CREATE_INFO_EXT);
+   if (pCreateInfo->tiling == VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT &&
+       modx && modx->drmFormatModifierPlaneCount >= 1 &&
+       modx->pPlaneLayouts && modx->pPlaneLayouts[0].rowPitch)
+      image->row_pitch = modx->pPlaneLayouts[0].rowPitch;
+
    image->alignment = INFINIGPU_MEM_ALIGN;
    image->size = align64((uint64_t)image->row_pitch * pCreateInfo->extent.height *
                             pCreateInfo->arrayLayers,
@@ -163,6 +178,19 @@ infinigpu_GetImageSubresourceLayout(VkDevice _device, VkImage _image,
    pLayout->arrayPitch = image->vk.array_layers > 1
                             ? (uint64_t)image->row_pitch * image->vk.extent.height
                             : 0;
+}
+
+/* VK_EXT_image_drm_format_modifier's one command entrypoint. Advertising the extension without
+ * this would leave a NULL dispatch slot -> SIGSEGV the moment zink queries a scanout buffer's
+ * modifier (the same advertise==implement trap as VK_EXT_transform_feedback). Every infinigpu
+ * image is packed-linear, so the answer is always DRM_FORMAT_MOD_LINEAR. */
+VKAPI_ATTR VkResult VKAPI_CALL
+infinigpu_GetImageDrmFormatModifierPropertiesEXT(
+   VkDevice _device, VkImage _image,
+   VkImageDrmFormatModifierPropertiesEXT *pProperties)
+{
+   pProperties->drmFormatModifier = DRM_FORMAT_MOD_LINEAR;
+   return VK_SUCCESS;
 }
 
 VKAPI_ATTR VkResult VKAPI_CALL

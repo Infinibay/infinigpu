@@ -32,6 +32,7 @@
 #include <unistd.h>
 
 #include <xf86drm.h>
+#include <drm_fourcc.h>
 
 #include "vk_alloc.h"
 #include "vk_log.h"
@@ -126,6 +127,25 @@ const struct vk_device_extension_table infinigpu_device_extensions = {
     * logical queue, no real ownership handoff). Reproduced in isolation via a ctypes
     * gbm_bo_create harness: all formats/flags returned NULL until this bit was set. */
    .EXT_queue_family_foreign      = true,
+
+   /* THE fix that makes zink's gbm scanout buffer actually SCAN OUT (item 8) — the last
+    * blocker for the desktop on the GPU. queue_family_foreign (above) made gbm allocate zink
+    * GPU buffers, but zink could not then hand a KMS-scannable buffer to the compositor:
+    * zink_resource_get_handle() only exports a buffer (dma-buf fd + PRIME-imported card0 GEM
+    * handle) if the resource is `exportable`, and for a NON-natively-exportable image it must
+    * REBIND it through the modifier path — which requires this extension (zink_resource.c
+    * :1930-1935 returns false with "missing EXT_image_drm_format_modifier" otherwise). Without
+    * it, gbm_bo_get_fd()==-1 and gbm_bo_get_handle()==0, so gnome-shell's drmModeAddFB fails
+    * ("no buffer object handle for plane 0" → EINVAL) and the compositor never flips a
+    * framebuffer → black screen (desktop only visible on llvmpipe's dumb buffers). Confirmed
+    * with a ctypes gbm_bo_get_fd/drmModeAddFB harness. We support exactly ONE modifier —
+    * DRM_FORMAT_MOD_LINEAR — because every infinigpu image is packed-linear anyway, which makes
+    * the implementation tractable (mirrors lavapipe, another linear-only driver). Handled in:
+    * GetPhysicalDeviceFormatProperties2 (report the LINEAR modifier), GetPhysicalDeviceImage
+    * FormatProperties2 (accept DRM_FORMAT_MODIFIER tiling + report DMA_BUF exportable),
+    * CreateImage (accept the tiling + modifier-list/explicit create infos, build it linear),
+    * and the one command entrypoint GetImageDrmFormatModifierPropertiesEXT (returns LINEAR). */
+   .EXT_image_drm_format_modifier = true,
 
    /* Mesa 26.0.3 zink adds a SECOND hard gate right after feature detection
     * (zink_screen.c:3459): `if (!screen->info.rb2_feats.nullDescriptor) { mesa_loge("Zink
@@ -902,6 +922,26 @@ infinigpu_GetPhysicalDeviceFormatProperties2(
          p3->optimalTilingFeatures = p->optimalTilingFeatures;
          p3->bufferFeatures        = p->bufferFeatures;
       }
+      /* VK_EXT_image_drm_format_modifier: we support exactly one modifier — LINEAR — because
+       * every infinigpu image is packed-linear. Report it (single plane) with our tiling
+       * features so zink's find_good_mod()/check_ici() accepts a LINEAR dma-buf scanout buffer.
+       * Mirrors lavapipe (lvp_formats.c). Only advertise a modifier for formats we can actually
+       * back as a color target — gate on optimalTilingFeatures being non-empty. */
+      if (ext->sType == VK_STRUCTURE_TYPE_DRM_FORMAT_MODIFIER_PROPERTIES_LIST_EXT) {
+         VkDrmFormatModifierPropertiesListEXT *ml = (void *)ext;
+         if (p->optimalTilingFeatures == 0) {
+            ml->drmFormatModifierCount = 0;
+         } else if (ml->pDrmFormatModifierProperties == NULL) {
+            ml->drmFormatModifierCount = 1;       /* count query */
+         } else if (ml->drmFormatModifierCount >= 1) {
+            ml->drmFormatModifierCount = 1;
+            ml->pDrmFormatModifierProperties[0] = (VkDrmFormatModifierPropertiesEXT){
+               .drmFormatModifier               = DRM_FORMAT_MOD_LINEAR,
+               .drmFormatModifierPlaneCount     = 1,   /* single-plane, packed linear */
+               .drmFormatModifierTilingFeatures = p->optimalTilingFeatures,
+            };
+         }
+      }
    }
 }
 
@@ -926,6 +966,18 @@ infinigpu_GetPhysicalDeviceImageFormatProperties2(
                                    VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT)))
       return VK_ERROR_FORMAT_NOT_SUPPORTED;
 
+   /* VK_EXT_image_drm_format_modifier: the tiling may be DRM_FORMAT_MODIFIER_EXT, in which case a
+    * VkPhysicalDeviceImageDrmFormatModifierInfoEXT names the requested modifier. We back exactly one —
+    * DRM_FORMAT_MOD_LINEAR — so reject anything else (that is how zink's find_good_mod() learns which
+    * modifiers are usable). Non-modifier tilings (LINEAR/OPTIMAL) pass through unchanged. */
+   if (pImageFormatInfo->tiling == VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT) {
+      const VkPhysicalDeviceImageDrmFormatModifierInfoEXT *modi =
+         vk_find_struct_const(pImageFormatInfo->pNext,
+                              PHYSICAL_DEVICE_IMAGE_DRM_FORMAT_MODIFIER_INFO_EXT);
+      if (modi && modi->drmFormatModifier != DRM_FORMAT_MOD_LINEAR)
+         return VK_ERROR_FORMAT_NOT_SUPPORTED;
+   }
+
    pImageFormatProperties->imageFormatProperties = (VkImageFormatProperties){
       .maxExtent = { 16384, 16384, 1 },
       .maxMipLevels = 1,
@@ -933,6 +985,31 @@ infinigpu_GetPhysicalDeviceImageFormatProperties2(
       .sampleCounts = VK_SAMPLE_COUNT_1_BIT,
       .maxResourceSize = 1ULL << 31,
    };
+
+   /* External-handle query: when zink (or the WSI) asks whether it can create an image whose memory is
+    * shared as a dma-buf, it chains VkPhysicalDeviceExternalImageFormatInfo in and expects the matching
+    * VkExternalImageFormatProperties filled with the EXPORTABLE|IMPORTABLE feature bits. We back dma-buf
+    * via PRIME on the drm_gem_dma BO (infinigpu_GetMemoryFdKHR), so report both. Leaving this zero is
+    * what made zink treat the buffer as non-exportable and refuse to hand the compositor a scanout FD. */
+   const VkPhysicalDeviceExternalImageFormatInfo *ext_info =
+      vk_find_struct_const(pImageFormatInfo->pNext, PHYSICAL_DEVICE_EXTERNAL_IMAGE_FORMAT_INFO);
+   VkExternalImageFormatProperties *ext_props =
+      vk_find_struct(pImageFormatProperties->pNext, EXTERNAL_IMAGE_FORMAT_PROPERTIES);
+   if (ext_info && ext_props) {
+      VkExternalMemoryFeatureFlags feats = 0;
+      VkExternalMemoryHandleTypeFlags handles = 0;
+      if (ext_info->handleType == VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT ||
+          ext_info->handleType == VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT) {
+         feats = VK_EXTERNAL_MEMORY_FEATURE_EXPORTABLE_BIT |
+                 VK_EXTERNAL_MEMORY_FEATURE_IMPORTABLE_BIT;
+         handles = ext_info->handleType;
+      }
+      ext_props->externalMemoryProperties = (VkExternalMemoryProperties){
+         .externalMemoryFeatures        = feats,
+         .exportFromImportedHandleTypes = handles,
+         .compatibleHandleTypes         = handles,
+      };
+   }
    return VK_SUCCESS;
 }
 
