@@ -676,6 +676,80 @@ out:
 	return ret;
 }
 
+/* Emit CREATE_BLOB + ATTACH_BACKING for [addr, addr+size) and return a fresh res_id — WITHOUT a scanout
+ * bind or the display fbcache. This is the bind-less sibling of igpu_resource_register, for registering
+ * an arbitrary buffer (a sampled texture) as a host-readable blob so a forwarded submit can reference it
+ * by res_id instead of inlining its pixels. Single contiguous segment (drm_gem_dma / CMA). Caller holds
+ * ring_lock. Returns 0 on a full ring. */
+static u32 igpu_blob_register(struct igpu_device *idev, dma_addr_t addr, u64 size)
+{
+	struct igpu_resource_create_blob cb;
+	struct { struct igpu_attach_backing h; struct igpu_mem_entry e; } __packed ab;
+	u32 res_id = ++idev->next_res_id;
+
+	cb.res_id = res_id; cb.ctx_id = 0; cb.blob_mem = 1; cb.blob_flags = 0; cb.size = size;
+	if (!igpu_ring2_push(idev, MSG_RESOURCE_CREATE_BLOB, &cb, sizeof(cb)))
+		return 0;
+	ab.h.res_id = res_id; ab.h.num_entries = 1;
+	ab.e.addr = addr; ab.e.length = size;
+	if (!igpu_ring2_push(idev, MSG_RESOURCE_ATTACH_BACKING, &ab, sizeof(ab)))
+		return 0;
+	return res_id;
+}
+
+/* DRM_IOCTL_INFINIGPU_REGISTER_BLOB: register a GEM buffer's backing (at a byte offset, for a chosen
+ * length) as a host blob and hand the res_id back to userspace. The ICD uses it so a compositor's window
+ * textures ride the host's guest-page mapping (zero contiguous-DMA payload) instead of being inlined in
+ * the forwarded submit — an 8 MiB texture can't fit the 1 MiB IGPU_FWD_MAX_PAYLOAD cap. */
+static int igpu_ioctl_register_blob(struct drm_device *dev, void *data, struct drm_file *file)
+{
+	struct igpu_device *idev = to_igpu(dev);
+	struct drm_infinigpu_register_blob *args = data;
+	struct drm_gem_object *obj;
+	struct drm_gem_dma_object *dma_obj;
+	u64 end;
+	u32 res_id;
+
+	if (!idev->ring_drainer)
+		return -ENODEV;   /* blob messages only exist on the real command ring */
+	obj = drm_gem_object_lookup(file, args->bo_handle);
+	if (!obj)
+		return -ENOENT;
+	end = (u64)args->offset + args->size;
+	if (args->size == 0 || end > obj->size) {   /* the blob must lie fully inside the buffer */
+		drm_gem_object_put(obj);
+		return -EINVAL;
+	}
+	dma_obj = to_drm_gem_dma_obj(obj);
+
+	mutex_lock(&idev->ring_lock);
+	res_id = igpu_blob_register(idev, dma_obj->dma_addr + args->offset, args->size);
+	mutex_unlock(&idev->ring_lock);
+	drm_gem_object_put(obj);
+
+	if (!res_id)
+		return -EBUSY;   /* ring full — the ICD falls back to inlining this texture's pixels */
+	args->res_id = res_id;
+	return 0;
+}
+
+/* DRM_IOCTL_INFINIGPU_UNREGISTER_BLOB: release a res_id from register_blob (emit RESOURCE_DESTROY), so
+ * the host's per-VM ResourceTable doesn't leak as textures churn (windows open/close). */
+static int igpu_ioctl_unregister_blob(struct drm_device *dev, void *data, struct drm_file *file)
+{
+	struct igpu_device *idev = to_igpu(dev);
+	struct drm_infinigpu_unregister_blob *args = data;
+
+	if (!idev->ring_drainer)
+		return -ENODEV;
+	if (!args->res_id)
+		return -EINVAL;
+	mutex_lock(&idev->ring_lock);
+	igpu_ring2_push(idev, MSG_RESOURCE_DESTROY, &args->res_id, sizeof(args->res_id));
+	mutex_unlock(&idev->ring_lock);
+	return 0;
+}
+
 /* Register `fb`'s backing as a host blob (CREATE_BLOB + ATTACH_BACKING + SET_SCANOUT_BLOB) once,
  * caching addr->res_id so a re-flip of the same FB skips it. The initial scanout bind is done HERE
  * (it must be — the per-flip rebind alone never establishes the FIRST binding, which black-screens
@@ -1126,6 +1200,8 @@ DEFINE_DRM_GEM_DMA_FOPS(igpu_fops);
 static const struct drm_ioctl_desc igpu_ioctls[] = {
 	DRM_IOCTL_DEF_DRV(INFINIGPU_SUBMIT3D, igpu_ioctl_submit3d, DRM_RENDER_ALLOW),
 	DRM_IOCTL_DEF_DRV(INFINIGPU_SUBMIT_FORWARDED, igpu_ioctl_submit_forwarded, DRM_RENDER_ALLOW),
+	DRM_IOCTL_DEF_DRV(INFINIGPU_REGISTER_BLOB, igpu_ioctl_register_blob, DRM_RENDER_ALLOW),
+	DRM_IOCTL_DEF_DRV(INFINIGPU_UNREGISTER_BLOB, igpu_ioctl_unregister_blob, DRM_RENDER_ALLOW),
 };
 
 static const struct drm_driver igpu_drm_driver = {
@@ -1138,7 +1214,7 @@ static const struct drm_driver igpu_drm_driver = {
 	.name = "infinigpu",
 	.desc = "infinigpu paravirtual display (Phase-0)",
 	.major = 1,
-	.minor = 1,   /* +INFINIGPU_SUBMIT_FORWARDED (forwarded-draw render-node ioctl) */
+	.minor = 2,   /* +INFINIGPU_{,UN}REGISTER_BLOB (texture-by-reference blob registration) */
 };
 
 /* Deterministic bring-up check: present a recognizable gradient through the KMS

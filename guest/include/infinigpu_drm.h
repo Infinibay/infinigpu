@@ -65,4 +65,39 @@ struct drm_infinigpu_submit_forwarded {
 #define DRM_IOCTL_INFINIGPU_SUBMIT_FORWARDED \
 	DRM_IOW(DRM_COMMAND_BASE + DRM_INFINIGPU_SUBMIT_FORWARDED, struct drm_infinigpu_submit_forwarded)
 
+/*
+ * DRM_IOCTL_INFINIGPU_REGISTER_BLOB — register a GEM buffer's backing as a host blob resource, for
+ * texture-by-reference forwarded submits (ABI 0.14). Returns a `res_id` the ICD then places in a
+ * TextureDescWire (sampler_flags PIXELS_BY_RESID) so the host samples the texture from the buffer's
+ * guest pages instead of the ICD inlining megabytes of pixels in the SUBMIT_FORWARDED payload — a
+ * compositor's window textures (8+ MiB) can't fit the 1 MiB contiguous-DMA payload cap. The blob covers
+ * [dma_addr(bo)+offset, +size); `offset` is a sub-allocated (zink) image's VkDeviceMemory bind offset.
+ * Emits CREATE_BLOB + ATTACH_BACKING on the command ring (no scanout bind). Needs the real ring
+ * (infinigpu.ring_drainer=1) → -ENODEV otherwise. `res_id` out (unchanged on error). Pass it to
+ * DRM_IOCTL_INFINIGPU_UNREGISTER_BLOB when the buffer is freed so the host resource table doesn't leak.
+ */
+struct drm_infinigpu_register_blob {
+	__u32 bo_handle;   /* GEM/dumb buffer whose backing becomes the blob */
+	__u32 offset;      /* byte offset into the buffer (sub-alloc bind offset); blob starts here */
+	__u32 size;        /* blob byte length (width*height*bpp); offset+size must fit the buffer */
+	__u32 res_id;      /* OUT: assigned resource id */
+};
+
+#define DRM_INFINIGPU_REGISTER_BLOB 0x02
+#define DRM_IOCTL_INFINIGPU_REGISTER_BLOB \
+	DRM_IOWR(DRM_COMMAND_BASE + DRM_INFINIGPU_REGISTER_BLOB, struct drm_infinigpu_register_blob)
+
+/*
+ * DRM_IOCTL_INFINIGPU_UNREGISTER_BLOB — release a res_id from DRM_IOCTL_INFINIGPU_REGISTER_BLOB
+ * (emits RESOURCE_DESTROY on the ring). Call when the underlying buffer is freed.
+ */
+struct drm_infinigpu_unregister_blob {
+	__u32 res_id;
+	__u32 pad;         /* must be 0 */
+};
+
+#define DRM_INFINIGPU_UNREGISTER_BLOB 0x03
+#define DRM_IOCTL_INFINIGPU_UNREGISTER_BLOB \
+	DRM_IOW(DRM_COMMAND_BASE + DRM_INFINIGPU_UNREGISTER_BLOB, struct drm_infinigpu_unregister_blob)
+
 #endif /* _UAPI_INFINIGPU_DRM_H */
