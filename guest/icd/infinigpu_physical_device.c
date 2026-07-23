@@ -106,6 +106,27 @@ const struct vk_device_extension_table infinigpu_device_extensions = {
     * swapchain uses the legacy no-modifier "scanout" path (num_modifier_lists==0). */
    .EXT_external_memory_dma_buf   = true,
 
+   /* THE gate that makes gbm allocate GPU buffers on us instead of falling back to
+    * dumb (software) buffers — the exact reason the LIVE gnome-shell/mutter desktop
+    * crashed. zink computes PIPE_CAP_DMABUF (pscreen->caps.dmabuf) as
+    *   have_KHR_external_memory_fd && have_EXT_external_memory_dma_buf &&
+    *   have_EXT_queue_family_foreign         (zink_screen.c:1179-1184)
+    * and gbm's dri backend does `if (!has_dmabuf_export) return create_dumb(...)`
+    * (gbm_dri.c:876), where has_dmabuf_export = caps.dmabuf & DRM_PRIME_CAP_EXPORT.
+    * With this extension MISSING, caps.dmabuf==0, so every gbm_bo_create — the backing
+    * for mutter's kopper scanout AND render buffers — took the create_dumb path, which
+    * only accepts scanout/cursor formats on a KMS primary node and returns NULL for
+    * everything else. kopper then NULL-derefs the missing image (kopper.c:210/221) and
+    * the whole gnome-shell session dies. Advertising queue_family_foreign flips
+    * caps.dmabuf on, so gbm routes buffer allocation through our zink→infinigpu DRI
+    * createImage path (real GPU dma-buf buffers). SAFE to advertise: VK_EXT_queue_family_
+    * foreign has NO command entrypoints and NO feature struct — it only introduces the
+    * VK_QUEUE_FAMILY_FOREIGN_EXT constant for queue-family-ownership transfers in image/
+    * buffer memory barriers, which our forwarded-submit replay treats as a no-op (a single
+    * logical queue, no real ownership handoff). Reproduced in isolation via a ctypes
+    * gbm_bo_create harness: all formats/flags returned NULL until this bit was set. */
+   .EXT_queue_family_foreign      = true,
+
    /* Mesa 26.0.3 zink adds a SECOND hard gate right after feature detection
     * (zink_screen.c:3459): `if (!screen->info.rb2_feats.nullDescriptor) { mesa_loge("Zink
     * requires the nullDescriptor feature of KHR/EXT robustness2."); goto fail; }`. So the
@@ -325,11 +346,28 @@ infinigpu_get_properties(const struct infinigpu_physical_device *pdev,
       .deviceLUIDValid = false,
       .deviceNodeMask  = 0,
 
-      /* Vulkan 1.2 -- VkPhysicalDeviceDriverProperties.  driverName is what
-       * makes vulkaninfo say "infinigpu" (NOT lavapipe).  NOTE: there is no
-       * "infinigpu" VkDriverId enum value; leave the numeric driverID as a
-       * placeholder until one is registered with Khronos. */
-      .driverID = (VkDriverId)0,
+      /* Vulkan 1.2 -- VkPhysicalDeviceDriverProperties.  driverName (set below via snprintf) is what
+       * makes vulkaninfo say "infinigpu"; the numeric driverID is a SEPARATE field zink gates on.
+       *
+       * Report VK_DRIVER_ID_MESA_NVK. This is a co-fix for the LIVE gnome-shell/mutter desktop on the
+       * A5000 (item 6): mutter renders on zink→infinigpu and page-flips to the card0 KMS scanout; zink
+       * backs each gbm scanout buffer by IMPORTING its dmabuf (zink_resource_from_handle). For an INVALID
+       * (implicit) modifier dmabuf — which is what our no-modifier scanout BOs use (drm_gem_dma, wants_
+       * linear WSI) — zink's import path bails to NULL unless driver_workarounds.can_do_invalid_linear_
+       * modifier is set, and zink only sets that for driverID ∈ {LLVMPIPE, TURNIP, NVK} (zink_screen.c
+       * :3029-3037). With driverID=0 zink refused the import, the drawable's framebuffer image came back
+       * NULL, and driBindContext (during eglMakeCurrent for the scanout drawable) dereferenced it → SIGSEGV
+       * in libgallium. NVK is the honest AND lowest-side-effect choice of the three: our backing IS an
+       * NVIDIA A5000, and unlike LLVMPIPE, NVK does NOT pull in disable_optimized_compile (ships zink's
+       * un-optimized SPIR-V to our host) or track_renderpasses (extra CPU work) — both real perf costs on
+       * the forwarded hot path. NVK's only other workaround arm is general_depth_layout=true (use the
+       * permissive VK_IMAGE_LAYOUT_GENERAL for depth), which is the SAFE direction for our forwarded-replay
+       * model (host ignores fine-grained layout transitions). The VK_DRIVER_ID_NVIDIA_PROPRIETARY arms
+       * (broken_l4a4 etc.) are keyed on the PROPRIETARY id, not MESA_NVK, so they don't apply. Until a real
+       * "infinigpu" VkDriverId is registered with Khronos this is the correct value to expose. (Headless
+       * offscreen rendering on renderD128 never hit this — no gbm scanout drawable to import; and the real
+       * gate for GPU gbm buffers at all is EXT_queue_family_foreign, see the extension table above.) */
+      .driverID = VK_DRIVER_ID_MESA_NVK,
       .conformanceVersion = (VkConformanceVersion){ 1, 3, 0, 0 },
 
       /* VK_EXT_vertex_attribute_divisor property (GL_ARB_instanced_arrays). The A5000 supports a
