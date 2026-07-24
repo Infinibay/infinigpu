@@ -41,6 +41,9 @@ infinigpu_cmd_reset_state(struct infinigpu_cmd_buffer *cmd)
    cmd->bound_desc_set = NULL;
    cmd->upload_count = 0;
    cmd->copy_count = 0;
+   cmd->image_copy_count = 0;
+   cmd->pass_count = 0;
+   cmd->cur_pass_draw_start = 0;
 }
 
 /* The viewport in effect for a draw: the last CmdSetViewport, else all-zero so the host falls back
@@ -140,6 +143,8 @@ infinigpu_CmdBeginRendering(VkCommandBuffer commandBuffer,
    cmd->render_area = pRenderingInfo->renderArea;
    cmd->color_att = NULL;
    cmd->has_clear = false;
+   /* This pass's draws begin at the current tail of the shared draw list. */
+   cmd->cur_pass_draw_start = cmd->draw_count;
 
    if (pRenderingInfo->colorAttachmentCount >= 1) {
       const VkRenderingAttachmentInfo *att = &pRenderingInfo->pColorAttachments[0];
@@ -154,7 +159,50 @@ infinigpu_CmdBeginRendering(VkCommandBuffer commandBuffer,
 VKAPI_ATTR void VKAPI_CALL
 infinigpu_CmdEndRendering(VkCommandBuffer commandBuffer)
 {
-   /* Nothing to flush at record time — the draw is forwarded at submit. */
+   VK_FROM_HANDLE(infinigpu_cmd_buffer, cmd, commandBuffer);
+
+   /* Snapshot THIS render pass's target + bound state so submit can forward it to its OWN attachment,
+    * independently of later passes in the same command buffer (a compositor renders several offscreen
+    * FBOs then the scanout composite — each must land on its own image). Draws stay in the shared
+    * cmd->draws[]; this pass owns [cur_pass_draw_start, draw_count). Fail-closed on overflow so a
+    * runaway pass count fails the submit rather than silently dropping renders. */
+   if (cmd->pass_count >= INFINIGPU_MAX_RENDER_PASSES) {
+      vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
+      return;
+   }
+   struct infinigpu_render_pass *p = &cmd->passes[cmd->pass_count++];
+   p->color_att = cmd->color_att;
+   p->render_area = cmd->render_area;
+   p->clear_value = cmd->clear_value;
+   p->has_clear = cmd->has_clear;
+   p->bound_pipeline = cmd->bound_pipeline;
+   p->draw_start = cmd->cur_pass_draw_start;
+   p->draw_count = cmd->draw_count - cmd->cur_pass_draw_start;
+   p->draw_vertex_count = cmd->draw_vertex_count;
+   p->vbuf = cmd->vbuf;
+   p->vbuf_offset = cmd->vbuf_offset;
+   memcpy(p->vbufs, cmd->vbufs, sizeof(p->vbufs));
+   memcpy(p->vbuf_offsets, cmd->vbuf_offsets, sizeof(p->vbuf_offsets));
+   memcpy(p->vbuf_strides, cmd->vbuf_strides, sizeof(p->vbuf_strides));
+   p->ibuf = cmd->ibuf;
+   p->ibuf_offset = cmd->ibuf_offset;
+   p->index_type = cmd->index_type;
+   p->has_dyn_viewport = cmd->has_dyn_viewport;
+   memcpy(p->dyn_viewport, cmd->dyn_viewport, sizeof(p->dyn_viewport));
+   p->dyn_set_mask = cmd->dyn_set_mask;
+   p->dyn_cull_mode = cmd->dyn_cull_mode;
+   p->dyn_front_face = cmd->dyn_front_face;
+   p->dyn_depth_test = cmd->dyn_depth_test;
+   p->dyn_depth_write = cmd->dyn_depth_write;
+   p->dyn_depth_compare = cmd->dyn_depth_compare;
+   p->dyn_topology = cmd->dyn_topology;
+   p->push_const_len = cmd->push_const_len;
+   memcpy(p->push_const, cmd->push_const, sizeof(p->push_const));
+   p->bound_desc_set = cmd->bound_desc_set;
+
+   /* The next pass's draws start after this pass's; the per-pass clear is consumed. */
+   cmd->cur_pass_draw_start = cmd->draw_count;
+   cmd->has_clear = false;
 }
 
 /* Append a recorded draw to the multi-draw list (shared by CmdDraw + CmdDrawIndexed). Silently caps
@@ -426,6 +474,32 @@ infinigpu_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
    /* Synchronous single-submit driver: the blocking ioctl serializes everything,
     * so there is nothing to order here. (Required non-NULL so render-pass
     * emulation's implicit layout transitions don't hit a NULL dispatch slot.) */
+}
+
+VKAPI_ATTR void VKAPI_CALL
+infinigpu_CmdCopyImage2(VkCommandBuffer commandBuffer, const VkCopyImageInfo2 *pInfo)
+{
+   VK_FROM_HANDLE(infinigpu_cmd_buffer, cmd, commandBuffer);
+   struct infinigpu_image *src = infinigpu_image_from_handle(pInfo->srcImage);
+   struct infinigpu_image *dst = infinigpu_image_from_handle(pInfo->dstImage);
+
+   /* Defer to submit, run AFTER the draw (like image->buffer copies): the source image's guest
+    * memory only holds the host DMA-writeback once its forwarded render has completed. zink emits
+    * vkCmdCopyImage for texture/resource copies (e.g. a rendered surface into a sampled texture);
+    * without this the destination stays zero and the composite samples black. */
+   for (uint32_t i = 0; i < pInfo->regionCount; i++) {
+      if (cmd->image_copy_count >= INFINIGPU_MAX_IMAGE_COPIES) {
+         vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
+         return;
+      }
+      const VkImageCopy2 *r = &pInfo->pRegions[i];
+      struct infinigpu_pending_image_copy *pc = &cmd->image_copies[cmd->image_copy_count++];
+      pc->src = src;
+      pc->dst = dst;
+      pc->src_offset = r->srcOffset;
+      pc->dst_offset = r->dstOffset;
+      pc->extent = r->extent;
+   }
 }
 
 VKAPI_ATTR void VKAPI_CALL

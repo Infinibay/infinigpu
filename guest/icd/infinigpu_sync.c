@@ -243,6 +243,29 @@ infinigpu_run_upload(const struct infinigpu_pending_upload *pu)
              src + (uint64_t)y * src_row_texels * bpp, (size_t)w * bpp);
 }
 
+/* Execute one deferred image->image copy (vkCmdCopyImage2) — a CPU blit between two LINEAR images'
+ * host-mapped rows. Same bytes-per-pixel only; honours per-region src/dst offsets + extent. Run AFTER
+ * the draw so the source image's host DMA-writeback is already in its guest memory. */
+static void
+infinigpu_run_image_copy(const struct infinigpu_pending_image_copy *pc)
+{
+   struct infinigpu_image *src = pc->src, *dst = pc->dst;
+   if (!src || !src->mem || !src->mem->map || !dst || !dst->mem || !dst->mem->map)
+      return;
+   const uint32_t sbpp = vk_format_get_blocksize(src->vk.format);
+   const uint32_t dbpp = vk_format_get_blocksize(dst->vk.format);
+   if (sbpp == 0u || sbpp != dbpp || src->row_pitch == 0u || dst->row_pitch == 0u)
+      return;
+   const uint32_t w = pc->extent.width;
+   const uint32_t rows = pc->extent.height;
+   const char *s = (const char *)src->mem->map + src->mem_offset +
+                   (uint64_t)pc->src_offset.y * src->row_pitch + (uint64_t)pc->src_offset.x * sbpp;
+   char *d = (char *)dst->mem->map + dst->mem_offset +
+             (uint64_t)pc->dst_offset.y * dst->row_pitch + (uint64_t)pc->dst_offset.x * dbpp;
+   for (uint32_t y = 0; y < rows; y++)
+      memcpy(d + (uint64_t)y * dst->row_pitch, s + (uint64_t)y * src->row_pitch, (size_t)w * sbpp);
+}
+
 /* Pack a float clear colour to a 4-byte RGBA/BGRA UNORM/SRGB texel (the formats zink uses for FBO
  * and swapchain colour). Vulkan specifies a clear value in linear space, so apply the sRGB transfer
  * for _SRGB formats (alpha stays linear). Returns false for any format we don't pack. */
@@ -821,21 +844,14 @@ infinigpu_replay_cmdlist(struct infinigpu_device *dev, struct infinigpu_cmd_buff
    return fr;
 }
 
-/* Forward one command buffer's recorded draw to the host, then run its deferred
- * copies. A command buffer with no draw (e.g. a pure clear/copy) skips the ioctl. */
+/* Forward the draw (or realise a draw-less clear) for the render pass currently loaded into `cmd`
+ * (its color attachment + bound pipeline/geometry/state). Reads cmd->draws[0, draw_count) — the
+ * per-pass loop below brings each pass's draws to the front before calling this. A pass with no draw
+ * and no clear is a no-op. */
 static VkResult
-infinigpu_replay_cmd_buffer(struct infinigpu_device *dev,
-                            struct infinigpu_cmd_buffer *cmd)
+infinigpu_forward_current_pass(struct infinigpu_device *dev,
+                               struct infinigpu_cmd_buffer *cmd)
 {
-   IGPU_TRACE("submit cmdbuf: draws=%u clear=%d color_att=%p pipeline=%p uploads=%u copies=%u",
-              cmd->draw_count, cmd->has_clear, (void *)cmd->color_att,
-              (void *)cmd->bound_pipeline, cmd->upload_count, cmd->copy_count);
-
-   /* Texture uploads first, so a staged sampled texture is in the image's memory before any draw
-    * (in this or a later command buffer) reads it. */
-   for (uint32_t u = 0; u < cmd->upload_count; u++)
-      infinigpu_run_upload(&cmd->uploads[u]);
-
    if (cmd->draw_count > 0 && cmd->color_att && cmd->bound_pipeline) {
       struct infinigpu_pipeline *p = cmd->bound_pipeline;
       const struct infinigpu_pipeline_stage *vs = NULL, *fs = NULL;
@@ -908,12 +924,99 @@ infinigpu_replay_cmd_buffer(struct infinigpu_device *dev,
    } else if (cmd->has_clear && cmd->color_att && cmd->color_att->image) {
       /* Draw-less clear (glClear + readback): no forwarded submit runs, so realise the
        * LOAD_OP_CLEAR on the CPU into the host-mapped attachment before the readback copy. */
-      IGPU_TRACE("submit cmdbuf: draw-less clear -> CPU fill of color attachment");
+      IGPU_TRACE("draw-less clear -> CPU fill of color attachment");
       infinigpu_run_clear(cmd->color_att->image, &cmd->clear_value, &cmd->render_area);
+   }
+   return VK_SUCCESS;
+}
+
+/* Load one recorded render pass's snapshot back into `cmd`'s live draw-state fields so
+ * infinigpu_forward_current_pass can forward it exactly as the single-pass path used to. The pass's
+ * draws are brought to the front of the shared cmd->draws[] list: this is safe because passes are
+ * processed in record order and each later pass's draw_start >= this pass's draw_count (draw ranges
+ * are contiguous and non-overlapping), so writing [0, draw_count) never clobbers a later pass. */
+static void
+infinigpu_load_pass(struct infinigpu_cmd_buffer *cmd, const struct infinigpu_render_pass *p)
+{
+   cmd->color_att = p->color_att;
+   cmd->render_area = p->render_area;
+   cmd->clear_value = p->clear_value;
+   cmd->has_clear = p->has_clear;
+   cmd->bound_pipeline = p->bound_pipeline;
+   cmd->draw_vertex_count = p->draw_vertex_count;
+   cmd->vbuf = p->vbuf;
+   cmd->vbuf_offset = p->vbuf_offset;
+   memcpy(cmd->vbufs, p->vbufs, sizeof(cmd->vbufs));
+   memcpy(cmd->vbuf_offsets, p->vbuf_offsets, sizeof(cmd->vbuf_offsets));
+   memcpy(cmd->vbuf_strides, p->vbuf_strides, sizeof(cmd->vbuf_strides));
+   cmd->ibuf = p->ibuf;
+   cmd->ibuf_offset = p->ibuf_offset;
+   cmd->index_type = p->index_type;
+   cmd->has_dyn_viewport = p->has_dyn_viewport;
+   memcpy(cmd->dyn_viewport, p->dyn_viewport, sizeof(cmd->dyn_viewport));
+   cmd->dyn_set_mask = p->dyn_set_mask;
+   cmd->dyn_cull_mode = p->dyn_cull_mode;
+   cmd->dyn_front_face = p->dyn_front_face;
+   cmd->dyn_depth_test = p->dyn_depth_test;
+   cmd->dyn_depth_write = p->dyn_depth_write;
+   cmd->dyn_depth_compare = p->dyn_depth_compare;
+   cmd->dyn_topology = p->dyn_topology;
+   cmd->push_const_len = p->push_const_len;
+   memcpy(cmd->push_const, p->push_const, sizeof(cmd->push_const));
+   cmd->bound_desc_set = p->bound_desc_set;
+   if (p->draw_count > 0 && p->draw_start > 0)
+      memmove(cmd->draws, &cmd->draws[p->draw_start],
+              (size_t)p->draw_count * sizeof(cmd->draws[0]));
+   cmd->draw_count = p->draw_count;
+}
+
+/* Forward one command buffer's recorded render passes to the host, then run its deferred copies. Each
+ * render pass (one per CmdBeginRendering/EndRendering) is forwarded to ITS OWN color attachment in
+ * record order — so a compositor's offscreen FBO renders (dock/top-bar/window) land on their target
+ * images + DMA back to guest RAM BEFORE the final scanout composite that samples them (item-6: the
+ * old model forwarded only the last attachment, dropping every offscreen render → black desktop). */
+static VkResult
+infinigpu_replay_cmd_buffer(struct infinigpu_device *dev,
+                            struct infinigpu_cmd_buffer *cmd)
+{
+   IGPU_TRACE("submit cmdbuf: passes=%u total_draws=%u uploads=%u copies=%u image_copies=%u",
+              cmd->pass_count, cmd->draw_count, cmd->upload_count, cmd->copy_count,
+              cmd->image_copy_count);
+
+   /* Texture uploads first, so a staged sampled texture is in the image's memory before any draw
+    * (in this or a later command buffer) reads it. */
+   for (uint32_t u = 0; u < cmd->upload_count; u++)
+      infinigpu_run_upload(&cmd->uploads[u]);
+
+   if (cmd->pass_count == 0) {
+      /* No dynamic-rendering pass was recorded (e.g. a pure copy/clear cmdbuf, or a harness that
+       * doesn't pair Begin/EndRendering): fall back to forwarding whatever single state is live. */
+      VkResult r = infinigpu_forward_current_pass(dev, cmd);
+      if (r != VK_SUCCESS)
+         return r;
+   } else {
+      for (uint32_t i = 0; i < cmd->pass_count; i++) {
+         const struct infinigpu_render_pass *p = &cmd->passes[i];
+         IGPU_TRACE("pass %u/%u: att=%p %ux%u draws=%u clear=%d", i + 1, cmd->pass_count,
+                    (void *)(p->color_att ? p->color_att->image : NULL),
+                    p->color_att && p->color_att->image ? p->color_att->image->vk.extent.width : 0,
+                    p->color_att && p->color_att->image ? p->color_att->image->vk.extent.height : 0,
+                    p->draw_count, p->has_clear);
+         infinigpu_load_pass(cmd, p);
+         VkResult r = infinigpu_forward_current_pass(dev, cmd);
+         if (r != VK_SUCCESS)
+            return r;
+      }
    }
 
    for (uint32_t c = 0; c < cmd->copy_count; c++)
       infinigpu_run_copy(&cmd->copies[c]);
+
+   /* Image->image copies last too: their source is either this cmdbuf's just-DMA'd render target or
+    * a prior submit's, so its guest memory is populated by now. Fills sampled textures zink builds
+    * via vkCmdCopyImage (item-6 gate 6 black-composite fix). */
+   for (uint32_t c = 0; c < cmd->image_copy_count; c++)
+      infinigpu_run_image_copy(&cmd->image_copies[c]);
 
    return VK_SUCCESS;
 }

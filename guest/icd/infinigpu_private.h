@@ -294,6 +294,20 @@ struct infinigpu_pending_upload {
    VkExtent3D image_extent;
 };
 
+/* A deferred image->image copy (vkCmdCopyImage2), executed at submit AFTER the draw. The common
+ * compositor pattern is "render X → copy X→Y → sample Y later", so X's guest memory must already
+ * hold the host DMA-writeback before the copy reads it. A CPU blit between two LINEAR images'
+ * host-mapped rows. Without this the destination texture stays ZERO and the composite samples black
+ * (item-6 gate 6). */
+#define INFINIGPU_MAX_IMAGE_COPIES 256
+struct infinigpu_pending_image_copy {
+   struct infinigpu_image *src;
+   struct infinigpu_image *dst;
+   VkOffset3D src_offset;
+   VkOffset3D dst_offset;
+   VkExtent3D extent;
+};
+
 /* One recorded draw (CmdDraw / CmdDrawIndexed) with the dynamic viewport in effect. */
 struct infinigpu_draw {
    uint32_t count;            /* vertexCount (non-indexed) or indexCount (indexed) */
@@ -302,6 +316,46 @@ struct infinigpu_draw {
    int32_t vertex_offset;    /* CmdDrawIndexed vertexOffset (0 for non-indexed) */
    bool indexed;
    float viewport[4];        /* (x,y,w,h); w == 0 ⇒ host uses the full render target */
+};
+
+/* A snapshot of ONE render pass's forward-relevant state, captured at CmdEndRendering. A command
+ * buffer can contain many render passes (a compositor renders each offscreen FBO — the dock, the top
+ * bar, a window — then the final scanout composite, all in ONE cmdbuf). The old model kept only the
+ * LAST color attachment + all draws mashed together, so every offscreen render was silently dropped
+ * and the composite sampled empty textures (item-6 black desktop). Each pass now snapshots its own
+ * target + bound state; draws stay in the shared cmd->draws[] and are referenced by [draw_start,
+ * +draw_count). At submit, each pass is forwarded to its OWN attachment in record order, so an
+ * offscreen FBO is rendered + DMA'd back to guest RAM BEFORE the composite that samples it. */
+#define INFINIGPU_MAX_RENDER_PASSES 512
+struct infinigpu_render_pass {
+   struct infinigpu_image_view *color_att;
+   VkRect2D render_area;
+   VkClearColorValue clear_value;
+   bool has_clear;
+   struct infinigpu_pipeline *bound_pipeline;
+   uint32_t draw_start;                          /* first draw's index into cmd->draws[] */
+   uint32_t draw_count;                          /* draws belonging to this pass */
+   uint32_t draw_vertex_count;
+   struct infinigpu_buffer *vbuf;
+   uint64_t vbuf_offset;
+   struct infinigpu_buffer *vbufs[INFINIGPU_MAX_VBINDINGS];
+   uint64_t vbuf_offsets[INFINIGPU_MAX_VBINDINGS];
+   uint32_t vbuf_strides[INFINIGPU_MAX_VBINDINGS];
+   struct infinigpu_buffer *ibuf;
+   uint64_t ibuf_offset;
+   uint32_t index_type;
+   bool has_dyn_viewport;
+   float dyn_viewport[4];
+   uint32_t dyn_set_mask;
+   uint32_t dyn_cull_mode;
+   VkFrontFace dyn_front_face;
+   VkBool32 dyn_depth_test;
+   VkBool32 dyn_depth_write;
+   VkCompareOp dyn_depth_compare;
+   VkPrimitiveTopology dyn_topology;
+   uint32_t push_const_len;
+   uint8_t push_const[INFINIGPU_MAX_PUSH_CONST];
+   struct infinigpu_descriptor_set *bound_desc_set;
 };
 
 /* ---- VkCommandBuffer: direct-record model (no enqueue/replay) ---- */
@@ -357,6 +411,17 @@ struct infinigpu_cmd_buffer {
 
    struct infinigpu_pending_copy copies[INFINIGPU_MAX_COPIES];
    uint32_t copy_count;
+
+   /* Image->image copies (vkCmdCopyImage2), run AFTER the draw. */
+   struct infinigpu_pending_image_copy image_copies[INFINIGPU_MAX_IMAGE_COPIES];
+   uint32_t image_copy_count;
+
+   /* The render passes recorded in THIS command buffer (one per CmdBeginRendering/EndRendering pair),
+    * each forwarded to its own attachment at submit. `cur_pass_draw_start` marks where the in-progress
+    * pass's draws begin in the shared draws[] list. Reset in BeginCommandBuffer. */
+   struct infinigpu_render_pass passes[INFINIGPU_MAX_RENDER_PASSES];
+   uint32_t pass_count;
+   uint32_t cur_pass_draw_start;
 };
 
 /* ---- The driver's CPU binary sync (infinigpu_sync.c) ---- */
