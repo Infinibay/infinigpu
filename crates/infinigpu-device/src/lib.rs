@@ -24,8 +24,8 @@ pub mod resource;
 use dma::DmaTable;
 use infinigpu_abi::regs;
 use infinigpu_replay::{
-    DepthState, DrawCmd, ForwardedDraw, Frame, Geometry, HostGpu, PresentStats, SamplerCfg,
-    StorageBlock, Texture, UniformBlock, VertexAttr,
+    DepthState, DrawCmd, ForwardedDraw, Frame, Geometry, HostGpu, PassLoad, PresentStats,
+    SamplerCfg, StorageBlock, Texture, UniformBlock, VertexAttr,
 };
 use infinigpu_sched::{BrokerConfig, GpuBroker, VmConfig, VmTicket};
 use log::info;
@@ -187,17 +187,23 @@ impl SharedGpu {
     /// per-frame `Frame` heap allocation (perf finding #5). Falls back to render-then-present when
     /// the scratch cache is off (identical to the old path). `None` on GPU-open/render failure.
     ///
-    /// `preload` (item-6 gate 6) is the render target's CURRENT `w*h*4` RGBA8 pixels for a LOAD
-    /// segment (`FORWARDED_CMDLIST_LOAD`): the host seeds its color image with them and renders with
-    /// a real `VK_ATTACHMENT_LOAD_OP_LOAD`, so the segment draws on top of what the earlier segments
-    /// of the same guest render pass produced. `present` still receives the whole frame.
+    /// `load` (item-6 gate 6) says where the colour target starts from: a clear, the target's current
+    /// guest-RAM pixels ([`PassLoad::Preload`] — the host seeds its colour image with them and renders
+    /// a real `VK_ATTACHMENT_LOAD_OP_LOAD`), or the HOST-resident surface an earlier segment of the
+    /// same guest render pass already left there ([`PassLoad::Resident`] — PASS RESIDENCY, which pays
+    /// no guest DMA read at all). `target` is the guest address identifying that surface, and
+    /// `write_back` says whether this submit closes the pass; when it is false `present` never runs
+    /// and the frame stays on the GPU for the next segment.
+    #[allow(clippy::too_many_arguments)]
     pub fn render_forwarded_present<F: FnOnce(&[u8]) -> bool>(
         &self,
         width: u32,
         height: u32,
         bg: [f32; 4],
-        preload: Option<&[u8]>,
+        load: PassLoad<'_>,
         color_tag: u32,
+        target: u64,
+        write_back: bool,
         draw: &ForwardedDraw,
         present: F,
     ) -> Option<PresentStats> {
@@ -214,16 +220,36 @@ impl SharedGpu {
                 }
             }
         }
-        match g
-            .as_ref()
-            .unwrap()
-            .render_forwarded_present(width, height, bg, preload, color_tag, draw, present)
-        {
+        match g.as_ref().unwrap().render_forwarded_present(
+            width, height, bg, load, color_tag, target, write_back, draw, present,
+        ) {
             Ok(st) => Some(st),
             Err(e) => {
                 log::error!("forwarded render failed: {e}");
                 None
             }
+        }
+    }
+
+    /// PASS RESIDENCY probe (see [`infinigpu_replay::HostGpu::pass_resident`]): may a continuing
+    /// segment of a guest render pass LOAD the host-resident surface for `target` in place, instead of
+    /// the device DMA-reading the whole render target out of guest RAM for a preload?
+    ///
+    /// `false` whenever residency is unavailable for ANY reason — GPU not open yet, scratch cache off,
+    /// unaddressable target, never rendered, evicted, invalidated — and the caller then does exactly
+    /// what it did before this optimization existed.
+    pub fn pass_resident(&self, target: u64, width: u32, height: u32, color_tag: u32) -> bool {
+        let g = self.gpu.lock().unwrap_or_else(|e| e.into_inner());
+        g.as_ref()
+            .is_some_and(|x| x.pass_resident(target, width, height, color_tag))
+    }
+
+    /// PASS RESIDENCY eviction: drop every claim that a host-resident surface still mirrors its guest
+    /// target, so the next LOAD segment re-seeds from guest RAM. No-op if the GPU isn't open.
+    pub fn forget_resident_targets(&self) {
+        let g = self.gpu.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(x) = g.as_ref() {
+            x.forget_resident_targets();
         }
     }
 
@@ -1348,8 +1374,11 @@ impl InfinigpuBackend {
         self.cursor_needs_resolicit = true;
         // 3D submit counter is per-attach observability; a fresh generation starts from zero.
         self.vulkan_submits = 0;
-        // Guest RAM is being remapped/re-set — any cached forwarded-frame hash is now meaningless.
+        // Guest RAM is being remapped/re-set — any cached forwarded-frame hash is now meaningless,
+        // and so is any host-resident render target still claiming to mirror a guest address
+        // (PASS RESIDENCY: a fresh generation re-creates its BOs, so the addresses are up for grabs).
         self.last_forwarded_hash.clear();
+        self.shared_gpu.forget_resident_targets();
         self.frames_elided = 0;
         self.cursor_updates = 0;
         // The VRAM true-up re-runs on the next present after a reset (fresh mode negotiation).
@@ -1917,15 +1946,22 @@ impl InfinigpuBackend {
     /// never wedges.
     /// Invalidate the frame-elision cache — a non-forwarded path is about to write a guest scanout,
     /// so no buffer can be assumed to still hold the forwarded frame we last rendered into it.
+    ///
+    /// PASS RESIDENCY rides the same hook, for the same reason one step further out: if something
+    /// other than the forwarded path is writing a guest target, the host-resident surface mirroring it
+    /// is no longer a truthful starting point for a LOAD segment. Dropping the claim costs one extra
+    /// guest-RAM preload; keeping a stale one would compose a segment onto pixels the guest has
+    /// already replaced.
     #[inline]
     fn invalidate_elision(&mut self) {
         if !self.last_forwarded_hash.is_empty() {
             self.last_forwarded_hash.clear();
         }
+        self.shared_gpu.forget_resident_targets();
     }
 
     fn submit_vulkan(&mut self, sc: &infinigpu_abi::wire::SubmitCmd, payload: &[u8], ctx: usize) {
-        use infinigpu_abi::wire::{vk_op, VulkanWorkload};
+        use infinigpu_abi::wire::{pass_flags, vk_op, VulkanWorkload};
         use zerocopy::FromBytes;
 
         // Admission gate (fail-closed): a VM the broker didn't admit cannot submit 3D work.
@@ -1992,7 +2028,16 @@ impl InfinigpuBackend {
         }
         // Count the validated 3D submit here (GPU-independent: it reflects the work that reached
         // the executor, so the datapath is observable even on a host whose GPU render then fails).
-        let (w, h, bg, op) = (wl.width, wl.height, wl.bg, wl.op);
+        //
+        // PASS RESIDENCY (ABI 0.18): the op word's top two bits say where this submit sits inside the
+        // guest render pass it was cut out of (`pass_flags`, NEGATIVE polarity — unset means "first
+        // AND last", a whole pass in one submit, which is exactly the pre-0.18 behaviour). They MUST
+        // be masked off before matching the op, or every forwarded submit from a residency-aware
+        // guest reads as an unknown op and falls through to the clear default.
+        let (w, h, bg) = (wl.width, wl.height, wl.bg);
+        let op = pass_flags::op(wl.op);
+        let first_in_pass = pass_flags::first_in_pass(wl.op);
+        let last_in_pass = pass_flags::last_in_pass(wl.op);
         self.vulkan_submits += 1;
 
         // Creative micro-opt: elide a byte-identical repeat frame. Own-remoting forwards the COMPLETE
@@ -2001,7 +2046,15 @@ impl InfinigpuBackend {
         // the entire decode + GPU submit + DMA, just retire. Keyed per scanout_addr (double-buffer
         // safe); the map is cleared on any non-forwarded scanout write. Frees the shared GPU for busy
         // VMs under mixed load. Fail-safe: a hash collision only repaints a stale frame, never UB.
-        let payload_hash = (self.elide_unchanged && wl.scanout_addr != 0).then(|| fnv1a_64(payload));
+        //
+        // PASS RESIDENCY: only a submit that is a WHOLE pass (first AND last) may be elided. The
+        // reasoning that makes elision sound — "the same payload into the same buffer yields pixels
+        // that buffer already holds" — is a statement about a finished frame; a segment's payload
+        // says nothing about the pass around it, and skipping a mid-pass segment would silently omit
+        // its draws from the resident target while a later segment writes the result back.
+        let whole_pass = first_in_pass && last_in_pass;
+        let payload_hash =
+            (self.elide_unchanged && wl.scanout_addr != 0 && whole_pass).then(|| fnv1a_64(payload));
         if let Some(h) = payload_hash {
             if self.last_forwarded_hash.get(&wl.scanout_addr) == Some(&h) {
                 self.frames_elided += 1;
@@ -2054,7 +2107,10 @@ impl InfinigpuBackend {
         // The color clear value is IGNORED under LOAD; keep it transparent black anyway so the frame
         // is still sane if the preload read fails and the segment degrades to a clear-and-draw.
         let bg = if is_load { [0.0f32; 4] } else { bg };
-        let use_zerocopy = use_zerocopy && !is_load;
+        // Zero-copy is off for a LOAD segment (it DMAs straight into guest RAM with no host image to
+        // seed) and — PASS RESIDENCY — for any segment that does not close its pass: it leaves nothing
+        // host-resident for the next segment to draw onto, which is the whole point of keeping one.
+        let use_zerocopy = use_zerocopy && !is_load && last_in_pass;
         let (wait_us, render_us, dma_us, presented) = if op == vk_op::FORWARDED
             || op == vk_op::FORWARDED_CMDLIST
             || is_load
@@ -2161,12 +2217,22 @@ impl InfinigpuBackend {
                     // back out below.
                     let gpu_p = Arc::clone(&self.shared_gpu);
                     let dma = &self.dma;
-                    // Item-6 gate 6: a LOAD segment starts from what the render target ALREADY holds,
-                    // so read it here — before the closure, so the read borrows `self.dma` on its own —
-                    // and hand it to the host as the color image's preload. `cur` is declared here so
-                    // it outlives the closure that borrows it.
+                    // PASS RESIDENCY: a continuing segment of a guest render pass draws onto the
+                    // HOST-resident surface its predecessors left behind — no guest DMA read, no
+                    // staging upload. Ask the GPU first (it owns the surfaces and answers `false` for
+                    // every way residency can be unavailable: cache off, evicted, invalidated, never
+                    // rendered), and fall back to the pre-residency preload whenever it says no. The
+                    // pass's FIRST segment always re-seeds from guest RAM, which is also what makes a
+                    // recycled target address safe.
+                    let resident = is_load
+                        && !first_in_pass
+                        && self.shared_gpu.pass_resident(scanout_addr, w, h, cfmt_tag);
+                    // Item-6 gate 6: a non-resident LOAD segment starts from what the render target
+                    // ALREADY holds in guest RAM, so read it here — before the closure, so the read
+                    // borrows `self.dma` on its own — and hand it to the host as the color image's
+                    // preload. `cur` is declared here so it outlives the closure that borrows it.
                     let mut cur: Option<Vec<u8>> = None;
-                    if is_load && scanout_addr != 0 {
+                    if is_load && !resident && scanout_addr != 0 {
                         let mut prev = vec![0u8; (w as usize) * (h as usize) * 4];
                         if self.dma.read(scanout_addr, &mut prev) {
                             cur = Some(prev);
@@ -2184,9 +2250,18 @@ impl InfinigpuBackend {
                             }
                         }
                     }
-                    let preload = cur.as_deref();
+                    let load = match (resident, cur.as_deref()) {
+                        (true, _) => PassLoad::Resident,
+                        (false, Some(px)) => PassLoad::Preload(px),
+                        // Not a LOAD segment at all, or its preload read failed: clear and draw —
+                        // byte-for-byte what this path did before residency existed.
+                        (false, None) => PassLoad::Clear,
+                    };
                     match self.ticket.as_ref().unwrap().run_timed(|| {
-                        gpu_p.render_forwarded_present(w, h, bg, preload, cfmt_tag, &fwd.as_draw(&tv), |px| {
+                        // `last_in_pass` gates the write-back: only the segment that CLOSES the guest
+                        // render pass reads the frame off the device and DMAs it into guest RAM. Unset
+                        // flags mean "last", so a pre-0.18 guest writes back every submit as before.
+                        gpu_p.render_forwarded_present(w, h, bg, load, cfmt_tag, scanout_addr, last_in_pass, &fwd.as_draw(&tv), |px| {
                             if scanout_addr == 0 {
                                 return true;
                             }
@@ -2243,6 +2318,12 @@ impl InfinigpuBackend {
                 self.last_forwarded_hash.clear();
             }
             self.last_forwarded_hash.insert(scanout_addr, h);
+        } else if presented {
+            // A multi-segment pass just wrote this buffer without recording a hash for it. Any hash
+            // still cached from an earlier whole-pass frame no longer describes the buffer's contents,
+            // so drop it — otherwise a later identical whole-pass payload would be elided against
+            // pixels that are no longer there.
+            self.last_forwarded_hash.remove(&scanout_addr);
         }
         if let Some(p) = self.profiler.as_mut() {
             let now = std::time::Instant::now();

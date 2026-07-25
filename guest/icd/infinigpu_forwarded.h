@@ -10,6 +10,7 @@
 #ifndef INFINIGPU_FORWARDED_H
 #define INFINIGPU_FORWARDED_H
 
+#include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <string.h>   /* infinigpu_forwarded_set_load_op's memcpy — the header must stand alone */
@@ -22,6 +23,23 @@
  * later segments of a render pass (a pass's clear belongs to its first segment only, and the rest must
  * draw ON TOP of what those drew), and any pass the app opened with LOAD_OP_LOAD. */
 #define INFINIGPU_VK_OP_FORWARDED_CMDLIST_LOAD 4u
+
+/* Mirror of infinigpu_abi::wire::pass_flags (ABI 0.18 — PASS RESIDENCY). Two flag bits in the TOP of
+ * the same op word the load-op above lives in; the op enum is a dense 0–4 range so they can't collide.
+ *
+ * A guest render pass is cut into N segments (one per state change — GNOME's top bar is 11 draws in
+ * ONE pass), and each segment is its own submit. These bits tell the host where a submit sits inside
+ * its pass so it can hold ONE resident host-side target for the whole pass: read the target out of
+ * guest RAM only at the FIRST segment, DMA it back only after the LAST. Before this, every segment
+ * paid a full-frame read + upload + readback + write-back — ~16 MB of traffic per segment at 1080p,
+ * on the single blocking vfio-user thread that also serves the doorbell and the KMS present.
+ *
+ * POLARITY IS NEGATIVE: both bits mean "NOT first" / "NOT last", so a word with them CLEAR says
+ * first AND last — a whole pass in one submit — which is exactly the pre-0.18 behaviour (preload
+ * every submit, write back every submit). An encoder that never sets them is unchanged. */
+#define INFINIGPU_PASS_NOT_FIRST (1u << 30)
+#define INFINIGPU_PASS_NOT_LAST (1u << 31)
+#define INFINIGPU_PASS_FLAG_MASK (INFINIGPU_PASS_NOT_FIRST | INFINIGPU_PASS_NOT_LAST)
 
 /* Mirror of infinigpu_abi::wire::vk_topology. */
 #define INFINIGPU_VK_TOPOLOGY_TRIANGLE_LIST 0u
@@ -233,13 +251,38 @@ struct ForwardedUbo {
 /* Flip an already-encoded cmdlist payload to the LOAD variant — the draws land ON TOP of the render
  * target's current contents instead of clearing it to `bg` first. The op is the first field of the
  * leading VulkanWorkload, so this rewrites exactly that u32 (memcpy: no alignment/aliasing assumption).
- * Called for every segment that does not own the pass's clear. */
+ * Called for every segment that does not own the pass's clear.
+ *
+ * The pass-residency bits (ABI 0.18) share this word, so they are PRESERVED rather than clobbered —
+ * the two setters are order-independent, which is one less way for a caller to be subtly wrong. */
 static inline void
 infinigpu_forwarded_set_load_op(uint8_t *payload, size_t n)
 {
-    const uint32_t op = INFINIGPU_VK_OP_FORWARDED_CMDLIST_LOAD;
-    if (payload != NULL && n >= sizeof op)
-        memcpy(payload, &op, sizeof op);
+    uint32_t op;
+    if (payload == NULL || n < sizeof op)
+        return;
+    memcpy(&op, payload, sizeof op);
+    op = (op & INFINIGPU_PASS_FLAG_MASK) | INFINIGPU_VK_OP_FORWARDED_CMDLIST_LOAD;
+    memcpy(payload, &op, sizeof op);
+}
+
+/* Stamp an already-encoded payload with this submit's position in its guest render pass (ABI 0.18 —
+ * PASS RESIDENCY). Mirrors infinigpu_forwarded_set_load_op: same word, same memcpy discipline, and it
+ * preserves whatever op that word already holds. Passing (true, true) — a pass forwarded as a single
+ * submit — writes no bits at all, so it is byte-identical to not calling this. */
+static inline void
+infinigpu_forwarded_set_pass_flags(uint8_t *payload, size_t n, bool first_in_pass, bool last_in_pass)
+{
+    uint32_t op;
+    if (payload == NULL || n < sizeof op)
+        return;
+    memcpy(&op, payload, sizeof op);
+    op &= ~(uint32_t)INFINIGPU_PASS_FLAG_MASK;
+    if (!first_in_pass)
+        op |= INFINIGPU_PASS_NOT_FIRST;
+    if (!last_in_pass)
+        op |= INFINIGPU_PASS_NOT_LAST;
+    memcpy(payload, &op, sizeof op);
 }
 
 size_t infinigpu_encode_forwarded_cmdlist(

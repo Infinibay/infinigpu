@@ -387,6 +387,16 @@ struct infinigpu_render_pass {
    VkRect2D render_area;
    VkClearColorValue clear_value;
    bool has_clear;
+   /* PASS RESIDENCY (ABI 0.18) — where this SEGMENT sits inside the guest render pass it was cut out
+    * of. A pass is split on every state change, so the segment count tracks STATE CHANGES, not damage
+    * (the top bar is 11 draws in one pass ⇒ 11 submits). Telling the host the boundaries lets it keep
+    * ONE resident target for the whole pass: read the target out of guest RAM only at `first_in_pass`,
+    * DMA it back only at `last_in_pass`. A pass forwarded as a single segment sets BOTH, which is the
+    * pre-0.18 shape (read + write back every submit) — the fail-safe default everywhere.
+    * They are deliberately NOT part of infinigpu_state_differs: position is not bound state, and a
+    * segment must never split because of it. */
+   bool first_in_pass;
+   bool last_in_pass;
    struct infinigpu_pipeline *bound_pipeline;
    uint32_t draw_start;                          /* first draw's index into cmd->draws[] */
    uint32_t draw_count;                          /* draws belonging to this pass */
@@ -428,6 +438,12 @@ struct infinigpu_cmd_buffer {
    VkRect2D render_area;
    VkClearColorValue clear_value;               /* pColorAttachments[0].clearValue (LOAD_OP_CLEAR) */
    bool has_clear;
+   /* The pass-position of the segment currently LOADED for submit (infinigpu_load_pass copies them out
+    * of the recorded segment; infinigpu_forward_current_pass stamps them onto the wire). Both start
+    * true so the no-recorded-pass fallback path — which never loads a segment — forwards its single
+    * submit as a whole pass, i.e. exactly today's read-and-write-back-every-submit behaviour. */
+   bool first_in_pass;
+   bool last_in_pass;
    uint32_t draw_vertex_count;                  /* last CmdDraw vertexCount (bufferless fallback path) */
    uint32_t draw_count;                         /* number of draws recorded (entries in draws[]) */
 
@@ -491,6 +507,14 @@ struct infinigpu_cmd_buffer {
    struct infinigpu_render_pass passes[INFINIGPU_MAX_RENDER_PASSES];
    uint32_t pass_count;
    uint32_t cur_pass_draw_start;
+
+   /* PASS RESIDENCY bookkeeping (ABI 0.18), both reset at every CmdBeginRendering:
+    *   `pass_seg_first` — the passes[] index where THIS guest pass's segments begin, so
+    *      CmdEndRendering can find the segment it just closed and stamp it `last_in_pass`;
+    *   `pass_first_pending` — no segment of this pass has been emitted yet, so the next one opened
+    *      is its FIRST (the one that reads the target out of guest RAM). */
+   uint32_t pass_seg_first;
+   bool pass_first_pending;
 
    /* Per-DRAW state segmentation (item-6 gate 6). Real content rebinds state between draws — GNOME's
     * top bar is 11 draws in ONE pass, each with its own vertex buffer + glyph atlas. Snapshotting once

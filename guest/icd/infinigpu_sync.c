@@ -896,6 +896,11 @@ infinigpu_replay_cmdlist(struct infinigpu_device *dev, struct infinigpu_cmd_buff
     * opened with LOAD_OP_LOAD — both used to be flattened to a clear-to-`bg`, discarding earlier draws. */
    if (!cmd->has_clear)
       infinigpu_forwarded_set_load_op(payload, n);
+   /* PASS RESIDENCY (ABI 0.18): tell the host where this segment sits inside its guest render pass, so
+    * it holds ONE resident target for the whole pass instead of re-reading the guest target and DMA-ing
+    * it back on every segment. Order-independent with set_load_op above (both preserve the other's
+    * bits); (true,true) writes nothing, so a single-segment pass is byte-identical to before. */
+   infinigpu_forwarded_set_pass_flags(payload, n, cmd->first_in_pass, cmd->last_in_pass);
 
    IGPU_TRACE("cmdlist: encoded payload=%zuB vlen=%u ilen=%u -> forward gem=%u off=%llu %ux%u",
               n, vlen, ilen, img->mem->gem_handle, (unsigned long long)img->mem_offset, width, height);
@@ -977,6 +982,10 @@ infinigpu_forward_current_pass(struct infinigpu_device *dev,
             free(payload);
             return vk_errorf(dev, VK_ERROR_UNKNOWN, "forwarded payload did not fit");
          }
+         /* Deliberately NOT stamped with the pass-residency flags: this bufferless op has no LOAD
+          * variant, so it always clears the target and always has to write its result back. Leaving
+          * the bits clear is exactly that (they mean "first AND last"), i.e. the fail-safe default.
+          * Teaching this path to load/keep a resident target is follow-up work in the wire. */
 
          VkResult fr = infinigpu_forward_to_image(dev, img, width, height, payload, (uint32_t)n);
          free(payload);
@@ -1004,6 +1013,8 @@ infinigpu_load_pass(struct infinigpu_cmd_buffer *cmd, const struct infinigpu_ren
    cmd->render_area = p->render_area;
    cmd->clear_value = p->clear_value;
    cmd->has_clear = p->has_clear;
+   cmd->first_in_pass = p->first_in_pass;
+   cmd->last_in_pass = p->last_in_pass;
    cmd->bound_pipeline = p->bound_pipeline;
    cmd->draw_vertex_count = p->draw_vertex_count;
    cmd->vbuf = p->vbuf;

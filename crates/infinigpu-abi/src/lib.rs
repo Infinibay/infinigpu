@@ -182,6 +182,36 @@ mod tests {
     }
 
     #[test]
+    fn pass_flags_absent_means_whole_pass_in_one_submit() {
+        use wire::pass_flags as PF;
+        // ABI 0.18, NEGATIVE polarity. A bare op word (a pre-0.18 guest, or any encoder that never
+        // learned about residency) must decode as first AND last — one submit = one whole pass —
+        // which is the preload-every-submit / write-back-every-submit behaviour that predates the
+        // field. Anything else would silently drop a frame's write-back on an older guest.
+        for op in [
+            wire::vk_op::CLEAR,
+            wire::vk_op::TRIANGLE,
+            wire::vk_op::FORWARDED,
+            wire::vk_op::FORWARDED_CMDLIST,
+            wire::vk_op::FORWARDED_CMDLIST_LOAD,
+        ] {
+            assert_eq!(PF::op(op), op, "a bare op word carries no flag bits");
+            assert!(PF::first_in_pass(op), "absent ⇒ first (⇒ preload from guest RAM)");
+            assert!(PF::last_in_pass(op), "absent ⇒ last (⇒ write back to guest RAM)");
+        }
+        // The bits ride ABOVE the op enum (0–4) and strip back off cleanly in every combination.
+        for (first, last) in [(true, true), (true, false), (false, true), (false, false)] {
+            let w = PF::pack(wire::vk_op::FORWARDED_CMDLIST_LOAD, first, last);
+            assert_eq!(PF::op(w), wire::vk_op::FORWARDED_CMDLIST_LOAD, "op survives the flags");
+            assert_eq!(PF::first_in_pass(w), first);
+            assert_eq!(PF::last_in_pass(w), last);
+        }
+        // Disjoint from every op value we can name, and from each other.
+        assert_eq!(PF::MASK & 0xff, 0, "the flag bits cannot collide with the dense op enum");
+        assert_eq!(PF::NOT_FIRST & PF::NOT_LAST, 0);
+    }
+
+    #[test]
     fn sampler_flags_border_preset_round_trips() {
         use wire::sampler_flags as SF;
         // ABI 0.15: CLAMP_TO_BORDER + a 2-bit border preset (bits 3–4) pack disjoint from LINEAR (bit 0)

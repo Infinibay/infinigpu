@@ -379,6 +379,61 @@ pub mod vk_op {
     pub const FORWARDED_CMDLIST_LOAD: u32 = 4;
 }
 
+/// **Pass residency** (ABI 0.18) — where one forwarded submit sits inside the guest render pass it
+/// was cut out of. Carried in the TOP two bits of [`VulkanWorkload::op`], right beside the load-op
+/// the same word already encodes ([`vk_op::FORWARDED_CMDLIST_LOAD`]); the op enum itself is a tiny
+/// dense range (0–4), so the high bits were free and no struct grew.
+///
+/// **Why it exists.** The guest ICD splits ONE guest render pass into N SEGMENTS — a new segment on
+/// every state change, so the segment count scales with STATE CHANGES, not with damage (GNOME's top
+/// bar is 11 draws in one pass ⇒ 11 submits, item-6). Before this, EVERY segment paid four full-frame
+/// traversals on the single blocking vfio-user thread: a DMA read of the guest target for the LOAD
+/// preload, a staging upload into the colour image, a device readback, and a DMA write back into
+/// guest RAM. At 1920x1080 that is ~8.3 MB in and ~8.3 MB out *per segment*. With these bits the
+/// host keeps ONE resident host-side target for the whole pass: it reads guest RAM only at the pass's
+/// first segment and writes it back only after the last — one guest render pass, one write-back.
+///
+/// **Polarity is NEGATIVE, and deliberately so.** Both bits are "this is NOT the first / NOT the last
+/// segment". A payload with them CLEAR therefore says "first AND last" — a whole pass in one submit —
+/// which is exactly the preload-every-submit / write-back-every-submit behaviour that predates this
+/// field. So a pre-0.18 guest, a zero-filled header, or any encoder that never learned about
+/// residency is byte- and semantics-identical to before. Same discipline as
+/// [`color_write_mask::SET`]: the absent field must decode to the historical default.
+///
+/// A host that does not know these bits MUST mask them off before matching the op ([`pass_flags::op`]),
+/// or every forwarded submit looks like an unknown op and is dropped.
+pub mod pass_flags {
+    /// This submit is **not** the first segment of its guest render pass ⇒ an earlier segment already
+    /// seeded the host-resident target, so the host must NOT re-read guest RAM for the LOAD preload.
+    pub const NOT_FIRST: u32 = 1 << 30;
+    /// This submit is **not** the last segment of its guest render pass ⇒ more segments will draw
+    /// into the same target, so the host must NOT write the frame back to guest RAM yet.
+    pub const NOT_LAST: u32 = 1 << 31;
+    /// Both flag bits — mask them off to recover the [`super::vk_op`] value.
+    pub const MASK: u32 = NOT_FIRST | NOT_LAST;
+
+    /// The [`super::vk_op`] value carried in an `op` word, with the residency bits stripped.
+    pub const fn op(word: u32) -> u32 {
+        word & !MASK
+    }
+    /// True when this submit opens its guest render pass (or is a whole pass on its own). Unset bits
+    /// ⇒ `true`, the pre-0.18 default: read the target from guest RAM for the LOAD preload.
+    pub const fn first_in_pass(word: u32) -> bool {
+        word & NOT_FIRST == 0
+    }
+    /// True when this submit closes its guest render pass (or is a whole pass on its own). Unset bits
+    /// ⇒ `true`, the pre-0.18 default: DMA the finished frame back into guest RAM.
+    pub const fn last_in_pass(word: u32) -> bool {
+        word & NOT_LAST == 0
+    }
+    /// Pack an op value plus its position in the pass into one `op` word.
+    pub const fn pack(op: u32, first_in_pass: bool, last_in_pass: bool) -> u32 {
+        (op & !MASK)
+            | if first_in_pass { 0 } else { NOT_FIRST }
+            | if last_in_pass { 0 } else { NOT_LAST }
+    }
+}
+
 /// Vertex-attribute formats on the wire ([`VertexAttrWire::format`]) — our own small enum so the
 /// wire doesn't couple to any Vulkan header's numeric values; the host maps each to the real
 /// `VkFormat`. Covers the attribute types a typical mesh vertex uses (float position/normal/uv +

@@ -76,11 +76,22 @@ fn main() {
                 gpu.render_forwarded_zerocopy(w, h, bg, &draw, scanout.as_mut_ptr())
                     .is_ok()
             },
+            // A whole pass in one submit (clear + write back), which is what this benchmark measures.
             1 => gpu
-                .render_forwarded_present(w, h, bg, None, 0, &draw, |px| {
-                    scanout[..px.len()].copy_from_slice(px);
-                    true
-                })
+                .render_forwarded_present(
+                    w,
+                    h,
+                    bg,
+                    infinigpu_replay::PassLoad::Clear,
+                    0,
+                    0,
+                    true,
+                    &draw,
+                    |px| {
+                        scanout[..px.len()].copy_from_slice(px);
+                        true
+                    },
+                )
                 .is_ok(),
             _ => match gpu.render_forwarded(w, h, bg, &draw) {
                 Ok(f) => {

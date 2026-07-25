@@ -41,6 +41,36 @@ pub struct Frame {
     pub rgba: Vec<u8>,
 }
 
+/// Where a forwarded submit's colour target starts from — the render pass's load op, resolved by the
+/// caller from the wire op + the ABI-0.18 `pass_flags` (see [`HostGpu::render_forwarded_present`]).
+///
+/// PASS RESIDENCY (item-6): a guest render pass arrives as N segment submits, and only
+/// [`PassLoad::Resident`] avoids paying a full-frame guest DMA read + staging upload for each one.
+/// Every variant except `Resident` fully re-seeds the colour image, which is what makes the shared
+/// scratch safe — see [`HostGpu::render_forwarded_cached_present`] on aliasing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PassLoad<'a> {
+    /// The submit owns its pass's clear: `LOAD_OP_CLEAR` to `bg`, depth cleared to the far plane.
+    /// The pre-item-6 default, and what an unknown/failed load degrades to.
+    Clear,
+    /// `LOAD_OP_LOAD` seeded from these guest pixels (`width*height*4`, the render target's current
+    /// contents read out of guest RAM). Depth still clears — guest RAM carries no depth for it.
+    Preload(&'a [u8]),
+    /// `LOAD_OP_LOAD` from the HOST-resident surface this target already owns: an earlier segment of
+    /// the same guest render pass left its result in the colour image, so there is nothing to read
+    /// from guest RAM and nothing to upload. Depth LOADs too — it survived in the same scratch, which
+    /// is what unblocks stencil (a Cogl clip writes stencil in one batch and tests it in a later one).
+    /// Requires the caller to have confirmed residency via [`HostGpu::pass_resident`].
+    Resident,
+}
+
+impl PassLoad<'_> {
+    /// Whether the colour attachment LOADs (rather than clears) — true for both LOAD flavours.
+    fn color_loads(&self) -> bool {
+        !matches!(self, PassLoad::Clear)
+    }
+}
+
 /// Timing/result of a present-callback render (see [`HostGpu::render_forwarded_present`]).
 pub struct PresentStats {
     /// How long the `present` closure ran — the single readback→guest copy, in µs.
@@ -526,9 +556,11 @@ pub struct HostGpu {
     /// `INFINIGPU_SCRATCH_CACHE` (default **on**; `=0` restores the per-frame-alloc path); only
     /// takes effect together with the pipeline cache.
     scratch_enabled: bool,
-    /// Keyed by `(width, height, with_depth)` — a depth-testing mesh (Phase-2d) needs a scratch whose
-    /// framebuffer has a depth attachment, distinct from the color-only scratch at the same size.
-    scratch_cache: Mutex<HashMap<(u32, u32, bool, i32), SizedScratch>>,
+    /// Keyed by [`ScratchKey`] — see [`scratch_key`] for why the guest TARGET ADDRESS leads the key
+    /// (PASS RESIDENCY: two different targets of the same size must never share a surface).
+    scratch_cache: Mutex<HashMap<ScratchKey, SizedScratch>>,
+    /// Monotonic submit counter stamped into [`SizedScratch::last_used`] for LRU eviction.
+    scratch_tick: AtomicU64,
     /// Opt-in per-phase timing of the cached render path (env `INFINIGPU_BREAKDOWN`); `None` in prod.
     breakdown: Option<Breakdown>,
     /// Micro-opt: spin-poll the fence for up to this many µs before falling back to a blocking
@@ -1306,7 +1338,7 @@ struct GpuObjCache {
     /// Keyed by `(color format raw, with_depth, load)` — the render-pass variants (Phase-2d added the
     /// depth variant; item-6 gate 6 added the LOAD-op variant for cmdlist segments that must draw
     /// over the target's existing contents instead of clearing it).
-    render_passes: HashMap<(i32, bool, bool), vk::RenderPass>,
+    render_passes: HashMap<(i32, bool, bool, bool), vk::RenderPass>,
     pipelines: HashMap<PipelineKey, CachedPipeline>,
     /// Cumulative pipeline-cache hit/miss counts (Phase-2 instrumentation): the hit rate quantifies
     /// Fix A's effect — in steady state it should approach 100%.
@@ -1335,8 +1367,59 @@ impl GpuObjCache {
     }
 }
 
-/// Fix B cache bound — a handful of resolutions in normal use; evict-all past this.
+/// Bound on the cached zero-copy guest-scanout imports — a handful of swapchain buffers in normal
+/// use; evict-all past this. (It bounded the scratch cache too until PASS RESIDENCY gave that one its
+/// own, larger, LRU-evicted bound — see [`MAX_RESIDENT_SCRATCH`].)
 const MAX_CACHED_SCRATCH: usize = 8;
+
+/// PASS-RESIDENCY count bound for [`HostGpu::scratch_cache`]. Larger than [`MAX_CACHED_SCRATCH`]
+/// because the key now includes the guest TARGET, and a compositor frame touches several distinct
+/// ones (the scanout plus each offscreen FBO: dock, top bar, per-window surface). Too small a bound
+/// would evict a target mid-pass on every frame, which is *correct* (the next segment falls back to a
+/// guest-RAM preload) but gives back exactly the traffic residency exists to remove.
+const MAX_RESIDENT_SCRATCH: usize = 16;
+
+/// PASS-RESIDENCY **byte** bound for the same cache — the one that actually matters now that entries
+/// are per-target rather than per-resolution. A count alone is not a memory bound: sixteen 4K surfaces
+/// would be ~1.6 GiB of a GPU shared across tenants. Each entry costs roughly 3x its frame (colour
+/// image + readback buffer + an optional depth attachment), so this caps the residency working set
+/// near 512 MiB and evicts least-recently-used past it. Overshooting is never a correctness problem —
+/// eviction only costs the evicted target its next preload.
+const MAX_RESIDENT_BYTES: u64 = 512 * 1024 * 1024;
+
+/// Key of a cached [`SizedScratch`] — `(target, width, height, format)`.
+///
+/// **`target` leads, and that is the whole correctness story of PASS RESIDENCY.** Before residency
+/// the cache was keyed by geometry alone, and that was safe only because EVERY submit fully re-seeded
+/// the colour image (a clear, or a preload copied from guest RAM) — two different render targets of
+/// the same size could share one scratch because neither could observe the other's leftovers. A
+/// resident surface breaks that: [`PassLoad::Resident`] deliberately reads what the previous submit
+/// left in the image. Keying by the guest target address (`VulkanWorkload::scanout_addr`, which the
+/// guest KMD fills in from the target BO's `dma_addr`) means two live targets CANNOT collide — a BO
+/// has one address, and two live BOs cannot share one. A *recycled* address (BO freed, another
+/// allocated at the same place) is covered from the other side: the first segment of any pass is
+/// stamped `first_in_pass`, which always re-seeds from guest RAM, so a stale surface can never be
+/// read as if it were the new target's contents.
+///
+/// **`with_depth` is deliberately NOT in the key** (it used to be). Depth state is per-DRAW, so it
+/// changes *within* one guest render pass all the time — a game draws opaque geometry depth-tested
+/// and then its HUD depth-less, in the same pass. If depth keyed the surface, that switch would move
+/// the pass onto a different scratch mid-flight: the continuing segment would find no resident
+/// surface, fall back to a guest-RAM preload, and read a target the earlier segments had (correctly)
+/// not written back yet — silently dropping their draws. So one surface per target serves both, with
+/// the depth attachment and the matching framebuffer attached lazily
+/// ([`HostGpu::ensure_framebuffer`]); only the framebuffer/render-pass pair varies per draw.
+///
+/// `target == 0` means "not addressable" (a render-only submit, the zero-copy path, a test): such an
+/// entry is never treated as resident, so those keep the pre-residency aliasing-is-fine behaviour.
+type ScratchKey = (u64, u32, u32, i32);
+
+/// Build a [`ScratchKey`]. One function so the residency probe ([`HostGpu::pass_resident`]) and the
+/// render that relies on it cannot drift apart — a disagreement there would render a segment into a
+/// different surface than the one the caller proved was seeded.
+fn scratch_key(target: u64, width: u32, height: u32, format: vk::Format) -> ScratchKey {
+    (target, width, height, format.as_raw())
+}
 
 /// Per-(w,h) reusable per-frame objects for the 3D readback path (Fix B). The alloc-heavy pieces —
 /// the color image + its device memory, the readback buffer + its host-visible memory (mapped once,
@@ -1347,7 +1430,12 @@ struct SizedScratch {
     image: vk::Image,
     img_mem: vk::DeviceMemory,
     view: vk::ImageView,
+    /// Colour-only framebuffer (`[view]`), built on first use by [`HostGpu::ensure_framebuffer`].
     framebuffer: vk::Framebuffer,
+    /// Colour+depth framebuffer (`[view, depth_view]`), built on first use. BOTH live here because
+    /// depth is per-draw state that changes within a single guest render pass, and PASS RESIDENCY
+    /// requires the whole pass to keep ONE colour surface — see [`ScratchKey`].
+    framebuffer_depth: vk::Framebuffer,
     readback: vk::Buffer,
     rb_mem: vk::DeviceMemory,
     rb_ptr: usize,
@@ -1358,13 +1446,27 @@ struct SizedScratch {
     cmd: vk::CommandBuffer,
     fence: vk::Fence,
     size: u64,
-    /// Phase-2d depth attachment (image + memory + view), present iff this scratch was built for a
-    /// depth-testing render pass; all null otherwise. The framebuffer above then has depth at
+    /// Phase-2d depth attachment (image + memory + view), attached lazily the first time a
+    /// depth-testing draw lands on this target; all null until then. `framebuffer_depth` binds it at
     /// attachment 1, and the record path adds a depth clear value.
     has_depth: bool,
     depth_image: vk::Image,
     depth_mem: vk::DeviceMemory,
     depth_view: vk::ImageView,
+    /// PASS RESIDENCY: this scratch's `image` holds a finished render of its keyed target and is in
+    /// `TRANSFER_SRC_OPTIMAL` — so a later segment of the same guest render pass may LOAD it in place
+    /// instead of re-reading the target out of guest RAM. Set only after a submit's fence is waited;
+    /// cleared on any failure and by [`HostGpu::forget_resident_targets`].
+    color_valid: bool,
+    /// PASS RESIDENCY, depth half: the depth image is initialized (a pass has cleared/written it) and
+    /// is in `DEPTH_STENCIL_ATTACHMENT_OPTIMAL`, so a continuing depth segment may LOAD it instead of
+    /// clearing. Separate from `color_valid` because the depth attachment is created lazily and is
+    /// simply not referenced by a depth-less segment — its contents survive independently.
+    depth_valid: bool,
+    /// LRU stamp (a monotonic submit counter) — evicting the least-recently-used entry keeps a hot
+    /// target resident when the cache is at its bound, where the old drain-everything would have
+    /// dropped residency for every target on every overflow.
+    last_used: u64,
 }
 
 /// Phase-2b: the guest's mesh uploaded to GPU-visible buffers for **one** submit. Host-visible +
@@ -1736,7 +1838,9 @@ impl SizedScratch {
         dev.destroy_command_pool(self.pool, None); // frees self.cmd too
         dev.destroy_buffer(self.readback, None);
         dev.free_memory(self.rb_mem, None);
+        // Both framebuffers are lazily built; `destroy_framebuffer` on a null handle is a no-op.
         dev.destroy_framebuffer(self.framebuffer, None);
+        dev.destroy_framebuffer(self.framebuffer_depth, None);
         dev.destroy_image_view(self.view, None);
         dev.destroy_image(self.image, None);
         dev.free_memory(self.img_mem, None);
@@ -1977,6 +2081,7 @@ impl HostGpu {
                     .map(|v| v != "0" && !v.eq_ignore_ascii_case("false"))
                     .unwrap_or(true),
             scratch_cache: Mutex::new(HashMap::new()),
+            scratch_tick: AtomicU64::new(0),
             breakdown: std::env::var_os("INFINIGPU_BREAKDOWN").map(|_| Breakdown::default()),
             fence_spin_us: std::env::var("INFINIGPU_FENCE_SPIN_US")
                 .ok()
@@ -2091,13 +2196,37 @@ impl HostGpu {
     /// pass keeps whatever the image already holds and draws on top of it. That is what a
     /// `FORWARDED_CMDLIST_LOAD` segment needs: it is one slice of a guest render pass that does NOT
     /// own the pass's clear, so it must land over the pixels the earlier segments produced. The
-    /// initial layout is then TRANSFER_DST_OPTIMAL, matching the preload copy `record_forwarded_frame`
-    /// records in front of the pass (target contents → color image); it must NOT stay UNDEFINED,
-    /// which explicitly permits the driver to discard exactly the contents we just seeded. Depth is
-    /// unchanged in both variants — a segment still owns its own depth buffer, so it always clears.
-    fn build_render_pass(&self, format: vk::Format, with_depth: bool, load: bool) -> R<vk::RenderPass> {
+    /// initial layout is then TRANSFER_DST_OPTIMAL — the layout `record_forwarded_frame` leaves the
+    /// image in, whether it got there by copying a guest-RAM preload in or (PASS RESIDENCY) by a bare
+    /// layout transition off the previous segment's TRANSFER_SRC_OPTIMAL. It must NOT stay UNDEFINED,
+    /// which explicitly permits the driver to discard exactly the contents we mean to keep.
+    ///
+    /// PASS RESIDENCY (`depth_load`): with the colour target now persisting across the segments of one
+    /// guest render pass, the depth attachment in the same scratch persists with it — so a continuing
+    /// segment LOADs depth (initial layout `DEPTH_STENCIL_ATTACHMENT_OPTIMAL`, the previous pass's
+    /// final layout) instead of wiping it, and a multi-segment pass finally gets coherent depth. Only
+    /// the pass's FIRST segment clears it. This is also what unblocks STENCIL: Cogl's clip machinery
+    /// writes stencil in one batch and tests it in later ones, which no amount of per-segment clearing
+    /// could ever support. Stencil itself is deliberately NOT wired here — the aspect is still
+    /// DONT_CARE and `DEPTH_FORMAT` carries no stencil; adding it is now a self-contained follow-up.
+    fn build_render_pass(
+        &self,
+        format: vk::Format,
+        with_depth: bool,
+        load: bool,
+        depth_load: bool,
+    ) -> R<vk::RenderPass> {
         let (color_load_op, color_initial) = if load {
             (vk::AttachmentLoadOp::LOAD, vk::ImageLayout::TRANSFER_DST_OPTIMAL)
+        } else {
+            (vk::AttachmentLoadOp::CLEAR, vk::ImageLayout::UNDEFINED)
+        };
+        // Depth can only LOAD when the colour does (both live in the one resident scratch).
+        let (depth_load_op, depth_initial) = if load && depth_load {
+            (
+                vk::AttachmentLoadOp::LOAD,
+                vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+            )
         } else {
             (vk::AttachmentLoadOp::CLEAR, vk::ImageLayout::UNDEFINED)
         };
@@ -2110,17 +2239,18 @@ impl HostGpu {
             .stencil_store_op(vk::AttachmentStoreOp::DONT_CARE)
             .initial_layout(color_initial)
             .final_layout(vk::ImageLayout::TRANSFER_SRC_OPTIMAL);
-        // Phase-2d: an optional depth attachment (index 1). CLEAR at load, no store (transient — the
-        // readback only wants colour). Its own external dependency orders early/late fragment-test
-        // writes after any prior frame's use of the reused image.
+        // Phase-2d: an optional depth attachment (index 1). Its own external dependency orders
+        // early/late fragment-test writes after any prior frame's use of the reused image. STORE
+        // (not DONT_CARE) since PASS RESIDENCY: the readback still only wants colour, but the NEXT
+        // segment of this guest pass LOADs this very image, so its contents must survive the pass.
         let depth = vk::AttachmentDescription::default()
             .format(DEPTH_FORMAT)
             .samples(vk::SampleCountFlags::TYPE_1)
-            .load_op(vk::AttachmentLoadOp::CLEAR)
-            .store_op(vk::AttachmentStoreOp::DONT_CARE)
+            .load_op(depth_load_op)
+            .store_op(vk::AttachmentStoreOp::STORE)
             .stencil_load_op(vk::AttachmentLoadOp::DONT_CARE)
             .stencil_store_op(vk::AttachmentStoreOp::DONT_CARE)
-            .initial_layout(vk::ImageLayout::UNDEFINED)
+            .initial_layout(depth_initial)
             .final_layout(vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL);
         let color_ref = [vk::AttachmentReference::default()
             .attachment(0)
@@ -2136,15 +2266,20 @@ impl HostGpu {
             .dst_stage_mask(vk::PipelineStageFlags::TRANSFER)
             .src_access_mask(vk::AccessFlags::COLOR_ATTACHMENT_WRITE)
             .dst_access_mask(vk::AccessFlags::TRANSFER_READ);
-        // Order this frame's depth clear/writes after any earlier frame that read the (reused) depth
-        // image — matches the color image's UNDEFINED→CLEAR reuse discipline.
+        // Order this frame's depth clear/writes after any earlier frame that used the (reused) depth
+        // image — matches the color image's UNDEFINED→CLEAR reuse discipline. The dst mask includes
+        // READ because under PASS RESIDENCY the load op is LOAD, so this pass reads what the previous
+        // segment's pass wrote into the same image.
         let depth_dep = vk::SubpassDependency::default()
             .src_subpass(vk::SUBPASS_EXTERNAL)
             .dst_subpass(0)
             .src_stage_mask(vk::PipelineStageFlags::EARLY_FRAGMENT_TESTS | vk::PipelineStageFlags::LATE_FRAGMENT_TESTS)
             .dst_stage_mask(vk::PipelineStageFlags::EARLY_FRAGMENT_TESTS | vk::PipelineStageFlags::LATE_FRAGMENT_TESTS)
             .src_access_mask(vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_WRITE)
-            .dst_access_mask(vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_WRITE);
+            .dst_access_mask(
+                vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_READ
+                    | vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_WRITE,
+            );
 
         let create = |attachs: &[vk::AttachmentDescription],
                       subpass: &[vk::SubpassDescription],
@@ -2382,10 +2517,11 @@ impl HostGpu {
     /// `sig` is the draw's descriptor signature, computed ONCE per submit by the caller (it reflects
     /// the forwarded SPIR-V) and shared with the descriptor-set build so both agree on the layout.
     ///
-    /// `load` selects the LOAD-op render pass (item-6 gate 6). It is deliberately NOT part of
-    /// [`PipelineKey`]: two render passes that differ only in load/store ops (and attachment layouts)
-    /// are *render-pass compatible* per the Vulkan spec, so one compiled pipeline is valid with both
-    /// and the expensive object stays shared — only the cheap render-pass object is duplicated.
+    /// `load` selects the LOAD-op render pass (item-6 gate 6) and `depth_load` the PASS-RESIDENCY
+    /// variant that also keeps depth. Neither is part of [`PipelineKey`]: two render passes that
+    /// differ only in load/store ops (and attachment layouts) are *render-pass compatible* per the
+    /// Vulkan spec, so one compiled pipeline is valid with all of them and the expensive object stays
+    /// shared — only the cheap render-pass object is duplicated.
     fn pipeline_for(
         &self,
         sc: &mut RenderScratch,
@@ -2393,13 +2529,14 @@ impl HostGpu {
         format: vk::Format,
         sig: Option<&DescriptorSig>,
         load: bool,
+        depth_load: bool,
     ) -> R<(vk::RenderPass, vk::Pipeline, vk::PipelineLayout)> {
         let dev = &self.device;
         let topology = map_topology(draw.topology);
         let (with_depth, depth_key) = depth_key_of(draw);
 
         if !self.cache_enabled {
-            let rp = self.build_render_pass(format, with_depth, load)?;
+            let rp = self.build_render_pass(format, with_depth, load, depth_load)?;
             sc.render_pass = rp;
             let vs = unsafe {
                 dev.create_shader_module(
@@ -2446,13 +2583,13 @@ impl HostGpu {
             );
             unsafe { cache.clear(dev) };
         }
-        // The LOAD variant is a separate cache entry (same format+depth, different load op +
-        // initial layout); the pipeline below is shared between them (render-pass compatible).
-        let rp_key = (format.as_raw(), with_depth, load);
+        // Each load variant is its own cache entry (same format+depth, different load op + initial
+        // layout); the pipeline below is shared between them (render-pass compatible).
+        let rp_key = (format.as_raw(), with_depth, load, depth_load);
         let rp = match cache.render_passes.get(&rp_key) {
             Some(&rp) => rp,
             None => {
-                let rp = self.build_render_pass(format, with_depth, load)?;
+                let rp = self.build_render_pass(format, with_depth, load, depth_load)?;
                 cache.render_passes.insert(rp_key, rp);
                 rp
             }
@@ -4286,38 +4423,61 @@ impl HostGpu {
     /// route; with the scratch cache off it falls back to a render-then-present (unchanged 2 copies).
     /// `present` returns success (e.g. whether the guest scanout was fully mapped).
     ///
-    /// `preload` (item-6 gate 6) is the render target's CURRENT `w*h*4` RGBA8 contents for a LOAD
-    /// segment: the host seeds the color image with them and renders with `LOAD_OP_LOAD`, so the
-    /// segment's draws compose onto what the earlier segments of the same guest pass produced.
-    /// `present` then receives the WHOLE frame — a plain full write, no CPU blending.
+    /// `load` (item-6 gate 6) says where the colour target starts from — a clear, the target's current
+    /// guest-RAM contents ([`PassLoad::Preload`]), or the host-resident surface an earlier segment of
+    /// the same guest render pass left behind ([`PassLoad::Resident`], PASS RESIDENCY). `target` is the
+    /// guest address that identifies that surface (`0` ⇒ unaddressable, never resident) and `write_back`
+    /// says whether this submit closes the pass, i.e. whether `present` runs at all.
+    ///
+    /// When it runs, `present` receives the WHOLE frame — a plain full write, no CPU blending. When
+    /// `write_back` is false the frame stays on the GPU: no readback copy, no invalidate, no present.
+    /// That is the point of residency — one guest render pass, one write-back, instead of one per
+    /// state change.
+    #[allow(clippy::too_many_arguments)]
     pub fn render_forwarded_present<F: FnOnce(&[u8]) -> bool>(
         &self,
         width: u32,
         height: u32,
         bg: [f32; 4],
-        preload: Option<&[u8]>,
+        load: PassLoad<'_>,
         color_tag: u32,
+        target: u64,
+        write_back: bool,
         draw: &ForwardedDraw,
         present: F,
     ) -> R<PresentStats> {
         if self.scratch_enabled {
-            return self
-                .render_forwarded_cached_present(width, height, bg, preload, color_tag, draw, present);
+            return self.render_forwarded_cached_present(
+                width, height, bg, load, color_tag, target, write_back, draw, present,
+            );
         }
-        // The uncached fallback builds a throwaway image + framebuffer per frame and has no
-        // persistent readback buffer to stage a preload through, so it cannot honour LOAD_OP_LOAD.
-        // Fail loudly: silently dropping the preload would render the segment over a clear, which is
-        // precisely the bug this path exists to fix (the target ends up holding only the last
-        // segment). Fix-B's scratch cache is on by default; this is the measurement/off path.
-        if preload.is_some() {
+        // The uncached fallback builds a throwaway image + framebuffer per frame, keeps nothing
+        // between submits, and has no persistent readback buffer to stage a preload through — so it
+        // can honour neither LOAD flavour. Fail loudly: silently dropping the load would render the
+        // segment over a clear, which is precisely the bug this path exists to fix (the target ends up
+        // holding only the last segment). Fix-B's scratch cache is on by default; this is the
+        // measurement/off path, and `pass_resident` already reports `false` for it, so a caller can
+        // never reach here having skipped the guest-RAM read on residency's promise.
+        if load.color_loads() {
             return Err(
-                "render_forwarded_present: a LOAD-op preload requires the scratch cache (Fix B) — \
+                "render_forwarded_present: a LOAD-op segment requires the scratch cache (Fix B) — \
                  it is disabled on this HostGpu"
                     .into(),
             );
         }
         let (frame, _) =
             self.render_triangle_inner(width, height, bg, draw, false, vk::Format::R8G8B8A8_UNORM)?;
+        let _ = target;
+        if !write_back {
+            // Nothing persists on this path, so a mid-pass segment would simply be lost. The device
+            // only asks for that after `pass_resident` said yes, which it never does here — but be
+            // explicit rather than silently dropping a segment's draws.
+            return Err(
+                "render_forwarded_present: a mid-pass segment requires the scratch cache (Fix B) — \
+                 it is disabled on this HostGpu"
+                    .into(),
+            );
+        }
         let tp = Instant::now();
         let presented = present(&frame.rgba);
         Ok(PresentStats {
@@ -4326,21 +4486,93 @@ impl HostGpu {
         })
     }
 
+    /// PASS RESIDENCY probe: does a host-resident surface for `target` at this geometry/format already
+    /// hold a finished render, so a continuing segment of the same guest render pass can LOAD it in
+    /// place instead of the caller DMA-reading the whole target out of guest RAM?
+    ///
+    /// The caller MUST consult this before choosing [`PassLoad::Resident`] — that variant is the one
+    /// path that does not re-seed the colour image, so it is only correct over a surface this says yes
+    /// to. `false` for every reason residency can be unavailable (scratch cache off, unaddressable
+    /// target, never rendered, evicted, invalidated by a guest-RAM remap), and the caller then falls
+    /// back to the pre-residency preload. It shares [`scratch_key`] with the render, so the two cannot
+    /// disagree about which surface is being asked about — and because that key excludes per-draw
+    /// depth state, the answer cannot change just because the next segment toggles depth testing.
+    pub fn pass_resident(&self, target: u64, width: u32, height: u32, color_tag: u32) -> bool {
+        if !self.scratch_enabled || target == 0 {
+            return false;
+        }
+        let sk = scratch_key(target, width, height, map_tex_format(color_tag));
+        let cache = self.scratch_cache.lock().unwrap_or_else(|e| e.into_inner());
+        cache.get(&sk).is_some_and(|ss| ss.color_valid)
+    }
+
+    /// Make room in the scratch cache for one more surface of `incoming` frame bytes, evicting the
+    /// LEAST-RECENTLY-USED entries until both the count and the byte budget fit.
+    ///
+    /// LRU rather than the old drain-everything: PASS RESIDENCY makes an entry a live render target
+    /// mid-pass, and a compositor frame cycles through several, so dropping them all on every overflow
+    /// would break residency for every target at once. Eviction is always safe — it costs the evicted
+    /// target a preload on its next LOAD segment, never a wrong frame.
+    fn make_room_for_scratch(&self, cache: &mut HashMap<ScratchKey, SizedScratch>, incoming: u64) {
+        // ~3x the frame: colour image + readback buffer + a possible depth attachment.
+        let cost = |sz: u64| sz.saturating_mul(3);
+        loop {
+            let bytes: u64 = cache.values().map(|ss| cost(ss.size)).sum();
+            if cache.len() < MAX_RESIDENT_SCRATCH
+                && bytes.saturating_add(cost(incoming)) <= MAX_RESIDENT_BYTES
+            {
+                return;
+            }
+            let Some(victim) = cache.iter().min_by_key(|(_, ss)| ss.last_used).map(|(k, _)| *k)
+            else {
+                return; // empty and still over budget: a single surface larger than the cap — keep it
+            };
+            match cache.remove(&victim) {
+                Some(ss) => unsafe { ss.destroy(&self.device) },
+                None => return,
+            }
+        }
+    }
+
+    /// PASS RESIDENCY eviction: mark every resident surface stale, so the next LOAD segment re-seeds
+    /// from guest RAM instead of trusting a host image. The scratch objects themselves are kept (they
+    /// are pure allocations) — only the claim that their pixels still mean something is dropped.
+    ///
+    /// The device calls this on exactly the hooks that already invalidate its frame-elision cache (a
+    /// 2D present, a resource flush, a clear-present — anything that writes a guest scanout behind the
+    /// forwarded path's back) plus on DMA remap/unmap and device reset, where a guest address stops
+    /// meaning what it did. Cheap and fail-safe: the worst case is one extra preload.
+    pub fn forget_resident_targets(&self) {
+        let mut cache = self.scratch_cache.lock().unwrap_or_else(|e| e.into_inner());
+        for ss in cache.values_mut() {
+            ss.color_valid = false;
+        }
+    }
+
     /// Fix B: allocation-free forwarded render — reuses the persistent [`SizedScratch`] for
     /// `(width,height)` (built once, then only the command buffer is re-recorded). Requires the
     /// pipeline cache (guaranteed: `scratch_enabled` implies `cache_enabled`), so `pipeline_for`
     /// takes the cached path and never registers into the throwaway guard.
     ///
-    /// A `preload` (item-6 gate 6) selects the LOAD-op render pass and is staged into the scratch's
-    /// persistent readback mapping before recording — that same buffer is the copy source that seeds
-    /// the color image, and the copy destination for the finished frame.
+    /// `load` (item-6 gate 6) selects the render pass's load ops. [`PassLoad::Preload`] bytes are
+    /// staged into the scratch's persistent readback mapping before recording — that same buffer is
+    /// the copy source that seeds the colour image, and the copy destination for the finished frame.
+    /// [`PassLoad::Resident`] (PASS RESIDENCY) stages nothing at all: the colour image ALREADY holds
+    /// the earlier segments of this guest render pass, and the depth image with it.
+    ///
+    /// `write_back == false` marks a mid-pass segment: the result stays in the resident image, so the
+    /// image→buffer readback, the cache invalidate and `present` are all skipped. One guest render
+    /// pass ⇒ one write-back, instead of one per state change.
+    #[allow(clippy::too_many_arguments)]
     fn render_forwarded_cached_present<F: FnOnce(&[u8]) -> bool>(
         &self,
         width: u32,
         height: u32,
         bg: [f32; 4],
-        preload: Option<&[u8]>,
+        load: PassLoad<'_>,
         color_tag: u32,
+        target: u64,
+        write_back: bool,
         draw: &ForwardedDraw,
         present: F,
     ) -> R<PresentStats> {
@@ -4355,32 +4587,68 @@ impl HostGpu {
         // Reflect the draw's descriptor signature ONCE per submit and share it between the pipeline
         // layout and the descriptor-set build below — the two MUST agree on the layout.
         let sig = desc_sig_of(draw);
-        let (render_pass, pipeline, layout) =
-            self.pipeline_for(&mut throwaway, draw, color_format, sig.as_ref(), preload.is_some())?;
-        // Phase-2d: a depth-testing mesh needs a scratch whose framebuffer has a depth attachment
-        // matching the render pass. Key the scratch by depth so the two variants never collide.
-        // (The LOAD variant needs no key of its own: it differs from the CLEAR one only in load op
-        // and initial layout, which render-pass compatibility ignores, so the same framebuffer is
-        // valid with both — unlike depth, which changes the attachment set.)
+        // PASS RESIDENCY: `target` leads the scratch key. See [`ScratchKey`] — in short, sharing one
+        // scratch between two same-size targets was safe only while EVERY submit fully re-seeded the
+        // colour image, and `PassLoad::Resident` is precisely the submit that does not. Keying by the
+        // guest target address makes two live targets un-aliasable, and `first_in_pass` (which always
+        // re-seeds) covers a recycled address. Depth is NOT in the key — it is per-draw state that
+        // flips inside one pass — so the surface carries whichever attachment set each segment needs.
         let (with_depth, _) = depth_key_of(draw);
-        let sk = (width, height, with_depth, color_format.as_raw());
+        let sk = scratch_key(target, width, height, color_format);
+        // Whether the depth image already holds this pass's depth decides the render-pass variant, and
+        // the variant has to be resolved before the surface is locked (`pipeline_for` takes the object
+        // cache). Peek under a short-lived lock, then re-verify under the real one below.
+        let depth_load = load == PassLoad::Resident && with_depth && {
+            let cache = self.scratch_cache.lock().unwrap_or_else(|e| e.into_inner());
+            cache.get(&sk).is_some_and(|ss| ss.depth_valid)
+        };
+        let (render_pass, pipeline, layout) = self.pipeline_for(
+            &mut throwaway,
+            draw,
+            color_format,
+            sig.as_ref(),
+            load.color_loads(),
+            depth_load,
+        )?;
+        let tick = self.scratch_tick.fetch_add(1, Ordering::Relaxed);
 
         let mut cache = self.scratch_cache.lock().unwrap_or_else(|e| e.into_inner());
         if !cache.contains_key(&sk) {
-            if cache.len() >= MAX_CACHED_SCRATCH {
-                for (_, ss) in cache.drain() {
-                    unsafe { ss.destroy(dev) };
-                }
-            }
-            let ss = self.build_sized_scratch(width, height, render_pass, with_depth, color_format)?;
+            self.make_room_for_scratch(&mut cache, width as u64 * height as u64 * 4);
+            let ss = self.build_sized_scratch(width, height, color_format)?;
             cache.insert(sk, ss);
         }
-        let ss = cache.get(&sk).expect("just inserted above");
+        let ss = cache.get_mut(&sk).expect("just inserted above");
+        ss.last_used = tick;
+        // PASS RESIDENCY guard. The caller only asks for `Resident` after `pass_resident` agreed, and
+        // both use `scratch_key`, so this can fire only if a concurrent submit on another context
+        // evicted or invalidated the surface in between (likewise for the depth peek above). Refuse
+        // rather than LOAD an undefined image: the device logs it, retires the fence, and the guest
+        // re-renders. It cannot silently degrade to a clear — that would drop every earlier segment of
+        // the pass onto the floor.
+        if load == PassLoad::Resident && (!ss.color_valid || (depth_load && !ss.depth_valid)) {
+            return Err(format!(
+                "pass-residency: target {target:#x} {width}x{height} lost its resident surface \
+                 between the probe and the render — segment dropped"
+            )
+            .into());
+        }
+        // Attach whatever this draw's attachment set needs (the depth image on a target that has only
+        // ever been 2D so far, and either framebuffer on first use). Both framebuffers bind the SAME
+        // colour view, so this never disturbs resident pixels.
+        let framebuffer = self.ensure_framebuffer(ss, render_pass, with_depth, width, height)?;
+        // A render that touches the image invalidates the residency claim until it succeeds: any early
+        // return below leaves the image mid-transition, and a later LOAD must not trust it. Depth is
+        // tracked separately because a depth-LESS segment never references the depth image, so its
+        // contents survive that segment untouched (`prev_depth_valid` is restored on success).
+        let prev_depth_valid = ss.depth_valid;
+        ss.color_valid = false;
+        ss.depth_valid = false;
         // Item-6 gate 6: stage the LOAD segment's starting pixels into the readback mapping, which
         // `record_forwarded_frame` then copies into the color image in front of the pass. Fail closed
         // on a length mismatch — a short copy would seed garbage rows into the frame the guest keeps,
         // which is far worse than an error the caller can log and skip on.
-        if let Some(px) = preload {
+        if let PassLoad::Preload(px) = load {
             if px.len() != ss.size as usize {
                 return Err(format!(
                     "preload is {} B but the {width}x{height} scratch readback is {} B",
@@ -4460,12 +4728,15 @@ impl HostGpu {
             self.record_forwarded_frame(
                 ss,
                 render_pass,
+                framebuffer,
+                with_depth,
                 pipeline,
                 layout,
                 width,
                 height,
                 bg,
-                preload,
+                load,
+                write_back,
                 draw,
                 geom_gpu.as_ref(),
                 descs.as_ref(),
@@ -4492,7 +4763,32 @@ impl HostGpu {
             unsafe { d.destroy(dev) };
         }
         submit_result?;
+        // The pass completed: the colour image holds this segment's result in TRANSFER_SRC_OPTIMAL
+        // (and, on a depth scratch, depth in DEPTH_STENCIL_ATTACHMENT_OPTIMAL). From here a LATER
+        // segment of the same guest render pass may LOAD it in place — that claim is what
+        // `pass_resident` reports and what makes the whole optimization legal. Only addressable
+        // targets can be found again, so an anonymous scratch never advertises residency.
+        ss.color_valid = target != 0;
+        // Depth: this pass wrote it if it had one; otherwise the image was not referenced at all and
+        // whatever an earlier depth segment of this pass left there is still intact.
+        ss.depth_valid = with_depth || prev_depth_valid;
         let t_gpu = bd.map(|_| Instant::now());
+        // PASS RESIDENCY: a mid-pass segment stops here. Its pixels stay in the resident image for the
+        // next segment to draw on, so there is no image→buffer readback to invalidate and nothing to
+        // hand the guest yet — the whole second half of the hot path (a full-frame device readback +
+        // a full-frame DMA write into guest RAM, ~8.3 MB each at 1080p) is simply not paid.
+        if !write_back {
+            if let Some(bd) = bd {
+                let d = |a: Option<Instant>, b: Option<Instant>| {
+                    a.zip(b).map(|(x, y)| (y - x).as_nanos() as u64).unwrap_or(0)
+                };
+                bd.setup_ns.fetch_add(d(t0, t_setup), Ordering::Relaxed);
+                bd.record_ns.fetch_add(d(t_setup, t_record), Ordering::Relaxed);
+                bd.gpu_ns.fetch_add(d(t_record, t_gpu), Ordering::Relaxed);
+                bd.count.fetch_add(1, Ordering::Relaxed);
+            }
+            return Ok(PresentStats { present_us: 0, presented: true });
+        }
         // HOST_CACHED readback: invalidate so the GPU's writes are visible before the (cached, fast)
         // read — reading write-combined/uncached memory was ~72% of the hot path. Coherent memory
         // needs no invalidate. Reads straight from the persistent mapping (no per-frame map/unmap).
@@ -4551,10 +4847,22 @@ impl HostGpu {
         draw: &ForwardedDraw,
     ) -> R<Frame> {
         let mut rgba = Vec::new();
-        self.render_forwarded_cached_present(width, height, bg, None, 0, draw, |px| {
-            rgba = px.to_vec();
-            true
-        })?;
+        // Anonymous target (0): a caller that wants the pixels back is a whole pass by definition, so
+        // it clears, writes back, and advertises no residency.
+        self.render_forwarded_cached_present(
+            width,
+            height,
+            bg,
+            PassLoad::Clear,
+            0,
+            0,
+            true,
+            draw,
+            |px| {
+                rgba = px.to_vec();
+                true
+            },
+        )?;
         Ok(Frame { width, height, rgba })
     }
 
@@ -5645,21 +5953,30 @@ impl HostGpu {
     /// viewport); otherwise issues the single bufferless `draw(vertex_count)`. Resets the pool first;
     /// one submit thread per process ⇒ no in-flight hazard on the reused command buffer.
     ///
-    /// `preload` (item-6 gate 6) marks this as a LOAD segment: the color image is seeded from
-    /// `ss.readback` before the pass so `render_pass` (built with `load=true`) can LOAD it. The bytes
-    /// themselves are NOT copied here — the caller has already put them in the readback mapping (and
-    /// flushed it if the memory is HOST_CACHED); this records GPU work only.
+    /// `load` (item-6 gate 6) marks this as a LOAD segment. [`PassLoad::Preload`]: the color image is
+    /// seeded from `ss.readback` before the pass so `render_pass` (built with `load=true`) can LOAD
+    /// it — the bytes themselves are NOT copied here, the caller has already put them in the readback
+    /// mapping (and flushed it if the memory is HOST_CACHED); this records GPU work only.
+    /// [`PassLoad::Resident`] (PASS RESIDENCY): the pixels are ALREADY in the image from the previous
+    /// segment of the same guest render pass, so all that is recorded is the layout move + memory
+    /// dependency the pass needs — no copy at all, in either direction.
+    ///
+    /// `write_back == false` (a mid-pass segment) drops the trailing image→buffer readback: the result
+    /// stays in the resident image for the next segment.
     #[allow(clippy::too_many_arguments)]
     fn record_forwarded_frame(
         &self,
         ss: &SizedScratch,
         render_pass: vk::RenderPass,
+        framebuffer: vk::Framebuffer,
+        with_depth: bool,
         pipeline: vk::Pipeline,
         layout: vk::PipelineLayout,
         width: u32,
         height: u32,
         bg: [f32; 4],
-        preload: Option<&[u8]>,
+        load: PassLoad<'_>,
+        write_back: bool,
         draw: &ForwardedDraw,
         geom: Option<&GeometryGpu>,
         descs: Option<&FrameDescriptors>,
@@ -5731,7 +6048,7 @@ impl HostGpu {
             // pass can LOAD them and this segment's draws land on top. The pixels are already in
             // `ss.readback`'s persistent mapping (staged + flushed by the caller), so this is a plain
             // buffer→image copy, tightly packed (row length / image height 0 ⇒ they track the extent).
-            if preload.is_some() {
+            if matches!(load, PassLoad::Preload(_)) {
                 let to_dst = vk::ImageMemoryBarrier::default()
                     .old_layout(vk::ImageLayout::UNDEFINED)
                     .new_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
@@ -5789,6 +6106,41 @@ impl HostGpu {
                     &[],
                     &[],
                 );
+            } else if load == PassLoad::Resident {
+                // PASS RESIDENCY: no copy in either direction — the previous segment of this guest
+                // render pass left its result in THIS image, and the pass is about to LOAD it. All
+                // that is missing is the layout the LOAD render pass declares: the previous pass ended
+                // in TRANSFER_SRC_OPTIMAL (its final layout), the LOAD variant starts at
+                // TRANSFER_DST_OPTIMAL. Move it with a plain image barrier — a transition between two
+                // defined layouts PRESERVES contents, unlike an UNDEFINED old layout, which is exactly
+                // the licence to discard we must not hand the driver here.
+                //
+                // The same barrier carries the memory dependency the render pass's own external
+                // dependency does not: the source side names BOTH the previous segment's colour write
+                // and the readback's transfer read, so it works whether or not that segment wrote back
+                // (a mid-pass one does not, and then there is no transfer at all to chain through).
+                let to_dst = vk::ImageMemoryBarrier::default()
+                    .old_layout(vk::ImageLayout::TRANSFER_SRC_OPTIMAL)
+                    .new_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
+                    .src_access_mask(
+                        vk::AccessFlags::COLOR_ATTACHMENT_WRITE | vk::AccessFlags::TRANSFER_READ,
+                    )
+                    .dst_access_mask(
+                        vk::AccessFlags::COLOR_ATTACHMENT_READ
+                            | vk::AccessFlags::COLOR_ATTACHMENT_WRITE,
+                    )
+                    .image(ss.image)
+                    .subresource_range(color_range());
+                dev.cmd_pipeline_barrier(
+                    ss.cmd,
+                    vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT
+                        | vk::PipelineStageFlags::TRANSFER,
+                    vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT,
+                    vk::DependencyFlags::empty(),
+                    &[],
+                    &[],
+                    &[to_dst],
+                );
             }
             // Clear values are indexed by attachment: color at 0, and (Phase-2d) depth at 1 cleared
             // to the far plane (1.0) so LESS/LESS_OR_EQUAL admits the first fragment at every pixel.
@@ -5800,12 +6152,16 @@ impl HostGpu {
             };
             let clears_depth = [color_clear, depth_clear];
             let clears_color = [color_clear];
-            let clears: &[vk::ClearValue] = if ss.has_depth { &clears_depth } else { &clears_color };
+            // Keyed off the RENDER PASS's attachment set (`with_depth`), not off whether the scratch
+            // happens to own a depth image: PASS RESIDENCY attaches depth lazily and keeps it for the
+            // whole target, so a depth-less segment renders through the colour-only framebuffer even
+            // when a depth attachment exists alongside it.
+            let clears: &[vk::ClearValue] = if with_depth { &clears_depth } else { &clears_color };
             dev.cmd_begin_render_pass(
                 ss.cmd,
                 &vk::RenderPassBeginInfo::default()
                     .render_pass(render_pass)
-                    .framebuffer(ss.framebuffer)
+                    .framebuffer(framebuffer)
                     .render_area(vk::Rect2D {
                         offset: vk::Offset2D { x: 0, y: 0 },
                         extent: vk::Extent2D { width, height },
@@ -5926,22 +6282,28 @@ impl HostGpu {
                 }
             }
             dev.cmd_end_render_pass(ss.cmd);
-            let region = vk::BufferImageCopy::default()
-                .image_subresource(
-                    vk::ImageSubresourceLayers::default()
-                        .aspect_mask(vk::ImageAspectFlags::COLOR)
-                        .mip_level(0)
-                        .base_array_layer(0)
-                        .layer_count(1),
-                )
-                .image_extent(vk::Extent3D { width, height, depth: 1 });
-            dev.cmd_copy_image_to_buffer(
-                ss.cmd,
-                ss.image,
-                vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
-                dst,
-                &[region],
-            );
+            // PASS RESIDENCY: only the segment that CLOSES the guest render pass reads the frame back
+            // out of the device. A mid-pass segment leaves it in the image (already in the pass's
+            // final TRANSFER_SRC_OPTIMAL, ready for the next segment's barrier) and skips a full-frame
+            // device→host copy — one of the four full-frame traversals every segment used to pay.
+            if write_back {
+                let region = vk::BufferImageCopy::default()
+                    .image_subresource(
+                        vk::ImageSubresourceLayers::default()
+                            .aspect_mask(vk::ImageAspectFlags::COLOR)
+                            .mip_level(0)
+                            .base_array_layer(0)
+                            .layer_count(1),
+                    )
+                    .image_extent(vk::Extent3D { width, height, depth: 1 });
+                dev.cmd_copy_image_to_buffer(
+                    ss.cmd,
+                    ss.image,
+                    vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                    dst,
+                    &[region],
+                );
+            }
             dev.end_command_buffer(ss.cmd)?;
         }
         Ok(())
@@ -6054,7 +6416,7 @@ impl HostGpu {
         // Never a LOAD segment either: this DMAs straight into guest RAM, so there is no host image
         // to seed — the device routes LOAD-op cmdlists to the one-copy present path instead.
         let (render_pass, pipeline, layout) =
-            self.pipeline_for(&mut throwaway, draw, FORMAT, None, false)?;
+            self.pipeline_for(&mut throwaway, draw, FORMAT, None, false, false)?;
 
         // Import (cached) — do it first so a failure returns before we touch the render scratch.
         let dst = {
@@ -6071,22 +6433,39 @@ impl HostGpu {
             imports.get(&key).expect("just inserted above").buffer
         }; // the ImportedGuest stays in the map (alive) after the guard drops — `dst` is a handle
 
-        // Zero-copy is the bufferless path (rejected geometry above), so never depth (key: false).
-        let sk = (width, height, false, FORMAT.as_raw());
+        // Zero-copy is the bufferless path (rejected geometry above), so never depth.
+        // Target 0: this path DMAs into guest RAM and always clears, so it never holds — nor claims —
+        // a resident surface, and it keeps the pre-residency "any same-size scratch will do" sharing
+        // (safe precisely because it re-seeds the image on every submit).
+        let sk = scratch_key(0, width, height, FORMAT);
+        let tick = self.scratch_tick.fetch_add(1, Ordering::Relaxed);
         let mut cache = self.scratch_cache.lock().unwrap_or_else(|e| e.into_inner());
         if !cache.contains_key(&sk) {
-            if cache.len() >= MAX_CACHED_SCRATCH {
-                for (_, ss) in cache.drain() {
-                    ss.destroy(&self.device);
-                }
-            }
-            let ss = self.build_sized_scratch(width, height, render_pass, false, FORMAT)?;
+            self.make_room_for_scratch(&mut cache, size);
+            let ss = self.build_sized_scratch(width, height, FORMAT)?;
             cache.insert(sk, ss);
         }
-        let ss = cache.get(&sk).expect("just inserted above");
+        let ss = cache.get_mut(&sk).expect("just inserted above");
+        ss.last_used = tick;
+        ss.color_valid = false;
+        let framebuffer = self.ensure_framebuffer(ss, render_pass, false, width, height)?;
 
         self.record_forwarded_frame(
-            ss, render_pass, pipeline, layout, width, height, bg, None, draw, None, None, dst,
+            ss,
+            render_pass,
+            framebuffer,
+            false,
+            pipeline,
+            layout,
+            width,
+            height,
+            bg,
+            PassLoad::Clear,
+            true,
+            draw,
+            None,
+            None,
+            dst,
         )?;
         self.device.reset_fences(&[ss.fence])?;
         let cmds = [ss.cmd];
@@ -6109,17 +6488,16 @@ impl HostGpu {
         }
     }
 
-    /// Fix B: build the persistent per-frame objects for `(width,height)`, sharing `render_pass`
-    /// from the pipeline cache. Builds into a RAII guard (so any early `?` frees the partial work),
-    /// then disarms it and moves ownership into the returned [`SizedScratch`].
-    fn build_sized_scratch(
-        &self,
-        width: u32,
-        height: u32,
-        render_pass: vk::RenderPass,
-        with_depth: bool,
-        format: vk::Format,
-    ) -> R<SizedScratch> {
+    /// Fix B: build the persistent per-frame objects for one render target — the colour image + view,
+    /// the readback buffer + its persistent mapping, the command pool/buffer and the fence. Builds
+    /// into a RAII guard (so any early `?` frees the partial work), then disarms it and moves
+    /// ownership into the returned [`SizedScratch`].
+    ///
+    /// PASS RESIDENCY: the depth attachment and BOTH framebuffers are deliberately NOT built here.
+    /// They depend on per-draw state that varies across the segments of one guest render pass, while
+    /// everything above is per-target and must survive the whole pass; [`Self::ensure_framebuffer`]
+    /// attaches them on demand.
+    fn build_sized_scratch(&self, width: u32, height: u32, format: vk::Format) -> R<SizedScratch> {
         // The colour attachment is built in the GUEST's own 4-byte channel order (RGBA8 or BGRA8), so
         // the readback bytes drop into the guest scanout as-is. Rendering a BGRA8 target as RGBA8
         // would swap R and B on every pixel — Ubuntu orange (#e95420) came out blue (#2054e9).
@@ -6175,69 +6553,6 @@ impl HostGpu {
         };
         sc.view = view;
 
-        // Phase-2d: a matching depth attachment when the render pass has one. Device-local D32,
-        // registered in the guard so an early `?` frees it. `views[1]` feeds the framebuffer.
-        let (depth_image, depth_mem, depth_view) = if with_depth {
-            let dimg = unsafe {
-                dev.create_image(
-                    &vk::ImageCreateInfo::default()
-                        .image_type(vk::ImageType::TYPE_2D)
-                        .format(DEPTH_FORMAT)
-                        .extent(vk::Extent3D { width, height, depth: 1 })
-                        .mip_levels(1)
-                        .array_layers(1)
-                        .samples(vk::SampleCountFlags::TYPE_1)
-                        .tiling(vk::ImageTiling::OPTIMAL)
-                        .usage(vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT)
-                        .initial_layout(vk::ImageLayout::UNDEFINED),
-                    None,
-                )?
-            };
-            sc.depth_image = dimg;
-            let dreq = unsafe { dev.get_image_memory_requirements(dimg) };
-            let dmem = unsafe {
-                dev.allocate_memory(
-                    &vk::MemoryAllocateInfo::default()
-                        .allocation_size(dreq.size)
-                        .memory_type_index(
-                            self.find_mem(dreq.memory_type_bits, vk::MemoryPropertyFlags::DEVICE_LOCAL)?,
-                        ),
-                    None,
-                )?
-            };
-            sc.depth_mem = dmem;
-            unsafe { dev.bind_image_memory(dimg, dmem, 0)? };
-            let dview = unsafe {
-                dev.create_image_view(
-                    &vk::ImageViewCreateInfo::default()
-                        .image(dimg)
-                        .view_type(vk::ImageViewType::TYPE_2D)
-                        .format(DEPTH_FORMAT)
-                        .subresource_range(depth_range()),
-                    None,
-                )?
-            };
-            sc.depth_view = dview;
-            (dimg, dmem, dview)
-        } else {
-            (vk::Image::null(), vk::DeviceMemory::null(), vk::ImageView::null())
-        };
-
-        let views_depth = [view, depth_view];
-        let views_color = [view];
-        let views: &[vk::ImageView] = if with_depth { &views_depth } else { &views_color };
-        let framebuffer = unsafe {
-            dev.create_framebuffer(
-                &vk::FramebufferCreateInfo::default()
-                    .render_pass(render_pass)
-                    .attachments(views)
-                    .width(width)
-                    .height(height)
-                    .layers(1),
-                None,
-            )?
-        };
-        sc.framebuffer = framebuffer;
         let readback = unsafe {
             dev.create_buffer(
                 &vk::BufferCreateInfo::default()
@@ -6291,7 +6606,9 @@ impl HostGpu {
             image,
             img_mem,
             view,
-            framebuffer,
+            // Both framebuffers (and the depth attachment) attach lazily — see `ensure_framebuffer`.
+            framebuffer: vk::Framebuffer::null(),
+            framebuffer_depth: vk::Framebuffer::null(),
             readback,
             rb_mem,
             rb_ptr,
@@ -6300,11 +6617,140 @@ impl HostGpu {
             cmd,
             fence,
             size,
-            has_depth: with_depth,
-            depth_image,
-            depth_mem,
-            depth_view,
+            has_depth: false,
+            depth_image: vk::Image::null(),
+            depth_mem: vk::DeviceMemory::null(),
+            depth_view: vk::ImageView::null(),
+            // Freshly built: the colour image is still UNDEFINED, so nothing may LOAD from it yet.
+            color_valid: false,
+            depth_valid: false,
+            last_used: 0,
         })
+    }
+
+    /// Resolve the framebuffer `ss` must render into for this draw's attachment set, attaching what
+    /// is missing on first use: the Phase-2d depth image/view when a depth-testing draw first lands on
+    /// this target, and either framebuffer the first time it is needed.
+    ///
+    /// PASS RESIDENCY is why this is lazy rather than fixed at build time. Depth is per-DRAW state, so
+    /// it flips inside a single guest render pass (opaque geometry depth-tested, then a depth-less
+    /// HUD); the colour surface must survive that, so the surface is keyed without depth
+    /// ([`ScratchKey`]) and merely grows the attachments it turns out to need. Both framebuffers bind
+    /// the SAME colour view, so switching between them never disturbs the resident pixels.
+    ///
+    /// `render_pass` only has to be *compatible* with the framebuffer being built (same attachment
+    /// formats/samples) — load ops and layouts are explicitly excluded from render-pass compatibility,
+    /// so whichever load variant the caller resolved is a valid template.
+    fn ensure_framebuffer(
+        &self,
+        ss: &mut SizedScratch,
+        render_pass: vk::RenderPass,
+        with_depth: bool,
+        width: u32,
+        height: u32,
+    ) -> R<vk::Framebuffer> {
+        let dev = &self.device;
+        if !with_depth {
+            if ss.framebuffer == vk::Framebuffer::null() {
+                let views = [ss.view];
+                ss.framebuffer = unsafe {
+                    dev.create_framebuffer(
+                        &vk::FramebufferCreateInfo::default()
+                            .render_pass(render_pass)
+                            .attachments(&views)
+                            .width(width)
+                            .height(height)
+                            .layers(1),
+                        None,
+                    )?
+                };
+            }
+            return Ok(ss.framebuffer);
+        }
+        // Device-local D32 depth attachment, created once per target. Built into locals and committed
+        // to `ss` only once all three succeed, so a mid-way failure frees its own partials rather than
+        // leaving the scratch half-armed (it has no Drop impl — `destroy` is manual).
+        if !ss.has_depth {
+            let dimg = unsafe {
+                dev.create_image(
+                    &vk::ImageCreateInfo::default()
+                        .image_type(vk::ImageType::TYPE_2D)
+                        .format(DEPTH_FORMAT)
+                        .extent(vk::Extent3D { width, height, depth: 1 })
+                        .mip_levels(1)
+                        .array_layers(1)
+                        .samples(vk::SampleCountFlags::TYPE_1)
+                        .tiling(vk::ImageTiling::OPTIMAL)
+                        .usage(vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT)
+                        .initial_layout(vk::ImageLayout::UNDEFINED),
+                    None,
+                )?
+            };
+            let built = (|| -> R<(vk::DeviceMemory, vk::ImageView)> {
+                let dreq = unsafe { dev.get_image_memory_requirements(dimg) };
+                let dmem = unsafe {
+                    dev.allocate_memory(
+                        &vk::MemoryAllocateInfo::default()
+                            .allocation_size(dreq.size)
+                            .memory_type_index(self.find_mem(
+                                dreq.memory_type_bits,
+                                vk::MemoryPropertyFlags::DEVICE_LOCAL,
+                            )?),
+                        None,
+                    )?
+                };
+                if let Err(e) = unsafe { dev.bind_image_memory(dimg, dmem, 0) } {
+                    unsafe { dev.free_memory(dmem, None) };
+                    return Err(e.into());
+                }
+                let dview = unsafe {
+                    dev.create_image_view(
+                        &vk::ImageViewCreateInfo::default()
+                            .image(dimg)
+                            .view_type(vk::ImageViewType::TYPE_2D)
+                            .format(DEPTH_FORMAT)
+                            .subresource_range(depth_range()),
+                        None,
+                    )
+                };
+                match dview {
+                    Ok(v) => Ok((dmem, v)),
+                    Err(e) => {
+                        unsafe { dev.free_memory(dmem, None) };
+                        Err(e.into())
+                    }
+                }
+            })();
+            match built {
+                Ok((dmem, dview)) => {
+                    ss.depth_image = dimg;
+                    ss.depth_mem = dmem;
+                    ss.depth_view = dview;
+                    ss.has_depth = true;
+                    // Brand-new depth memory is UNDEFINED — the next pass MUST clear, not load.
+                    ss.depth_valid = false;
+                }
+                Err(e) => {
+                    unsafe { dev.destroy_image(dimg, None) };
+                    return Err(e);
+                }
+            }
+        }
+        if ss.framebuffer_depth == vk::Framebuffer::null() {
+            let views = [ss.view, ss.depth_view];
+            ss.framebuffer_depth = unsafe {
+                dev.create_framebuffer(
+                    &vk::FramebufferCreateInfo::default()
+                        .render_pass(render_pass)
+                        .attachments(&views)
+                        .width(width)
+                        .height(height)
+                        .layers(1),
+                    None,
+                )?
+            };
+        }
+        Ok(ss.framebuffer_depth)
     }
 
     /// Render the triangle (as [`render_triangle`](Self::render_triangle)) into a
@@ -6394,11 +6840,12 @@ impl HostGpu {
         // enabled; the pipeline uses dynamic viewport+scissor so one entry serves every size) ----
         // This uncached path binds no descriptor set (it is the bufferless single-draw route), but the
         // pipeline layout is still built from the signature so it keys identically to the cached path.
-        // Always the CLEAR variant: this path has no readback buffer to seed the image from, so it
-        // never serves a LOAD segment (`render_forwarded_present` rejects a preload here).
+        // Always the CLEAR variant: this path has no readback buffer to seed the image from and keeps
+        // nothing between submits, so it never serves a LOAD segment of either flavour
+        // (`render_forwarded_present` rejects one here, and `pass_resident` reports false for it).
         let sig = desc_sig_of(draw);
         let (render_pass, pipeline, _layout) =
-            self.pipeline_for(&mut sc, draw, format, sig.as_ref(), false)?;
+            self.pipeline_for(&mut sc, draw, format, sig.as_ref(), false, false)?;
 
         // ---- framebuffer (per-frame; binds this frame's view to the render pass) ----
         let views = [view];

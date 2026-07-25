@@ -47,6 +47,13 @@ infinigpu_cmd_reset_state(struct infinigpu_cmd_buffer *cmd)
    cmd->pass_count = 0;
    cmd->cur_pass_draw_start = 0;
    cmd->seg_open = false;
+   cmd->pass_seg_first = 0;
+   cmd->pass_first_pending = true;
+   /* Pass residency defaults to "one submit IS the whole pass" — the pre-0.18 wire shape (the host
+    * reads the target from guest RAM and writes it back on every submit). The no-recorded-pass submit
+    * fallback rides on exactly this, so it must never be left unset. */
+   cmd->first_in_pass = true;
+   cmd->last_in_pass = true;
 }
 
 /* The viewport in effect for a draw: the last CmdSetViewport, else all-zero so the host falls back
@@ -160,6 +167,10 @@ infinigpu_CmdBeginRendering(VkCommandBuffer commandBuffer,
    cmd->has_clear = false;
    /* This pass's draws begin at the current tail of the shared draw list. */
    cmd->cur_pass_draw_start = cmd->draw_count;
+   /* PASS RESIDENCY: this pass's segments begin at the current tail of passes[], and none has been
+    * emitted yet — so the next segment opened is the one that seeds the host-resident target. */
+   cmd->pass_seg_first = cmd->pass_count;
+   cmd->pass_first_pending = true;
 
    if (pRenderingInfo->colorAttachmentCount >= 1) {
       const VkRenderingAttachmentInfo *att = &pRenderingInfo->pColorAttachments[0];
@@ -330,7 +341,12 @@ infinigpu_state_differs(const struct infinigpu_cmd_buffer *cmd,
 }
 
 /* Close the open draw segment: append its captured state + draw range to passes[]. Fail-closed on
- * overflow so a runaway segment count fails the submit rather than silently dropping renders. */
+ * overflow so a runaway segment count fails the submit rather than silently dropping renders.
+ *
+ * PASS RESIDENCY: the appended segment carries the `first_in_pass` stamped when it was OPENED, and
+ * `last_in_pass = false` — a closing segment is never the pass's last one from here (only
+ * CmdEndRendering knows that, and it stamps the final entry). Fail-safe on the overflow path: the
+ * segment is dropped and the submit already fails, so no half-stamped pass reaches the host. */
 static void
 infinigpu_close_segment(struct infinigpu_cmd_buffer *cmd)
 {
@@ -344,6 +360,7 @@ infinigpu_close_segment(struct infinigpu_cmd_buffer *cmd)
    struct infinigpu_render_pass *p = &cmd->passes[cmd->pass_count++];
    *p = cmd->seg_state;
    p->draw_count = cmd->draw_count - p->draw_start;
+   p->last_in_pass = false;
    cmd->cur_pass_draw_start = cmd->draw_count;
 }
 
@@ -368,7 +385,21 @@ infinigpu_CmdEndRendering(VkCommandBuffer commandBuffer)
       infinigpu_capture_state(cmd, p);
       p->draw_start = cmd->draw_count;
       p->draw_count = 0;
+      /* A pass that still has a pending clear here had no segment to consume it, so this entry IS its
+       * first segment. It is also its last, but the stamp below owns that (it is the one place that
+       * decides which entry closes the pass, whatever produced it). */
+      p->first_in_pass = cmd->pass_first_pending;
+      p->last_in_pass = false;
+      cmd->pass_first_pending = false;
    }
+
+   /* PASS RESIDENCY: whichever segment landed last is the one that closes the pass — it is the only
+    * submit that DMAs the finished target back into guest RAM. If this pass emitted no segment at all
+    * (no draws, no clear) there is nothing to stamp and nothing to write back. */
+   if (cmd->pass_count > cmd->pass_seg_first)
+      cmd->passes[cmd->pass_count - 1].last_in_pass = true;
+   cmd->pass_seg_first = cmd->pass_count;
+   cmd->pass_first_pending = true;
 
    /* The next pass's draws start after this pass's; the per-pass clear is consumed. */
    cmd->cur_pass_draw_start = cmd->draw_count;
@@ -398,6 +429,13 @@ infinigpu_record_draw(struct infinigpu_cmd_buffer *cmd, uint32_t count,
       infinigpu_capture_state(cmd, &cmd->seg_state);
       cmd->seg_state.draw_start = cmd->draw_count;
       cmd->seg_state.draw_count = 0;
+      /* PASS RESIDENCY: the first segment opened after CmdBeginRendering is the one the host seeds
+       * the resident target from (a full DMA read of the guest target when the pass LOADs); every
+       * later one draws straight onto what its predecessors left there. `last_in_pass` can only be
+       * known at CmdEndRendering, so it stays false until then. */
+      cmd->seg_state.first_in_pass = cmd->pass_first_pending;
+      cmd->seg_state.last_in_pass = false;
+      cmd->pass_first_pending = false;
       cmd->seg_open = true;
       cmd->has_clear = false;   /* consumed by this segment; later ones load instead of clearing */
    }
