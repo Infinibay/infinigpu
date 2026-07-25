@@ -77,7 +77,7 @@ fn main() {
                     .is_ok()
             },
             1 => gpu
-                .render_forwarded_present(w, h, bg, &draw, |px| {
+                .render_forwarded_present(w, h, bg, None, 0, &draw, |px| {
                     scanout[..px.len()].copy_from_slice(px);
                     true
                 })

@@ -12,14 +12,27 @@
 
 #include <stddef.h>
 #include <stdint.h>
+#include <string.h>   /* infinigpu_forwarded_set_load_op's memcpy — the header must stand alone */
 
 /* Mirror of infinigpu_abi::wire::vk_op::FORWARDED / FORWARDED_CMDLIST. */
 #define INFINIGPU_VK_OP_FORWARDED 2u
 #define INFINIGPU_VK_OP_FORWARDED_CMDLIST 3u
+/* Same payload as FORWARDED_CMDLIST, but the host seeds the colour target with its CURRENT contents
+ * (LOAD) instead of clearing it to `bg`. Used for every draw segment that does not own a clear: the
+ * later segments of a render pass (a pass's clear belongs to its first segment only, and the rest must
+ * draw ON TOP of what those drew), and any pass the app opened with LOAD_OP_LOAD. */
+#define INFINIGPU_VK_OP_FORWARDED_CMDLIST_LOAD 4u
 
 /* Mirror of infinigpu_abi::wire::vk_topology. */
 #define INFINIGPU_VK_TOPOLOGY_TRIANGLE_LIST 0u
 #define INFINIGPU_VK_TOPOLOGY_TRIANGLE_STRIP 1u
+/* Clutter/Cogl draws every GNOME Shell rectangle as a 4-vertex FAN. Folding it into TRIANGLE_LIST
+ * (the old `!= STRIP` default) replayed it as a single triangle, so a full-screen quad rendered as
+ * half a screen split along its diagonal (item-6). */
+#define INFINIGPU_VK_TOPOLOGY_TRIANGLE_FAN 2u
+#define INFINIGPU_VK_TOPOLOGY_POINT_LIST 3u
+#define INFINIGPU_VK_TOPOLOGY_LINE_LIST 4u
+#define INFINIGPU_VK_TOPOLOGY_LINE_STRIP 5u
 
 /* Mirror of infinigpu_abi::wire::index_type. */
 #define INFINIGPU_INDEX_TYPE_U16 0u
@@ -65,6 +78,11 @@
 #define INFINIGPU_TEX_FORMAT_A2B10G10R10_UNORM 11u /* GL_RGB10_A2 -> GL_EXT_texture_type_2_10_10_10_REV */
 #define INFINIGPU_TEX_FORMAT_E5B9G9R9_UFLOAT 12u   /* GL_RGB9_E5  -> GL_EXT_texture_shared_exponent (ES3) */
 #define INFINIGPU_TEX_FORMAT_R8G8B8A8_SNORM 13u    /* GL_RGBA8_SNORM -> GL_EXT_texture_snorm (ES3) */
+/* BGRA — the byte order Cogl/GNOME Shell allocates virtually every texture in (wallpaper, icons,
+ * glyph atlases). Missing it made the gather fall back to the 1x1 opaque-WHITE placeholder, which
+ * stretched over the compositor's full-screen quad painted the whole desktop WHITE (item-6). */
+#define INFINIGPU_TEX_FORMAT_B8G8R8A8_UNORM 14u
+#define INFINIGPU_TEX_FORMAT_B8G8R8A8_SRGB 15u
 /* Sentinel returned by infinigpu_vkformat_to_tex_format() for a format the wire can't represent yet
  * (⇒ forward a placeholder rather than mis-tagging). Never sent on the wire. */
 #define INFINIGPU_TEX_FORMAT_UNSUPPORTED 0xffffffffu
@@ -187,6 +205,18 @@ struct ForwardedUbo {
     uint32_t len;
     uint32_t binding;
 };
+
+/* Flip an already-encoded cmdlist payload to the LOAD variant — the draws land ON TOP of the render
+ * target's current contents instead of clearing it to `bg` first. The op is the first field of the
+ * leading VulkanWorkload, so this rewrites exactly that u32 (memcpy: no alignment/aliasing assumption).
+ * Called for every segment that does not own the pass's clear. */
+static inline void
+infinigpu_forwarded_set_load_op(uint8_t *payload, size_t n)
+{
+    const uint32_t op = INFINIGPU_VK_OP_FORWARDED_CMDLIST_LOAD;
+    if (payload != NULL && n >= sizeof op)
+        memcpy(payload, &op, sizeof op);
+}
 
 size_t infinigpu_encode_forwarded_cmdlist(
     uint8_t *out, size_t cap,

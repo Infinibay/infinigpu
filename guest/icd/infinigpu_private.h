@@ -82,6 +82,15 @@ extern "C" {
 #define INFINIGPU_MAX_DRAWS 4096
 #define INFINIGPU_MAX_PUSH_CONST 256
 
+/* How many descriptor sets a command buffer tracks — MUST match the maxBoundDescriptorSets we advertise
+ * (infinigpu_physical_device.c), or an app binding a set we told it was legal would be silently dropped.
+ * A set is recorded in ITS OWN slot, keyed by the `firstSet` index it was bound at: zink splits its
+ * resources across sets (the push set 0 carries the MVP uniform block, set 2 the combined image
+ * samplers) and binds them in SEPARATE vkCmdBindDescriptorSets calls, so collapsing them into one
+ * pointer discarded whichever was bound first — the textured composite then forwarded either no UBO or
+ * no texture (item-6 black desktop). At submit every occupied slot is gathered. */
+#define INFINIGPU_MAX_BOUND_SETS 8
+
 struct infinigpu_instance {
    struct vk_instance vk;
 };
@@ -269,6 +278,40 @@ struct infinigpu_descriptor_set {
    uint32_t ssbo_binding;                 /* dstBinding the SSBO was written at */
 };
 
+/* ---- What a draw segment's bound sets RESOLVED to (item-6 gate 6, texture aliasing) ----
+ * A segment captures its state when it OPENS (record time), but the texture/UBO/SSBO gather ran at
+ * SUBMIT time by walking `bound_desc_sets` and reading each set's CURRENT contents. A set POINTER is a
+ * MUTABLE reference: zink rewrites and recycles set objects aggressively (measured live: 1852 binds
+ * over 304 distinct set pointers, one pointer reused 40 times), so by submit a set may already have
+ * been rebuilt for a LATER draw — the segment then gathered someone else's resources. That is how the
+ * wallpaper's full-screen quad came to sample the 512x512 icon atlas (a magnified Firefox icon over the
+ * whole screen). A segment therefore snapshots VALUES here: the images/buffers the sets pointed at when
+ * the segment opened, in the exact order submit forwards them. */
+struct infinigpu_bound_texture {
+   struct infinigpu_image *image;      /* the view's image, resolved at capture; NULL ⇒ image-less slot */
+   struct infinigpu_sampler *sampler;  /* NULL ⇒ the host's default sampler state */
+   uint32_t set;                       /* the (set, binding) this array index reflects back onto */
+   uint32_t binding;
+};
+
+struct infinigpu_desc_snapshot {
+   /* The sampled images across every bound set, ALREADY sorted by (set, binding) — the ordering the
+    * host reflects forwarded texture i onto the i-th shader-declared sampler with. An image-less slot
+    * KEEPS its index (it forwards a placeholder); dropping it would shift every later texture. */
+   struct infinigpu_bound_texture textures[INFINIGPU_MAX_SET_TEXTURES];
+   uint32_t texture_count;
+   /* The uniform buffers across every bound set, flattened in (set index, slot) order — the order the
+    * gather walked them in. Slots are copied verbatim (an unwritten one has buffer == NULL); submit
+    * applies the same map/offset/range validity it always did. */
+   struct infinigpu_desc_ubo ubos[INFINIGPU_MAX_SET_UBOS];
+   uint32_t ubo_count;
+   /* The wire carries exactly ONE storage buffer, so the first bound set holding one wins. */
+   struct infinigpu_buffer *ssbo_buffer;
+   uint64_t ssbo_offset;
+   uint64_t ssbo_range;
+   uint32_t ssbo_binding;
+};
+
 /* A deferred image->buffer copy, executed at submit AFTER the draw so the host
  * writeback is already in the image's memory. Supports the common readback case. */
 #define INFINIGPU_MAX_COPIES 4096   /* was 4 — a compositor damages hundreds of boxes per frame */
@@ -355,7 +398,11 @@ struct infinigpu_render_pass {
    VkPrimitiveTopology dyn_topology;
    uint32_t push_const_len;
    uint8_t push_const[INFINIGPU_MAX_PUSH_CONST];
-   struct infinigpu_descriptor_set *bound_desc_set;
+   struct infinigpu_descriptor_set *bound_desc_sets[INFINIGPU_MAX_BOUND_SETS];
+   /* What those sets resolved to WHEN THIS SEGMENT WAS CAPTURED — the resources submit actually
+    * forwards. The set pointers above are kept for the load-pass/trace paths, but they are a reference
+    * to state that moves; this is the value. */
+   struct infinigpu_desc_snapshot desc_snap;
 };
 
 /* ---- VkCommandBuffer: direct-record model (no enqueue/replay) ---- */
@@ -402,8 +449,14 @@ struct infinigpu_cmd_buffer {
    uint32_t push_const_len;                      /* highest push-constant byte written */
    uint8_t push_const[INFINIGPU_MAX_PUSH_CONST]; /* CmdPushConstants payload (offset-placed) */
 
-   /* Phase-2c: the bound descriptor set carrying a sampled texture (first one with an image). */
-   struct infinigpu_descriptor_set *bound_desc_set;
+   /* Phase-2c: the descriptor sets bound on this recording, indexed BY SET NUMBER (the `firstSet` the
+    * app bound them at). NULL ⇒ that slot is unbound. Submit gathers textures/UBOs/SSBO across every
+    * occupied slot — see INFINIGPU_MAX_BOUND_SETS. */
+   struct infinigpu_descriptor_set *bound_desc_sets[INFINIGPU_MAX_BOUND_SETS];
+
+   /* The resolved bindings the submit-time gather reads (infinigpu_sync.c). Loaded from the pass being
+    * forwarded by infinigpu_load_pass; the no-render-pass fallback resolves the live sets into it. */
+   struct infinigpu_desc_snapshot desc_snap;
 
    /* Texture uploads (buffer->image), run BEFORE the forwarded draw. */
    struct infinigpu_pending_upload uploads[INFINIGPU_MAX_UPLOADS];
@@ -422,6 +475,17 @@ struct infinigpu_cmd_buffer {
    struct infinigpu_render_pass passes[INFINIGPU_MAX_RENDER_PASSES];
    uint32_t pass_count;
    uint32_t cur_pass_draw_start;
+
+   /* Per-DRAW state segmentation (item-6 gate 6). Real content rebinds state between draws — GNOME's
+    * top bar is 11 draws in ONE pass, each with its own vertex buffer + glyph atlas. Snapshotting once
+    * per pass (at CmdEndRendering = the LAST state) forwarded 10 of those 11 draws with the wrong
+    * bindings, so their attributes gathered as zeros/garbage and the FBO came out a flat colour (the
+    * black desktop). Instead, a pass's draws are split into SEGMENTS of consecutive draws that share
+    * byte-identical bound state: `seg_state` is captured at the segment's FIRST draw — the state those
+    * draws actually used — and is what the segment forwards. `seg_state.draw_start` marks the segment's
+    * first draw; its draw_count is filled in when the segment closes. */
+   bool seg_open;
+   struct infinigpu_render_pass seg_state;
 };
 
 /* ---- The driver's CPU binary sync (infinigpu_sync.c) ---- */
@@ -475,6 +539,12 @@ extern const struct vk_device_extension_table infinigpu_device_extensions;
 
 /* The device's command-buffer vtable (infinigpu_cmd_buffer.c). */
 extern const struct vk_command_buffer_ops infinigpu_cmd_buffer_ops;
+
+/* infinigpu_cmd_buffer.c — resolve the currently bound descriptor sets into a VALUE snapshot (see
+ * struct infinigpu_desc_snapshot). Used when a draw segment opens and by the submit path's
+ * no-render-pass fallback, which has no captured segment to load. */
+void infinigpu_capture_bindings(const struct infinigpu_cmd_buffer *cmd,
+                                struct infinigpu_desc_snapshot *snap);
 
 /* The driver's CPU binary sync type (infinigpu_sync.c). */
 extern const struct vk_sync_type infinigpu_sync_type;

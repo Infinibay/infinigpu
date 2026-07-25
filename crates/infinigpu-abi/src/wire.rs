@@ -368,6 +368,15 @@ pub mod vk_op {
     /// [`FORWARDED`] remains the bufferless single-draw fast path (the built-in triangle, fullscreen
     /// shader passes). Both share the same SPIR-V-compile + present machinery host-side.
     pub const FORWARDED_CMDLIST: u32 = 3;
+    /// **Forwarded command list that LOADS the target instead of clearing it** (item-6 gate 6). Byte-for-byte
+    /// the same payload as [`FORWARDED_CMDLIST`]; the only difference is the load-op. Real content rebinds
+    /// state between draws (GNOME's top bar is ~11 draws in one render pass, each with its own vertex buffer
+    /// and glyph atlas), so the guest ICD splits a pass into SEGMENTS of consecutive draws sharing identical
+    /// state and forwards one submit per segment. The pass's clear belongs to the FIRST segment only — every
+    /// later segment must draw ON TOP of what the earlier ones produced, so the host seeds the colour target
+    /// with the current `scanout_addr` contents (upload + `LOAD_OP_LOAD`) rather than clearing to `bg`.
+    /// A host that doesn't know this op fails closed (unknown op → dropped, fence still retires).
+    pub const FORWARDED_CMDLIST_LOAD: u32 = 4;
 }
 
 /// Vertex-attribute formats on the wire ([`VertexAttrWire::format`]) — our own small enum so the
@@ -540,6 +549,14 @@ pub mod raster_flags {
 pub mod vk_topology {
     pub const TRIANGLE_LIST: u32 = 0;
     pub const TRIANGLE_STRIP: u32 = 1;
+    /// A quad drawn as a fan — the shape Clutter/Cogl (and therefore GNOME Shell) uses for every
+    /// rectangle. Missing it was NOT harmless: the guest mapped every non-STRIP topology to
+    /// TRIANGLE_LIST, so a 4-vertex fan replayed as a single triangle (v0,v1,v2) and a full-screen
+    /// background quad rendered as exactly HALF the screen, split along its diagonal (item-6).
+    pub const TRIANGLE_FAN: u32 = 2;
+    pub const POINT_LIST: u32 = 3;
+    pub const LINE_LIST: u32 = 4;
+    pub const LINE_STRIP: u32 = 5;
 }
 
 /// `SUBMIT_CMD` payload for [`encoding::VULKAN_VENUSLIKE`] — the Phase-0 own-remoting 3D
@@ -767,13 +784,22 @@ pub mod tex_format {
     /// `RGBA8_SNORM` (`VK_FORMAT_R8G8B8A8_SNORM`) — the sampled-only format `GL_EXT_texture_snorm`
     /// gates on (an ES 3.0 requirement). 4 bytes/pixel.
     pub const R8G8B8A8_SNORM: u32 = 13;
+    /// `VK_FORMAT_B8G8R8A8_UNORM` — the BGRA byte order Cogl/GNOME Shell allocates virtually every
+    /// texture in (the wallpaper, every icon, every glyph atlas). Its absence was NOT cosmetic: an
+    /// unmappable format made the guest substitute its 1x1 opaque-WHITE placeholder, and that
+    /// placeholder stretched over the compositor's full-screen quad painted the whole desktop WHITE
+    /// (item-6). 4 bytes/pixel.
+    pub const B8G8R8A8_UNORM: u32 = 14;
+    /// `VK_FORMAT_B8G8R8A8_SRGB` — the sRGB sibling of [`B8G8R8A8_UNORM`]. 4 bytes/pixel.
+    pub const B8G8R8A8_SRGB: u32 = 15;
 
     /// Bytes per pixel for a `tex_format` tag; `0` ⇒ **unknown** (callers fail-closed on it rather than
     /// mis-sizing the pixel copy). Keep in sync with the host's `map_tex_format` in infinigpu-replay.
     pub const fn bytes_per_pixel(tag: u32) -> u32 {
         match tag {
             RGBA8_UNORM | R8G8B8A8_SRGB | R32_SFLOAT | R16G16_SFLOAT | B10G11R11_UFLOAT
-            | A2B10G10R10_UNORM | E5B9G9R9_UFLOAT | R8G8B8A8_SNORM => 4,
+            | A2B10G10R10_UNORM | E5B9G9R9_UFLOAT | R8G8B8A8_SNORM | B8G8R8A8_UNORM
+            | B8G8R8A8_SRGB => 4,
             R8_UNORM => 1,
             R8G8_UNORM | R16_SFLOAT => 2,
             R16G16B16A16_SFLOAT | R32G32_SFLOAT => 8,

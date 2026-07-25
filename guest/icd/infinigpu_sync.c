@@ -330,6 +330,24 @@ infinigpu_run_clear(struct infinigpu_image *img, const VkClearColorValue *col,
    }
 }
 
+/* VkPrimitiveTopology -> the wire's vk_topology tag. Every topology the wire can name is mapped
+ * explicitly; anything else degrades to TRIANGLE_LIST (the host does the same) rather than failing the
+ * frame. Folding FAN into LIST used to be silent data loss: Clutter/Cogl draws every GNOME Shell
+ * rectangle as a 4-vertex fan, so a full-screen background quad replayed as ONE triangle and the
+ * desktop rendered as half a screen split along its diagonal (item-6). */
+static uint32_t
+infinigpu_wire_topology(VkPrimitiveTopology t)
+{
+   switch (t) {
+   case VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP: return INFINIGPU_VK_TOPOLOGY_TRIANGLE_STRIP;
+   case VK_PRIMITIVE_TOPOLOGY_TRIANGLE_FAN:   return INFINIGPU_VK_TOPOLOGY_TRIANGLE_FAN;
+   case VK_PRIMITIVE_TOPOLOGY_POINT_LIST:     return INFINIGPU_VK_TOPOLOGY_POINT_LIST;
+   case VK_PRIMITIVE_TOPOLOGY_LINE_LIST:      return INFINIGPU_VK_TOPOLOGY_LINE_LIST;
+   case VK_PRIMITIVE_TOPOLOGY_LINE_STRIP:     return INFINIGPU_VK_TOPOLOGY_LINE_STRIP;
+   default:                                   return INFINIGPU_VK_TOPOLOGY_TRIANGLE_LIST;
+   }
+}
+
 /* Forward an encoded draw payload to the host so the A5000 renders it into `img`'s pixels.
  *
  * The SUBMIT_FORWARDED uAPI DMA-writes the rendered RGBA8 to the target BO's BASE (the KMD patches
@@ -425,6 +443,8 @@ infinigpu_vkformat_to_tex_format(VkFormat f)
    case VK_FORMAT_A2B10G10R10_UNORM_PACK32: return INFINIGPU_TEX_FORMAT_A2B10G10R10_UNORM;
    case VK_FORMAT_E5B9G9R9_UFLOAT_PACK32:   return INFINIGPU_TEX_FORMAT_E5B9G9R9_UFLOAT;
    case VK_FORMAT_R8G8B8A8_SNORM:           return INFINIGPU_TEX_FORMAT_R8G8B8A8_SNORM;
+   case VK_FORMAT_B8G8R8A8_UNORM:           return INFINIGPU_TEX_FORMAT_B8G8R8A8_UNORM;
+   case VK_FORMAT_B8G8R8A8_SRGB:            return INFINIGPU_TEX_FORMAT_B8G8R8A8_SRGB;
    default:                             return INFINIGPU_TEX_FORMAT_UNSUPPORTED;
    }
 }
@@ -433,7 +453,13 @@ infinigpu_vkformat_to_tex_format(VkFormat f)
  * texture mapper, but an unsupported format — notably the BGRA8/RGBA8 window scanout, which the host's
  * default path handles — maps to RGBA8_UNORM(0). So ONLY a genuine non-RGBA8 off-screen FBO target
  * (fp16/RG/…) sets a non-zero tag and takes the host's format-aware render path; everything else stays
- * on the untouched RGBA8 scanout/zero-copy path. */
+ * on the untouched RGBA8 scanout/zero-copy path.
+ *
+ * BGRA8 (which Cogl uses for the window scanout and most FBOs) reports its REAL tag, not RGBA8: the
+ * host's cached present renders the colour attachment in whatever 4-byte order this tag names, so the
+ * readback bytes land in the guest's buffer already correct-way-round. Folding BGRA8 to RGBA8 instead
+ * — as this did while the tag was UNSUPPORTED — swaps R and B in every scanned-out pixel, which is why
+ * the desktop first came up with Ubuntu orange (#e95420) rendered as blue (#2054e9). */
 static uint32_t
 infinigpu_render_target_format(VkFormat f)
 {
@@ -459,10 +485,7 @@ infinigpu_replay_cmdlist(struct infinigpu_device *dev, struct infinigpu_cmd_buff
       for (int c = 0; c < 4; c++)
          bg[c] = cmd->clear_value.float32[c];
 
-   const uint32_t topo =
-      (p->topology == VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP)
-         ? INFINIGPU_VK_TOPOLOGY_TRIANGLE_STRIP
-         : INFINIGPU_VK_TOPOLOGY_TRIANGLE_LIST;
+   const uint32_t topo = infinigpu_wire_topology(p->topology);
 
    /* Vertex source: a MESH binds vertex buffer(s); a BUFFERLESS draw (attr_count==0, e.g. vkcube pulling
     * vertices from a UBO by gl_VertexIndex) binds none — vdata=NULL, vlen=0, and the shader reads the
@@ -530,6 +553,12 @@ infinigpu_replay_cmdlist(struct infinigpu_device *dev, struct infinigpu_cmd_buff
          uint32_t b = p->attrs[a].binding;
          struct infinigpu_buffer *bb = cmd->vbufs[b];
          uint32_t bstride = cmd->vbuf_strides[b] ? cmd->vbuf_strides[b] : p->binding_stride[b];
+         /* Traced BEFORE the zero-fill guard, so the journal shows the attributes that were left at
+          * zero (buf=(nil) or bstride=0) as well as the ones that gathered — that is what settles "are
+          * the texture coordinates actually zero?" without a screen. */
+         IGPU_TRACE("attr%u loc=%u fmt=%u bind=%u buf=%p bstride=%u srcoff=%u size=%u packed_off=%u",
+                    a, p->attrs[a].location, p->attrs[a].format, b, (void *)bb, bstride,
+                    p->attrs[a].offset, asize[a], packed_off[a]);
          if (!bb || !bb->map || bstride == 0)
             continue;   /* attribute left zeroed */
          const uint8_t *base = (const uint8_t *)bb->map + cmd->vbuf_offsets[b];
@@ -584,50 +613,49 @@ infinigpu_replay_cmdlist(struct infinigpu_device *dev, struct infinigpu_cmd_buff
       draws[i].vp_h = cmd->draws[i].viewport[3];
    }
 
-   /* Phase-2c multi-texture: forward the sampled images bound in the set as texture i at tex_binding + 2i
-    * (the host's image@b / sampler@b+1 layout — how a material shader declares consecutive texture/sampler
-    * pairs). CRITICAL for correctness: the host derives each texture's binding purely from its ARRAY INDEX
-    * (base + 2i), so the forwarded array MUST cover EVERY binding the shader declares, with no gaps — else
-    * a later texture would land on a binding the shader reads as a different one (silent colour scramble).
-    * So we forward ALL image slots (not just 4-bpp ones): a non-4-bpp / unmapped image becomes a 1×1
-    * placeholder at ITS binding, keeping the base+2i sequence dense and the host layout complete — the
-    * shader samples a benign default there, never the wrong texture. If the slots are NOT a consecutive
-    * even sequence (base, base+2, …) — a gap or a sampler-only slot — the base+2i model can't represent
-    * them faithfully, so we forward NOTHING (fail-safe untextured, never scrambled). Arbitrary/
-    * non-consecutive bindings need a per-texture-binding wire (follow-up). `texpix` is malloc'd + freed. */
-   struct infinigpu_descriptor_set *ds = cmd->bound_desc_set;
+   /* One line per occupied descriptor-set slot. This is how a human confirms from the journal alone that
+    * BOTH of zink's sets reached the submit — the push set (set 0, carrying the MVP uniform block) and
+    * the sampler set (set 2, carrying the combined image samplers) — instead of one having silently
+    * overwritten the other on the way in. */
+   for (uint32_t s = 0; s < INFINIGPU_MAX_BOUND_SETS; s++) {
+      const struct infinigpu_descriptor_set *sds = cmd->bound_desc_sets[s];
+      if (sds)
+         IGPU_TRACE("cmdlist sets: [%u] tex=%u ubo=%u ssbo=%d", s, sds->texture_count,
+                    sds->ubo_count, sds->ssbo_buffer ? 1 : 0);
+   }
+
+   /* Phase-2c multi-texture: forward the sampled images bound across EVERY bound descriptor set. A
+    * single-set gather forwarded nothing at all for zink's textured draws — it declares its combined
+    * image samplers in set 2 while the uniform block lives in the push set 0 (item-6 black desktop).
+    *
+    * The slots come from the segment's SNAPSHOT (cmd->desc_snap, resolved when the segment opened),
+    * never from cmd->bound_desc_sets. Walking the live sets here read them long after the draws were
+    * recorded, and zink recycles set objects between record and submit — so a segment could gather a
+    * LATER draw's textures. That is the item-6 wallpaper defect: a full-screen quad reported
+    * `tex0 set=2 bind=128 mode=2 512x512`, the icon atlas, and rendered one magnified icon.
+    *
+    * ORDERING IS THE ENTIRE CONTRACT. The wire carries no per-texture (set, binding), so the host
+    * reflects the forwarded SPIR-V and maps forwarded texture i onto the i-th sampler the shader
+    * declares, sorted by (set, binding). The snapshot is already in that order (see
+    * infinigpu_capture_bindings): the index pairing is the only thing keeping the two sides in sync,
+    * so BOTH must sort the same way. `tex_binding` still carries the first texture's binding for hosts
+    * predating the reflection (they derived every binding from base + 2i); a reflecting host ignores it.
+    *
+    * Consequently EVERY gathered slot is forwarded, including one with no usable image: a NULL /
+    * unmapped / non-tightly-packed image becomes a 1×1 white placeholder at ITS index rather than being
+    * skipped, because skipping it would shift every later texture onto the wrong reflected sampler (a
+    * silent colour scramble). The shader samples a benign default there, never someone else's texture.
+    * More bound textures than the wire array holds ⇒ the tail is DROPPED, never written out of bounds.
+    * `texpix` is malloc'd + freed. */
    struct TextureDescWire texs[INFINIGPU_MAX_SET_TEXTURES];
    uint8_t *texpix = NULL;
    uint32_t texpix_len = 0;
    uint32_t tex_count = 0;
    uint32_t tex_binding = 0;
-   if (ds && ds->texture_count > 0) {
-      /* Sort ALL image slots by binding (insertion sort; N ≤ 8) — including non-4-bpp, so the sequence
-       * stays complete and every shader-declared binding is covered. */
-      struct infinigpu_desc_texture *sorted[INFINIGPU_MAX_SET_TEXTURES];
-      uint32_t n = ds->texture_count;
-      for (uint32_t i = 0; i < n; i++)
-         sorted[i] = &ds->textures[i];
-      for (uint32_t i = 1; i < n; i++) {
-         struct infinigpu_desc_texture *key = sorted[i];
-         uint32_t j = i;
-         while (j > 0 && sorted[j - 1]->binding > key->binding) {
-            sorted[j] = sorted[j - 1];
-            j--;
-         }
-         sorted[j] = key;
-      }
-      /* Valid only if every slot has a bound image AND the bindings are consecutive-even (base + 2i). */
-      uint32_t base = sorted[0]->binding;
-      bool ok = true;
-      for (uint32_t i = 0; i < n; i++) {
-         if (!sorted[i]->image || !sorted[i]->image->image ||
-             sorted[i]->binding != base + 2u * i) {
-            ok = false;
-            break;
-         }
-      }
-      if (ok) {
+   {
+      const struct infinigpu_bound_texture *bt = cmd->desc_snap.textures;
+      const uint32_t n = cmd->desc_snap.texture_count;
+      if (n > 0) {
          /* ABI 0.16: forward a texture in its OWN format (float / RG / single-channel unlock the GLES3
           * sampled families), not only RGBA8. `fwd` iff the image is mapped, its VkFormat maps to a wire
           * tex_format tag, and it is tightly packed for that format's bytes-per-pixel; else a 1×1 RGBA8
@@ -639,14 +667,21 @@ infinigpu_replay_cmdlist(struct infinigpu_device *dev, struct infinigpu_cmd_buff
           * kernel's 1 MiB contiguous-DMA payload cap if inlined. Decide the mode per texture FIRST so the
           * size loop and the fill loop agree; fall back to inline on any registration failure. */
          const int drm_fd = dev->physical_device->drm_fd;
+         struct infinigpu_image *timg[INFINIGPU_MAX_SET_TEXTURES];   /* NULL ⇒ image-less slot */
+         uint32_t tfmt[INFINIGPU_MAX_SET_TEXTURES];                  /* wire tex_format tag */
          uint8_t mode[INFINIGPU_MAX_SET_TEXTURES];   /* 0 placeholder (4 B), 1 inline (w*h*bpp), 2 by-resid (0 B) */
          uint32_t rid[INFINIGPU_MAX_SET_TEXTURES];
          for (uint32_t i = 0; i < n; i++) {
-            struct infinigpu_image *ti = sorted[i]->image->image;
-            uint32_t tag = infinigpu_vkformat_to_tex_format(ti->vk.format);
-            uint32_t bpp = vk_format_get_blocksize(ti->vk.format);
-            bool fwd = ti->mem && ti->mem->map && tag != INFINIGPU_TEX_FORMAT_UNSUPPORTED &&
+            /* A slot with no image is legal — the set was half-written while zink rebuilt it when the
+             * segment was captured. It degrades to the placeholder rather than dereferencing NULL. */
+            struct infinigpu_image *ti = bt[i].image;
+            uint32_t tag = ti ? infinigpu_vkformat_to_tex_format(ti->vk.format)
+                              : INFINIGPU_TEX_FORMAT_UNSUPPORTED;
+            uint32_t bpp = ti ? vk_format_get_blocksize(ti->vk.format) : 0u;
+            bool fwd = ti && ti->mem && ti->mem->map && tag != INFINIGPU_TEX_FORMAT_UNSUPPORTED &&
                        bpp != 0u && ti->row_pitch == ti->vk.extent.width * bpp;
+            timg[i] = ti;
+            tfmt[i] = tag;
             mode[i] = fwd ? 1 : 0;
             rid[i] = 0;
             /* Register the texture's backing sub-region [mem_offset, +w*h*bpp) as a host blob (once),
@@ -667,18 +702,19 @@ infinigpu_replay_cmdlist(struct infinigpu_device *dev, struct infinigpu_cmd_buff
          }
          size_t total = 0;
          for (uint32_t i = 0; i < n; i++) {
-            struct infinigpu_image *ti = sorted[i]->image->image;
-            uint32_t bpp = vk_format_get_blocksize(ti->vk.format);
-            total += (mode[i] == 1) ? (size_t)ti->vk.extent.width * ti->vk.extent.height * bpp
-                                    : (mode[i] == 0 ? 4u : 0u);
+            if (mode[i] == 1) {
+               uint32_t bpp = vk_format_get_blocksize(timg[i]->vk.format);
+               total += (size_t)timg[i]->vk.extent.width * timg[i]->vk.extent.height * bpp;
+            } else if (mode[i] == 0) {
+               total += 4u;   /* the 1×1 RGBA8 placeholder */
+            }
          }
          texpix = malloc(total ? total : 1);
          if (texpix) {
             size_t off = 0;
             for (uint32_t i = 0; i < n; i++) {
-               struct infinigpu_image *ti = sorted[i]->image->image;
-               uint32_t tag = infinigpu_vkformat_to_tex_format(ti->vk.format);
-               uint32_t bpp = vk_format_get_blocksize(ti->vk.format);
+               struct infinigpu_image *ti = timg[i];   /* NULL only in the placeholder branch */
+               uint32_t tag = tfmt[i];
                if (mode[i] == 2) {
                   /* By-reference: no inline pixels — data_len carries the res_id, PIXELS_BY_RESID set. */
                   texs[i].width = ti->vk.extent.width;
@@ -687,6 +723,7 @@ infinigpu_replay_cmdlist(struct infinigpu_device *dev, struct infinigpu_cmd_buff
                   texs[i].format = tag;
                   texs[i].sampler_flags = INFINIGPU_SAMPLER_PIXELS_BY_RESID;
                } else if (mode[i] == 1) {
+                  uint32_t bpp = vk_format_get_blocksize(ti->vk.format);
                   uint32_t tw = ti->vk.extent.width;
                   uint32_t th = ti->vk.extent.height;
                   uint32_t bytes = tw * th * bpp;
@@ -709,7 +746,7 @@ infinigpu_replay_cmdlist(struct infinigpu_device *dev, struct infinigpu_cmd_buff
                   texs[i].format = INFINIGPU_TEX_FORMAT_RGBA8_UNORM;
                   texs[i].sampler_flags = 0;
                }
-               struct infinigpu_sampler *smp = sorted[i]->sampler;
+               struct infinigpu_sampler *smp = bt[i].sampler;
                if (smp) {
                   if (smp->linear)
                      texs[i].sampler_flags |= INFINIGPU_SAMPLER_LINEAR;
@@ -722,59 +759,70 @@ infinigpu_replay_cmdlist(struct infinigpu_device *dev, struct infinigpu_cmd_buff
                         << INFINIGPU_SAMPLER_BORDER_SHIFT;
                   }
                }
+               /* The (set, binding) the host must reflect this array index back onto — the pairing that
+                * keeps the two sides in sync, so it has to be readable from the journal. */
+               IGPU_TRACE("tex%u set=%u bind=%u mode=%u %ux%u fmt=%u flags=0x%x", i, bt[i].set,
+                          bt[i].binding, mode[i], texs[i].width, texs[i].height, texs[i].format,
+                          texs[i].sampler_flags);
             }
             texpix_len = (uint32_t)total;
             tex_count = n;
-            tex_binding = base;
+            tex_binding = bt[0].binding;
          }
       }
    }
 
-   /* Phase-2c multi-UBO (ABI 0.14): forward EVERY uniform buffer bound in the set, each with its own
-    * binding, so the host binds an MVP@0 for the VS AND a colour@4 for the FS — zink's fixed-function
+   /* Phase-2c multi-UBO (ABI 0.14): forward EVERY uniform buffer bound in EVERY bound set, each with its
+    * own binding, so the host binds an MVP@0 for the VS AND a colour@4 for the FS — zink's fixed-function
     * path binds >=2 and dropping any collapses gl_Position. buf->map already includes the
-    * BindBufferMemory bind offset, so add ONLY the write offset (never double-count). */
+    * BindBufferMemory bind offset, so add ONLY the write offset (never double-count). Like the textures,
+    * the slots come from the segment's snapshot, already flattened in (set index, slot) order; the wire
+    * has no set index, so two sets that bind a uniform block at the SAME binding number still collide on
+    * the host — that needs a wire change and is out of scope here. The snapshot is capped at
+    * INFINIGPU_MAX_SET_UBOS, so an overflowing bind drops the tail exactly as before. */
    struct ForwardedUbo ubos[INFINIGPU_MAX_SET_UBOS];
    uint32_t ubo_count = 0;
    size_t ubo_total_bytes = 0;
-   if (ds) {
-      for (uint32_t i = 0; i < ds->ubo_count; i++) {
-         const struct infinigpu_desc_ubo *du = &ds->ubos[i];
-         if (!du->buffer || !du->buffer->map || du->offset >= du->buffer->total_size)
-            continue;
-         /* Clamp the range to the bytes actually mapped past the write offset (a non-conformant app can
-          * bind an explicit range that overruns the buffer → an OOB read of the guest's own memory).
-          * VK_WHOLE_SIZE is already exactly the available bytes. */
-         uint64_t uavail = du->buffer->total_size - du->offset;
-         uint64_t range = (du->range == VK_WHOLE_SIZE) ? uavail : du->range;
-         if (range > uavail)
-            range = uavail;
-         if (range == 0 || range > 65536)
-            continue;
-         ubos[ubo_count].data = (const uint8_t *)du->buffer->map + du->offset;
-         ubos[ubo_count].len = (uint32_t)range;
-         ubos[ubo_count].binding = du->binding;
-         ubo_count++;
-         ubo_total_bytes += 8u + (size_t)range;  /* wire record = [binding u32][len u32] + bytes */
-      }
+   for (uint32_t i = 0; i < cmd->desc_snap.ubo_count; i++) {
+      const struct infinigpu_desc_ubo *du = &cmd->desc_snap.ubos[i];
+      if (!du->buffer || !du->buffer->map || du->offset >= du->buffer->total_size)
+         continue;
+      /* Clamp the range to the bytes actually mapped past the write offset (a non-conformant app can
+       * bind an explicit range that overruns the buffer → an OOB read of the guest's own memory).
+       * VK_WHOLE_SIZE is already exactly the available bytes. */
+      uint64_t uavail = du->buffer->total_size - du->offset;
+      uint64_t range = (du->range == VK_WHOLE_SIZE) ? uavail : du->range;
+      if (range > uavail)
+         range = uavail;
+      if (range == 0 || range > 65536)
+         continue;
+      ubos[ubo_count].data = (const uint8_t *)du->buffer->map + du->offset;
+      ubos[ubo_count].len = (uint32_t)range;
+      ubos[ubo_count].binding = du->binding;
+      ubo_count++;
+      ubo_total_bytes += 8u + (size_t)range;  /* wire record = [binding u32][len u32] + bytes */
    }
 
    /* Phase-2c storage buffer (SSBO): identical to the UBO capture but STORAGE_BUFFER and a far larger
     * cap (matches host MAX_SSBO_BYTES = 16 MiB; maxStorageBufferRange is >= 128 MiB). Read-only — the
-    * host never writes it back. Same OOB-read clamp as the UBO (an app's explicit range may overrun). */
+    * host never writes it back. Same OOB-read clamp as the UBO (an app's explicit range may overrun).
+    * The wire carries exactly ONE storage buffer; the snapshot already picked the first bound set that
+    * had one, so a second one bound in a later set is dropped rather than silently replacing it. */
    const uint8_t *ssbo = NULL;
    uint32_t ssbo_len = 0;
    uint32_t ssbo_binding = 0;
-   if (ds) {
-      if (ds->ssbo_buffer && ds->ssbo_buffer->map && ds->ssbo_offset < ds->ssbo_buffer->total_size) {
-         uint64_t savail = ds->ssbo_buffer->total_size - ds->ssbo_offset;
-         uint64_t range = (ds->ssbo_range == VK_WHOLE_SIZE) ? savail : ds->ssbo_range;
+   {
+      const struct infinigpu_desc_snapshot *snap = &cmd->desc_snap;
+      if (snap->ssbo_buffer && snap->ssbo_buffer->map &&
+          snap->ssbo_offset < snap->ssbo_buffer->total_size) {
+         uint64_t savail = snap->ssbo_buffer->total_size - snap->ssbo_offset;
+         uint64_t range = (snap->ssbo_range == VK_WHOLE_SIZE) ? savail : snap->ssbo_range;
          if (range > savail)
             range = savail;
          if (range > 0 && range <= (16u * 1024u * 1024u)) {
-            ssbo = (const uint8_t *)ds->ssbo_buffer->map + ds->ssbo_offset;
+            ssbo = (const uint8_t *)snap->ssbo_buffer->map + snap->ssbo_offset;
             ssbo_len = (uint32_t)range;
-            ssbo_binding = ds->ssbo_binding;
+            ssbo_binding = snap->ssbo_binding;
          }
       }
    }
@@ -807,9 +855,7 @@ infinigpu_replay_cmdlist(struct infinigpu_device *dev, struct infinigpu_cmd_buff
       cmd->dyn_depth_test != VK_FALSE ? 1u : 0u,
       cmd->dyn_depth_write != VK_FALSE ? 1u : 0u,
       (uint32_t)cmd->dyn_depth_compare & 0x7u,
-      cmd->dyn_topology == VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP
-         ? INFINIGPU_VK_TOPOLOGY_TRIANGLE_STRIP
-         : INFINIGPU_VK_TOPOLOGY_TRIANGLE_LIST,
+      infinigpu_wire_topology(cmd->dyn_topology),
       &raster_flags, &depth_flags, &topo_final);
 
    /* scanout_addr=0: the KMD overwrites it with the target BO's dma_addr. color_format from the
@@ -835,6 +881,11 @@ infinigpu_replay_cmdlist(struct infinigpu_device *dev, struct infinigpu_cmd_buff
       free(payload);
       return vk_errorf(dev, VK_ERROR_UNKNOWN, "cmdlist payload did not fit");
    }
+   /* No clear to own ⇒ draw ON TOP of whatever the target already holds, don't wipe it. That covers the
+    * later draw segments of a render pass (its clear belongs to the first segment) and any pass the app
+    * opened with LOAD_OP_LOAD — both used to be flattened to a clear-to-`bg`, discarding earlier draws. */
+   if (!cmd->has_clear)
+      infinigpu_forwarded_set_load_op(payload, n);
 
    IGPU_TRACE("cmdlist: encoded payload=%zuB vlen=%u ilen=%u -> forward gem=%u off=%llu %ux%u",
               n, vlen, ilen, img->mem->gem_handle, (unsigned long long)img->mem_offset, width, height);
@@ -879,7 +930,11 @@ infinigpu_forward_current_pass(struct infinigpu_device *dev,
        * gl_VertexIndex (vkcube), which the Phase-1 bufferless path can't carry (it forwards no UBO).
        * Only a pipeline with neither a vertex buffer nor a UBO falls to the Phase-1 SM-generated path. */
       const bool has_vbuf = (p->vertex_stride > 0 && cmd->vbuf);
-      const bool has_ubo = cmd->bound_desc_set && cmd->bound_desc_set->ubo_count > 0;
+      /* A uniform block in ANY bound set counts: zink keeps its uniforms in the push set (set 0) while
+       * the samplers live in set 2, so asking a single collapsed set missed it. Read from the segment's
+       * snapshot (which flattens every set's slots) — the same values the gather forwards, so the path
+       * decision cannot disagree with what a recycled set happens to hold by now. */
+      const bool has_ubo = cmd->desc_snap.ubo_count > 0;
       if (has_vbuf || has_ubo) {
          VkResult r = infinigpu_replay_cmdlist(dev, cmd, p, vs, fs, img);
          if (r != VK_SUCCESS)
@@ -892,10 +947,7 @@ infinigpu_forward_current_pass(struct infinigpu_device *dev,
             for (int c = 0; c < 4; c++)
                bg[c] = cmd->clear_value.float32[c];
 
-         const uint32_t topo =
-            (p->topology == VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP)
-               ? INFINIGPU_VK_TOPOLOGY_TRIANGLE_STRIP
-               : INFINIGPU_VK_TOPOLOGY_TRIANGLE_LIST;
+         const uint32_t topo = infinigpu_wire_topology(p->topology);
 
          const size_t cap = 128 + vs->spirv_size + fs->spirv_size +
                             strlen(vs->entrypoint) + 1 + strlen(fs->entrypoint) + 1;
@@ -963,7 +1015,11 @@ infinigpu_load_pass(struct infinigpu_cmd_buffer *cmd, const struct infinigpu_ren
    cmd->dyn_topology = p->dyn_topology;
    cmd->push_const_len = p->push_const_len;
    memcpy(cmd->push_const, p->push_const, sizeof(cmd->push_const));
-   cmd->bound_desc_set = p->bound_desc_set;
+   memcpy(cmd->bound_desc_sets, p->bound_desc_sets, sizeof(cmd->bound_desc_sets));
+   /* The resolved bindings this segment captured — what the gather actually forwards. The set pointers
+    * above are restored too, but only the trace reads them; by now they may point at sets zink has
+    * already rebuilt for a later draw. */
+   cmd->desc_snap = p->desc_snap;
    if (p->draw_count > 0 && p->draw_start > 0)
       memmove(cmd->draws, &cmd->draws[p->draw_start],
               (size_t)p->draw_count * sizeof(cmd->draws[0]));
@@ -990,7 +1046,10 @@ infinigpu_replay_cmd_buffer(struct infinigpu_device *dev,
 
    if (cmd->pass_count == 0) {
       /* No dynamic-rendering pass was recorded (e.g. a pure copy/clear cmdbuf, or a harness that
-       * doesn't pair Begin/EndRendering): fall back to forwarding whatever single state is live. */
+       * doesn't pair Begin/EndRendering): fall back to forwarding whatever single state is live. No
+       * segment ever captured a snapshot, so resolve the live sets now — the gather reads only the
+       * snapshot. */
+      infinigpu_capture_bindings(cmd, &cmd->desc_snap);
       VkResult r = infinigpu_forward_current_pass(dev, cmd);
       if (r != VK_SUCCESS)
          return r;

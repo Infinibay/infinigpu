@@ -186,11 +186,18 @@ impl SharedGpu {
     /// dma-write) **directly from the readback mapping** — one CPU copy instead of two, and no
     /// per-frame `Frame` heap allocation (perf finding #5). Falls back to render-then-present when
     /// the scratch cache is off (identical to the old path). `None` on GPU-open/render failure.
+    ///
+    /// `preload` (item-6 gate 6) is the render target's CURRENT `w*h*4` RGBA8 pixels for a LOAD
+    /// segment (`FORWARDED_CMDLIST_LOAD`): the host seeds its color image with them and renders with
+    /// a real `VK_ATTACHMENT_LOAD_OP_LOAD`, so the segment draws on top of what the earlier segments
+    /// of the same guest render pass produced. `present` still receives the whole frame.
     pub fn render_forwarded_present<F: FnOnce(&[u8]) -> bool>(
         &self,
         width: u32,
         height: u32,
         bg: [f32; 4],
+        preload: Option<&[u8]>,
+        color_tag: u32,
         draw: &ForwardedDraw,
         present: F,
     ) -> Option<PresentStats> {
@@ -210,7 +217,7 @@ impl SharedGpu {
         match g
             .as_ref()
             .unwrap()
-            .render_forwarded_present(width, height, bg, draw, present)
+            .render_forwarded_present(width, height, bg, preload, color_tag, draw, present)
         {
             Ok(st) => Some(st),
             Err(e) => {
@@ -1931,6 +1938,18 @@ impl InfinigpuBackend {
         let cfmt_tag = wl.color_format;
         let cfmt_bpp = infinigpu_abi::wire::tex_format::bytes_per_pixel(cfmt_tag) as u64;
         let cfmt_is_rgba8 = cfmt_tag == 0;
+        // The cached present renders in the guest's OWN channel order, so it handles a BGRA8 target
+        // as naturally as RGBA8 — same 4-byte layout, same w*h*4 readback. Cogl allocates the window
+        // scanout and most FBOs as BGRA8, and those carry real geometry (the compositor's command
+        // lists), so they must NOT fall through to the format-aware executor below: that one renders
+        // bufferless (vertex_count 0 for a command list) and would write back a flat clear. Only a
+        // genuinely different-layout FBO (fp16/RG/…) belongs on that path.
+        let cfmt_cached_ok = matches!(
+            cfmt_tag,
+            0 | infinigpu_abi::wire::tex_format::R8G8B8A8_SRGB
+                | infinigpu_abi::wire::tex_format::B8G8R8A8_UNORM
+                | infinigpu_abi::wire::tex_format::B8G8R8A8_SRGB
+        );
         if cfmt_bpp == 0 {
             log::error!("vulkan submit ctx={ctx}: unknown render-target format {cfmt_tag}");
             self.ring_retired[ctx] = sc.seqno;
@@ -2006,14 +2025,25 @@ impl InfinigpuBackend {
         // (after the prewarm opened the GPU) so the hot path just branches on a bool.
         let use_zerocopy =
             self.zerocopy_scanout && scanout_addr != 0 && self.shared_gpu.supports_zerocopy();
+        // Item-6 gate 6: a LOAD-op cmdlist is one draw SEGMENT of a render pass that does not own the
+        // pass's clear — it must land ON TOP of what the earlier segments drew. The host does that
+        // with a REAL `VK_ATTACHMENT_LOAD_OP_LOAD`: the one-copy present path below reads the target's
+        // current pixels, hands them over as the color image's preload, and the pass loads them. Zero-
+        // copy is off for it because that DMAs straight into guest RAM with no host image to seed.
+        let is_load = op == vk_op::FORWARDED_CMDLIST_LOAD;
+        // The color clear value is IGNORED under LOAD; keep it transparent black anyway so the frame
+        // is still sane if the preload read fails and the segment degrades to a clear-and-draw.
+        let bg = if is_load { [0.0f32; 4] } else { bg };
+        let use_zerocopy = use_zerocopy && !is_load;
         let (wait_us, render_us, dma_us, presented) = if op == vk_op::FORWARDED
             || op == vk_op::FORWARDED_CMDLIST
+            || is_load
         {
             // Own-ICD path: the guest ICD forwarded a real app's shaders + draw. `FORWARDED` is the
             // Phase-1 bufferless single draw; `FORWARDED_CMDLIST` is the Phase-2b real mesh (vertex/
             // index buffers + multi-draw). Decode the matching tail (fail-closed on hostile input),
             // then replay it on the GPU.
-            let decoded = if op == vk_op::FORWARDED_CMDLIST {
+            let decoded = if op == vk_op::FORWARDED_CMDLIST || is_load {
                 decode_forwarded_cmdlist(payload, MAX_CMD_BYTES as usize)
             } else {
                 decode_forwarded(payload, MAX_CMD_BYTES as usize)
@@ -2080,7 +2110,7 @@ impl InfinigpuBackend {
             }
             match zc_result {
                 Some(t) => t,
-                None if !cfmt_is_rgba8 => {
+                None if !cfmt_cached_ok => {
                     // ABI 0.16 non-RGBA8 render target (a GLES3 FBO: fp16/RG/…). Render in the guest's
                     // format on the A5000 (render_forwarded_format — the format-flexible executor), then
                     // DMA the w*h*bpp bytes into the target BO. Slower than the RGBA8 zero-copy/cached
@@ -2111,9 +2141,39 @@ impl InfinigpuBackend {
                     // back out below.
                     let gpu_p = Arc::clone(&self.shared_gpu);
                     let dma = &self.dma;
+                    // Item-6 gate 6: a LOAD segment starts from what the render target ALREADY holds,
+                    // so read it here — before the closure, so the read borrows `self.dma` on its own —
+                    // and hand it to the host as the color image's preload. `cur` is declared here so
+                    // it outlives the closure that borrows it.
+                    let mut cur: Option<Vec<u8>> = None;
+                    if is_load && scanout_addr != 0 {
+                        let mut prev = vec![0u8; (w as usize) * (h as usize) * 4];
+                        if self.dma.read(scanout_addr, &mut prev) {
+                            cur = Some(prev);
+                        } else {
+                            // Unmapped/OOB target: degrade to a clear-and-draw segment rather than
+                            // dropping the frame. Warn ONCE — this would otherwise fire every frame.
+                            use std::sync::atomic::{AtomicBool, Ordering};
+                            static WARNED: AtomicBool = AtomicBool::new(false);
+                            if !WARNED.swap(true, Ordering::Relaxed) {
+                                log::warn!(
+                                    "vulkan submit ctx={ctx}: LOAD segment cannot read scanout \
+                                     {scanout_addr:#x} — rendering it over a clear (earlier segments \
+                                     of this pass will be lost)"
+                                );
+                            }
+                        }
+                    }
+                    let preload = cur.as_deref();
                     match self.ticket.as_ref().unwrap().run_timed(|| {
-                        gpu_p.render_forwarded_present(w, h, bg, &fwd.as_draw(&tv), |px| {
-                            scanout_addr == 0 || dma.write(scanout_addr, px)
+                        gpu_p.render_forwarded_present(w, h, bg, preload, cfmt_tag, &fwd.as_draw(&tv), |px| {
+                            if scanout_addr == 0 {
+                                return true;
+                            }
+                            // One plain full write for BOTH cases: under LOAD the earlier segments'
+                            // pixels are already in `px` (the pass loaded them), so there is nothing
+                            // to blend host-side.
+                            dma.write(scanout_addr, px)
                         })
                     }) {
                         Ok((Some(ps), st)) => (

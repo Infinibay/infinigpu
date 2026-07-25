@@ -24,6 +24,11 @@ use std::time::Instant;
 mod shaders;
 
 pub mod process;
+// Reads the descriptor layout back out of the SPIR-V the guest forwards — the wire carries no
+// descriptor-set index, but the shader does.
+pub mod spirv_reflect;
+
+use spirv_reflect::ReflectedRes;
 
 type R<T> = Result<T, Box<dyn Error>>;
 
@@ -252,6 +257,7 @@ pub struct SamplerCfg {
 /// that `format`, transitions it to shader-read, and binds it (plus a sampler) through a descriptor set
 /// for the fragment shader to `textureSample`. ABI 0.16 lifted this from RGBA8-only to the GLES3 sampled
 /// families (float / RG / single-channel); `format == R8G8B8A8_UNORM` reproduces the historical path.
+#[derive(Clone, Copy)]
 pub struct Texture<'a> {
     pub width: u32,
     pub height: u32,
@@ -284,6 +290,8 @@ pub fn map_tex_format(tag: u32) -> vk::Format {
         T::A2B10G10R10_UNORM => vk::Format::A2B10G10R10_UNORM_PACK32,
         T::E5B9G9R9_UFLOAT => vk::Format::E5B9G9R9_UFLOAT_PACK32,
         T::R8G8B8A8_SNORM => vk::Format::R8G8B8A8_SNORM,
+        T::B8G8R8A8_UNORM => vk::Format::B8G8R8A8_UNORM,
+        T::B8G8R8A8_SRGB => vk::Format::B8G8R8A8_SRGB,
         _ => vk::Format::R8G8B8A8_UNORM,
     }
 }
@@ -291,8 +299,16 @@ pub fn map_tex_format(tag: u32) -> vk::Format {
 /// Wire `vk_topology` u32 → `VkPrimitiveTopology`. Unknown values fall back to a triangle list
 /// (fail-safe: an unrecognized topology still draws something rather than erroring).
 fn map_topology(t: u32) -> vk::PrimitiveTopology {
+    // Keep in sync with `infinigpu_abi::wire::vk_topology`. TRIANGLE_FAN matters in particular:
+    // Clutter/Cogl draws every GNOME Shell rectangle as a 4-vertex fan, and replaying that as a
+    // TRIANGLE_LIST yields one triangle — a full-screen quad became half a screen split along its
+    // diagonal. An unknown tag still falls back to TRIANGLE_LIST rather than failing the frame.
     match t {
         1 => vk::PrimitiveTopology::TRIANGLE_STRIP,
+        2 => vk::PrimitiveTopology::TRIANGLE_FAN,
+        3 => vk::PrimitiveTopology::POINT_LIST,
+        4 => vk::PrimitiveTopology::LINE_LIST,
+        5 => vk::PrimitiveTopology::LINE_STRIP,
         _ => vk::PrimitiveTopology::TRIANGLE_LIST,
     }
 }
@@ -495,7 +511,7 @@ pub struct HostGpu {
     scratch_enabled: bool,
     /// Keyed by `(width, height, with_depth)` — a depth-testing mesh (Phase-2d) needs a scratch whose
     /// framebuffer has a depth attachment, distinct from the color-only scratch at the same size.
-    scratch_cache: Mutex<HashMap<(u32, u32, bool), SizedScratch>>,
+    scratch_cache: Mutex<HashMap<(u32, u32, bool, i32), SizedScratch>>,
     /// Opt-in per-phase timing of the cached render path (env `INFINIGPU_BREAKDOWN`); `None` in prod.
     breakdown: Option<Breakdown>,
     /// Micro-opt: spin-poll the fence for up to this many µs before falling back to a blocking
@@ -513,10 +529,10 @@ pub struct HostGpu {
     /// scanout address rarely changes), so an import is reused across frames. Invalidated via
     /// [`Self::forget_guest_import`] when the device unmaps that guest RAM (else the import dangles).
     guest_imports: Mutex<HashMap<(usize, u64), ImportedGuest>>,
-    /// Phase-2c: descriptor-set-0 layouts keyed by [`DescriptorSig`] (which resources at which bindings).
-    /// Built lazily per unique signature and reused (content-independent). Bounded to avoid an
-    /// adversarial guest growing it unboundedly; all entries destroyed on drop.
-    desc_set_layouts: Mutex<HashMap<DescriptorSig, vk::DescriptorSetLayout>>,
+    /// Phase-2c: descriptor-set layouts keyed by [`DescriptorSig::hash`] — one layout per set index the
+    /// reflected signature declares. Built lazily per unique signature and reused (content-independent).
+    /// Bounded to avoid an adversarial guest growing it unboundedly; all entries destroyed on drop.
+    desc_set_layouts: Mutex<DescLayoutCache>,
     /// Fix F: content-address the per-frame texture + mesh uploads so identical read-only content
     /// uploads ONCE (env `INFINIGPU_RESOURCE_CACHE`, default **on**; `=0` restores the per-frame-upload
     /// path for an A/B). Gated behind `cache_enabled` (shares its lifetime discipline).
@@ -960,58 +976,208 @@ struct PipelineKey {
     /// Phase-2c push-constant block size (bytes); `0` ⇒ an empty pipeline layout. The layout (hence
     /// the pipeline) differs by this, so it is part of the key.
     pc_size: u32,
-    /// Phase-2c: the descriptor-set-0 signature (which resources at which bindings). The pipeline layout
-    /// (hence the pipeline) includes the descriptor-set layout built from this, so it is part of the key.
-    /// `None` ⇒ no descriptor set (empty layout, the pre-2c paths).
-    desc_sig: Option<DescriptorSig>,
+    /// Phase-2c: the draw's descriptor signature, by [`DescriptorSig::hash`] (the full reflected
+    /// resource list is a `Vec` and this key must stay `Copy`). The pipeline layout — hence the
+    /// pipeline — is built from that signature, so it is part of the key. `None` ⇒ no descriptor set
+    /// (empty layout, the pre-2c / resource-less paths).
+    desc_hash: Option<u64>,
     /// Phase-2d-A5 static rasterization+blend state (cull/front-face/blend) baked into the pipeline,
     /// as an [`infinigpu_abi::wire::raster_flags`] bitfield. `0` ⇒ cull NONE / CCW / blend off, so the
     /// pre-A5 paths key exactly as before. Distinct states ⇒ distinct cached pipelines.
     raster_flags: u32,
 }
 
-/// The descriptor-set-0 signature a draw needs (Phase-2c): which resources bind where. The host builds
-/// a `VkDescriptorSetLayout` from this — a `UNIFORM_BUFFER` at `ubo_binding` (VERTEX|FRAGMENT), and/or
-/// `tex_count` `SAMPLED_IMAGE` + `SAMPLER` pairs at `tex_binding + 2i` / `+ 2i + 1` (FRAGMENT). The full
-/// layout is fixed by `(tex_binding, tex_count)`, so those two fields key it. Same signature ⇒ same
-/// layout ⇒ same pipeline, so it is cached and part of the [`PipelineKey`].
 /// Max distinct UBO bindings a draw's descriptor set 0 can carry (matches the guest ICD's
-/// `INFINIGPU_MAX_SET_UBOS`). A fixed array keeps [`DescriptorSig`] `Copy` (it keys the pipeline cache).
+/// `INFINIGPU_MAX_SET_UBOS`).
 pub const MAX_UBOS: usize = 8;
 
-#[derive(PartialEq, Eq, Hash, Clone, Copy)]
+/// The descriptor layout a draw needs — **reflected out of the forwarded SPIR-V itself**.
+///
+/// The wire carries no descriptor-set index (only "a UBO at binding B", "N textures from base binding
+/// B"), so the host used to invent one set at index 0 and declare each texture as `SAMPLED_IMAGE@b` +
+/// `SAMPLER@b+1`. zink emits neither shape: its fragment samplers are a single
+/// `COMBINED_IMAGE_SAMPLER` at `set = 2, binding = 128` and its push set a UBO at `set = 0`. Against
+/// the invented layout the shader's real `(set, binding)` bound to nothing, every sample returned
+/// `(0,0,0,0)`, and the premultiplied-over blend left the attachment at its opaque-black clear. The
+/// forwarded SPIR-V is byte-for-byte what zink emitted, so [`spirv_reflect`] recovers the truth and
+/// this signature carries it.
+///
+/// Same signature ⇒ same set layouts ⇒ same pipeline, so [`Self::hash`] keys both the layout cache
+/// and the [`PipelineKey`] (the resource list itself is a `Vec`; the key must stay `Copy`).
+#[derive(Clone)]
 struct DescriptorSig {
-    /// Distinct UBO bindings, SORTED, first `ubo_count` valid (the tail stays 0 so equal binding-sets
-    /// hash equal regardless of guest write order). Each becomes a `UNIFORM_BUFFER` (VERTEX|FRAGMENT).
-    ubo_bindings: [u32; MAX_UBOS],
-    ubo_count: u32,
-    /// Base binding of texture 0's sampled image; `None` ⇒ no textures. Present iff `tex_count > 0`.
-    tex_binding: Option<u32>,
-    /// Number of sampled textures (each an image+sampler pair). `0` ⇒ none.
-    tex_count: u32,
-    /// Binding of the read-only storage buffer (SSBO); `None` ⇒ no SSBO. Present iff the draw has one.
-    ssbo_binding: Option<u32>,
+    /// Every declared resource, SORTED by `(set, binding)` — the order the texture-routing contract
+    /// in [`HostGpu::build_frame_descriptors`] is expressed in.
+    res: Vec<ReflectedRes>,
+    /// `max(set) + 1`: how many descriptor sets the pipeline layout declares. A set index nothing
+    /// lands in still gets a real (empty) layout so the sets stay contiguous from `first_set = 0`.
+    sets: u32,
+    /// Content hash of `res` — the cheap `Copy` stand-in stored in [`PipelineKey`] + the cache key.
+    hash: u64,
+    /// `true` when `res` came from reflection; `false` for the legacy set-0 synthesis (the forwarded
+    /// SPIR-V was unparsable, or declared nothing), which behaves exactly as it did before.
+    reflected: bool,
 }
 
-/// The descriptor-set signature a draw needs, or `None` if it binds no descriptor resources (Phase-2c).
-/// Textures bind image+sampler pairs from `tex_binding` (texture `i` at `+2i`/`+2i+1`); each UBO at its
-/// own `binding`; an SSBO at its `binding`.
+impl DescriptorSig {
+    /// Wrap an already merged+sorted resource list, deriving the set count and the hash.
+    fn new(res: Vec<ReflectedRes>, reflected: bool) -> Self {
+        let sets = res.iter().map(|r| r.set).max().map_or(0, |m| m.saturating_add(1));
+        let hash = hash_reflected(&res);
+        DescriptorSig { res, sets, hash, reflected }
+    }
+
+    /// Which descriptor SET a forwarded buffer resource belongs in: the declared resource of type
+    /// `ty` at `binding`. `None` ⇒ nothing declares it, so there is nowhere valid to write it (the
+    /// legacy synthesis always declares what the draw forwards, so a miss means a reflected shader
+    /// genuinely has no such binding). More than one match — the same binding declared in two sets —
+    /// is ambiguous on a wire that carries no set index, so warn and take the LOWEST set, which
+    /// `res`'s sort order puts first.
+    fn buffer_set(&self, ty: vk::DescriptorType, binding: u32) -> Option<u32> {
+        let mut it = self.res.iter().filter(|r| r.ty == ty && r.binding == binding);
+        let first = it.next()?;
+        if it.next().is_some() {
+            log::warn!(
+                "[DESC] {ty:?} binding {binding} is declared in several sets — taking the lowest (set {})",
+                first.set
+            );
+        }
+        Some(first.set)
+    }
+
+    /// The sampler slots the frame's forwarded textures map onto, in `(set, binding)` order —
+    /// combined samplers (zink) and separate sampled images (the naga/DXVK shape) alike.
+    fn sampler_slots(&self) -> Vec<ReflectedRes> {
+        self.res
+            .iter()
+            .filter(|r| {
+                r.ty == vk::DescriptorType::COMBINED_IMAGE_SAMPLER
+                    || r.ty == vk::DescriptorType::SAMPLED_IMAGE
+            })
+            .copied()
+            .collect()
+    }
+
+    /// Whether a `SAMPLER` really is declared at `(set, binding)`. The split image+sampler write
+    /// targets `binding + 1`, and writing a binding the layout doesn't declare is a Vulkan error —
+    /// so the routing checks first and drops the texture instead (fail-closed).
+    fn declares_sampler(&self, set: u32, binding: u32) -> bool {
+        self.res
+            .iter()
+            .any(|r| r.set == set && r.binding == binding && r.ty == vk::DescriptorType::SAMPLER)
+    }
+}
+
+/// Rate-limit the per-frame `[DESC] UNMATCHED` reports. A real mismatch repeats on EVERY frame, and
+/// at 60 fps an unthrottled report would bury the rest of the log — but it must not be silent either
+/// (a dropped descriptor write is wrong output, and a headless host has no screen to notice on). So:
+/// the first few, then one in every 600.
+fn desc_report_due() -> bool {
+    static N: AtomicU64 = AtomicU64::new(0);
+    let n = N.fetch_add(1, Ordering::Relaxed);
+    n < 8 || n.is_multiple_of(600)
+}
+
+/// Content hash of a reflected resource list — the cheap key that stands in for it in
+/// [`PipelineKey`] (which must stay `Copy`) and in the descriptor-set-layout cache. Same FNV-1a
+/// shape as [`hash_spirv`]; not cryptographic, dedup only.
+fn hash_reflected(res: &[ReflectedRes]) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325 ^ res.len() as u64;
+    for r in res {
+        for v in [r.set, r.binding, r.ty.as_raw() as u32, r.count, r.stages.as_raw()] {
+            h = (h ^ v as u64).wrapping_mul(0x0000_0100_0000_01b3);
+        }
+    }
+    h
+}
+
+/// Phase-2c: the cached descriptor-set layouts, keyed by [`DescriptorSig::hash`].
+///
+/// A signature maps to a `Vec` of layouts — one per set index, `[i]` being set `i` — because a
+/// reflected layout is multi-set (zink: push set 0 + sampler set 2). Set indices nothing lands in
+/// share ONE zero-binding layout, so `map` deliberately aliases handles; destruction therefore walks
+/// `owned` (each layout exactly once) instead of `map`.
+#[derive(Default)]
+struct DescLayoutCache {
+    map: HashMap<u64, Vec<vk::DescriptorSetLayout>>,
+    /// Every layout this cache created, each exactly once — the destroy list.
+    owned: Vec<vk::DescriptorSetLayout>,
+    /// The shared zero-binding layout for gap set indices; null until first needed.
+    empty: vk::DescriptorSetLayout,
+}
+
+impl DescLayoutCache {
+    /// Destroy every layout and empty the cache.
+    ///
+    /// # Safety
+    /// `dev` must be the device the layouts were created on, and no pipeline layout or descriptor-set
+    /// allocation still in flight may reference them (callers hold the device idle or are between
+    /// submits).
+    unsafe fn clear(&mut self, dev: &ash::Device) {
+        for sl in self.owned.drain(..) {
+            dev.destroy_descriptor_set_layout(sl, None);
+        }
+        self.map.clear();
+        self.empty = vk::DescriptorSetLayout::null();
+    }
+}
+
+/// The descriptor signature a draw needs, or `None` if it binds no descriptor resources (Phase-2c).
+///
+/// The gate is unchanged: a draw that forwards no UBO, SSBO or texture gets no descriptor set at
+/// all, so the built-in triangle and every bufferless present key and build exactly as before. What
+/// changed is WHERE the resources live. When the forwarded SPIR-V parses, the layout is the SHADER's
+/// own `(set, binding, type)` — including zink's `COMBINED_IMAGE_SAMPLER` at set 2 — and
+/// [`Geometry::tex_binding`] is ignored, because zink's combined samplers are consecutive by 1
+/// (128, 129, 130), not the `base + 2i` pairs the wire assumed. Only when reflection comes back
+/// empty do we synthesize the legacy set-0 layout, byte-identical to the pre-reflection one.
 fn desc_sig_of(draw: &ForwardedDraw) -> Option<DescriptorSig> {
     let g = draw.geometry.as_ref()?;
-    let mut ubo_bindings = [0u32; MAX_UBOS];
-    let ubo_count = g.uniforms.len().min(MAX_UBOS);
-    for (i, u) in g.uniforms.iter().take(MAX_UBOS).enumerate() {
-        ubo_bindings[i] = u.binding;
+    if g.uniforms.is_empty() && g.textures.is_empty() && g.storage.is_none() {
+        return None;
     }
-    ubo_bindings[..ubo_count].sort_unstable();
-    let ssbo_binding = g.storage.as_ref().map(|s| s.binding);
-    let tex_count = g.textures.len() as u32;
-    let tex_binding = (tex_count > 0).then_some(g.tex_binding);
-    if ubo_count == 0 && tex_binding.is_none() && ssbo_binding.is_none() {
-        None
-    } else {
-        Some(DescriptorSig { ubo_bindings, ubo_count: ubo_count as u32, tex_binding, tex_count, ssbo_binding })
+    // Reflect both stages and merge: one `(set, binding)` declared by BOTH is a single descriptor
+    // visible to both, so its stage flags are OR-ed rather than duplicated into two layout bindings.
+    let mut res = spirv_reflect::reflect(draw.vertex_spirv, vk::ShaderStageFlags::VERTEX);
+    for f in spirv_reflect::reflect(draw.fragment_spirv, vk::ShaderStageFlags::FRAGMENT) {
+        match res.iter().position(|r| r.set == f.set && r.binding == f.binding) {
+            // A type/count disagreement at the same slot means the two stages were compiled against
+            // different layouts (malformed pair): keep the vertex stage's declaration rather than
+            // emit two conflicting bindings, which `vkCreateDescriptorSetLayout` would reject.
+            Some(i) => res[i].stages |= f.stages,
+            None => res.push(f),
+        }
     }
+    if !res.is_empty() {
+        res.sort_by_key(|r| (r.set, r.binding));
+        return Some(DescriptorSig::new(res, true));
+    }
+    // Reflection unavailable — rebuild the historical layout: everything in set 0, each UBO/SSBO at
+    // its declared binding (VERTEX|FRAGMENT), texture `i` as SAMPLED_IMAGE@`tex_binding + 2i` +
+    // SAMPLER@`+ 2i + 1` (FRAGMENT).
+    let both = vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT;
+    let mut legacy: Vec<ReflectedRes> = Vec::new();
+    let mut push = |binding: u32, ty: vk::DescriptorType, stages: vk::ShaderStageFlags| {
+        legacy.push(ReflectedRes { set: 0, binding, ty, count: 1, stages });
+    };
+    for u in g.uniforms.iter().take(MAX_UBOS) {
+        push(u.binding, vk::DescriptorType::UNIFORM_BUFFER, both);
+    }
+    if let Some(s) = g.storage.as_ref() {
+        push(s.binding, vk::DescriptorType::STORAGE_BUFFER, both);
+    }
+    for i in 0..g.textures.len().min(MAX_TEXTURES) as u32 {
+        // Saturating: `tex_binding` is guest-controlled and `i` is capped at MAX_TEXTURES, so this
+        // can only ever clamp — never wrap, never panic on an overflow in a debug build.
+        let b = g.tex_binding.saturating_add(2 * i);
+        push(b, vk::DescriptorType::SAMPLED_IMAGE, vk::ShaderStageFlags::FRAGMENT);
+        push(b.saturating_add(1), vk::DescriptorType::SAMPLER, vk::ShaderStageFlags::FRAGMENT);
+    }
+    legacy.sort_by_key(|r| (r.set, r.binding));
+    // Fail-closed: a guest that declares two resources at one binding must not make layout creation
+    // fail — keep the first (a stable sort makes "first" the order pushed above).
+    legacy.dedup_by_key(|r| (r.set, r.binding));
+    Some(DescriptorSig::new(legacy, false))
 }
 
 /// Pack a `ForwardedDraw`'s depth state into the [`PipelineKey`] `depth_key` field. Returns
@@ -1076,9 +1242,10 @@ struct CachedPipeline {
 #[derive(Default)]
 struct GpuObjCache {
     shader_modules: HashMap<u64, vk::ShaderModule>,
-    /// Keyed by `(color format raw, with_depth)` — the two render-pass variants (Phase-2d added the
-    /// depth variant).
-    render_passes: HashMap<(i32, bool), vk::RenderPass>,
+    /// Keyed by `(color format raw, with_depth, load)` — the render-pass variants (Phase-2d added the
+    /// depth variant; item-6 gate 6 added the LOAD-op variant for cmdlist segments that must draw
+    /// over the target's existing contents instead of clearing it).
+    render_passes: HashMap<(i32, bool, bool), vk::RenderPass>,
     pipelines: HashMap<PipelineKey, CachedPipeline>,
     /// Cumulative pipeline-cache hit/miss counts (Phase-2 instrumentation): the hit rate quantifies
     /// Fix A's effect — in steady state it should approach 100%.
@@ -1330,7 +1497,8 @@ impl ResidentTexture {
 /// into ONE shared upload command buffer with a single submit (so K new textures cost one GPU
 /// round-trip, not K) — the burst-miss latency the per-texture blocking upload would otherwise spike.
 struct PendingTexUpload {
-    binding: u32,
+    /// Where this texture's descriptors go once the upload lands (reflected from the shaders).
+    slot: TexSlot,
     key: u64,
     image: vk::Image,
     image_mem: vk::DeviceMemory,
@@ -1452,16 +1620,31 @@ impl StorageGpu {
     }
 }
 
-/// Phase-2c: descriptor set 0 for **one** submit — a pool, the single set allocated from it, and the
-/// resources written into that set (a UBO, an SSBO, and/or textures at their declared bindings). Composing
-/// them into one set is what lets a real app use per-frame uniforms AND a storage buffer AND a texture at
-/// once. Destroyed after the submit fence (the pool frees the set; the buffer/image objects are freed too).
+/// Phase-2c: the descriptor sets for **one** submit — a pool, every set the reflected layout declares
+/// (allocated from it in one call), and the resources written into them (UBOs, an SSBO, and/or textures,
+/// each at the `(set, binding)` its own shader declared). Several sets, not one: zink binds a push set
+/// (set 0, the MVP UBO) AND a sampler set (set 2), and collapsing them loses one of the two. Destroyed
+/// after the submit fence (the pool frees the sets; the buffer/image objects are freed too).
 struct FrameDescriptors {
     pool: vk::DescriptorPool,
-    set: vk::DescriptorSet,
+    /// One set per index the pipeline layout declares, `sets[i]` being set `i` — bound in a single
+    /// `cmd_bind_descriptor_sets` at `first_set = 0`. Index gaps hold a set from the shared EMPTY
+    /// layout so the run stays contiguous.
+    sets: Vec<vk::DescriptorSet>,
     ubos: Vec<UniformGpu>,
     ssbo: Option<StorageGpu>,
     tex: Vec<TextureGpu>,
+}
+
+/// Where one forwarded texture lands, resolved from the shaders' own declarations: the descriptor set
+/// it is written into, its binding, and which of the two write shapes that binding wants — ONE
+/// `COMBINED_IMAGE_SAMPLER` (what zink declares) or the historical `SAMPLED_IMAGE@binding` +
+/// `SAMPLER@binding + 1` pair (what the naga material shaders and DXVK declare).
+#[derive(Clone, Copy)]
+struct TexSlot {
+    set: vk::DescriptorSet,
+    binding: u32,
+    combined: bool,
 }
 
 impl FrameDescriptors {
@@ -1741,7 +1924,7 @@ impl HostGpu {
             ext_mem_host,
             host_ptr_align,
             guest_imports: Mutex::new(HashMap::new()),
-            desc_set_layouts: Mutex::new(HashMap::new()),
+            desc_set_layouts: Mutex::new(DescLayoutCache::default()),
             // Fix F: default ON, gated behind the pipeline cache (same lifetime discipline).
             // `INFINIGPU_RESOURCE_CACHE=0` restores the per-frame texture/mesh upload for an A/B.
             resource_cache_enabled: cache_enabled
@@ -1842,15 +2025,29 @@ impl HostGpu {
     /// Fix A: build the color render pass (CLEAR → STORE, ending TRANSFER_SRC) for `format`, with
     /// an explicit external subpass dependency ordering the color write before the post-pass
     /// transfer read (the image→buffer readback) — previously left to implicit sync (audit LOW).
-    fn build_render_pass(&self, format: vk::Format, with_depth: bool) -> R<vk::RenderPass> {
+    ///
+    /// Item-6 gate 6: with `load` the color attachment is a real `VK_ATTACHMENT_LOAD_OP_LOAD` — the
+    /// pass keeps whatever the image already holds and draws on top of it. That is what a
+    /// `FORWARDED_CMDLIST_LOAD` segment needs: it is one slice of a guest render pass that does NOT
+    /// own the pass's clear, so it must land over the pixels the earlier segments produced. The
+    /// initial layout is then TRANSFER_DST_OPTIMAL, matching the preload copy `record_forwarded_frame`
+    /// records in front of the pass (target contents → color image); it must NOT stay UNDEFINED,
+    /// which explicitly permits the driver to discard exactly the contents we just seeded. Depth is
+    /// unchanged in both variants — a segment still owns its own depth buffer, so it always clears.
+    fn build_render_pass(&self, format: vk::Format, with_depth: bool, load: bool) -> R<vk::RenderPass> {
+        let (color_load_op, color_initial) = if load {
+            (vk::AttachmentLoadOp::LOAD, vk::ImageLayout::TRANSFER_DST_OPTIMAL)
+        } else {
+            (vk::AttachmentLoadOp::CLEAR, vk::ImageLayout::UNDEFINED)
+        };
         let color = vk::AttachmentDescription::default()
             .format(format)
             .samples(vk::SampleCountFlags::TYPE_1)
-            .load_op(vk::AttachmentLoadOp::CLEAR)
+            .load_op(color_load_op)
             .store_op(vk::AttachmentStoreOp::STORE)
             .stencil_load_op(vk::AttachmentLoadOp::DONT_CARE)
             .stencil_store_op(vk::AttachmentStoreOp::DONT_CARE)
-            .initial_layout(vk::ImageLayout::UNDEFINED)
+            .initial_layout(color_initial)
             .final_layout(vk::ImageLayout::TRANSFER_SRC_OPTIMAL);
         // Phase-2d: an optional depth attachment (index 1). CLEAR at load, no store (transient — the
         // readback only wants colour). Its own external dependency orders early/late fragment-test
@@ -1925,6 +2122,7 @@ impl HostGpu {
     /// **dynamic** viewport+scissor so the pipeline is resolution-independent (set per-frame at
     /// record time). `cache` is the driver pipeline cache (may be null). On pipeline-build failure
     /// the layout is freed so it can't leak.
+    #[allow(clippy::too_many_arguments)]
     fn build_pipeline(
         &self,
         render_pass: vk::RenderPass,
@@ -1933,18 +2131,20 @@ impl HostGpu {
         vs_module: vk::ShaderModule,
         fs_module: vk::ShaderModule,
         cache: vk::PipelineCache,
+        sig: Option<&DescriptorSig>,
     ) -> R<(vk::PipelineLayout, vk::Pipeline)> {
         let dev = &self.device;
         // Phase-2c: a push-constant range (VERTEX|FRAGMENT, offset 0) when the mesh carries a
-        // transform block, and the texture descriptor-set layout (set 0) when it carries a texture,
-        // else an empty layout (the built-in / no-transform path, unchanged).
+        // transform block, and the reflected descriptor-set layouts (ALL of them — zink declares a
+        // push set 0 and a sampler set 2) when the draw binds resources, else an empty layout (the
+        // built-in / no-transform path, unchanged).
         let pc_size = push_const_size_of(draw);
         let pc_ranges = [vk::PushConstantRange::default()
             .stage_flags(vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT)
             .offset(0)
             .size(pc_size)];
-        let set_layouts: Vec<vk::DescriptorSetLayout> = match desc_sig_of(draw) {
-            Some(sig) => vec![self.desc_set_layout(sig)?],
+        let set_layouts: Vec<vk::DescriptorSetLayout> = match sig {
+            Some(sig) => self.desc_set_layouts(sig)?,
             None => Vec::new(),
         };
         let mut layout_ci = vk::PipelineLayoutCreateInfo::default();
@@ -2095,6 +2295,10 @@ impl HostGpu {
         match pipeline {
             Ok(p) => Ok((layout, p[0])),
             Err((_, e)) => {
+                // A pipeline that the driver rejects renders NOTHING, and a headless host has no
+                // screen to notice on — say so loudly, with the set count, which is the one thing a
+                // reflected multi-set layout can get wrong that a single set never could.
+                log::error!("[DESC] create_graphics_pipelines FAILED {e:?} set_layouts={}", set_layouts.len());
                 unsafe { dev.destroy_pipeline_layout(layout, None) };
                 Err(e.into())
             }
@@ -2106,18 +2310,28 @@ impl HostGpu {
     /// submits skip all compilation); when disabled they are built fresh and registered into `sc`
     /// for per-frame teardown (the pre-Fix-A path, for before/after measurement). In the cached
     /// case the returned handles outlive the submit and must NOT be registered into `sc`.
+    ///
+    /// `sig` is the draw's descriptor signature, computed ONCE per submit by the caller (it reflects
+    /// the forwarded SPIR-V) and shared with the descriptor-set build so both agree on the layout.
+    ///
+    /// `load` selects the LOAD-op render pass (item-6 gate 6). It is deliberately NOT part of
+    /// [`PipelineKey`]: two render passes that differ only in load/store ops (and attachment layouts)
+    /// are *render-pass compatible* per the Vulkan spec, so one compiled pipeline is valid with both
+    /// and the expensive object stays shared — only the cheap render-pass object is duplicated.
     fn pipeline_for(
         &self,
         sc: &mut RenderScratch,
         draw: &ForwardedDraw,
         format: vk::Format,
+        sig: Option<&DescriptorSig>,
+        load: bool,
     ) -> R<(vk::RenderPass, vk::Pipeline, vk::PipelineLayout)> {
         let dev = &self.device;
         let topology = map_topology(draw.topology);
         let (with_depth, depth_key) = depth_key_of(draw);
 
         if !self.cache_enabled {
-            let rp = self.build_render_pass(format, with_depth)?;
+            let rp = self.build_render_pass(format, with_depth, load)?;
             sc.render_pass = rp;
             let vs = unsafe {
                 dev.create_shader_module(
@@ -2134,7 +2348,7 @@ impl HostGpu {
             };
             sc.fs_module = fs;
             let (layout, pipe) =
-                self.build_pipeline(rp, draw, topology, vs, fs, vk::PipelineCache::null())?;
+                self.build_pipeline(rp, draw, topology, vs, fs, vk::PipelineCache::null(), sig)?;
             sc.layout = layout;
             sc.pipeline = pipe;
             return Ok((rp, pipe, layout));
@@ -2150,7 +2364,7 @@ impl HostGpu {
             vinput_hash: hash_vinput(draw),
             depth_key,
             pc_size: push_const_size_of(draw),
-            desc_sig: desc_sig_of(draw),
+            desc_hash: sig.map(|s| s.hash),
             raster_flags: raster_flags_of(draw),
         };
         let mut cache = self.obj_cache.lock().unwrap_or_else(|e| e.into_inner());
@@ -2163,11 +2377,13 @@ impl HostGpu {
             );
             unsafe { cache.clear(dev) };
         }
-        let rp_key = (format.as_raw(), with_depth);
+        // The LOAD variant is a separate cache entry (same format+depth, different load op +
+        // initial layout); the pipeline below is shared between them (render-pass compatible).
+        let rp_key = (format.as_raw(), with_depth, load);
         let rp = match cache.render_passes.get(&rp_key) {
             Some(&rp) => rp,
             None => {
-                let rp = self.build_render_pass(format, with_depth)?;
+                let rp = self.build_render_pass(format, with_depth, load)?;
                 cache.render_passes.insert(rp_key, rp);
                 rp
             }
@@ -2211,7 +2427,7 @@ impl HostGpu {
                 },
             }
         };
-        match self.build_pipeline(rp, draw, topology, vs, fs, self.pipeline_cache) {
+        match self.build_pipeline(rp, draw, topology, vs, fs, self.pipeline_cache, sig) {
             Ok((layout, pipe)) => {
                 if vs_new {
                     cache.shader_modules.insert(vs_hash, vs);
@@ -3853,6 +4069,10 @@ impl HostGpu {
             dev.cmd_set_viewport(cmd, 0, &viewport);
             dev.cmd_set_scissor(cmd, 0, &scissor);
             dev.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::GRAPHICS, pipe2);
+            // NOT the forwarded path: this built-in two-pass demo owns `layout2`, which declares
+            // exactly ONE set (SAMPLED_IMAGE@0 + SAMPLER@1) built a few lines above. Binding that one
+            // set at first_set 0 already covers the whole layout, so there is no reflected multi-set
+            // run to bind here (see `record_forwarded_frame` for the draw path that does).
             dev.cmd_bind_descriptor_sets(
                 cmd,
                 vk::PipelineBindPoint::GRAPHICS,
@@ -3992,16 +4212,36 @@ impl HostGpu {
     /// and no per-frame heap allocation (finding #5). On the Fix-B cached path this is the fast
     /// route; with the scratch cache off it falls back to a render-then-present (unchanged 2 copies).
     /// `present` returns success (e.g. whether the guest scanout was fully mapped).
+    ///
+    /// `preload` (item-6 gate 6) is the render target's CURRENT `w*h*4` RGBA8 contents for a LOAD
+    /// segment: the host seeds the color image with them and renders with `LOAD_OP_LOAD`, so the
+    /// segment's draws compose onto what the earlier segments of the same guest pass produced.
+    /// `present` then receives the WHOLE frame — a plain full write, no CPU blending.
     pub fn render_forwarded_present<F: FnOnce(&[u8]) -> bool>(
         &self,
         width: u32,
         height: u32,
         bg: [f32; 4],
+        preload: Option<&[u8]>,
+        color_tag: u32,
         draw: &ForwardedDraw,
         present: F,
     ) -> R<PresentStats> {
         if self.scratch_enabled {
-            return self.render_forwarded_cached_present(width, height, bg, draw, present);
+            return self
+                .render_forwarded_cached_present(width, height, bg, preload, color_tag, draw, present);
+        }
+        // The uncached fallback builds a throwaway image + framebuffer per frame and has no
+        // persistent readback buffer to stage a preload through, so it cannot honour LOAD_OP_LOAD.
+        // Fail loudly: silently dropping the preload would render the segment over a clear, which is
+        // precisely the bug this path exists to fix (the target ends up holding only the last
+        // segment). Fix-B's scratch cache is on by default; this is the measurement/off path.
+        if preload.is_some() {
+            return Err(
+                "render_forwarded_present: a LOAD-op preload requires the scratch cache (Fix B) — \
+                 it is disabled on this HostGpu"
+                    .into(),
+            );
         }
         let (frame, _) =
             self.render_triangle_inner(width, height, bg, draw, false, vk::Format::R8G8B8A8_UNORM)?;
@@ -4017,24 +4257,40 @@ impl HostGpu {
     /// `(width,height)` (built once, then only the command buffer is re-recorded). Requires the
     /// pipeline cache (guaranteed: `scratch_enabled` implies `cache_enabled`), so `pipeline_for`
     /// takes the cached path and never registers into the throwaway guard.
+    ///
+    /// A `preload` (item-6 gate 6) selects the LOAD-op render pass and is staged into the scratch's
+    /// persistent readback mapping before recording — that same buffer is the copy source that seeds
+    /// the color image, and the copy destination for the finished frame.
     fn render_forwarded_cached_present<F: FnOnce(&[u8]) -> bool>(
         &self,
         width: u32,
         height: u32,
         bg: [f32; 4],
+        preload: Option<&[u8]>,
+        color_tag: u32,
         draw: &ForwardedDraw,
         present: F,
     ) -> R<PresentStats> {
-        const FORMAT: vk::Format = vk::Format::R8G8B8A8_UNORM;
+        // Render in the guest's OWN 4-byte channel order. `color_tag` is the wire tex_format tag of
+        // the render target (0 = RGBA8, 14/15 = BGRA8); rendering a BGRA8 target as RGBA8 swaps R and
+        // B in every pixel the guest then scans out — the desktop came up with Ubuntu orange as blue.
+        let color_format: vk::Format = map_tex_format(color_tag);
         let dev = &self.device;
         let bd = self.breakdown.as_ref();
         let t0 = bd.map(|_| Instant::now());
         let mut throwaway = RenderScratch::new(dev);
-        let (render_pass, pipeline, layout) = self.pipeline_for(&mut throwaway, draw, FORMAT)?;
+        // Reflect the draw's descriptor signature ONCE per submit and share it between the pipeline
+        // layout and the descriptor-set build below — the two MUST agree on the layout.
+        let sig = desc_sig_of(draw);
+        let (render_pass, pipeline, layout) =
+            self.pipeline_for(&mut throwaway, draw, color_format, sig.as_ref(), preload.is_some())?;
         // Phase-2d: a depth-testing mesh needs a scratch whose framebuffer has a depth attachment
         // matching the render pass. Key the scratch by depth so the two variants never collide.
+        // (The LOAD variant needs no key of its own: it differs from the CLEAR one only in load op
+        // and initial layout, which render-pass compatibility ignores, so the same framebuffer is
+        // valid with both — unlike depth, which changes the attachment set.)
         let (with_depth, _) = depth_key_of(draw);
-        let sk = (width, height, with_depth);
+        let sk = (width, height, with_depth, color_format.as_raw());
 
         let mut cache = self.scratch_cache.lock().unwrap_or_else(|e| e.into_inner());
         if !cache.contains_key(&sk) {
@@ -4043,10 +4299,38 @@ impl HostGpu {
                     unsafe { ss.destroy(dev) };
                 }
             }
-            let ss = self.build_sized_scratch(width, height, render_pass, with_depth)?;
+            let ss = self.build_sized_scratch(width, height, render_pass, with_depth, color_format)?;
             cache.insert(sk, ss);
         }
         let ss = cache.get(&sk).expect("just inserted above");
+        // Item-6 gate 6: stage the LOAD segment's starting pixels into the readback mapping, which
+        // `record_forwarded_frame` then copies into the color image in front of the pass. Fail closed
+        // on a length mismatch — a short copy would seed garbage rows into the frame the guest keeps,
+        // which is far worse than an error the caller can log and skip on.
+        if let Some(px) = preload {
+            if px.len() != ss.size as usize {
+                return Err(format!(
+                    "preload is {} B but the {width}x{height} scratch readback is {} B",
+                    px.len(),
+                    ss.size
+                )
+                .into());
+            }
+            // SAFETY: `rb_ptr` is the persistent mapping of `rb_mem`, valid for `ss.size` bytes as
+            // long as `ss` lives (the scratch-cache mutex is held here), and the previous frame's
+            // fence was waited before it returned ⇒ no GPU access is in flight on this buffer.
+            unsafe { std::ptr::copy_nonoverlapping(px.as_ptr(), ss.rb_ptr as *mut u8, px.len()) };
+            // The mirror of the invalidate below: HOST_CACHED readback memory is not coherent, so
+            // these host writes must be flushed before the GPU reads them as the copy source.
+            if !ss.rb_coherent {
+                unsafe {
+                    dev.flush_mapped_memory_ranges(&[vk::MappedMemoryRange::default()
+                        .memory(ss.rb_mem)
+                        .offset(0)
+                        .size(vk::WHOLE_SIZE)])?;
+                }
+            }
+        }
         let t_setup = bd.map(|_| Instant::now());
 
         // Fix F: evict the texture cache HERE (frame start) if it hit a cap — sound only before this
@@ -4072,12 +4356,12 @@ impl HostGpu {
         };
         // Phase-2c: build descriptor set 0 (a UBO and/or a texture, composed into one set) for this
         // submit. A failure frees the already-uploaded mesh before bailing (no leak).
-        let descs = match desc_sig_of(draw) {
+        let descs = match sig.as_ref() {
             Some(sig) => {
                 let g = draw.geometry.as_ref().expect("desc_sig_of ⇒ geometry present");
-                let built = self
-                    .desc_set_layout(sig)
-                    .and_then(|sl| self.build_frame_descriptors(&g.uniforms, g.storage.as_ref(), g.textures, g.tex_binding, sl));
+                let built = self.desc_set_layouts(sig).and_then(|sl| {
+                    self.build_frame_descriptors(&g.uniforms, g.storage.as_ref(), g.textures, sig, &sl)
+                });
                 match built {
                     Ok(d) => Some(d),
                     Err(e) => {
@@ -4108,6 +4392,7 @@ impl HostGpu {
                 width,
                 height,
                 bg,
+                preload,
                 draw,
                 geom_gpu.as_ref(),
                 descs.as_ref(),
@@ -4193,7 +4478,7 @@ impl HostGpu {
         draw: &ForwardedDraw,
     ) -> R<Frame> {
         let mut rgba = Vec::new();
-        self.render_forwarded_cached_present(width, height, bg, draw, |px| {
+        self.render_forwarded_cached_present(width, height, bg, None, 0, draw, |px| {
             rgba = px.to_vec();
             true
         })?;
@@ -4320,19 +4605,16 @@ impl HostGpu {
         }
     }
 
-    /// Fix F: resolve every texture a frame's descriptor set needs and write each `(view, sampler)`
-    /// into `set` at its binding. Hits come straight from the resident cache; ALL misses are allocated
-    /// + staged and then uploaded on ONE shared submit (not one blocking round-trip per texture), so a
-    /// scene load that introduces K new textures costs a single GPU round-trip instead of K. Never
-    /// evicts mid-frame (that happens only in [`Self::trim_tex_cache`] at frame start) so a miss can't
-    /// destroy a sibling texture already bound into this frame's set. On any error every partially
+    /// Fix F: resolve every texture a frame's descriptor sets need and write each `(view, sampler)`
+    /// into the slot `slots[i]` says (parallel to `textures`; `None` ⇒ the shaders declare no home for
+    /// that texture, already reported by the caller — skip it rather than write an undeclared
+    /// binding). Hits come straight from the resident cache; ALL misses are allocated + staged and
+    /// then uploaded on ONE shared submit (not one blocking round-trip per texture), so a scene load
+    /// that introduces K new textures costs a single GPU round-trip instead of K. Never evicts
+    /// mid-frame (that happens only in [`Self::trim_tex_cache`] at frame start) so a miss can't
+    /// destroy a sibling texture already bound into this frame's sets. On any error every partially
     /// built miss is freed and no half-populated texture enters the cache.
-    fn resolve_frame_textures(
-        &self,
-        textures: &[Texture],
-        set: vk::DescriptorSet,
-        tex_base: u32,
-    ) -> R<()> {
+    fn resolve_frame_textures(&self, textures: &[Texture], slots: &[Option<TexSlot>]) -> R<()> {
         let dev = &self.device;
         let mut c = self.tex_cache.lock().unwrap_or_else(|e| e.into_inner());
         let mut pending: Vec<PendingTexUpload> = Vec::new();
@@ -4351,17 +4633,20 @@ impl HostGpu {
                 free_pending(&pending);
                 return Err(format!("bad texture {w}x{h} fmt {:?} ({} bytes)", tex.format, tex.rgba.len()).into());
             }
-            let binding = tex_base + 2 * i as u32;
+            // No reflected home ⇒ nothing to write, so don't upload it either (fail-closed).
+            let Some(slot) = slots.get(i).copied().flatten() else {
+                continue;
+            };
             let key = tex_key(tex);
             if let Some(r) = c.map.get(&key) {
                 let (view, sampler) = (r.view, r.sampler);
                 c.hits += 1;
-                self.write_texture_descriptor(set, binding, view, sampler);
+                self.write_texture_descriptor(slot, view, sampler);
                 continue;
             }
             // Miss — allocate + stage now, defer the copy to the single shared submit below. Inserts
             // past the soft cap (bounded to +MAX_TEXTURES until the next frame-start trim).
-            match self.alloc_resident_texture(tex, binding, key) {
+            match self.alloc_resident_texture(tex, slot, key) {
                 Ok(p) => pending.push(p),
                 Err(e) => {
                     free_pending(&pending);
@@ -4381,13 +4666,13 @@ impl HostGpu {
         // upload submit has completed, so every image is SHADER_READ_ONLY_OPTIMAL and sampleable by
         // the frame submit the caller issues next.
         for p in pending {
-            let (binding, key, bytes) = (p.binding, p.key, p.bytes);
+            let (slot, key, bytes) = (p.slot, p.key, p.bytes);
             let (view, sampler) = (p.view, p.sampler);
             let r = unsafe { p.into_resident(dev) };
             c.bytes += bytes;
             c.misses += 1;
             c.map.insert(key, r);
-            self.write_texture_descriptor(set, binding, view, sampler);
+            self.write_texture_descriptor(slot, view, sampler);
         }
         Ok(())
     }
@@ -4433,7 +4718,7 @@ impl HostGpu {
     /// transition into one command buffer and submits ONCE (so K new textures cost one round-trip, not
     /// K). Returns a [`PendingTexUpload`] carrying the staging buffer (freed after the shared submit).
     /// Frees all partials on any error (no leak on the long-lived shared device).
-    fn alloc_resident_texture(&self, tex: &Texture, binding: u32, key: u64) -> R<PendingTexUpload> {
+    fn alloc_resident_texture(&self, tex: &Texture, slot: TexSlot, key: u64) -> R<PendingTexUpload> {
         let dev = &self.device;
         let (w, h) = (tex.width, tex.height);
         let mut staging = vk::Buffer::null();
@@ -4513,7 +4798,7 @@ impl HostGpu {
 
                 let bytes = (ireq.size as usize).max(tex.rgba.len());
                 Ok(PendingTexUpload {
-                    binding,
+                    slot,
                     key,
                     image,
                     image_mem,
@@ -4629,30 +4914,43 @@ impl HostGpu {
         Ok(())
     }
 
-    /// Fix F: write a resident texture's `(view, sampler)` into the shared descriptor set — image at
-    /// `image_binding` (already `SHADER_READ_ONLY_OPTIMAL`), sampler at `image_binding + 1`. Mirrors
-    /// the write in [`Self::upload_texture_into`] but for a pre-uploaded cache-resident image.
-    fn write_texture_descriptor(
-        &self,
-        set: vk::DescriptorSet,
-        image_binding: u32,
-        view: vk::ImageView,
-        sampler: vk::Sampler,
-    ) {
+    /// Write one texture's `(view, sampler)` into the slot the SHADER declared — the single place both
+    /// the per-frame upload and the Fix-F resident cache go through, so the two can never disagree.
+    ///
+    /// `slot.combined` ⇒ ONE `COMBINED_IMAGE_SAMPLER` write carrying BOTH the view and the sampler
+    /// (zink's shape: `layout(set = 2, binding = 128) uniform sampler2D`). Otherwise the historical
+    /// pair, `SAMPLED_IMAGE@slot.binding` + `SAMPLER@slot.binding + 1` — the routing already checked
+    /// that the shaders really declare that sampler, so neither write can hit an undeclared binding.
+    /// The image is `SHADER_READ_ONLY_OPTIMAL` by the time the draw samples it (resident images
+    /// already are; a per-frame one is transitioned earlier in the same command buffer).
+    fn write_texture_descriptor(&self, slot: TexSlot, view: vk::ImageView, sampler: vk::Sampler) {
         unsafe {
+            if slot.combined {
+                let info = [vk::DescriptorImageInfo::default()
+                    .image_view(view)
+                    .sampler(sampler)
+                    .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)];
+                let writes = [vk::WriteDescriptorSet::default()
+                    .dst_set(slot.set)
+                    .dst_binding(slot.binding)
+                    .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+                    .image_info(&info)];
+                self.device.update_descriptor_sets(&writes, &[]);
+                return;
+            }
             let img_info = [vk::DescriptorImageInfo::default()
                 .image_view(view)
                 .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)];
             let smp_info = [vk::DescriptorImageInfo::default().sampler(sampler)];
             let writes = [
                 vk::WriteDescriptorSet::default()
-                    .dst_set(set)
-                    .dst_binding(image_binding)
+                    .dst_set(slot.set)
+                    .dst_binding(slot.binding)
                     .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
                     .image_info(&img_info),
                 vk::WriteDescriptorSet::default()
-                    .dst_set(set)
-                    .dst_binding(image_binding + 1)
+                    .dst_set(slot.set)
+                    .dst_binding(slot.binding.saturating_add(1))
                     .descriptor_type(vk::DescriptorType::SAMPLER)
                     .image_info(&smp_info),
             ];
@@ -4660,85 +4958,93 @@ impl HostGpu {
         }
     }
 
-    /// Phase-2c: the descriptor-set-0 layout for a [`DescriptorSig`], built dynamically from the present
-    /// resources at their declared bindings (UBO@`ubo_binding` VERTEX|FRAGMENT; SAMPLED_IMAGE@`image_binding`
-    /// + SAMPLER@`image_binding+1` FRAGMENT) and cached by signature. `DescriptorSig{None, Some(0)}` rebuilds
-    /// the exact old fixed texture layout (image@0/sampler@1), so texture-only pipelines are unchanged.
-    fn desc_set_layout(&self, sig: DescriptorSig) -> R<vk::DescriptorSetLayout> {
+    /// Phase-2c: the descriptor-set layouts for a [`DescriptorSig`] — one per set index, `[i]` being
+    /// set `i` — built from the reflected resources VERBATIM (including a `COMBINED_IMAGE_SAMPLER`
+    /// where zink asked for one) and cached by signature hash.
+    ///
+    /// The vector is `max(set) + 1` long, not "one entry per populated set": a pipeline layout's sets
+    /// are positional, so a signature that only touches sets 0 and 2 still needs an entry at 1. Those
+    /// gaps get a real but EMPTY layout (zero bindings — legal, and one instance is shared by every
+    /// gap in every signature), which is what lets the record path bind the whole run in one call at
+    /// `first_set = 0`.
+    fn desc_set_layouts(&self, sig: &DescriptorSig) -> R<Vec<vk::DescriptorSetLayout>> {
         let mut guard = self.desc_set_layouts.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(sl) = guard.get(&sig) {
-            return Ok(*sl);
+        if let Some(v) = guard.map.get(&sig.hash) {
+            return Ok(v.clone());
         }
-        // Bound the cache: a well-behaved app uses a handful of signatures; an adversarial guest sending
-        // endless unique (ubo_binding, image_binding) pairs must not grow this without limit. Evict-all
-        // past the cap (mirrors the pipeline-cache posture) — layouts rebuild on demand.
+        // Bound the cache: a well-behaved app uses a handful of signatures; an adversarial guest
+        // sending endless unique layouts must not grow this without limit. Evict-all past the cap
+        // (mirrors the pipeline-cache posture) — layouts rebuild on demand.
         const MAX_DESC_SET_LAYOUTS: usize = 64;
-        if guard.len() >= MAX_DESC_SET_LAYOUTS {
-            for (_, sl) in guard.drain() {
-                unsafe { self.device.destroy_descriptor_set_layout(sl, None) };
-            }
+        if guard.map.len() >= MAX_DESC_SET_LAYOUTS {
+            unsafe { guard.clear(&self.device) };
         }
-        let mut bindings: Vec<vk::DescriptorSetLayoutBinding> = Vec::new();
-        // One UNIFORM_BUFFER per distinct UBO binding (ABI 0.14 multi-UBO).
-        for &b in &sig.ubo_bindings[..sig.ubo_count as usize] {
-            bindings.push(
+        // Once per NEW signature (this is the miss path), so the reflected layout is verifiable from
+        // the log alone — the only view a headless host has of what it bound.
+        log::info!(
+            "[DESC] sets={} res={:?} ({})",
+            sig.sets,
+            sig.res
+                .iter()
+                .map(|r| (r.set, r.binding, r.ty, r.count, r.stages))
+                .collect::<Vec<_>>(),
+            if sig.reflected { "reflected" } else { "legacy set-0 synthesis" }
+        );
+        // Group the reflected resources by set index; a set with no resources keeps an empty group.
+        let n = sig.sets as usize;
+        let mut per_set: Vec<Vec<vk::DescriptorSetLayoutBinding>> = vec![Vec::new(); n];
+        for r in &sig.res {
+            // `sig.sets` is max(set)+1, so this always hits; the guard is defense-in-depth.
+            let Some(group) = per_set.get_mut(r.set as usize) else {
+                continue;
+            };
+            group.push(
                 vk::DescriptorSetLayoutBinding::default()
-                    .binding(b)
-                    .descriptor_type(vk::DescriptorType::UNIFORM_BUFFER)
-                    .descriptor_count(1)
-                    .stage_flags(vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT),
+                    .binding(r.binding)
+                    .descriptor_type(r.ty)
+                    .descriptor_count(r.count)
+                    .stage_flags(r.stages),
             );
         }
-        if let Some(b) = sig.ssbo_binding {
-            bindings.push(
-                vk::DescriptorSetLayoutBinding::default()
-                    .binding(b)
-                    .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
-                    .descriptor_count(1)
-                    .stage_flags(vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT),
-            );
+        let mut out: Vec<vk::DescriptorSetLayout> = Vec::with_capacity(n);
+        for bindings in &per_set {
+            let sl = if bindings.is_empty() {
+                // Gap index: build the shared empty layout on first need and reuse it forever after.
+                if guard.empty == vk::DescriptorSetLayout::null() {
+                    let e = unsafe {
+                        self.device.create_descriptor_set_layout(
+                            &vk::DescriptorSetLayoutCreateInfo::default(),
+                            None,
+                        )?
+                    };
+                    guard.owned.push(e);
+                    guard.empty = e;
+                }
+                guard.empty
+            } else {
+                let sl = unsafe {
+                    self.device.create_descriptor_set_layout(
+                        &vk::DescriptorSetLayoutCreateInfo::default().bindings(bindings),
+                        None,
+                    )?
+                };
+                // Registered as owned the instant it exists, so an error on a LATER set index leaves
+                // it tracked for teardown rather than leaked (the signature just isn't cached).
+                guard.owned.push(sl);
+                sl
+            };
+            out.push(sl);
         }
-        if let Some(base) = sig.tex_binding {
-            // Texture i: sampled image @ base+2i, sampler @ base+2i+1 (FRAGMENT).
-            for i in 0..sig.tex_count {
-                let b = base + 2 * i;
-                bindings.push(
-                    vk::DescriptorSetLayoutBinding::default()
-                        .binding(b)
-                        .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
-                        .descriptor_count(1)
-                        .stage_flags(vk::ShaderStageFlags::FRAGMENT),
-                );
-                bindings.push(
-                    vk::DescriptorSetLayoutBinding::default()
-                        .binding(b + 1)
-                        .descriptor_type(vk::DescriptorType::SAMPLER)
-                        .descriptor_count(1)
-                        .stage_flags(vk::ShaderStageFlags::FRAGMENT),
-                );
-            }
-        }
-        let sl = unsafe {
-            self.device.create_descriptor_set_layout(
-                &vk::DescriptorSetLayoutCreateInfo::default().bindings(&bindings),
-                None,
-            )?
-        };
-        guard.insert(sig, sl);
-        Ok(sl)
+        guard.map.insert(sig.hash, out.clone());
+        Ok(out)
     }
 
-    /// Phase-2c: upload `tex`'s RGBA8 pixels into a per-submit [`TextureGpu`] — a filled host-visible
-    /// staging buffer, a device-local sampled image (still UNDEFINED; the record path copies + layout-
-    /// transitions it), a view, and a sampler from `tex.sampler`. Writes the image@`image_binding` +
-    /// sampler@`image_binding + 1` descriptors into the caller-provided `set` (which may also hold a
-    /// UBO). Frees every partial allocation on any error. Destroyed after the submit fence.
-    fn upload_texture_into(
-        &self,
-        tex: &Texture,
-        set: vk::DescriptorSet,
-        image_binding: u32,
-    ) -> R<TextureGpu> {
+    /// Phase-2c: upload `tex`'s pixels into a per-submit [`TextureGpu`] — a filled host-visible staging
+    /// buffer, a device-local sampled image (still UNDEFINED; the record path copies + layout-transitions
+    /// it), a view, and a sampler from `tex.sampler`. Writes the descriptors into the `(set, binding,
+    /// combined)` slot the SHADER declared (see [`Self::write_texture_descriptor`]) — the set may also
+    /// hold a UBO. Frees every partial allocation on any error. Destroyed after the submit fence.
+    fn upload_texture_into(&self, tex: &Texture, slot: TexSlot) -> R<TextureGpu> {
         let dev = &self.device;
         let (w, h) = (tex.width, tex.height);
         // ABI 0.16: the texel size follows tex.format (RGBA8 ⇒ 4). Fail-closed on an unknown format
@@ -4825,24 +5131,9 @@ impl HostGpu {
                     None,
                 )?;
 
-                // Write image@image_binding + sampler@image_binding+1 into the shared set.
-                let img_info = [vk::DescriptorImageInfo::default()
-                    .image_view(view)
-                    .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)];
-                let smp_info = [vk::DescriptorImageInfo::default().sampler(sampler)];
-                let writes = [
-                    vk::WriteDescriptorSet::default()
-                        .dst_set(set)
-                        .dst_binding(image_binding)
-                        .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
-                        .image_info(&img_info),
-                    vk::WriteDescriptorSet::default()
-                        .dst_set(set)
-                        .dst_binding(image_binding + 1)
-                        .descriptor_type(vk::DescriptorType::SAMPLER)
-                        .image_info(&smp_info),
-                ];
-                dev.update_descriptor_sets(&writes, &[]);
+                // Write into the slot the shaders declared — one COMBINED_IMAGE_SAMPLER (zink) or the
+                // SAMPLED_IMAGE + SAMPLER pair — sharing the resident cache's write path.
+                self.write_texture_descriptor(slot, view, sampler);
                 Ok(TextureGpu { staging, staging_mem, image, image_mem, view, sampler, width: w, height: h })
             }
         };
@@ -4872,19 +5163,27 @@ impl HostGpu {
         })
     }
 
-    /// Phase-2c: build descriptor set 0 for one submit from the present resources — a UBO and/or a
-    /// texture, composed into a SINGLE `VkDescriptorSet` at their declared bindings (what lets a real
-    /// app use per-frame uniforms AND a texture at once). Creates a pool sized for the present types,
-    /// allocates one set from `set_layout` (built for the matching [`DescriptorSig`]), uploads+writes
-    /// the UBO (host-visible|coherent `UNIFORM_BUFFER` at `uniform.binding`) and/or the texture
-    /// (image@`image_binding`, sampler@`image_binding + 1`). Frees partials on any error.
+    /// Phase-2c: build this submit's descriptor sets from the forwarded resources, each written at the
+    /// `(set, binding)` its own shader declared (`sig`), and each set allocated from the matching entry
+    /// of `set_layouts` (built by [`Self::desc_set_layouts`] from the same signature).
+    ///
+    /// The routing is the fix for the black desktop. A forwarded UBO/SSBO goes to the unique reflected
+    /// resource of that type at its binding; a forwarded texture goes to the reflected sampler slot at
+    /// the SAME INDEX. **Both sides sort by `(set, binding)`**: the guest emits its textures in
+    /// ascending `(set, binding)` order and the host consumes the reflected sampler slots in that same
+    /// order, which is the entire contract — the wire carries no set index at all. Consequently
+    /// [`Geometry::tex_binding`] is IGNORED whenever reflection succeeded; the old `base + 2i`
+    /// assumption is exactly what broke zink, whose combined samplers are consecutive by 1
+    /// (128, 129, 130). A resource with no reflected home is reported and dropped, never guessed at.
+    ///
+    /// Frees partials on any error.
     fn build_frame_descriptors(
         &self,
         uniforms: &[UniformBlock],
         storage: Option<&StorageBlock>,
         textures: &[Texture],
-        tex_base: u32,
-        set_layout: vk::DescriptorSetLayout,
+        sig: &DescriptorSig,
+        set_layouts: &[vk::DescriptorSetLayout],
     ) -> R<FrameDescriptors> {
         let dev = &self.device;
         // Reject a degenerate/oversized UBO before allocating anything (mirrors the device decode cap).
@@ -4902,6 +5201,11 @@ impl HostGpu {
         if textures.len() > MAX_TEXTURES {
             return Err(format!("too many textures ({} > {MAX_TEXTURES})", textures.len()).into());
         }
+        // A signature with no sets can't produce anything to bind; the caller only ever gets one from
+        // `desc_sig_of`, which never returns an empty signature — so this is defense-in-depth.
+        if set_layouts.is_empty() || sig.res.is_empty() {
+            return Err("descriptor signature declares no sets".into());
+        }
         let mut pool = vk::DescriptorPool::null();
         // Track every UBO buffer/memory in Vecs (ABI 0.14 multi-UBO) so the outer error path frees them
         // all; on success FrameDescriptors owns the equivalent UniformGpu Vec (handles are Copy, so the
@@ -4912,47 +5216,82 @@ impl HostGpu {
         let mut ssbo_mem = vk::DeviceMemory::null();
         let mut build = || -> R<FrameDescriptors> {
             unsafe {
-                let mut sizes: Vec<vk::DescriptorPoolSize> = Vec::new();
-                if !uniforms.is_empty() {
-                    sizes.push(
-                        vk::DescriptorPoolSize::default()
-                            .ty(vk::DescriptorType::UNIFORM_BUFFER)
-                            .descriptor_count(uniforms.len() as u32),
-                    );
+                // Pool sizes come from the REFLECTED types, not from what this draw happens to
+                // forward: the layouts we allocate from declare everything the shaders declare
+                // (a COMBINED_IMAGE_SAMPLER for zink, an image + a sampler for the split shape),
+                // and `vkAllocateDescriptorSets` fails OUT_OF_POOL_MEMORY if the pool lacks a size
+                // for a declared type — even one nothing is ever written into.
+                let mut tally: Vec<(vk::DescriptorType, u32)> = Vec::new();
+                for r in &sig.res {
+                    match tally.iter().position(|(t, _)| *t == r.ty) {
+                        Some(i) => tally[i].1 = tally[i].1.saturating_add(r.count),
+                        None => tally.push((r.ty, r.count)),
+                    }
                 }
-                if storage.is_some() {
-                    sizes.push(
-                        vk::DescriptorPoolSize::default()
-                            .ty(vk::DescriptorType::STORAGE_BUFFER)
-                            .descriptor_count(1),
-                    );
-                }
-                if !textures.is_empty() {
-                    sizes.push(
-                        vk::DescriptorPoolSize::default()
-                            .ty(vk::DescriptorType::SAMPLED_IMAGE)
-                            .descriptor_count(textures.len() as u32),
-                    );
-                    sizes.push(
-                        vk::DescriptorPoolSize::default()
-                            .ty(vk::DescriptorType::SAMPLER)
-                            .descriptor_count(textures.len() as u32),
-                    );
-                }
+                let sizes: Vec<vk::DescriptorPoolSize> = tally
+                    .iter()
+                    .map(|&(ty, n)| {
+                        vk::DescriptorPoolSize::default().ty(ty).descriptor_count(n.max(1))
+                    })
+                    .collect();
                 pool = dev.create_descriptor_pool(
-                    &vk::DescriptorPoolCreateInfo::default().max_sets(1).pool_sizes(&sizes),
+                    &vk::DescriptorPoolCreateInfo::default()
+                        .max_sets(set_layouts.len() as u32)
+                        .pool_sizes(&sizes),
                     None,
                 )?;
-                let layouts = [set_layout];
-                let set = dev.allocate_descriptor_sets(
-                    &vk::DescriptorSetAllocateInfo::default().descriptor_pool(pool).set_layouts(&layouts),
-                )?[0];
+                // ONE allocate for every set the layout declares — gap indices included, since they
+                // come from the shared EMPTY layout — so the record path binds the whole run in a
+                // single `cmd_bind_descriptor_sets` at first_set 0.
+                let sets = dev.allocate_descriptor_sets(
+                    &vk::DescriptorSetAllocateInfo::default()
+                        .descriptor_pool(pool)
+                        .set_layouts(set_layouts),
+                )?;
+                // Route a forwarded BUFFER resource to the set the shaders declared it in. The legacy
+                // synthesis declares every forwarded resource at (set 0, its own binding), so on an
+                // unreflected signature this always resolves to set 0 — exactly the previous
+                // behaviour. A miss can therefore only mean a REFLECTED signature whose shaders don't
+                // declare this binding at all, and then there is no set-0 fallback worth taking: the
+                // layout has no such binding and Vulkan rejects a write to one. Drop it and say so.
+                // (`sets` is a parameter, not a capture, so this closure never borrows it past its
+                // own call.)
+                let route = |sets: &[vk::DescriptorSet],
+                             ty: vk::DescriptorType,
+                             binding: u32,
+                             what: &str|
+                 -> Option<vk::DescriptorSet> {
+                    let Some(set_ix) = sig.buffer_set(ty, binding) else {
+                        if desc_report_due() {
+                            log::error!(
+                                "[DESC] UNMATCHED {what} binding={binding}: no {ty:?} declared in any set — dropped"
+                            );
+                        }
+                        return None;
+                    };
+                    match sets.get(set_ix as usize) {
+                        Some(&d) => Some(d),
+                        None => {
+                            if desc_report_due() {
+                                log::error!(
+                                    "[DESC] UNMATCHED {what} binding={binding}: set {set_ix} is outside the {} allocated sets — dropped",
+                                    sets.len()
+                                );
+                            }
+                            None
+                        }
+                    }
+                };
 
                 // UBOs first: one host-visible|coherent UNIFORM_BUFFER per binding (ABI 0.14 multi-UBO —
                 // zink's fixed-function VS reads an MVP@0 while the FS reads a colour@4). Each is tracked
                 // in ubo_bufs/ubo_mems the instant it is created (before the next fallible call) so the
                 // outer error path frees a partial. Nothing after this can fail before the texture, which
                 // self-cleans on error.
+                // Which declared buffer bindings actually received a write — the seal below fills
+                // in every declared one that did NOT (same undefined-descriptor hazard as the
+                // samplers, just read as numbers instead of texels).
+                let mut written_bufs: Vec<(vk::DescriptorType, u32)> = Vec::new();
                 let mut ubos: Vec<UniformGpu> = Vec::with_capacity(uniforms.len());
                 for u in uniforms {
                     let buf = dev.create_buffer(
@@ -4978,17 +5317,21 @@ impl HostGpu {
                     let ptr = dev.map_memory(mem, 0, u.bytes.len() as u64, vk::MemoryMapFlags::empty())?;
                     std::ptr::copy_nonoverlapping(u.bytes.as_ptr(), ptr as *mut u8, u.bytes.len());
                     dev.unmap_memory(mem);
-                    let binfo = [vk::DescriptorBufferInfo::default()
-                        .buffer(buf)
-                        .offset(0)
-                        .range(u.bytes.len() as u64)];
-                    let writes = [vk::WriteDescriptorSet::default()
-                        .dst_set(set)
-                        .dst_binding(u.binding)
-                        .descriptor_type(vk::DescriptorType::UNIFORM_BUFFER)
-                        .buffer_info(&binfo)];
-                    dev.update_descriptor_sets(&writes, &[]);
+                    // Owned from here on, so skipping the write below can never leak the buffer.
                     ubos.push(UniformGpu { buffer: buf, mem });
+                    if let Some(dst) = route(&sets, vk::DescriptorType::UNIFORM_BUFFER, u.binding, "ubo") {
+                        let binfo = [vk::DescriptorBufferInfo::default()
+                            .buffer(buf)
+                            .offset(0)
+                            .range(u.bytes.len() as u64)];
+                        let writes = [vk::WriteDescriptorSet::default()
+                            .dst_set(dst)
+                            .dst_binding(u.binding)
+                            .descriptor_type(vk::DescriptorType::UNIFORM_BUFFER)
+                            .buffer_info(&binfo)];
+                        dev.update_descriptor_sets(&writes, &[]);
+                        written_bufs.push((vk::DescriptorType::UNIFORM_BUFFER, u.binding));
+                    }
                 }
 
                 // SSBO next — identical to the UBO block but STORAGE_BUFFER, read-only, bound at offset 0
@@ -5015,27 +5358,160 @@ impl HostGpu {
                     let ptr = dev.map_memory(ssbo_mem, 0, s.bytes.len() as u64, vk::MemoryMapFlags::empty())?;
                     std::ptr::copy_nonoverlapping(s.bytes.as_ptr(), ptr as *mut u8, s.bytes.len());
                     dev.unmap_memory(ssbo_mem);
-                    let binfo = [vk::DescriptorBufferInfo::default()
-                        .buffer(ssbo_buf)
-                        .offset(0)
-                        .range(s.bytes.len() as u64)];
-                    let writes = [vk::WriteDescriptorSet::default()
-                        .dst_set(set)
-                        .dst_binding(s.binding)
-                        .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
-                        .buffer_info(&binfo)];
-                    dev.update_descriptor_sets(&writes, &[]);
+                    // Same routing as the UBO: the set the shaders declared this binding in.
+                    if let Some(dst) = route(&sets, vk::DescriptorType::STORAGE_BUFFER, s.binding, "ssbo") {
+                        let binfo = [vk::DescriptorBufferInfo::default()
+                            .buffer(ssbo_buf)
+                            .offset(0)
+                            .range(s.bytes.len() as u64)];
+                        let writes = [vk::WriteDescriptorSet::default()
+                            .dst_set(dst)
+                            .dst_binding(s.binding)
+                            .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                            .buffer_info(&binfo)];
+                        dev.update_descriptor_sets(&writes, &[]);
+                        written_bufs.push((vk::DescriptorType::STORAGE_BUFFER, s.binding));
+                    }
                     Some(StorageGpu { buffer: ssbo_buf, mem: ssbo_mem })
                 } else {
                     None
                 };
 
-                // Textures last. Fix F (default): each texture is fetched from the resident cache
-                // (uploaded once, then reused) and only its `(view, sampler)` written into this set —
-                // the image is already `SHADER_READ_ONLY_OPTIMAL`, so `FrameDescriptors.tex` stays
-                // empty and `record_forwarded_frame` records no per-frame copy/transition. A resident
-                // upload that fails self-cleans; ones that already succeeded stay cache-owned (not
-                // leaked), and the outer `map_err` frees the pool/UBO/SSBO built above.
+                // Seal every DECLARED buffer binding the wire did not carry with a zeroed 256-byte
+                // buffer. Same rule as the sampler padding above: a descriptor the shaders declare
+                // and read but nothing writes is undefined, and the recycled pool memory makes that
+                // "undefined" the previous draw's buffer — a wrong MVP or a wrong colour block that
+                // varies frame to frame. Zeros are the deterministic, debuggable default.
+                for r in sig.res.clone() {
+                    if !matches!(
+                        r.ty,
+                        vk::DescriptorType::UNIFORM_BUFFER | vk::DescriptorType::STORAGE_BUFFER
+                    ) || written_bufs.contains(&(r.ty, r.binding))
+                    {
+                        continue;
+                    }
+                    let Some(&dst) = sets.get(r.set as usize) else { continue };
+                    let usage = if r.ty == vk::DescriptorType::UNIFORM_BUFFER {
+                        vk::BufferUsageFlags::UNIFORM_BUFFER
+                    } else {
+                        vk::BufferUsageFlags::STORAGE_BUFFER
+                    };
+                    const SEAL_BYTES: u64 = 256;
+                    let buf = dev.create_buffer(
+                        &vk::BufferCreateInfo::default()
+                            .size(SEAL_BYTES)
+                            .usage(usage)
+                            .sharing_mode(vk::SharingMode::EXCLUSIVE),
+                        None,
+                    )?;
+                    ubo_bufs.push(buf);
+                    let req = dev.get_buffer_memory_requirements(buf);
+                    let mem = dev.allocate_memory(
+                        &vk::MemoryAllocateInfo::default().allocation_size(req.size).memory_type_index(
+                            self.find_mem(
+                                req.memory_type_bits,
+                                vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
+                            )?,
+                        ),
+                        None,
+                    )?;
+                    ubo_mems.push(mem);
+                    dev.bind_buffer_memory(buf, mem, 0)?;
+                    let ptr = dev.map_memory(mem, 0, SEAL_BYTES, vk::MemoryMapFlags::empty())?;
+                    std::ptr::write_bytes(ptr as *mut u8, 0, SEAL_BYTES as usize);
+                    dev.unmap_memory(mem);
+                    // Owned by `ubos` so the frame's teardown frees it exactly once.
+                    ubos.push(UniformGpu { buffer: buf, mem });
+                    let binfo = [vk::DescriptorBufferInfo::default()
+                        .buffer(buf)
+                        .offset(0)
+                        .range(SEAL_BYTES)];
+                    let writes = [vk::WriteDescriptorSet::default()
+                        .dst_set(dst)
+                        .dst_binding(r.binding)
+                        .descriptor_type(r.ty)
+                        .buffer_info(&binfo)];
+                    dev.update_descriptor_sets(&writes, &[]);
+                    written_bufs.push((r.ty, r.binding));
+                }
+
+                // Textures: forwarded texture `i` goes to reflected sampler slot `i`. BOTH SIDES SORT
+                // BY (set, binding) — the guest emits its textures in ascending (set, binding) order,
+                // `sampler_slots()` returns the declarations in that same order, and index `i` is the
+                // only thing that ties them together, because the wire carries no set index. This is
+                // what replaces `tex_binding + 2i`: zink's combined samplers are consecutive by ONE.
+                let slots = sig.sampler_slots();
+                // *** NEVER BIND A SET WITH A DECLARED-BUT-UNWRITTEN SAMPLER. ***
+                // The layouts allocated above declare everything the SHADERS declare; the loop below
+                // writes only what the WIRE carried. A slot past `textures.len()` was therefore left
+                // untouched, and Vulkan leaves an unwritten descriptor a shader statically uses
+                // UNDEFINED. The pool is created and destroyed per frame, so the driver hands back
+                // recycled descriptor memory: the "undefined" content is literally the PREVIOUS
+                // draw's image view. That is the whole item-6 tail — a full-screen background quad
+                // sampling the dock's 70x1051 FBO stretched over 1920x1080, the clock's glyph slot
+                // reading coloured noise in one session and a solid black block in the next, all
+                // from one build. Pad the list so EVERY declared slot gets a real, deterministic
+                // write; an opaque-white 1x1 is the same benign default the guest ICD and
+                // `resolve_resid_textures` already substitute, and the resident cache uploads it
+                // exactly once for the whole session.
+                static WHITE_1X1: [u8; 4] = [255, 255, 255, 255];
+                let want = slots.len().min(MAX_TEXTURES);
+                let padded: Vec<Texture<'_>> = if textures.len() < want {
+                    if desc_report_due() {
+                        log::error!(
+                            "[DESC] SHORT texture list: {} forwarded vs {} declared sampler slot(s) \
+                             — padding with 1x1 white (an unwritten slot would sample the previous \
+                             draw's texture)",
+                            textures.len(),
+                            slots.len()
+                        );
+                    }
+                    let mut v = textures.to_vec();
+                    v.resize(
+                        want,
+                        Texture {
+                            width: 1,
+                            height: 1,
+                            rgba: &WHITE_1X1,
+                            format: vk::Format::R8G8B8A8_UNORM,
+                            sampler: SamplerCfg::default(),
+                        },
+                    );
+                    v
+                } else {
+                    Vec::new()
+                };
+                let textures: &[Texture<'_>] = if padded.is_empty() { textures } else { &padded };
+                let tex_slots: Vec<Option<TexSlot>> = (0..textures.len())
+                    .map(|i| -> Option<TexSlot> {
+                        let r = slots.get(i)?;
+                        let set = *sets.get(r.set as usize)?;
+                        let combined = r.ty == vk::DescriptorType::COMBINED_IMAGE_SAMPLER;
+                        // The split shape writes SAMPLED_IMAGE@b + SAMPLER@b+1; only take it when the
+                        // shaders really declare that sampler, since writing an undeclared binding is
+                        // a Vulkan error rather than a graceful degradation.
+                        if !combined && !sig.declares_sampler(r.set, r.binding.saturating_add(1)) {
+                            return None;
+                        }
+                        Some(TexSlot { set, binding: r.binding, combined })
+                    })
+                    .collect();
+                if tex_slots.iter().any(|s| s.is_none()) && desc_report_due() {
+                    let unmatched: Vec<usize> =
+                        tex_slots.iter().enumerate().filter(|(_, s)| s.is_none()).map(|(i, _)| i).collect();
+                    log::error!(
+                        "[DESC] UNMATCHED texture(s) {unmatched:?} of {}: the shaders declare {} bindable sampler slot(s) — dropped",
+                        textures.len(),
+                        slots.len()
+                    );
+                }
+
+                // Fix F (default): each texture is fetched from the resident cache (uploaded once,
+                // then reused) and only its `(view, sampler)` written into its set — the image is
+                // already `SHADER_READ_ONLY_OPTIMAL`, so `FrameDescriptors.tex` stays empty and
+                // `record_forwarded_frame` records no per-frame copy/transition. A resident upload
+                // that fails self-cleans; ones that already succeeded stay cache-owned (not leaked),
+                // and the outer `map_err` frees the pool/UBO/SSBO built above.
                 //
                 // Cache OFF (`INFINIGPU_RESOURCE_CACHE=0`): the legacy per-frame path —
                 // `upload_texture_into` builds a `TextureGpu` (staging + image + view + sampler) whose
@@ -5045,12 +5521,14 @@ impl HostGpu {
                 if self.resource_cache_enabled {
                     // Resolve all of the frame's textures at once — hits are written straight from the
                     // cache; every miss rides ONE shared upload submit (no per-texture round-trip).
-                    self.resolve_frame_textures(textures, set, tex_base)?;
+                    self.resolve_frame_textures(textures, &tex_slots)?;
                 } else {
                     tgpu.reserve(textures.len());
-                    for (i, t) in textures.iter().enumerate() {
-                        let binding = tex_base + 2 * i as u32;
-                        match self.upload_texture_into(t, set, binding) {
+                    for (t, slot) in textures.iter().zip(tex_slots.iter()) {
+                        let Some(slot) = *slot else {
+                            continue; // no reflected home (already reported) — don't upload it either
+                        };
+                        match self.upload_texture_into(t, slot) {
                             Ok(g) => tgpu.push(g),
                             Err(e) => {
                                 for g in &tgpu {
@@ -5062,7 +5540,7 @@ impl HostGpu {
                     }
                 }
 
-                Ok(FrameDescriptors { pool, set, ubos, ssbo, tex: tgpu })
+                Ok(FrameDescriptors { pool, sets, ubos, ssbo, tex: tgpu })
             }
         };
         build().map_err(|e| {
@@ -5093,6 +5571,11 @@ impl HostGpu {
     /// binds the mesh's vertex/index buffers and replays [`Geometry::draws`] (multi-draw, per-draw
     /// viewport); otherwise issues the single bufferless `draw(vertex_count)`. Resets the pool first;
     /// one submit thread per process ⇒ no in-flight hazard on the reused command buffer.
+    ///
+    /// `preload` (item-6 gate 6) marks this as a LOAD segment: the color image is seeded from
+    /// `ss.readback` before the pass so `render_pass` (built with `load=true`) can LOAD it. The bytes
+    /// themselves are NOT copied here — the caller has already put them in the readback mapping (and
+    /// flushed it if the memory is HOST_CACHED); this records GPU work only.
     #[allow(clippy::too_many_arguments)]
     fn record_forwarded_frame(
         &self,
@@ -5103,6 +5586,7 @@ impl HostGpu {
         width: u32,
         height: u32,
         bg: [f32; 4],
+        preload: Option<&[u8]>,
         draw: &ForwardedDraw,
         geom: Option<&GeometryGpu>,
         descs: Option<&FrameDescriptors>,
@@ -5170,8 +5654,73 @@ impl HostGpu {
                     &[to_read],
                 );
             }
+            // Item-6 gate 6: seed the color image with the render target's CURRENT contents so the
+            // pass can LOAD them and this segment's draws land on top. The pixels are already in
+            // `ss.readback`'s persistent mapping (staged + flushed by the caller), so this is a plain
+            // buffer→image copy, tightly packed (row length / image height 0 ⇒ they track the extent).
+            if preload.is_some() {
+                let to_dst = vk::ImageMemoryBarrier::default()
+                    .old_layout(vk::ImageLayout::UNDEFINED)
+                    .new_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
+                    .src_access_mask(vk::AccessFlags::empty())
+                    .dst_access_mask(vk::AccessFlags::TRANSFER_WRITE)
+                    .image(ss.image)
+                    .subresource_range(color_range());
+                dev.cmd_pipeline_barrier(
+                    ss.cmd,
+                    vk::PipelineStageFlags::TOP_OF_PIPE,
+                    vk::PipelineStageFlags::TRANSFER,
+                    vk::DependencyFlags::empty(),
+                    &[],
+                    &[],
+                    &[to_dst],
+                );
+                let seed = vk::BufferImageCopy::default()
+                    .buffer_offset(0)
+                    .buffer_row_length(0)
+                    .buffer_image_height(0)
+                    .image_subresource(
+                        vk::ImageSubresourceLayers::default()
+                            .aspect_mask(vk::ImageAspectFlags::COLOR)
+                            .mip_level(0)
+                            .base_array_layer(0)
+                            .layer_count(1),
+                    )
+                    .image_extent(vk::Extent3D { width, height, depth: 1 });
+                dev.cmd_copy_buffer_to_image(
+                    ss.cmd,
+                    ss.readback,
+                    ss.image,
+                    vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                    &[seed],
+                );
+                // No second layout transition: the LOAD render pass declares initialLayout
+                // TRANSFER_DST_OPTIMAL — exactly what the copy leaves — and moves the image to
+                // COLOR_ATTACHMENT_OPTIMAL itself. Re-transitioning here (or leaving the pass at
+                // UNDEFINED) would license the driver to discard the very pixels we just seeded.
+                // What IS still needed is the memory dependency the automatic external dependency
+                // does not give us: make the copy's writes available/visible to the pass's color
+                // reads (the LOAD) and writes.
+                let seed_vis = vk::MemoryBarrier::default()
+                    .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
+                    .dst_access_mask(
+                        vk::AccessFlags::COLOR_ATTACHMENT_READ
+                            | vk::AccessFlags::COLOR_ATTACHMENT_WRITE,
+                    );
+                dev.cmd_pipeline_barrier(
+                    ss.cmd,
+                    vk::PipelineStageFlags::TRANSFER,
+                    vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT,
+                    vk::DependencyFlags::empty(),
+                    &[seed_vis],
+                    &[],
+                    &[],
+                );
+            }
             // Clear values are indexed by attachment: color at 0, and (Phase-2d) depth at 1 cleared
             // to the far plane (1.0) so LESS/LESS_OR_EQUAL admits the first fragment at every pixel.
+            // Under LOAD the color entry is ignored (there is no color clear), but the array must
+            // still be long enough for the depth attachment at index 1 — so its shape is unchanged.
             let color_clear = vk::ClearValue { color: vk::ClearColorValue { float32: bg } };
             let depth_clear = vk::ClearValue {
                 depth_stencil: vk::ClearDepthStencilValue { depth: 1.0, stencil: 0 },
@@ -5192,16 +5741,21 @@ impl HostGpu {
                 vk::SubpassContents::INLINE,
             );
             dev.cmd_bind_pipeline(ss.cmd, vk::PipelineBindPoint::GRAPHICS, pipeline);
-            // Phase-2c: bind descriptor set 0 (UBO and/or texture, composed) so the shaders read them.
+            // Phase-2c: bind EVERY descriptor set the layout declares, as one contiguous run from
+            // first_set 0. Not just one: zink binds its push set (set 0, the MVP UBO) AND its sampler
+            // set (set 2) as distinct sets, so binding a single set leaves the other unbound — the
+            // shader then samples nothing and the pass comes out black.
             if let Some(d) = descs {
-                dev.cmd_bind_descriptor_sets(
-                    ss.cmd,
-                    vk::PipelineBindPoint::GRAPHICS,
-                    layout,
-                    0,
-                    &[d.set],
-                    &[],
-                );
+                if !d.sets.is_empty() {
+                    dev.cmd_bind_descriptor_sets(
+                        ss.cmd,
+                        vk::PipelineBindPoint::GRAPHICS,
+                        layout,
+                        0,
+                        &d.sets,
+                        &[],
+                    );
+                }
             }
             // Phase-2c: push the transform block (if any) before the draws. The layout's push-const
             // range (built in build_pipeline) matches these bytes at offset 0, VERTEX|FRAGMENT.
@@ -5415,7 +5969,11 @@ impl HostGpu {
         let key = (guest_ptr as usize, size);
 
         let mut throwaway = RenderScratch::new(&self.device);
-        let (render_pass, pipeline, layout) = self.pipeline_for(&mut throwaway, draw, FORMAT)?;
+        // Bufferless (geometry rejected above) ⇒ no forwarded resources ⇒ no descriptor signature.
+        // Never a LOAD segment either: this DMAs straight into guest RAM, so there is no host image
+        // to seed — the device routes LOAD-op cmdlists to the one-copy present path instead.
+        let (render_pass, pipeline, layout) =
+            self.pipeline_for(&mut throwaway, draw, FORMAT, None, false)?;
 
         // Import (cached) — do it first so a failure returns before we touch the render scratch.
         let dst = {
@@ -5433,7 +5991,7 @@ impl HostGpu {
         }; // the ImportedGuest stays in the map (alive) after the guard drops — `dst` is a handle
 
         // Zero-copy is the bufferless path (rejected geometry above), so never depth (key: false).
-        let sk = (width, height, false);
+        let sk = (width, height, false, FORMAT.as_raw());
         let mut cache = self.scratch_cache.lock().unwrap_or_else(|e| e.into_inner());
         if !cache.contains_key(&sk) {
             if cache.len() >= MAX_CACHED_SCRATCH {
@@ -5441,12 +5999,14 @@ impl HostGpu {
                     ss.destroy(&self.device);
                 }
             }
-            let ss = self.build_sized_scratch(width, height, render_pass, false)?;
+            let ss = self.build_sized_scratch(width, height, render_pass, false, FORMAT)?;
             cache.insert(sk, ss);
         }
         let ss = cache.get(&sk).expect("just inserted above");
 
-        self.record_forwarded_frame(ss, render_pass, pipeline, layout, width, height, bg, draw, None, None, dst)?;
+        self.record_forwarded_frame(
+            ss, render_pass, pipeline, layout, width, height, bg, None, draw, None, None, dst,
+        )?;
         self.device.reset_fences(&[ss.fence])?;
         let cmds = [ss.cmd];
         let submit = [vk::SubmitInfo::default().command_buffers(&cmds)];
@@ -5477,8 +6037,11 @@ impl HostGpu {
         height: u32,
         render_pass: vk::RenderPass,
         with_depth: bool,
+        format: vk::Format,
     ) -> R<SizedScratch> {
-        const FORMAT: vk::Format = vk::Format::R8G8B8A8_UNORM;
+        // The colour attachment is built in the GUEST's own 4-byte channel order (RGBA8 or BGRA8), so
+        // the readback bytes drop into the guest scanout as-is. Rendering a BGRA8 target as RGBA8
+        // would swap R and B on every pixel — Ubuntu orange (#e95420) came out blue (#2054e9).
         let dev = &self.device;
         let size = width as u64 * height as u64 * 4;
         let mut sc = RenderScratch::new(dev);
@@ -5487,13 +6050,20 @@ impl HostGpu {
             dev.create_image(
                 &vk::ImageCreateInfo::default()
                     .image_type(vk::ImageType::TYPE_2D)
-                    .format(FORMAT)
+                    .format(format)
                     .extent(vk::Extent3D { width, height, depth: 1 })
                     .mip_levels(1)
                     .array_layers(1)
                     .samples(vk::SampleCountFlags::TYPE_1)
                     .tiling(vk::ImageTiling::OPTIMAL)
-                    .usage(vk::ImageUsageFlags::COLOR_ATTACHMENT | vk::ImageUsageFlags::TRANSFER_SRC)
+                    // TRANSFER_DST (item-6 gate 6) so a LOAD segment can seed this image with the
+                    // render target's current contents before the pass — a real LOAD_OP_LOAD needs
+                    // the pixels physically in the image, not blended in afterwards on the CPU.
+                    .usage(
+                        vk::ImageUsageFlags::COLOR_ATTACHMENT
+                            | vk::ImageUsageFlags::TRANSFER_SRC
+                            | vk::ImageUsageFlags::TRANSFER_DST,
+                    )
                     .initial_layout(vk::ImageLayout::UNDEFINED),
                 None,
             )?
@@ -5517,7 +6087,7 @@ impl HostGpu {
                 &vk::ImageViewCreateInfo::default()
                     .image(image)
                     .view_type(vk::ImageViewType::TYPE_2D)
-                    .format(FORMAT)
+                    .format(format)
                     .subresource_range(color_range()),
                 None,
             )?
@@ -5591,7 +6161,11 @@ impl HostGpu {
             dev.create_buffer(
                 &vk::BufferCreateInfo::default()
                     .size(size)
-                    .usage(vk::BufferUsageFlags::TRANSFER_DST)
+                    // TRANSFER_SRC as well as TRANSFER_DST (item-6 gate 6): on a LOAD segment this
+                    // same buffer runs backwards first — the caller stages the target's current
+                    // pixels into its persistent mapping and the record path copies them into the
+                    // color image before the pass, then the pass's result is copied back into it.
+                    .usage(vk::BufferUsageFlags::TRANSFER_DST | vk::BufferUsageFlags::TRANSFER_SRC)
                     .sharing_mode(vk::SharingMode::EXCLUSIVE),
                 None,
             )?
@@ -5737,7 +6311,13 @@ impl HostGpu {
 
         // ---- render pass + graphics pipeline (Fix A: memoized across submits when caching is
         // enabled; the pipeline uses dynamic viewport+scissor so one entry serves every size) ----
-        let (render_pass, pipeline, _layout) = self.pipeline_for(&mut sc, draw, format)?;
+        // This uncached path binds no descriptor set (it is the bufferless single-draw route), but the
+        // pipeline layout is still built from the signature so it keys identically to the cached path.
+        // Always the CLEAR variant: this path has no readback buffer to seed the image from, so it
+        // never serves a LOAD segment (`render_forwarded_present` rejects a preload here).
+        let sig = desc_sig_of(draw);
+        let (render_pass, pipeline, _layout) =
+            self.pipeline_for(&mut sc, draw, format, sig.as_ref(), false)?;
 
         // ---- framebuffer (per-frame; binds this frame's view to the render pass) ----
         let views = [view];
@@ -5998,11 +6578,10 @@ impl Drop for HostGpu {
             // Fix D: free the imported guest-scanout buffers/memory before the device (freeing the
             // VkDeviceMemory does NOT unmap the guest RAM — the import doesn't own it).
             self.forget_all_guest_imports();
-            // Phase-2c: free every cached descriptor-set layout built for a DescriptorSig.
+            // Phase-2c: free every cached descriptor-set layout built for a DescriptorSig. Walks the
+            // cache's `owned` list, not its map — a map entry may alias the shared empty layout.
             let mut layouts = self.desc_set_layouts.lock().unwrap_or_else(|e| e.into_inner());
-            for (_, sl) in layouts.drain() {
-                self.device.destroy_descriptor_set_layout(sl, None);
-            }
+            layouts.clear(&self.device);
             // Fix F: free the resident texture + mesh caches and the one-off upload context (device is
             // idle after the wait above). Log the hit rate — steady state approaches 100% (each hit is
             // a per-frame image/mesh upload + alloc avoided).

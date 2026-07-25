@@ -14,6 +14,9 @@ ash = { workspace = true }
 infinigpu-abi = { path = "../infinigpu-abi" }
 # setrlimit for the per-VM jailed replay process (ADR-0003).
 libc = { workspace = true }
+# The `[DESC]` descriptor-layout diagnostics go through the same facade the device crate already
+# initializes (env_logger), so they land in the one log a headless host has to debug from.
+log = "0.4"
 
 [[bin]]
 name = "infinigpu-replay-smoke"

@@ -38,12 +38,14 @@ infinigpu_cmd_reset_state(struct infinigpu_cmd_buffer *cmd)
    cmd->has_dyn_viewport = false;
    cmd->dyn_set_mask = 0; /* EDS1 dynamic-state values are per-recording; drop them on reset */
    cmd->push_const_len = 0;
-   cmd->bound_desc_set = NULL;
+   memset(cmd->bound_desc_sets, 0, sizeof(cmd->bound_desc_sets));
+   memset(&cmd->desc_snap, 0, sizeof(cmd->desc_snap));
    cmd->upload_count = 0;
    cmd->copy_count = 0;
    cmd->image_copy_count = 0;
    cmd->pass_count = 0;
    cmd->cur_pass_draw_start = 0;
+   cmd->seg_open = false;
 }
 
 /* The viewport in effect for a draw: the last CmdSetViewport, else all-zero so the host falls back
@@ -156,28 +158,95 @@ infinigpu_CmdBeginRendering(VkCommandBuffer commandBuffer,
    }
 }
 
-VKAPI_ATTR void VKAPI_CALL
-infinigpu_CmdEndRendering(VkCommandBuffer commandBuffer)
+/* Resolve the currently bound descriptor sets into VALUES: the images/buffers they point at RIGHT NOW,
+ * in the exact order the submit-time gather (infinigpu_sync.c) forwards them. Capturing the set
+ * POINTERS is not enough — zink rewrites and recycles set objects between the record and the submit,
+ * so a segment that only holds pointers gathers whatever those sets were rebuilt into later (see
+ * struct infinigpu_desc_snapshot). Zeroed first so the whole struct — padding included — is
+ * memcmp-able by infinigpu_state_differs. */
+void
+infinigpu_capture_bindings(const struct infinigpu_cmd_buffer *cmd,
+                           struct infinigpu_desc_snapshot *snap)
 {
-   VK_FROM_HANDLE(infinigpu_cmd_buffer, cmd, commandBuffer);
+   memset(snap, 0, sizeof(*snap));
 
-   /* Snapshot THIS render pass's target + bound state so submit can forward it to its OWN attachment,
-    * independently of later passes in the same command buffer (a compositor renders several offscreen
-    * FBOs then the scanout composite — each must land on its own image). Draws stay in the shared
-    * cmd->draws[]; this pass owns [cur_pass_draw_start, draw_count). Fail-closed on overflow so a
-    * runaway pass count fails the submit rather than silently dropping renders. */
-   if (cmd->pass_count >= INFINIGPU_MAX_RENDER_PASSES) {
-      vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
-      return;
+   /* Textures: gather each set's image slots in set order (so the cap drops the same tail the gather
+    * always dropped), then insertion-sort by (set, binding) — N <= 8. ORDERING IS THE CONTRACT: the
+    * wire carries no per-texture (set, binding), so the host maps forwarded texture i onto the i-th
+    * sampler its SPIR-V reflection finds in that same order. A slot with no view, or a view with no
+    * image, is legal (a set zink is half-way through rebuilding) and is KEPT with a NULL image — it
+    * forwards a placeholder at ITS index rather than shifting every later texture onto the wrong
+    * sampler. */
+   uint32_t n = 0;
+   for (uint32_t s = 0; s < INFINIGPU_MAX_BOUND_SETS && n < INFINIGPU_MAX_SET_TEXTURES; s++) {
+      const struct infinigpu_descriptor_set *ds = cmd->bound_desc_sets[s];
+      if (!ds)
+         continue;
+      for (uint32_t i = 0; i < ds->texture_count && n < INFINIGPU_MAX_SET_TEXTURES; i++) {
+         const struct infinigpu_desc_texture *t = &ds->textures[i];
+         snap->textures[n].image = t->image ? t->image->image : NULL;
+         snap->textures[n].sampler = t->sampler;
+         snap->textures[n].set = s;
+         snap->textures[n].binding = t->binding;
+         n++;
+      }
    }
-   struct infinigpu_render_pass *p = &cmd->passes[cmd->pass_count++];
+   for (uint32_t i = 1; i < n; i++) {
+      const struct infinigpu_bound_texture key = snap->textures[i];
+      uint32_t j = i;
+      while (j > 0 && (snap->textures[j - 1].set > key.set ||
+                       (snap->textures[j - 1].set == key.set &&
+                        snap->textures[j - 1].binding > key.binding))) {
+         snap->textures[j] = snap->textures[j - 1];
+         j--;
+      }
+      snap->textures[j] = key;
+   }
+   snap->texture_count = n;
+
+   /* UBOs: flattened in (set index, slot) order, the same walk the gather did. Slots are copied
+    * field-by-field (never a struct assignment — that would carry the source's padding into a buffer
+    * we need to memcmp) and verbatim, INCLUDING an unwritten slot: submit still applies the same
+    * map/offset/range validity, so an unusable one is skipped exactly where it always was. */
+   for (uint32_t s = 0; s < INFINIGPU_MAX_BOUND_SETS && snap->ubo_count < INFINIGPU_MAX_SET_UBOS; s++) {
+      const struct infinigpu_descriptor_set *ds = cmd->bound_desc_sets[s];
+      if (!ds)
+         continue;
+      for (uint32_t i = 0; i < ds->ubo_count && snap->ubo_count < INFINIGPU_MAX_SET_UBOS; i++) {
+         struct infinigpu_desc_ubo *u = &snap->ubos[snap->ubo_count++];
+         u->buffer = ds->ubos[i].buffer;
+         u->offset = ds->ubos[i].offset;
+         u->range = ds->ubos[i].range;
+         u->binding = ds->ubos[i].binding;
+      }
+   }
+
+   /* SSBO: the wire carries exactly one, so the first bound set holding one wins (submit validates it,
+    * as it did before — a set whose SSBO turns out unusable no longer lets a later set's take its
+    * place, which is the price of resolving at record time). */
+   for (uint32_t s = 0; s < INFINIGPU_MAX_BOUND_SETS; s++) {
+      const struct infinigpu_descriptor_set *ds = cmd->bound_desc_sets[s];
+      if (!ds || !ds->ssbo_buffer)
+         continue;
+      snap->ssbo_buffer = ds->ssbo_buffer;
+      snap->ssbo_offset = ds->ssbo_offset;
+      snap->ssbo_range = ds->ssbo_range;
+      snap->ssbo_binding = ds->ssbo_binding;
+      break;
+   }
+}
+
+/* Capture the command buffer's CURRENT bound state into `p` (everything a forwarded submit needs
+ * except the draw range, which the caller owns). Used to open a draw segment — see
+ * `infinigpu_cmd_buffer::seg_state`. */
+static void
+infinigpu_capture_state(const struct infinigpu_cmd_buffer *cmd, struct infinigpu_render_pass *p)
+{
    p->color_att = cmd->color_att;
    p->render_area = cmd->render_area;
    p->clear_value = cmd->clear_value;
    p->has_clear = cmd->has_clear;
    p->bound_pipeline = cmd->bound_pipeline;
-   p->draw_start = cmd->cur_pass_draw_start;
-   p->draw_count = cmd->draw_count - cmd->cur_pass_draw_start;
    p->draw_vertex_count = cmd->draw_vertex_count;
    p->vbuf = cmd->vbuf;
    p->vbuf_offset = cmd->vbuf_offset;
@@ -198,7 +267,95 @@ infinigpu_CmdEndRendering(VkCommandBuffer commandBuffer)
    p->dyn_topology = cmd->dyn_topology;
    p->push_const_len = cmd->push_const_len;
    memcpy(p->push_const, cmd->push_const, sizeof(p->push_const));
-   p->bound_desc_set = cmd->bound_desc_set;
+   memcpy(p->bound_desc_sets, cmd->bound_desc_sets, sizeof(p->bound_desc_sets));
+   /* ...and what those sets RESOLVE to right now. Submit reads this snapshot, not the sets. */
+   infinigpu_capture_bindings(cmd, &p->desc_snap);
+}
+
+/* Does the live bound state differ from the open segment's captured state in any way that changes what
+ * a forwarded submit would render? Compares exactly the fields the submit encoder reads: the pipeline
+ * (shaders + static state), every vertex binding (buffer/offset/stride — this is what the top-bar bug
+ * hinged on), the index buffer, EVERY bound descriptor set (textures/UBOs/SSBO — rebinding just the
+ * sampler set between two draws has to split the segment), push constants and the EDS1 dynamic state.
+ * The colour attachment/render area are per-pass and deliberately NOT compared. */
+static bool
+infinigpu_state_differs(const struct infinigpu_cmd_buffer *cmd,
+                        const struct infinigpu_render_pass *p)
+{
+   if (cmd->bound_pipeline != p->bound_pipeline)
+      return true;
+   if (memcmp(cmd->bound_desc_sets, p->bound_desc_sets, sizeof(p->bound_desc_sets)) != 0)
+      return true;
+   /* Matching set POINTERS are NOT matching state: zink rewrites a set in place and rebinds the same
+    * object for the next draw, so two draws can share every pointer and still resolve to different
+    * textures. Compare what the sets resolve to NOW against what the open segment captured — this is
+    * the split that keeps a later draw's atlas out of an earlier draw's quad. Both snapshots are fully
+    * zeroed before being filled, so the memcmp over padding is well-defined. */
+   struct infinigpu_desc_snapshot live;
+   infinigpu_capture_bindings(cmd, &live);
+   if (memcmp(&live, &p->desc_snap, sizeof(live)) != 0)
+      return true;
+   if (memcmp(cmd->vbufs, p->vbufs, sizeof(p->vbufs)) != 0 ||
+       memcmp(cmd->vbuf_offsets, p->vbuf_offsets, sizeof(p->vbuf_offsets)) != 0 ||
+       memcmp(cmd->vbuf_strides, p->vbuf_strides, sizeof(p->vbuf_strides)) != 0)
+      return true;
+   if (cmd->ibuf != p->ibuf || cmd->ibuf_offset != p->ibuf_offset ||
+       cmd->index_type != p->index_type)
+      return true;
+   if (cmd->push_const_len != p->push_const_len ||
+       memcmp(cmd->push_const, p->push_const, cmd->push_const_len) != 0)
+      return true;
+   if (cmd->dyn_set_mask != p->dyn_set_mask || cmd->dyn_cull_mode != p->dyn_cull_mode ||
+       cmd->dyn_front_face != p->dyn_front_face || cmd->dyn_depth_test != p->dyn_depth_test ||
+       cmd->dyn_depth_write != p->dyn_depth_write ||
+       cmd->dyn_depth_compare != p->dyn_depth_compare || cmd->dyn_topology != p->dyn_topology)
+      return true;
+   if (cmd->has_dyn_viewport != p->has_dyn_viewport ||
+       memcmp(cmd->dyn_viewport, p->dyn_viewport, sizeof(p->dyn_viewport)) != 0)
+      return true;
+   return false;
+}
+
+/* Close the open draw segment: append its captured state + draw range to passes[]. Fail-closed on
+ * overflow so a runaway segment count fails the submit rather than silently dropping renders. */
+static void
+infinigpu_close_segment(struct infinigpu_cmd_buffer *cmd)
+{
+   if (!cmd->seg_open)
+      return;
+   cmd->seg_open = false;
+   if (cmd->pass_count >= INFINIGPU_MAX_RENDER_PASSES) {
+      vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
+      return;
+   }
+   struct infinigpu_render_pass *p = &cmd->passes[cmd->pass_count++];
+   *p = cmd->seg_state;
+   p->draw_count = cmd->draw_count - p->draw_start;
+   cmd->cur_pass_draw_start = cmd->draw_count;
+}
+
+VKAPI_ATTR void VKAPI_CALL
+infinigpu_CmdEndRendering(VkCommandBuffer commandBuffer)
+{
+   VK_FROM_HANDLE(infinigpu_cmd_buffer, cmd, commandBuffer);
+
+   /* Close this pass's last open draw segment so submit forwards it to THIS pass's attachment,
+    * independently of later passes in the same command buffer (a compositor renders several offscreen
+    * FBOs then the scanout composite — each must land on its own image). */
+   infinigpu_close_segment(cmd);
+
+   /* A pass that only clears (no draws) still has to reach the host, or an FBO that content clears and
+    * then samples keeps stale pixels. Emit a draw-less entry carrying just the clear. */
+   if (cmd->has_clear) {
+      if (cmd->pass_count >= INFINIGPU_MAX_RENDER_PASSES) {
+         vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
+         return;
+      }
+      struct infinigpu_render_pass *p = &cmd->passes[cmd->pass_count++];
+      infinigpu_capture_state(cmd, p);
+      p->draw_start = cmd->draw_count;
+      p->draw_count = 0;
+   }
 
    /* The next pass's draws start after this pass's; the per-pass clear is consumed. */
    cmd->cur_pass_draw_start = cmd->draw_count;
@@ -217,6 +374,20 @@ infinigpu_record_draw(struct infinigpu_cmd_buffer *cmd, uint32_t count,
       vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
       return;
    }
+   /* Segment on state change (item-6 gate 6): a draw is forwarded with the state it was RECORDED
+    * under, not with whatever happened to be bound when the pass ended. If the live state no longer
+    * matches the open segment's, close that segment first — its draws all shared the captured state.
+    * The clear belongs to the FIRST segment of the pass only; later segments must preserve what the
+    * earlier ones drew (the host is told via the load-op variant at submit). */
+   if (cmd->seg_open && infinigpu_state_differs(cmd, &cmd->seg_state))
+      infinigpu_close_segment(cmd);
+   if (!cmd->seg_open) {
+      infinigpu_capture_state(cmd, &cmd->seg_state);
+      cmd->seg_state.draw_start = cmd->draw_count;
+      cmd->seg_state.draw_count = 0;
+      cmd->seg_open = true;
+      cmd->has_clear = false;   /* consumed by this segment; later ones load instead of clearing */
+   }
    struct infinigpu_draw *d = &cmd->draws[cmd->draw_count++];
    d->count = count;
    d->instance_count = instance_count;
@@ -224,9 +395,14 @@ infinigpu_record_draw(struct infinigpu_cmd_buffer *cmd, uint32_t count,
    d->vertex_offset = vertex_offset;
    d->indexed = indexed;
    infinigpu_current_viewport(cmd, d->viewport);
-   /* Kept for the bufferless fallback (no vertex buffer bound): the last non-indexed vertexCount. */
-   if (!indexed)
+   /* Kept for the bufferless fallback (no vertex buffer bound): the last non-indexed vertexCount.
+    * The segment captured its state BEFORE this draw was appended, so refresh its copy too — the
+    * bufferless path must see THIS draw's vertex count, not the previous segment's. */
+   if (!indexed) {
       cmd->draw_vertex_count = count;
+      if (cmd->seg_open)
+         cmd->seg_state.draw_vertex_count = count;
+   }
 }
 
 VKAPI_ATTR void VKAPI_CALL
@@ -438,14 +614,23 @@ infinigpu_CmdBindDescriptorSets(VkCommandBuffer commandBuffer,
    VK_FROM_HANDLE(infinigpu_cmd_buffer, cmd, commandBuffer);
    if (pipelineBindPoint != VK_PIPELINE_BIND_POINT_GRAPHICS)
       return;
-   /* Record the first bound set that carries a forwarded resource — a sampled image and/or a uniform
-    * buffer, composed in one set (Phase-2c). Later sets with a resource override earlier ones
-    * (last-bound wins, like a real driver). Single-set composition: the host binds exactly set 0. */
+   /* Record each set in ITS OWN slot, keyed by the set number it is bound at (firstSet + i) — the same
+    * shape as CmdBindVertexBuffers2's per-binding capture. This used to collapse every set into one
+    * pointer, which zink defeats: it binds the push set (set 0, the MVP uniform block) and the sampler
+    * set (set 2, its combined image samplers) in SEPARATE calls, so last-bound-wins silently threw one
+    * of them away on every textured draw. A set now owns its slot, so an EMPTY set is recorded too —
+    * it can no longer displace another set's resources, and binding an empty set must be able to UNBIND
+    * what that slot held. Sets past the advertised maxBoundDescriptorSets are dropped (fail-closed:
+    * the sum is computed in 64 bits so a bogus firstSet cannot wrap into a valid slot). */
    for (uint32_t i = 0; i < descriptorSetCount; i++) {
+      const uint64_t s = (uint64_t)firstSet + i;
+      if (s >= INFINIGPU_MAX_BOUND_SETS)
+         continue;
       struct infinigpu_descriptor_set *set =
          infinigpu_descriptor_set_from_handle(pDescriptorSets[i]);
-      if (set && (set->texture_count > 0 || set->ubo_count > 0 || set->ssbo_buffer))
-         cmd->bound_desc_set = set;
+      cmd->bound_desc_sets[s] = set;
+      IGPU_TRACE("bindsets first=%u i=%u set=%p ntex=%u nubo=%u", firstSet, i, (void *)set,
+                 set ? set->texture_count : 0u, set ? set->ubo_count : 0u);
    }
 }
 
