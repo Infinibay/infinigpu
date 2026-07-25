@@ -439,7 +439,7 @@ struct ForwardedDrawTail {
  * Trailing header for a [`vk_op::FORWARDED_CMDLIST`] draw (Phase-2b command list). Sits
  * immediately after the fixed [`VulkanWorkload`] and is followed, **in this exact order**, by:
  *   1. `attr_count` × [`VertexAttrWire`]  (12 B each, 4-aligned),
- *   2. `draw_count` × [`DrawCmdWire`]     (32 B each, 4-aligned),
+ *   2. `draw_count` × [`DrawCmdWire`]     (48 B each, 4-aligned),
  *   3. vertex-stage SPIR-V — `vertex_spirv_len` bytes (multiple of 4),
  *   4. fragment-stage SPIR-V — `fragment_spirv_len` bytes,
  *   5. vertex-buffer data — `vertex_data_len` bytes (arbitrary length),
@@ -468,7 +468,7 @@ struct ForwardedDrawTail {
  *
  * `vertex_stride == 0` means "no vertex buffer" (bufferless, like [`ForwardedDrawTail`] — the
  * shader synthesizes geometry); otherwise binding 0 has that stride and the `attr_count`
- * attributes describe it. 80 bytes, 4-byte aligned.
+ * attributes describe it. 84 bytes, 4-byte aligned (ABI 0.17 appended `color_write_mask`).
  */
 struct ForwardedCmdListTail {
   /**
@@ -590,6 +590,16 @@ struct ForwardedCmdListTail {
    * inside the texture range `[tex_binding .. tex_binding + 2*tex_count)` (when `tex_count > 0`).
    */
   uint32_t ssbo_binding;
+  /**
+   * Per-channel colour write enable for attachment 0 ([`color_write_mask`], ABI 0.17) — the
+   * pipeline's `pColorBlendState->pAttachments[0].colorWriteMask`, which the host used to hardcode
+   * to `RGBA`. `0` ⇒ RGBA (write every channel), so a pre-0.17 guest is unchanged.
+   *
+   * It could NOT ride in [`raster_flags`]: that word is fully allocated (cull 0–1, front-face 2,
+   * blend 3, blend equation 4–29, `BLEND_CUSTOM` 30, `DEPTH_CLAMP` 31), and this state is needed
+   * whether or not blending is on, so it cannot share the blend-equation bits.
+   */
+  uint32_t color_write_mask;
 };
 
 /**
@@ -615,7 +625,7 @@ struct VertexAttrWire {
  * One draw command in a [`ForwardedCmdListTail`] (follows the attribute array). Mirrors a guest
  * `vkCmdDraw`/`vkCmdDrawIndexed`. Whether it is indexed is decided list-wide by
  * `index_data_len != 0` (a single index buffer serves the list — the common "one mesh, many draws"
- * shape). 32 bytes, 4-aligned.
+ * shape). 48 bytes, 4-aligned (ABI 0.17 appended the scissor; it was 32).
  */
 struct DrawCmdWire {
   /**
@@ -650,6 +660,28 @@ struct DrawCmdWire {
    * Viewport height (pixels).
    */
   float vp_h;
+  /**
+   * Scissor x (pixels, **signed** — a guest `VkOffset2D` is `int32`). Ignored when `sc_w == 0`.
+   */
+  int32_t sc_x;
+  /**
+   * Scissor y (pixels, **signed**). Ignored when `sc_w == 0`.
+   */
+  int32_t sc_y;
+  /**
+   * Scissor width (pixels), ABI 0.17. `0` ⇒ **no scissor**: the host clips to the full render
+   * target, exactly the behaviour before this field existed — the same "zero means full frame"
+   * convention `vp_w` already uses, so a zeroed rect reproduces the old full-frame scissor.
+   *
+   * Cogl enables `GL_SCISSOR_TEST` for every non-empty clip stack and its bounding box is always
+   * correct even when the region also needs stencil (`cogl-clip-stack-gl.c`), so ignoring it let
+   * clipped GNOME Shell content bleed outside its clip rectangle (item-6).
+   */
+  uint32_t sc_w;
+  /**
+   * Scissor height (pixels). Ignored when `sc_w == 0`.
+   */
+  uint32_t sc_h;
 };
 
 /**

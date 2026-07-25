@@ -213,6 +213,18 @@ infinigpu_graphics_pipeline_init(struct infinigpu_device *dev,
          rf |= INFINIGPU_RASTER_DEPTH_CLAMP;
    }
    const VkPipelineColorBlendStateCreateInfo *cb = ci->pColorBlendState;
+   /* ABI 0.17: forward attachment 0's colorWriteMask. The host hardcoded RGBA, so a pipeline that
+    * writes NO channel still painted its geometry — and Cogl builds its clip stack exactly that way:
+    * scaffolding draws (including a full-screen quad on the merge paths) issued with
+    * glColorMask(FALSE,FALSE,FALSE,FALSE) through an untextured default pipeline that is opaque WHITE
+    * (mutter cogl-clip-stack-gl.c). That invisible scaffolding composited as solid white over the
+    * desktop (item-6). Captured unconditionally — it is independent of blendEnable, so it must sit
+    * outside the blend block below. _SET marks the low bits authoritative; a zero field still means
+    * RGBA, so nothing about an unset/older payload changes. */
+   if (cb && cb->attachmentCount > 0 && cb->pAttachments)
+      p->color_write_mask =
+         INFINIGPU_COLOR_WRITE_SET |
+         ((uint32_t)cb->pAttachments[0].colorWriteMask & INFINIGPU_COLOR_WRITE_RGBA);
    if (cb && cb->attachmentCount > 0 && cb->pAttachments &&
        cb->pAttachments[0].blendEnable) {
       rf |= INFINIGPU_RASTER_BLEND;

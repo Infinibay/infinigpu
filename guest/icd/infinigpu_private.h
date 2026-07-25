@@ -202,6 +202,11 @@ struct infinigpu_pipeline {
    /* Phase-2d-A5 static rasterization+blend state, pre-packed as a ForwardedCmdListTail.raster_flags
     * bitfield (cull mode | front-face-CW? | blend?); 0 ⇒ cull NONE / CCW / blend off (the default). */
    uint32_t raster_flags;
+   /* ABI 0.17: attachment 0's colorWriteMask, pre-packed as a ForwardedCmdListTail.color_write_mask
+    * bitfield (INFINIGPU_COLOR_WRITE_SET | R|G|B|A). 0 ⇒ RGBA — the value the host hardcoded before,
+    * so a pipeline that never set it is unchanged. It could not live in raster_flags: that word has no
+    * free bit left, and the mask matters with blending off too. */
+   uint32_t color_write_mask;
    /* Extended-dynamic-state (EDS1, core Vulkan 1.3) mask: which of the states this driver forwards the
     * pipeline declared DYNAMIC via pDynamicState (INFINIGPU_DYN_*). For each set bit the static field
     * above is IGNORED per spec and the app supplies the value with a vkCmdSet* — resolved at submit from
@@ -351,7 +356,9 @@ struct infinigpu_pending_image_copy {
    VkExtent3D extent;
 };
 
-/* One recorded draw (CmdDraw / CmdDrawIndexed) with the dynamic viewport in effect. */
+/* One recorded draw (CmdDraw / CmdDrawIndexed) with the dynamic viewport + scissor in effect. Both are
+ * PER-DRAW state (a clip rect changes between draws of one pass), so they are captured here rather than
+ * in the segment snapshot — they must never split a segment. */
 struct infinigpu_draw {
    uint32_t count;            /* vertexCount (non-indexed) or indexCount (indexed) */
    uint32_t instance_count;
@@ -359,6 +366,11 @@ struct infinigpu_draw {
    int32_t vertex_offset;    /* CmdDrawIndexed vertexOffset (0 for non-indexed) */
    bool indexed;
    float viewport[4];        /* (x,y,w,h); w == 0 ⇒ host uses the full render target */
+   /* (x,y,w,h) clip rect; w == 0 ⇒ NO scissor, host clips to the full render target — the same
+    * "zero means full frame" convention viewport[2] uses, so an unset rect is today's behaviour.
+    * Cogl enables GL_SCISSOR_TEST for every non-empty clip stack and its bounding box is correct even
+    * when the region also needs stencil, so dropping it let clipped content bleed (item-6). */
+   int32_t scissor[4];
 };
 
 /* A snapshot of ONE render pass's forward-relevant state, captured at CmdEndRendering. A command
@@ -433,6 +445,10 @@ struct infinigpu_cmd_buffer {
    uint32_t index_type;                         /* INFINIGPU_INDEX_TYPE_U16 / _U32 */
    bool has_dyn_viewport;
    float dyn_viewport[4];                       /* last CmdSetViewport viewport 0 (x,y,w,h) */
+   /* Last CmdSetScissor scissor 0 (x,y,w,h). Sampled into each recorded draw (like the viewport), NOT
+    * into the segment snapshot: it is per-draw state and must not force a segment split. */
+   bool has_dyn_scissor;
+   int32_t dyn_scissor[4];
 
    /* Extended-dynamic-state values the app set via vkCmdSet* (EDS1, core 1.3). `dyn_set_mask` is which
     * (INFINIGPU_DYN_*) have been set on this recording; the values are consulted at submit ONLY for the

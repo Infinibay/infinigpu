@@ -134,6 +134,29 @@
 #define INFINIGPU_CULL_BACK 2u
 #define INFINIGPU_CULL_FRONT_AND_BACK 3u
 
+/* Mirror of infinigpu_abi::wire::color_write_mask (ABI 0.17 — ForwardedCmdListTail.color_write_mask):
+ * the pipeline's pColorBlendState->pAttachments[0].colorWriteMask, which the host used to hardcode to
+ * RGBA. The four channel bits are VkColorComponentFlagBits values DIRECTLY (R=1,G=2,B=4,A=8), the same
+ * way the CULL field mirrors VkCullModeFlagBits.
+ *
+ * This does NOT ride in raster_flags: that word is FULL — cull 0–1, front-face 2, blend 3, blend
+ * equation 4–29, BLEND_CUSTOM 30, DEPTH_CLAMP 31 — and the mask applies whether or not blending is on,
+ * so it cannot alias the blend sub-fields.
+ *
+ * BACKWARD-SAFE ENCODING: the whole field `0` means RGBA (write every channel) — a zero-filled tail,
+ * i.e. any pre-0.17 payload, renders exactly as before. `SET` (bit 4) marks the low four bits
+ * authoritative, which is what makes colorWriteMask == 0 (write NOTHING) expressible at all — and that
+ * is the value that matters: Cogl builds its clip stack by drawing scaffolding geometry, including a
+ * full-screen (-1,-1)-(1,1) quad on the merge paths, with glColorMask(FALSE,FALSE,FALSE,FALSE) through
+ * an untextured default pipeline that is opaque WHITE (mutter cogl-clip-stack-gl.c). Ignoring the mask
+ * composited that invisible scaffolding as solid white over the desktop (item-6). */
+#define INFINIGPU_COLOR_WRITE_R 0x1u
+#define INFINIGPU_COLOR_WRITE_G 0x2u
+#define INFINIGPU_COLOR_WRITE_B 0x4u
+#define INFINIGPU_COLOR_WRITE_A 0x8u
+#define INFINIGPU_COLOR_WRITE_RGBA 0xfu
+#define INFINIGPU_COLOR_WRITE_SET 0x10u
+
 /* Extended-dynamic-state (EDS1, core Vulkan 1.3) bits — an ICD-internal concept (NOT on the wire):
  * shared by infinigpu_pipeline::dynamic_mask (which states the pipeline declared dynamic) and
  * infinigpu_cmd_buffer::dyn_set_mask (which the app actually set via vkCmdSet*). The submit resolver
@@ -191,9 +214,10 @@ size_t infinigpu_encode_forwarded(uint8_t *out, size_t cap,
  * non-indexed; `tex_count == 0` ⇒ untextured; `ubo_len == 0` ⇒ no UBO; `ssbo_len == 0` ⇒ no SSBO.
  * `raster_flags` (Phase-2d-A5) is the static
  * fixed-function state bitfield (cull/front-face/blend); 0 ⇒ the pre-0.12 default (cull NONE / CCW /
- * blend off). Returns the total byte length, or 0 if it would not fit `cap` (or the geometry is
- * degenerate). The caller wraps the result in a SUBMIT_CMD (encoding VULKAN_VENUSLIKE), the same as
- * the bufferless encoder.
+ * blend off). `color_write_mask` (ABI 0.17) is the INFINIGPU_COLOR_WRITE_* bitfield; 0 ⇒ RGBA (write
+ * every channel), the pre-0.17 default. Returns the total byte length, or 0 if it would not fit `cap`
+ * (or the geometry is degenerate). The caller wraps the result in a SUBMIT_CMD (encoding
+ * VULKAN_VENUSLIKE), the same as the bufferless encoder.
  */
 /* One uniform buffer to forward (encoder INPUT, not a wire struct): the host-mapped bytes, their
  * length, and the descriptor-set-0 binding the shader reads them at. The encoder packs `ubo_count` of
@@ -235,7 +259,8 @@ size_t infinigpu_encode_forwarded_cmdlist(
     const uint8_t *ssbo, uint32_t ssbo_len, uint32_t ssbo_binding,
     const struct DrawCmdWire *draws, uint32_t draw_count,
     const struct TextureDescWire *texs, uint32_t tex_count, uint32_t tex_binding,
-    const uint8_t *texpix, uint32_t texpix_len, uint32_t raster_flags);
+    const uint8_t *texpix, uint32_t texpix_len, uint32_t raster_flags,
+    uint32_t color_write_mask);
 
 /*
  * Resolve the forwarded raster_flags / depth_flags / topology from the bound pipeline's STATIC capture

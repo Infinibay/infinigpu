@@ -73,12 +73,12 @@ mod layout_asserts {
     // entry-name strings follow it in the payload (variable length).
     const _: () = assert!(size_of::<ForwardedDrawTail>() == 24);
     const _: () = assert!(align_of::<ForwardedDrawTail>() == 4);
-    // ForwardedCmdListTail (vk_op::FORWARDED_CMDLIST): 20×u32 = 80, 4-byte aligned (ABI 0.9 added
+    // ForwardedCmdListTail (vk_op::FORWARDED_CMDLIST): 21×u32 = 84, 4-byte aligned (ABI 0.9 added
     // push_const_len; 0.10 tex_count; 0.11 ubo_len/ubo_binding/tex_binding; 0.12 raster_flags; 0.13
     // ssbo_len/ssbo_binding; 0.14 renamed ubo_binding→ubo_count, same offset — the UBO block is now
-    // `ubo_count` self-describing [binding][len][bytes] records). Its trailing VertexAttrWire[]/
-    // DrawCmdWire[]/TextureDescWire[] arrays are 4-multiples so they stay 4-aligned.
-    const _: () = assert!(size_of::<ForwardedCmdListTail>() == 80);
+    // `ubo_count` self-describing [binding][len][bytes] records; 0.17 color_write_mask). Its trailing
+    // VertexAttrWire[]/DrawCmdWire[]/TextureDescWire[] arrays are 4-multiples so they stay 4-aligned.
+    const _: () = assert!(size_of::<ForwardedCmdListTail>() == 84);
     const _: () = assert!(align_of::<ForwardedCmdListTail>() == 4);
     const _: () = assert!(offset_of!(ForwardedCmdListTail, push_const_len) == 48);
     const _: () = assert!(offset_of!(ForwardedCmdListTail, tex_count) == 52);
@@ -88,13 +88,18 @@ mod layout_asserts {
     const _: () = assert!(offset_of!(ForwardedCmdListTail, raster_flags) == 68);
     const _: () = assert!(offset_of!(ForwardedCmdListTail, ssbo_len) == 72);
     const _: () = assert!(offset_of!(ForwardedCmdListTail, ssbo_binding) == 76);
+    const _: () = assert!(offset_of!(ForwardedCmdListTail, color_write_mask) == 80); // 0.17
     const _: () = assert!(size_of::<TextureDescWire>() == 20); // 0.16: + format
     const _: () = assert!(align_of::<TextureDescWire>() == 4);
     const _: () = assert!(offset_of!(TextureDescWire, format) == 16);
     const _: () = assert!(size_of::<VertexAttrWire>() == 12);
     const _: () = assert!(align_of::<VertexAttrWire>() == 4);
-    const _: () = assert!(size_of::<DrawCmdWire>() == 32);
+    // DrawCmdWire: 32 B through ABI 0.16, 48 B since 0.17 (the per-draw scissor rect appended after
+    // the per-draw viewport). The viewport stays at offset 16 so the prefix is unchanged.
+    const _: () = assert!(size_of::<DrawCmdWire>() == 48);
     const _: () = assert!(align_of::<DrawCmdWire>() == 4);
+    const _: () = assert!(offset_of!(DrawCmdWire, vp_x) == 16);
+    const _: () = assert!(offset_of!(DrawCmdWire, sc_x) == 32);
     const _: () = assert!(size_of::<ScanoutPresent>() == 24);
     const _: () = assert!(offset_of!(ScanoutPresent, scanout_addr) == 16);
     // ScanoutPresentDamaged is a ScanoutPresent superset (same prefix + scanout_addr@16)
@@ -157,6 +162,23 @@ mod tests {
         // A zero equation with only BLEND set (older guest / advanced op) must NOT read as custom.
         let plain = RF::pack(wire::cull_mode::NONE, false, true);
         assert!(!RF::has_custom_blend(plain), "BLEND without BLEND_CUSTOM stays the default path");
+    }
+
+    #[test]
+    fn color_write_mask_zero_means_rgba_and_masked_off_survives() {
+        use wire::color_write_mask as CW;
+        // ABI 0.17. The whole point of `SET`: an ABSENT field (a pre-0.17 guest, or any zero-filled
+        // tail) must decode to RGBA — the mask the host hardcoded — while an explicit "write nothing"
+        // must survive as 0. A bare 4-bit mask could not express both, and "write nothing" is exactly
+        // Cogl's clip-stack scaffolding, the case this field exists for (item-6).
+        assert_eq!(CW::unpack(0), CW::RGBA, "absent field ⇒ RGBA (pre-0.17 behaviour)");
+        assert_eq!(CW::unpack(CW::pack(0)), 0, "explicit mask-everything-off survives");
+        assert_eq!(CW::unpack(CW::pack(CW::RGBA)), CW::RGBA, "explicit RGBA round-trips");
+        assert_eq!(CW::unpack(CW::pack(CW::R | CW::A)), CW::R | CW::A, "partial mask round-trips");
+        // The channel bits are the VkColorComponentFlagBits values verbatim (R=1, G=2, B=4, A=8), so
+        // the guest can pack a VkColorComponentFlags straight through with no translation table.
+        assert_eq!((CW::R, CW::G, CW::B, CW::A), (1, 2, 4, 8));
+        assert_eq!(CW::SET & CW::RGBA, 0, "the SET marker is disjoint from the channel bits");
     }
 
     #[test]

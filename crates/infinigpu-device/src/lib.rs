@@ -374,6 +374,11 @@ pub struct OwnedGeometry {
     /// Phase-2d-A5 static rasterization+blend state (`ForwardedCmdListTail::raster_flags`); `0` ⇒
     /// cull NONE / front-face CCW / blend off (the pre-0.12 default).
     pub raster_flags: u32,
+    /// Per-channel colour write enable (ABI 0.17), already unpacked from
+    /// `ForwardedCmdListTail::color_write_mask` into plain `VkColorComponentFlags` bits — so a
+    /// pre-0.17 payload (field `0`, `SET` clear) arrives here as `RGBA`, the value the host used to
+    /// hardcode.
+    pub color_write_mask: u32,
 }
 
 /// Owning form of a decoded Phase-2c texture (see [`decode_forwarded_cmdlist`]).
@@ -467,6 +472,7 @@ impl OwnedForwardedDraw {
                     bytes: &s.bytes,
                 }),
                 raster_flags: g.raster_flags,
+                color_write_mask: g.color_write_mask,
             }),
         }
     }
@@ -712,6 +718,16 @@ pub fn decode_forwarded_cmdlist(payload: &[u8], max_bytes: usize) -> Option<Owne
             first: d.first,
             vertex_offset: d.vertex_offset,
             viewport: [d.vp_x, d.vp_y, d.vp_w, d.vp_h],
+            // ABI 0.17 per-draw clip rect. Width 0 (a zero-filled rect, i.e. a draw recorded with no
+            // scissor set) ⇒ no scissor at all — the host clips to the full render target, exactly the
+            // `vp_w == 0` convention. Extents are clamped to i32 so the host's Rect2D arithmetic
+            // cannot overflow; offsets stay signed (a guest VkOffset2D is int32).
+            scissor: [
+                d.sc_x,
+                d.sc_y,
+                d.sc_w.min(i32::MAX as u32) as i32,
+                d.sc_h.min(i32::MAX as u32) as i32,
+            ],
         });
     }
 
@@ -864,6 +880,10 @@ pub fn decode_forwarded_cmdlist(payload: &[u8], max_bytes: usize) -> Option<Owne
             uniforms,
             storage,
             raster_flags: tail.raster_flags,
+            // ABI 0.17: unpack once here so everything downstream sees plain VkColorComponentFlags.
+            // `SET` clear (a pre-0.17 guest, or any zero-filled tail) ⇒ RGBA — the mask the host's
+            // build_pipeline hardcoded, so an older payload renders identically.
+            color_write_mask: infinigpu_abi::wire::color_write_mask::unpack(tail.color_write_mask),
         }),
     })
 }
@@ -3973,6 +3993,8 @@ mod tests {
             raster_flags,
             ssbo_len: ssbo.len() as u32,
             ssbo_binding,
+            // ABI 0.17: 0 ⇒ RGBA (the pre-0.17 default), so these decode tests keep their old meaning.
+            color_write_mask: 0,
         };
         let mut p = Vec::new();
         p.extend_from_slice(wl.as_bytes());
@@ -4022,8 +4044,8 @@ mod tests {
         let vdata = vec![0u8; 60];
         let idata: Vec<u8> = [0u16, 1, 2].iter().flat_map(|i| i.to_le_bytes()).collect();
         let draws = [
-            DrawCmdWire { count: 3, instance_count: 1, first: 0, vertex_offset: 0, vp_x: 0.0, vp_y: 0.0, vp_w: 0.0, vp_h: 0.0 },
-            DrawCmdWire { count: 3, instance_count: 2, first: 0, vertex_offset: 1, vp_x: 8.0, vp_y: 9.0, vp_w: 10.0, vp_h: 11.0 },
+            DrawCmdWire { count: 3, instance_count: 1, first: 0, vertex_offset: 0, vp_x: 0.0, vp_y: 0.0, vp_w: 0.0, vp_h: 0.0, sc_x: 0, sc_y: 0, sc_w: 0, sc_h: 0 },
+            DrawCmdWire { count: 3, instance_count: 2, first: 0, vertex_offset: 1, vp_x: 8.0, vp_y: 9.0, vp_w: 10.0, vp_h: 11.0, sc_x: 0, sc_y: 0, sc_w: 0, sc_h: 0 },
         ];
         use infinigpu_abi::wire::{
             cull_mode, depth_compare, depth_flags, raster_flags, sampler_flags, tex_format, TextureDescWire,
@@ -4116,14 +4138,20 @@ mod tests {
         );
         assert!(decode_forwarded_cmdlist(&overlap, CAP).is_none(), "ubo/texture binding overlap rejected");
         // A texture whose data_len doesn't match width*height*4 is rejected. The single texdesc's
-        // data_len is its 3rd u32; the texdescs sit after VulkanWorkload(40) + tail(80) + attrs + draws.
-        let tex_off = 40 + 80 + attrs.len() * 12 + draws.len() * 32;
+        // data_len is its 3rd u32; the texdescs sit after VulkanWorkload + tail + attrs + draws.
+        // Derive the offsets from size_of so an ABI growth (0.16 widened TextureDescWire, 0.17 the
+        // tail + DrawCmdWire) can't leave these probing the wrong bytes and silently pass.
+        let hdr = size_of::<infinigpu_abi::wire::VulkanWorkload>()
+            + size_of::<infinigpu_abi::wire::ForwardedCmdListTail>();
+        let tex_off = hdr
+            + std::mem::size_of_val(&attrs[..])
+            + std::mem::size_of_val(&draws[..]);
         let mut bad_texlen = payload.clone();
         bad_texlen[tex_off + 8..tex_off + 12].copy_from_slice(&99u32.to_le_bytes());
         assert!(decode_forwarded_cmdlist(&bad_texlen, CAP).is_none(), "texture data_len mismatch rejected");
-        // bad vertex SPIR-V magic (first vSPIR-V word sits after the VulkanWorkload(40) + tail(80) +
-        // attrs + draws + texdesc arrays).
-        let vspv_off = 40 + 80 + attrs.len() * 12 + draws.len() * 32 + texs.len() * 16;
+        // bad vertex SPIR-V magic (the first vSPIR-V word sits after the header + attrs + draws +
+        // texdesc arrays).
+        let vspv_off = tex_off + std::mem::size_of_val(&texs[..]);
         let mut bad_magic = payload.clone();
         bad_magic[vspv_off] = bad_magic[vspv_off].wrapping_add(1);
         assert!(decode_forwarded_cmdlist(&bad_magic, CAP).is_none(), "non-SPIR-V vertex blob rejected");
@@ -4142,7 +4170,7 @@ mod tests {
         let fspirv: [u32; 2] = [MAGIC, 0x22];
         let attrs = [VertexAttrWire { location: 0, format: vk_vformat::R32G32_SFLOAT, offset: 0 }];
         let vdata = vec![0u8; 24]; // 3 verts × stride 8
-        let draws = [DrawCmdWire { count: 3, instance_count: 1, first: 0, vertex_offset: 0, vp_x: 0.0, vp_y: 0.0, vp_w: 0.0, vp_h: 0.0 }];
+        let draws = [DrawCmdWire { count: 3, instance_count: 1, first: 0, vertex_offset: 0, vp_x: 0.0, vp_y: 0.0, vp_w: 0.0, vp_h: 0.0, sc_x: 0, sc_y: 0, sc_w: 0, sc_h: 0 }];
         // Texture 0: 1×1 red. Texture 1: 2×1 green|blue. Pixels concatenated in texture order.
         let t0: [u8; 4] = [255, 0, 0, 255];
         let t1: [u8; 8] = [0, 255, 0, 255, 0, 0, 255, 255];
@@ -4230,7 +4258,7 @@ mod tests {
             VertexAttrWire { location: 0, format: vk_vformat::R32G32_SFLOAT, offset: 0 },
             VertexAttrWire { location: 1, format: vk_vformat::R32G32B32_SFLOAT, offset: 8 },
         ];
-        let draws = [DrawCmdWire { count: 3, instance_count: 1, first: 0, vertex_offset: 0, vp_x: 0.0, vp_y: 0.0, vp_w: 0.0, vp_h: 0.0 }];
+        let draws = [DrawCmdWire { count: 3, instance_count: 1, first: 0, vertex_offset: 0, vp_x: 0.0, vp_y: 0.0, vp_w: 0.0, vp_h: 0.0, sc_x: 0, sc_y: 0, sc_w: 0, sc_h: 0 }];
 
         const GUEST_BASE: u64 = 0xD000_0000;
         const SCAN_OFF: usize = 0x1000;

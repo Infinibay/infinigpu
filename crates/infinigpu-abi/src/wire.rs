@@ -543,6 +543,55 @@ pub mod raster_flags {
     }
 }
 
+/// Bit layout of [`ForwardedCmdListTail::color_write_mask`] (ABI 0.17) — the pipeline's
+/// `pColorBlendState->pAttachments[0].colorWriteMask`, which the host's `build_pipeline` used to
+/// hardcode to `RGBA`.
+///
+/// **Why it needs its own field.** [`raster_flags`] has no room: bits 0–1 cull, 2 front-face, 3 blend,
+/// 4–29 the blend equation, 30 `BLEND_CUSTOM`, 31 `DEPTH_CLAMP` — every bit is allocated, and this
+/// state applies whether blending is on or off, so it cannot alias the blend sub-fields.
+///
+/// **Why `SET` exists.** The interesting value is `colorWriteMask == 0` (write NOTHING): Cogl builds
+/// its clip stack by drawing scaffolding geometry — including a full-screen `(-1,-1)..(1,1)` quad on
+/// the merge paths — with `glColorMask(FALSE,FALSE,FALSE,FALSE)` and an untextured default pipeline
+/// that is opaque WHITE (`cogl-clip-stack-gl.c`). Ignoring the mask composited that invisible
+/// scaffolding as solid white over the desktop (item-6). So "no bits set" must be distinguishable
+/// from "field absent", which rules out a bare 4-bit mask whose zero would have to mean RGBA. `SET`
+/// says the low four bits are authoritative; a whole-word `0` (a pre-0.17 guest, or a zero-filled
+/// tail) still means RGBA — write every channel, exactly as before.
+///
+/// The channel bits are `VkColorComponentFlagBits` values DIRECTLY (R=1, G=2, B=4, A=8), the same
+/// discipline `cull` uses for `VkCullModeFlagBits`.
+pub mod color_write_mask {
+    /// Write the red channel (`VK_COLOR_COMPONENT_R_BIT`).
+    pub const R: u32 = 1 << 0;
+    /// Write the green channel (`VK_COLOR_COMPONENT_G_BIT`).
+    pub const G: u32 = 1 << 1;
+    /// Write the blue channel (`VK_COLOR_COMPONENT_B_BIT`).
+    pub const B: u32 = 1 << 2;
+    /// Write the alpha channel (`VK_COLOR_COMPONENT_A_BIT`).
+    pub const A: u32 = 1 << 3;
+    /// All four channels — the historical (and overwhelmingly common) value.
+    pub const RGBA: u32 = R | G | B | A;
+    /// The low four bits are authoritative. Clear ⇒ the field is absent/unset ⇒ [`RGBA`].
+    pub const SET: u32 = 1 << 4;
+
+    /// Pack a `VkColorComponentFlags` value into the wire field (always marks it [`SET`], so a mask
+    /// of `0` survives the round trip as "write nothing" rather than decaying to [`RGBA`]).
+    pub const fn pack(mask: u32) -> u32 {
+        SET | (mask & RGBA)
+    }
+    /// The channel mask a host should apply: the packed value when [`SET`], else [`RGBA`] (the
+    /// pre-0.17 default — an older guest, or any zero-filled field, renders identically).
+    pub const fn unpack(field: u32) -> u32 {
+        if field & SET != 0 {
+            field & RGBA
+        } else {
+            RGBA
+        }
+    }
+}
+
 /// Primitive topology on the wire ([`ForwardedDrawTail::topology`]) — our own small enum so the
 /// wire doesn't couple to any Vulkan header's numeric values; the host maps it to the real
 /// `VkPrimitiveTopology`. Phase 1 only needs the triangle list; unknown values map to it.
@@ -614,7 +663,7 @@ pub struct ForwardedDrawTail {
 /// Trailing header for a [`vk_op::FORWARDED_CMDLIST`] draw (Phase-2b command list). Sits
 /// immediately after the fixed [`VulkanWorkload`] and is followed, **in this exact order**, by:
 ///   1. `attr_count` × [`VertexAttrWire`]  (12 B each, 4-aligned),
-///   2. `draw_count` × [`DrawCmdWire`]     (32 B each, 4-aligned),
+///   2. `draw_count` × [`DrawCmdWire`]     (48 B each, 4-aligned),
 ///   3. vertex-stage SPIR-V — `vertex_spirv_len` bytes (multiple of 4),
 ///   4. fragment-stage SPIR-V — `fragment_spirv_len` bytes,
 ///   5. vertex-buffer data — `vertex_data_len` bytes (arbitrary length),
@@ -643,7 +692,7 @@ pub struct ForwardedDrawTail {
 ///
 /// `vertex_stride == 0` means "no vertex buffer" (bufferless, like [`ForwardedDrawTail`] — the
 /// shader synthesizes geometry); otherwise binding 0 has that stride and the `attr_count`
-/// attributes describe it. 80 bytes, 4-byte aligned.
+/// attributes describe it. 84 bytes, 4-byte aligned (ABI 0.17 appended `color_write_mask`).
 #[derive(Debug, Clone, Copy, FromBytes, IntoBytes, Immutable, KnownLayout)]
 #[repr(C)]
 pub struct ForwardedCmdListTail {
@@ -726,6 +775,14 @@ pub struct ForwardedCmdListTail {
     /// with the UBO and the textures, so it must not equal `ubo_binding` (when `ubo_len > 0`) nor fall
     /// inside the texture range `[tex_binding .. tex_binding + 2*tex_count)` (when `tex_count > 0`).
     pub ssbo_binding: u32,
+    /// Per-channel colour write enable for attachment 0 ([`color_write_mask`], ABI 0.17) — the
+    /// pipeline's `pColorBlendState->pAttachments[0].colorWriteMask`, which the host used to hardcode
+    /// to `RGBA`. `0` ⇒ RGBA (write every channel), so a pre-0.17 guest is unchanged.
+    ///
+    /// It could NOT ride in [`raster_flags`]: that word is fully allocated (cull 0–1, front-face 2,
+    /// blend 3, blend equation 4–29, `BLEND_CUSTOM` 30, `DEPTH_CLAMP` 31), and this state is needed
+    /// whether or not blending is on, so it cannot share the blend-equation bits.
+    pub color_write_mask: u32,
 }
 
 /// One sampled texture in a [`ForwardedCmdListTail`] (in the fixed-array region after the draws).
@@ -863,7 +920,7 @@ pub struct VertexAttrWire {
 /// One draw command in a [`ForwardedCmdListTail`] (follows the attribute array). Mirrors a guest
 /// `vkCmdDraw`/`vkCmdDrawIndexed`. Whether it is indexed is decided list-wide by
 /// `index_data_len != 0` (a single index buffer serves the list — the common "one mesh, many draws"
-/// shape). 32 bytes, 4-aligned.
+/// shape). 48 bytes, 4-aligned (ABI 0.17 appended the scissor; it was 32).
 #[derive(Debug, Clone, Copy, FromBytes, IntoBytes, Immutable, KnownLayout)]
 #[repr(C)]
 pub struct DrawCmdWire {
@@ -883,6 +940,20 @@ pub struct DrawCmdWire {
     pub vp_w: f32,
     /// Viewport height (pixels).
     pub vp_h: f32,
+    /// Scissor x (pixels, **signed** — a guest `VkOffset2D` is `int32`). Ignored when `sc_w == 0`.
+    pub sc_x: i32,
+    /// Scissor y (pixels, **signed**). Ignored when `sc_w == 0`.
+    pub sc_y: i32,
+    /// Scissor width (pixels), ABI 0.17. `0` ⇒ **no scissor**: the host clips to the full render
+    /// target, exactly the behaviour before this field existed — the same "zero means full frame"
+    /// convention `vp_w` already uses, so a zeroed rect reproduces the old full-frame scissor.
+    ///
+    /// Cogl enables `GL_SCISSOR_TEST` for every non-empty clip stack and its bounding box is always
+    /// correct even when the region also needs stencil (`cogl-clip-stack-gl.c`), so ignoring it let
+    /// clipped GNOME Shell content bleed outside its clip rectangle (item-6).
+    pub sc_w: u32,
+    /// Scissor height (pixels). Ignored when `sc_w == 0`.
+    pub sc_h: u32,
 }
 
 /// `DISPLAY_SCANOUT` payload (see [`encoding::DISPLAY_SCANOUT`]): the guest's real

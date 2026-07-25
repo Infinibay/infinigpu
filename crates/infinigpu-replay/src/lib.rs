@@ -117,7 +117,8 @@ pub struct VertexAttr {
     pub offset: u32,
 }
 
-/// One draw in a forwarded command list — a `vkCmdDraw`/`vkCmdDrawIndexed` with its own viewport.
+/// One draw in a forwarded command list — a `vkCmdDraw`/`vkCmdDrawIndexed` with its own viewport and
+/// clip rect.
 #[derive(Clone, Copy)]
 pub struct DrawCmd {
     /// `vertex_count` (non-indexed) or `index_count` (indexed, i.e. [`Geometry::index_data`] set).
@@ -130,6 +131,12 @@ pub struct DrawCmd {
     pub vertex_offset: i32,
     /// Viewport `(x, y, w, h)` in pixels; `w == 0.0` ⇒ the full render target.
     pub viewport: [f32; 4],
+    /// Scissor `(x, y, w, h)` in pixels (ABI 0.17); `w == 0` ⇒ **no scissor**, clip to the full render
+    /// target — the same convention `viewport[2] == 0` uses, so a zeroed rect is the pre-0.17
+    /// full-frame behaviour. `x`/`y` are signed (a guest `VkOffset2D`) and clamped non-negative when
+    /// applied. Per-draw, like the viewport: Cogl changes its clip between draws of one pass, and
+    /// without it clipped content bled outside its clip rectangle (item-6).
+    pub scissor: [i32; 4],
 }
 
 /// Depth-test state for a forwarded mesh (Phase-2d). Applies to the whole draw list. When present
@@ -201,6 +208,16 @@ pub struct Geometry<'a> {
     /// before this field, so a bufferless or older draw is unchanged. Baked into the pipeline (keyed
     /// in [`PipelineKey`]), so distinct states get distinct cached pipelines.
     pub raster_flags: u32,
+    /// Per-channel colour write enable for the colour attachment (ABI 0.17) — plain
+    /// `VkColorComponentFlags` bits (R=1, G=2, B=4, A=8), already unpacked from the wire's
+    /// `color_write_mask` field, so `0` here genuinely means "write NOTHING" and the pre-0.17 default
+    /// arrives as `RGBA`. Baked into the pipeline and keyed in [`PipelineKey`].
+    ///
+    /// It earns its own field because [`raster_flags`](Self::raster_flags) is out of bits and this
+    /// state is orthogonal to blending. Ignoring it is how Cogl's clip-stack scaffolding — untextured
+    /// opaque-WHITE geometry, including a full-screen quad, drawn under
+    /// `glColorMask(FALSE,FALSE,FALSE,FALSE)` — got composited as solid white over the desktop (item-6).
+    pub color_write_mask: u32,
 }
 
 /// Max sampled textures a single forwarded draw may bind into descriptor set 0 (Phase-2c multi-texture).
@@ -985,6 +1002,11 @@ struct PipelineKey {
     /// as an [`infinigpu_abi::wire::raster_flags`] bitfield. `0` ⇒ cull NONE / CCW / blend off, so the
     /// pre-A5 paths key exactly as before. Distinct states ⇒ distinct cached pipelines.
     raster_flags: u32,
+    /// Colour write mask (ABI 0.17) baked into the pipeline, as `VkColorComponentFlags` bits. `RGBA`
+    /// for every pre-0.17 / bufferless path, so their key is unchanged. It cannot ride in
+    /// `raster_flags` (that word is out of bits), so it is keyed separately — two draws that differ
+    /// only by colour mask must get distinct pipelines.
+    color_write_mask: u32,
 }
 
 /// Max distinct UBO bindings a draw's descriptor set 0 can carry (matches the guest ICD's
@@ -1198,6 +1220,45 @@ fn depth_key_of(draw: &ForwardedDraw) -> (bool, u32) {
 /// the [`PipelineKey`].
 fn raster_flags_of(draw: &ForwardedDraw) -> u32 {
     draw.geometry.as_ref().map(|g| g.raster_flags).unwrap_or(0)
+}
+
+/// Colour write mask of a draw (ABI 0.17) as `VkColorComponentFlags` bits; `RGBA` for a bufferless
+/// draw (the built-in triangle / fullscreen passes have no forwarded blend state) — the value
+/// `build_pipeline` hardcoded before this existed. Baked into the pipeline, so it is part of the
+/// [`PipelineKey`]: a mask-off pass and a mask-on pass with identical shaders must NOT share a
+/// cached pipeline.
+fn color_write_mask_of(draw: &ForwardedDraw) -> u32 {
+    draw.geometry
+        .as_ref()
+        .map(|g| g.color_write_mask)
+        .unwrap_or(infinigpu_abi::wire::color_write_mask::RGBA)
+}
+
+/// A forwarded per-draw clip rect ([`DrawCmd::scissor`], ABI 0.17) as a `VkRect2D` clamped into a
+/// `width`×`height` render target. `None` ⇒ **no scissor** (`scissor[2] == 0`, i.e. a draw recorded
+/// before any `vkCmdSetScissor`) — the caller keeps the full-frame rect, exactly the pre-0.17 path.
+///
+/// Vulkan forbids a negative offset and a rect past the framebuffer, so both are clamped — and pushing
+/// a negative origin up to 0 must SHRINK the extent by the same amount, or the clip would grow
+/// rightward instead of being cropped. A rect entirely off-screen collapses to a zero extent, which
+/// draws nothing: correct for a clip that excludes everything, and legal in Vulkan.
+fn clamp_scissor(scissor: [i32; 4], width: u32, height: u32) -> Option<vk::Rect2D> {
+    if scissor[2] <= 0 {
+        return None;
+    }
+    let axis = |o: i32, ext: i32, limit: u32| -> (u32, u32) {
+        let off = o.max(0);
+        let cropped = off.saturating_sub(o) as u32; // how far the origin was pushed inward
+        let off = (off as u32).min(limit);
+        let ext = (ext.max(0) as u32).saturating_sub(cropped).min(limit - off);
+        (off, ext)
+    };
+    let (x, w) = axis(scissor[0], scissor[2], width);
+    let (y, h) = axis(scissor[1], scissor[3], height);
+    Some(vk::Rect2D {
+        offset: vk::Offset2D { x: x as i32, y: y as i32 },
+        extent: vk::Extent2D { width: w, height: h },
+    })
 }
 
 /// Byte size of a draw's push-constant block (Phase-2c); `0` when there are none. The pipeline layout
@@ -2251,8 +2312,15 @@ impl HostGpu {
         } else {
             (def_sc, def_dc, def_co, def_sa, def_da, def_ao)
         };
+        // ABI 0.17: honour the guest pipeline's colorWriteMask instead of hardcoding RGBA. Cogl builds
+        // its clip stack by drawing scaffolding geometry — an untextured, opaque-WHITE default
+        // pipeline, including a full-screen quad on the merge paths — with
+        // glColorMask(FALSE,FALSE,FALSE,FALSE); hardcoding RGBA composited that invisible scaffolding
+        // as solid white over the desktop (item-6). The wire's `0` decodes to RGBA upstream, so a
+        // pre-0.17 guest still gets the historical mask.
+        let write_mask = vk::ColorComponentFlags::from_raw(color_write_mask_of(draw));
         let blend_attach = [vk::PipelineColorBlendAttachmentState::default()
-            .color_write_mask(vk::ColorComponentFlags::RGBA)
+            .color_write_mask(write_mask)
             .blend_enable(blend_on)
             .src_color_blend_factor(src_color)
             .dst_color_blend_factor(dst_color)
@@ -2366,6 +2434,7 @@ impl HostGpu {
             pc_size: push_const_size_of(draw),
             desc_hash: sig.map(|s| s.hash),
             raster_flags: raster_flags_of(draw),
+            color_write_mask: color_write_mask_of(draw),
         };
         let mut cache = self.obj_cache.lock().unwrap_or_else(|e| e.into_inner());
         // Fail-closed bound before inserting anything new.
@@ -3372,6 +3441,8 @@ impl HostGpu {
             .line_width(1.0);
         let multisample = vk::PipelineMultisampleStateCreateInfo::default()
             .rasterization_samples(samples);
+        // RGBA on purpose, not an oversight: this is a self-test path driving the BUILT-IN shaders,
+        // so there is no guest pipeline whose colorWriteMask (ABI 0.17) could apply.
         let blend_attach = [vk::PipelineColorBlendAttachmentState::default()
             .color_write_mask(vk::ColorComponentFlags::RGBA)
             .blend_enable(false)];
@@ -3749,6 +3820,8 @@ impl HostGpu {
             .line_width(1.0);
         let multisample = vk::PipelineMultisampleStateCreateInfo::default()
             .rasterization_samples(vk::SampleCountFlags::TYPE_1);
+        // RGBA on purpose, not an oversight: this is a self-test path driving the BUILT-IN shaders,
+        // so there is no guest pipeline whose colorWriteMask (ABI 0.17) could apply.
         let blend_attach = [vk::PipelineColorBlendAttachmentState::default()
             .color_write_mask(vk::ColorComponentFlags::RGBA)
             .blend_enable(false)];
@@ -5769,16 +5842,14 @@ impl HostGpu {
                     pc,
                 );
             }
-            // Scissor is full-frame for every draw; the per-draw viewport (below) is what places
-            // geometry, and a full-frame scissor never clips it (geometry stays inside its viewport).
-            dev.cmd_set_scissor(
-                ss.cmd,
-                0,
-                &[vk::Rect2D {
-                    offset: vk::Offset2D { x: 0, y: 0 },
-                    extent: vk::Extent2D { width, height },
-                }],
-            );
+            // Full-frame scissor up front: it is what the bufferless path and any draw that forwards
+            // no clip rect (`scissor[2] == 0`) render under, and the pipeline declares SCISSOR dynamic
+            // so it must be set before the first draw either way.
+            let full_scissor = vk::Rect2D {
+                offset: vk::Offset2D { x: 0, y: 0 },
+                extent: vk::Extent2D { width, height },
+            };
+            dev.cmd_set_scissor(ss.cmd, 0, &[full_scissor]);
             let full_viewport = vk::Viewport {
                 x: 0.0,
                 y: 0.0,
@@ -5823,6 +5894,16 @@ impl HostGpu {
                             full_viewport
                         };
                         dev.cmd_set_viewport(ss.cmd, 0, &[vp]);
+                        // ABI 0.17 per-draw clip rect. `w == 0` ⇒ no scissor: fall back to the full
+                        // frame, mirroring the viewport's `w == 0` rule, so every pre-0.17 payload
+                        // clips exactly as it used to. Otherwise clamp the rect into the render
+                        // target — Vulkan forbids a negative offset and a rect past the framebuffer.
+                        // Pushing a negative origin to 0 must SHRINK the extent by the same amount,
+                        // or the clip would grow rightward instead of being cropped. A rect entirely
+                        // off-screen collapses to zero extent, which draws nothing — correct for a
+                        // clip that excludes everything, and legal in Vulkan.
+                        let sc = clamp_scissor(d.scissor, width, height).unwrap_or(full_scissor);
+                        dev.cmd_set_scissor(ss.cmd, 0, &[sc]);
                         let inst = d.instance_count.max(1);
                         if indexed {
                             dev.cmd_draw_indexed(
@@ -6646,6 +6727,35 @@ fn cstr_from_arr(buf: &[c_char]) -> &CStr {
 mod tests {
     use super::*;
 
+    /// ABI 0.17 per-draw scissor: the wire rect → `VkRect2D` clamp. Pure arithmetic, so it is pinned
+    /// off-hardware — a clip rect that is wrong by a pixel is invisible in a test that only checks
+    /// "something rendered", and a negative offset is a Vulkan validation error, not a soft failure.
+    #[test]
+    fn scissor_clamps_into_the_render_target_and_zero_means_none() {
+        // No scissor (a draw recorded before any vkCmdSetScissor) ⇒ caller keeps the full frame.
+        assert!(clamp_scissor([0, 0, 0, 0], 100, 50).is_none(), "zero width ⇒ no scissor");
+        assert!(clamp_scissor([10, 10, 0, 20], 100, 50).is_none(), "zero width wins over an offset");
+        // A rect fully inside passes through untouched.
+        let r = clamp_scissor([10, 5, 20, 30], 100, 50).unwrap();
+        assert_eq!((r.offset.x, r.offset.y), (10, 5));
+        assert_eq!((r.extent.width, r.extent.height), (20, 30));
+        // A negative origin is pushed to 0 and the extent SHRINKS by the same amount — the right edge
+        // must stay where the guest put it, or the clip silently widens.
+        let r = clamp_scissor([-4, -6, 20, 30], 100, 50).unwrap();
+        assert_eq!((r.offset.x, r.offset.y), (0, 0));
+        assert_eq!((r.extent.width, r.extent.height), (16, 24), "right/bottom edge preserved");
+        // A rect running past the target is cropped to it.
+        let r = clamp_scissor([90, 40, 50, 50], 100, 50).unwrap();
+        assert_eq!((r.extent.width, r.extent.height), (10, 10));
+        // Entirely off-screen ⇒ zero extent (draws nothing), never an out-of-bounds rect.
+        let r = clamp_scissor([200, 200, 10, 10], 100, 50).unwrap();
+        assert_eq!((r.offset.x, r.offset.y), (100, 50));
+        assert_eq!((r.extent.width, r.extent.height), (0, 0));
+        // Hostile extremes must not overflow/panic.
+        let r = clamp_scissor([i32::MIN, i32::MIN, i32::MAX, i32::MAX], 100, 50).unwrap();
+        assert_eq!((r.extent.width, r.extent.height), (0, 0));
+    }
+
     /// Fix D: render straight into an imported page-aligned host buffer (standing in for the
     /// memfd-backed guest scanout) and prove the pixels are byte-identical to the CPU-copy path.
     /// Validates the whole `VK_EXT_external_memory_host` import + `cmd_copy_image_to_buffer` →
@@ -7100,7 +7210,7 @@ mod tests {
             255, 0, /* row0: (255,0)   */ 0, 255, /* (0,255)   */
             255, 255, /* row1: (255,255) */ 0, 0, /* (0,0)     */
         ];
-        let draws = [DrawCmd { count: 6, instance_count: 1, first: 0, vertex_offset: 0, viewport: [0.0; 4] }];
+        let draws = [DrawCmd { count: 6, instance_count: 1, first: 0, vertex_offset: 0, viewport: [0.0; 4], scissor: [0; 4] }];
         let draw = ForwardedDraw {
             vertex_spirv: &vs,
             vertex_entry: c"main",
@@ -7128,6 +7238,7 @@ mod tests {
                 uniforms: vec![],
                 storage: None,
                 raster_flags: 0,
+                color_write_mask: 0xf,
             }),
         };
         let (w, h) = (128u32, 128u32);
@@ -7399,7 +7510,7 @@ fn main(@location(0) c: vec3<f32>) -> @location(0) vec4<f32> {
             [0.0, -0.6, 0.0, 0.0, 1.0],  // top-center   = blue
         ]);
         let attrs = mesh_attrs();
-        let draws = [DrawCmd { count: 3, instance_count: 1, first: 0, vertex_offset: 0, viewport: [0.0; 4] }];
+        let draws = [DrawCmd { count: 3, instance_count: 1, first: 0, vertex_offset: 0, viewport: [0.0; 4], scissor: [0; 4] }];
         let draw = ForwardedDraw {
             vertex_spirv: &vs,
             vertex_entry: c"main",
@@ -7421,6 +7532,7 @@ fn main(@location(0) c: vec3<f32>) -> @location(0) vec4<f32> {
                 uniforms: vec![],
                 storage: None,
                 raster_flags: 0,
+                color_write_mask: 0xf,
             }),
         };
         let (w, h) = (256u32, 256u32);
@@ -7515,9 +7627,9 @@ fn main(@location(0) c: vec3<f32>) -> @location(0) vec4<f32> {
         let hw = w as f32 / 2.0;
         let draws = [
             // Left half: red quad (vertices 0..3).
-            DrawCmd { count: 6, instance_count: 1, first: 0, vertex_offset: 0, viewport: [0.0, 0.0, hw, h as f32] },
+            DrawCmd { count: 6, instance_count: 1, first: 0, vertex_offset: 0, viewport: [0.0, 0.0, hw, h as f32], scissor: [0; 4] },
             // Right half: green quad (same 6 indices + vertex_offset 4 → vertices 4..7).
-            DrawCmd { count: 6, instance_count: 1, first: 0, vertex_offset: 4, viewport: [hw, 0.0, hw, h as f32] },
+            DrawCmd { count: 6, instance_count: 1, first: 0, vertex_offset: 4, viewport: [hw, 0.0, hw, h as f32], scissor: [0; 4] },
         ];
         let draw = ForwardedDraw {
             vertex_spirv: &vs,
@@ -7540,6 +7652,7 @@ fn main(@location(0) c: vec3<f32>) -> @location(0) vec4<f32> {
                 uniforms: vec![],
                 storage: None,
                 raster_flags: 0,
+                color_write_mask: 0xf,
             }),
         };
         let bg = [0.0, 0.0, 0.0, 1.0];
@@ -7603,8 +7716,8 @@ fn main(@location(0) c: vec3<f32>) -> @location(0) vec4<f32> {
         let verts: Vec<u8> = vv.iter().flat_map(|v| v.iter().flat_map(|f| f.to_le_bytes())).collect();
         // Draw NEAR (red) first, then FAR (green) — so painter's order (no depth) yields green.
         let draws = [
-            DrawCmd { count: 3, instance_count: 1, first: 0, vertex_offset: 0, viewport: [0.0; 4] },
-            DrawCmd { count: 3, instance_count: 1, first: 3, vertex_offset: 0, viewport: [0.0; 4] },
+            DrawCmd { count: 3, instance_count: 1, first: 0, vertex_offset: 0, viewport: [0.0; 4], scissor: [0; 4] },
+            DrawCmd { count: 3, instance_count: 1, first: 3, vertex_offset: 0, viewport: [0.0; 4], scissor: [0; 4] },
         ];
         let (w, h) = (128u32, 128u32);
         let bg = [0.0, 0.0, 0.0, 1.0];
@@ -7631,6 +7744,7 @@ fn main(@location(0) c: vec3<f32>) -> @location(0) vec4<f32> {
                     uniforms: vec![],
                     storage: None,
                     raster_flags: 0,
+                    color_write_mask: 0xf,
                 }),
             };
             gpu.render_forwarded(w, h, bg, &draw).expect("depth render").pixel(w / 2, h / 2)
@@ -7689,7 +7803,7 @@ fn main(@location(0) c: vec3<f32>) -> @location(0) vec4<f32> {
             [0.0, -0.25, 1.0, 1.0, 1.0],
         ]);
         let attrs = mesh_attrs();
-        let draws = [DrawCmd { count: 3, instance_count: 1, first: 0, vertex_offset: 0, viewport: [0.0; 4] }];
+        let draws = [DrawCmd { count: 3, instance_count: 1, first: 0, vertex_offset: 0, viewport: [0.0; 4], scissor: [0; 4] }];
         // Column-major mat4: columns are contiguous. Translation puts (tx,ty,tz) in the 4th column.
         let mat = |tx: f32, ty: f32| -> [u8; 64] {
             let m: [f32; 16] = [
@@ -7746,6 +7860,7 @@ fn main(@location(0) c: vec3<f32>) -> @location(0) vec4<f32> {
                     uniforms: vec![],
                     storage: None,
                     raster_flags: 0,
+                    color_write_mask: 0xf,
                 }),
             };
             gpu.render_forwarded(w, h, bg, &draw).expect("transform render")
@@ -7825,7 +7940,7 @@ fn main(@location(0) c: vec3<f32>) -> @location(0) vec4<f32> {
             255, 0, 0, 255, 0, 255, 0, 255, // row 0: red, green
             0, 0, 255, 255, 255, 255, 255, 255, // row 1: blue, white
         ];
-        let draws = [DrawCmd { count: 6, instance_count: 1, first: 0, vertex_offset: 0, viewport: [0.0; 4] }];
+        let draws = [DrawCmd { count: 6, instance_count: 1, first: 0, vertex_offset: 0, viewport: [0.0; 4], scissor: [0; 4] }];
         let draw = ForwardedDraw {
             vertex_spirv: &vs,
             vertex_entry: c"main",
@@ -7853,6 +7968,7 @@ fn main(@location(0) c: vec3<f32>) -> @location(0) vec4<f32> {
                 uniforms: vec![],
                 storage: None,
                 raster_flags: 0,
+                color_write_mask: 0xf,
             }),
         };
         let (w, h) = (128u32, 128u32);
@@ -7949,7 +8065,7 @@ fn main(@location(0) c: vec3<f32>) -> @location(0) vec4<f32> {
         let verts: Vec<u8> = quad.iter().flat_map(|v| v.iter().flat_map(|f| f.to_le_bytes())).collect();
         let indices: [u16; 6] = [0, 1, 2, 0, 2, 3];
         let index_data: Vec<u8> = indices.iter().flat_map(|i| i.to_le_bytes()).collect();
-        let draws = [DrawCmd { count: 6, instance_count: 1, first: 0, vertex_offset: 0, viewport: [0.0; 4] }];
+        let draws = [DrawCmd { count: 6, instance_count: 1, first: 0, vertex_offset: 0, viewport: [0.0; 4], scissor: [0; 4] }];
         let (w, h) = (128u32, 128u32);
         let bg = [0.0, 0.0, 0.0, 1.0];
         // Render a textured, indexed-quad frame over `px` (all other geometry identical across calls).
@@ -7984,6 +8100,7 @@ fn main(@location(0) c: vec3<f32>) -> @location(0) vec4<f32> {
                     uniforms: vec![],
                     storage: None,
                     raster_flags: 0,
+                    color_write_mask: 0xf,
                 }),
             };
             gpu.render_forwarded(w, h, bg, &draw).expect("textured render")
@@ -8056,7 +8173,7 @@ fn main(@location(0) c: vec3<f32>) -> @location(0) vec4<f32> {
         let tri: [[f32; 5]; 3] =
             [[0.0, -0.3, 1.0, 0.0, 0.0], [-0.3, 0.3, 1.0, 0.0, 0.0], [0.3, 0.3, 1.0, 0.0, 0.0]];
         let verts: Vec<u8> = tri.iter().flat_map(|v| v.iter().flat_map(|f| f.to_le_bytes())).collect();
-        let draws = [DrawCmd { count: 3, instance_count: 1, first: 0, vertex_offset: 0, viewport: [0.0; 4] }];
+        let draws = [DrawCmd { count: 3, instance_count: 1, first: 0, vertex_offset: 0, viewport: [0.0; 4], scissor: [0; 4] }];
         let (w, h) = (128u32, 128u32);
         let bg = [0.0, 0.0, 0.0, 1.0];
 
@@ -8083,6 +8200,7 @@ fn main(@location(0) c: vec3<f32>) -> @location(0) vec4<f32> {
                     uniforms: vec![UniformBlock { binding: 0, bytes: &ubo }],
                     storage: None,
                     raster_flags: 0,
+                    color_write_mask: 0xf,
                 }),
             };
             let frame = gpu.render_forwarded(w, h, bg, &draw).expect("uniform render");
@@ -8142,7 +8260,7 @@ fn main(@location(0) c: vec3<f32>) -> @location(0) vec4<f32> {
         let tri: [[f32; 5]; 3] =
             [[0.0, -0.3, 1.0, 0.0, 0.0], [-0.3, 0.3, 1.0, 0.0, 0.0], [0.3, 0.3, 1.0, 0.0, 0.0]];
         let verts: Vec<u8> = tri.iter().flat_map(|v| v.iter().flat_map(|f| f.to_le_bytes())).collect();
-        let draws = [DrawCmd { count: 3, instance_count: 1, first: 0, vertex_offset: 0, viewport: [0.0; 4] }];
+        let draws = [DrawCmd { count: 3, instance_count: 1, first: 0, vertex_offset: 0, viewport: [0.0; 4], scissor: [0; 4] }];
         let (w, h) = (128u32, 128u32);
         let bg = [0.0, 0.0, 0.0, 1.0];
 
@@ -8169,6 +8287,7 @@ fn main(@location(0) c: vec3<f32>) -> @location(0) vec4<f32> {
                     uniforms: vec![],
                     storage: Some(StorageBlock { binding: 0, bytes: &ssbo }),
                     raster_flags: 0,
+                    color_write_mask: 0xf,
                 }),
             };
             let frame = gpu.render_forwarded(w, h, bg, &draw).expect("storage render");
@@ -8229,7 +8348,7 @@ fn main(@location(0) c: vec3<f32>) -> @location(0) vec4<f32> {
         let tri: [[f32; 5]; 3] =
             [[0.0, -0.3, 1.0, 0.0, 0.0], [-0.3, 0.3, 1.0, 0.0, 0.0], [0.3, 0.3, 1.0, 0.0, 0.0]];
         let verts: Vec<u8> = tri.iter().flat_map(|v| v.iter().flat_map(|f| f.to_le_bytes())).collect();
-        let draws = [DrawCmd { count: 3, instance_count: 1, first: 0, vertex_offset: 0, viewport: [0.0; 4] }];
+        let draws = [DrawCmd { count: 3, instance_count: 1, first: 0, vertex_offset: 0, viewport: [0.0; 4], scissor: [0; 4] }];
         let (w, h) = (128u32, 128u32);
         let bg = [0.0, 0.0, 0.0, 1.0];
 
@@ -8258,6 +8377,7 @@ fn main(@location(0) c: vec3<f32>) -> @location(0) vec4<f32> {
                     uniforms: vec![UniformBlock { binding: 0, bytes: &ubo }],
                     storage: Some(StorageBlock { binding: 1, bytes: &ssbo }),
                     raster_flags: 0,
+                    color_write_mask: 0xf,
                 }),
             };
             let frame = gpu.render_forwarded(w, h, bg, &draw).expect("compose render");
@@ -8333,7 +8453,7 @@ fn main(@location(0) c: vec3<f32>) -> @location(0) vec4<f32> {
             255, 0, 0, 255, 0, 255, 0, 255, // red, green
             0, 0, 255, 255, 255, 255, 255, 255, // blue, white
         ];
-        let draws = [DrawCmd { count: 6, instance_count: 1, first: 0, vertex_offset: 0, viewport: [0.0; 4] }];
+        let draws = [DrawCmd { count: 6, instance_count: 1, first: 0, vertex_offset: 0, viewport: [0.0; 4], scissor: [0; 4] }];
         let (w, h) = (128u32, 128u32);
         let bg = [0.0, 0.0, 0.0, 1.0];
 
@@ -8366,6 +8486,7 @@ fn main(@location(0) c: vec3<f32>) -> @location(0) vec4<f32> {
                     uniforms: vec![UniformBlock { binding: 0, bytes: &ubo }],
                     storage: None,
                     raster_flags: 0,
+                    color_write_mask: 0xf,
                 }),
             };
             gpu.render_forwarded(w, h, bg, &draw).expect("composed render")
@@ -8440,7 +8561,7 @@ fn main(@location(0) c: vec3<f32>) -> @location(0) vec4<f32> {
         let attrs = [VertexAttr { location: 0, format: V::R32G32_SFLOAT, offset: 0 }];
         let tri: [[f32; 2]; 3] = [[0.0, -0.6], [-0.6, 0.6], [0.6, 0.6]];
         let verts: Vec<u8> = tri.iter().flat_map(|v| v.iter().flat_map(|f| f.to_le_bytes())).collect();
-        let draws = [DrawCmd { count: 3, instance_count: 1, first: 0, vertex_offset: 0, viewport: [0.0; 4] }];
+        let draws = [DrawCmd { count: 3, instance_count: 1, first: 0, vertex_offset: 0, viewport: [0.0; 4], scissor: [0; 4] }];
         let (w, h) = (128u32, 128u32);
         let bg = [0.0, 0.0, 0.0, 1.0];
 
@@ -8466,6 +8587,7 @@ fn main(@location(0) c: vec3<f32>) -> @location(0) vec4<f32> {
                     uniforms: vec![],
                     storage: None,
                     raster_flags: rf,
+                    color_write_mask: 0xf,
                 }),
             };
             let frame = gpu.render_forwarded(w, h, bg, &draw).expect("cull render");
@@ -8514,7 +8636,7 @@ fn main(@location(0) c: vec3<f32>) -> @location(0) vec4<f32> {
         // A big centred triangle so the centre pixel is definitely covered.
         let tri: [[f32; 2]; 3] = [[0.0, -0.8], [-0.8, 0.8], [0.8, 0.8]];
         let verts: Vec<u8> = tri.iter().flat_map(|v| v.iter().flat_map(|f| f.to_le_bytes())).collect();
-        let draws = [DrawCmd { count: 3, instance_count: 1, first: 0, vertex_offset: 0, viewport: [0.0; 4] }];
+        let draws = [DrawCmd { count: 3, instance_count: 1, first: 0, vertex_offset: 0, viewport: [0.0; 4], scissor: [0; 4] }];
         let (w, h) = (64u32, 64u32);
         let bg = [1.0, 0.0, 0.0, 1.0]; // red background
 
@@ -8540,6 +8662,7 @@ fn main(@location(0) c: vec3<f32>) -> @location(0) vec4<f32> {
                     uniforms: vec![],
                     storage: None,
                     raster_flags: rf,
+                    color_write_mask: 0xf,
                 }),
             };
             let frame = gpu.render_forwarded(w, h, bg, &draw).expect("blend render");
@@ -8589,7 +8712,7 @@ fn main(@location(0) c: vec3<f32>) -> @location(0) vec4<f32> {
         let attrs = [VertexAttr { location: 0, format: V::R32G32_SFLOAT, offset: 0 }];
         let tri: [[f32; 2]; 3] = [[0.0, -0.8], [-0.8, 0.8], [0.8, 0.8]];
         let verts: Vec<u8> = tri.iter().flat_map(|v| v.iter().flat_map(|f| f.to_le_bytes())).collect();
-        let draws = [DrawCmd { count: 3, instance_count: 1, first: 0, vertex_offset: 0, viewport: [0.0; 4] }];
+        let draws = [DrawCmd { count: 3, instance_count: 1, first: 0, vertex_offset: 0, viewport: [0.0; 4], scissor: [0; 4] }];
         let (w, h) = (64u32, 64u32);
         let bg = [1.0, 0.0, 0.0, 1.0]; // red background
 
@@ -8626,6 +8749,7 @@ fn main(@location(0) c: vec3<f32>) -> @location(0) vec4<f32> {
                 uniforms: vec![],
                 storage: None,
                 raster_flags: additive,
+                color_write_mask: 0xf,
             }),
         };
         let frame = gpu.render_forwarded(w, h, bg, &draw).expect("additive blend render");
@@ -8669,7 +8793,7 @@ fn main(@location(0) c: vec3<f32>) -> @location(0) vec4<f32> {
         let attrs = [VertexAttr { location: 0, format: V::R32G32_SFLOAT, offset: 0 }];
         let tri: [[f32; 2]; 3] = [[0.0, -0.8], [-0.8, 0.8], [0.8, 0.8]];
         let verts: Vec<u8> = tri.iter().flat_map(|v| v.iter().flat_map(|f| f.to_le_bytes())).collect();
-        let draws = [DrawCmd { count: 3, instance_count: 1, first: 0, vertex_offset: 0, viewport: [0.0; 4] }];
+        let draws = [DrawCmd { count: 3, instance_count: 1, first: 0, vertex_offset: 0, viewport: [0.0; 4], scissor: [0; 4] }];
         let (w, h) = (64u32, 64u32);
         let bg = [1.0, 0.0, 0.0, 1.0]; // red background
 
@@ -8695,6 +8819,7 @@ fn main(@location(0) c: vec3<f32>) -> @location(0) vec4<f32> {
                     uniforms: vec![],
                     storage: None,
                     raster_flags: rf,
+                    color_write_mask: 0xf,
                 }),
             };
             let frame = gpu.render_forwarded(w, h, bg, &draw).expect("depth-clamp render");
@@ -8759,7 +8884,7 @@ fn main(@location(0) c: vec3<f32>) -> @location(0) vec4<f32> {
         let indices: [u16; 6] = [0, 1, 2, 0, 2, 3];
         let index_data: Vec<u8> = indices.iter().flat_map(|i| i.to_le_bytes()).collect();
         let red_px: [u8; 4] = [255, 0, 0, 255]; // 1×1 red texture
-        let draws = [DrawCmd { count: 6, instance_count: 1, first: 0, vertex_offset: 0, viewport: [0.0; 4] }];
+        let draws = [DrawCmd { count: 6, instance_count: 1, first: 0, vertex_offset: 0, viewport: [0.0; 4], scissor: [0; 4] }];
         let (w, h) = (64u32, 64u32);
         let bg = [0.0, 0.0, 0.0, 1.0];
 
@@ -8785,6 +8910,7 @@ fn main(@location(0) c: vec3<f32>) -> @location(0) vec4<f32> {
                     uniforms: vec![],
                     storage: None,
                     raster_flags: 0,
+                    color_write_mask: 0xf,
                 }),
             };
             let frame = gpu.render_forwarded(w, h, bg, &draw).expect("border render");
@@ -8866,7 +8992,7 @@ fn main(@location(0) c: vec3<f32>) -> @location(0) vec4<f32> {
         let index_data: Vec<u8> = indices.iter().flat_map(|i| i.to_le_bytes()).collect();
         let red: [u8; 4] = [255, 0, 0, 255];
         let blue: [u8; 4] = [0, 0, 255, 255];
-        let draws = [DrawCmd { count: 6, instance_count: 1, first: 0, vertex_offset: 0, viewport: [0.0; 4] }];
+        let draws = [DrawCmd { count: 6, instance_count: 1, first: 0, vertex_offset: 0, viewport: [0.0; 4], scissor: [0; 4] }];
         let (w, h) = (64u32, 64u32);
         let bg = [0.0, 0.0, 0.0, 1.0];
         let nearest = SamplerCfg { linear: false, repeat: false, ..Default::default() };
@@ -8895,6 +9021,7 @@ fn main(@location(0) c: vec3<f32>) -> @location(0) vec4<f32> {
                 uniforms: vec![],
                 storage: None,
                 raster_flags: 0,
+                color_write_mask: 0xf,
             }),
         };
         let frame = gpu.render_forwarded(w, h, bg, &draw).expect("two-texture render");

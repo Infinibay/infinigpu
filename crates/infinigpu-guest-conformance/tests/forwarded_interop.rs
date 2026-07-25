@@ -31,10 +31,11 @@ fn c_encoder_sets_render_target_color_format() {
     // Command-list (mesh) encoder — bufferless variant (stride 0, no vertex data).
     let draws = [infinigpu_abi::wire::DrawCmdWire {
         count: 3, instance_count: 1, first: 0, vertex_offset: 0, vp_x: 0.0, vp_y: 0.0, vp_w: 0.0, vp_h: 0.0,
+        sc_x: 0, sc_y: 0, sc_w: 0, sc_h: 0,
     }];
     let p2 = guest::encode_forwarded_cmdlist(
         16, 16, [0.0; 4], 0, fmt, &vspirv, &fspirv, c"m", c"m", 0, &[], &[], &[], false, 0, 0, &[],
-        &draws, &[], &[], &[], 0, &[], 0, 0, 0,
+        &draws, &[], &[], &[], 0, &[], 0, 0, 0, /*color_write_mask*/ 0,
     );
     assert_eq!(cfmt(&p2), fmt, "cmdlist encoder must carry the render-target format");
     // A zero (default) tag stays zero — backward compatible with the pre-0.16 scanout path.
@@ -106,9 +107,12 @@ fn c_cmdlist_encoder_decodes_through_the_host_decoder() {
     let indices: [u16; 3] = [2, 0, 1];
     let index_data: Vec<u8> = indices.iter().flat_map(|i| i.to_le_bytes()).collect();
     // Two draws with distinct fields so a swap/mis-placement surfaces (per-draw viewport + offset).
+    // Draw 0 leaves the scissor zeroed (ABI 0.17 "no scissor" ⇒ full render target, the pre-0.17
+    // behaviour); draw 1 carries a real clip rect with a NEGATIVE origin, so a sign or offset slip in
+    // the 48-byte DrawCmdWire surfaces here rather than as clipped pixels on the GPU.
     let draws = [
-        DrawCmdWire { count: 3, instance_count: 1, first: 0, vertex_offset: 0, vp_x: 0.0, vp_y: 0.0, vp_w: 0.0, vp_h: 0.0 },
-        DrawCmdWire { count: 3, instance_count: 4, first: 1, vertex_offset: -2, vp_x: 5.0, vp_y: 6.0, vp_w: 7.0, vp_h: 8.0 },
+        DrawCmdWire { count: 3, instance_count: 1, first: 0, vertex_offset: 0, vp_x: 0.0, vp_y: 0.0, vp_w: 0.0, vp_h: 0.0, sc_x: 0, sc_y: 0, sc_w: 0, sc_h: 0 },
+        DrawCmdWire { count: 3, instance_count: 4, first: 1, vertex_offset: -2, vp_x: 5.0, vp_y: 6.0, vp_w: 7.0, vp_h: 8.0, sc_x: -11, sc_y: 12, sc_w: 13, sc_h: 14 },
     ];
 
     // Depth: TEST | WRITE | (LESS_OR_EQUAL << COMPARE_SHIFT) — exercises the Phase-2d bitfield too.
@@ -158,6 +162,9 @@ fn c_cmdlist_encoder_decodes_through_the_host_decoder() {
         3, // ssbo_binding
         1, // tex_binding (image@1, sampler@2)
         infinigpu_abi::wire::raster_flags::pack(infinigpu_abi::wire::cull_mode::BACK, true, true),
+        // ABI 0.17: colour writes fully MASKED OFF — the Cogl clip-scaffolding case, and the one value
+        // a bare 4-bit mask could not express (its zero has to mean RGBA). Proves `SET` survives.
+        infinigpu_abi::wire::color_write_mask::pack(0),
     );
 
     let o = decode_forwarded_cmdlist(&payload, CAP).expect("C-encoded cmdlist must decode");
@@ -179,6 +186,8 @@ fn c_cmdlist_encoder_decodes_through_the_host_decoder() {
     assert_eq!(g.draws[1].first, 1);
     assert_eq!(g.draws[1].vertex_offset, -2, "signed vertex_offset survives");
     assert_eq!(g.draws[1].viewport, [5.0, 6.0, 7.0, 8.0], "per-draw viewport survives");
+    assert_eq!(g.draws[0].scissor, [0, 0, 0, 0], "no scissor stays zeroed (⇒ full render target)");
+    assert_eq!(g.draws[1].scissor, [-11, 12, 13, 14], "per-draw scissor survives, origin signed");
     let d = g.depth.expect("depth state decodes from depth_flags");
     assert!(d.test && d.write, "depth test+write survive the C→Rust round-trip");
     assert_eq!(d.compare, depth_compare::LESS_OR_EQUAL, "depth compare-op survives");
@@ -201,6 +210,10 @@ fn c_cmdlist_encoder_decodes_through_the_host_decoder() {
         infinigpu_abi::wire::raster_flags::pack(infinigpu_abi::wire::cull_mode::BACK, true, true),
         "raster_flags survives C→Rust (cull BACK / front-face CW / blend on)"
     );
+    assert_eq!(
+        g.color_write_mask, 0,
+        "colorWriteMask == 0 (write nothing) survives C→Rust — it must NOT decay to RGBA"
+    );
 }
 
 /// Phase-2c multi-texture: the **guest** C encoder serializes TWO sampled textures (a texdesc array +
@@ -216,7 +229,7 @@ fn c_cmdlist_encoder_two_textures_decode() {
     let fspirv: [u32; 2] = [SPIRV_MAGIC, 0x22];
     let attrs = [VertexAttrWire { location: 0, format: vk_vformat::R32G32_SFLOAT, offset: 0 }];
     let vertex_data: Vec<u8> = (0u8..24).collect(); // 3 verts × stride 8
-    let draws = [DrawCmdWire { count: 3, instance_count: 1, first: 0, vertex_offset: 0, vp_x: 0.0, vp_y: 0.0, vp_w: 0.0, vp_h: 0.0 }];
+    let draws = [DrawCmdWire { count: 3, instance_count: 1, first: 0, vertex_offset: 0, vp_x: 0.0, vp_y: 0.0, vp_w: 0.0, vp_h: 0.0, sc_x: 0, sc_y: 0, sc_w: 0, sc_h: 0 }];
     // Texture 0: 1×1 red (nearest). Texture 1: 2×1 green|blue (linear). Pixels concatenated in order.
     let t0: [u8; 4] = [255, 0, 0, 255];
     let t1: [u8; 8] = [0, 255, 0, 255, 0, 0, 255, 255];
@@ -230,6 +243,7 @@ fn c_cmdlist_encoder_two_textures_decode() {
     let payload = guest::encode_forwarded_cmdlist(
         64, 64, [0.0; 4], 0, 0, &vspirv, &fspirv, c"m", c"m", 8, &attrs, &vertex_data, &[], false, 0, 0,
         &[], &draws, &texs, &texpix, &[], 0, /*ssbo*/ &[], 0, /*tex_binding*/ 0, 0,
+        /*color_write_mask*/ 0,
     );
     let o = decode_forwarded_cmdlist(&payload, CAP).expect("C two-texture cmdlist must decode");
     let g = o.geometry.expect("geometry");
@@ -258,7 +272,7 @@ fn c_cmdlist_encoder_pixels_by_resid_decode() {
     let fspirv: [u32; 2] = [SPIRV_MAGIC, 0x22];
     let attrs = [VertexAttrWire { location: 0, format: vk_vformat::R32G32_SFLOAT, offset: 0 }];
     let vertex_data: Vec<u8> = (0u8..24).collect();
-    let draws = [DrawCmdWire { count: 3, instance_count: 1, first: 0, vertex_offset: 0, vp_x: 0.0, vp_y: 0.0, vp_w: 0.0, vp_h: 0.0 }];
+    let draws = [DrawCmdWire { count: 3, instance_count: 1, first: 0, vertex_offset: 0, vp_x: 0.0, vp_y: 0.0, vp_w: 0.0, vp_h: 0.0, sc_x: 0, sc_y: 0, sc_w: 0, sc_h: 0 }];
     // Texture 0: by-reference (res_id 42), 64×32 — its pixels are NOT in texpix. Texture 1: inline 2×1.
     const RES_ID: u32 = 42;
     let t1: [u8; 8] = [0, 255, 0, 255, 0, 0, 255, 255];
@@ -276,6 +290,7 @@ fn c_cmdlist_encoder_pixels_by_resid_decode() {
     let payload = guest::encode_forwarded_cmdlist(
         64, 64, [0.0; 4], 0, 0, &vspirv, &fspirv, c"m", c"m", 8, &attrs, &vertex_data, &[], false, 0, 0,
         &[], &draws, &texs, &texpix, &[], 0, /*ssbo*/ &[], 0, /*tex_binding*/ 0, 0,
+        /*color_write_mask*/ 0,
     );
     let o = decode_forwarded_cmdlist(&payload, CAP).expect("C by-resid cmdlist must decode");
     let g = o.geometry.expect("geometry");

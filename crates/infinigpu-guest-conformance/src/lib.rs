@@ -104,6 +104,7 @@ unsafe extern "C" {
         texpix: *const u8,
         texpix_len: u32,
         raster_flags: u32,
+        color_write_mask: u32,
     ) -> usize;
 
     // The EDS1 static-vs-dynamic state resolver the ICD's driver_submit uses to fold the app's
@@ -199,17 +200,22 @@ pub fn encode_forwarded_cmdlist(
     ssbo_binding: u32,
     tex_binding: u32,
     raster_flags: u32,
+    // ABI 0.17 `color_write_mask` bitfield (`wire::color_write_mask::pack`); `0` ⇒ RGBA, the pre-0.17
+    // default, so a caller that passes 0 gets the historical bytes.
+    color_write_mask: u32,
 ) -> Vec<u8> {
     let cap = 128
         + vspirv.len() * 4
         + fspirv.len() * 4
         + attrs.len() * 12
-        + draws.len() * 32
+        + std::mem::size_of_val(draws) // DrawCmdWire is 48 B since ABI 0.17 (was 32)
         + std::mem::size_of_val(texs) // TextureDescWire is 20 B since ABI 0.16 (was 16)
         + vertex_data.len()
         + index_data.len()
         + push_const.len()
-        + ubo.len()
+        // The UBO block is self-describing (ABI 0.14): one `[binding][len]` header per record. It used
+        // to fit in the slack above; the 0.17 tail growth ate that, so count it explicitly.
+        + if ubo.is_empty() { 0 } else { 8 + ubo.len() }
         + ssbo.len()
         + texpix.len()
         + vertex_entry.to_bytes_with_nul().len()
@@ -262,6 +268,7 @@ pub fn encode_forwarded_cmdlist(
             texpix.as_ptr(),
             texpix.len() as u32,
             raster_flags,
+            color_write_mask,
         )
     };
     assert!(n > 0, "C cmdlist encoder returned 0 (degenerate geometry or did not fit)");

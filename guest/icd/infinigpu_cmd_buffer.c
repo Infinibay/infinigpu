@@ -36,6 +36,7 @@ infinigpu_cmd_reset_state(struct infinigpu_cmd_buffer *cmd)
    cmd->ibuf_offset = 0;
    cmd->index_type = INFINIGPU_INDEX_TYPE_U16;
    cmd->has_dyn_viewport = false;
+   cmd->has_dyn_scissor = false;
    cmd->dyn_set_mask = 0; /* EDS1 dynamic-state values are per-recording; drop them on reset */
    cmd->push_const_len = 0;
    memset(cmd->bound_desc_sets, 0, sizeof(cmd->bound_desc_sets));
@@ -57,6 +58,18 @@ infinigpu_current_viewport(const struct infinigpu_cmd_buffer *cmd, float out[4])
       memcpy(out, cmd->dyn_viewport, sizeof(float) * 4);
    } else {
       out[0] = out[1] = out[2] = out[3] = 0.0f;
+   }
+}
+
+/* The scissor in effect for a draw: the last CmdSetScissor, else all-zero so the host falls back to
+ * the full render target (its `scissor[2] == 0` convention, mirroring the viewport's). */
+static void
+infinigpu_current_scissor(const struct infinigpu_cmd_buffer *cmd, int32_t out[4])
+{
+   if (cmd->has_dyn_scissor) {
+      memcpy(out, cmd->dyn_scissor, sizeof(int32_t) * 4);
+   } else {
+      out[0] = out[1] = out[2] = out[3] = 0;
    }
 }
 
@@ -395,6 +408,10 @@ infinigpu_record_draw(struct infinigpu_cmd_buffer *cmd, uint32_t count,
    d->vertex_offset = vertex_offset;
    d->indexed = indexed;
    infinigpu_current_viewport(cmd, d->viewport);
+   /* Per-draw like the viewport (Cogl changes its clip rect between draws of one pass), so it is
+    * sampled here and deliberately absent from infinigpu_state_differs — a new clip must not split
+    * the segment. */
+   infinigpu_current_scissor(cmd, d->scissor);
    /* Kept for the bufferless fallback (no vertex buffer bound): the last non-indexed vertexCount.
     * The segment captured its state BEFORE this draw was appended, so refresh its copy too — the
     * bufferless path must see THIS draw's vertex count, not the previous segment's. */
@@ -539,23 +556,51 @@ infinigpu_CmdSetPrimitiveTopology(VkCommandBuffer commandBuffer, VkPrimitiveTopo
    cmd->dyn_set_mask |= INFINIGPU_DYN_TOPOLOGY;
 }
 
-/* Remaining core-1.3 dynamic-state setters (EDS1/EDS2 + base). A general GL/zink pipeline reports the
- * device as 1.3 and drives these dynamically, so an unimplemented slot is a call through a NULL
- * dispatch pointer (SIGSEGV) the moment zink records a draw. We already CAPTURE the states our
- * forwarded-draw path remotes (cull/front-face/depth test·write·compare/topology/viewport). The rest
- * are states this driver does not yet remote — scissor, stencil, depth-bias, depth-bounds, blend
- * constants, line width, rasterizer-discard/primitive-restart enables. Accept them as no-ops: the
- * host renders opaque geometry to the full target, so for content that doesn't depend on these they
- * are benign, and they keep zink's dynamic-state stream from hitting a NULL entrypoint. Forwarding
- * any of them faithfully (e.g. scissor clipping, stencil) is follow-up work in the wire + replay. */
+/* Scissor (ABI 0.17). We forward a single clip rect per draw, so capture scissor 0 — the same shape as
+ * CmdSetViewport above. This used to be a no-op on the theory that the host renders to the full target
+ * anyway; it isn't harmless. Cogl enables GL_SCISSOR_TEST for EVERY non-empty clip stack, and its
+ * bounding box is always correct even when the region additionally needs stencil
+ * (mutter cogl-clip-stack-gl.c), so with the rect dropped every clipped GNOME Shell element painted
+ * outside its clip rectangle (item-6). A VkRect2D offset is signed; the extent is unsigned but bounded
+ * by the framebuffer, so it fits int32 with room to spare. */
+static void
+infinigpu_set_scissor(struct infinigpu_cmd_buffer *cmd, const VkRect2D *r)
+{
+   const uint32_t w = r->extent.width, h = r->extent.height;
+   cmd->dyn_scissor[0] = r->offset.x;
+   cmd->dyn_scissor[1] = r->offset.y;
+   cmd->dyn_scissor[2] = (int32_t)(w > 0x7fffffffu ? 0x7fffffffu : w);
+   cmd->dyn_scissor[3] = (int32_t)(h > 0x7fffffffu ? 0x7fffffffu : h);
+   cmd->has_dyn_scissor = true;
+}
+
 VKAPI_ATTR void VKAPI_CALL
 infinigpu_CmdSetScissor(VkCommandBuffer commandBuffer, uint32_t firstScissor,
-                        uint32_t scissorCount, const VkRect2D *pScissors) { }
+                        uint32_t scissorCount, const VkRect2D *pScissors)
+{
+   VK_FROM_HANDLE(infinigpu_cmd_buffer, cmd, commandBuffer);
+   if (firstScissor == 0 && scissorCount >= 1 && pScissors)
+      infinigpu_set_scissor(cmd, &pScissors[0]);
+}
 
 VKAPI_ATTR void VKAPI_CALL
 infinigpu_CmdSetScissorWithCount(VkCommandBuffer commandBuffer, uint32_t scissorCount,
-                                 const VkRect2D *pScissors) { }
+                                 const VkRect2D *pScissors)
+{
+   VK_FROM_HANDLE(infinigpu_cmd_buffer, cmd, commandBuffer);
+   if (scissorCount >= 1 && pScissors)
+      infinigpu_set_scissor(cmd, &pScissors[0]);
+}
 
+/* Remaining core-1.3 dynamic-state setters (EDS1/EDS2 + base). A general GL/zink pipeline reports the
+ * device as 1.3 and drives these dynamically, so an unimplemented slot is a call through a NULL
+ * dispatch pointer (SIGSEGV) the moment zink records a draw. We already CAPTURE the states our
+ * forwarded-draw path remotes (cull/front-face/depth test·write·compare/topology/viewport/scissor). The
+ * rest are states this driver does not yet remote — stencil, depth-bias, depth-bounds, blend constants,
+ * line width, rasterizer-discard/primitive-restart enables. Accept them as no-ops: the host renders
+ * opaque geometry to the full target, so for content that doesn't depend on these they are benign, and
+ * they keep zink's dynamic-state stream from hitting a NULL entrypoint. Forwarding any of them
+ * faithfully (e.g. stencil) is follow-up work in the wire + replay. */
 VKAPI_ATTR void VKAPI_CALL
 infinigpu_CmdSetDepthBoundsTestEnable(VkCommandBuffer commandBuffer, VkBool32 depthBoundsTestEnable) { }
 

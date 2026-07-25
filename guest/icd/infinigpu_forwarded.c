@@ -18,10 +18,11 @@ _Static_assert(sizeof(struct ForwardedDrawTail) == 24, "ForwardedDrawTail is 24 
 _Static_assert(offsetof(struct VulkanWorkload, scanout_addr) == 32, "scanout_addr@32");
 /* Phase-2b command-list structs — the cmdlist encoder copies these; drift is a compile error. The
  * tail grew to 52 B in ABI 0.9 (push_const_len), 56 B in 0.10 (tex_count), 68 B in 0.11
- * (ubo_len/ubo_binding/tex_binding), 72 B in 0.12 (raster_flags), and 80 B in 0.13 (ssbo_len/ssbo_binding). */
-_Static_assert(sizeof(struct ForwardedCmdListTail) == 80, "ForwardedCmdListTail is 80 bytes");
+ * (ubo_len/ubo_binding/tex_binding), 72 B in 0.12 (raster_flags), 80 B in 0.13 (ssbo_len/ssbo_binding),
+ * and 84 B in 0.17 (color_write_mask). DrawCmdWire grew to 48 B in 0.17 (the per-draw scissor). */
+_Static_assert(sizeof(struct ForwardedCmdListTail) == 84, "ForwardedCmdListTail is 84 bytes");
 _Static_assert(sizeof(struct VertexAttrWire) == 12, "VertexAttrWire is 12 bytes");
-_Static_assert(sizeof(struct DrawCmdWire) == 32, "DrawCmdWire is 32 bytes");
+_Static_assert(sizeof(struct DrawCmdWire) == 48, "DrawCmdWire is 48 bytes");
 _Static_assert(sizeof(struct TextureDescWire) == 20, "TextureDescWire is 20 bytes"); /* 0.16: + format */
 
 size_t infinigpu_encode_forwarded(uint8_t *out, size_t cap,
@@ -96,7 +97,8 @@ size_t infinigpu_encode_forwarded_cmdlist(
     const uint8_t *ssbo, uint32_t ssbo_len, uint32_t ssbo_binding,
     const struct DrawCmdWire *draws, uint32_t draw_count,
     const struct TextureDescWire *texs, uint32_t tex_count, uint32_t tex_binding,
-    const uint8_t *texpix, uint32_t texpix_len, uint32_t raster_flags)
+    const uint8_t *texpix, uint32_t texpix_len, uint32_t raster_flags,
+    uint32_t color_write_mask)
 {
 	const size_t vbytes = (size_t)vspirv_words * 4u;
 	const size_t fbytes = (size_t)fspirv_words * 4u;
@@ -161,6 +163,9 @@ size_t infinigpu_encode_forwarded_cmdlist(
 	tail.raster_flags = raster_flags;
 	tail.ssbo_len = ssbo_len;
 	tail.ssbo_binding = ssbo_binding;
+	/* ABI 0.17: 0 ⇒ RGBA (the pre-0.17 host default), so a caller that doesn't know the field is
+	 * byte-identical to before; INFINIGPU_COLOR_WRITE_SET is what makes "write nothing" expressible. */
+	tail.color_write_mask = color_write_mask;
 	memcpy(out + o, &tail, sizeof tail);
 	o += sizeof tail;
 

@@ -611,6 +611,13 @@ infinigpu_replay_cmdlist(struct infinigpu_device *dev, struct infinigpu_cmd_buff
       draws[i].vp_y = cmd->draws[i].viewport[1];
       draws[i].vp_w = cmd->draws[i].viewport[2];
       draws[i].vp_h = cmd->draws[i].viewport[3];
+      /* ABI 0.17 per-draw clip rect. Width 0 ⇒ no scissor (host uses the full render target), the same
+       * convention vp_w already carries, so a draw recorded without a CmdSetScissor is unchanged. The
+       * extents were clamped to int32 at record time; the offsets are signed by Vulkan definition. */
+      draws[i].sc_x = cmd->draws[i].scissor[0];
+      draws[i].sc_y = cmd->draws[i].scissor[1];
+      draws[i].sc_w = (uint32_t)cmd->draws[i].scissor[2];
+      draws[i].sc_h = (uint32_t)cmd->draws[i].scissor[3];
    }
 
    /* One line per occupied descriptor-set slot. This is how a human confirms from the journal alone that
@@ -873,7 +880,10 @@ infinigpu_replay_cmdlist(struct infinigpu_device *dev, struct infinigpu_cmd_buff
       ssbo, ssbo_len, ssbo_binding,
       draws, cmd->draw_count,
       tex_count ? texs : NULL, tex_count, tex_binding, texpix, texpix_len,
-      raster_flags);
+      raster_flags,
+      /* ABI 0.17: attachment 0's colorWriteMask, captured statically on the pipeline (no core-1.3
+       * dynamic state sets it, so it needs no EDS resolve). 0 ⇒ RGBA, the pre-0.17 host default. */
+      p->color_write_mask);
    free(draws);
    free(texpix);
    free(packed);
