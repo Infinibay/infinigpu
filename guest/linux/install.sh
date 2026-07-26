@@ -167,6 +167,38 @@ if [ -f "$SRC_DIR/libvulkan_infinigpu.so" ] && [ -f "$SRC_DIR/infinigpu_icd.json
   install -m0644 "$SRC_DIR/libvulkan_infinigpu.so" "$LIBDIR/libvulkan_infinigpu.so"
   install -m0644 "$SRC_DIR/infinigpu_icd.json" "$ICDDIR/infinigpu_icd.x86_64.json"
   ldconfig 2>/dev/null || true
+
+  # 5b. The SNAP view of the same driver. A confined snap sees neither of the paths above:
+  #     /usr/local/lib is excluded from its mount namespace outright, and its /usr/share/vulkan
+  #     comes from the gpu-2404 content snap, not from the host. So Firefox — a snap on Ubuntu —
+  #     found no Vulkan driver at all and fell back to trying the guest's real PCI device
+  #     (1b36:0110, the QXL stub), which is how "your browser does not support WebGL" happens even
+  #     with a perfectly good driver installed.
+  #
+  #     snapd already bind-mounts /var/lib/snapd/lib/gl (it is first on every snap's
+  #     LD_LIBRARY_PATH) and /var/lib/snapd/lib/vulkan into the sandbox. Putting the library in the
+  #     former and a manifest whose library_path is the BARE SONAME in the latter makes the loader
+  #     resolve it inside confinement. Verified: the snap's GL_RENDERER becomes
+  #     "zink Vulkan 1.3(infinigpu (A5000 remote))".
+  #
+  #     A copy rather than a symlink, because a symlink into /usr/local would point at a path the
+  #     sandbox cannot follow — the exact thing being worked around.
+  if [ -d /var/lib/snapd ]; then
+    SNAPGL="/var/lib/snapd/lib/gl"
+    SNAPVK="/var/lib/snapd/lib/vulkan/icd.d"
+    mkdir -p "$SNAPGL" "$SNAPVK"
+    install -m0644 "$SRC_DIR/libvulkan_infinigpu.so" "$SNAPGL/libvulkan_infinigpu.so"
+    cat > "$SNAPVK/infinigpu_icd.x86_64.json" <<'SNAPICD'
+{
+    "ICD": {
+        "api_version": "1.3.305",
+        "library_path": "libvulkan_infinigpu.so"
+    },
+    "file_format_version": "1.0.0"
+}
+SNAPICD
+    log "[OK] ICD exposed to snap confinement ($SNAPGL + $SNAPVK)"
+  fi
   # Vulkan loader + libdrm at runtime; headers/tools for the validation app (best-effort).
   # NOTE: deliberately NOT installing mesa-vulkan-drivers — its lavapipe/llvmpipe ICD is a
   # competing software fallback that an app would silently pick when the infinigpu ICD isn't
@@ -185,6 +217,10 @@ if [ -f "$SRC_DIR/libvulkan_infinigpu.so" ] && [ -f "$SRC_DIR/infinigpu_icd.json
   #     the CPU. Routing GL through zink (GL-on-Vulkan) onto the infinigpu ICD puts it on the real
   #     A5000. Written to /etc/environment.d (systemd user sessions, incl. gnome-shell/mutter) AND
   #     /etc/profile.d (login shells). VK_ICD_FILENAMES/VK_DRIVER_FILES pin the infinigpu ICD so zink
+  #     BOTH manifest paths are listed, colon-separated, and one of the two is always missing: the
+  #     /usr/share one outside confinement, the /var/lib/snapd one inside it. The Vulkan loader skips
+  #     a manifest it cannot open, so one setting is correct in both worlds and there is no separate
+  #     snap-only environment to keep in sync.
   #     — and every Vulkan app — targets the A5000 and never a competing SOFTWARE ICD (lavapipe/llvmpipe)
   #     that ships in the base desktop image and would otherwise be pickable by extension order.
   ENVD=/etc/environment.d; mkdir -p "$ENVD"
@@ -193,8 +229,8 @@ if [ -f "$SRC_DIR/libvulkan_infinigpu.so" ] && [ -f "$SRC_DIR/infinigpu_icd.json
 MESA_LOADER_DRIVER_OVERRIDE=zink
 GALLIUM_DRIVER=zink
 __GLX_VENDOR_LIBRARY_NAME=mesa
-VK_ICD_FILENAMES=$ICDDIR/infinigpu_icd.x86_64.json
-VK_DRIVER_FILES=$ICDDIR/infinigpu_icd.x86_64.json
+VK_ICD_FILENAMES=$ICDDIR/infinigpu_icd.x86_64.json:$SNAPVK/infinigpu_icd.x86_64.json
+VK_DRIVER_FILES=$ICDDIR/infinigpu_icd.x86_64.json:$SNAPVK/infinigpu_icd.x86_64.json
 ENVCONF
 
   # 5c. PIN THE COMPOSITOR'S Cogl BACKEND TO GLES2. This is LOAD-BEARING, not a preference — without
@@ -230,8 +266,8 @@ COGLCONF
   cat > /etc/profile.d/90-infinigpu-zink.sh <<PROFCONF
 # infinigpu: route OpenGL through zink→infinigpu (the A5000) for login-shell GL apps.
 export MESA_LOADER_DRIVER_OVERRIDE=zink GALLIUM_DRIVER=zink __GLX_VENDOR_LIBRARY_NAME=mesa
-export VK_ICD_FILENAMES=$ICDDIR/infinigpu_icd.x86_64.json
-export VK_DRIVER_FILES=$ICDDIR/infinigpu_icd.x86_64.json
+export VK_ICD_FILENAMES=$ICDDIR/infinigpu_icd.x86_64.json:$SNAPVK/infinigpu_icd.x86_64.json
+export VK_DRIVER_FILES=$ICDDIR/infinigpu_icd.x86_64.json:$SNAPVK/infinigpu_icd.x86_64.json
 PROFCONF
   chmod 0644 "$ENVD/90-infinigpu-zink.conf" /etc/profile.d/90-infinigpu-zink.sh \
         "$ENVD/95-infinigpu-cogl-driver.conf"
