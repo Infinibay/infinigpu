@@ -396,30 +396,47 @@ infinigpu_run_image_copy(const struct infinigpu_pending_image_copy *pc)
    }
 }
 
-/* Pack a float clear colour to a 4-byte RGBA/BGRA UNORM/SRGB texel (the formats zink uses for FBO
- * and swapchain colour). Vulkan specifies a clear value in linear space, so apply the sRGB transfer
- * for _SRGB formats (alpha stays linear). Returns false for any format we don't pack. */
+/* Pack a VkClearColorValue into one texel of `fmt`, for ANY colour format we can be asked to clear.
+ *
+ * This used to be a hand-written switch over exactly four formats — R8G8B8A8 and B8G8R8A8, UNORM and
+ * SRGB — with `default: return false`, and the caller silently dropped the clear for everything else.
+ * Combined with a `blocksize != 4` guard one level up, that meant a draw-less glClear on an RGBA16,
+ * RG16, R16 or R8 target wrote nothing at all and the readback returned zeros, while we advertise
+ * COLOR_ATTACHMENT on all of them. cogl-test-offscreen-texture-formats/store-rgba16161616 is exactly
+ * that: it clears an RGBA16 offscreen and reads it back, and got 0 instead of 515.
+ *
+ * Mesa already knows how to pack every one of these, so ask it rather than growing the table — a
+ * hand-maintained list is precisely what drifted away from the formats we advertise. util_format_pack_rgba
+ * dispatches on the format's numeric type, which is why the clear value is handed over as the matching
+ * member of the union exactly as Vulkan defines it: float32 for UNORM/SNORM/FLOAT/SRGB, uint32/int32
+ * for the pure-integer formats. The sRGB transfer is applied by the generated packer, so the manual
+ * linear->sRGB step this function used to do is gone with it.
+ *
+ * Refuses only what a colour clear genuinely cannot mean: depth/stencil (a different clear value union
+ * and a different code path) and block-compressed formats (no per-texel write). `bpp` returns the
+ * texel size so the caller can stride correctly instead of assuming 4. */
 static bool
-infinigpu_pack_clear_rgba8(VkFormat fmt, const float f[4], uint8_t out[4])
+infinigpu_pack_clear_texel(VkFormat fmt, const VkClearColorValue *col, uint8_t out[16],
+                           uint32_t *bpp)
 {
-   bool bgra, srgb;
-   switch (fmt) {
-   case VK_FORMAT_R8G8B8A8_UNORM: bgra = false; srgb = false; break;
-   case VK_FORMAT_R8G8B8A8_SRGB:  bgra = false; srgb = true;  break;
-   case VK_FORMAT_B8G8R8A8_UNORM: bgra = true;  srgb = false; break;
-   case VK_FORMAT_B8G8R8A8_SRGB:  bgra = true;  srgb = true;  break;
-   default: return false;
-   }
-   uint8_t c[4];
-   for (int i = 0; i < 4; i++) {
-      float v = f[i] < 0.0f ? 0.0f : (f[i] > 1.0f ? 1.0f : f[i]);
-      if (srgb && i < 3)
-         c[i] = util_format_linear_float_to_srgb_8unorm(v);
-      else
-         c[i] = (uint8_t)(v * 255.0f + 0.5f);
-   }
-   if (bgra) { out[0] = c[2]; out[1] = c[1]; out[2] = c[0]; out[3] = c[3]; }
-   else      { out[0] = c[0]; out[1] = c[1]; out[2] = c[2]; out[3] = c[3]; }
+   const enum pipe_format pf = vk_format_to_pipe_format(fmt);
+   if (pf == PIPE_FORMAT_NONE || util_format_is_compressed(pf) ||
+       util_format_is_depth_or_stencil(pf))
+      return false;
+
+   const unsigned size = util_format_get_blocksize(pf);
+   if (size == 0 || size > 16 || util_format_get_blockwidth(pf) != 1 ||
+       util_format_get_blockheight(pf) != 1)
+      return false;
+
+   if (util_format_is_pure_uint(pf))
+      util_format_pack_rgba(pf, out, col->uint32, 1);
+   else if (util_format_is_pure_sint(pf))
+      util_format_pack_rgba(pf, out, col->int32, 1);
+   else
+      util_format_pack_rgba(pf, out, col->float32, 1);
+
+   *bpp = size;
    return true;
 }
 
@@ -436,11 +453,17 @@ infinigpu_run_clear(struct infinigpu_image *img, const VkClearColorValue *col,
 {
    if (!img || !img->mem || !img->mem->map)
       return;
-   if (vk_format_get_blocksize(img->vk.format) != 4)
-      return;   /* colour clear only — depth/stencil + non-32bpp are out of the readback path's scope */
-   uint8_t px[4];
-   if (!infinigpu_pack_clear_rgba8(img->vk.format, col->float32, px))
+   uint8_t px[16];
+   uint32_t bpp = 0;
+   if (!infinigpu_pack_clear_texel(img->vk.format, col, px, &bpp)) {
+      /* Was a silent return for every format outside a four-entry table. A dropped clear is
+       * indistinguishable from a target that was never written, which is how this hid: the test that
+       * caught it reads back zeros and cannot tell "cleared to zero" from "not cleared". */
+      IGPU_UNIMPLEMENTED_ONCE("draw-less clear of this colour format",
+                              "the target keeps its previous contents instead of the clear colour");
+      IGPU_TRACE("run_clear: no texel packing for VkFormat %d — clear dropped", (int)img->vk.format);
       return;
+   }
 
    /* Clamp the render area to the image. A zero-sized area (never set) means the whole image. */
    uint32_t x0 = area ? (uint32_t)area->offset.x : 0;
@@ -454,9 +477,9 @@ infinigpu_run_clear(struct infinigpu_image *img, const VkClearColorValue *col,
 
    char *base = (char *)img->mem->map + img->mem_offset;
    for (uint32_t y = 0; y < h; y++) {
-      char *row = base + (uint64_t)(y0 + y) * img->row_pitch + (uint64_t)x0 * 4;
+      char *row = base + (uint64_t)(y0 + y) * img->row_pitch + (uint64_t)x0 * bpp;
       for (uint32_t x = 0; x < w; x++)
-         memcpy(row + (uint64_t)x * 4, px, 4);
+         memcpy(row + (uint64_t)x * bpp, px, bpp);
    }
 }
 
