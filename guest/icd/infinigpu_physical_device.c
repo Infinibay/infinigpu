@@ -89,6 +89,31 @@ const struct vk_device_extension_table infinigpu_device_extensions = {
     * signalled when a submit returns, so the wire/replay never sees a timeline. */
    .KHR_timeline_semaphore        = true,
 
+   /* THE fix for the glyph/text smear (item-6 follow-up). Without this string zink runs its
+    * `ZINK_NO_DYNAMIC_STATE` path, which calls `vkCmdBindVertexBuffers2` with `pStrides == NULL`
+    * (zink_draw.cpp `zink_bind_vertex_buffers`) and expects the stride baked into the bound pipeline
+    * to be authoritative. But zink also REBINDS vertex buffers WITHOUT rebinding the pipeline: a
+    * Cogl journal quad (`CoglVertexP3C4T2`, stride 32) and the very next pango glyph run
+    * (`CoglVertexP2T2`, stride 16 — position vec2 at +0, texcoord vec2 at +8, both from one buffer)
+    * were recorded under ONE `vkCmdBindPipeline`. With no stride on the wire the submit-time gather
+    * fell back to the pipeline's baked 32, read every SECOND vertex, and forwarded exactly half the
+    * run — while the draw list still indexed all of it. The host then fetched out-of-range vertices,
+    * which Vulkan leaves undefined and which reached the screen as a washed-out horizontal smear that
+    * grew with the text, never as an error.
+    *
+    * Advertising EDS1 moves zink onto the branch that passes REAL `pStrides`, which
+    * `infinigpu_CmdBindVertexBuffers2` already records and the gather already prefers over the
+    * pipeline's static stride — so the per-binding stride finally rides an explicit channel instead of
+    * being inferred from a pipeline zink never promised was current.
+    *
+    * advertise==implement: all twelve EDS1 entrypoints are already implemented in
+    * infinigpu_cmd_buffer.c (CmdSetCullMode/FrontFace/PrimitiveTopology/ViewportWithCount/
+    * ScissorWithCount/BindVertexBuffers2/DepthTestEnable/DepthWriteEnable/DepthCompareOp/
+    * DepthBoundsTestEnable/StencilTestEnable/StencilOp), and the states a pipeline declares dynamic
+    * are resolved against the command buffer's `dyn_set_mask` at submit by
+    * infinigpu_resolve_forwarded_state — the machinery this driver already built for DXVK/VKD3D. */
+   .EXT_extended_dynamic_state    = true,
+
    /* zink_drm_create_screen() checks have_KHR_external_memory_fd AFTER a successful
     * internal create and, if false, destroys the screen and returns NULL — the DRM-path
     * gate the DRI2/DRI3/kopper loader always hits. The screen-creation gate only checks
@@ -206,6 +231,80 @@ const struct vk_device_extension_table infinigpu_device_extensions = {
     *    (mutter/gnome-shell) never invoke transform feedback, so the version unblocks with no regression. */
    .EXT_vertex_attribute_divisor  = true,
    .EXT_transform_feedback        = true,
+
+   /* What makes the dedicated-allocation requirement we already REPORT actually bind. zink gates on
+    * the extension STRING, not on the flags: zink_resource.c chains a VkMemoryDedicatedAllocateInfo
+    * only `if (screen->info.have_KHR_dedicated_allocation && alloc_info->need_dedicated)`, and that
+    * non-NULL `mai.pNext` is what selects ZINK_ALLOC_NO_SUBALLOC (zink_resource.c:1058).
+    * `have_KHR_dedicated_allocation` comes solely from the enumerated device-extension list, so
+    * without this line infinigpu_GetImageMemoryRequirements2's requiresDedicatedAllocation = true was
+    * INERT for every zink image — read (get_image_memory_requirement) and then thrown away.
+    *
+    * Why it matters here: an image bound at mem_offset != 0 cannot use the direct forward path (the
+    * SUBMIT_FORWARDED uAPI DMA-writes to the BO BASE — there is no sub-BO offset field). Every such
+    * submit allocates a fresh dumb scratch BO, forwards into it, and CPU-blits the whole result over
+    * the image's rows (infinigpu_forward_to_image). Worse under pass residency: the KMD patches
+    * scanout_addr to that freshly ZEROED scratch, so the host's LOAD preload reads zeros and the blit
+    * overwrites the segments the pass had already drawn. NO_SUBALLOC puts every zink image at offset
+    * 0, which deletes the scratch BO + per-segment alloc/mmap/memcpy entirely.
+    *
+    * ADVERTISE == IMPLEMENT (this repo's hard rule): VK_KHR_dedicated_allocation adds NO entrypoints
+    * — nothing can dispatch through a NULL slot. It adds exactly two structs, and we service both:
+    *   - VkMemoryDedicatedRequirements chained onto vkGetImageMemoryRequirements2 — handled in
+    *     infinigpu_image.c (the vk_foreach_struct that sets prefers/requiresDedicatedAllocation). zink
+    *     chains it for IMAGES only; its buffer path leaves need_dedicated false, and the extension
+    *     defines no dedicated requirement for a buffer we would have to invent.
+    *   - VkMemoryDedicatedAllocateInfo on vkAllocateMemory — honoured by construction: every
+    *     infinigpu VkDeviceMemory is its own DRM dumb BO of exactly allocationSize bytes, so an
+    *     allocation "dedicated to" one image already backs only that image. vk_device_memory_create
+    *     parses the pNext; nothing else is required of us. The ICD's own tests (coherency/tri/tex/
+    *     mesh) already allocate through this struct today. */
+   .KHR_dedicated_allocation      = true,
+
+   /* THE gate that lets a GTK4 app take GDK's VULKAN renderer at all. GTK talks Vulkan DIRECTLY to
+    * this ICD (it does not go through zink), and gdk_display_create_vulkan_device() hard-asserts the
+    * implication DMABUF => YCBCR:
+    *     gdk/gdkvulkancontext.c:1813  g_assert (features & GDK_VULKAN_FEATURE_YCBCR);
+    * GDK_VULKAN_FEATURE_DMABUF is set when a device advertises KHR_external_memory_fd +
+    * EXT_image_drm_format_modifier + EXT_external_memory_dma_buf (gdkvulkancontext.c:653-657) — all
+    * three of which we advertise above and cannot drop (they are what makes gbm allocate real GPU
+    * buffers and what makes zink's scanout buffer exportable — see those notes). GDK_VULKAN_FEATURE_
+    * YCBCR is set when the device reports the samplerYcbcrConversion FEATURE *or* this extension
+    * STRING (gdkvulkancontext.c:651-653). We reported neither, so every GTK4 app aborted with
+    * "Bail out! Gdk:ERROR:…: assertion failed: (features & GDK_VULKAN_FEATURE_YCBCR)". GTK then
+    * requests these four strings together at vkCreateDevice (gdkvulkancontext.c:1804-1809) and
+    * KHR_image_format_list with the dmabuf block (:1820) — every one must be enumerable or
+    * vkCreateDevice returns VK_ERROR_EXTENSION_NOT_PRESENT and GTK falls back to the (software) GL
+    * renderer.
+    *
+    * ADVERTISE == IMPLEMENT, extension by extension:
+    *  - KHR_bind_memory2 / KHR_get_memory_requirements2: core in 1.1 and ALREADY implemented here —
+    *    infinigpu_BindImageMemory2 / infinigpu_BindBufferMemory2 (infinigpu_image.c:148/310) and
+    *    infinigpu_Get{Image,Buffer}MemoryRequirements2 (:113/336). Pure string catch-up.
+    *  - KHR_image_format_list: no entrypoints. It adds VkImageFormatListCreateInfo, a HINT listing the
+    *    formats a MUTABLE_FORMAT image may be viewed as. We create every image as one packed-linear
+    *    plane whose bytes-per-pixel is fixed by the create format and never re-interpret it, so the
+    *    hint constrains nothing we do — ignoring it is the spec-conformant behaviour, not a shortcut.
+    *  - KHR_sampler_ycbcr_conversion: core in 1.1, so with apiVersion 1.3 its two entrypoints are
+    *    reachable through the core dispatch table whether or not the string is enumerated. They are
+    *    NOT null: Mesa's runtime supplies vk_common_Create/DestroySamplerYcbcrConversion
+    *    (src/vulkan/runtime/vk_ycbcr_conversion.c), auto-merged by vk_device_init. But vk_common's
+    *    create accepts EVERY conversion and hands back an object this driver's sampler/image-view path
+    *    would then silently ignore — a conversion that renders wrong colours, which is worse than a
+    *    clean failure. So infinigpu_CreateSamplerYcbcrConversion (infinigpu_descriptor.c) overrides it
+    *    and fails CLOSED on everything we cannot genuinely back; see the full argument there.
+    *
+    * Why claiming the feature is honest rather than a fake: a conversion may only be defined for a
+    * format that reports VK_FORMAT_FEATURE_{COSITED,MIDPOINT}_CHROMA_SAMPLES_BIT (Vulkan 1.3 §12.4,
+    * and exactly what GTK checks in gsk_vulkan_ycbcr_is_supported(), gskvulkanimage.c:118-127). This
+    * driver reports NEITHER bit for ANY format (infinigpu_GetPhysicalDeviceFormatProperties2 below)
+    * and enumerates no multi-planar or chroma-subsampled format at all, so the set of formats for
+    * which an app may legally ask us for a conversion is EMPTY and truthfully reported as such. GTK
+    * consults that report before every gsk_vulkan_ycbcr_get(), so it never asks. */
+   .KHR_sampler_ycbcr_conversion  = true,
+   .KHR_bind_memory2              = true,
+   .KHR_get_memory_requirements2  = true,
+   .KHR_image_format_list         = true,
 };
 
 /* Fill VkPhysicalDeviceDrmPropertiesEXT (mapped by Mesa's generated
@@ -285,7 +384,14 @@ infinigpu_get_properties(const struct infinigpu_physical_device *pdev,
       .maxComputeWorkGroupCount         = { 65535, 65535, 65535 },
       .maxComputeWorkGroupInvocations   = 1024,
       .maxComputeWorkGroupSize          = { 1024, 1024, 64 },
-      .maxViewports                     = 16,
+      /* ONE viewport, because one is all we forward: CmdSetViewport/CmdSetViewportWithCount capture
+       * viewport 0 and DrawCmdWire carries a single vp_x/y/w/h. Reporting 16 with multiViewport = false
+       * was both a spec violation (maxViewports must be 1 when the feature is absent) and a live
+       * advertise-without-implement: zink's `caps->max_viewports = MIN2(maxViewports, PIPE_MAX_VIEWPORTS)`
+       * (zink_screen.c:1005-1006) does NOT consult the feature bit, so st/mesa was told GL_MAX_VIEWPORTS
+       * = 16 — enough to expose ARB_viewport_array, emit SpvCapabilityMultiViewport, and call
+       * CmdSetViewportWithCount with n > 1, of which we would silently honour only the first. */
+      .maxViewports                     = 1,
       .maxViewportDimensions            = { 16384, 16384 },
       .viewportBoundsRange              = { -32768.0f, 32768.0f },
 
@@ -294,8 +400,9 @@ infinigpu_get_properties(const struct infinigpu_physical_device *pdev,
        * math, a 0 offset-alignment trips zink's guest-side alignment/divide asserts and a 0
        * nonCoherentAtomSize can divide-by-zero in flush/invalidate. Report >= the A5000's real
        * alignments (256/32) so a forwarded UBO/SSBO offset stays valid on the host; the copy
-       * alignments are byte-generic (run_copy is bpp-generic) and timestampPeriod must be nonzero
-       * because timestampValidBits is advertised. */
+       * alignments are byte-generic (run_copy is bpp-generic). timestampPeriod stays 1.0 rather than 0
+       * only so zink's `ceil(timestampPeriod)` (caps->timer_resolution) is not a zero — it is
+       * otherwise unread now that the queue reports timestampValidBits = 0. */
       .minUniformBufferOffsetAlignment  = 256,
       .minStorageBufferOffsetAlignment  = 32,
       .minTexelBufferOffsetAlignment    = 64,
@@ -349,13 +456,80 @@ infinigpu_get_properties(const struct infinigpu_physical_device *pdev,
       .maxFramebufferWidth                  = 16384,
       .maxFramebufferHeight                 = 16384,
       .maxFramebufferLayers                 = 2048,
-      /* Single-sample only for now. 4x MSAA (GL_MAX_SAMPLES>=4, an ES 3.1 concern — NOT in the ES 3.0
-       * ver_3_0 gate) waits until the forwarded-submit path carries a sample count: the host backs 4x
-       * (render_triangle_msaa, validated) but render_forwarded_format renders single-sample, so
-       * advertising 4x here would be an advertise-without-implement for a forwarded MSAA draw. */
-      .framebufferColorSampleCounts         = VK_SAMPLE_COUNT_1_BIT,
-      .framebufferDepthSampleCounts         = VK_SAMPLE_COUNT_1_BIT,
-      .framebufferStencilSampleCounts       = VK_SAMPLE_COUNT_1_BIT,
+      /* MULTISAMPLE ATTACHMENTS up to 4x; multisample TEXTURES deliberately still 1x. The split is
+       * exact and it is the whole reason desktop GL can leave 2.1.
+       *
+       * `MaxSamples >= 4` is a conjunct of Mesa's ver_3_0 gate (main/version.c:272, the 26.0.3 tree),
+       * and because ver_3_1 = (ver_3_0 && ...) it transitively gates EVERY desktop version above 2.1 —
+       * plus, per version.c:472-473, a CORE context of any version (core starts at 3.1). st computes it
+       * by probing `is_format_supported(RGBA8/BGRA8/…, PIPE_TEXTURE_2D, N, N, PIPE_BIND_RENDER_TARGET)`
+       * down from 16 (st_extensions.c:1407 + get_max_samples_for_formats), which zink answers from
+       * `framebufferColorSampleCounts` (zink_screen.c:1326) AND `GetPhysicalDeviceImageFormatProperties2
+       * ().sampleCounts` (zink_screen.c:1405) — so BOTH have to carry the bit, see the ImageFormatProps
+       * handler below. zink never sets `fake_sw_msaa`, so there is no software escape hatch: a driver
+       * that cannot do 4x on a plain 8888 RENDER TARGET is pinned at GL 2.1 for ever.
+       *
+       * WHAT IS PROMISED is the `EXT_framebuffer_multisample` shape — render into a 4x renderbuffer,
+       * resolve out — and the GUEST half of it is complete: the pipeline's rasterizationSamples is
+       * captured (infinigpu_pipeline.c), clamped to {1,2,4}, and forwarded as
+       * `ForwardedCmdListTail::raster_samples` (ABI 0.25); and infinigpu_CmdResolveImage2 exists, which
+       * is not optional — zink calls vkCmdResolveImage unconditionally for a `src.nr_samples > 1 &&
+       * dst.nr_samples <= 1` blit (zink_blit.c:393-395), so without it the single most ordinary thing an
+       * app does with an MSAA framebuffer would be a NULL-dispatch SIGSEGV.
+       *
+       * The HOST half is complete too, so this is honoured end to end and not an advertisement on
+       * credit. infinigpu-replay threads the count through `effective_samples` -> `ScratchKey` ->
+       * `build_render_pass` (MSAA colour as attachment 0, the ordinary single-sample target as its
+       * `pResolveAttachments` entry, depth raised to the same count) -> `build_pipeline`
+       * (.rasterization_samples) -> `build_sized_scratch` -> `ensure_framebuffer`, and the GPU resolves
+       * at EndRenderPass so readback, residency, write-back and present never learn a pass was
+       * multisampled. Two counts never share a surface because the sample count is part of the scratch
+       * key; a PRELOADING segment is pinned to 1x because guest RAM carries no per-sample data to seed
+       * an N-sample attachment from, and a CONTINUING segment inherits whatever count its pass already
+       * established (see `resident_samples`) so one pass can never straddle two surfaces.
+       * Proven by `forwarded_msaa_resolves_and_differs_from_single_sample_on_gpu`, which requires 4x to
+       * produce DIFFERENT pixels from 1x on the same geometry — the present-vs-absent shape, because a
+       * test that only checks "it still renders" cannot tell a decoded field from an honoured one.
+       *
+       * What it does NOT promise is a multisampled TEXTURE: `sampledImage*SampleCounts` stay 1x, so st's
+       * MaxColorTextureSamples/MaxDepthTextureSamples/MaxIntegerSamples probes (st_extensions.c:1417+,
+       * all PIPE_BIND_SAMPLER_VIEW) return 1 and GL refuses any glTexImage2DMultisample above 1 sample.
+       * That is deliberate and load-bearing: our images are packed-LINEAR guest BOs, a sample-resolved
+       * writeback has no per-sample data left in it, and `texelFetch(sampler2DMS, …, i)` could not be
+       * honoured. Do not raise the sampledImage* masks without giving the wire per-sample storage.
+       * (zink hardcodes caps->texture_multisample = true, so the ARB_texture_multisample STRING is
+       * already exposed regardless — but with these masks at 1x no app can create a >1-sample texture
+       * to use it on, and the extension is a ver_3_2 conjunct we do not claim to reach.)
+       *
+       * storageImageSampleCounts stays 1x for the same reason (shaderStorageImageMultisample is false). */
+      /* 4x IS NOW HONOURED END TO END — and it is raised here ONLY because it is. Read this before
+       * changing either half.
+       *
+       * The first time these carried 2|4 the host still hardcoded VK_SAMPLE_COUNT_1_BIT, on the
+       * prediction that an unhonoured sample count would mean "correct pixels, no antialiasing". That
+       * was wrong, and the way it was wrong generalizes: ADVERTISING A CAPABILITY DOES NOT LEAVE THE
+       * CLIENT ON THE SAME CODE PATH. zink began REQUESTING multisampled attachments and issuing
+       * render-to-MSAA + resolve; the guest's path diverged from the host's; the resolve read an image
+       * nothing had written, and the live GNOME desktop composited BLACK (whole-frame mean 16.8, 199
+       * distinct colours — wallpaper, dock icons and window content gone). An unhonoured advertisement
+       * is not a no-op, it is a path change.
+       *
+       * What backs it now: `ForwardedCmdListTail::raster_samples` (ABI 0.25) carries the count, the
+       * device clamps it to {1,2,4} at the trust boundary, and infinigpu-replay threads it through
+       * `ScratchKey` -> `build_render_pass` (MSAA colour attachment 0 with the ordinary single-sample
+       * target as its pResolveAttachments entry) -> `build_pipeline` (.rasterization_samples) ->
+       * `build_sized_scratch` (the transient multisample image). The GPU resolves at EndRenderPass, so
+       * the bytes written back to the guest are ordinary resolved pixels of exactly the same size and
+       * layout as a single-sample pass. Gated by the GPU test
+       * `forwarded_msaa_resolves_and_differs_from_single_sample_on_gpu`, which asserts 4x produces
+       * DIFFERENT pixels from 1x — the only shape of test that can tell honouring a field from
+       * decoding it. Do not raise these again without that test passing. */
+      .framebufferColorSampleCounts         = VK_SAMPLE_COUNT_1_BIT | VK_SAMPLE_COUNT_2_BIT |
+                                              VK_SAMPLE_COUNT_4_BIT,
+      .framebufferDepthSampleCounts         = VK_SAMPLE_COUNT_1_BIT | VK_SAMPLE_COUNT_2_BIT |
+                                              VK_SAMPLE_COUNT_4_BIT,
+      .framebufferStencilSampleCounts       = VK_SAMPLE_COUNT_1_BIT | VK_SAMPLE_COUNT_2_BIT |
+                                              VK_SAMPLE_COUNT_4_BIT,
       .framebufferNoAttachmentsSampleCounts = VK_SAMPLE_COUNT_1_BIT,
       .sampledImageColorSampleCounts        = VK_SAMPLE_COUNT_1_BIT,
       .sampledImageIntegerSampleCounts      = VK_SAMPLE_COUNT_1_BIT,
@@ -449,6 +623,16 @@ infinigpu_get_features(struct vk_features *f)
    *f = (struct vk_features){
       .dynamicRendering    = true,
       .synchronization2    = true,
+      /* We really do index with full 32-bit values: infinigpu_CmdBindIndexBuffer2 maps
+       * VK_INDEX_TYPE_UINT32 to the wire's INFINIGPU_INDEX_TYPE_U32, the encoder forwards the index
+       * block verbatim, and the host replays it as VK_INDEX_TYPE_UINT32. The properties block already
+       * reports maxDrawIndexedIndexValue = UINT32_MAX, which the spec only permits when this feature
+       * is enabled (it must otherwise be 2^24-1) — so the pair was internally inconsistent, and in the
+       * "advertise less than you implement" direction. Nothing in zink reads the bit (it enables
+       * 32-bit index buffers unconditionally in zink_is_format_supported's PIPE_BIND_INDEX_BUFFER
+       * arm), so this changes no behaviour; it makes the report honest and stops a validation layer
+       * flagging the limit. */
+      .fullDrawIndexUint32 = true,
       .timelineSemaphore   = true,
       .imagelessFramebuffer = true,
       /* VK_EXT_robustness2 nullDescriptor: hard-required by Mesa 26.0.3 zink screen
@@ -457,6 +641,12 @@ infinigpu_get_features(struct vk_features *f)
        * enforce the tightened robustness2 bounds). See the EXT_robustness2 note on
        * the extension table. */
       .nullDescriptor      = true,
+
+      /* Backs the VK_EXT_extended_dynamic_state string above (zink reads the feature bit as well as
+       * the string). Every EDS1 state is either honoured verbatim or resolved at submit — see the
+       * extension-table note; the one that matters here is the per-binding vertex stride, which is the
+       * channel the glyph-run smear was missing. */
+      .extendedDynamicState = true,
 
       /* OpenGL/Zink base requirements. zink_device_info.py marks these required for a
        * HARDWARE GL screen; without them zink either mis-renders ("Some incorrect
@@ -513,6 +703,19 @@ infinigpu_get_features(struct vk_features *f)
        *    geometryStreams stays false (single stream — no geometry-shader streams). */
       .vertexAttributeInstanceRateDivisor = true,
       .transformFeedback   = true,
+
+      /* Pairs with the KHR_sampler_ycbcr_conversion string (see the extension-table note for the
+       * whole argument). GTK reads the feature bit through the VkPhysicalDeviceSamplerYcbcrConversion
+       * Features chained onto vkGetPhysicalDeviceFeatures2 (gdkvulkancontext.c:622-653) and then
+       * ENABLES it in VkPhysicalDeviceVulkan11Features at vkCreateDevice (:1880) — Mesa's
+       * vk_physical_device_check_device_features fails device creation with VK_ERROR_FEATURE_NOT_
+       * PRESENT if a requested feature is not in this table, so the string alone would not be enough.
+       * Honest because the promise is "the conversion API is supported for the formats that report
+       * chroma-sample format features", and we report those for no format; the one conversion shape
+       * we do accept — RGB_IDENTITY on a single-plane format with an identity mapping — is an exact
+       * no-op, and every other shape is rejected with a real VkResult by
+       * infinigpu_CreateSamplerYcbcrConversion. */
+      .samplerYcbcrConversion = true,
    };
 }
 
@@ -687,7 +890,21 @@ infinigpu_GetPhysicalDeviceQueueFamilyProperties2(
                        VK_QUEUE_COMPUTE_BIT |
                        VK_QUEUE_TRANSFER_BIT,
          .queueCount = 1,
-         .timestampValidBits = 64,
+         /* 0 = "this queue supports no timestamps", which is the honest answer: we implement NONE of
+          * the query-pool entrypoints (vkCreateQueryPool, vkCmdResetQueryPool, vkCmdBeginQuery,
+          * vkCmdEndQuery, vkCmdWriteTimestamp, vkGetQueryPoolResults, vkCmdCopyQueryPoolResults are
+          * all NULL dispatch slots — and none of them has a vk_common fallback). Reporting 64 was an
+          * advertise-without-implement with a direct crash path: zink derives
+          * `caps->query_timestamp` / `caps->query_time_elapsed` / `query_timestamp_bits` straight from
+          * timestampValidBits (zink_screen.c:870,966-968), which is what makes st/mesa expose
+          * GL_ARB_timer_query / GL_EXT_disjoint_timer_query — and the first glQueryCounter lands in
+          * zink_create_query_pool → VKSCR(CreateQueryPool) (zink_query.c:215) → jump to 0.
+          * Costs nothing on the desktop path: this Cogl declares COGL_FEATURE_ID_TIMESTAMP_QUERY
+          * (cogl/cogl/cogl-driver.h:141) but never implements or queries it, and GLES 3.0's version
+          * gate does not include timer queries (only desktop GL 3.3 does, and that is already out of
+          * reach — occlusionQueryPrecise is false, so ARB_occlusion_query isn't exposed either).
+          * timestampPeriod stays 1.0f: with 0 valid bits it is simply unread. */
+         .timestampValidBits = 0,
          .minImageTransferGranularity = (VkExtent3D){ 1, 1, 1 },
       };
    }
@@ -805,6 +1022,33 @@ infinigpu_sampled_format_supported(VkFormat format)
     * Both are renderable+sampled on the A5000; wire tags 10/11 carry them to the host. */
    case VK_FORMAT_B10G11R11_UFLOAT_PACK32:
    case VK_FORMAT_A2B10G10R10_UNORM_PACK32:
+   /* 16-bit-per-channel UNORM (ABI 0.21, wire tags 16/17/18) — the three formats
+    * GL_EXT_texture_norm16 is made of. zink gates the extension on all three being sampled AND
+    * renderable (zink_screen's format probe feeds st_extensions' EXT_texture_norm16), and Cogl asks for
+    * COGL_PIXEL_FORMAT_RGBA_16161616 in offscreen-texture-formats: with the extension absent it fell
+    * through cogl_driver_gles2_pixel_format_to_gl's switch into g_assert_not_reached() and aborted the
+    * whole test binary.
+    *
+    * COLOR_ATTACHMENT is REQUIRED, not incidental: st_extensions.c lists EXT_texture_norm16 in
+    * `rendertarget_mapping`, which is probed with PIPE_BIND_RENDER_TARGET | PIPE_BIND_SAMPLER_VIEW for
+    * all three formats — advertise sampling alone and the extension stays hidden and Cogl still aborts.
+    *
+    * ADVERTISE == IMPLEMENT: all three are plain uncompressed UNORM formats the A5000 backs as SAMPLED
+    * + COLOR_ATTACHMENT + BLEND + linear-filterable; the wire carries them
+    * (infinigpu_vkformat_to_tex_format ↔ tex_format tags 16/17/18), the host uploads and samples them
+    * through the same path as every other sampled format, and rendering INTO one takes the same
+    * format-aware host executor (render_forwarded_format) every non-RGBA8/BGRA8 target has taken since
+    * ABI 0.16 — with that path's existing limitation, unchanged and not extended here: it replays a
+    * BUFFERLESS draw, so a vertex-buffered command list targeting a non-4-byte FBO renders flat.
+    *
+    * The ONE thing that had to be got right is the byte size — a mis-sized copy is the classic failure
+    * for a new texture format, and it sizes BOTH the wire's pixel-region carve and the render-target
+    * write-back. Both sides derive it from the same 2/4/8 table (tex_format::bytes_per_pixel on the
+    * wire, vk_format_get_blocksize in the gather), and forwarded_norm16_textures_sample_on_gpu proves
+    * the round trip on the A5000. */
+   case VK_FORMAT_R16_UNORM:
+   case VK_FORMAT_R16G16_UNORM:
+   case VK_FORMAT_R16G16B16A16_UNORM:
       return true;
    default:
       return false;
@@ -840,6 +1084,76 @@ infinigpu_sampled_only_format_supported(VkFormat format)
    }
 }
 
+/* PURE-INTEGER colour formats (ABI 0.25, wire tags 19/20) — SAMPLED **and** COLOR_ATTACHMENT.
+ *
+ * This is one of the three conjuncts that pin desktop GL at 2.1: `extensions->EXT_texture_integer`
+ * (main/version.c:287). st turns it on from `rendertarget_mapping` (st_extensions.c:787), which lists
+ * exactly R32G32B32A32_UINT **and** R32G32B32A32_SINT — both required, and probed with
+ * `PIPE_BIND_RENDER_TARGET | PIPE_BIND_SAMPLER_VIEW` (st_extensions.c:1175-1177). So sampling alone is
+ * not enough; the pair has to be renderable too, which is why they are NOT in the sampled-only set.
+ *
+ * Kept separate from infinigpu_sampled_format_supported() because integer formats must NOT claim the two
+ * feature bits that set carries unconditionally:
+ *   - SAMPLED_IMAGE_FILTER_LINEAR — Vulkan forbids linear filtering of a pure-integer format outright;
+ *     a sampler with LINEAR on one is invalid usage, and GL's own rule is the same (integer textures are
+ *     NEAREST-only). The wire's sampler_flags LINEAR bit is dropped for these in the gather.
+ *   - COLOR_ATTACHMENT_BLEND — there is no blending of integers in Vulkan or GL; the host builds the
+ *     forwarded pipeline with blend disabled whenever the target format is integer.
+ * Both omissions are what let zink pick the right sampler/blend state instead of us lying and the host
+ * failing pipeline creation.
+ *
+ * ADVERTISE == IMPLEMENT: 16 bytes/pixel, uncompressed, natively renderable+sampleable on the A5000; the
+ * wire carries them (infinigpu_vkformat_to_tex_format ↔ tex_format tags 19/20) and the host's
+ * format-aware executor renders into them — with one extra piece it needed and now has: an integer
+ * attachment's clear value lives in the `uint32`/`int32` arm of VkClearColorValue, never the `float32`
+ * arm, so the host converts the wire's f32 `bg` for these targets (a float32 clear on an integer
+ * attachment is undefined behaviour, not a wrong colour). */
+static bool
+infinigpu_integer_format_supported(VkFormat format)
+{
+   switch (format) {
+   case VK_FORMAT_R32G32B32A32_UINT:
+   case VK_FORMAT_R32G32B32A32_SINT:
+      return true;
+   default:
+      return false;
+   }
+}
+
+/* BLOCK-COMPRESSED sampled formats (ABI 0.25, wire tags 21-24) — the four RGTC/BC4/BC5 families.
+ *
+ * The second of the three GL-2.1 pins: `extensions->ARB_texture_compression_rgtc` (main/version.c:281).
+ * st takes it from `texture_mapping` (st_extensions.c:843), which needs ALL FOUR of RGTC1_UNORM,
+ * RGTC1_SNORM, RGTC2_UNORM, RGTC2_SNORM — but only as `PIPE_BIND_SAMPLER_VIEW` (st_extensions.c:1185-
+ * 1187), never as render targets. So: SAMPLED, and nothing that implies attachment usage.
+ * (zink never reads `feats.features.textureCompressionBC` — it decides compressed support purely from
+ * VkFormatProperties, so this table is the only thing standing between us and the extension.)
+ *
+ * BLIT_SRC is deliberately withheld even though the uncompressed sampled sets carry it: our
+ * CmdBlitImage2 resamples linear images texel-by-texel and cannot decode a 4x4 BC block, so claiming a
+ * compressed image is a general blit source would be exactly the advertise-without-implement the
+ * BLIT_DST comment at the top of GetPhysicalDeviceFormatProperties2 warns about. TRANSFER_SRC/DST are
+ * honest: those are byte copies, which is all an upload of pre-compressed blocks ever needs.
+ *
+ * THE THING TO GET RIGHT IS THE SIZE, and it is the one place these break the file's usual rule that a
+ * format has a bytes-per-PIXEL. BC4 is 8 bytes per 4x4 block (0.5 B/px), BC5 is 16 (1 B/px), and the
+ * image is stored as ceil(w/4)*ceil(h/4) blocks — so the wire sizes their pixel region with
+ * tex_format::block_bytes()/block_extent() rather than bytes_per_pixel(), which returns 0 for these tags
+ * precisely so a caller that used the old helper fails closed instead of carving a wrong-sized copy. */
+static bool
+infinigpu_compressed_format_supported(VkFormat format)
+{
+   switch (format) {
+   case VK_FORMAT_BC4_UNORM_BLOCK:   /* GL_COMPRESSED_RED_RGTC1 */
+   case VK_FORMAT_BC4_SNORM_BLOCK:   /* GL_COMPRESSED_SIGNED_RED_RGTC1 */
+   case VK_FORMAT_BC5_UNORM_BLOCK:   /* GL_COMPRESSED_RG_RGTC2 */
+   case VK_FORMAT_BC5_SNORM_BLOCK:   /* GL_COMPRESSED_SIGNED_RG_RGTC2 */
+      return true;
+   default:
+      return false;
+   }
+}
+
 VKAPI_ATTR void VKAPI_CALL
 infinigpu_GetPhysicalDeviceFormatProperties2(
    VkPhysicalDevice physicalDevice,
@@ -849,6 +1163,29 @@ infinigpu_GetPhysicalDeviceFormatProperties2(
    VkFormatProperties *p = &pFormatProperties->formatProperties;
    *p = (VkFormatProperties){ 0 };
 
+   /* BLIT_SRC IS REPORTED AND BACKED; BLIT_DST DELIBERATELY IS NOT. Read this before touching either
+    * bit on any format below — the pair is not symmetric here, and both halves are load-bearing.
+    *
+    * BLIT_SRC is now honest because infinigpu_CmdBlitImage2 exists (infinigpu_cmd_buffer.c) and
+    * really resamples between two linear host-mapped images. It has to be reported, not merely
+    * tolerated: GTK4 talks Vulkan directly to this ICD and derives GSK_GPU_IMAGE_BLIT from BLIT_SRC
+    * ALONE (gsk/gpu/gskvulkanimage.c:176-178), then GSK_GPU_IMAGE_CAN_MIPMAP from BLIT|FILTERABLE|
+    * RENDERABLE (:242-245). Withholding BLIT_SRC does not make GTK take a software path — it makes
+    * gsk_vulkan_device_check_format (:293-317) reject every format AND every fallback for any
+    * mipmappable offscreen, return NULL, and let gsk_gpu_copy_image dereference it. Both failure
+    * modes were observed live on nautilus: `segfault at 0 ip 0x0` with the bit and no entrypoint,
+    * `segfault at fffffffffffffff0` inside libgtk-4 without the bit. There is no third option where
+    * GTK copes; the entrypoint is the only way out.
+    *
+    * BLIT_DST stays off, and that is not an oversight. zink is the only other consumer of either bit
+    * and its native-blit gate needs BOTH (`src->obj->vkfeats & BLIT_SRC && dst->obj->vkfeats &
+    * BLIT_DST`, zink_blit.c:176-177), so with DST absent zink keeps using its draw-based
+    * util_blitter path — the path the live desktop already renders through. Restoring BLIT_SRC
+    * therefore changes nothing for zink. It is also the truthful answer: a blit DESTINATION here can
+    * only be mip level 0 of a linear image (CmdBlitImage2 drops any higher level, as CmdCopyImage2
+    * does), and VK_FILTER_LINEAR resolves to point sampling, so we should not claim every format is
+    * a fully general blit target. Keep them asymmetric. */
+
    if (infinigpu_format_supported(format)) {
       /* A linear image is both the render target (host DMA-writes it) and the
        * copy/readback/sampled source. */
@@ -857,9 +1194,7 @@ infinigpu_GetPhysicalDeviceFormatProperties2(
          VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BLEND_BIT |
          VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT |
          /* the wire sampler already does bilinear (sampler_flags LINEAR) — advertise it so zink
-          * exposes GL_LINEAR filtering / linear-filterable configs. NOT BLIT_DST: BLIT_SRC+DST
-          * would let zink pick native vkCmdBlitImage2 (unimplemented → SIGSEGV) over its safe
-          * draw-based blit fallback; keep BLIT_SRC only. */
+          * exposes GL_LINEAR filtering / linear-filterable configs. */
          VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT |
          VK_FORMAT_FEATURE_BLIT_SRC_BIT |
          VK_FORMAT_FEATURE_TRANSFER_SRC_BIT |
@@ -869,7 +1204,7 @@ infinigpu_GetPhysicalDeviceFormatProperties2(
    }
    if (infinigpu_depth_format_supported(format)) {
       /* A depth/stencil image is a render target (host depth-tests into it) and a
-       * sampled/blit/transfer source (shadow maps, readback). No BLEND on depth. */
+       * sampled/transfer source (shadow maps, readback). No BLEND on depth. */
       const VkFormatFeatureFlags dfeats =
          VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT |
          VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT |
@@ -885,11 +1220,17 @@ infinigpu_GetPhysicalDeviceFormatProperties2(
        * Advertising COLOR_ATTACHMENT here is what makes zink build the R8/R16/GR88/fp16 DRI configs
        * mutter's GLES3 gate demands ("No DRI config supports native format …"). Safe now: the host
        * actually backs the format (was the earlier DEVICE_LOST when it hardcoded RGBA8). */
+      /* BLIT_SRC but never BLIT_DST, exactly as on the RGBA8 set — see the block comment at the top
+       * of this function for the whole argument. The specific hazard on these formats: with BOTH
+       * bits, zink's blit_native() (zink_blit.c:176-177) would start issuing vkCmdBlitImage on an
+       * R8/RG8/fp16/fp32/packed texture for glBlitFramebuffer, glCopyTexSubImage, glGenerateMipmap
+       * and st's always-on PIPE_TEXTURE_TRANSFER_BLIT upload/download path (zink_screen.c:986-994).
+       * That would route the live desktop's texture traffic through the CPU blit instead of the
+       * draw-based util_blitter path it renders through today — a change with no upside here. */
       VkFormatFeatureFlags sfeats =
          VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT |
          VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT |
          VK_FORMAT_FEATURE_BLIT_SRC_BIT |
-         VK_FORMAT_FEATURE_BLIT_DST_BIT |
          VK_FORMAT_FEATURE_TRANSFER_SRC_BIT |
          VK_FORMAT_FEATURE_TRANSFER_DST_BIT;
       /* Linear filtering + colour blending are honest for the 8/16-bit float+unorm formats; the 32F
@@ -913,6 +1254,33 @@ infinigpu_GetPhysicalDeviceFormatProperties2(
          VK_FORMAT_FEATURE_TRANSFER_DST_BIT;
       p->optimalTilingFeatures |= ofeats;
       p->linearTilingFeatures |= ofeats;
+   }
+   if (infinigpu_integer_format_supported(format)) {
+      /* Pure-integer RGBA32 (see the predicate's comment): SAMPLED + COLOR_ATTACHMENT, and pointedly
+       * NEITHER filter-linear NOR attachment-blend — both are invalid on an integer format, and zink
+       * reads these bits to choose the sampler filter and the blend state it builds the pipeline with.
+       * BLIT_SRC stays off too: st would only want it for glBlitFramebuffer between integer FBOs, which
+       * must be a 1:1 copy anyway, and our CmdBlitImage2's LINEAR->point fallback has no meaning here. */
+      const VkFormatFeatureFlags ifeats =
+         VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT |
+         VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT |
+         VK_FORMAT_FEATURE_TRANSFER_SRC_BIT |
+         VK_FORMAT_FEATURE_TRANSFER_DST_BIT;
+      p->optimalTilingFeatures |= ifeats;
+      p->linearTilingFeatures |= ifeats;
+   }
+   if (infinigpu_compressed_format_supported(format)) {
+      /* RGTC/BC4/BC5 (see the predicate's comment): SAMPLED only — never an attachment, never BLIT_SRC.
+       * Linear filtering IS honest: the A5000 filters BC blocks in the texture unit, and GL expects
+       * GL_LINEAR to work on a compressed texture (it is the default minification filter). */
+      const VkFormatFeatureFlags cfeats =
+         VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT |
+         VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT |
+         VK_FORMAT_FEATURE_TRANSFER_SRC_BIT |
+         VK_FORMAT_FEATURE_TRANSFER_DST_BIT;
+      /* OPTIMAL only. A block-compressed image has no meaningful LINEAR-tiled layout to hand a CPU
+       * mapper, and reporting one would invite a host-mapped upload path that cannot exist. */
+      p->optimalTilingFeatures |= cfeats;
    }
    if (infinigpu_vertex_format_supported(format))
       p->bufferFeatures |= VK_FORMAT_FEATURE_VERTEX_BUFFER_BIT;
@@ -959,16 +1327,45 @@ infinigpu_GetPhysicalDeviceFormatProperties2(
    }
 }
 
+/* Sample counts offered for one concrete (format, tiling, usage) image shape. See the call site for why
+ * this must agree with VkPhysicalDeviceLimits::framebuffer*SampleCounts rather than blanket-report. */
+static VkSampleCountFlags
+infinigpu_image_sample_counts(const VkPhysicalDeviceImageFormatInfo2 *info)
+{
+   const VkImageUsageFlags attachment =
+      VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT;
+
+   if (info->tiling != VK_IMAGE_TILING_OPTIMAL)
+      return VK_SAMPLE_COUNT_1_BIT;
+   if (!(info->usage & attachment))
+      return VK_SAMPLE_COUNT_1_BIT;
+   if (info->usage & (VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT))
+      return VK_SAMPLE_COUNT_1_BIT;
+   /* Compressed and sampled-only families are never attachments; integer colour targets ARE renderable
+    * but multisampling one would need sampledImageIntegerSampleCounts to resolve anywhere useful. */
+   if (infinigpu_compressed_format_supported(info->format) ||
+       infinigpu_sampled_only_format_supported(info->format) ||
+       infinigpu_integer_format_supported(info->format))
+      return VK_SAMPLE_COUNT_1_BIT;
+
+   /* Moves in lockstep with framebufferColorSampleCounts above — see the block comment there. Both
+    * halves gate MaxSamples (zink re-asks here after checking the limits, zink_screen.c:1393-1406),
+    * so both must move together or the report is incoherent and desktop GL silently stays at 2.1. */
+   return VK_SAMPLE_COUNT_1_BIT | VK_SAMPLE_COUNT_2_BIT | VK_SAMPLE_COUNT_4_BIT;
+}
+
 VKAPI_ATTR VkResult VKAPI_CALL
 infinigpu_GetPhysicalDeviceImageFormatProperties2(
    VkPhysicalDevice physicalDevice,
    const VkPhysicalDeviceImageFormatInfo2 *pImageFormatInfo,
    VkImageFormatProperties2 *pImageFormatProperties)
 {
-   bool sampled_only = infinigpu_sampled_only_format_supported(pImageFormatInfo->format);
+   bool sampled_only = infinigpu_sampled_only_format_supported(pImageFormatInfo->format) ||
+                       infinigpu_compressed_format_supported(pImageFormatInfo->format);
    if ((!infinigpu_format_supported(pImageFormatInfo->format) &&
         !infinigpu_depth_format_supported(pImageFormatInfo->format) &&
         !infinigpu_sampled_format_supported(pImageFormatInfo->format) &&
+        !infinigpu_integer_format_supported(pImageFormatInfo->format) &&
         !sampled_only) ||
        pImageFormatInfo->type != VK_IMAGE_TYPE_2D)
       return VK_ERROR_FORMAT_NOT_SUPPORTED;
@@ -994,9 +1391,53 @@ infinigpu_GetPhysicalDeviceImageFormatProperties2(
 
    pImageFormatProperties->imageFormatProperties = (VkImageFormatProperties){
       .maxExtent = { 16384, 16384, 1 },
-      .maxMipLevels = 1,
+      /* THE COMPLETE MIP CHAIN for maxExtent (floor(log2(16384)) + 1 = 15) — which is also the only
+       * spec-legal answer: VkImageFormatProperties::maxMipLevels "must be equal to the number of levels
+       * in the complete mipmap chain" whenever the format/usage combination is supported at all.
+       *
+       * Reporting 1 was NOT a conservative under-promise, it was a hard failure switch. zink sets
+       * `ici->mipLevels = templ->last_level + 1` (zink_resource.c:723) and check_ici() rejects the image
+       * outright on `ici->mipLevels > image_props.maxMipLevels` (zink_resource.c:397). eval_ici()'s retry
+       * ladder only ever varies usage flags / MUTABLE_FORMAT / EXTENDED_USAGE / tiling / modifiers — it
+       * NEVER lowers mipLevels — so there is no fallback: resource_object_create returns NULL and
+       * st/mesa raises GL_OUT_OF_MEMORY for the texture. Nothing upstream sees it coming either:
+       * zink_is_format_supported() does not consult maxMipLevels, so st_choose_format happily picks the
+       * format first, and MaxTextureLevels is advertised as 15 from caps->max_texture_2d_size.
+       *
+       * On this desktop that lands on exactly one texture: THE WALLPAPER. It is the only texture GNOME
+       * mipmaps — meta-background-content.c:567 selects LINEAR_MIPMAP_NEAREST for the on-screen draw and
+       * meta-background.c:633 LINEAR_MIPMAP_LINEAR for the pre-render, which makes
+       * _cogl_texture_2d_pre_paint raise GL_TEXTURE_MAX_LEVEL and call glGenerateMipmap
+       * (cogl-texture-driver-gl.c:452-477), forcing st to reallocate the resource with the full chain.
+       * It is also the only texture mutter creates with META_TEXTURE_ALLOW_SLICING, so a failed
+       * allocation drops it onto cogl_texture_2d_sliced_new_with_size (cogl-utils.c:88-111) — the path
+       * mutter's own comment (meta-background-content.c:56-63) says breaks its GLSL pipeline. The GDM
+       * greeter is untouched by all of this because it creates no BackgroundManager at all
+       * (gnome-shell js/ui/layout.js:543-560), which matches the wallpaper being the one broken surface.
+       *
+       * ADVERTISE == IMPLEMENT, precisely: this promises the image can be CREATED with a mip chain, and
+       * it can — vkCreateImage never rejected mipLevels, memory binds, and level 0 (the only level any
+       * sampler here reads: TextureDescWire carries one level sized from vk.extent) renders, uploads and
+       * samples exactly as before. Levels above 0 are not backed, and since the paired change in
+       * infinigpu_cmd_buffer.c they are DROPPED rather than aliased onto level 0 — so a mip chain zink
+       * generates is discarded instead of scribbling over the base image. That is the same observable
+       * behaviour as GL_TEXTURE_MAX_LEVEL = 0, which is what mutter asks for at 1:1 scale anyway
+       * (get_best_mipmap_level returns 0 for a monitor-sized wallpaper, meta-background.c:739-756).
+       * The two changes are load-bearing on each other: do not raise this without that drop. */
+      .maxMipLevels = 15,
       .maxArrayLayers = 2048,
-      .sampleCounts = VK_SAMPLE_COUNT_1_BIT,
+      /* The SECOND half of the MaxSamples >= 4 gate, and the one that is easy to miss: after zink has
+       * checked framebufferColorSampleCounts it re-asks HERE and vetoes on
+       * `!(sample_count & image_props.sampleCounts)` (zink_screen.c:1393-1406). Reporting 4x in
+       * VkPhysicalDeviceLimits but 1x here leaves desktop GL at 2.1 with no diagnostic anywhere.
+       *
+       * Mirror the limits exactly rather than blanket-reporting 4x, so the answer stays truthful per
+       * usage: multisampling is offered only for an ATTACHMENT (colour or depth/stencil) in OPTIMAL
+       * tiling, and never when the image is also to be SAMPLED — a >1-sample sampled image is a
+       * sampler2DMS, whose per-sample texels a resolve-on-writeback target does not retain (see the
+       * sampledImage*SampleCounts note in infinigpu_get_properties). LINEAR tiling is excluded because
+       * Vulkan has no multisample linear images at all. */
+      .sampleCounts = infinigpu_image_sample_counts(pImageFormatInfo),
       .maxResourceSize = 1ULL << 31,
    };
 

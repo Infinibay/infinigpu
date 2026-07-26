@@ -153,8 +153,11 @@ infinigpu_graphics_pipeline_init(struct infinigpu_device *dev,
          uint32_t bi = vi->pVertexBindingDescriptions[b].binding;
          if (bi == 0)
             p->vertex_stride = vi->pVertexBindingDescriptions[b].stride;
-         if (bi < INFINIGPU_MAX_VBINDINGS)
+         if (bi < INFINIGPU_MAX_VBINDINGS) {
             p->binding_stride[bi] = vi->pVertexBindingDescriptions[b].stride;
+            p->binding_instance_rate[bi] =
+               vi->pVertexBindingDescriptions[b].inputRate == VK_VERTEX_INPUT_RATE_INSTANCE;
+         }
       }
       for (uint32_t a = 0; a < vi->vertexAttributeDescriptionCount; a++) {
          const VkVertexInputAttributeDescription *ad = &vi->pVertexAttributeDescriptions[a];
@@ -187,6 +190,22 @@ infinigpu_graphics_pipeline_init(struct infinigpu_device *dev,
          df |= INFINIGPU_DEPTH_WRITE;
       df |= ((uint32_t)ds->depthCompareOp & 0x7u) << INFINIGPU_DEPTH_COMPARE_SHIFT;
       p->depth_flags = df;
+   }
+
+   /* ABI 0.25: the rasterization sample count. Vulkan requires every attachment in the subpass to agree
+    * with this, so it is the one authoritative place the MSAA-ness of a pass is stated. Absent state
+    * (or the 1x default) is single-sample, which is the pre-0.25 wire value byte for byte.
+    *
+    * Only 1/2/4 are ever forwarded because those are exactly the counts the ICD advertises in
+    * framebufferColorSampleCounts; anything else is clamped DOWN to single-sample here rather than
+    * passed through, so a host can trust the field without re-deriving what we promised. Clamping down
+    * (aliased output) is the fail-safe direction — forwarding a count the host cannot build an
+    * attachment for would fail render-pass creation and lose the frame entirely. */
+   p->raster_samples = 1;
+   if (ci->pMultisampleState) {
+      uint32_t s = (uint32_t)ci->pMultisampleState->rasterizationSamples;
+      if (s == 2 || s == 4)
+         p->raster_samples = s;
    }
 
    /* Phase-2d-A5: pack the static rasterization + blend state into a ForwardedCmdListTail.raster_flags
@@ -225,6 +244,16 @@ infinigpu_graphics_pipeline_init(struct infinigpu_device *dev,
       p->color_write_mask =
          INFINIGPU_COLOR_WRITE_SET |
          ((uint32_t)cb->pAttachments[0].colorWriteMask & INFINIGPU_COLOR_WRITE_RGBA);
+   /* ABI 0.21: pColorBlendState->blendConstants (glBlendColor). Captured whenever a colour-blend state
+    * exists — NOT gated on blendEnable — because the wire's absence marker must mean "this pipeline
+    * carried no blend state at all", not "blending happened to be off". The host has been honouring the
+    * FULL blend equation since ABI 0.15, VK_BLEND_FACTOR_CONSTANT_COLOR included, while these four
+    * floats went nowhere; every CONSTANT_* factor therefore multiplied by an unwritten (0,0,0,0) and
+    * Cogl's blend-strings case rendered #000000 for #404040. */
+   if (cb) {
+      memcpy(p->blend_constants, cb->blendConstants, sizeof p->blend_constants);
+      p->has_blend_constants = true;
+   }
    if (cb && cb->attachmentCount > 0 && cb->pAttachments &&
        cb->pAttachments[0].blendEnable) {
       rf |= INFINIGPU_RASTER_BLEND;
@@ -282,6 +311,13 @@ infinigpu_graphics_pipeline_init(struct infinigpu_device *dev,
             break;
          case VK_DYNAMIC_STATE_PRIMITIVE_TOPOLOGY:
             p->dynamic_mask |= INFINIGPU_DYN_TOPOLOGY;
+            break;
+         /* ABI 0.21: with this declared, pColorBlendState->blendConstants above is a spec-ignored
+          * placeholder and the real value arrives via vkCmdSetBlendConstants. zink declares it on every
+          * graphics pipeline (zink_pipeline.c) and pushes glBlendColor through the dynamic setter, so
+          * without this bit the static capture — usually zeroes — would win on every GL app. */
+         case VK_DYNAMIC_STATE_BLEND_CONSTANTS:
+            p->dynamic_mask |= INFINIGPU_DYN_BLEND_CONSTANTS;
             break;
          default:
             break; /* viewport/scissor/others handled elsewhere or ignored (full-frame) */

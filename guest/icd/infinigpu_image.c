@@ -9,6 +9,7 @@
  */
 
 #include "infinigpu_private.h"
+#include "infinigpu_forwarded.h"   /* INFINIGPU_TEX_SWIZZLE_* — the ABI 0.20 component-mapping mirror */
 #include "infinigpu_kmd.h"   /* infinigpu_unregister_blob — release a texture-by-reference res_id */
 
 #include <drm_fourcc.h>
@@ -32,10 +33,24 @@ infinigpu_image_create(VkDevice _device, const VkImageCreateInfo *pCreateInfo,
    if (!image)
       return vk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
 
-   const uint32_t bpp = vk_format_get_blocksize(pCreateInfo->format);
-   /* Packed rows: pitch == width*bpp so the host's tightly-packed DMA writeback
-    * lands exactly, and GetImageSubresourceLayout reports the same stride. */
-   image->row_pitch = pCreateInfo->extent.width * bpp;
+   /* Packed rows: pitch == one row of BLOCKS so the host's tightly-packed DMA writeback lands
+    * exactly, and GetImageSubresourceLayout reports the same stride.
+    *
+    * `vk_format_get_blocksize` is bytes per BLOCK, not per pixel — they coincide only for the
+    * uncompressed formats where the block is 1x1. For the RGTC/BC4/BC5 families this ICD advertises
+    * as sampled (see `infinigpu_compressed_format_supported`), a block is 4x4 pixels, so a row holds
+    * ceil(width/4) blocks and the image holds ceil(height/4) block-rows. Multiplying by width and
+    * height instead gave a 4x-too-wide pitch and a 16x-too-large allocation, and — far worse — made
+    * `infinigpu_run_upload` read width*height*blocksize bytes out of a staging buffer holding only
+    * ceil(w/4)*ceil(h/4)*blocksize, i.e. a ~16x over-read past the end of the guest mapping.
+    *
+    * blockwidth/blockheight are 1 for every uncompressed format, so this is the identical arithmetic
+    * as before for everything that already worked. */
+   const uint32_t bpb = vk_format_get_blocksize(pCreateInfo->format);
+   const uint32_t bw = MAX2(vk_format_get_blockwidth(pCreateInfo->format), 1u);
+   const uint32_t bh = MAX2(vk_format_get_blockheight(pCreateInfo->format), 1u);
+   image->row_pitch = DIV_ROUND_UP(pCreateInfo->extent.width, bw) * bpb;
+   const uint32_t block_rows = DIV_ROUND_UP(pCreateInfo->extent.height, bh);
 
    /* VK_EXT_image_drm_format_modifier import path: an EXPLICIT create info carries the exact
     * plane layout (row pitch) the exporter used. Honour it so an imported dma-buf's stride
@@ -50,8 +65,7 @@ infinigpu_image_create(VkDevice _device, const VkImageCreateInfo *pCreateInfo,
       image->row_pitch = modx->pPlaneLayouts[0].rowPitch;
 
    image->alignment = INFINIGPU_MEM_ALIGN;
-   image->size = align64((uint64_t)image->row_pitch * pCreateInfo->extent.height *
-                            pCreateInfo->arrayLayers,
+   image->size = align64((uint64_t)image->row_pitch * block_rows * pCreateInfo->arrayLayers,
                          INFINIGPU_MEM_ALIGN);
 
    IGPU_TRACE("CreateImage: format=%d %ux%u usage=0x%x tiling=%d -> size=%llu",
@@ -122,7 +136,14 @@ infinigpu_GetImageMemoryRequirements2(VkDevice _device,
    vk_foreach_struct(ext, pMemoryRequirements->pNext) {
       if (ext->sType == VK_STRUCTURE_TYPE_MEMORY_DEDICATED_REQUIREMENTS) {
          VkMemoryDedicatedRequirements *ded = (void *)ext;
-         /* Require a dedicated allocation so every image is bound at offset 0 of its own BO.
+         /* This is the implementation half of VK_KHR_dedicated_allocation (advertised in
+          * infinigpu_device_extensions — the extension has no entrypoints, only this struct and
+          * VkMemoryDedicatedAllocateInfo, which AllocateMemory honours by giving every allocation its
+          * own dumb BO). Advertising the STRING is what makes these flags bind: zink reads them here
+          * but only acts on them — chaining VkMemoryDedicatedAllocateInfo, hence ZINK_ALLOC_NO_SUBALLOC
+          * — when have_KHR_dedicated_allocation is set from the enumerated extension list.
+          *
+          * Require a dedicated allocation so every image is bound at offset 0 of its own BO.
           * Interim fix: the host writeback (DMA to the scanout / render target) uses the BO base
           * address and ignores VkBindImageMemoryInfo::memoryOffset, while the read paths add it —
           * so a sub-allocated image (VMA binds many images into one VkDeviceMemory at nonzero
@@ -198,6 +219,43 @@ infinigpu_GetImageDrmFormatModifierPropertiesEXT(
    return VK_SUCCESS;
 }
 
+/* One VkComponentSwizzle -> the wire's tex_swizzle channel code. The wire stores the Vulkan enum value
+ * VERBATIM (the same discipline the cull-mode and blend-factor fields use), so this is a range check,
+ * not a translation: anything outside VK's 0..6 is a malformed input and degrades to IDENTITY rather
+ * than being forwarded as a code the host would reject. */
+static uint32_t
+infinigpu_swizzle_channel(VkComponentSwizzle c)
+{
+   switch (c) {
+   case VK_COMPONENT_SWIZZLE_IDENTITY: return INFINIGPU_TEX_SWIZZLE_IDENTITY;
+   case VK_COMPONENT_SWIZZLE_ZERO:     return INFINIGPU_TEX_SWIZZLE_ZERO;
+   case VK_COMPONENT_SWIZZLE_ONE:      return INFINIGPU_TEX_SWIZZLE_ONE;
+   case VK_COMPONENT_SWIZZLE_R:        return INFINIGPU_TEX_SWIZZLE_R;
+   case VK_COMPONENT_SWIZZLE_G:        return INFINIGPU_TEX_SWIZZLE_G;
+   case VK_COMPONENT_SWIZZLE_B:        return INFINIGPU_TEX_SWIZZLE_B;
+   case VK_COMPONENT_SWIZZLE_A:        return INFINIGPU_TEX_SWIZZLE_A;
+   default:                            return INFINIGPU_TEX_SWIZZLE_IDENTITY;
+   }
+}
+
+/* Pack a VkComponentMapping into the ABI 0.20 tex_swizzle word (one channel per byte).
+ *
+ * NORMALIZED: the component-identity mapping (R,G,B,A) — which is what Mesa's vk_image_view_init
+ * resolves an all-IDENTITY `components` to — packs back to 0, the wire's "no swizzle" encoding. So the
+ * overwhelmingly common unswizzled texture keeps sending a zero word (byte-identical to a pre-0.20
+ * texdesc, and one cache key host-side) instead of an equivalent-but-different 0x06050403. */
+static uint32_t
+infinigpu_pack_swizzle(VkComponentMapping m)
+{
+   const uint32_t w = INFINIGPU_TEX_SWIZZLE_PACK(infinigpu_swizzle_channel(m.r),
+                                                 infinigpu_swizzle_channel(m.g),
+                                                 infinigpu_swizzle_channel(m.b),
+                                                 infinigpu_swizzle_channel(m.a));
+   const uint32_t identity = INFINIGPU_TEX_SWIZZLE_PACK(INFINIGPU_TEX_SWIZZLE_R, INFINIGPU_TEX_SWIZZLE_G,
+                                                        INFINIGPU_TEX_SWIZZLE_B, INFINIGPU_TEX_SWIZZLE_A);
+   return w == identity ? INFINIGPU_TEX_SWIZZLE_IDENTITY : w;
+}
+
 VKAPI_ATTR VkResult VKAPI_CALL
 infinigpu_CreateImageView(VkDevice _device, const VkImageViewCreateInfo *pCreateInfo,
                           const VkAllocationCallbacks *pAllocator, VkImageView *pView)
@@ -209,6 +267,20 @@ infinigpu_CreateImageView(VkDevice _device, const VkImageViewCreateInfo *pCreate
       return vk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
 
    view->image = infinigpu_image_from_handle(pCreateInfo->image);
+   /* ABI 0.20 — CAPTURE THE COMPONENT MAPPING. Read it from vk.swizzle, not from
+    * pCreateInfo->components: vk_image_view_init has already resolved every VK_COMPONENT_SWIZZLE_
+    * IDENTITY to the concrete R/G/B/A that channel means, so one canonical form reaches the packer and
+    * a mapping like (IDENTITY, G, IDENTITY, ONE) can't be half-normalized. Throwing this away was the
+    * bug: zink sets caps->texture_swizzle unconditionally and puts EVERY GL swizzle here — the
+    * GL_ALPHA / GL_LUMINANCE / GL_LUMINANCE_ALPHA emulation (an R8/RG8 image + a swizzle) and
+    * zink_clamp_void_swizzle's A = ONE for an alpha-less texture, e.g. mutter's RGB background image.
+    * A sampled texture forwards this word and the host applies it to its own sampled view. */
+   view->swizzle = infinigpu_pack_swizzle(view->vk.swizzle);
+   /* A VkSamplerYcbcrConversionInfo may be chained onto pCreateInfo (vk_image_view_init parses it into
+    * vk.format/vk.view_format). Nothing is read from it here on purpose: infinigpu_CreateSamplerYcbcr
+    * Conversion only ever returns a conversion that is an exact no-op — identity mapping, RGB_IDENTITY
+    * model, single-plane format — and refuses every conversion that would change a sampled value, so
+    * the swizzle packed above is the whole transformation this view describes. See the long note there. */
    *pView = infinigpu_image_view_to_handle(view);
    return VK_SUCCESS;
 }

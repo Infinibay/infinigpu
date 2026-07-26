@@ -19,7 +19,9 @@
 #include "infinigpu_forwarded.h" /* INFINIGPU_SAMPLER_BORDER_* presets */
 
 #include "vk_alloc.h"
+#include "vk_common_entrypoints.h" /* vk_common_CreateSamplerYcbcrConversion */
 #include "vk_descriptor_update_template.h"
+#include "vk_format.h"             /* vk_format_get_ycbcr_info */
 #include "vk_log.h"
 #include "vk_object.h"
 #include "vk_util.h"
@@ -97,16 +99,29 @@ infinigpu_CreateSampler(VkDevice _device, const VkSamplerCreateInfo *pCreateInfo
    if (!s)
       return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
 
-   /* The wire carries linear-vs-nearest + repeat/clamp-edge/clamp-border addressing (see sampler_flags).
-    * CLAMP_TO_BORDER (ABI 0.15) also carries a border-colour PRESET: map the app's VkBorderColor to one
-    * of the three standard FLOAT presets (transparent/opaque black, opaque white). A custom float/int
-    * border colour degrades to opaque-black — the safest neutral (never bleeds the edge texel). */
+   /* The wire carries linear-vs-nearest + PER-AXIS repeat/clamp-edge/clamp-border addressing (see
+    * sampler_flags). CLAMP_TO_BORDER (ABI 0.15) also carries a border-colour PRESET: map the app's
+    * VkBorderColor to one of the three standard FLOAT presets (transparent/opaque black, opaque white).
+    * A custom float/int border colour degrades to opaque-black — the safest neutral (never bleeds the
+    * edge texel).
+    *
+    * ABI 0.21: addressModeV is captured SEPARATELY. This used to read addressModeU alone and the wire
+    * had one repeat bit for the whole sampler, so a (GL_REPEAT, GL_CLAMP_TO_EDGE) sampler — which
+    * Cogl's wrap-modes conformance case builds, along with its mirror — wrongly repeated T.
+    * addressModeW is deliberately NOT captured: this driver only ever creates VK_IMAGE_TYPE_2D images
+    * and VK_IMAGE_VIEW_TYPE_2D views (see GetPhysicalDeviceImageFormatProperties2, which rejects every
+    * other type outright), so no sampler here evaluates an R coordinate and W addresses nothing. The
+    * host mirrors U onto W to keep the VkSampler well-defined. */
    s->linear = (pCreateInfo->magFilter == VK_FILTER_LINEAR);
    s->repeat = (pCreateInfo->addressModeU == VK_SAMPLER_ADDRESS_MODE_REPEAT);
    s->clamp_to_border =
       (pCreateInfo->addressModeU == VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER);
+   s->repeat_v = (pCreateInfo->addressModeV == VK_SAMPLER_ADDRESS_MODE_REPEAT);
+   s->clamp_to_border_v =
+      (pCreateInfo->addressModeV == VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER);
    s->border = INFINIGPU_SAMPLER_BORDER_TRANSPARENT_BLACK;
-   if (s->clamp_to_border) {
+   /* One borderColor per sampler in Vulkan, so the preset is read once for whichever axis clamps. */
+   if (s->clamp_to_border || s->clamp_to_border_v) {
       switch (pCreateInfo->borderColor) {
       case VK_BORDER_COLOR_FLOAT_OPAQUE_WHITE:
       case VK_BORDER_COLOR_INT_OPAQUE_WHITE:
@@ -122,8 +137,111 @@ infinigpu_CreateSampler(VkDevice _device, const VkSamplerCreateInfo *pCreateInfo
       }
    }
 
+   /* A VkSamplerYcbcrConversionInfo may be chained here (and onto vkCreateImageView). We do not read
+    * it, and that is CORRECT rather than an omission: infinigpu_CreateSamplerYcbcrConversion below
+    * only ever hands out a conversion that is an exact no-op, so the only handle that can reach this
+    * point describes a transformation there is nothing to do for. Every conversion that would change
+    * a sampled value is refused at creation, so it can never arrive here unnoticed. */
+
    *pSampler = infinigpu_sampler_to_handle(s);
    return VK_SUCCESS;
+}
+
+/* ------------------------------------------- sampler Y'CbCr conversion
+ *
+ * Why this override exists at all. We advertise VK_KHR_sampler_ycbcr_conversion + the
+ * samplerYcbcrConversion feature because GTK4 hard-asserts them for any device that also advertises
+ * dmabuf import (gdk/gdkvulkancontext.c:1813) — see the long note on the extension table in
+ * infinigpu_physical_device.c. The extension is core in Vulkan 1.1 and we report apiVersion 1.3, so
+ * its two entrypoints were ALREADY dispatchable before that change: Mesa's runtime supplies
+ * vk_common_Create/DestroySamplerYcbcrConversion and vk_device_init merges them in. There is no
+ * NULL-dispatch hazard here — the hazard is the opposite one. vk_common's create is a pure allocator:
+ * it accepts any format, any model, any range, any swizzle, and returns a handle. This driver's
+ * forwarded-draw path has NO channel for a chroma conversion (the wire's TextureDescWire carries one
+ * packed-linear level-0 plane plus a filter/wrap/swizzle word), so it would ignore that handle and
+ * sample the raw plane — a green/magenta image presented as if it were correct. A fake that renders
+ * wrong colours is worse than a clean failure, so we fail CLOSED.
+ *
+ * What we genuinely back, and why it is exactly this and no more:
+ *
+ *  - The format must not be a Y'CbCr format at all (vk_format_get_ycbcr_info == NULL). Every
+ *    multi-planar format is out of reach by construction, not by policy: an infinigpu image is ONE
+ *    DRM dumb BO holding ONE packed-linear level-0 plane, and the submit-time gather in
+ *    infinigpu_sync.c reads exactly that — one base address, one row pitch, one bytes-per-pixel. It
+ *    has no representation for a second or third plane, for a per-plane VkDeviceMemory (the DISJOINT
+ *    case), or for a plane whose extent is halved by chroma subsampling. Supporting 2/3-plane YUV is
+ *    not a missing branch, it is a wire-format change (per-plane addresses + subsample factors) plus
+ *    real conversion state on the host sampler. We also enumerate no such format anywhere in
+ *    infinigpu_GetPhysicalDeviceFormatProperties2, so this arm can only be reached by an app that
+ *    ignored the format report.
+ *
+ *  - The model must be RGB_IDENTITY and the range ITU_FULL. Any other model (BT.601/709/2020) is a
+ *    matrix multiply plus a narrow-range expansion applied inside the sampler. The A5000 could do it,
+ *    but the wire cannot ask for it, so claiming it would be the same silent lie.
+ *
+ *  - The component mapping must be identity. A conversion's swizzle is applied BEFORE the model
+ *    conversion and the spec requires the image view's own components to be identity when a
+ *    conversion is attached, so the swizzle would have to travel from the conversion object into the
+ *    ABI 0.20 swizzle word that infinigpu_CreateImageView packs today. That is plumbing we have not
+ *    done; until it is done, refusing is the honest answer.
+ *
+ * What is left after those three is a conversion that is a literal no-op — an identity swizzle, no
+ * range expansion, no matrix, no chroma reconstruction (there is no subsampled plane to reconstruct)
+ * — so a sampler or image view carrying it behaves identically to one that does not. That case we
+ * implement exactly, by delegating to the runtime object, and it is the only reason to accept
+ * anything instead of refusing unconditionally: it keeps an import path that happens to wrap a plain
+ * RGBA/BGRA image in a formal conversion working, correctly.
+ *
+ * Reachability, for the record: GTK never calls this. gsk_vulkan_ycbcr_is_supported()
+ * (gsk/gpu/gskvulkanimage.c:118-127) refuses to define a conversion for any format that does not
+ * report VK_FORMAT_FEATURE_{COSITED,MIDPOINT}_CHROMA_SAMPLES_BIT, and we report those for no format.
+ * This is the guard that makes that report load-bearing instead of merely true.
+ *
+ * On the return code: the spec lists only the two out-of-memory errors for this entrypoint, so
+ * VK_ERROR_FORMAT_NOT_SUPPORTED is out of its letter. It is deliberate. The alternatives are to
+ * succeed and lie, or to abort the client; a real, checkable failure code lets a caller that ignored
+ * the format report notice and fall back, and it shows up in the log instead of on the screen. */
+VKAPI_ATTR VkResult VKAPI_CALL
+infinigpu_CreateSamplerYcbcrConversion(VkDevice _device,
+                                       const VkSamplerYcbcrConversionCreateInfo *pCreateInfo,
+                                       const VkAllocationCallbacks *pAllocator,
+                                       VkSamplerYcbcrConversion *pYcbcrConversion)
+{
+   VK_FROM_HANDLE(infinigpu_device, dev, _device);
+   const VkComponentMapping *m = &pCreateInfo->components;
+
+   /* format == UNDEFINED is the Android external-format case (VkExternalFormatANDROID carries the
+    * real format out of band); we have no VkFormat to reason about, so it falls out here too. */
+   if (pCreateInfo->format == VK_FORMAT_UNDEFINED ||
+       vk_format_get_ycbcr_info(pCreateInfo->format) != NULL)
+      return vk_errorf(dev, VK_ERROR_FORMAT_NOT_SUPPORTED,
+                       "infinigpu: Y'CbCr conversion on format %u — multi-planar / chroma-subsampled "
+                       "formats are not backed (one packed-linear plane per image)",
+                       pCreateInfo->format);
+
+   if (pCreateInfo->ycbcrModel != VK_SAMPLER_YCBCR_MODEL_CONVERSION_RGB_IDENTITY ||
+       pCreateInfo->ycbcrRange != VK_SAMPLER_YCBCR_RANGE_ITU_FULL)
+      return vk_errorf(dev, VK_ERROR_FORMAT_NOT_SUPPORTED,
+                       "infinigpu: Y'CbCr model %u / range %u — the wire carries no colour-model "
+                       "conversion; only RGB_IDENTITY + ITU_FULL is backed",
+                       pCreateInfo->ycbcrModel, pCreateInfo->ycbcrRange);
+
+   if (!(m->r == VK_COMPONENT_SWIZZLE_IDENTITY || m->r == VK_COMPONENT_SWIZZLE_R) ||
+       !(m->g == VK_COMPONENT_SWIZZLE_IDENTITY || m->g == VK_COMPONENT_SWIZZLE_G) ||
+       !(m->b == VK_COMPONENT_SWIZZLE_IDENTITY || m->b == VK_COMPONENT_SWIZZLE_B) ||
+       !(m->a == VK_COMPONENT_SWIZZLE_IDENTITY || m->a == VK_COMPONENT_SWIZZLE_A))
+      return vk_errorf(dev, VK_ERROR_FORMAT_NOT_SUPPORTED,
+                       "infinigpu: Y'CbCr conversion component mapping is not identity — the "
+                       "conversion's swizzle is not routed to the wire's texture swizzle");
+
+   if (pCreateInfo->forceExplicitReconstruction)
+      return vk_errorf(dev, VK_ERROR_FORMAT_NOT_SUPPORTED,
+                       "infinigpu: forceExplicitReconstruction is not backed");
+
+   /* Everything that survives the gauntlet is an exact no-op; the runtime object records it and the
+    * sampler/image-view paths correctly have nothing to do with it. */
+   return vk_common_CreateSamplerYcbcrConversion(_device, pCreateInfo, pAllocator,
+                                                 pYcbcrConversion);
 }
 
 VKAPI_ATTR void VKAPI_CALL
