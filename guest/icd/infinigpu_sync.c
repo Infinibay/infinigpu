@@ -593,6 +593,52 @@ infinigpu_vformat_size(uint32_t fmt)
    }
 }
 
+/* Does this command buffer supply vertex input the cmdlist gather can actually read?
+ *
+ * ONE spelling of the question, deliberately, because the previous arrangement had two and they
+ * drifted. infinigpu_forward_current_pass() decided WHETHER to run the gather using its own
+ * predicate while infinigpu_replay_cmdlist() decided whether the gather SUCCEEDED using a
+ * different one, and the routing side kept being wrong in a new way:
+ *
+ *   - originally `p->vertex_stride > 0 && cmd->vbuf`, which asks the pipeline for the stride.
+ *     We advertise EXT_extended_dynamic_state, so zink declares
+ *     VK_DYNAMIC_STATE_VERTEX_INPUT_BINDING_STRIDE and that static field is ALWAYS zero; the
+ *     live stride arrives per draw in vkCmdBindVertexBuffers2::pStrides. Decoded into
+ *     cmd->vbuf_strides[] and honoured by the gather, but never by the gate that decides
+ *     whether the gather runs.
+ *   - then ABI 0.23 bolted on a per-instance-binding scan, because a pipeline whose only input
+ *     is a per-instance binding also leaves binding 0's stride at zero (GSK's shape: the vertex
+ *     shader derives quad corners from gl_VertexIndex and reads every real input per instance).
+ *     That patched one symptom of the same wrong question.
+ *
+ * The consequence of getting it wrong is severe and silent: the draw falls to the Phase-1
+ * bufferless op, which forwards no vertices, no descriptors and no texture, and unconditionally
+ * clears the whole target. Mesa's u_blitter / util_gen_mipmap / format-conversion shaders bind a
+ * SAMPLER and no uniform block, so on desktop GL — where Cogl lets the driver convert formats —
+ * every converting upload landed as a flat clear.
+ *
+ * So the gate now asks the gather's own question: is there at least one attribute whose binding
+ * has a bound, mapped buffer holding at least that attribute's first element? Stride does not
+ * enter it. A stride-0 binding is a CONSTANT attribute, which supplies every element and is as
+ * valid as any array. */
+static bool
+infinigpu_has_gatherable_vertex_input(const struct infinigpu_cmd_buffer *cmd,
+                                      const struct infinigpu_pipeline *p)
+{
+   for (uint32_t a = 0; a < p->attr_count; a++) {
+      /* Bounded at capture (infinigpu_pipeline.c drops attributes past INFINIGPU_MAX_VBINDINGS). */
+      const uint32_t b = p->attrs[a].binding;
+      const struct infinigpu_buffer *bb = cmd->vbufs[b];
+      if (!bb || !bb->map)
+         continue;
+      const uint64_t first_byte = (uint64_t)cmd->vbuf_offsets[b] + p->attrs[a].offset;
+      if (first_byte + infinigpu_vformat_size(p->attrs[a].format) > bb->total_size)
+         continue;   /* not even one element fits — the gather zero-fills it, it bounds nothing */
+      return true;
+   }
+   return false;
+}
+
 /* Map a guest texture's VkFormat → wire tex_format tag (ABI 0.16). Returns INFINIGPU_TEX_FORMAT_
  * UNSUPPORTED for a format the wire can't carry yet, so the caller forwards a placeholder rather than
  * mis-tagging the pixels. Mirrors infinigpu-replay's map_tex_format + the Rust tex_format module. */
@@ -1073,7 +1119,9 @@ infinigpu_replay_cmdlist(struct infinigpu_device *dev, struct infinigpu_cmd_buff
        * Such a binding bounds NOTHING (it can supply any number of elements), so it must not enter the
        * min() below; it only has to fit its single element. */
       uint32_t stream_max[2] = { UINT32_MAX, UINT32_MAX };   /* [0] = per-vertex, [1] = per-instance */
-      bool any_valid = false;
+      /* Same helper the routing gate used to get here, so "we chose this path" and "this path can
+       * run" can never disagree again. The loop below only sizes the streams. */
+      const bool any_valid = infinigpu_has_gatherable_vertex_input(cmd, p);
       for (uint32_t a = 0; a < p->attr_count; a++) {
          const int s = per_inst[a] ? 1 : 0;
          uint32_t b = p->attrs[a].binding;
@@ -1084,14 +1132,11 @@ infinigpu_replay_cmdlist(struct infinigpu_device *dev, struct infinigpu_cmd_buff
          uint64_t first_byte = (uint64_t)cmd->vbuf_offsets[b] + p->attrs[a].offset;
          if (first_byte + asize[a] > bb->total_size)
             continue;   /* not even one element of this attribute fits — zero-fill it */
-         if (bstride == 0) {
-            any_valid = true;   /* constant attribute: supplies every element, bounds none */
-            continue;
-         }
+         if (bstride == 0)
+            continue;   /* constant attribute: supplies every element, bounds none */
          uint32_t vc = (uint32_t)((bb->total_size - first_byte - asize[a]) / bstride) + 1u;
          if (vc < stream_max[s])
             stream_max[s] = vc;
-         any_valid = true;
       }
       /* A stream nothing bounded (every attribute constant, or none of them bound) takes its element
        * count from the DRAWS — the highest element any draw reads. Indexed draws index the vertex
@@ -1947,29 +1992,25 @@ infinigpu_forward_current_pass(struct infinigpu_device *dev,
                           "color attachment has no bound memory");
 
       /* The command-list path carries the full draw state (vertex buffer, UBO/SSBO, textures, dynamic
-       * state). Take it for a real MESH (non-zero stride + a bound vertex buffer) OR for a BUFFERLESS
-       * draw that still needs a UBO — a shader that pulls its vertices from a uniform block by
-       * gl_VertexIndex (vkcube), which the Phase-1 bufferless path can't carry (it forwards no UBO).
-       * Only a pipeline with neither a vertex buffer nor a UBO falls to the Phase-1 SM-generated path. */
-      /* ABI 0.23: a pipeline whose only vertex input is a PER-INSTANCE binding may leave binding 0 —
-       * hence p->vertex_stride — at zero. That is GSK's exact shape: its vertex shader derives the quad
-       * corners from gl_VertexIndex and reads every real input per instance. It is still a mesh (it has
-       * attributes and a bound buffer), and the bufferless path would forward neither. */
-      bool has_inst_vbuf = false;
-      for (uint32_t a = 0; a < p->attr_count && !has_inst_vbuf; a++) {
-         const uint32_t ab = p->attrs[a].binding;
-         if (ab < INFINIGPU_MAX_VBINDINGS && p->binding_instance_rate[ab] && cmd->vbufs[ab])
-            has_inst_vbuf = true;
-      }
-      const bool has_vbuf = (p->vertex_stride > 0 && cmd->vbuf) || has_inst_vbuf;
+       * state); the Phase-1 bufferless op carries NONE of it and always clears the whole target. So the
+       * question is simply "does this draw have any state worth forwarding", and it is asked about the
+       * three things that state can be: vertex input, a uniform block, or a sampled image.
+       *
+       * Vertex input is delegated to infinigpu_has_gatherable_vertex_input — the gather's own test —
+       * rather than re-derived here; see its comment for the two ways this gate was wrong before. */
+      const bool has_vbuf = infinigpu_has_gatherable_vertex_input(cmd, p);
       /* A uniform block in ANY bound set counts: zink keeps its uniforms in the push set (set 0) while
        * the samplers live in set 2, so asking a single collapsed set missed it. Read from the segment's
        * snapshot (which flattens every set's slots) — the same values the gather forwards, so the path
        * decision cannot disagree with what a recycled set happens to hold by now. */
       const bool has_ubo = cmd->desc_snap.ubo_count > 0;
-      IGPU_TRACE("draw branch: vbuf=%d (inst=%d) ubo=%d -> %s path", has_vbuf, has_inst_vbuf, has_ubo,
-                 (has_vbuf || has_ubo) ? "cmdlist" : "bufferless");
-      if (has_vbuf || has_ubo) {
+      /* A sampled image is state ONLY the cmdlist op can carry (texs/texpix/tex_binding). It was
+       * missing from this decision entirely, which is what sent every texture-only draw — the whole
+       * u_blitter family — down the path that discards it. */
+      const bool has_tex = cmd->desc_snap.texture_count > 0;
+      IGPU_TRACE("draw branch: vbuf=%d ubo=%d tex=%d -> %s path", has_vbuf, has_ubo, has_tex,
+                 (has_vbuf || has_ubo || has_tex) ? "cmdlist" : "bufferless");
+      if (has_vbuf || has_ubo || has_tex) {
          VkResult r = infinigpu_replay_cmdlist(dev, cmd, p, vs, fs, img, batch);
          if (r != VK_SUCCESS)
             return r;
@@ -1984,12 +2025,24 @@ infinigpu_forward_current_pass(struct infinigpu_device *dev,
          }
          const uint32_t width = img->vk.extent.width;
          const uint32_t height = img->vk.extent.height;
+         /* Reaching here means the draw carries no vertex input, no uniform block and no sampled image
+          * — a genuinely stateless pass (the built-in triangle / fullscreen-shader tests). Anything
+          * else arriving here is the routing bug this branch has now been the sink for twice, so say so
+          * rather than emitting a clear that looks like a render.
+          *
+          * The old comment claimed zink never produces this shape "because it always binds its push-set
+          * uniform block". That was false: zink omits the push UBO for any program whose only uniforms
+          * are opaque samplers, which is exactly u_blitter. */
+         if (cmd->desc_snap.texture_count > 0 || cmd->desc_snap.ubo_count > 0)
+            return vk_errorf(dev, VK_ERROR_UNKNOWN,
+                             "bufferless forwarded path reached with %u texture(s) and %u UBO(s) "
+                             "bound — it can carry neither, so the draw would render as a flat clear",
+                             cmd->desc_snap.texture_count, cmd->desc_snap.ubo_count);
+
          /* The Phase-1 bufferless op carries no tail, so it has neither a LOAD variant nor the ABI 0.20
           * clear rect — it ALWAYS clears the whole target to `bg`. A pending clear that covers less than
           * the target therefore cannot be honoured here, and over-clearing would silently destroy the
-          * pixels the app asked to keep. FAIL LOUDLY instead: this path is only reached by a pipeline
-          * with neither a vertex buffer nor a UBO (the built-in triangle / fullscreen-shader passes),
-          * which is a shape zink never produces — it always binds its push-set uniform block. */
+          * pixels the app asked to keep. FAIL LOUDLY instead. */
          if (cmd->has_clear && cmd->clear_rect.extent.width != 0 &&
              cmd->clear_rect.extent.height != 0 &&
              (cmd->clear_rect.offset.x > 0 || cmd->clear_rect.offset.y > 0 ||
