@@ -1294,6 +1294,18 @@ impl EncoderSession {
         self.mailbox.put(buf);
     }
 
+    /// Whether this session ever put an access unit on the wire, readable WITHOUT consuming it.
+    ///
+    /// `shutdown` returns the same answer, but only after the reaping — and the "hardware NVENC
+    /// spawned but produced nothing" latch has to be decided on the caller's thread even when the
+    /// reaping has been handed to a reaper thread. `produced` is monotonic, so reading it before the
+    /// hand-off can only under-report a session that emitted its first AU in the same instant it was
+    /// superseded, and under-reporting there is the safe direction: it would latch software one
+    /// respawn early rather than keep a dead hardware encoder.
+    fn produced_any(&self) -> bool {
+        self.produced.load(Ordering::Acquire) > 0
+    }
+
     /// Kill ffmpeg and join both helper threads. After this returns, the drain thread has
     /// stopped, so it can no longer broadcast a stale-size frame onto the shared hub.
     /// Returns whether this session ever produced output.
@@ -1348,6 +1360,24 @@ pub struct PixelStreamer {
     /// IDRs so a persistently-too-slow viewer (which sheds and re-requests every few frames)
     /// cannot thrash the encoder — it resyncs at most once per [`MIN_FORCED_IDR_INTERVAL`].
     last_forced_idr: Option<Instant>,
+    /// Monotonic session epoch, shared with every spawned drain thread.
+    ///
+    /// A respawn used to tear the old session down SYNCHRONOUSLY — `mailbox.close()`, `kill()`,
+    /// `wait()` and two `join()`s — on the caller's thread. For the device server that thread is the
+    /// single vfio-user callback thread with the guest vCPU parked, so a forced IDR (fired on every
+    /// viewer connect and every overflow-shed) stalled the guest doorbell for tens of milliseconds.
+    /// That is where the present tail lived: `MIN_FORCED_IDR_INTERVAL` exists precisely because this
+    /// was too expensive to do often.
+    ///
+    /// The join was buying ONE guarantee — that a dying session can never broadcast a trailing,
+    /// stale-size frame after the keyframe cache is reset. The epoch buys the same guarantee
+    /// immediately and for free: a drain thread compares its own epoch against this one before every
+    /// broadcast, so bumping it silences the old session at once, and the expensive reaping can then
+    /// happen on a reaper thread nobody waits for.
+    enc_epoch: Arc<AtomicU64>,
+    /// Reap old encoder sessions off the caller's thread. `INFINIGPU_ENC_ASYNC_RESPAWN=0` restores
+    /// the synchronous teardown for an A/B on one binary.
+    async_respawn: bool,
     sent: u64,
     skipped: u64,
 }
@@ -1381,6 +1411,10 @@ impl PixelStreamer {
             pending_flush: false,
             force_respawn: false,
             last_forced_idr: None,
+            enc_epoch: Arc::new(AtomicU64::new(1)),
+            async_respawn: std::env::var("INFINIGPU_ENC_ASYNC_RESPAWN")
+                .map(|v| v != "0" && !v.eq_ignore_ascii_case("false"))
+                .unwrap_or(true),
             sent: 0,
             skipped: 0,
         })
@@ -1495,9 +1529,20 @@ impl PixelStreamer {
             let alive = Arc::clone(&alive);
             let produced = Arc::clone(&produced);
             let us_per_frame = 1_000_000u64 / self.fps.max(1) as u64;
+            let epoch = Arc::clone(&self.enc_epoch);
+            let my_epoch = epoch.load(Ordering::Acquire);
             thread::spawn(move || {
                 while let Ok(au) = rx.recv() {
                     produced.fetch_add(1, Ordering::Release);
+                    // A superseded session must never put another frame on the wire. Checked HERE,
+                    // per access unit, so a respawn silences it the instant the epoch is bumped —
+                    // which is what lets the expensive teardown move off the caller's thread. The
+                    // `produced` count above is still incremented: it feeds the "hardware NVENC
+                    // spawned but produced nothing" latch, which is about the encoder working, not
+                    // about the frame being wanted.
+                    if epoch.load(Ordering::Acquire) != my_epoch {
+                        continue;
+                    }
                     let flags = if au.keyframe { proto::flags::KEYFRAME } else { 0 };
                     let hdr = FrameHeader {
                         flags,
@@ -1546,12 +1591,31 @@ impl PixelStreamer {
         let size_changed = self.enc.as_ref().map(|s| s.w != w || s.h != h).unwrap_or(false);
         // Tear down the old session FIRST — kill ffmpeg and *join its drain thread* — so
         // it can never broadcast a trailing stale-size frame after we reset the keyframe.
+        // Bump FIRST: from here on the old session's drain thread drops every access unit it
+        // produces, so it cannot broadcast a trailing stale-size frame no matter when it is
+        // actually reaped. This is the guarantee the synchronous join used to provide.
+        self.enc_epoch.fetch_add(1, Ordering::Release);
         if let Some(old) = self.enc.take() {
             let was_hardware = old.hardware;
             // Distinguish "the encoder died on its own" (NVENC broken) from "we tore down
-            // a healthy encoder for a resize": only the former should latch software.
+            // a healthy encoder for a resize": only the former should latch software. Both reads
+            // are atomics on the current thread, so the latch decision is still made synchronously
+            // even when the reaping is not.
             let died = !old.is_alive();
-            let produced_output = old.shutdown();
+            let produced_output = old.produced_any();
+            // Reap off-thread unless the resolution changed. A resize is rare, and it is the one
+            // case where the OLD size genuinely must be gone before the new session starts — the
+            // keyframe cache is reset below and a stale-size frame reaching a client after that
+            // would be undecodable. Everything else (the forced-IDR respawn on a viewer connect,
+            // the overflow-shed resync) is the hot case, and it is the one that was stalling the
+            // guest doorbell.
+            if self.async_respawn && !size_changed {
+                thread::spawn(move || {
+                    old.shutdown();
+                });
+            } else {
+                old.shutdown();
+            }
             // A hardware encoder that died without ever producing output means NVENC is
             // unusable here (no engine, session cap hit, driver mismatch): latch software.
             if was_hardware && died && !produced_output && !self.hardware_failed {
@@ -1807,6 +1871,61 @@ mod tests {
         // Bad magic / short buffer → None.
         assert!(FrameHeader::parse(&[0u8; proto::HEADER_LEN]).is_none());
         assert!(FrameHeader::parse(&b[..10]).is_none());
+    }
+
+    /// A forced respawn must retire the old session IMMEDIATELY, even though it is now reaped on a
+    /// separate thread.
+    ///
+    /// What the synchronous `kill`/`wait`/`join` used to guarantee was that a superseded session
+    /// could never put another access unit on the wire. That matters more than the stale-SIZE case
+    /// its old comment described: a same-size respawn that let the old session keep broadcasting
+    /// would interleave two independent H.264 streams into one Hub, which no decoder can follow.
+    /// The epoch has to provide that guarantee at the instant of the respawn, not when the reaper
+    /// happens to finish — so this asserts the epoch actually advances, which is what every drain
+    /// thread compares against before broadcasting.
+    #[test]
+    fn a_forced_respawn_retires_the_old_session_immediately() {
+        if std::process::Command::new("ffmpeg")
+            .arg("-version")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_err()
+        {
+            eprintln!("skipping: no ffmpeg on this host");
+            return;
+        }
+        // Port 0 → an ephemeral port, so this never collides with a running stack.
+        let mut ps = match PixelStreamer::new(30, 2000, 0) {
+            Ok(p) => p,
+            Err(e) => {
+                eprintln!("skipping: could not bind a streamer ({e})");
+                return;
+            }
+        };
+        const W: u32 = 64;
+        const H: u32 = 64;
+        let frame_a = vec![0x11u8; (W * H * 4) as usize];
+        let frame_b = vec![0x22u8; (W * H * 4) as usize];
+
+        ps.submit_bgra(&frame_a, W, H).expect("first submit spawns a session");
+        let after_first = ps.enc_epoch.load(Ordering::Acquire);
+        assert!(ps.enc.is_some(), "a session exists after the first frame");
+
+        // Arm a forced respawn the way a connecting viewer does, then push a CHANGED frame so the
+        // idle-skip cannot swallow it.
+        ps.hub.request_keyframe();
+        ps.submit_bgra(&frame_b, W, H).expect("the forced respawn succeeds");
+
+        let after_respawn = ps.enc_epoch.load(Ordering::Acquire);
+        assert!(
+            after_respawn > after_first,
+            "the epoch must advance on a forced respawn ({after_first} -> {after_respawn}); \
+             without that a reaped-later session keeps broadcasting into the live stream"
+        );
+        assert!(ps.enc.is_some(), "the replacement session is live");
+        // Same size, so this took the ASYNC path — the whole point of the change.
+        assert!(ps.async_respawn, "async respawn is the default");
     }
 
     /// The mailbox must recycle frame buffers, because the producer is the device's vfio-user
