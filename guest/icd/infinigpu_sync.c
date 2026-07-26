@@ -616,6 +616,104 @@ infinigpu_vformat_size(uint32_t fmt)
    }
 }
 
+/* How far into each stream the recorded draws actually reach — and, in the same pass, the
+ * fail-closed refusal when that is further than the bound buffers can supply.
+ *
+ * ONE scan, because sizing and validating are the same question. They used to be two: the packer
+ * sized itself by the bound buffers' CAPACITY and a separate scan afterwards decoded every index
+ * again to check the draws fit. That is O(indices) twice per segment on the hot path, asking the
+ * same thing both times — and it made the packer repack whole streaming buffers for draws that read
+ * a few hundred vertices.
+ *
+ * `*vert_need` / `*inst_need` come back as the highest element each stream is fetched at, so the
+ * caller can size the packed stream to min(capacity, need). Refusing here rather than after the
+ * packing also means an overrunning draw is caught before a single byte is copied.
+ *
+ * Cost of the inner loop matters — it is per index, per segment — so nothing loop-invariant is left
+ * inside it: the forwarded-span clamp becomes a k range computed once per draw, and the 16- vs
+ * 32-bit index width picks the loop instead of being re-tested per element. An indexed draw reaches
+ * whatever its index VALUES say (biased by the signed vertexOffset); a non-indexed one reaches
+ * first+count; the instance stream is firstInstance+instanceCount either way. Indices past the
+ * forwarded span are skipped — the host cannot read those either. */
+static VkResult
+infinigpu_draw_stream_span(struct infinigpu_device *dev, const struct infinigpu_cmd_buffer *cmd,
+                           const uint8_t *idata, uint32_t nfwd, uint32_t idx_lo, uint32_t istride,
+                           uint32_t vert_cap, uint32_t inst_cap,
+                           uint64_t *vert_need, uint64_t *inst_need, uint64_t *scanned)
+{
+   uint64_t vmax = 0, imax = 0, nscan = 0;
+
+   for (uint32_t i = 0; i < cmd->draw_count; i++) {
+      const struct infinigpu_draw *d = &cmd->draws[i];
+      uint64_t need = 0;
+
+      if (d->indexed) {
+         /* Clamp [first, first+count) to the forwarded span ONCE, as a k range, instead of testing
+          * both bounds on every element. */
+         uint64_t k0 = 0;
+         if ((uint64_t)d->first < idx_lo)
+            k0 = idx_lo - d->first;
+         uint64_t k1 = d->count;
+         const uint64_t span_end = (uint64_t)idx_lo + nfwd;
+         if ((uint64_t)d->first + k1 > span_end)
+            k1 = (span_end > (uint64_t)d->first) ? span_end - d->first : 0;
+
+         if (k1 > k0) {
+            const uint64_t base = (uint64_t)d->first - idx_lo;   /* >= 0 for k >= k0 */
+            const int32_t voff = d->vertex_offset;
+            nscan += k1 - k0;
+            if (istride == 4u) {
+               const uint32_t *p32 = (const uint32_t *)idata;
+               for (uint64_t k = k0; k < k1; k++) {
+                  const int64_t vi = (int64_t)p32[base + k] + voff;
+                  if (vi >= 0 && (uint64_t)vi + 1u > need)
+                     need = (uint64_t)vi + 1u;
+               }
+            } else {
+               const uint16_t *p16 = (const uint16_t *)idata;
+               for (uint64_t k = k0; k < k1; k++) {
+                  const int64_t vi = (int64_t)p16[base + k] + voff;
+                  if (vi >= 0 && (uint64_t)vi + 1u > need)
+                     need = (uint64_t)vi + 1u;
+               }
+            }
+         }
+      } else {
+         need = (uint64_t)d->first + d->count;
+      }
+
+      /* Fail closed. Forwarding a draw that reaches past the gathered stream makes the host fetch
+       * out of range, and Vulkan leaves that undefined — undefined here does not look like an error
+       * on screen, it looks like plausible geometry. That is how a truncated glyph run once rendered
+       * as a washed-out smear that grew with the text while everything before the cut drew correctly,
+       * with nothing anywhere reporting a fault. */
+      if (vert_cap && need > vert_cap)
+         return vk_errorf(dev, VK_ERROR_UNKNOWN,
+                          "cmdlist draw %u overruns the gathered vertex stream: needs %llu vertices, "
+                          "the bound buffers supply %u (%s count=%u first=%u)",
+                          i, (unsigned long long)need, vert_cap,
+                          d->indexed ? "indexed" : "non-indexed", d->count, d->first);
+      if (need > vmax)
+         vmax = need;
+
+      const uint32_t ic = d->instance_count ? d->instance_count : 1u;
+      const uint64_t ineed = (uint64_t)d->first_instance + ic;
+      if (inst_cap && ineed > inst_cap)
+         return vk_errorf(dev, VK_ERROR_UNKNOWN,
+                          "cmdlist draw %u overruns the gathered instance stream: needs %llu "
+                          "instances, the bound buffers supply %u (firstInstance=%u count=%u)",
+                          i, (unsigned long long)ineed, inst_cap, d->first_instance,
+                          d->instance_count);
+      if (ineed > imax)
+         imax = ineed;
+   }
+
+   *vert_need = vmax;
+   *inst_need = imax;
+   *scanned = nscan;
+   return VK_SUCCESS;
+}
+
 /* Does this command buffer supply vertex input the cmdlist gather can actually read?
  *
  * ONE spelling of the question, deliberately, because the previous arrangement had two and they
@@ -1024,6 +1122,7 @@ infinigpu_replay_cmdlist(struct infinigpu_device *dev, struct infinigpu_cmd_buff
     * so the stages sum to the whole and nothing hides in the remainder. */
    IGPU_PERF_T0(t_seg);
    uint64_t perf_vtx_ns = 0, perf_idx_ns = 0, perf_tex_ns = 0, perf_ser_ns = 0;
+   uint64_t perf_indices = 0;
 
    const uint32_t width = img->vk.extent.width;
    const uint32_t height = img->vk.extent.height;
@@ -1104,6 +1203,89 @@ infinigpu_replay_cmdlist(struct infinigpu_device *dev, struct infinigpu_cmd_buff
     * pipeline declares no attribute at that rate); the overrun checks below skip an absent stream. */
    uint32_t max_vert = 0;
    uint32_t max_inst = 0;
+   /* INDEX SPAN, resolved BEFORE the vertex gather because the gather now needs it.
+    *
+    * It used to sit after the packing, which is why the vertex side never got the treatment the
+    * index side did right below: with no index data in hand yet, the packer had nothing to bound
+    * itself by and fell back to the bound buffers' capacity. Moving this up is the whole enabler.
+    * Self-contained — it reads only cmd->draws / cmd->ibuf / cmd->index_type — so nothing it needs
+    * is computed later, and at this point `packed`/`packed_inst` are still NULL, which is why its
+    * error path no longer frees them. */
+   bool any_indexed = false;
+   for (uint32_t i = 0; i < cmd->draw_count; i++)
+      if (cmd->draws[i].indexed) {
+         any_indexed = true;
+         break;
+      }
+   const uint8_t *idata = NULL;
+   uint32_t ilen = 0;
+   /* INDEX SPAN (perf): the element the forwarded index data STARTS at. Every indexed draw's wire
+    * `first` is rebased by it, the overrun scan below addresses through it, and it is the ONE number
+    * all three derive from — so the scan and the wire cannot disagree about which bytes were sent. */
+   uint32_t idx_lo = 0;
+   const uint32_t istride = (cmd->index_type == INFINIGPU_INDEX_TYPE_U32) ? 4u : 2u;
+   if (any_indexed) {
+      struct infinigpu_buffer *ib = cmd->ibuf;
+      if (!ib || !ib->map || cmd->ibuf_offset >= ib->total_size) {
+         return vk_errorf(dev, VK_ERROR_UNKNOWN, "indexed draw without a valid index buffer");
+      }
+      const uint8_t *ibase = (const uint8_t *)ib->map + cmd->ibuf_offset;
+      const uint64_t iavail = ib->total_size - cmd->ibuf_offset;
+      const uint64_t navail = iavail / istride;   /* whole index elements the buffer can supply */
+
+      /* FORWARD ONLY THE SPAN THE DRAWS TOUCH, not the whole bound buffer.
+       *
+       * This used to be `ilen = navail * istride` — every byte from the bind offset to the end of the
+       * buffer, on EVERY segment, however few indices the draws read. zink hands out one large
+       * streaming index buffer and sub-allocates draws inside it, so that was a measured **1 048 576 B
+       * per segment — 99.3 % of the whole forwarded payload** — re-sent ~8× per render pass through a
+       * guest malloc, the KMD's physically-contiguous `dma_alloc_coherent` + `copy_from_user`, and the
+       * host decode. It also throttled ABI 0.24 segment batching to one segment per batch, because a
+       * 1 MiB segment does not fit a 2 MiB batch twice.
+       *
+       * The span is `[min(first), max(first + count))` over the segment's INDEXED draws, in elements.
+       * Nothing on the wire had to change: `DrawCmdWire::first` has always been an offset into the
+       * forwarded index data, and that data simply used to start at element 0. The host binds the
+       * forwarded buffer at offset 0 and passes `first` as `firstIndex`, so rebasing here is exactly
+       * equivalent — and `vertex_offset` is untouched, because it biases the fetched VERTEX index, not
+       * the position in the index buffer.
+       *
+       * A draw with `count == 0` is skipped (it reads nothing, and letting it drag `lo` down would
+       * widen the span for no reason); its wire `first` is clamped below so the rebase cannot wrap.
+       * Draws with disjoint ranges give one min/max span covering the gap — correct, never less than
+       * what the draws need, and `idx_full_bytes` vs `idx_bytes` is the counter that says whether that
+       * is ever pathological in practice. */
+      uint64_t lo = UINT64_MAX, hi = 0;
+      for (uint32_t i = 0; i < cmd->draw_count; i++) {
+         const struct infinigpu_draw *d = &cmd->draws[i];
+         if (!d->indexed || d->count == 0)
+            continue;
+         if (d->first < lo)
+            lo = d->first;
+         const uint64_t end = (uint64_t)d->first + d->count;
+         if (end > hi)
+            hi = end;
+      }
+      if (lo == UINT64_MAX)   /* every indexed draw is empty ⇒ nothing to forward */
+         lo = hi = 0;
+      /* Clamp into what the buffer actually holds: an index past it is unreadable by the host too, and
+       * the overrun scan below stops at the same boundary (it reads through this very span). */
+      if (lo > navail)
+         lo = navail;
+      if (hi > navail)
+         hi = navail;
+      if (hi < lo)
+         hi = lo;
+      idx_lo = (uint32_t)lo;
+      idata = ibase + (size_t)lo * istride;
+      ilen = (uint32_t)((hi - lo) * istride);
+      if (igpu_perf_on) {
+         /* What the pre-span encoder would have sent, so the ratio is readable straight off the
+          * report rather than inferred. */
+         igpu_perf_count(IGPU_CNT_IDX_FULL_BYTES, navail * istride);
+      }
+   }
+
    struct VertexAttrWire attrs[INFINIGPU_MAX_ATTRS];
    if (p->attr_count > 0) {
       uint32_t packed_off[INFINIGPU_MAX_ATTRS];
@@ -1187,8 +1369,53 @@ infinigpu_replay_cmdlist(struct infinigpu_device *dev, struct infinigpu_cmd_buff
          }
          stream_max[1] = need ? (uint32_t)(need > UINT32_MAX ? UINT32_MAX : need) : 1u;
       }
+      /* PACK ONLY THE ELEMENTS THE DRAWS TOUCH, not everything the bound buffers could supply.
+       *
+       * `stream_max` above is a CAPACITY — how many elements each bound buffer holds. Sizing the
+       * packed stream by it meant repacking the whole vertex buffer on every segment however few
+       * vertices the draws read, and zink hands out one large streaming buffer and sub-allocates
+       * draws inside it. Measured on glxgears: 6 draws per submit reading ~220 indices each, and
+       * 6 291 396 B of vtx_bytes per submit — a 1 MiB calloc + memcpy + serialize + DMA per segment
+       * for ~7 KB of geometry, ~150x more work than the draws asked for. That is the whole reason
+       * a 300x300 spinning gear ran at 20 fps: submit(total) mean 28.9 ms against a 350 µs idle gap,
+       * i.e. the driver, not the app, owned the frame.
+       *
+       * This is EXACTLY the fix the index side already carries a few lines up (see its comment: the
+       * same 1 MiB per segment, "99.3 % of the whole forwarded payload"). The vertex side simply
+       * never got it, because the index span it needs to bound itself by was resolved after the
+       * packing — which is why that block just moved above this one.
+       *
+       * The bound is the highest element any recorded draw can reach, computed by the same rules the
+       * fail-closed overrun scan uses further down: a non-indexed draw touches [first, first+count),
+       * an indexed one touches whatever its index VALUES say (biased by vertexOffset), and the
+       * instance stream is [firstInstance, firstInstance+instanceCount). Taking the min with the
+       * capacity keeps the scan's guarantee intact and unchanged: if the draws need more than the
+       * buffers hold, max_vert stays at the capacity and the scan still refuses the submit. */
+      uint64_t draw_vert_need = 0, draw_inst_need = 0;
+      IGPU_PERF_T0(t_idx);
+      {
+         VkResult sr = infinigpu_draw_stream_span(dev, cmd, idata, idata ? ilen / istride : 0u,
+                                                  idx_lo, istride,
+                                                  vert_attr_count ? stream_max[0] : 0u,
+                                                  inst_attr_count ? stream_max[1] : 0u,
+                                                  &draw_vert_need, &draw_inst_need, &perf_indices);
+         if (sr != VK_SUCCESS)
+            return sr;
+      }
+      if (igpu_perf_on) {
+         perf_idx_ns = os_time_get_nano() - t_idx;
+         igpu_perf_record(IGPU_PERF_IDXCHK, perf_idx_ns);
+         igpu_perf_count(IGPU_CNT_INDICES, perf_indices);
+         igpu_perf_count(IGPU_CNT_DRAWS, cmd->draw_count);
+      }
       max_vert = vert_attr_count ? stream_max[0] : 0u;
       max_inst = inst_attr_count ? stream_max[1] : 0u;
+      /* min(capacity, what the draws reach). The span scan already refused anything above capacity,
+       * so this only ever shrinks — never below what a draw will fetch. */
+      if (max_vert && draw_vert_need < max_vert)
+         max_vert = (uint32_t)draw_vert_need;
+      if (max_inst && draw_inst_need < max_inst)
+         max_inst = (uint32_t)draw_inst_need;
       if (!any_valid || (vert_attr_count && max_vert == 0) || (inst_attr_count && max_inst == 0))
          return vk_errorf(dev, VK_ERROR_UNKNOWN, "cmdlist draw without a valid vertex buffer");
 
@@ -1255,164 +1482,10 @@ infinigpu_replay_cmdlist(struct infinigpu_device *dev, struct infinigpu_cmd_buff
 
    /* Index buffer: forwarded only if a draw is indexed (the host treats index presence as global,
     * so a command buffer must not mix indexed and non-indexed draws — content rarely does). */
-   bool any_indexed = false;
-   for (uint32_t i = 0; i < cmd->draw_count; i++)
-      if (cmd->draws[i].indexed) {
-         any_indexed = true;
-         break;
-      }
-   const uint8_t *idata = NULL;
-   uint32_t ilen = 0;
-   /* INDEX SPAN (perf): the element the forwarded index data STARTS at. Every indexed draw's wire
-    * `first` is rebased by it, the overrun scan below addresses through it, and it is the ONE number
-    * all three derive from — so the scan and the wire cannot disagree about which bytes were sent. */
-   uint32_t idx_lo = 0;
-   const uint32_t istride = (cmd->index_type == INFINIGPU_INDEX_TYPE_U32) ? 4u : 2u;
-   if (any_indexed) {
-      struct infinigpu_buffer *ib = cmd->ibuf;
-      if (!ib || !ib->map || cmd->ibuf_offset >= ib->total_size) {
-         free(packed);
-         free(packed_inst);
-         return vk_errorf(dev, VK_ERROR_UNKNOWN, "indexed draw without a valid index buffer");
-      }
-      const uint8_t *ibase = (const uint8_t *)ib->map + cmd->ibuf_offset;
-      const uint64_t iavail = ib->total_size - cmd->ibuf_offset;
-      const uint64_t navail = iavail / istride;   /* whole index elements the buffer can supply */
 
-      /* FORWARD ONLY THE SPAN THE DRAWS TOUCH, not the whole bound buffer.
-       *
-       * This used to be `ilen = navail * istride` — every byte from the bind offset to the end of the
-       * buffer, on EVERY segment, however few indices the draws read. zink hands out one large
-       * streaming index buffer and sub-allocates draws inside it, so that was a measured **1 048 576 B
-       * per segment — 99.3 % of the whole forwarded payload** — re-sent ~8× per render pass through a
-       * guest malloc, the KMD's physically-contiguous `dma_alloc_coherent` + `copy_from_user`, and the
-       * host decode. It also throttled ABI 0.24 segment batching to one segment per batch, because a
-       * 1 MiB segment does not fit a 2 MiB batch twice.
-       *
-       * The span is `[min(first), max(first + count))` over the segment's INDEXED draws, in elements.
-       * Nothing on the wire had to change: `DrawCmdWire::first` has always been an offset into the
-       * forwarded index data, and that data simply used to start at element 0. The host binds the
-       * forwarded buffer at offset 0 and passes `first` as `firstIndex`, so rebasing here is exactly
-       * equivalent — and `vertex_offset` is untouched, because it biases the fetched VERTEX index, not
-       * the position in the index buffer.
-       *
-       * A draw with `count == 0` is skipped (it reads nothing, and letting it drag `lo` down would
-       * widen the span for no reason); its wire `first` is clamped below so the rebase cannot wrap.
-       * Draws with disjoint ranges give one min/max span covering the gap — correct, never less than
-       * what the draws need, and `idx_full_bytes` vs `idx_bytes` is the counter that says whether that
-       * is ever pathological in practice. */
-      uint64_t lo = UINT64_MAX, hi = 0;
-      for (uint32_t i = 0; i < cmd->draw_count; i++) {
-         const struct infinigpu_draw *d = &cmd->draws[i];
-         if (!d->indexed || d->count == 0)
-            continue;
-         if (d->first < lo)
-            lo = d->first;
-         const uint64_t end = (uint64_t)d->first + d->count;
-         if (end > hi)
-            hi = end;
-      }
-      if (lo == UINT64_MAX)   /* every indexed draw is empty ⇒ nothing to forward */
-         lo = hi = 0;
-      /* Clamp into what the buffer actually holds: an index past it is unreadable by the host too, and
-       * the overrun scan below stops at the same boundary (it reads through this very span). */
-      if (lo > navail)
-         lo = navail;
-      if (hi > navail)
-         hi = navail;
-      if (hi < lo)
-         hi = lo;
-      idx_lo = (uint32_t)lo;
-      idata = ibase + (size_t)lo * istride;
-      ilen = (uint32_t)((hi - lo) * istride);
-      if (igpu_perf_on) {
-         /* What the pre-span encoder would have sent, so the ratio is readable straight off the
-          * report rather than inferred. */
-         igpu_perf_count(IGPU_CNT_IDX_FULL_BYTES, navail * istride);
-      }
-   }
-
-   /* Fail closed when the draws reference more vertices than the gather could supply. `max_vert` above is
-    * bounded by the BOUND BUFFERS' sizes; the draw list is forwarded verbatim, so if a draw indexes past
-    * that the host replays it against a shorter vertex buffer and fetches out of range. Vulkan leaves that
-    * undefined, and undefined here does not look like an error on screen — it looks like plausible
-    * geometry. That is precisely how a truncated glyph run rendered as a washed-out horizontal smear whose
-    * length grew with the text: every quad past the cut was assembled from out-of-range vertices, while the
-    * quads before it drew correctly, so nothing anywhere reported a fault.
-    *
-    * An indexed draw may touch any vertex in `[first, first + count)` of the index buffer (each index
-    * biased by the draw's signed `vertexOffset`); a non-indexed one touches `[first, first + count)`
-    * directly. Indices past the forwarded index data are ignored — the host cannot read them either.
-    * Refusing the submit costs one frame and names the mismatch; forwarding it corrupts the frame silently,
-    * which is the one outcome this driver never accepts. */
-   IGPU_PERF_T0(t_idx);
-   uint64_t perf_indices = 0;
-   if (max_vert > 0) {
-      /* Elements ACTUALLY FORWARDED, and they are addressed relative to `idx_lo` — the same span the
-       * encoder sends and the same span the host will bind. Scanning the pre-span buffer while
-       * forwarding a sub-range would be the two disagreeing, which is the one way this check could
-       * start validating bytes the host never sees. */
-      const uint32_t nfwd = idata ? ilen / istride : 0u;
-      for (uint32_t i = 0; i < cmd->draw_count; i++) {
-         const struct infinigpu_draw *d = &cmd->draws[i];
-         uint64_t need = 0;
-         if (d->indexed) {
-            for (uint32_t k = 0; k < d->count; k++) {
-               const uint64_t e = (uint64_t)d->first + k;
-               /* `idx_lo` is the min `first` over non-empty indexed draws, so `e >= idx_lo` holds for
-                * every element this loop reads; the guard costs one predictable branch and keeps the
-                * subtraction sound if that ever stops being true. Past the span ⇒ stop: the host
-                * cannot read those indices either (identical to the pre-span `e >= navail`). */
-               if (e < idx_lo || e - idx_lo >= nfwd)
-                  break;
-               const uint64_t f = e - idx_lo;
-               perf_indices++;
-               const uint32_t iv = (istride == 4u) ? ((const uint32_t *)idata)[f]
-                                                   : (uint32_t)((const uint16_t *)idata)[f];
-               const int64_t vi = (int64_t)iv + d->vertex_offset;
-               if (vi >= 0 && (uint64_t)vi + 1u > need)
-                  need = (uint64_t)vi + 1u;
-            }
-         } else {
-            need = (uint64_t)d->first + d->count;
-         }
-         if (need > max_vert) {
-            free(packed);
-            free(packed_inst);
-            return vk_errorf(dev, VK_ERROR_UNKNOWN,
-                             "cmdlist draw %u overruns the gathered vertex stream: needs %llu vertices, "
-                             "the bound buffers supply %u (%s count=%u first=%u)",
-                             i, (unsigned long long)need, max_vert,
-                             d->indexed ? "indexed" : "non-indexed", d->count, d->first);
-         }
-      }
-   }
-   /* The same fail-closed rule for the ABI 0.23 INSTANCE stream. A draw fetches instance elements
-    * [firstInstance, firstInstance + instanceCount), absolutely indexed, so a draw that reaches past
-    * what the bound per-instance buffers could supply would make the host fetch out of range — and an
-    * out-of-range instance is exactly as invisible on screen as an out-of-range vertex was. */
-   if (max_inst > 0) {
-      for (uint32_t i = 0; i < cmd->draw_count; i++) {
-         const struct infinigpu_draw *d = &cmd->draws[i];
-         const uint32_t ic = d->instance_count ? d->instance_count : 1u;
-         const uint64_t need = (uint64_t)d->first_instance + ic;
-         if (need > max_inst) {
-            free(packed);
-            free(packed_inst);
-            return vk_errorf(dev, VK_ERROR_UNKNOWN,
-                             "cmdlist draw %u overruns the gathered instance stream: needs %llu "
-                             "instances, the bound buffers supply %u (firstInstance=%u count=%u)",
-                             i, (unsigned long long)need, max_inst, d->first_instance,
-                             d->instance_count);
-         }
-      }
-   }
-   if (igpu_perf_on) {
-      perf_idx_ns = os_time_get_nano() - t_idx;
-      igpu_perf_record(IGPU_PERF_IDXCHK, perf_idx_ns);
-      igpu_perf_count(IGPU_CNT_INDICES, perf_indices);
-      igpu_perf_count(IGPU_CNT_DRAWS, cmd->draw_count);
-   }
+   /* The overrun scan that used to live here is gone: infinigpu_draw_stream_span above answers
+    * the same question in the same pass that sizes the packed streams, and refuses before any
+    * byte is copied rather than after. */
 
    /* Wire arrays: `attrs` was synthesized by the gather above (packed layout); draws from the recorded list. */
    struct DrawCmdWire *draws = malloc(sizeof(*draws) * cmd->draw_count);
