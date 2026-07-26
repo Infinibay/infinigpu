@@ -37,6 +37,12 @@ if [ -d "$WL_DEPS/usr/lib/x86_64-linux-gnu/pkgconfig" ]; then
   export PATH="$WL_DEPS/usr/bin:$PATH"
   echo ">> using local wayland build deps at $WL_DEPS"
 fi
+# Same for the X11/xcb prefix (the x11 WSI platform — see the PLATFORMS note further down).
+X11_DEPS="${INFINIGPU_X11_PREFIX:-$HOME/.cache/infinigpu/x11deps/root}"
+if [ -d "$X11_DEPS/usr/lib/x86_64-linux-gnu/pkgconfig" ]; then
+  export PKG_CONFIG_PATH="$X11_DEPS/usr/lib/x86_64-linux-gnu/pkgconfig:$X11_DEPS/usr/share/pkgconfig:${PKG_CONFIG_PATH:-}"
+  echo ">> using local X11 build deps at $X11_DEPS"
+fi
 # Local extracted libdrm prefix (the "extract the deb" path from the header note).
 DRM_DEPS="${INFINIGPU_LIBDRM_PREFIX:-$HOME/.cache/infinigpu/deps/drm-prefix}"
 if [ -d "$DRM_DEPS/usr/lib/x86_64-linux-gnu/pkgconfig" ]; then
@@ -87,15 +93,40 @@ fi
 # time. Enable -Dplatforms=wayland only when it resolves (system pkg or the extracted-deb prefix
 # above); otherwise fall back to a headless/display-only build with a loud warning so a fresh
 # checkout without the deps still builds (it just can't do windowed GPU present).
+PLATFORMS=""
 if pkg-config --exists wayland-client 2>/dev/null; then
   PLATFORMS="wayland"
 else
-  PLATFORMS=""
   echo "!! WARNING: wayland-client not found — building WITHOUT the Wayland WSI platform." >&2
   echo "!!          Windowed GPU present will fall back to swrast/wl_shm. Install libwayland-dev" >&2
   echo "!!          + wayland-protocols (or extract the debs, see the header note) to enable it." >&2
 fi
+# X11 WSI. Not a nice-to-have: zink's kopper winsys calls VKSCR(CreateXcbSurfaceKHR) unconditionally
+# for any X11 drawable (zink_kopper.c:103), so an ICD built without this platform leaves that
+# dispatch slot NULL and EVERY GLX client jumps to address 0 — glxinfo segfaults and Firefox
+# reports "your browser does not support WebGL" because it never gets a context. Under a GNOME
+# session that is every X11 app, since they all arrive through Xwayland.
+if pkg-config --exists xcb x11-xcb xcb-dri3 xcb-present xcb-sync xcb-shm xshmfence xcb-xfixes xcb-randr 2>/dev/null; then
+  PLATFORMS="${PLATFORMS:+$PLATFORMS,}x11"
+else
+  echo "!! WARNING: X11/xcb dev packages not found — building WITHOUT the x11 WSI platform." >&2
+  echo "!!          GLX clients (Firefox, anything on Xwayland) will CRASH on a NULL" >&2
+  echo "!!          vkCreateXcbSurfaceKHR. Run provision-wayland-deps.sh, or install" >&2
+  echo "!!          libxcb1-dev libx11-dev libxcb-{dri3,present,sync,shm0,xfixes0,randr0}-dev" >&2
+  echo "!!          libxshmfence-dev." >&2
+fi
 BUILD="$MESA_SRC/build-infinigpu"
+# The platform set is derived above from what pkg-config can see, so it CHANGES the moment deps are
+# installed or provisioned — and an ICD configured without x11 has a NULL vkCreateXcbSurfaceKHR,
+# which crashes every GLX client. Reusing the old build dir then hands back the same broken driver
+# with no diagnostic, which is exactly how this went unnoticed. `meson configure` cannot rescue it
+# either: meson snapshots the environment at SETUP time, so a PKG_CONFIG_PATH that only now points at
+# the X11 prefix is invisible to a reconfigure. A changed platform set means a clean setup.
+PLATSTAMP="$BUILD/.infinigpu-platforms"
+if [ -d "$BUILD" ] && [ "$(cat "$PLATSTAMP" 2>/dev/null)" != "$PLATFORMS" ]; then
+  echo ">> platforms changed ([$(cat "$PLATSTAMP" 2>/dev/null)] -> [${PLATFORMS:-none}]) — reconfiguring from scratch"
+  rm -rf "$BUILD"
+fi
 if [ ! -d "$BUILD" ]; then
   echo ">> meson setup (minimal, vulkan-only; platforms=[${PLATFORMS:-none}])"
   meson setup "$BUILD" "$MESA_SRC" \
@@ -103,13 +134,15 @@ if [ ! -d "$BUILD" ]; then
     -Dgallium-drivers= \
     -Dplatforms="$PLATFORMS" \
     -Dglx=disabled -Degl=disabled -Dgbm=disabled -Dopengl=false \
+    -Dxlib-lease=disabled \
     -Dllvm=disabled \
     -Dvulkan-layers= \
     -Dvideo-codecs= \
     -Dbuildtype=debugoptimized
 else
-  echo ">> reusing $BUILD (delete it to reconfigure)"
+  echo ">> reusing $BUILD (platforms=[${PLATFORMS:-none}])"
 fi
+printf '%s' "$PLATFORMS" > "$PLATSTAMP"
 
 echo ">> ninja (driver .so + ICD manifests)"
 ninja -C "$BUILD" \

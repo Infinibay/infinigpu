@@ -17,11 +17,13 @@
 #   env knobs (shared with build.sh):
 #     INFINIGPU_WAYLAND_PREFIX   wayland prefix   (default ~/.cache/infinigpu/waylanddeps/root)
 #     INFINIGPU_LIBDRM_PREFIX    libdrm  prefix   (default ~/.cache/infinigpu/deps/drm-prefix)
+#     INFINIGPU_X11_PREFIX       X11/xcb prefix   (default ~/.cache/infinigpu/x11deps/root)
 set -euo pipefail
 
 ARCH_TRIPLET="${INFINIGPU_ARCH_TRIPLET:-x86_64-linux-gnu}"
 WL_PREFIX="${INFINIGPU_WAYLAND_PREFIX:-$HOME/.cache/infinigpu/waylanddeps/root}"
 DRM_PREFIX="${INFINIGPU_LIBDRM_PREFIX:-$HOME/.cache/infinigpu/deps/drm-prefix}"
+X11_PREFIX="${INFINIGPU_X11_PREFIX:-$HOME/.cache/infinigpu/x11deps/root}"
 
 have() { command -v "$1" >/dev/null 2>&1; }
 
@@ -64,6 +66,38 @@ else
     libwayland-dev libwayland-bin libwayland-client0 libwayland-server0 \
     libwayland-egl1 libwayland-cursor0 wayland-protocols libffi-dev
   echo ">> Wayland deps provisioned into $WL_PREFIX"
+fi
+
+# --- X11 / xcb -------------------------------------------------------------------------
+# The x11 WSI platform, and it is NOT optional the way Wayland's windowed-present path is: zink's
+# kopper winsys calls VKSCR(CreateXcbSurfaceKHR) unconditionally for any X11 drawable
+# (zink_kopper.c:103). Built without this platform, Mesa's common WSI never defines that entrypoint,
+# the dispatch slot stays NULL, and EVERY GLX client on the guest jumps to address 0 — glxinfo
+# segfaults, and Firefox reports "your browser does not support WebGL" because it cannot get a
+# context at all. On a GNOME session that is every X11 app, since they all go through Xwayland.
+#
+# Package list mirrors what src/vulkan/wsi/meson.build requires for `with_platform_x11`, plus the
+# transitive headers apt-get download will not pull on its own — apt-get download takes the packages
+# you name and nothing else. Two are easy to miss: x11-xcb.pc lives in its OWN package
+# (libx11-xcb-dev), not in libx11-dev, and xcb-render is a Requires of xcb-present/xfixes/randr.
+if pkg-config --exists xcb x11-xcb xcb-dri3 xcb-present xcb-sync xcb-shm xshmfence xcb-xfixes xcb-randr 2>/dev/null; then
+  echo ">> system X11/xcb dev packages present — no provisioning needed"
+elif [ -f "$X11_PREFIX/usr/lib/$ARCH_TRIPLET/pkgconfig/xcb-dri3.pc" ] \
+  && [ -f "$X11_PREFIX/usr/lib/$ARCH_TRIPLET/pkgconfig/x11-xcb.pc" ]; then
+  echo ">> local X11 prefix already populated at $X11_PREFIX"
+else
+  echo ">> provisioning X11/xcb build deps into $X11_PREFIX (extracted debs, no sudo)"
+  have apt-get  || { echo "!! apt-get not available — install libxcb1-dev libx11-dev libxcb-dri3-dev libxcb-present-dev libxcb-sync-dev libxcb-shm0-dev libxshmfence-dev libxcb-xfixes0-dev libxcb-randr0-dev" >&2; exit 1; }
+  have dpkg-deb || { echo "!! dpkg-deb not available" >&2; exit 1; }
+  extract_into "$X11_PREFIX" \
+    libxcb1-dev libxcb1 libxau-dev libxau6 libxdmcp-dev libxdmcp6 \
+    libx11-dev libx11-6 libx11-xcb-dev libx11-xcb1 x11proto-dev xtrans-dev \
+    libxcb-dri3-dev libxcb-dri3-0 libxcb-present-dev libxcb-present0 \
+    libxcb-sync-dev libxcb-sync1 libxcb-shm0-dev libxcb-shm0 \
+    libxcb-xfixes0-dev libxcb-xfixes0 libxcb-randr0-dev libxcb-randr0 \
+    libxcb-render0-dev libxcb-render0 libxcb-shape0-dev libxcb-shape0 \
+    libxshmfence-dev libxshmfence1
+  echo ">> X11 deps provisioned into $X11_PREFIX"
 fi
 
 # --- libdrm ----------------------------------------------------------------------------

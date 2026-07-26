@@ -34,6 +34,21 @@ const struct vk_instance_extension_table infinigpu_instance_extensions = {
 #ifdef VK_USE_PLATFORM_WAYLAND_KHR
    .KHR_wayland_surface            = true,
 #endif
+   /* X11. zink's kopper winsys calls VKSCR(CreateXcbSurfaceKHR) for ANY X11 drawable, with no
+    * capability check at the call site (zink_kopper.c:103), so an ICD that cannot answer leaves
+    * that dispatch slot NULL and every GLX client jumps to address 0 — glxinfo segfaulted and
+    * Firefox reported "your browser does not support WebGL" because it never obtained a context.
+    * Under a GNOME session that is every X11 app, since they all arrive through Xwayland.
+    *
+    * Guarded by the platform macros on purpose: these advertise the wsi_instance_entrypoints that
+    * only exist when Mesa was configured with the x11 platform, so the advertisement and the
+    * implementation are switched by the same build flag and cannot drift apart. */
+#ifdef VK_USE_PLATFORM_XCB_KHR
+   .KHR_xcb_surface                = true,
+#endif
+#ifdef VK_USE_PLATFORM_XLIB_KHR
+   .KHR_xlib_surface               = true,
+#endif
 };
 
 VKAPI_ATTR VkResult VKAPI_CALL
