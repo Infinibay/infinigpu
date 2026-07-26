@@ -1339,7 +1339,31 @@ infinigpu_image_sample_counts(const VkPhysicalDeviceImageFormatInfo2 *info)
       return VK_SAMPLE_COUNT_1_BIT;
    if (!(info->usage & attachment))
       return VK_SAMPLE_COUNT_1_BIT;
-   if (info->usage & (VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT))
+   /* SAMPLED used to disqualify an image here, and that refused essentially EVERY multisampled
+    * attachment zink ever asks for: zink sets SAMPLED on almost every image it creates, whether or
+    * not the app will ever sample it — the renderbuffers behind a WebGL canvas arrive as
+    * usage=0x97 (INPUT_ATTACHMENT|COLOR_ATTACHMENT|SAMPLED|TRANSFER_DST|TRANSFER_SRC). So the
+    * driver reported GL_MAX_SAMPLES = 4 and FULL_SUPPORT for RGBA8 / DEPTH_COMPONENT24 /
+    * DEPTH24_STENCIL8 / STENCIL_INDEX8 through ARB_internalformat_query, and then declared every
+    * 4x renderbuffer GL_FRAMEBUFFER_INCOMPLETE_ATTACHMENT. Bisected with a completeness probe: 0x
+    * complete in every combination, 4x incomplete in every combination — the failing variable was
+    * multisampling alone, not depth and not stencil. That is what Firefox reports as "your browser
+    * does not support WebGL", and MaxSamples >= 4 is a conjunct of Mesa's ver_3_0, so withholding
+    * the claim is not available either: it would drop desktop GL back to 2.1.
+    *
+    * Nothing else was missing. The wire has carried ForwardedCmdListTail::raster_samples since ABI
+    * 0.25, the host resolves through effective_samples()/resident_samples(), and
+    * vkCmdResolveImage2 is implemented precisely as that ABI's "hard requirement". The guest policy
+    * was the only thing standing in front of a complete pipeline.
+    *
+    * The original concern was real but narrower than the test: a >1-sample image that a shader
+    * SAMPLES is a sampler2DMS, and our resolve-on-writeback target keeps no per-sample texels. That
+    * needs ARB_texture_multisample — GL 3.2, past what we advertise — and it is a property of how
+    * the image is READ, which the usage bits cannot distinguish from "zink set SAMPLED out of
+    * habit". Refusing on the bit traded a feature GL 3.0 requires for protection against a feature
+    * GL 3.1 cannot reach. STORAGE still disqualifies: a multisampled storage image has no resolve
+    * step at all, so there the objection holds. */
+   if (info->usage & VK_IMAGE_USAGE_STORAGE_BIT)
       return VK_SAMPLE_COUNT_1_BIT;
    /* Compressed and sampled-only families are never attachments; integer colour targets ARE renderable
     * but multisampling one would need sampledImageIntegerSampleCounts to resolve anywhere useful. */
