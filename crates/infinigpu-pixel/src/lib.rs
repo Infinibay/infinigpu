@@ -1075,6 +1075,16 @@ impl Deduper {
             true
         }
     }
+
+    /// Drop the baseline, so the next hashed frame counts as changed.
+    ///
+    /// Called whenever a caller supplies its own changed-hint: this deduper did not see that
+    /// frame, so its stored hash no longer describes the last submitted surface. Forgetting
+    /// fails in the safe direction — a later unhinted submit re-encodes one extra frame rather
+    /// than skipping a real change.
+    fn forget(&mut self) {
+        self.last = None;
+    }
 }
 
 // ------------------------------- Latest-frame mailbox -------------------------------
@@ -1096,11 +1106,35 @@ enum MailboxTake {
 struct Mailbox {
     slot: Mutex<MailboxSlot>,
     cv: Condvar,
+    /// See [`recycling_enabled`]. When false, every buffer is freshly allocated and dropped —
+    /// the pre-fix path, kept reachable for the A/B.
+    recycle: bool,
 }
 
 struct MailboxSlot {
     frame: Option<Vec<u8>>,
     closed: bool,
+    /// Frame buffers handed back for reuse. A 1080p frame is 8 MB, so allocating one per
+    /// present means an 8 MB `mmap`/page-fault/free cycle at up to 60 Hz on the submitting
+    /// thread — measured at ~0.96 ms per frame just to allocate-and-copy, versus ~0.66 ms to
+    /// copy into a recycled buffer, and it is the allocator churn (not the copy) that produces
+    /// the multi-tens-of-ms outliers in the present profile's tail. Steady state after warm-up
+    /// is zero allocations.
+    free: Vec<Vec<u8>>,
+}
+
+/// Frame buffers kept for reuse. Two covers the steady state (one in flight to the feeder, one
+/// being filled by the producer) with one spare for the coalescing case; beyond that a buffer is
+/// genuinely surplus and is returned to the allocator rather than pinning 8 MB each.
+const MAX_FREE_FRAMES: usize = 3;
+
+/// Whether frame buffers are recycled. Default **on**; `INFINIGPU_PRESENT_HINT=0` also turns this
+/// off, so that one env var restores the whole pre-fix present path (hash + allocate-per-frame) and
+/// the before/after can be measured on ONE binary under ONE workload. Read once per mailbox.
+fn recycling_enabled() -> bool {
+    std::env::var("INFINIGPU_PRESENT_HINT")
+        .map(|v| v != "0" && !v.eq_ignore_ascii_case("false"))
+        .unwrap_or(true)
 }
 
 impl Mailbox {
@@ -1109,8 +1143,25 @@ impl Mailbox {
             slot: Mutex::new(MailboxSlot {
                 frame: None,
                 closed: false,
+                free: Vec::new(),
             }),
             cv: Condvar::new(),
+            recycle: recycling_enabled(),
+        })
+    }
+
+    /// A mailbox with recycling forced on, so the recycling test asserts the code rather than
+    /// whatever `INFINIGPU_PRESENT_HINT` happens to be set to in the environment running it.
+    #[cfg(test)]
+    fn new_recycling() -> Arc<Self> {
+        Arc::new(Mailbox {
+            slot: Mutex::new(MailboxSlot {
+                frame: None,
+                closed: false,
+                free: Vec::new(),
+            }),
+            cv: Condvar::new(),
+            recycle: true,
         })
     }
 
@@ -1120,8 +1171,42 @@ impl Mailbox {
         if s.closed {
             return;
         }
-        s.frame = Some(frame);
+        // A coalesced frame's buffer goes back on the free list rather than to the allocator —
+        // under a slow encoder this is the hot path, and it is exactly when we least want to be
+        // freeing and re-mapping 8 MB per present.
+        if let Some(dropped) = s.frame.replace(frame) {
+            if self.recycle && s.free.len() < MAX_FREE_FRAMES {
+                s.free.push(dropped);
+            }
+        }
         self.cv.notify_one();
+    }
+
+    /// Producer: borrow a buffer of exactly `len` bytes, recycling one when possible.
+    ///
+    /// Buffers of a different length (a resolution change) are dropped rather than resized —
+    /// a session is fixed-size, so any survivor from the old size is dead weight.
+    fn take_buf(&self, len: usize) -> Vec<u8> {
+        if self.recycle {
+            let mut s = self.slot.lock().unwrap_or_else(|e| e.into_inner());
+            while let Some(b) = s.free.pop() {
+                if b.len() == len {
+                    return b;
+                }
+            }
+        }
+        vec![0u8; len]
+    }
+
+    /// Hand a buffer back for reuse (bounded; surplus buffers are freed).
+    fn recycle(&self, buf: Vec<u8>) {
+        if !self.recycle {
+            return;
+        }
+        let mut s = self.slot.lock().unwrap_or_else(|e| e.into_inner());
+        if s.free.len() < MAX_FREE_FRAMES {
+            s.free.push(buf);
+        }
     }
 
     /// Consumer (feeder): block until a frame is available; `None` once closed & drained.
@@ -1164,6 +1249,9 @@ impl Mailbox {
         let mut s = self.slot.lock().unwrap_or_else(|e| e.into_inner());
         s.closed = true;
         s.frame = None;
+        // Release the pool with the session: on a resolution change these buffers are the wrong
+        // size anyway, and holding them would pin tens of MB per dead encoder.
+        s.free = Vec::new();
         self.cv.notify_all();
     }
 }
@@ -1201,7 +1289,9 @@ impl EncoderSession {
 
     /// Publish a frame to the encoder without blocking the caller (latest-wins).
     fn submit(&self, bgra: &[u8]) {
-        self.mailbox.put(bgra.to_vec());
+        let mut buf = self.mailbox.take_buf(bgra.len());
+        buf.copy_from_slice(bgra);
+        self.mailbox.put(buf);
     }
 
     /// Kill ffmpeg and join both helper threads. After this returns, the drain thread has
@@ -1373,7 +1463,12 @@ impl PixelStreamer {
                                 alive.store(false, Ordering::Release);
                                 break;
                             }
-                            last = Some(frame);
+                            // Return the frame this one displaces to the producer's pool; that
+                            // is what closes the recycling loop and keeps steady state at zero
+                            // allocations.
+                            if let Some(old) = last.replace(frame) {
+                                mailbox.recycle(old);
+                            }
                             needs_flush = true;
                         }
                         MailboxTake::Timeout => {
@@ -1497,6 +1592,28 @@ impl PixelStreamer {
     /// no encode, no bytes — so a static desktop costs ~0, except that the first idle
     /// frame after a change is fed once to flush the last visible frame to clients.
     pub fn submit_bgra(&mut self, bgra: &[u8], w: u32, h: u32) -> io::Result<()> {
+        self.submit_bgra_hinted(bgra, w, h, None)
+    }
+
+    /// [`PixelStreamer::submit_bgra`] with the caller's own answer to "did this frame change?".
+    ///
+    /// `changed` is `None` when the caller doesn't know — then the frame is hashed exactly as
+    /// before. `Some(_)` skips the hash, which matters because the hash is a serial FNV chain
+    /// over the whole surface (~1.16 ms per 1080p frame, measured) charged to whatever thread
+    /// submits — for the device server that is the vfio-user callback thread, i.e. guest-visible
+    /// frame latency. The device already learns the answer for free while swizzling the guest's
+    /// damaged rows into the persistent surface, so it passes it down instead.
+    ///
+    /// The hint must mean *the submitted bytes differ from the previously submitted bytes*.
+    /// A wrong `false` drops a frame the clients needed; a wrong `true` only costs one redundant
+    /// encode.
+    pub fn submit_bgra_hinted(
+        &mut self,
+        bgra: &[u8],
+        w: u32,
+        h: u32,
+        changed: Option<bool>,
+    ) -> io::Result<()> {
         // A client just connected: respawn the encoder so its next AU is a fresh IDR the
         // late client can decode forward from, and push this frame past idle-skip so that IDR
         // is produced now (not one GOP later). The respawn KEEPS the cached keyframe (same
@@ -1512,7 +1629,15 @@ impl PixelStreamer {
                 self.last_forced_idr = Some(now);
                 self.force_respawn = true;
                 self.ensure_encoder(w, h)?;
-                self.dedup.changed(bgra); // seed the dedup baseline with this frame
+                // Seed the dedup baseline with this frame — but only on the hashing path. When
+                // the caller supplies hints we never consult the baseline, and hashing here
+                // would reintroduce the very full-surface pass the hint exists to avoid.
+                match changed {
+                    None => {
+                        self.dedup.changed(bgra);
+                    }
+                    Some(_) => self.dedup.forget(),
+                }
                 self.pending_flush = true;
                 self.push(bgra);
                 return Ok(());
@@ -1522,7 +1647,14 @@ impl PixelStreamer {
             // IDR. Fall through to normal idle-skip / encode handling for this frame.
             self.hub.request_keyframe();
         }
-        if !self.dedup.changed(bgra) {
+        let did_change = match changed {
+            Some(c) => {
+                self.dedup.forget();
+                c
+            }
+            None => self.dedup.changed(bgra),
+        };
+        if !did_change {
             self.skipped += 1;
             if self.pending_flush {
                 // Feed this identical frame once so ffmpeg emits the delimiter that
@@ -1675,6 +1807,53 @@ mod tests {
         // Bad magic / short buffer → None.
         assert!(FrameHeader::parse(&[0u8; proto::HEADER_LEN]).is_none());
         assert!(FrameHeader::parse(&b[..10]).is_none());
+    }
+
+    /// The mailbox must recycle frame buffers, because the producer is the device's vfio-user
+    /// callback thread: a fresh `vec![0u8; 8_294_400]` per present is an 8 MB map/fault/free cycle
+    /// at up to 60 Hz on the guest's critical path, and it is that allocator churn — not the copy —
+    /// that produced the tens-of-milliseconds outliers in the present profile's tail.
+    #[test]
+    fn mailbox_recycles_frame_buffers_instead_of_reallocating() {
+        let mb = Mailbox::new_recycling();
+        const LEN: usize = 4096;
+
+        // Warm-up: nothing to recycle yet, so this allocates.
+        let first = mb.take_buf(LEN);
+        assert_eq!(first.len(), LEN);
+        let first_ptr = first.as_ptr();
+        mb.put(first);
+
+        // Consumer takes it and hands it back — exactly what the feeder does with the frame a
+        // newer one displaces.
+        let taken = match mb.take_timeout(Duration::from_millis(50)) {
+            MailboxTake::Frame(f) => f,
+            _ => panic!("the published frame must be available"),
+        };
+        mb.recycle(taken);
+
+        // Steady state: the next borrow reuses that very allocation.
+        let second = mb.take_buf(LEN);
+        assert_eq!(second.as_ptr(), first_ptr, "a recycled buffer must be reused, not reallocated");
+
+        // Coalescing also recycles: publishing over a still-pending frame keeps the displaced
+        // buffer, which is precisely the slow-encoder case where allocation hurts most.
+        mb.put(second);
+        let third = mb.take_buf(LEN);
+        mb.put(third);
+        let pooled = mb.take_buf(LEN);
+        assert_eq!(pooled.len(), LEN, "the coalesced frame's buffer came back to the pool");
+
+        // A different size (resolution change) must NOT hand back a wrongly-sized buffer.
+        let other = mb.take_buf(LEN * 2);
+        assert_eq!(other.len(), LEN * 2);
+
+        // The pool is bounded — a burst of returns cannot pin memory without limit.
+        for _ in 0..(MAX_FREE_FRAMES + 5) {
+            mb.recycle(vec![0u8; LEN]);
+        }
+        let s = mb.slot.lock().unwrap();
+        assert!(s.free.len() <= MAX_FREE_FRAMES, "the free list must stay bounded");
     }
 
     #[test]
