@@ -19,12 +19,23 @@
 #include <string.h>
 #include <errno.h>
 #include <poll.h>
+#include <xf86drm.h>
+#include <linux/dma-buf.h>
 
 #include "util/os_time.h"
 #include "util/timespec.h"
 #include "util/format_srgb.h"
 #include "vk_format.h"
 #include "vk_log.h"
+
+#include "infinigpu_perf.h"
+
+/* Segments forwarded by the vkQueueSubmit currently in flight — the compositor's per-frame fan-out
+ * (one guest render pass split on every state change becomes N host submits). Reset at submit entry
+ * and reported by igpu_perf_submit_done. Only written while the profiler is on. */
+static uint32_t igpu_perf_segments_this_submit;
+/* End timestamp of the previous vkQueueSubmit, so the next one can charge the idle gap. */
+static uint64_t igpu_perf_last_submit_end_ns;
 
 /* ------------------------------------------------------------------ sync type */
 
@@ -131,15 +142,76 @@ infinigpu_sync_wait(struct vk_device *vk_device, struct vk_sync *vk_sync,
  * Our submit is IMMEDIATE/synchronous (SUBMIT_FORWARDED blocks until the host GPU
  * write completes — see the file header), so by the time GetSemaphoreFdKHR runs
  * post-submit the sync is already signalled with NO outstanding GPU work. */
+/* A dma-buf that will never carry a pending fence, created once per device. Exporting a sync file
+ * from a fence-less dma-buf makes the kernel hand back dma_fence_get_stub() — the permanently
+ * signalled fence — wrapped in a real sync_file. That is exactly the payload we mean, and unlike
+ * fd == -1 it is a thing every consumer can actually import. Returns -1 if the BO cannot be made,
+ * in which case the caller degrades to -1 rather than failing the export. */
+static int
+infinigpu_signalled_fence_source(struct infinigpu_device *dev)
+{
+   int fd;
+
+   mtx_lock(&dev->signalled_fence_mtx);
+   if (dev->signalled_fence_dmabuf_fd < 0) {
+      uint32_t handle = 0;
+      uint64_t actual = 0;
+      if (infinigpu_dumb_alloc(dev->physical_device->drm_fd, 4096, &handle, &actual) == 0) {
+         int dmabuf = -1;
+         if (infinigpu_prime_handle_to_fd(dev->physical_device->drm_fd, handle, &dmabuf) == 0) {
+            dev->signalled_fence_bo = handle;
+            dev->signalled_fence_dmabuf_fd = dmabuf;
+         } else {
+            infinigpu_gem_close(dev->physical_device->drm_fd, handle);
+         }
+      }
+   }
+   fd = dev->signalled_fence_dmabuf_fd;
+   mtx_unlock(&dev->signalled_fence_mtx);
+   return fd;
+}
+
 static VkResult
-infinigpu_sync_export_sync_file(UNUSED struct vk_device *vk_device,
+infinigpu_sync_export_sync_file(struct vk_device *vk_device,
                                 UNUSED struct vk_sync *vk_sync, int *sync_file)
 {
-   /* fd == -1 is the canonical "already-signalled" sync_file: Vulkan explicitly
-    * lets vkGetSemaphoreFdKHR return -1 for a SYNC_FD export whose payload has no
-    * pending fence, and zink's importer tolerates it (DMA_BUF_IOCTL_IMPORT_SYNC_
-    * FILE → EINVAL → treated as success). Honest, not a stub: a synchronous submit
-    * genuinely leaves no work to fence. */
+   struct infinigpu_device *dev =
+      container_of(vk_device, struct infinigpu_device, vk);
+
+   /* THE payload is "already signalled" — a synchronous submit genuinely leaves no work to fence by
+    * the time anyone can call vkGetSemaphoreFdKHR. The question is only how to SAY that.
+    *
+    * This used to answer fd == -1. The spec does permit it (vkGetSemaphoreFdKHR may return -1 for a
+    * SYNC_FD export whose payload has no pending work), but "permitted" is not "usable": -1 is only
+    * meaningful to a consumer that special-cases it, and Mesa's own WSI does not. Its Wayland present
+    * path calls wsi_signal_dma_buf_from_semaphore (src/vulkan/wsi/wsi_common_drm.c:156), which feeds
+    * whatever fd we return straight into DMA_BUF_IOCTL_IMPORT_SYNC_FILE on the swapchain image's
+    * dma-buf. The kernel's dma_buf_import_sync_file() does sync_file_get_fence(fd), gets NULL for -1
+    * and returns EINVAL; wsi maps that (it is neither ENOTTY nor EBADF nor ENOSYS) to
+    * VK_ERROR_OUT_OF_HOST_MEMORY and `goto fail_present`, so vkQueuePresentKHR FAILS. The visible
+    * consequence: a GTK4 app on the Vulkan renderer created its swapchain, rendered a frame, and then
+    * never reached wl_surface.attach — the toplevel stayed unmapped and the window never appeared,
+    * with one "MESA: error: failed to import sync file 'Invalid argument'" as the only clue.
+    * (Verified against the kernel directly: importing fd -1 into a dma-buf returns EINVAL, while
+    * importing a stub fence exported from another dma-buf succeeds.)
+    *
+    * So return a REAL sync file carrying the kernel's permanently-signalled stub fence. It says the
+    * same thing -1 said and every importer accepts it: wsi's present succeeds, zink's dmabuf-export
+    * path (which previously relied on the EINVAL being harmless) now actually attaches a fence that
+    * is already signalled, and KMS is unaffected. We fall back to -1 only if the source BO cannot be
+    * created, which keeps the old behaviour rather than failing the export outright. */
+   int src = infinigpu_signalled_fence_source(dev);
+   if (src >= 0) {
+      struct dma_buf_export_sync_file exp = {
+         .flags = DMA_BUF_SYNC_RW,
+         .fd = -1,
+      };
+      if (drmIoctl(src, DMA_BUF_IOCTL_EXPORT_SYNC_FILE, &exp) == 0) {
+         *sync_file = exp.fd;
+         return VK_SUCCESS;
+      }
+   }
+
    *sync_file = -1;
    return VK_SUCCESS;
 }
@@ -202,19 +274,28 @@ infinigpu_run_copy(const struct infinigpu_pending_copy *pc)
    if (!img || !img->mem || !img->mem->map || !buf || !buf->mem || !buf->mem->map)
       return;
 
-   const uint32_t bpp = vk_format_get_blocksize(img->vk.format);
-   const uint32_t rows = pc->image_extent.height;
+   /* Block arithmetic, exactly as in `infinigpu_run_upload` — and mandatory here, not optional: the
+    * image's `row_pitch` is now a row of BLOCKS, so walking `image_extent.height` rows of it would
+    * run 4x past the end of a correctly-sized compressed image. blockwidth/blockheight are 1 for
+    * every uncompressed format, so this is unchanged arithmetic for everything else. */
+   const uint32_t bpb = vk_format_get_blocksize(img->vk.format);
+   const uint32_t bw = MAX2(vk_format_get_blockwidth(img->vk.format), 1u);
+   const uint32_t bh = MAX2(vk_format_get_blockheight(img->vk.format), 1u);
+
    const uint32_t w = pc->image_extent.width;
+   const uint32_t block_rows = DIV_ROUND_UP(pc->image_extent.height, bh);
+   const uint32_t row_bytes = DIV_ROUND_UP(w, bw) * bpb;
    const uint32_t dst_row_texels = pc->buffer_row_length ? pc->buffer_row_length : w;
+   const uint32_t dst_row_bytes = DIV_ROUND_UP(dst_row_texels, bw) * bpb;
 
    const char *src = (const char *)img->mem->map + img->mem_offset +
-                     (uint64_t)pc->image_offset.y * img->row_pitch +
-                     (uint64_t)pc->image_offset.x * bpp;
+                     (uint64_t)(pc->image_offset.y / bh) * img->row_pitch +
+                     (uint64_t)(pc->image_offset.x / bw) * bpb;
    char *dst = (char *)buf->mem->map + buf->offset + pc->buffer_offset;
 
-   for (uint32_t y = 0; y < rows; y++)
-      memcpy(dst + (uint64_t)y * dst_row_texels * bpp,
-             src + (uint64_t)y * img->row_pitch, (size_t)w * bpp);
+   for (uint32_t y = 0; y < block_rows; y++)
+      memcpy(dst + (uint64_t)y * dst_row_bytes, src + (uint64_t)y * img->row_pitch,
+             (size_t)row_bytes);
 }
 
 /* Execute one deferred buffer->image copy (texture upload) — the mirror of infinigpu_run_copy. Both
@@ -228,24 +309,53 @@ infinigpu_run_upload(const struct infinigpu_pending_upload *pu)
    if (!buf || !buf->mem || !buf->mem->map || !img || !img->mem || !img->mem->map)
       return;
 
-   const uint32_t bpp = vk_format_get_blocksize(img->vk.format);
-   const uint32_t rows = pu->image_extent.height;
+   /* Everything here counts in BLOCKS, not pixels. `vk_format_get_blocksize` is bytes per block and
+    * blockwidth/blockheight are 1 for every uncompressed format, so an RGBA8 upload runs exactly the
+    * arithmetic it always did; for the RGTC/BC4/BC5 families a 4x4 block means a row of `w` pixels is
+    * ceil(w/4) blocks and `height` pixels are ceil(height/4) block-rows.
+    *
+    * Treating bytes-per-block as bytes-per-pixel here read width*height*blocksize bytes from a
+    * staging buffer that only ever holds ceil(w/4)*ceil(h/4)*blocksize — a ~16x over-read past the
+    * end of the guest's mapping, which faults the client or silently copies unrelated guest memory
+    * into the texture. Vulkan requires `imageOffset` to be a multiple of the block extent, so the
+    * offset divisions below are exact rather than rounded. */
+   const uint32_t bpb = vk_format_get_blocksize(img->vk.format);
+   const uint32_t bw = MAX2(vk_format_get_blockwidth(img->vk.format), 1u);
+   const uint32_t bh = MAX2(vk_format_get_blockheight(img->vk.format), 1u);
+
    const uint32_t w = pu->image_extent.width;
+   const uint32_t block_rows = DIV_ROUND_UP(pu->image_extent.height, bh);
+   const uint32_t row_bytes = DIV_ROUND_UP(w, bw) * bpb;
    const uint32_t src_row_texels = pu->buffer_row_length ? pu->buffer_row_length : w;
+   const uint32_t src_row_bytes = DIV_ROUND_UP(src_row_texels, bw) * bpb;
 
    const char *src = (const char *)buf->mem->map + buf->offset + pu->buffer_offset;
    char *dst = (char *)img->mem->map + img->mem_offset +
-               (uint64_t)pu->image_offset.y * img->row_pitch +
-               (uint64_t)pu->image_offset.x * bpp;
+               (uint64_t)(pu->image_offset.y / bh) * img->row_pitch +
+               (uint64_t)(pu->image_offset.x / bw) * bpb;
 
-   for (uint32_t y = 0; y < rows; y++)
-      memcpy(dst + (uint64_t)y * img->row_pitch,
-             src + (uint64_t)y * src_row_texels * bpp, (size_t)w * bpp);
+   for (uint32_t y = 0; y < block_rows; y++)
+      memcpy(dst + (uint64_t)y * img->row_pitch, src + (uint64_t)y * src_row_bytes,
+             (size_t)row_bytes);
 }
 
-/* Execute one deferred image->image copy (vkCmdCopyImage2) — a CPU blit between two LINEAR images'
- * host-mapped rows. Same bytes-per-pixel only; honours per-region src/dst offsets + extent. Run AFTER
- * the draw so the source image's host DMA-writeback is already in its guest memory. */
+/* Execute one deferred image->image copy (vkCmdCopyImage2) or blit (vkCmdBlitImage2) — a CPU transfer
+ * between two LINEAR images' host-mapped rows. Same bytes-per-pixel only; honours per-region src/dst
+ * offsets and extents. Run AFTER the passes recorded before it (record order), so the source image's
+ * host DMA-writeback is already in its guest memory.
+ *
+ * When the source and destination extents match — always, for a copy — this is a straight row memcpy.
+ * When they differ (a blit that scales) each destination texel takes the source texel its centre
+ * lands on: point sampling.
+ *
+ * On VK_FILTER_LINEAR: it is resolved as point sampling, and that is bounded rather than glossed
+ * over. For a 1:1 blit — the only level-0 blit anything here issues, and GTK asks for NEAREST on it
+ * anyway (gsk_gpu_copy_image passes GSK_GPU_BLIT_NEAREST) — the two filters produce the SAME texels
+ * by definition, so nothing is lost. The one caller that wants a genuinely filtered downscale is
+ * gsk_gpu_mipmap_op, and every region it emits targets mip level >= 1, which infinigpu_CmdBlitImage2
+ * drops before it ever reaches here (an image backs level 0 only). So there is currently no path in
+ * which this substitution changes a pixel that is delivered; if one ever appears, the honest fix is a
+ * real box filter here, not a wider promise in the format table. */
 static void
 infinigpu_run_image_copy(const struct infinigpu_pending_image_copy *pc)
 {
@@ -258,12 +368,32 @@ infinigpu_run_image_copy(const struct infinigpu_pending_image_copy *pc)
       return;
    const uint32_t w = pc->extent.width;
    const uint32_t rows = pc->extent.height;
+   const uint32_t sw = pc->src_extent.width;
+   const uint32_t sh = pc->src_extent.height;
+   if (w == 0u || rows == 0u || sw == 0u || sh == 0u)
+      return;
    const char *s = (const char *)src->mem->map + src->mem_offset +
                    (uint64_t)pc->src_offset.y * src->row_pitch + (uint64_t)pc->src_offset.x * sbpp;
    char *d = (char *)dst->mem->map + dst->mem_offset +
              (uint64_t)pc->dst_offset.y * dst->row_pitch + (uint64_t)pc->dst_offset.x * dbpp;
-   for (uint32_t y = 0; y < rows; y++)
-      memcpy(d + (uint64_t)y * dst->row_pitch, s + (uint64_t)y * src->row_pitch, (size_t)w * sbpp);
+
+   if (sw == w && sh == rows) {
+      for (uint32_t y = 0; y < rows; y++)
+         memcpy(d + (uint64_t)y * dst->row_pitch, s + (uint64_t)y * src->row_pitch, (size_t)w * sbpp);
+      return;
+   }
+
+   for (uint32_t y = 0; y < rows; y++) {
+      /* Texel centre (y + 0.5) mapped into the source, in integer arithmetic. */
+      const uint32_t sy = (uint32_t)(((uint64_t)y * 2u + 1u) * sh / (2u * (uint64_t)rows));
+      const char *srow = s + (uint64_t)(sy < sh ? sy : sh - 1u) * src->row_pitch;
+      char *drow = d + (uint64_t)y * dst->row_pitch;
+      for (uint32_t x = 0; x < w; x++) {
+         const uint32_t sx = (uint32_t)(((uint64_t)x * 2u + 1u) * sw / (2u * (uint64_t)w));
+         memcpy(drow + (uint64_t)x * dbpp,
+                srow + (uint64_t)(sx < sw ? sx : sw - 1u) * sbpp, sbpp);
+      }
+   }
 }
 
 /* Pack a float clear colour to a 4-byte RGBA/BGRA UNORM/SRGB texel (the formats zink uses for FBO
@@ -370,8 +500,11 @@ infinigpu_forward_to_image(struct infinigpu_device *dev, struct infinigpu_image 
    const int drm_fd = dev->physical_device->drm_fd;
 
    if (img->mem_offset == 0) {
+      IGPU_PERF_COUNT(IGPU_CNT_DIRECT_PATH, 1);
+      IGPU_PERF_T0(t_ioctl);
       const int ret = infinigpu_submit_forwarded(drm_fd, img->mem->gem_handle, width, height,
                                                  payload, n);
+      IGPU_PERF_ADD(IGPU_PERF_IOCTL, t_ioctl);
       if (ret != 0) {
          IGPU_TRACE("SUBMIT_FORWARDED failed: errno=%d payload=%uB %ux%u gem=%u", ret, n, width,
                     height, img->mem->gem_handle);
@@ -380,6 +513,13 @@ infinigpu_forward_to_image(struct infinigpu_device *dev, struct infinigpu_image 
       return VK_SUCCESS;
    }
 
+   /* Sub-allocated image: a whole extra framebuffer round trip (scratch BO + two row-blit loops)
+    * wraps the ioctl. Timed separately from IGPU_PERF_IOCTL so the detour's cost is attributable —
+    * it is pure guest CPU + kernel, nothing to do with the GPU. */
+   IGPU_PERF_COUNT(IGPU_CNT_SCRATCH_PATH, 1);
+   IGPU_PERF_T0(t_scratch);
+   uint64_t igpu_perf_scratch_ns = 0;
+
    const uint64_t fb_bytes = (uint64_t)width * height * 4u;
    uint32_t sh = 0;
    uint64_t ssz = 0;
@@ -387,9 +527,36 @@ infinigpu_forward_to_image(struct infinigpu_device *dev, struct infinigpu_image 
       return vk_errorf(dev, VK_ERROR_OUT_OF_DEVICE_MEMORY, "scratch render BO alloc failed");
    void *smap = infinigpu_dumb_map(drm_fd, sh, ssz);
 
-   IGPU_TRACE("forward: scratch gem=%u (image gem=%u off=%llu) %ux%u", sh, img->mem->gem_handle,
-              (unsigned long long)img->mem_offset, width, height);
+   /* SEED THE SCRATCH when the payload LOADs. The host reads its preload from the BO it is told to
+    * render into — which here is this freshly-allocated scratch, i.e. ZEROS — so a LOAD submit on a
+    * sub-allocated image used to start from black and discard whatever the target already held. That is
+    * exactly what a LOAD is for: the first segment of a pass opened with LOAD_OP_LOAD, and any segment
+    * that follows a mid-pass clear the guest realised as a CPU fill of these very pixels. Copy the
+    * image's current rows in (packed, matching the layout the host writes back) so the preload sees
+    * them. Only pays the copy when the op actually loads; a CLEAR submit overwrites everything anyway. */
+   uint32_t op_word = 0;
+   if (n >= sizeof op_word && payload != NULL)
+      memcpy(&op_word, payload, sizeof op_word);
+   const bool loads = (op_word & ~(uint32_t)INFINIGPU_PASS_FLAG_MASK) ==
+                      INFINIGPU_VK_OP_FORWARDED_CMDLIST_LOAD;
+   /* The scratch is 4 bytes/pixel by construction (`fb_bytes` above), so only seed from an image whose
+    * rows are at least that wide — otherwise the per-row copy would read past the image's backing. */
+   if (loads && smap && img->mem->map && (uint64_t)img->row_pitch >= (uint64_t)width * 4u) {
+      const char *src = (const char *)img->mem->map + img->mem_offset;
+      char *dst = (char *)smap;
+      const size_t rb = (size_t)width * 4u;
+      for (uint32_t y = 0; y < height; y++)
+         memcpy(dst + (uint64_t)y * rb, src + (uint64_t)y * img->row_pitch, rb);
+   }
+
+   IGPU_TRACE("forward: scratch gem=%u (image gem=%u off=%llu) %ux%u load=%d", sh,
+              img->mem->gem_handle, (unsigned long long)img->mem_offset, width, height, (int)loads);
+   if (igpu_perf_on)
+      igpu_perf_scratch_ns += os_time_get_nano() - t_scratch;
+   IGPU_PERF_T0(t_ioctl2);
    const int ret = infinigpu_submit_forwarded(drm_fd, sh, width, height, payload, n);
+   IGPU_PERF_ADD(IGPU_PERF_IOCTL, t_ioctl2);
+   IGPU_PERF_T0(t_scratch2);
    if (ret == 0 && smap) {
       const char *src = (const char *)smap;                 /* tightly packed: width*4 per row */
       char *dst = (char *)img->mem->map + img->mem_offset;  /* image: row_pitch per row */
@@ -400,6 +567,10 @@ infinigpu_forward_to_image(struct infinigpu_device *dev, struct infinigpu_image 
    if (smap)
       infinigpu_dumb_unmap(smap, ssz);
    infinigpu_gem_close(drm_fd, sh);
+   if (igpu_perf_on) {
+      igpu_perf_scratch_ns += os_time_get_nano() - t_scratch2;
+      igpu_perf_record(IGPU_PERF_SCRATCH, igpu_perf_scratch_ns);
+   }
 
    if (ret != 0)
       return vk_errorf(dev, VK_ERROR_DEVICE_LOST, "SUBMIT_FORWARDED failed (%d)", ret);
@@ -445,8 +616,86 @@ infinigpu_vkformat_to_tex_format(VkFormat f)
    case VK_FORMAT_R8G8B8A8_SNORM:           return INFINIGPU_TEX_FORMAT_R8G8B8A8_SNORM;
    case VK_FORMAT_B8G8R8A8_UNORM:           return INFINIGPU_TEX_FORMAT_B8G8R8A8_UNORM;
    case VK_FORMAT_B8G8R8A8_SRGB:            return INFINIGPU_TEX_FORMAT_B8G8R8A8_SRGB;
+   /* 16-bit UNORM (ABI 0.21) — GL_EXT_texture_norm16's R16/RG16/RGBA16. The gather sizes its copy from
+    * vk_format_get_blocksize (2/4/8 B), which agrees with tex_format::bytes_per_pixel by construction;
+    * both sides must, or the texpix region and the host's read of it disagree. */
+   case VK_FORMAT_R16_UNORM:                return INFINIGPU_TEX_FORMAT_R16_UNORM;
+   case VK_FORMAT_R16G16_UNORM:             return INFINIGPU_TEX_FORMAT_R16G16_UNORM;
+   case VK_FORMAT_R16G16B16A16_UNORM:       return INFINIGPU_TEX_FORMAT_R16G16B16A16_UNORM;
+   /* ABI 0.25 — EXT_texture_integer (RGBA32 UINT/SINT, 16 B/px, renderable AND sampled) and
+    * ARB_texture_compression_rgtc (BC4/BC5, sampled only, BLOCK-sized). See the tag definitions in
+    * infinigpu_forwarded.h; the compressed four are the reason infinigpu_tex_format_image_bytes()
+    * exists, since their byte size is not width*height*anything. */
+   case VK_FORMAT_R32G32B32A32_UINT:        return INFINIGPU_TEX_FORMAT_R32G32B32A32_UINT;
+   case VK_FORMAT_R32G32B32A32_SINT:        return INFINIGPU_TEX_FORMAT_R32G32B32A32_SINT;
+   case VK_FORMAT_BC4_UNORM_BLOCK:          return INFINIGPU_TEX_FORMAT_BC4_UNORM;
+   case VK_FORMAT_BC4_SNORM_BLOCK:          return INFINIGPU_TEX_FORMAT_BC4_SNORM;
+   case VK_FORMAT_BC5_UNORM_BLOCK:          return INFINIGPU_TEX_FORMAT_BC5_UNORM;
+   case VK_FORMAT_BC5_SNORM_BLOCK:          return INFINIGPU_TEX_FORMAT_BC5_SNORM;
    default:                             return INFINIGPU_TEX_FORMAT_UNSUPPORTED;
    }
+}
+
+/* Byte size of a `width` x `height` guest texture in wire-tag `tag`. Correct for the ABI 0.25
+ * block-compressed tags AND every uncompressed one; `0` for an unknown tag (fail closed).
+ *
+ * This exists because the gather's usual sizing — `width * height * vk_format_get_blocksize(fmt)` — is
+ * silently, catastrophically wrong for a compressed format: `vk_format_get_blocksize` returns the size
+ * of a 4x4 BLOCK (8 or 16 B), not of a pixel, so that product overstates a BC4 image by 16x. It also
+ * rounds UP to whole blocks, which a naive `w*h/16` would not: a 6x6 BC4 image is 2x2 blocks = 32 B.
+ * Mirrors infinigpu_abi::wire::tex_format::image_bytes exactly — the two MUST agree or the texpix
+ * region the guest carves and the region the host reads disagree. */
+/* `true` for the ABI 0.25 block-compressed tags, whose rows are blocks rather than pixels. */
+static bool
+infinigpu_tex_format_is_block_compressed(uint32_t tag)
+{
+   return tag == INFINIGPU_TEX_FORMAT_BC4_UNORM || tag == INFINIGPU_TEX_FORMAT_BC4_SNORM ||
+          tag == INFINIGPU_TEX_FORMAT_BC5_UNORM || tag == INFINIGPU_TEX_FORMAT_BC5_SNORM;
+}
+
+static uint64_t
+infinigpu_tex_format_image_bytes(uint32_t tag, uint32_t width, uint32_t height)
+{
+   uint32_t block_bytes;
+   switch (tag) {
+   case INFINIGPU_TEX_FORMAT_BC4_UNORM:
+   case INFINIGPU_TEX_FORMAT_BC4_SNORM: block_bytes = 8; break;
+   case INFINIGPU_TEX_FORMAT_BC5_UNORM:
+   case INFINIGPU_TEX_FORMAT_BC5_SNORM: block_bytes = 16; break;
+   default: block_bytes = 0; break;
+   }
+   if (block_bytes != 0) {
+      uint64_t bw = ((uint64_t)width + 3) / 4;
+      uint64_t bh = ((uint64_t)height + 3) / 4;
+      return bw * bh * block_bytes;
+   }
+
+   uint32_t bpp;
+   switch (tag) {
+   case INFINIGPU_TEX_FORMAT_R8_UNORM: bpp = 1; break;
+   case INFINIGPU_TEX_FORMAT_R8G8_UNORM:
+   case INFINIGPU_TEX_FORMAT_R16_SFLOAT:
+   case INFINIGPU_TEX_FORMAT_R16_UNORM: bpp = 2; break;
+   case INFINIGPU_TEX_FORMAT_RGBA8_UNORM:
+   case INFINIGPU_TEX_FORMAT_R8G8B8A8_SRGB:
+   case INFINIGPU_TEX_FORMAT_R32_SFLOAT:
+   case INFINIGPU_TEX_FORMAT_R16G16_SFLOAT:
+   case INFINIGPU_TEX_FORMAT_B10G11R11_UFLOAT:
+   case INFINIGPU_TEX_FORMAT_A2B10G10R10_UNORM:
+   case INFINIGPU_TEX_FORMAT_E5B9G9R9_UFLOAT:
+   case INFINIGPU_TEX_FORMAT_R8G8B8A8_SNORM:
+   case INFINIGPU_TEX_FORMAT_B8G8R8A8_UNORM:
+   case INFINIGPU_TEX_FORMAT_B8G8R8A8_SRGB:
+   case INFINIGPU_TEX_FORMAT_R16G16_UNORM: bpp = 4; break;
+   case INFINIGPU_TEX_FORMAT_R16G16B16A16_SFLOAT:
+   case INFINIGPU_TEX_FORMAT_R32G32_SFLOAT:
+   case INFINIGPU_TEX_FORMAT_R16G16B16A16_UNORM: bpp = 8; break;
+   case INFINIGPU_TEX_FORMAT_R32G32B32A32_SFLOAT:
+   case INFINIGPU_TEX_FORMAT_R32G32B32A32_UINT:
+   case INFINIGPU_TEX_FORMAT_R32G32B32A32_SINT: bpp = 16; break;
+   default: return 0;
+   }
+   return (uint64_t)width * (uint64_t)height * bpp;
 }
 
 /* Render-target format tag for a forwarded submit's VulkanWorkload.color_format (ABI 0.16). Like the
@@ -464,7 +713,229 @@ static uint32_t
 infinigpu_render_target_format(VkFormat f)
 {
    uint32_t tag = infinigpu_vkformat_to_tex_format(f);
-   return tag == INFINIGPU_TEX_FORMAT_UNSUPPORTED ? INFINIGPU_TEX_FORMAT_RGBA8_UNORM : tag;
+   /* ABI 0.25: a BLOCK-COMPRESSED tag is now a real, mappable texture format, but it is NEVER a legal
+    * render target — the ICD reports no COLOR_ATTACHMENT feature for the BC family precisely because
+    * neither we nor the A5000 can rasterize into compressed blocks. Fold it to the default rather than
+    * naming it here, so that even if some path reached this with a compressed image the host is asked
+    * for a target it can actually create instead of failing render-pass creation (DEVICE_LOST). */
+   if (tag == INFINIGPU_TEX_FORMAT_UNSUPPORTED || infinigpu_tex_format_is_block_compressed(tag))
+      return INFINIGPU_TEX_FORMAT_RGBA8_UNORM;
+   return tag;
+}
+
+/* ---- ABI 0.24 SEGMENT BATCHING -----------------------------------------------------------------
+ *
+ * ONE guest render pass = ONE ioctl, instead of one per state change.
+ *
+ * The ICD cuts a pass into a SEGMENT per state change (infinigpu_state_differs), and ABI 0.18 already
+ * made the host keep that pass's colour target RESIDENT across them — so a mid-pass segment pays no
+ * guest-RAM read and no write-back. What residency could not remove is that each segment was still its
+ * own `DRM_IOCTL_INFINIGPU_SUBMIT_FORWARDED`: its own `dma_alloc_coherent` + `copy_from_user` in the
+ * KMD, its own trapped doorbell with the vCPU parked, its own `vkQueueSubmit` on the host and its own
+ * blocking fence wait. Measured live on this compositor that multiplier is ~8.7 segments per pass, and
+ * the fixed cost it multiplies is ~0.9 ms of guest/KMD per-ioctl overhead plus ~0.7 ms of host
+ * submit+fence — i.e. roughly half of a 1080p segment's cost is paid for BEING a separate submit.
+ *
+ * The accumulator below collects consecutive segments' already-encoded payloads into one batch buffer
+ * and issues a single ioctl. Three invariants keep it sound, and each is enforced here rather than
+ * assumed:
+ *
+ *  1. A BATCH NEVER SPANS A PASS BOUNDARY. The batch closes the moment a segment marked
+ *     `last_in_pass` is committed, and it is flushed before anything else runs. Crossing the boundary
+ *     would put pass A's write-back and pass B's guest-RAM preload in ONE command buffer, so B would
+ *     preload bytes the host has not written back yet — stale pixels, silently.
+ *  2. A BATCH NEVER SPANS AN INTERVENING OPERATION. `infinigpu_replay_cmd_buffer` flushes before every
+ *     upload/copy/image-copy op, so the ordered replay's record order is preserved exactly. (A copy is
+ *     illegal inside a dynamic-rendering pass, so this can only fire between passes anyway — but the
+ *     flush is unconditional so the property does not depend on that argument staying true.)
+ *  3. THE PAYLOAD STAYS INSIDE WHAT THE KMD CAN STAGE. The KMD copies the whole payload into ONE
+ *     physically-contiguous `dma_alloc_coherent` capped at IGPU_FWD_MAX_PAYLOAD (4 MiB). A batch is
+ *     cut whenever the next segment's WORST-CASE encoded size would cross `budget` — an upper bound is
+ *     used deliberately, so the check can run before the encode and can never be wrong in the
+ *     dangerous direction.
+ *
+ * Every segment's bytes are byte-for-byte the payload it would have sent alone (its own op word, its
+ * own load-op, its own pass-residency bits, its own tail). Batching changes WHERE the bytes travel,
+ * never what they say — which is why the fallback (send them one at a time) is exact, and why
+ * `INFINIGPU_ICD_BATCH=0` is a true A/B rather than a different renderer. */
+
+struct infinigpu_batch {
+   uint8_t *buf;                 /* header + sub-payloads; grown, never shrunk, freed at cmdbuf end */
+   size_t cap;                   /* allocated bytes */
+   size_t len;                   /* bytes used; also the (4-aligned) offset of the next sub-payload */
+   uint32_t seg_lens[INFINIGPU_MAX_BATCH_SEGMENTS];
+   uint32_t seg_count;
+   /* The target every segment in the batch shares. A batch is one residency window, so this is one
+    * image by construction; it is still compared on every add (a mismatch flushes) because "by
+    * construction" is exactly the kind of claim that decays. */
+   struct infinigpu_image *img;
+   uint32_t width, height;
+   bool closed;                  /* the last committed segment ended its pass ⇒ take no more */
+   /* Config, read once per cmdbuf replay (see infinigpu_batch_init). */
+   bool enabled;
+   size_t budget;
+   uint32_t max_segs;
+};
+
+/* Batching is on by default; the two knobs exist so the owner can A/B it and tune the byte budget
+ * against the KMD's contiguous-allocation reality without a rebuild.
+ *   INFINIGPU_ICD_BATCH=0        — off: every segment ships alone (the exact ABI 0.23 wire)
+ *   INFINIGPU_ICD_BATCH_BYTES=n  — byte budget for one batch payload (default 2 MiB)
+ *   INFINIGPU_ICD_BATCH_MAX=n    — segment cap (default/ceiling INFINIGPU_MAX_BATCH_SEGMENTS)
+ *
+ * The default budget is 2 MiB, not the KMD's full 4 MiB cap: the KMD stages the payload in ONE
+ * physically-contiguous coherent buffer, and a 4 MiB request is an order-10 allocation that a
+ * long-uptime, fragmented guest can genuinely fail. 2 MiB is order-9 — the same order the ~1 MiB
+ * single-segment payloads already round up to today — so batching does not raise the allocation order
+ * this driver has been running at. */
+static void
+infinigpu_batch_init(struct infinigpu_batch *b)
+{
+   memset(b, 0, sizeof *b);
+   const char *off = getenv("INFINIGPU_ICD_BATCH");
+   b->enabled = !(off && off[0] == '0');
+   b->budget = 2u * 1024u * 1024u;
+   const char *bb = getenv("INFINIGPU_ICD_BATCH_BYTES");
+   if (bb) {
+      unsigned long v = strtoul(bb, NULL, 10);
+      /* Clamp into [64 KiB, 3.5 MiB]: below the floor a batch can rarely hold two segments (all cost,
+       * no win), and the ceiling keeps headroom under the KMD's 4 MiB IGPU_FWD_MAX_PAYLOAD for the
+       * submit_cmd header the KMD prepends. */
+      if (v >= 64u * 1024u && v <= 3584u * 1024u)
+         b->budget = (size_t)v;
+   }
+   b->max_segs = INFINIGPU_MAX_BATCH_SEGMENTS;
+   const char *ms = getenv("INFINIGPU_ICD_BATCH_MAX");
+   if (ms) {
+      unsigned long v = strtoul(ms, NULL, 10);
+      if (v >= 1u && v <= INFINIGPU_MAX_BATCH_SEGMENTS)
+         b->max_segs = (uint32_t)v;
+   }
+}
+
+/* Ship whatever the batch holds. A batch of ONE segment is deliberately sent as its plain
+ * single-segment payload (no batch header at all) — that is the pre-0.24 wire byte for byte, so the
+ * overwhelmingly common "a pass is one segment" case never pays for a feature it does not use, and
+ * never depends on the host's batch decoder being right. Empty ⇒ no-op. */
+static VkResult
+infinigpu_batch_flush(struct infinigpu_device *dev, struct infinigpu_batch *b)
+{
+   if (b->seg_count == 0)
+      return VK_SUCCESS;
+   struct infinigpu_image *img = b->img;
+   const uint32_t width = b->width, height = b->height;
+   const uint32_t seg_count = b->seg_count;
+   const size_t body_len = b->len;
+
+   /* Reset BEFORE forwarding so an error path cannot leave a half-shipped batch behind to be sent
+    * twice (the buffer itself is reused; only the bookkeeping resets). */
+   b->seg_count = 0;
+   b->len = INFINIGPU_BATCH_DATA_OFFSET;
+   b->img = NULL;
+   b->closed = false;
+
+   if (seg_count == 1) {
+      const uint32_t n = b->seg_lens[0];
+      IGPU_PERF_COUNT(IGPU_CNT_IOCTLS, 1);
+      return infinigpu_forward_to_image(dev, img, width, height,
+                                        b->buf + INFINIGPU_BATCH_DATA_OFFSET, n);
+   }
+
+   if (infinigpu_encode_batch_header(b->buf, b->cap, width, height,
+                                     infinigpu_render_target_format(img->vk.format),
+                                     b->seg_lens, seg_count) == 0)
+      return vk_errorf(dev, VK_ERROR_UNKNOWN, "batch header did not fit (%u segments)", seg_count);
+
+   IGPU_TRACE("batch: %u segments, %zuB -> one ioctl gem=%u %ux%u", seg_count, body_len,
+              img->mem->gem_handle, width, height);
+   IGPU_PERF_COUNT(IGPU_CNT_IOCTLS, 1);
+   IGPU_PERF_COUNT(IGPU_CNT_BATCHES, 1);
+   IGPU_PERF_COUNT(IGPU_CNT_BATCHED_SEGMENTS, seg_count);
+   return infinigpu_forward_to_image(dev, img, width, height, b->buf, (uint32_t)body_len);
+}
+
+/* Reserve `cap` bytes for the next segment's payload, flushing first if it cannot join the open
+ * batch. Returns the write pointer, or NULL if this segment must not be batched at all (batching
+ * disabled, an image the batch path does not cover, or the allocation failed) — the caller then
+ * mallocs its own payload and forwards it alone, which is always correct.
+ *
+ * `*err` carries a FAILED FLUSH out to the caller. Falling back to the unbatched path there would be
+ * silent data loss: the flush's segments are gone, and only the one segment being encoded now would
+ * reach the host. The caller aborts the submit instead, which is what every other host-side failure
+ * in this file already does.
+ *
+ * A sub-allocated image (`mem_offset != 0`) is deliberately EXCLUDED: that path renders into a
+ * private scratch BO and CPU-blits, and it decides whether to pre-seed the scratch by reading the
+ * payload's leading op word — which for a batch is the batch op, not a segment's LOAD op. Rather than
+ * teach that detour to parse a batch, keep it on the single-segment wire it was written for. The live
+ * compositor takes it for 0 of ~7000 segments. */
+static uint8_t *
+infinigpu_batch_reserve(struct infinigpu_device *dev, struct infinigpu_batch *b,
+                        struct infinigpu_image *img, uint32_t width, uint32_t height, size_t cap,
+                        VkResult *err)
+{
+   *err = VK_SUCCESS;
+   if (!b->enabled || img->mem_offset != 0) {
+      /* This segment ships alone — but anything ALREADY batched has to reach the host first, or a
+       * segment recorded later would overtake segments recorded earlier. The eager flush at
+       * `last_in_pass` normally means the batch is empty here, so this costs nothing in practice; it
+       * is the ordering guarantee written down instead of argued for. */
+      *err = infinigpu_batch_flush(dev, b);
+      return NULL;
+   }
+
+   if (b->seg_count > 0) {
+      const bool boundary = b->closed || b->img != img || b->width != width || b->height != height;
+      const bool full = b->seg_count >= b->max_segs;
+      const bool over = b->len + cap > b->budget;
+      if (boundary || full || over) {
+         if (!boundary) {
+            /* Not a pass boundary — the batch is being cut by a LIMIT. Which one is the control
+             * counter for "is the byte budget the thing standing between us and one ioctl per pass?" */
+            IGPU_PERF_COUNT(full ? IGPU_CNT_BATCH_CUT_FULL : IGPU_CNT_BATCH_CUT_BUDGET, 1);
+         }
+         *err = infinigpu_batch_flush(dev, b);
+         if (*err != VK_SUCCESS)
+            return NULL;
+      }
+   }
+
+   /* A single segment larger than the whole budget still has to ship; it just ships alone (the batch
+    * is empty at this point, so `len` is the header only and one segment always fits). */
+   const size_t need = (b->seg_count == 0 ? INFINIGPU_BATCH_DATA_OFFSET : b->len) + cap;
+   if (need > b->cap) {
+      size_t want = b->cap ? b->cap : (256u * 1024u);
+      while (want < need)
+         want *= 2u;
+      uint8_t *nb = realloc(b->buf, want);
+      if (!nb)
+         return NULL;
+      b->buf = nb;
+      b->cap = want;
+   }
+   if (b->seg_count == 0) {
+      b->len = INFINIGPU_BATCH_DATA_OFFSET;
+      b->img = img;
+      b->width = width;
+      b->height = height;
+      b->closed = false;
+   }
+   return b->buf + b->len;
+}
+
+/* Record the segment just encoded at the reserved offset. `last_in_pass` closes the batch: the next
+ * segment belongs to a different pass and must not share this command buffer (invariant 1 above). */
+static void
+infinigpu_batch_commit(struct infinigpu_batch *b, size_t n, bool last_in_pass)
+{
+   b->seg_lens[b->seg_count++] = (uint32_t)n;
+   /* Sub-payloads start 4-aligned so the host's zerocopy reads of each one's VulkanWorkload and tail
+    * are aligned; a cmdlist payload's length is not a multiple of 4 in general (two NUL-terminated
+    * entry-point names). The pad bytes are already zero-initialised only by luck, so they are left
+    * as-is deliberately: the host never reads them (it walks by the length array). */
+   b->len = INFINIGPU_BATCH_ALIGN(b->len + n);
+   if (last_in_pass)
+      b->closed = true;
 }
 
 /* Phase-2b/2c: forward a real mesh (bound vertex/index buffers + multi-draw) via the command-list
@@ -476,8 +947,15 @@ infinigpu_replay_cmdlist(struct infinigpu_device *dev, struct infinigpu_cmd_buff
                          struct infinigpu_pipeline *p,
                          const struct infinigpu_pipeline_stage *vs,
                          const struct infinigpu_pipeline_stage *fs,
-                         struct infinigpu_image *img)
+                         struct infinigpu_image *img,
+                         struct infinigpu_batch *batch)
 {
+   /* One SEGMENT of one guest render pass, end to end. The sub-spans below (vtxpack / idxcheck /
+    * texgather / serialize / IOCTL) are subtracted from the segment total to leave `gather_other`,
+    * so the stages sum to the whole and nothing hides in the remainder. */
+   IGPU_PERF_T0(t_seg);
+   uint64_t perf_vtx_ns = 0, perf_idx_ns = 0, perf_tex_ns = 0, perf_ser_ns = 0;
+
    const uint32_t width = img->vk.extent.width;
    const uint32_t height = img->vk.extent.height;
    float bg[4] = { 0.0f, 0.0f, 0.0f, 1.0f };
@@ -493,12 +971,50 @@ infinigpu_replay_cmdlist(struct infinigpu_device *dev, struct infinigpu_cmd_buff
     *
     * GATHER: zink maps each GL attribute to its own Vulkan binding (position→binding 0, colour→binding
     * 1, …), so we cannot forward "binding 0" and call it done — every other attribute would read zero.
-    * Instead we repack ALL attributes from their source bindings/buffers into one tightly-interleaved
-    * buffer with a synthesized layout the existing single-binding host replays unchanged. `packed_off[a]`
-    * is attribute a's offset in the packed vertex; `packed_stride` is the packed vertex size. We gather
-    * the most whole vertices EVERY referenced binding can supply (mirrors the old whole-buffer capture, so
-    * any firstVertex / index / vertexOffset the draws use stays in range). A binding with no bound buffer
-    * or a zero stride contributes a ZEROED attribute rather than failing the whole draw. */
+    * Instead we repack ALL attributes from their source bindings/buffers into TWO tightly-interleaved
+    * streams with a synthesized layout the host replays unchanged. `packed_off[a]` is attribute a's
+    * offset inside ONE ELEMENT OF ITS STREAM; `packed_stride`/`inst_stride` are the two element sizes.
+    * We gather the most whole elements EVERY referenced binding can supply (mirrors the old whole-buffer
+    * capture, so any firstVertex / index / vertexOffset / firstInstance the draws use stays in range). A
+    * binding with no bound buffer or a zero stride contributes a ZEROED attribute rather than failing
+    * the whole draw.
+    *
+    * ---- TWO STREAMS: PER-VERTEX AND PER-INSTANCE (ABI 0.23) ------------------------------------
+    *
+    * An attribute's binding may be VK_VERTEX_INPUT_RATE_INSTANCE, in which case ONE element feeds a
+    * whole instance and is selected by `firstInstance + instance`, not by the vertex index. Until GTK4
+    * arrived nothing here ever produced that: zink emits per-vertex bindings only, so packing one
+    * element per vertex was right for every client this driver had. GSK does the opposite — every
+    * operation of a frame is
+    *     vkCmdDraw(6, n_ops, 0, op_index)                  (gsk/gpu/gskgpushaderop.c:138)
+    * with the operation's geometry in PER-INSTANCE attributes and firstInstance selecting the
+    * operation. Packed per-vertex from element 0 the whole window collapses onto one operation's data.
+    * Not GTK-specific either: zink maps glVertexAttribDivisor onto a per-instance binding too, and we
+    * advertise EXT_vertex_attribute_divisor — so instanced arrays were advertised and silently corrupt.
+    *
+    * FLATTENING IS A DEAD END — DO NOT RE-TRY IT. The obvious trick is to erase instancing: emit
+    * count*instance_count real vertices, each carrying its own per-vertex attributes plus its
+    * instance's per-instance ones, and forward ONE non-instanced draw. For a LIST topology that
+    * reproduces the same primitives, and GSK uses TRIANGLE_LIST — so it looks safe, and it was
+    * implemented and measured. It is WRONG, because GSK derives the quad corner from the vertex index
+    * itself:
+    *     const vec2 offsets[6] = ...;
+    *     vec2 pos = mix (rect_bounds(r).xy, rect_bounds(r).zw, offsets[GSK_VERTEX_INDEX]);
+    *                                                       (gsk/gpu/shaders/common.glsl:45-63)
+    * and border_get_position does GSK_VERTEX_INDEX / 6u and % 6u (:72-73). Vulkan gives every instance
+    * the SAME gl_VertexIndex range (firstVertex .. firstVertex+count-1); flattening makes it run
+    * continuously across instances, so offsets[] is indexed out of bounds for every instance after the
+    * first. On screen: the first glyph of each label draws correctly and the rest come out as solid
+    * blocks, and solid-colour fills collapse to nothing. For a NON-INDEXED draw the vertex-fetch offset
+    * and gl_VertexIndex are THE SAME NUMBER in Vulkan, so no arrangement of one packed buffer can
+    * separate them. The fix has to be — and now is — a real instanced draw on the host.
+    *
+    * So: attributes are partitioned by their binding's input rate, packed into their own stream, and
+    * each VertexAttrWire carries INFINIGPU_ATTR_PER_INSTANCE to say which. A command list may have BOTH
+    * streams, only the vertex one (every client before GTK4), or only the instance one (GSK, whose
+    * vertex shader has no per-vertex inputs at all — then packed_stride/vlen are 0, which the wire
+    * already spells as "no vertex buffer"). The instance stream is indexed ABSOLUTELY: element k is
+    * instance k, so packing starts at 0 and firstInstance is forwarded verbatim. */
    struct infinigpu_buffer *vb = cmd->vbuf;
    IGPU_TRACE("cmdlist: stride=%u vbuf=%p map=%p total=%llu voff=%llu attrs=%u vs=%uB fs=%uB draws=%u",
               p->vertex_stride, (void *)vb, vb ? vb->map : NULL,
@@ -509,69 +1025,164 @@ infinigpu_replay_cmdlist(struct infinigpu_device *dev, struct infinigpu_cmd_buff
    uint32_t vlen = 0;
    uint32_t packed_stride = 0;
    uint8_t *packed = NULL;
+   /* ABI 0.23 per-INSTANCE stream, the exact mirror of the three above. All zero ⇒ no instance stream,
+    * which is the pre-0.23 payload byte for byte. */
+   const uint8_t *instdata = NULL;
+   uint32_t instlen = 0;
+   uint32_t inst_stride = 0;
+   uint8_t *packed_inst = NULL;
+   /* How many whole elements the gather could supply for each stream. 0 ⇒ that stream is absent (the
+    * pipeline declares no attribute at that rate); the overrun checks below skip an absent stream. */
+   uint32_t max_vert = 0;
+   uint32_t max_inst = 0;
    struct VertexAttrWire attrs[INFINIGPU_MAX_ATTRS];
    if (p->attr_count > 0) {
       uint32_t packed_off[INFINIGPU_MAX_ATTRS];
       uint32_t asize[INFINIGPU_MAX_ATTRS];
+      bool per_inst[INFINIGPU_MAX_ATTRS];
+      uint32_t vert_attr_count = 0, inst_attr_count = 0;
       for (uint32_t a = 0; a < p->attr_count; a++) {
+         /* The pipeline's captured VkVertexInputBindingDescription::inputRate — the fact this driver
+          * used to read nowhere at all. */
+         per_inst[a] = p->binding_instance_rate[p->attrs[a].binding];
          asize[a] = infinigpu_vformat_size(p->attrs[a].format);
-         packed_off[a] = packed_stride;
-         packed_stride += (asize[a] + 3u) & ~3u;   /* keep each attribute 4-aligned */
+         if (per_inst[a]) {
+            packed_off[a] = inst_stride;
+            inst_stride += (asize[a] + 3u) & ~3u;   /* keep each attribute 4-aligned */
+            inst_attr_count++;
+         } else {
+            packed_off[a] = packed_stride;
+            packed_stride += (asize[a] + 3u) & ~3u;
+            vert_attr_count++;
+         }
       }
-      /* How many whole vertices each attribute can supply. The last vertex needs only
-       * `offset + attr.offset + size` bytes, NOT a trailing full stride — a tightly-packed buffer ends
-       * exactly at the last attribute's final byte, so counting whole strides would drop that vertex
-       * (e.g. a colour binding at bind-offset 8, stride 20 in a 60 B buffer holds 3 vec3s, not 2).
-       * An attribute whose binding is unbound/too small doesn't bound the count — it is zero-filled. */
-      uint32_t max_vert = UINT32_MAX;
+
+      /* How many whole elements each attribute can supply, minimised per STREAM. The last element needs
+       * only `offset + attr.offset + size` bytes, NOT a trailing full stride — a tightly-packed buffer
+       * ends exactly at the last attribute's final byte, so counting whole strides would drop that
+       * element (e.g. a colour binding at bind-offset 8, stride 20 in a 60 B buffer holds 3 vec3s, not
+       * 2). An attribute whose binding is unbound/too small doesn't bound the count — it is zero-filled.
+       *
+       * A stride-0 binding is NOT unbound: Vulkan defines `stride == 0` as a CONSTANT attribute —
+       * every element fetches the same bytes at `bufferOffset + attr.offset`. zink emits exactly that
+       * for a GL attribute with no per-vertex array behind it (`glVertexAttrib4f` / Cogl's constant
+       * colour + point-size attributes: `zink_bind_vertex_buffers` binds the real buffer with
+       * `pStrides[b] = 0`). Treating it as "unbound → zero-fill" made every such attribute arrive as
+       * (0,0,0,0) — a black, zero-sized primitive — which is what the mutter Cogl conformance suite
+       * caught in test-primitive / test-point-size / test-point-sprite / test-wrap-modes and friends.
+       * Such a binding bounds NOTHING (it can supply any number of elements), so it must not enter the
+       * min() below; it only has to fit its single element. */
+      uint32_t stream_max[2] = { UINT32_MAX, UINT32_MAX };   /* [0] = per-vertex, [1] = per-instance */
       bool any_valid = false;
       for (uint32_t a = 0; a < p->attr_count; a++) {
+         const int s = per_inst[a] ? 1 : 0;
          uint32_t b = p->attrs[a].binding;
          struct infinigpu_buffer *bb = cmd->vbufs[b];
          uint32_t bstride = cmd->vbuf_strides[b] ? cmd->vbuf_strides[b] : p->binding_stride[b];
-         if (!bb || !bb->map || bstride == 0)
+         if (!bb || !bb->map)
             continue;
          uint64_t first_byte = (uint64_t)cmd->vbuf_offsets[b] + p->attrs[a].offset;
          if (first_byte + asize[a] > bb->total_size)
-            continue;   /* not even one vertex of this attribute fits — zero-fill it */
+            continue;   /* not even one element of this attribute fits — zero-fill it */
+         if (bstride == 0) {
+            any_valid = true;   /* constant attribute: supplies every element, bounds none */
+            continue;
+         }
          uint32_t vc = (uint32_t)((bb->total_size - first_byte - asize[a]) / bstride) + 1u;
-         if (vc < max_vert)
-            max_vert = vc;
+         if (vc < stream_max[s])
+            stream_max[s] = vc;
          any_valid = true;
       }
-      if (!any_valid || max_vert == 0)
+      /* A stream nothing bounded (every attribute constant, or none of them bound) takes its element
+       * count from the DRAWS — the highest element any draw reads. Indexed draws index the vertex
+       * buffer with values we do not decode here; a constant attribute reads the same bytes for all of
+       * them, so one packed element per recorded index is enough. The instance side is the same rule
+       * one index space over: `firstInstance + instanceCount`. */
+      if (stream_max[0] == UINT32_MAX) {
+         uint64_t need = 0;
+         for (uint32_t i = 0; i < cmd->draw_count; i++) {
+            uint64_t hi = (uint64_t)cmd->draws[i].first + cmd->draws[i].count;
+            if (hi > need)
+               need = hi;
+         }
+         stream_max[0] = need ? (uint32_t)(need > UINT32_MAX ? UINT32_MAX : need) : 1u;
+      }
+      if (stream_max[1] == UINT32_MAX) {
+         uint64_t need = 0;
+         for (uint32_t i = 0; i < cmd->draw_count; i++) {
+            /* instance_count 0 draws nothing, but the host normalizes it to 1 (a pre-0.23 convenience
+             * for payloads that left the field zero), so size the stream for what the host will fetch. */
+            const uint32_t ic = cmd->draws[i].instance_count ? cmd->draws[i].instance_count : 1u;
+            uint64_t hi = (uint64_t)cmd->draws[i].first_instance + ic;
+            if (hi > need)
+               need = hi;
+         }
+         stream_max[1] = need ? (uint32_t)(need > UINT32_MAX ? UINT32_MAX : need) : 1u;
+      }
+      max_vert = vert_attr_count ? stream_max[0] : 0u;
+      max_inst = inst_attr_count ? stream_max[1] : 0u;
+      if (!any_valid || (vert_attr_count && max_vert == 0) || (inst_attr_count && max_inst == 0))
          return vk_errorf(dev, VK_ERROR_UNKNOWN, "cmdlist draw without a valid vertex buffer");
-      size_t total = (size_t)max_vert * packed_stride;
-      packed = malloc(total ? total : 1);
-      if (!packed)
-         return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
-      memset(packed, 0, total);   /* unbound / clamped attributes read as zero (fail-safe, never garbage) */
+
+      const size_t total = (size_t)max_vert * packed_stride;
+      const size_t itotal = (size_t)max_inst * inst_stride;
+      IGPU_PERF_T0(t_vtx);
+      /* unbound / clamped attributes read as zero (fail-safe, never garbage) */
+      if (total) {
+         packed = calloc(1, total);
+         if (!packed)
+            return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
+      }
+      if (itotal) {
+         packed_inst = calloc(1, itotal);
+         if (!packed_inst) {
+            free(packed);
+            return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
+         }
+      }
       for (uint32_t a = 0; a < p->attr_count; a++) {
          attrs[a].location = p->attrs[a].location;
          attrs[a].format = p->attrs[a].format;
          attrs[a].offset = packed_off[a];
+         /* ABI 0.23: which STREAM the host must fetch this attribute from. 0 ⇒ per-vertex binding 0,
+          * the only thing this wire could express before, so a per-vertex-only list is unchanged. */
+         attrs[a].flags = per_inst[a] ? INFINIGPU_ATTR_PER_INSTANCE : 0u;
          uint32_t b = p->attrs[a].binding;
          struct infinigpu_buffer *bb = cmd->vbufs[b];
          uint32_t bstride = cmd->vbuf_strides[b] ? cmd->vbuf_strides[b] : p->binding_stride[b];
+         uint8_t *dst = per_inst[a] ? packed_inst : packed;
+         const uint32_t nelem = per_inst[a] ? max_inst : max_vert;
+         const uint32_t dstride = per_inst[a] ? inst_stride : packed_stride;
          /* Traced BEFORE the zero-fill guard, so the journal shows the attributes that were left at
           * zero (buf=(nil) or bstride=0) as well as the ones that gathered — that is what settles "are
-          * the texture coordinates actually zero?" without a screen. */
-         IGPU_TRACE("attr%u loc=%u fmt=%u bind=%u buf=%p bstride=%u srcoff=%u size=%u packed_off=%u",
+          * the texture coordinates actually zero?" without a screen. `rate` is what proves an instanced
+          * app's geometry took the instance stream rather than being read per vertex from element 0. */
+         IGPU_TRACE("attr%u loc=%u fmt=%u bind=%u buf=%p bstride=%u srcoff=%u size=%u packed_off=%u rate=%s n=%u",
                     a, p->attrs[a].location, p->attrs[a].format, b, (void *)bb, bstride,
-                    p->attrs[a].offset, asize[a], packed_off[a]);
-         if (!bb || !bb->map || bstride == 0)
+                    p->attrs[a].offset, asize[a], packed_off[a],
+                    per_inst[a] ? "instance" : "vertex", nelem);
+         if (!bb || !bb->map || !dst)
             continue;   /* attribute left zeroed */
          const uint8_t *base = (const uint8_t *)bb->map + cmd->vbuf_offsets[b];
          const uint8_t *bend = (const uint8_t *)bb->map + bb->total_size;
-         for (uint32_t v = 0; v < max_vert; v++) {
-            const uint8_t *src = base + (uint64_t)v * bstride + p->attrs[a].offset;
+         /* bstride == 0 ⇒ constant attribute: `e * 0` keeps `src` pinned at the one element, which
+          * replicates it into every packed element — exactly the fetch the GPU would have done. */
+         for (uint32_t e = 0; e < nelem; e++) {
+            const uint8_t *src = base + (uint64_t)e * bstride + p->attrs[a].offset;
             if (src + asize[a] > bend)
                continue;   /* clamp: never read past the source buffer */
-            memcpy(packed + (size_t)v * packed_stride + packed_off[a], src, asize[a]);
+            memcpy(dst + (size_t)e * dstride + packed_off[a], src, asize[a]);
          }
       }
       vdata = packed;
       vlen = (uint32_t)total;
+      instdata = packed_inst;
+      instlen = (uint32_t)itotal;
+      if (igpu_perf_on) {
+         perf_vtx_ns = os_time_get_nano() - t_vtx;
+         igpu_perf_record(IGPU_PERF_VTXPACK, perf_vtx_ns);
+         igpu_perf_count(IGPU_CNT_VTX_BYTES, vlen + instlen);
+      }
    }
 
    /* Index buffer: forwarded only if a draw is indexed (the host treats index presence as global,
@@ -584,29 +1195,186 @@ infinigpu_replay_cmdlist(struct infinigpu_device *dev, struct infinigpu_cmd_buff
       }
    const uint8_t *idata = NULL;
    uint32_t ilen = 0;
+   /* INDEX SPAN (perf): the element the forwarded index data STARTS at. Every indexed draw's wire
+    * `first` is rebased by it, the overrun scan below addresses through it, and it is the ONE number
+    * all three derive from — so the scan and the wire cannot disagree about which bytes were sent. */
+   uint32_t idx_lo = 0;
+   const uint32_t istride = (cmd->index_type == INFINIGPU_INDEX_TYPE_U32) ? 4u : 2u;
    if (any_indexed) {
       struct infinigpu_buffer *ib = cmd->ibuf;
       if (!ib || !ib->map || cmd->ibuf_offset >= ib->total_size) {
          free(packed);
+         free(packed_inst);
          return vk_errorf(dev, VK_ERROR_UNKNOWN, "indexed draw without a valid index buffer");
       }
-      uint32_t istride = (cmd->index_type == INFINIGPU_INDEX_TYPE_U32) ? 4u : 2u;
-      idata = (const uint8_t *)ib->map + cmd->ibuf_offset;
-      uint64_t iavail = ib->total_size - cmd->ibuf_offset;
-      ilen = (uint32_t)((iavail / istride) * istride);
+      const uint8_t *ibase = (const uint8_t *)ib->map + cmd->ibuf_offset;
+      const uint64_t iavail = ib->total_size - cmd->ibuf_offset;
+      const uint64_t navail = iavail / istride;   /* whole index elements the buffer can supply */
+
+      /* FORWARD ONLY THE SPAN THE DRAWS TOUCH, not the whole bound buffer.
+       *
+       * This used to be `ilen = navail * istride` — every byte from the bind offset to the end of the
+       * buffer, on EVERY segment, however few indices the draws read. zink hands out one large
+       * streaming index buffer and sub-allocates draws inside it, so that was a measured **1 048 576 B
+       * per segment — 99.3 % of the whole forwarded payload** — re-sent ~8× per render pass through a
+       * guest malloc, the KMD's physically-contiguous `dma_alloc_coherent` + `copy_from_user`, and the
+       * host decode. It also throttled ABI 0.24 segment batching to one segment per batch, because a
+       * 1 MiB segment does not fit a 2 MiB batch twice.
+       *
+       * The span is `[min(first), max(first + count))` over the segment's INDEXED draws, in elements.
+       * Nothing on the wire had to change: `DrawCmdWire::first` has always been an offset into the
+       * forwarded index data, and that data simply used to start at element 0. The host binds the
+       * forwarded buffer at offset 0 and passes `first` as `firstIndex`, so rebasing here is exactly
+       * equivalent — and `vertex_offset` is untouched, because it biases the fetched VERTEX index, not
+       * the position in the index buffer.
+       *
+       * A draw with `count == 0` is skipped (it reads nothing, and letting it drag `lo` down would
+       * widen the span for no reason); its wire `first` is clamped below so the rebase cannot wrap.
+       * Draws with disjoint ranges give one min/max span covering the gap — correct, never less than
+       * what the draws need, and `idx_full_bytes` vs `idx_bytes` is the counter that says whether that
+       * is ever pathological in practice. */
+      uint64_t lo = UINT64_MAX, hi = 0;
+      for (uint32_t i = 0; i < cmd->draw_count; i++) {
+         const struct infinigpu_draw *d = &cmd->draws[i];
+         if (!d->indexed || d->count == 0)
+            continue;
+         if (d->first < lo)
+            lo = d->first;
+         const uint64_t end = (uint64_t)d->first + d->count;
+         if (end > hi)
+            hi = end;
+      }
+      if (lo == UINT64_MAX)   /* every indexed draw is empty ⇒ nothing to forward */
+         lo = hi = 0;
+      /* Clamp into what the buffer actually holds: an index past it is unreadable by the host too, and
+       * the overrun scan below stops at the same boundary (it reads through this very span). */
+      if (lo > navail)
+         lo = navail;
+      if (hi > navail)
+         hi = navail;
+      if (hi < lo)
+         hi = lo;
+      idx_lo = (uint32_t)lo;
+      idata = ibase + (size_t)lo * istride;
+      ilen = (uint32_t)((hi - lo) * istride);
+      if (igpu_perf_on) {
+         /* What the pre-span encoder would have sent, so the ratio is readable straight off the
+          * report rather than inferred. */
+         igpu_perf_count(IGPU_CNT_IDX_FULL_BYTES, navail * istride);
+      }
+   }
+
+   /* Fail closed when the draws reference more vertices than the gather could supply. `max_vert` above is
+    * bounded by the BOUND BUFFERS' sizes; the draw list is forwarded verbatim, so if a draw indexes past
+    * that the host replays it against a shorter vertex buffer and fetches out of range. Vulkan leaves that
+    * undefined, and undefined here does not look like an error on screen — it looks like plausible
+    * geometry. That is precisely how a truncated glyph run rendered as a washed-out horizontal smear whose
+    * length grew with the text: every quad past the cut was assembled from out-of-range vertices, while the
+    * quads before it drew correctly, so nothing anywhere reported a fault.
+    *
+    * An indexed draw may touch any vertex in `[first, first + count)` of the index buffer (each index
+    * biased by the draw's signed `vertexOffset`); a non-indexed one touches `[first, first + count)`
+    * directly. Indices past the forwarded index data are ignored — the host cannot read them either.
+    * Refusing the submit costs one frame and names the mismatch; forwarding it corrupts the frame silently,
+    * which is the one outcome this driver never accepts. */
+   IGPU_PERF_T0(t_idx);
+   uint64_t perf_indices = 0;
+   if (max_vert > 0) {
+      /* Elements ACTUALLY FORWARDED, and they are addressed relative to `idx_lo` — the same span the
+       * encoder sends and the same span the host will bind. Scanning the pre-span buffer while
+       * forwarding a sub-range would be the two disagreeing, which is the one way this check could
+       * start validating bytes the host never sees. */
+      const uint32_t nfwd = idata ? ilen / istride : 0u;
+      for (uint32_t i = 0; i < cmd->draw_count; i++) {
+         const struct infinigpu_draw *d = &cmd->draws[i];
+         uint64_t need = 0;
+         if (d->indexed) {
+            for (uint32_t k = 0; k < d->count; k++) {
+               const uint64_t e = (uint64_t)d->first + k;
+               /* `idx_lo` is the min `first` over non-empty indexed draws, so `e >= idx_lo` holds for
+                * every element this loop reads; the guard costs one predictable branch and keeps the
+                * subtraction sound if that ever stops being true. Past the span ⇒ stop: the host
+                * cannot read those indices either (identical to the pre-span `e >= navail`). */
+               if (e < idx_lo || e - idx_lo >= nfwd)
+                  break;
+               const uint64_t f = e - idx_lo;
+               perf_indices++;
+               const uint32_t iv = (istride == 4u) ? ((const uint32_t *)idata)[f]
+                                                   : (uint32_t)((const uint16_t *)idata)[f];
+               const int64_t vi = (int64_t)iv + d->vertex_offset;
+               if (vi >= 0 && (uint64_t)vi + 1u > need)
+                  need = (uint64_t)vi + 1u;
+            }
+         } else {
+            need = (uint64_t)d->first + d->count;
+         }
+         if (need > max_vert) {
+            free(packed);
+            free(packed_inst);
+            return vk_errorf(dev, VK_ERROR_UNKNOWN,
+                             "cmdlist draw %u overruns the gathered vertex stream: needs %llu vertices, "
+                             "the bound buffers supply %u (%s count=%u first=%u)",
+                             i, (unsigned long long)need, max_vert,
+                             d->indexed ? "indexed" : "non-indexed", d->count, d->first);
+         }
+      }
+   }
+   /* The same fail-closed rule for the ABI 0.23 INSTANCE stream. A draw fetches instance elements
+    * [firstInstance, firstInstance + instanceCount), absolutely indexed, so a draw that reaches past
+    * what the bound per-instance buffers could supply would make the host fetch out of range — and an
+    * out-of-range instance is exactly as invisible on screen as an out-of-range vertex was. */
+   if (max_inst > 0) {
+      for (uint32_t i = 0; i < cmd->draw_count; i++) {
+         const struct infinigpu_draw *d = &cmd->draws[i];
+         const uint32_t ic = d->instance_count ? d->instance_count : 1u;
+         const uint64_t need = (uint64_t)d->first_instance + ic;
+         if (need > max_inst) {
+            free(packed);
+            free(packed_inst);
+            return vk_errorf(dev, VK_ERROR_UNKNOWN,
+                             "cmdlist draw %u overruns the gathered instance stream: needs %llu "
+                             "instances, the bound buffers supply %u (firstInstance=%u count=%u)",
+                             i, (unsigned long long)need, max_inst, d->first_instance,
+                             d->instance_count);
+         }
+      }
+   }
+   if (igpu_perf_on) {
+      perf_idx_ns = os_time_get_nano() - t_idx;
+      igpu_perf_record(IGPU_PERF_IDXCHK, perf_idx_ns);
+      igpu_perf_count(IGPU_CNT_INDICES, perf_indices);
+      igpu_perf_count(IGPU_CNT_DRAWS, cmd->draw_count);
    }
 
    /* Wire arrays: `attrs` was synthesized by the gather above (packed layout); draws from the recorded list. */
    struct DrawCmdWire *draws = malloc(sizeof(*draws) * cmd->draw_count);
    if (!draws) {
       free(packed);
+      free(packed_inst);
       return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
    }
    for (uint32_t i = 0; i < cmd->draw_count; i++) {
       draws[i].count = cmd->draws[i].count;
       draws[i].instance_count = cmd->draws[i].instance_count;
+      /* INDEX SPAN: the host receives only `[idx_lo, hi)` of the index buffer and binds it at offset
+       * 0, so an INDEXED draw's `firstIndex` must be rebased into that span. A NON-indexed draw's
+       * `first` is a VERTEX index into the packed stream — a different index space entirely — so it
+       * is forwarded verbatim; rebasing it would shift the geometry. `idx_lo` is 0 whenever nothing is
+       * indexed, so a non-indexed segment is byte-identical to before either way.
+       *
+       * The clamp covers the one draw the span's min skips: a `count == 0` draw, whose `first` may sit
+       * below `idx_lo`. It draws nothing, so any value is equivalent — but the subtraction must not
+       * wrap into a huge firstIndex the host would then hand to the driver. */
       draws[i].first = cmd->draws[i].first;
+      if (cmd->draws[i].indexed)
+         draws[i].first = cmd->draws[i].first >= idx_lo ? cmd->draws[i].first - idx_lo : 0u;
       draws[i].vertex_offset = cmd->draws[i].vertex_offset;
+      /* ABI 0.23: vkCmdDraw's firstInstance, forwarded verbatim. It offsets the fetch from every
+       * per-instance attribute AND is the base of gl_InstanceIndex, and GSK uses it as the INDEX OF THE
+       * OPERATION being drawn — dropping it collapsed every operation in a frame onto the first. No
+       * marker word: 0 is both what a zero-filled draw carries and the literal zero the host passed to
+       * cmd_draw before the field existed, so absence and an explicit 0 are the same draw. */
+      draws[i].first_instance = cmd->draws[i].first_instance;
       draws[i].vp_x = cmd->draws[i].viewport[0];
       draws[i].vp_y = cmd->draws[i].viewport[1];
       draws[i].vp_w = cmd->draws[i].viewport[2];
@@ -618,6 +1386,18 @@ infinigpu_replay_cmdlist(struct infinigpu_device *dev, struct infinigpu_cmd_buff
       draws[i].sc_y = cmd->draws[i].scissor[1];
       draws[i].sc_w = (uint32_t)cmd->draws[i].scissor[2];
       draws[i].sc_h = (uint32_t)cmd->draws[i].scissor[3];
+      /* ABI 0.22 per-draw depth range (glDepthRange). The MARKER — not a zero pair — spells presence,
+       * because (0.0, 1.0) is the legal default and must stay distinguishable from "this draw carries
+       * no range". A draw recorded before any vkCmdSetViewport leaves all three words zero, which the
+       * host reads as absent ⇒ (0.0, 1.0): pre-0.22 behaviour byte for byte. */
+      draws[i].vp_min_depth = 0.0f;
+      draws[i].vp_max_depth = 0.0f;
+      draws[i].draw_flags = 0;
+      if (cmd->draws[i].has_depth_range) {
+         draws[i].vp_min_depth = cmd->draws[i].depth_range[0];
+         draws[i].vp_max_depth = cmd->draws[i].depth_range[1];
+         draws[i].draw_flags = INFINIGPU_DRAW_DEPTH_RANGE_SET;
+      }
    }
 
    /* One line per occupied descriptor-set slot. This is how a human confirms from the journal alone that
@@ -641,17 +1421,28 @@ infinigpu_replay_cmdlist(struct infinigpu_device *dev, struct infinigpu_cmd_buff
     * LATER draw's textures. That is the item-6 wallpaper defect: a full-screen quad reported
     * `tex0 set=2 bind=128 mode=2 512x512`, the icon atlas, and rendered one magnified icon.
     *
-    * ORDERING IS THE ENTIRE CONTRACT. The wire carries no per-texture (set, binding), so the host
-    * reflects the forwarded SPIR-V and maps forwarded texture i onto the i-th sampler the shader
-    * declares, sorted by (set, binding). The snapshot is already in that order (see
-    * infinigpu_capture_bindings): the index pairing is the only thing keeping the two sides in sync,
-    * so BOTH must sort the same way. `tex_binding` still carries the first texture's binding for hosts
-    * predating the reflection (they derived every binding from base + 2i); a reflecting host ignores it.
+    * IDENTITY IS THE CONTRACT (ABI 0.19). Every texdesc carries the (set, binding) it was bound at plus
+    * INFINIGPU_SAMPLER_DESC_IDENTITY, and the host routes it to the sampler its SPIR-V reflection
+    * declares at that exact identity. Until 0.19 the wire carried no identity and POSITION was the whole
+    * contract — forwarded texture i went to the i-th declared sampler — which silently assumed the two
+    * lists were in bijection. They are not: zink leaves descriptor sets bound across draws, so this
+    * gather forwards textures the current pipeline never samples, and ONE such extra shifts every later
+    * texture onto the wrong sampler. That is the item-6 desktop background: the wallpaper's full-screen
+    * quad got the shell's 48x48 icon atlas magnified over 1920x1080, and the lock screen's date label
+    * got a foreign glyph atlas and smeared. The skew is structural, not an off-by-one: zink_binding()
+    * builds a combined-sampler binding as gl_shader_stage * PIPE_MAX_SAMPLERS + index (32 samplers per
+    * stage), so a FRAGMENT sampler sits at 128 + index while anything vertex-stage sits at 0 + index —
+    * and this array is sorted by (set, binding), so the low-binding texture always came first and the
+    * fragment shader got it. The same encoding is what makes the identity a real key: no two samplers
+    * in one pipeline can share a (set, binding). `tex_binding` still carries the first texture's binding for
+    * hosts predating the reflection (they derived every binding from base + 2i); a reflecting host
+    * ignores it, and a 0.19 host ignores the array order entirely.
     *
-    * Consequently EVERY gathered slot is forwarded, including one with no usable image: a NULL /
-    * unmapped / non-tightly-packed image becomes a 1×1 white placeholder at ITS index rather than being
-    * skipped, because skipping it would shift every later texture onto the wrong reflected sampler (a
-    * silent colour scramble). The shader samples a benign default there, never someone else's texture.
+    * EVERY gathered slot is still forwarded, including one with no usable image: a NULL / unmapped /
+    * non-tightly-packed image becomes a 1x1 white placeholder AT ITS OWN (set, binding) rather than
+    * being skipped, so the shader samples a benign default there instead of whatever the host's recycled
+    * descriptor memory last held. (Under positional routing skipping it also scrambled every later
+    * texture; that hazard is gone, the placeholder is not.)
     * More bound textures than the wire array holds ⇒ the tail is DROPPED, never written out of bounds.
     * `texpix` is malloc'd + freed. */
    struct TextureDescWire texs[INFINIGPU_MAX_SET_TEXTURES];
@@ -659,6 +1450,7 @@ infinigpu_replay_cmdlist(struct infinigpu_device *dev, struct infinigpu_cmd_buff
    uint32_t texpix_len = 0;
    uint32_t tex_count = 0;
    uint32_t tex_binding = 0;
+   IGPU_PERF_T0(t_tex);
    {
       const struct infinigpu_bound_texture *bt = cmd->desc_snap.textures;
       const uint32_t n = cmd->desc_snap.texture_count;
@@ -685,21 +1477,44 @@ infinigpu_replay_cmdlist(struct infinigpu_device *dev, struct infinigpu_cmd_buff
             uint32_t tag = ti ? infinigpu_vkformat_to_tex_format(ti->vk.format)
                               : INFINIGPU_TEX_FORMAT_UNSUPPORTED;
             uint32_t bpp = ti ? vk_format_get_blocksize(ti->vk.format) : 0u;
+            /* The tight-packing check has to be BLOCK-aware since ABI 0.25. For an uncompressed format
+             * `vk_format_get_blocksize` is bytes-per-pixel and a tightly packed row is `width * bpp`;
+             * for BC4/BC5 it is bytes-per-4x4-BLOCK and a packed row of blocks is `ceil(w/4) * bpp`.
+             * Comparing against `width * bpp` for a compressed image can never match, so without this
+             * every RGTC texture would silently degrade to the 1x1 placeholder — no crash and no memory
+             * corruption, but a flat-coloured texture, which is exactly the kind of quiet wrongness the
+             * extension is supposed to preclude. */
+            /* Derived from the SAME helper `infinigpu_image_create` uses to set `row_pitch`, so the
+             * two cannot drift: a hardcoded 4 here silently stopped matching the moment the layout
+             * side was block-aware and this side was not (and vice versa — that mismatch is exactly
+             * what made every RGTC texture fall back to the placeholder). */
+            uint32_t packed_pitch =
+               ti ? DIV_ROUND_UP(ti->vk.extent.width,
+                                 MAX2(vk_format_get_blockwidth(ti->vk.format), 1u)) *
+                       bpp
+                  : 0u;
             bool fwd = ti && ti->mem && ti->mem->map && tag != INFINIGPU_TEX_FORMAT_UNSUPPORTED &&
-                       bpp != 0u && ti->row_pitch == ti->vk.extent.width * bpp;
+                       bpp != 0u && ti->row_pitch == packed_pitch;
             timg[i] = ti;
             tfmt[i] = tag;
             mode[i] = fwd ? 1 : 0;
             rid[i] = 0;
-            /* Register the texture's backing sub-region [mem_offset, +w*h*bpp) as a host blob (once),
-             * unless it's SMOKE malloc memory (gem_handle 0) or an out-of-u32 bind offset. */
+            /* Register the texture's backing sub-region as a host blob (once), unless it's SMOKE
+             * malloc memory (gem_handle 0) or an out-of-u32 bind offset. The length comes from
+             * `infinigpu_tex_format_image_bytes`, which is block-aware — for BC4/BC5 that is
+             * ceil(w/4)*ceil(h/4)*block_bytes, NOT w*h*bpp. */
             if (fwd && drm_fd >= 0 && ti->mem->gem_handle != 0 && ti->mem_offset <= 0xffffffffull) {
                if (ti->res_id == 0) {
-                  uint32_t bytes = ti->vk.extent.width * ti->vk.extent.height * bpp;
+                  uint32_t bytes =
+                     (uint32_t)infinigpu_tex_format_image_bytes(tag, ti->vk.extent.width,
+                                                                ti->vk.extent.height);
                   uint32_t got = 0;
+                  IGPU_PERF_COUNT(IGPU_CNT_BLOB_REG, 1);
                   if (infinigpu_register_blob(drm_fd, ti->mem->gem_handle,
                                               (uint32_t)ti->mem_offset, bytes, &got) == 0)
                      ti->res_id = got;
+               } else {
+                  IGPU_PERF_COUNT(IGPU_CNT_BLOB_HIT, 1);
                }
                if (ti->res_id != 0) {
                   mode[i] = 2;
@@ -710,8 +1525,8 @@ infinigpu_replay_cmdlist(struct infinigpu_device *dev, struct infinigpu_cmd_buff
          size_t total = 0;
          for (uint32_t i = 0; i < n; i++) {
             if (mode[i] == 1) {
-               uint32_t bpp = vk_format_get_blocksize(timg[i]->vk.format);
-               total += (size_t)timg[i]->vk.extent.width * timg[i]->vk.extent.height * bpp;
+               total += (size_t)infinigpu_tex_format_image_bytes(
+                  tfmt[i], timg[i]->vk.extent.width, timg[i]->vk.extent.height);
             } else if (mode[i] == 0) {
                total += 4u;   /* the 1×1 RGBA8 placeholder */
             }
@@ -730,10 +1545,11 @@ infinigpu_replay_cmdlist(struct infinigpu_device *dev, struct infinigpu_cmd_buff
                   texs[i].format = tag;
                   texs[i].sampler_flags = INFINIGPU_SAMPLER_PIXELS_BY_RESID;
                } else if (mode[i] == 1) {
-                  uint32_t bpp = vk_format_get_blocksize(ti->vk.format);
                   uint32_t tw = ti->vk.extent.width;
                   uint32_t th = ti->vk.extent.height;
-                  uint32_t bytes = tw * th * bpp;
+                  /* Block-aware since ABI 0.25 — MUST match the size loop above and the host's read of
+                   * this region byte for byte, or every later texture in the concatenation is skewed. */
+                  uint32_t bytes = (uint32_t)infinigpu_tex_format_image_bytes(tag, tw, th);
                   memcpy(texpix + off, (const uint8_t *)ti->mem->map + ti->mem_offset, bytes);
                   off += bytes;
                   texs[i].width = tw;
@@ -753,30 +1569,84 @@ infinigpu_replay_cmdlist(struct infinigpu_device *dev, struct infinigpu_cmd_buff
                   texs[i].format = INFINIGPU_TEX_FORMAT_RGBA8_UNORM;
                   texs[i].sampler_flags = 0;
                }
+               /* ABI 0.19 — the texture's IDENTITY, set for ALL THREE modes (placeholder / inline /
+                * by-resid) because the host routes by it, not by this array index. A placeholder that
+                * omitted it would leave its declared sampler unclaimed and let the host's 1x1-white
+                * padding cover a slot the guest genuinely bound, which is the same class of wrong
+                * pixels the identity exists to stop. `set 0, binding 0` is legal, so the FLAG (never a
+                * zero pair) is what tells the host these two words are meaningful. */
+               texs[i].set = bt[i].set;
+               texs[i].binding = bt[i].binding;
+               texs[i].sampler_flags |= INFINIGPU_SAMPLER_DESC_IDENTITY;
+               /* ABI 0.20 — the sampled view's component mapping, captured at vkCreateImageView. Needs
+                * no companion flag: the channel codes ARE VkComponentSwizzle values and IDENTITY is 0,
+                * so the zero word this carries for an unswizzled texture (and for the placeholder,
+                * which has no view) is already the exact pre-0.20 behaviour. Without it every
+                * GL_ALPHA/GL_LUMINANCE texture sampled the wrong channels and every alpha-less one
+                * sampled a junk alpha instead of 1.0. */
+               texs[i].swizzle = (mode[i] == 0) ? 0u : bt[i].swizzle;
                struct infinigpu_sampler *smp = bt[i].sampler;
                if (smp) {
                   if (smp->linear)
                      texs[i].sampler_flags |= INFINIGPU_SAMPLER_LINEAR;
                   if (smp->repeat)
                      texs[i].sampler_flags |= INFINIGPU_SAMPLER_REPEAT;
-                  if (smp->clamp_to_border) {
+                  if (smp->clamp_to_border)
                      texs[i].sampler_flags |= INFINIGPU_SAMPLER_CLAMP_TO_BORDER;
+                  /* PER-AXIS WRAP (ABI 0.21). WRAP_V is set UNCONDITIONALLY whenever a sampler exists,
+                   * so the V bits are always authoritative and "V clamps to edge" survives as itself
+                   * rather than decaying to "V mirrors U". Only an encoder that never learned the field
+                   * leaves the marker clear, and the host then reads V = U — the single mode this wire
+                   * carried before. Without this the T axis inherited S's wrap and Cogl's wrap-modes
+                   * case repeated a texture it had asked to clamp. */
+                  texs[i].sampler_flags |= INFINIGPU_SAMPLER_WRAP_V;
+                  if (smp->repeat_v)
+                     texs[i].sampler_flags |= INFINIGPU_SAMPLER_REPEAT_V;
+                  if (smp->clamp_to_border_v)
+                     texs[i].sampler_flags |= INFINIGPU_SAMPLER_CLAMP_TO_BORDER_V;
+                  /* One border colour per sampler in Vulkan, so the preset rides once and serves
+                   * whichever axes clamp to border. */
+                  if (smp->clamp_to_border || smp->clamp_to_border_v)
                      texs[i].sampler_flags |=
                         (smp->border & INFINIGPU_SAMPLER_BORDER_MASK)
                         << INFINIGPU_SAMPLER_BORDER_SHIFT;
-                  }
                }
-               /* The (set, binding) the host must reflect this array index back onto — the pairing that
-                * keeps the two sides in sync, so it has to be readable from the journal. */
-               IGPU_TRACE("tex%u set=%u bind=%u mode=%u %ux%u fmt=%u flags=0x%x", i, bt[i].set,
+               /* The (set, binding) now ON THE WIRE — the host binds the texture there, so it has to be
+                * readable from the journal to tell "the guest bound the wrong texture" apart from "the
+                * host routed the right texture to the wrong sampler". */
+               IGPU_TRACE("tex%u set=%u bind=%u mode=%u %ux%u fmt=%u flags=0x%x swz=0x%x", i, bt[i].set,
                           bt[i].binding, mode[i], texs[i].width, texs[i].height, texs[i].format,
-                          texs[i].sampler_flags);
+                          texs[i].sampler_flags, texs[i].swizzle);
             }
             texpix_len = (uint32_t)total;
             tex_count = n;
             tex_binding = bt[0].binding;
          }
+         /* Resident-texture accounting: mode 2 = the image already had a host blob res_id (a HIT — no
+          * pixels on the wire at all), mode 1 = the whole texture is memcpy'd into the payload EVERY
+          * segment (a MISS in the sense that matters for bandwidth), mode 0 = degraded to a 1x1 white
+          * placeholder. The blob_register counter is the ioctl that promotes a texture from 1 to 2. */
+         if (igpu_perf_on) {
+            igpu_perf_count(IGPU_CNT_TEX_TOTAL, n);
+            for (uint32_t i = 0; i < n; i++) {
+               if (mode[i] == 2) {
+                  igpu_perf_count(IGPU_CNT_TEX_RESID, 1);
+                  /* What the host will pay to materialise it — see IGPU_CNT_TEX_RESID_BYTES. */
+                  igpu_perf_count(IGPU_CNT_TEX_RESID_BYTES,
+                                  (uint64_t)timg[i]->vk.extent.width * timg[i]->vk.extent.height *
+                                     vk_format_get_blocksize(timg[i]->vk.format));
+               } else if (mode[i] == 1)
+                  igpu_perf_count(IGPU_CNT_TEX_INLINE, 1);
+               else
+                  igpu_perf_count(IGPU_CNT_TEX_PLACEHOLDER, 1);
+            }
+            igpu_perf_count(IGPU_CNT_TEX_BYTES, texpix_len);
+         }
       }
+   }
+   if (igpu_perf_on) {
+      perf_tex_ns = os_time_get_nano() - t_tex;
+      igpu_perf_record(IGPU_PERF_TEXGATHER, perf_tex_ns);
    }
 
    /* Phase-2c multi-UBO (ABI 0.14): forward EVERY uniform buffer bound in EVERY bound set, each with its
@@ -834,17 +1704,50 @@ infinigpu_replay_cmdlist(struct infinigpu_device *dev, struct infinigpu_cmd_buff
       }
    }
 
+   /* Payload COMPOSITION (ABI 0.24 instrumentation). `payload_bytes` alone cannot say whether a
+    * ~400 KiB segment is geometry, indices or uniforms, and the batch byte budget is a decision about
+    * exactly that. Note `ilen` is the WHOLE bound index buffer past its offset — the encoder forwards
+    * it verbatim because it does not decode which indices the draws touch. */
+   if (igpu_perf_on) {
+      igpu_perf_count(IGPU_CNT_IDX_BYTES, ilen);
+      igpu_perf_count(IGPU_CNT_UBO_BYTES, ubo_total_bytes);
+      igpu_perf_count(IGPU_CNT_SSBO_BYTES, ssbo_len);
+   }
+
    const size_t cap = 256 + vs->spirv_size + fs->spirv_size +
                       strlen(vs->entrypoint) + 1 + strlen(fs->entrypoint) + 1 +
                       (size_t)p->attr_count * sizeof(struct VertexAttrWire) +
                       (size_t)cmd->draw_count * sizeof(struct DrawCmdWire) +
                       (size_t)tex_count * sizeof(struct TextureDescWire) +
-                      vlen + ilen + cmd->push_const_len + ubo_total_bytes + ssbo_len + texpix_len;
-   uint8_t *payload = malloc(cap);
+                      vlen + instlen + ilen + cmd->push_const_len + ubo_total_bytes + ssbo_len +
+                      texpix_len;
+   /* ABI 0.24: encode STRAIGHT INTO the open batch when this segment can join one, so batching costs
+    * no second copy of a ~400 KiB payload. `infinigpu_batch_reserve` flushes the batch first if this
+    * segment cannot join it, and returns NULL when the segment must ship alone — in which case we
+    * malloc a private payload exactly as before. `cap` is a WORST-CASE size, so reserving against it
+    * before the encode can never under-reserve. */
+   uint8_t *owned = NULL;
+   VkResult berr = VK_SUCCESS;
+   uint8_t *payload =
+      batch ? infinigpu_batch_reserve(dev, batch, img, width, height, cap, &berr) : NULL;
+   if (berr != VK_SUCCESS) {
+      /* A flush of ALREADY-ENCODED segments failed. Continuing would ship this segment alone and drop
+       * theirs on the floor without a word — abort the submit instead. */
+      free(draws);
+      free(texpix);
+      free(packed);
+      free(packed_inst);
+      return berr;
+   }
+   if (!payload) {
+      owned = malloc(cap);
+      payload = owned;
+   }
    if (!payload) {
       free(draws);
       free(texpix);
       free(packed);
+      free(packed_inst);
       return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
    }
 
@@ -865,15 +1768,70 @@ infinigpu_replay_cmdlist(struct infinigpu_device *dev, struct infinigpu_cmd_buff
       infinigpu_wire_topology(cmd->dyn_topology),
       &raster_flags, &depth_flags, &topo_final);
 
+   /* ABI 0.21 BLEND CONSTANTS (glBlendColor). Resolved HERE rather than inside
+    * infinigpu_resolve_forwarded_state: that function is a pure u32-in/u32-out resolver pinned by the
+    * off-VM conformance crate, and four floats do not belong in its signature — while the select itself
+    * is one line. Same EDS1 rule as every state above: the dynamic value wins only where the pipeline
+    * declared it dynamic AND the app actually set it.
+    *
+    * `have_blend_constants` false ⇒ pass NULL ⇒ the wire field stays ABSENT (blend_flags 0) and the host
+    * uses (0,0,0,0). That is the pre-0.21 render exactly, and it is why the marker bit exists at all:
+    * an EXPLICIT (0,0,0,0) — a real, legal constant colour — must not be indistinguishable from a
+    * pipeline that carried no blend state.
+    *
+    * For a GL app the dynamic branch is the only one that ever fires: zink declares
+    * VK_DYNAMIC_STATE_BLEND_CONSTANTS on every graphics pipeline (zink_pipeline.c:208/522) and pushes
+    * glBlendColor through vkCmdSetBlendConstants (zink_draw.cpp), leaving the static field a
+    * spec-ignored placeholder. */
+   float blend_constants[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+   bool have_blend_constants = false;
+   if ((p->dynamic_mask & cmd->dyn_set_mask) & INFINIGPU_DYN_BLEND_CONSTANTS) {
+      memcpy(blend_constants, cmd->dyn_blend_constants, sizeof blend_constants);
+      have_blend_constants = true;
+   } else if (p->has_blend_constants) {
+      memcpy(blend_constants, p->blend_constants, sizeof blend_constants);
+      have_blend_constants = true;
+   }
+
+   /* DEPTH RESIDENCY (ABI 0.21). Applied AFTER the resolver on purpose: the resolver rebuilds
+    * depth_flags from its test/write/compare components whenever any of them is dynamic, which would
+    * drop this bit — and rightly so, because it is PASS state, not pipeline state. The guard on a
+    * non-zero depth_flags rides the resolver's own normalization: with depth fully disabled the host
+    * builds no depth attachment, so asking it to preserve one is meaningless. */
+   if (depth_flags != 0 && cmd->depth_load)
+      depth_flags |= INFINIGPU_DEPTH_LOAD;
+
+   /* ABI 0.20 RECT CLEAR. A clear that covers less than the whole render target cannot ride the
+    * load-op (which is all-or-nothing), so it goes on the wire as a rect the host replays with a real
+    * vkCmdClearAttachments inside the render pass — and the payload MUST be the LOAD variant, or the
+    * load-op clear would wipe exactly the pixels the rect clear was meant to spare. A clear covering
+    * the whole target keeps the load-op clear (a full-frame GPU clear beats a full-frame
+    * CmdClearAttachments), which is what every pre-0.20 recording produced. */
+   int32_t clear_rect[4] = { 0, 0, 0, 0 };
+   bool rect_clear = false;
+   if (cmd->has_clear && cmd->clear_rect.extent.width != 0 && cmd->clear_rect.extent.height != 0 &&
+       !(cmd->clear_rect.offset.x <= 0 && cmd->clear_rect.offset.y <= 0 &&
+         cmd->clear_rect.extent.width >= width && cmd->clear_rect.extent.height >= height)) {
+      clear_rect[0] = cmd->clear_rect.offset.x;
+      clear_rect[1] = cmd->clear_rect.offset.y;
+      clear_rect[2] = (int32_t)cmd->clear_rect.extent.width;
+      clear_rect[3] = (int32_t)cmd->clear_rect.extent.height;
+      rect_clear = true;
+   }
+
    /* scanout_addr=0: the KMD overwrites it with the target BO's dma_addr. color_format from the
     * render-target image so an off-screen non-RGBA8 FBO (GLES3) is rendered in its own format. */
+   IGPU_PERF_T0(t_ser);
    const size_t n = infinigpu_encode_forwarded_cmdlist(
       payload, cap, width, height, bg, 0,
       infinigpu_render_target_format(img->vk.format),
       vs->spirv, vs->spirv_size / 4, fs->spirv, fs->spirv_size / 4,
       vs->entrypoint, fs->entrypoint,
       packed_stride, attrs, p->attr_count,
-      vdata, vlen, idata, ilen, cmd->index_type,
+      vdata, vlen,
+      /* ABI 0.23: the per-INSTANCE stream (0/NULL/0 ⇒ absent, the pre-0.23 payload byte for byte). */
+      inst_stride, instdata, instlen,
+      idata, ilen, cmd->index_type,
       topo_final, depth_flags,
       cmd->push_const, cmd->push_const_len,
       ubos, ubo_count,
@@ -883,18 +1841,35 @@ infinigpu_replay_cmdlist(struct infinigpu_device *dev, struct infinigpu_cmd_buff
       raster_flags,
       /* ABI 0.17: attachment 0's colorWriteMask, captured statically on the pipeline (no core-1.3
        * dynamic state sets it, so it needs no EDS resolve). 0 ⇒ RGBA, the pre-0.17 host default. */
-      p->color_write_mask);
+      p->color_write_mask,
+      rect_clear ? clear_rect : NULL,
+      /* ABI 0.21: NULL ⇒ the constants are ABSENT on the wire and the host uses (0,0,0,0). */
+      have_blend_constants ? blend_constants : NULL,
+      /* ABI 0.25 MULTISAMPLE: the bound pipeline's rasterizationSamples, already clamped to {1,2,4} at
+       * capture. No EDS resolve — core Vulkan 1.3 has no dynamic rasterization-sample state (that is
+       * EDS3's VK_DYNAMIC_STATE_RASTERIZATION_SAMPLES_EXT, which this driver does not advertise), so
+       * the static pipeline value is authoritative for the whole segment. The segment cut is therefore
+       * already correct without a new comparison: two different sample counts cannot share one render
+       * pass, and they also cannot share one VkPipeline, so `bound_pipeline != p->bound_pipeline` —
+       * the FIRST test in infinigpu_state_differs — has already split the segment. */
+      p->raster_samples);
+   if (igpu_perf_on) {
+      perf_ser_ns = os_time_get_nano() - t_ser;
+      igpu_perf_record(IGPU_PERF_SERIALIZE, perf_ser_ns);
+   }
    free(draws);
    free(texpix);
    free(packed);
+   free(packed_inst);
    if (n == 0) {
-      free(payload);
+      free(owned);
       return vk_errorf(dev, VK_ERROR_UNKNOWN, "cmdlist payload did not fit");
    }
    /* No clear to own ⇒ draw ON TOP of whatever the target already holds, don't wipe it. That covers the
     * later draw segments of a render pass (its clear belongs to the first segment) and any pass the app
-    * opened with LOAD_OP_LOAD — both used to be flattened to a clear-to-`bg`, discarding earlier draws. */
-   if (!cmd->has_clear)
+    * opened with LOAD_OP_LOAD — both used to be flattened to a clear-to-`bg`, discarding earlier draws.
+    * A RECT clear also takes the LOAD op: the rect is what gets wiped, everything else is preserved. */
+   if (!cmd->has_clear || rect_clear)
       infinigpu_forwarded_set_load_op(payload, n);
    /* PASS RESIDENCY (ABI 0.18): tell the host where this segment sits inside its guest render pass, so
     * it holds ONE resident target for the whole pass instead of re-reading the guest target and DMA-ing
@@ -904,9 +1879,41 @@ infinigpu_replay_cmdlist(struct infinigpu_device *dev, struct infinigpu_cmd_buff
 
    IGPU_TRACE("cmdlist: encoded payload=%zuB vlen=%u ilen=%u -> forward gem=%u off=%llu %ux%u",
               n, vlen, ilen, img->mem->gem_handle, (unsigned long long)img->mem_offset, width, height);
-   VkResult fr = infinigpu_forward_to_image(dev, img, width, height, payload, (uint32_t)n);
-   free(payload);
+   IGPU_PERF_T0(t_fwd);
+   VkResult fr;
+   if (owned == NULL) {
+      /* ABI 0.24: the payload is already sitting in the batch buffer. Commit it, and ship the batch
+       * NOW if this segment closed its guest render pass — flushing eagerly at the pass boundary
+       * (rather than lazily when the next segment arrives) keeps the ioctl attributed to the segment
+       * that caused it, and guarantees nothing can slip between a pass's last segment and its
+       * write-back. */
+      infinigpu_batch_commit(batch, n, cmd->last_in_pass);
+      fr = cmd->last_in_pass ? infinigpu_batch_flush(dev, batch) : VK_SUCCESS;
+   } else {
+      IGPU_PERF_COUNT(IGPU_CNT_IOCTLS, 1);
+      fr = infinigpu_forward_to_image(dev, img, width, height, payload, (uint32_t)n);
+      free(owned);
+   }
    IGPU_TRACE("cmdlist: forward ret=%d", (int)fr);
+   if (igpu_perf_on) {
+      const uint64_t now = os_time_get_nano();
+      const uint64_t seg_ns = now - t_seg;
+      const uint64_t fwd_ns = now - t_fwd;   /* ioctl (+ the scratch detour when it applies) */
+      /* Everything in the segment that is not one of the named sub-spans. Saturating so a clock
+       * hiccup can never wrap it into a nonsense tail sample. */
+      uint64_t named = perf_vtx_ns + perf_idx_ns + perf_tex_ns + perf_ser_ns + fwd_ns;
+      igpu_perf_record(IGPU_PERF_GATHER_OTHER, seg_ns > named ? seg_ns - named : 0);
+      igpu_perf_record(IGPU_PERF_SEGMENT, seg_ns);
+      igpu_perf_count(IGPU_CNT_SEGMENTS, 1);
+      igpu_perf_count(IGPU_CNT_PAYLOAD_BYTES, n);
+      igpu_perf_count(IGPU_CNT_SPIRV_BYTES, vs->spirv_size + fs->spirv_size);
+      if (cmd->first_in_pass)
+         igpu_perf_count(IGPU_CNT_SEG_FIRST, 1);
+      if (cmd->last_in_pass)
+         igpu_perf_count(IGPU_CNT_SEG_LAST, 1);
+      igpu_perf_kind(width, height, seg_ns, fwd_ns, n);
+      igpu_perf_segments_this_submit++;
+   }
    return fr;
 }
 
@@ -916,7 +1923,8 @@ infinigpu_replay_cmdlist(struct infinigpu_device *dev, struct infinigpu_cmd_buff
  * and no clear is a no-op. */
 static VkResult
 infinigpu_forward_current_pass(struct infinigpu_device *dev,
-                               struct infinigpu_cmd_buffer *cmd)
+                               struct infinigpu_cmd_buffer *cmd,
+                               struct infinigpu_batch *batch)
 {
    if (cmd->draw_count > 0 && cmd->color_att && cmd->bound_pipeline) {
       struct infinigpu_pipeline *p = cmd->bound_pipeline;
@@ -927,9 +1935,8 @@ infinigpu_forward_current_pass(struct infinigpu_device *dev,
          else if (p->stages[s].stage == VK_SHADER_STAGE_FRAGMENT_BIT)
             fs = &p->stages[s];
       }
-      IGPU_TRACE("draw branch: vs=%p fs=%p stages=%u vertex_stride=%u vbuf=%p -> %s path",
-                 (void *)vs, (void *)fs, p->stage_count, p->vertex_stride, (void *)cmd->vbuf,
-                 (p->vertex_stride > 0 && cmd->vbuf) ? "cmdlist" : "bufferless");
+      IGPU_TRACE("draw branch: vs=%p fs=%p stages=%u vertex_stride=%u vbuf=%p",
+                 (void *)vs, (void *)fs, p->stage_count, p->vertex_stride, (void *)cmd->vbuf);
       if (!vs || !fs)
          return vk_errorf(dev, VK_ERROR_UNKNOWN,
                           "forwarded draw needs a vertex + fragment stage");
@@ -944,19 +1951,55 @@ infinigpu_forward_current_pass(struct infinigpu_device *dev,
        * draw that still needs a UBO — a shader that pulls its vertices from a uniform block by
        * gl_VertexIndex (vkcube), which the Phase-1 bufferless path can't carry (it forwards no UBO).
        * Only a pipeline with neither a vertex buffer nor a UBO falls to the Phase-1 SM-generated path. */
-      const bool has_vbuf = (p->vertex_stride > 0 && cmd->vbuf);
+      /* ABI 0.23: a pipeline whose only vertex input is a PER-INSTANCE binding may leave binding 0 —
+       * hence p->vertex_stride — at zero. That is GSK's exact shape: its vertex shader derives the quad
+       * corners from gl_VertexIndex and reads every real input per instance. It is still a mesh (it has
+       * attributes and a bound buffer), and the bufferless path would forward neither. */
+      bool has_inst_vbuf = false;
+      for (uint32_t a = 0; a < p->attr_count && !has_inst_vbuf; a++) {
+         const uint32_t ab = p->attrs[a].binding;
+         if (ab < INFINIGPU_MAX_VBINDINGS && p->binding_instance_rate[ab] && cmd->vbufs[ab])
+            has_inst_vbuf = true;
+      }
+      const bool has_vbuf = (p->vertex_stride > 0 && cmd->vbuf) || has_inst_vbuf;
       /* A uniform block in ANY bound set counts: zink keeps its uniforms in the push set (set 0) while
        * the samplers live in set 2, so asking a single collapsed set missed it. Read from the segment's
        * snapshot (which flattens every set's slots) — the same values the gather forwards, so the path
        * decision cannot disagree with what a recycled set happens to hold by now. */
       const bool has_ubo = cmd->desc_snap.ubo_count > 0;
+      IGPU_TRACE("draw branch: vbuf=%d (inst=%d) ubo=%d -> %s path", has_vbuf, has_inst_vbuf, has_ubo,
+                 (has_vbuf || has_ubo) ? "cmdlist" : "bufferless");
       if (has_vbuf || has_ubo) {
-         VkResult r = infinigpu_replay_cmdlist(dev, cmd, p, vs, fs, img);
+         VkResult r = infinigpu_replay_cmdlist(dev, cmd, p, vs, fs, img, batch);
          if (r != VK_SUCCESS)
             return r;
       } else {
+         /* The bufferless op below has no batch representation (no tail, no load-op, no residency
+          * bits), so anything already batched must reach the host FIRST or this submit would land
+          * out of record order. */
+         if (batch) {
+            VkResult bf = infinigpu_batch_flush(dev, batch);
+            if (bf != VK_SUCCESS)
+               return bf;
+         }
          const uint32_t width = img->vk.extent.width;
          const uint32_t height = img->vk.extent.height;
+         /* The Phase-1 bufferless op carries no tail, so it has neither a LOAD variant nor the ABI 0.20
+          * clear rect — it ALWAYS clears the whole target to `bg`. A pending clear that covers less than
+          * the target therefore cannot be honoured here, and over-clearing would silently destroy the
+          * pixels the app asked to keep. FAIL LOUDLY instead: this path is only reached by a pipeline
+          * with neither a vertex buffer nor a UBO (the built-in triangle / fullscreen-shader passes),
+          * which is a shape zink never produces — it always binds its push-set uniform block. */
+         if (cmd->has_clear && cmd->clear_rect.extent.width != 0 &&
+             cmd->clear_rect.extent.height != 0 &&
+             (cmd->clear_rect.offset.x > 0 || cmd->clear_rect.offset.y > 0 ||
+              cmd->clear_rect.extent.width < width || cmd->clear_rect.extent.height < height))
+            return vk_errorf(dev, VK_ERROR_UNKNOWN,
+                             "rect clear (%d,%d %ux%u) on the bufferless forwarded path, which can "
+                             "only clear the whole %ux%u target",
+                             cmd->clear_rect.offset.x, cmd->clear_rect.offset.y,
+                             cmd->clear_rect.extent.width, cmd->clear_rect.extent.height,
+                             width, height);
          float bg[4] = { 0.0f, 0.0f, 0.0f, 1.0f };
          if (cmd->has_clear)
             for (int c = 0; c < 4; c++)
@@ -987,16 +2030,37 @@ infinigpu_forward_current_pass(struct infinigpu_device *dev,
           * the bits clear is exactly that (they mean "first AND last"), i.e. the fail-safe default.
           * Teaching this path to load/keep a resident target is follow-up work in the wire. */
 
+         IGPU_PERF_T0(t_bl);
+         IGPU_PERF_COUNT(IGPU_CNT_IOCTLS, 1);
          VkResult fr = infinigpu_forward_to_image(dev, img, width, height, payload, (uint32_t)n);
          free(payload);
+         if (igpu_perf_on) {
+            const uint64_t fwd_ns = os_time_get_nano() - t_bl;
+            igpu_perf_record(IGPU_PERF_SEGMENT, fwd_ns);
+            igpu_perf_count(IGPU_CNT_SEGMENTS, 1);
+            igpu_perf_count(IGPU_CNT_PAYLOAD_BYTES, n);
+            igpu_perf_kind(width, height, fwd_ns, fwd_ns, n);
+            igpu_perf_segments_this_submit++;
+         }
          if (fr != VK_SUCCESS)
             return fr;
       }
    } else if (cmd->has_clear && cmd->color_att && cmd->color_att->image) {
       /* Draw-less clear (glClear + readback): no forwarded submit runs, so realise the
-       * LOAD_OP_CLEAR on the CPU into the host-mapped attachment before the readback copy. */
+       * LOAD_OP_CLEAR on the CPU into the host-mapped attachment before the readback copy.
+       *
+       * This writes GUEST memory, so any batched segment that targets the same image must be flushed
+       * FIRST — otherwise the host's write-back would land on top of the fill. That is the exact
+       * hazard infinigpu_break_pass_residency exists to close, one level down. */
+      if (batch) {
+         VkResult bf = infinigpu_batch_flush(dev, batch);
+         if (bf != VK_SUCCESS)
+            return bf;
+      }
       IGPU_TRACE("draw-less clear -> CPU fill of color attachment");
+      IGPU_PERF_T0(t_cc);
       infinigpu_run_clear(cmd->color_att->image, &cmd->clear_value, &cmd->render_area);
+      IGPU_PERF_ADD(IGPU_PERF_CPUCLEAR, t_cc);
    }
    return VK_SUCCESS;
 }
@@ -1013,6 +2077,7 @@ infinigpu_load_pass(struct infinigpu_cmd_buffer *cmd, const struct infinigpu_ren
    cmd->render_area = p->render_area;
    cmd->clear_value = p->clear_value;
    cmd->has_clear = p->has_clear;
+   cmd->clear_rect = p->clear_rect;
    cmd->first_in_pass = p->first_in_pass;
    cmd->last_in_pass = p->last_in_pass;
    cmd->bound_pipeline = p->bound_pipeline;
@@ -1027,6 +2092,9 @@ infinigpu_load_pass(struct infinigpu_cmd_buffer *cmd, const struct infinigpu_ren
    cmd->index_type = p->index_type;
    cmd->has_dyn_viewport = p->has_dyn_viewport;
    memcpy(cmd->dyn_viewport, p->dyn_viewport, sizeof(cmd->dyn_viewport));
+   /* No `dyn_depth_range` here, and that is not an omission (ABI 0.22): the range was sampled into
+    * cmd->draws[i] at RECORD time, one value per draw, and the encoder reads it from there. Nothing at
+    * submit time consults the live field, so there is nothing to restore. */
    cmd->dyn_set_mask = p->dyn_set_mask;
    cmd->dyn_cull_mode = p->dyn_cull_mode;
    cmd->dyn_front_face = p->dyn_front_face;
@@ -1034,6 +2102,11 @@ infinigpu_load_pass(struct infinigpu_cmd_buffer *cmd, const struct infinigpu_ren
    cmd->dyn_depth_write = p->dyn_depth_write;
    cmd->dyn_depth_compare = p->dyn_depth_compare;
    cmd->dyn_topology = p->dyn_topology;
+   memcpy(cmd->dyn_blend_constants, p->dyn_blend_constants, sizeof(cmd->dyn_blend_constants));
+   /* DEPTH RESIDENCY (ABI 0.21): restore THIS segment's answer to "must the depth attachment be
+    * preserved?", not the command buffer's latched one — segments of one pass differ (the first clears,
+    * the rest load), and passes in one command buffer differ too. */
+   cmd->depth_load = p->depth_load;
    cmd->push_const_len = p->push_const_len;
    memcpy(cmd->push_const, p->push_const, sizeof(cmd->push_const));
    memcpy(cmd->bound_desc_sets, p->bound_desc_sets, sizeof(cmd->bound_desc_sets));
@@ -1047,58 +2120,139 @@ infinigpu_load_pass(struct infinigpu_cmd_buffer *cmd, const struct infinigpu_ren
    cmd->draw_count = p->draw_count;
 }
 
-/* Forward one command buffer's recorded render passes to the host, then run its deferred copies. Each
- * render pass (one per CmdBeginRendering/EndRendering) is forwarded to ITS OWN color attachment in
- * record order — so a compositor's offscreen FBO renders (dock/top-bar/window) land on their target
- * images + DMA back to guest RAM BEFORE the final scanout composite that samples them (item-6: the
- * old model forwarded only the last attachment, dropping every offscreen render → black desktop). */
+/* Forward the render-pass segment at `passes[i]` to its own color attachment. Each segment (one per
+ * CmdBeginRendering/EndRendering, split further on every state change) targets ITS OWN image — so a
+ * compositor's offscreen FBO renders (dock/top-bar/window) land on their target images + DMA back to
+ * guest RAM BEFORE the final scanout composite that samples them (item-6: the old model forwarded
+ * only the last attachment, dropping every offscreen render → black desktop). */
+static VkResult
+infinigpu_replay_pass(struct infinigpu_device *dev, struct infinigpu_cmd_buffer *cmd, uint32_t i,
+                      struct infinigpu_batch *batch)
+{
+   const struct infinigpu_render_pass *p = &cmd->passes[i];
+   IGPU_TRACE("pass %u/%u: att=%p %ux%u draws=%u clear=%d", i + 1, cmd->pass_count,
+              (void *)(p->color_att ? p->color_att->image : NULL),
+              p->color_att && p->color_att->image ? p->color_att->image->vk.extent.width : 0,
+              p->color_att && p->color_att->image ? p->color_att->image->vk.extent.height : 0,
+              p->draw_count, p->has_clear);
+   IGPU_PERF_COUNT(IGPU_CNT_PASSES, 1);
+   IGPU_PERF_T0(t_load);
+   infinigpu_load_pass(cmd, p);
+   IGPU_PERF_ADD(IGPU_PERF_LOADPASS, t_load);
+   return infinigpu_forward_current_pass(dev, cmd, batch);
+}
+
+/* Replay one command buffer's deferred work IN RECORD ORDER — the single ordered op list the recorder
+ * built (`struct infinigpu_op`), not the old three phases (ALL uploads, then ALL passes, then ALL
+ * copies). Those phases inverted every intra-frame copy->sample dependency: mutter's shell-blur-effect
+ * blits the partially-composited stage framebuffer into `background_fb` and then, in the SAME command
+ * buffer, runs the blur passes that SAMPLE background_fb — under phase order the blur ran first and
+ * sampled a buffer nobody had written (the lock screen's blurred background, re-blitted every frame
+ * because BACKGROUND mode cannot cache).
+ *
+ * Each operation keeps its own implementation; only WHEN it runs changed. Two invariants the ordered
+ * walk preserves:
+ *   - passes still execute in their record order relative to EACH OTHER, which is what makes
+ *     infinigpu_load_pass's draw-list memmove safe (each later segment's draw_start >= this one's
+ *     draw_count);
+ *   - a copy command is illegal inside a dynamic-rendering pass, so record order can never interleave
+ *     one BETWEEN two segments of the same guest pass — the host's pass residency (ABI 0.18) still
+ *     sees each pass's segments back to back. */
 static VkResult
 infinigpu_replay_cmd_buffer(struct infinigpu_device *dev,
                             struct infinigpu_cmd_buffer *cmd)
 {
-   IGPU_TRACE("submit cmdbuf: passes=%u total_draws=%u uploads=%u copies=%u image_copies=%u",
+   IGPU_TRACE("submit cmdbuf: passes=%u total_draws=%u uploads=%u copies=%u image_copies=%u ops=%u",
               cmd->pass_count, cmd->draw_count, cmd->upload_count, cmd->copy_count,
-              cmd->image_copy_count);
-
-   /* Texture uploads first, so a staged sampled texture is in the image's memory before any draw
-    * (in this or a later command buffer) reads it. */
-   for (uint32_t u = 0; u < cmd->upload_count; u++)
-      infinigpu_run_upload(&cmd->uploads[u]);
+              cmd->image_copy_count, cmd->op_count);
 
    if (cmd->pass_count == 0) {
       /* No dynamic-rendering pass was recorded (e.g. a pure copy/clear cmdbuf, or a harness that
-       * doesn't pair Begin/EndRendering): fall back to forwarding whatever single state is live. No
-       * segment ever captured a snapshot, so resolve the live sets now — the gather reads only the
-       * snapshot. */
+       * doesn't pair Begin/EndRendering): there is no recorded position for the single forwarded
+       * submit the fallback synthesizes, so the ordered list cannot place it. Keep the legacy phase
+       * order EXACTLY — uploads, the one forwarded submit, then the copies — which is what the
+       * readback pattern (upload → clear/draw → CmdCopyImageToBuffer2) needs: replaying this by
+       * record order alone would run the readback copy before the submit that fills the image.
+       * Fail-safe by the rule "a path that cannot honour the new ordering behaves as before". */
+      for (uint32_t u = 0; u < cmd->upload_count; u++)
+         infinigpu_run_upload(&cmd->uploads[u]);
+      /* No segment ever captured a snapshot, so resolve the live sets now — the gather reads only
+       * the snapshot. */
       infinigpu_capture_bindings(cmd, &cmd->desc_snap);
-      VkResult r = infinigpu_forward_current_pass(dev, cmd);
+      /* No batch here on purpose: this fallback synthesizes ONE submit, so there is nothing to batch
+       * and a NULL keeps the path byte-identical to pre-0.24. */
+      VkResult r = infinigpu_forward_current_pass(dev, cmd, NULL);
       if (r != VK_SUCCESS)
          return r;
-   } else {
-      for (uint32_t i = 0; i < cmd->pass_count; i++) {
-         const struct infinigpu_render_pass *p = &cmd->passes[i];
-         IGPU_TRACE("pass %u/%u: att=%p %ux%u draws=%u clear=%d", i + 1, cmd->pass_count,
-                    (void *)(p->color_att ? p->color_att->image : NULL),
-                    p->color_att && p->color_att->image ? p->color_att->image->vk.extent.width : 0,
-                    p->color_att && p->color_att->image ? p->color_att->image->vk.extent.height : 0,
-                    p->draw_count, p->has_clear);
-         infinigpu_load_pass(cmd, p);
-         VkResult r = infinigpu_forward_current_pass(dev, cmd);
-         if (r != VK_SUCCESS)
-            return r;
+      for (uint32_t c = 0; c < cmd->copy_count; c++)
+         infinigpu_run_copy(&cmd->copies[c]);
+      for (uint32_t c = 0; c < cmd->image_copy_count; c++)
+         infinigpu_run_image_copy(&cmd->image_copies[c]);
+      return VK_SUCCESS;
+   }
+
+   /* ABI 0.24 SEGMENT BATCHING. The accumulator lives for exactly this ordered walk: it collects the
+    * consecutive segments of one guest render pass into one payload and one ioctl. Every op kind that
+    * is NOT a pass segment flushes it first — so the ordered replay's record order (which was fixed
+    * deliberately, and which the intra-frame copy→sample dependency depends on) is preserved exactly,
+    * without relying on the argument that a copy cannot appear mid-pass. */
+   struct infinigpu_batch batch;
+   infinigpu_batch_init(&batch);
+   VkResult res = VK_SUCCESS;
+
+   for (uint32_t o = 0; o < cmd->op_count && res == VK_SUCCESS; o++) {
+      const struct infinigpu_op *op = &cmd->ops[o];
+      switch (op->kind) {
+      case INFINIGPU_OP_UPLOAD:
+         if (op->index < cmd->upload_count) {
+            res = infinigpu_batch_flush(dev, &batch);
+            if (res != VK_SUCCESS)
+               break;
+            IGPU_PERF_T0(t_up);
+            infinigpu_run_upload(&cmd->uploads[op->index]);
+            IGPU_PERF_ADD(IGPU_PERF_UPLOAD, t_up);
+         }
+         break;
+      case INFINIGPU_OP_PASS:
+         if (op->index < cmd->pass_count)
+            res = infinigpu_replay_pass(dev, cmd, op->index, &batch);
+         break;
+      case INFINIGPU_OP_COPY:
+         if (op->index < cmd->copy_count) {
+            res = infinigpu_batch_flush(dev, &batch);
+            if (res != VK_SUCCESS)
+               break;
+            IGPU_PERF_T0(t_cp);
+            infinigpu_run_copy(&cmd->copies[op->index]);
+            IGPU_PERF_ADD(IGPU_PERF_COPY, t_cp);
+         }
+         break;
+      case INFINIGPU_OP_IMAGE_COPY:
+         /* Image->image copy: its source is this cmdbuf's already-DMA'd render target (every pass
+          * recorded before it has been forwarded by now) or a prior submit's. Fills sampled textures
+          * zink builds via vkCmdCopyImage (item-6 gate 6 black-composite fix). "Already DMA'd" is
+          * exactly what the flush below keeps true now that a pass's write-back can be pending. */
+         if (op->index < cmd->image_copy_count) {
+            res = infinigpu_batch_flush(dev, &batch);
+            if (res != VK_SUCCESS)
+               break;
+            IGPU_PERF_T0(t_ic);
+            infinigpu_run_image_copy(&cmd->image_copies[op->index]);
+            IGPU_PERF_ADD(IGPU_PERF_IMGCOPY, t_ic);
+         }
+         break;
+      default:
+         break;   /* unreachable: the recorder writes only the four kinds above */
       }
    }
 
-   for (uint32_t c = 0; c < cmd->copy_count; c++)
-      infinigpu_run_copy(&cmd->copies[c]);
-
-   /* Image->image copies last too: their source is either this cmdbuf's just-DMA'd render target or
-    * a prior submit's, so its guest memory is populated by now. Fills sampled textures zink builds
-    * via vkCmdCopyImage (item-6 gate 6 black-composite fix). */
-   for (uint32_t c = 0; c < cmd->image_copy_count; c++)
-      infinigpu_run_image_copy(&cmd->image_copies[c]);
-
-   return VK_SUCCESS;
+   /* Nothing may outlive the command buffer's replay: this driver is synchronous (the ioctl blocks
+    * until the host is done), and vkQueueSubmit signals its fences the moment this returns. A batch
+    * still holding segments here would be work the app believes has completed. */
+   if (res == VK_SUCCESS)
+      res = infinigpu_batch_flush(dev, &batch);
+   free(batch.buf);
+   return res;
 }
 
 VkResult
@@ -1107,6 +2261,19 @@ infinigpu_queue_submit(struct vk_queue *vk_queue, struct vk_queue_submit *submit
    struct infinigpu_queue *queue =
       container_of(vk_queue, struct infinigpu_queue, vk);
    struct infinigpu_device *dev = queue->device;
+
+   /* Opt-in stage profiling (INFINIGPU_ICD_PERF). Initialised here rather than at device create so
+    * the whole instrument lives in the submit path; idempotent and a single predictable branch once
+    * warm. `gap` is the wall-clock idle between the previous submit returning and this one starting —
+    * submit + gap is the application's real frame period, which is how "are we at 60 fps?" gets
+    * answered from inside the guest. */
+   igpu_perf_init();
+   IGPU_PERF_T0(t_submit);
+   if (igpu_perf_on) {
+      igpu_perf_segments_this_submit = 0;
+      if (igpu_perf_last_submit_end_ns)
+         igpu_perf_record(IGPU_PERF_GAP, t_submit - igpu_perf_last_submit_end_ns);
+   }
 
    /* 1. Honor waits. Synchronous driver => already signaled, returns at once. */
    VkResult result = vk_sync_wait_many(&dev->vk, submit->wait_count, submit->waits,
@@ -1131,5 +2298,10 @@ infinigpu_queue_submit(struct vk_queue *vk_queue, struct vk_queue_submit *submit
          return result;
    }
 
+   if (igpu_perf_on) {
+      igpu_perf_last_submit_end_ns = os_time_get_nano();
+      igpu_perf_record(IGPU_PERF_SUBMIT, igpu_perf_last_submit_end_ns - t_submit);
+      igpu_perf_submit_done(igpu_perf_segments_this_submit);
+   }
    return VK_SUCCESS;
 }

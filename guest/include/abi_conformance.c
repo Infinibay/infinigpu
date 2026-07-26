@@ -54,12 +54,27 @@ _Static_assert(offsetof(struct VulkanWorkload, scanout_addr) == 32, "VulkanWorkl
 /* ForwardedDrawTail — Phase-1 own-ICD bufferless forwarded draw (ABI 0.6). */
 _Static_assert(sizeof(struct ForwardedDrawTail) == 24, "ForwardedDrawTail size");
 
+/* ABI 0.24 SEGMENT BATCHING — the batch header. `data_offset` must stay at offset 4: the two
+ * reserved words after it exist so a later field can be appended without moving it, which is what
+ * keeps a decoder that reads only these two words working. The batch encoder in
+ * infinigpu_forwarded.c writes the length array immediately after this struct, so its SIZE is what
+ * places sub-payload 0. */
+_Static_assert(sizeof(struct ForwardedBatchTail) == 16, "ForwardedBatchTail size");
+_Static_assert(offsetof(struct ForwardedBatchTail, seg_count) == 0, "ForwardedBatchTail.seg_count offset");
+_Static_assert(offsetof(struct ForwardedBatchTail, data_offset) == 4, "ForwardedBatchTail.data_offset offset");
+
 /* Phase-2b forwarded command list — real mesh (ABI 0.8; grew to 52 B in 0.9 with push_const_len,
  * to 56 B in 0.10 with tex_count, to 68 B in 0.11 with ubo_len/ubo_binding/tex_binding, to 72 B in
  * 0.12 with raster_flags, to 80 B in 0.13 with ssbo_len/ssbo_binding, then to 84 B in 0.17 with
- * color_write_mask). The encoder in infinigpu_forwarded.c depends on these exact sizes so the
+ * color_write_mask, to 100 B in 0.20 with the rect clear, to 120 B in 0.21 with blend_flags +
+ * blend_constants[4], and to 128 B in 0.23 with the per-instance vertex stream instance_stride +
+ * instance_data_len). The encoder in infinigpu_forwarded.c depends on these exact sizes so the
  * trailing sections land where the host decoder reads them. */
-_Static_assert(sizeof(struct ForwardedCmdListTail) == 84, "ForwardedCmdListTail size");
+_Static_assert(sizeof(struct ForwardedCmdListTail) == 132, "ForwardedCmdListTail size");
+/* ABI 0.25 appended raster_samples — the MSAA count behind desktop GL 3.1 (Mesa gates ver_3_0 on
+ * MaxSamples >= 4, src/mesa/main/version.c:272). Appended after the last 0.23 field, so every offset
+ * above is unmoved and an older prefix still parses identically. */
+_Static_assert(offsetof(struct ForwardedCmdListTail, raster_samples) == 128, "ForwardedCmdListTail.raster_samples offset");
 _Static_assert(offsetof(struct ForwardedCmdListTail, vertex_stride) == 16, "ForwardedCmdListTail.vertex_stride offset");
 _Static_assert(offsetof(struct ForwardedCmdListTail, draw_count) == 36, "ForwardedCmdListTail.draw_count offset");
 _Static_assert(offsetof(struct ForwardedCmdListTail, push_const_len) == 48, "ForwardedCmdListTail.push_const_len offset");
@@ -71,14 +86,45 @@ _Static_assert(offsetof(struct ForwardedCmdListTail, raster_flags) == 68, "Forwa
 _Static_assert(offsetof(struct ForwardedCmdListTail, ssbo_len) == 72, "ForwardedCmdListTail.ssbo_len offset");
 _Static_assert(offsetof(struct ForwardedCmdListTail, ssbo_binding) == 76, "ForwardedCmdListTail.ssbo_binding offset");
 _Static_assert(offsetof(struct ForwardedCmdListTail, color_write_mask) == 80, "ForwardedCmdListTail.color_write_mask offset");
-_Static_assert(sizeof(struct VertexAttrWire) == 12, "VertexAttrWire size");
-/* 0.17: + the per-draw scissor rect (was 32 B); the viewport prefix keeps its offsets. */
-_Static_assert(sizeof(struct DrawCmdWire) == 48, "DrawCmdWire size");
+/* 0.20: + the rect clear (84→100 B). clear_w == 0 ⇒ no rect clear, so a zero-filled tail is pre-0.20. */
+_Static_assert(offsetof(struct ForwardedCmdListTail, clear_x) == 84, "ForwardedCmdListTail.clear_x offset");
+_Static_assert(offsetof(struct ForwardedCmdListTail, clear_w) == 92, "ForwardedCmdListTail.clear_w offset");
+/* 0.21: + blend_flags and the four blend_constants floats (100→120 B). blend_flags == 0 ⇒ the
+ * constants are ABSENT and the host uses (0,0,0,0) — the value it implicitly blended against before —
+ * so a zero-filled tail is pre-0.21 behaviour. [f32; 4] is 4-aligned, so nothing padded. */
+_Static_assert(offsetof(struct ForwardedCmdListTail, blend_flags) == 100, "ForwardedCmdListTail.blend_flags offset");
+_Static_assert(offsetof(struct ForwardedCmdListTail, blend_constants) == 104, "ForwardedCmdListTail.blend_constants offset");
+/* 0.23: + the PER-INSTANCE vertex stream (120→128 B). instance_stride == 0 ⇒ no instance stream at all
+ * (every attribute is per-vertex, only binding 0 is bound) — the pre-0.23 layout byte for byte. Zero is
+ * a legitimate "absent" spelling here because the stride is SYNTHESIZED by the gather (>= 4 whenever one
+ * per-instance attribute exists), so it is not a value a present stream can take — the same convention
+ * vertex_stride == 0 already uses for "bufferless". */
+_Static_assert(offsetof(struct ForwardedCmdListTail, instance_stride) == 120, "ForwardedCmdListTail.instance_stride offset");
+_Static_assert(offsetof(struct ForwardedCmdListTail, instance_data_len) == 124, "ForwardedCmdListTail.instance_data_len offset");
+/* 0.23: + flags (12 -> 16 B) — which vertex-input STREAM the attribute reads. 0 ⇒ per-vertex binding 0,
+ * which is the only thing this wire could express before, so a zero-filled attr is unchanged. */
+_Static_assert(sizeof(struct VertexAttrWire) == 16, "VertexAttrWire size");
+_Static_assert(offsetof(struct VertexAttrWire, flags) == 12, "VertexAttrWire.flags offset");
+/* 0.17: + the per-draw scissor rect (was 32 B); 0.22: + the per-draw depth range and its draw_flags
+ * marker (48 -> 60 B); 0.23: + first_instance (60 -> 64 B). Every earlier field keeps its offset, so
+ * only the draw array's STRIDE moved — and that stride is carved before every trailing blob, so a
+ * disagreement shifts the SPIR-V too. */
+_Static_assert(sizeof(struct DrawCmdWire) == 64, "DrawCmdWire size");
 _Static_assert(offsetof(struct DrawCmdWire, vp_x) == 16, "DrawCmdWire.vp_x offset");
 _Static_assert(offsetof(struct DrawCmdWire, sc_x) == 32, "DrawCmdWire.sc_x offset");
-_Static_assert(sizeof(struct TextureDescWire) == 20, "TextureDescWire size"); /* 0.16: + format */
+_Static_assert(offsetof(struct DrawCmdWire, vp_min_depth) == 48, "DrawCmdWire.vp_min_depth offset");
+_Static_assert(offsetof(struct DrawCmdWire, vp_max_depth) == 52, "DrawCmdWire.vp_max_depth offset");
+_Static_assert(offsetof(struct DrawCmdWire, draw_flags) == 56, "DrawCmdWire.draw_flags offset");
+_Static_assert(offsetof(struct DrawCmdWire, first_instance) == 60, "DrawCmdWire.first_instance offset");
+/* 0.16: + format (16→20 B); 0.19: + the guest-side (set, binding) the host routes the texture by
+ * (20→28 B); 0.20: + the sampled view's component swizzle (28→32 B). The older prefix keeps every
+ * offset, so only the stride of the texdesc array moved. */
+_Static_assert(sizeof(struct TextureDescWire) == 32, "TextureDescWire size");
 _Static_assert(offsetof(struct TextureDescWire, data_len) == 8, "TextureDescWire.data_len offset");
 _Static_assert(offsetof(struct TextureDescWire, sampler_flags) == 12, "TextureDescWire.sampler_flags offset");
 _Static_assert(offsetof(struct TextureDescWire, format) == 16, "TextureDescWire.format offset");
+_Static_assert(offsetof(struct TextureDescWire, set) == 20, "TextureDescWire.set offset");
+_Static_assert(offsetof(struct TextureDescWire, binding) == 24, "TextureDescWire.binding offset");
+_Static_assert(offsetof(struct TextureDescWire, swizzle) == 28, "TextureDescWire.swizzle offset");
 
 int main(void) { return 0; }

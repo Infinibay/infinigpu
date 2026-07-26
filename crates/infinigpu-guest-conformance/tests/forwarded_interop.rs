@@ -31,11 +31,11 @@ fn c_encoder_sets_render_target_color_format() {
     // Command-list (mesh) encoder — bufferless variant (stride 0, no vertex data).
     let draws = [infinigpu_abi::wire::DrawCmdWire {
         count: 3, instance_count: 1, first: 0, vertex_offset: 0, vp_x: 0.0, vp_y: 0.0, vp_w: 0.0, vp_h: 0.0,
-        sc_x: 0, sc_y: 0, sc_w: 0, sc_h: 0,
-    }];
+        sc_x: 0, sc_y: 0, sc_w: 0, sc_h: 0, vp_min_depth: 0.0, vp_max_depth: 0.0, draw_flags: 0, first_instance: 0 }];
     let p2 = guest::encode_forwarded_cmdlist(
-        16, 16, [0.0; 4], 0, fmt, &vspirv, &fspirv, c"m", c"m", 0, &[], &[], &[], false, 0, 0, &[],
-        &draws, &[], &[], &[], 0, &[], 0, 0, 0, /*color_write_mask*/ 0,
+        16, 16, [0.0; 4], 0, fmt, &vspirv, &fspirv, c"m", c"m", 0, &[], &[], /*instance*/ 0, &[], &[], false, 0, 0, &[],
+        &draws, &[], &[], &[], 0, &[], 0, 0, 0, /*color_write_mask*/ 0, /*clear_rect*/ None,
+        /*blend_constants*/ None,
     );
     assert_eq!(cfmt(&p2), fmt, "cmdlist encoder must carry the render-target format");
     // A zero (default) tag stays zero — backward compatible with the pre-0.16 scanout path.
@@ -99,8 +99,8 @@ fn c_cmdlist_encoder_decodes_through_the_host_decoder() {
     let vspirv: [u32; 4] = [SPIRV_MAGIC, 0x1111_1111, 0x2222_2222, 0x3333_3333];
     let fspirv: [u32; 3] = [SPIRV_MAGIC, 0xAAAA_AAAA, 0xBBBB_BBBB];
     let attrs = [
-        VertexAttrWire { location: 0, format: vk_vformat::R32G32_SFLOAT, offset: 0 },
-        VertexAttrWire { location: 1, format: vk_vformat::R32G32B32_SFLOAT, offset: 8 },
+        VertexAttrWire { location: 0, format: vk_vformat::R32G32_SFLOAT, offset: 0, flags: 0 },
+        VertexAttrWire { location: 1, format: vk_vformat::R32G32B32_SFLOAT, offset: 8, flags: 0 },
     ];
     // 3 vertices × stride 20; a u16 index buffer with a non-trivial pattern.
     let vertex_data: Vec<u8> = (0u8..60).collect();
@@ -111,8 +111,9 @@ fn c_cmdlist_encoder_decodes_through_the_host_decoder() {
     // behaviour); draw 1 carries a real clip rect with a NEGATIVE origin, so a sign or offset slip in
     // the 48-byte DrawCmdWire surfaces here rather than as clipped pixels on the GPU.
     let draws = [
-        DrawCmdWire { count: 3, instance_count: 1, first: 0, vertex_offset: 0, vp_x: 0.0, vp_y: 0.0, vp_w: 0.0, vp_h: 0.0, sc_x: 0, sc_y: 0, sc_w: 0, sc_h: 0 },
-        DrawCmdWire { count: 3, instance_count: 4, first: 1, vertex_offset: -2, vp_x: 5.0, vp_y: 6.0, vp_w: 7.0, vp_h: 8.0, sc_x: -11, sc_y: 12, sc_w: 13, sc_h: 14 },
+        DrawCmdWire { count: 3, instance_count: 1, first: 0, vertex_offset: 0, vp_x: 0.0, vp_y: 0.0, vp_w: 0.0, vp_h: 0.0, sc_x: 0, sc_y: 0, sc_w: 0, sc_h: 0 , vp_min_depth: 0.0, vp_max_depth: 0.0, draw_flags: 0, first_instance: 0 },
+        DrawCmdWire { count: 3, instance_count: 4, first: 1, vertex_offset: -2, vp_x: 5.0, vp_y: 6.0, vp_w: 7.0, vp_h: 8.0, sc_x: -11, sc_y: 12, sc_w: 13, sc_h: 14,
+            vp_min_depth: 0.5, vp_max_depth: 1.0, draw_flags: infinigpu_abi::wire::draw_flags::DEPTH_RANGE_SET, first_instance: 0 },
     ];
 
     // Depth: TEST | WRITE | (LESS_OR_EQUAL << COMPARE_SHIFT) — exercises the Phase-2d bitfield too.
@@ -122,12 +123,17 @@ fn c_cmdlist_encoder_decodes_through_the_host_decoder() {
     let texpix: Vec<u8> = vec![
         10, 20, 30, 40, /**/ 50, 60, 70, 80, /**/ 90, 100, 110, 120, /**/ 130, 140, 150, 160,
     ];
+    // ABI 0.19: the texdesc also carries the (set, binding) the guest bound it at + DESC_IDENTITY —
+    // the 20→28 B growth the C encoder's memcpy stride has to agree with byte-for-byte.
     let texs = [TextureDescWire {
         width: 2,
         height: 2,
         data_len: texpix.len() as u32,
-        sampler_flags: sampler_flags::LINEAR, // linear filtering, clamp addressing
+        sampler_flags: sampler_flags::LINEAR | sampler_flags::DESC_IDENTITY, // linear, clamp
         format: tex_format::RGBA8_UNORM,
+        set: 0,
+        binding: 1,
+        swizzle: 0,
     }];
     // A UBO at binding 0 composing with the texture at image@1 / sampler@2 (tex_binding=1) — exercises
     // the Phase-2c UBO byte blob (after push-const, before texpix) + the binding-composition fields.
@@ -148,6 +154,8 @@ fn c_cmdlist_encoder_decodes_through_the_host_decoder() {
         20,
         &attrs,
         &vertex_data,
+        /*instance_stride*/ 0,
+        /*instance_data*/ &[],
         &index_data,
         false,
         1, // vk_topology::TRIANGLE_STRIP
@@ -165,6 +173,14 @@ fn c_cmdlist_encoder_decodes_through_the_host_decoder() {
         // ABI 0.17: colour writes fully MASKED OFF — the Cogl clip-scaffolding case, and the one value
         // a bare 4-bit mask could not express (its zero has to mean RGBA). Proves `SET` survives.
         infinigpu_abi::wire::color_write_mask::pack(0),
+        // ABI 0.20: a SCISSORED rect clear — the shape the load-op cannot express and the ICD used to
+        // either over-clear or drop.
+        Some([12, 34, 100, 50]),
+        // ABI 0.21: blend constants (glBlendColor). These are now the LAST field of the 120-byte tail,
+        // so if C and Rust disagreed on any earlier field's offset — including the 0.20 rect clear
+        // above — these four floats would decode as garbage. Deliberately asymmetric and non-trivial so
+        // a swapped channel or a half-word slip is legible.
+        Some([0.25, 0.5, 0.75, 1.0]),
     );
 
     let o = decode_forwarded_cmdlist(&payload, CAP).expect("C-encoded cmdlist must decode");
@@ -214,6 +230,140 @@ fn c_cmdlist_encoder_decodes_through_the_host_decoder() {
         g.color_write_mask, 0,
         "colorWriteMask == 0 (write nothing) survives C→Rust — it must NOT decay to RGBA"
     );
+    // ABI 0.20: the rect clear survives, and the LAST field of the 100-byte tail landing correctly is
+    // what proves the whole tail's offsets still agree between the C encoder and the Rust decoder.
+    assert_eq!(
+        g.clear_rect,
+        Some([12, 34, 100, 50]),
+        "rect clear survives C→Rust — a scissored clear the load-op cannot express"
+    );
+    // ABI 0.21: the blend constants survive, and being the LAST field of the 120-byte tail they are
+    // what proves every earlier offset still agrees between the C encoder and the Rust decoder.
+    assert_eq!(
+        g.blend_constants,
+        [0.25, 0.5, 0.75, 1.0],
+        "blend constants survive C→Rust — without them every CONSTANT_* blend factor is zero"
+    );
+    // …and the depth LOAD bit is NOT set here (this payload's depth_flags carries only test/write/
+    // compare), so depth still clears — the pre-0.21 default.
+    assert!(!d.load, "depth_flags::LOAD absent ⇒ the host clears depth, as it always did");
+}
+
+/// ABI 0.20: a zero `clear_w` is the ABSENCE encoding — the load-op alone decides the attachment, i.e.
+/// the pre-0.20 wire. Proves the new field is ignore-safe rather than needing a flag bit to disarm it.
+#[test]
+fn c_cmdlist_encoder_no_clear_rect_is_absent() {
+    let vspirv = [0x0723_0203u32, 0x0001_0000, 0, 1, 0];
+    let fspirv = [0x0723_0203u32, 0x0001_0000, 0, 2, 0];
+    use infinigpu_abi::wire::DrawCmdWire;
+    let attrs = [infinigpu_abi::wire::VertexAttrWire { location: 0, format: 0, offset: 0, flags: 0 }];
+    let draws = [DrawCmdWire {
+        count: 3, instance_count: 1, first: 0, vertex_offset: 0,
+        vp_x: 0.0, vp_y: 0.0, vp_w: 0.0, vp_h: 0.0, sc_x: 0, sc_y: 0, sc_w: 0, sc_h: 0, vp_min_depth: 0.0, vp_max_depth: 0.0, draw_flags: 0, first_instance: 0 }];
+    let vertex_data = vec![0u8; 12];
+    let payload = guest::encode_forwarded_cmdlist(
+        64, 64, [0.0; 4], 0, 0, &vspirv, &fspirv, c"m", c"m", 4, &attrs, &vertex_data, /*instance*/ 0, &[], &[], false, 0, 0,
+        &[], &draws, &[], &[], &[], 0, /*ssbo*/ &[], 0, /*tex_binding*/ 0, 0,
+        /*color_write_mask*/ 0, /*clear_rect*/ None, /*blend_constants*/ None,
+    );
+    let g = decode_forwarded_cmdlist(&payload, CAP).expect("decodes").geometry.expect("geometry");
+    assert_eq!(g.clear_rect, None, "no rect clear ⇒ the load-op is the whole story (pre-0.20)");
+}
+
+/// **ABI 0.21 — the three no-size-change fields + the blend-constants absence rule, C↔Rust.**
+///
+/// The 0.21 tail growth (100 → 120 B) gates the whole payload on `negotiated_minor >= 21`, but three of
+/// the four gaps ride in fields whose STRUCT size did not change (`depth_flags::LOAD`, the per-axis
+/// sampler bits, the norm16 `tex_format` tags), so their compatibility has to be carried by the
+/// encoding itself. This drives all of it through the real C encoder and the real host decoder.
+#[test]
+fn c_cmdlist_encoder_carries_the_abi_021_fields() {
+    use infinigpu_abi::wire::{
+        depth_compare, depth_flags, sampler_flags, tex_format, DrawCmdWire, TextureDescWire,
+        VertexAttrWire,
+    };
+    let vspirv = [0x0723_0203u32, 0x0001_0000, 0, 1, 0];
+    let fspirv = [0x0723_0203u32, 0x0001_0000, 0, 2, 0];
+    let attrs = [VertexAttrWire { location: 0, format: 0, offset: 0, flags: 0 }];
+    let draws = [DrawCmdWire {
+        count: 3, instance_count: 1, first: 0, vertex_offset: 0,
+        vp_x: 0.0, vp_y: 0.0, vp_w: 0.0, vp_h: 0.0, sc_x: 0, sc_y: 0, sc_w: 0, sc_h: 0, vp_min_depth: 0.0, vp_max_depth: 0.0, draw_flags: 0, first_instance: 0 }];
+    let vertex_data = vec![0u8; 12];
+    // GAP 3: an RGBA16 UNORM texture — 8 bytes per texel, NOT the 4 an RGBA8 reader would assume. A
+    // 2x1 image is therefore 16 bytes, and the decoder validates `data_len == w*h*bpp` before it
+    // carves the pixel region, so a wrong entry in `bytes_per_pixel` fails this outright rather than
+    // silently mis-slicing. Pixels are recognizable little-endian u16s.
+    let texpix: Vec<u8> = vec![
+        0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, // texel 0 (R,G,B,A as u16)
+        0x99, 0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff, 0x00, // texel 1
+    ];
+    // GAP 2: the mixed sampler the old one-bit encoding could not express — REPEAT on U, CLAMP_TO_EDGE
+    // on V. `pack_wrap_v` always sets the WRAP_V marker, which is what keeps "V clamps to edge"
+    // distinguishable from "this encoder never heard of per-axis wrap".
+    let texs = [TextureDescWire {
+        width: 2,
+        height: 1,
+        data_len: texpix.len() as u32,
+        sampler_flags: sampler_flags::REPEAT
+            | sampler_flags::DESC_IDENTITY
+            | sampler_flags::pack_wrap_v(false, false),
+        format: tex_format::R16G16B16A16_UNORM,
+        set: 0,
+        binding: 3,
+        swizzle: 0,
+    }];
+    // GAP 4: depth test + write + LOAD — the pass opened with a depth loadOp that is not CLEAR, so the
+    // host must preserve whatever depth it already holds for this target.
+    let df = depth_flags::pack(true, true, depth_compare::LESS) | depth_flags::LOAD;
+    let payload = guest::encode_forwarded_cmdlist(
+        64, 64, [0.0; 4], 0, 0, &vspirv, &fspirv, c"m", c"m", 4, &attrs, &vertex_data, /*instance*/ 0, &[], &[], false, 0,
+        df, &[], &draws, &texs, &texpix, &[], 0, /*ssbo*/ &[], 0, /*tex_binding*/ 3, 0,
+        /*color_write_mask*/ 0, /*clear_rect*/ None,
+        // GAP 1: an EXPLICIT all-zero constant colour. This is the case the marker bit exists for — it
+        // renders identically to "absent" today, but the two must be distinguishable on the wire,
+        // because (0,0,0,0) is a legal glBlendColor and not a sentinel.
+        Some([0.0; 4]),
+    );
+    let g = decode_forwarded_cmdlist(&payload, CAP).expect("decodes").geometry.expect("geometry");
+
+    let d = g.depth.expect("depth state decodes");
+    assert!(d.test && d.write, "test/write survive alongside the new LOAD bit");
+    assert_eq!(d.compare, depth_compare::LESS, "the compare sub-field is undisturbed by LOAD");
+    assert!(d.load, "depth_flags::LOAD survives C→Rust — depth outlives the render pass");
+
+    let t = &g.textures[0];
+    assert_eq!(t.format, tex_format::R16G16B16A16_UNORM, "the norm16 tag survives C→Rust");
+    assert_eq!(t.rgba, texpix, "8 bytes/texel: a 2x1 RGBA16 image is 16 B, not 8");
+    assert!(t.repeat, "U repeats");
+    assert!(!t.repeat_v, "V does NOT repeat — the axes are independent now");
+    assert!(!t.clamp_to_border && !t.clamp_to_border_v, "neither axis clamps to border");
+    assert_eq!(t.desc_id, Some((0, 3)), "the 0.19 identity still decodes beside the new bits");
+    assert_eq!(g.blend_constants, [0.0; 4], "an explicit zero constant colour decodes as zero");
+
+    // Now the ABSENCE side of all four, in one payload: no blend constants, depth_flags without LOAD,
+    // a sampler with no WRAP_V marker (the pre-0.21 spelling), and the default RGBA8 format tag.
+    let texs_old = [TextureDescWire {
+        width: 2,
+        height: 1,
+        data_len: 8,
+        sampler_flags: sampler_flags::REPEAT, // pre-0.21: ONE bit for every axis
+        format: tex_format::RGBA8_UNORM,
+        set: 0,
+        binding: 0,
+        swizzle: 0,
+    }];
+    let texpix_old = vec![1u8; 8];
+    let payload = guest::encode_forwarded_cmdlist(
+        64, 64, [0.0; 4], 0, 0, &vspirv, &fspirv, c"m", c"m", 4, &attrs, &vertex_data, /*instance*/ 0, &[], &[], false, 0,
+        depth_flags::pack(true, true, depth_compare::LESS),
+        &[], &draws, &texs_old, &texpix_old, &[], 0, &[], 0, 0, 0,
+        /*color_write_mask*/ 0, /*clear_rect*/ None, /*blend_constants*/ None,
+    );
+    let g = decode_forwarded_cmdlist(&payload, CAP).expect("decodes").geometry.expect("geometry");
+    assert!(!g.depth.expect("depth").load, "no LOAD bit ⇒ clear depth, the pre-0.21 behaviour");
+    assert_eq!(g.blend_constants, [0.0; 4], "absent constants ⇒ (0,0,0,0), the pre-0.21 behaviour");
+    let t = &g.textures[0];
+    assert!(t.repeat && t.repeat_v, "no WRAP_V marker ⇒ V MIRRORS U — one mode for every axis");
 }
 
 /// Phase-2c multi-texture: the **guest** C encoder serializes TWO sampled textures (a texdesc array +
@@ -227,23 +377,27 @@ fn c_cmdlist_encoder_two_textures_decode() {
 
     let vspirv: [u32; 2] = [SPIRV_MAGIC, 0x11];
     let fspirv: [u32; 2] = [SPIRV_MAGIC, 0x22];
-    let attrs = [VertexAttrWire { location: 0, format: vk_vformat::R32G32_SFLOAT, offset: 0 }];
+    let attrs = [VertexAttrWire { location: 0, format: vk_vformat::R32G32_SFLOAT, offset: 0, flags: 0 }];
     let vertex_data: Vec<u8> = (0u8..24).collect(); // 3 verts × stride 8
-    let draws = [DrawCmdWire { count: 3, instance_count: 1, first: 0, vertex_offset: 0, vp_x: 0.0, vp_y: 0.0, vp_w: 0.0, vp_h: 0.0, sc_x: 0, sc_y: 0, sc_w: 0, sc_h: 0 }];
+    let draws = [DrawCmdWire { count: 3, instance_count: 1, first: 0, vertex_offset: 0, vp_x: 0.0, vp_y: 0.0, vp_w: 0.0, vp_h: 0.0, sc_x: 0, sc_y: 0, sc_w: 0, sc_h: 0 , vp_min_depth: 0.0, vp_max_depth: 0.0, draw_flags: 0, first_instance: 0 }];
     // Texture 0: 1×1 red (nearest). Texture 1: 2×1 green|blue (linear). Pixels concatenated in order.
     let t0: [u8; 4] = [255, 0, 0, 255];
     let t1: [u8; 8] = [0, 255, 0, 255, 0, 0, 255, 255];
     let mut texpix = Vec::new();
     texpix.extend_from_slice(&t0);
     texpix.extend_from_slice(&t1);
+    // ABI 0.19 identities on both, in the zink shape (combined samplers high in set 2). If the C
+    // encoder and the Rust decoder disagreed on the 28-byte texdesc stride, texture 1's identity would
+    // decode from texture 0's tail bytes — the exact class of slip that put a 48x48 icon on the GNOME
+    // wallpaper quad, only now it would be caught here instead of on screen.
     let texs = [
-        TextureDescWire { width: 1, height: 1, data_len: 4, sampler_flags: 0, format: tex_format::RGBA8_UNORM },
-        TextureDescWire { width: 2, height: 1, data_len: 8, sampler_flags: sampler_flags::LINEAR, format: tex_format::RGBA8_UNORM },
+        TextureDescWire { width: 1, height: 1, data_len: 4, sampler_flags: sampler_flags::DESC_IDENTITY, format: tex_format::RGBA8_UNORM, set: 2, binding: 128, swizzle: 0 },
+        TextureDescWire { width: 2, height: 1, data_len: 8, sampler_flags: sampler_flags::LINEAR | sampler_flags::DESC_IDENTITY, format: tex_format::RGBA8_UNORM, set: 2, binding: 129, swizzle: 0 },
     ];
     let payload = guest::encode_forwarded_cmdlist(
-        64, 64, [0.0; 4], 0, 0, &vspirv, &fspirv, c"m", c"m", 8, &attrs, &vertex_data, &[], false, 0, 0,
+        64, 64, [0.0; 4], 0, 0, &vspirv, &fspirv, c"m", c"m", 8, &attrs, &vertex_data, /*instance*/ 0, &[], &[], false, 0, 0,
         &[], &draws, &texs, &texpix, &[], 0, /*ssbo*/ &[], 0, /*tex_binding*/ 0, 0,
-        /*color_write_mask*/ 0,
+        /*color_write_mask*/ 0, /*clear_rect*/ None, /*blend_constants*/ None,
     );
     let o = decode_forwarded_cmdlist(&payload, CAP).expect("C two-texture cmdlist must decode");
     let g = o.geometry.expect("geometry");
@@ -254,6 +408,10 @@ fn c_cmdlist_encoder_two_textures_decode() {
     assert_eq!((g.textures[1].width, g.textures[1].height), (2, 1));
     assert_eq!(g.textures[1].rgba, t1, "texture 1 pixels (green|blue) after texture 0");
     assert!(g.textures[1].linear, "texture 1 sampler (linear)");
+    // ABI 0.19: each texture's own identity survives C→Rust. Both live in set 2 one binding apart —
+    // the shape a texdesc-stride disagreement would smear across.
+    assert_eq!(g.textures[0].desc_id, Some((2, 128)), "texture 0 (set, binding)");
+    assert_eq!(g.textures[1].desc_id, Some((2, 129)), "texture 1 (set, binding)");
 }
 
 /// ABI 0.14 texture-by-reference: a `sampler_flags::PIXELS_BY_RESID` texture carries a `res_id` in the
@@ -270,9 +428,9 @@ fn c_cmdlist_encoder_pixels_by_resid_decode() {
 
     let vspirv: [u32; 2] = [SPIRV_MAGIC, 0x11];
     let fspirv: [u32; 2] = [SPIRV_MAGIC, 0x22];
-    let attrs = [VertexAttrWire { location: 0, format: vk_vformat::R32G32_SFLOAT, offset: 0 }];
+    let attrs = [VertexAttrWire { location: 0, format: vk_vformat::R32G32_SFLOAT, offset: 0, flags: 0 }];
     let vertex_data: Vec<u8> = (0u8..24).collect();
-    let draws = [DrawCmdWire { count: 3, instance_count: 1, first: 0, vertex_offset: 0, vp_x: 0.0, vp_y: 0.0, vp_w: 0.0, vp_h: 0.0, sc_x: 0, sc_y: 0, sc_w: 0, sc_h: 0 }];
+    let draws = [DrawCmdWire { count: 3, instance_count: 1, first: 0, vertex_offset: 0, vp_x: 0.0, vp_y: 0.0, vp_w: 0.0, vp_h: 0.0, sc_x: 0, sc_y: 0, sc_w: 0, sc_h: 0 , vp_min_depth: 0.0, vp_max_depth: 0.0, draw_flags: 0, first_instance: 0 }];
     // Texture 0: by-reference (res_id 42), 64×32 — its pixels are NOT in texpix. Texture 1: inline 2×1.
     const RES_ID: u32 = 42;
     let t1: [u8; 8] = [0, 255, 0, 255, 0, 0, 255, 255];
@@ -282,15 +440,22 @@ fn c_cmdlist_encoder_pixels_by_resid_decode() {
             width: 64,
             height: 32,
             data_len: RES_ID, // reinterpreted as res_id because PIXELS_BY_RESID is set
-            sampler_flags: sampler_flags::PIXELS_BY_RESID | sampler_flags::LINEAR,
+            // DESC_IDENTITY (0.19) alongside PIXELS_BY_RESID (0.14): a compositor's by-reference
+            // window texture still has to say WHERE it was bound, and the two bits must not collide.
+            sampler_flags: sampler_flags::PIXELS_BY_RESID
+                | sampler_flags::LINEAR
+                | sampler_flags::DESC_IDENTITY,
             format: tex_format::RGBA8_UNORM,
+            set: 1,
+            binding: 7,
+            swizzle: 0,
         },
-        TextureDescWire { width: 2, height: 1, data_len: 8, sampler_flags: sampler_flags::REPEAT, format: tex_format::RGBA8_UNORM },
+        TextureDescWire { width: 2, height: 1, data_len: 8, sampler_flags: sampler_flags::REPEAT, format: tex_format::RGBA8_UNORM, set: 0, binding: 0, swizzle: 0 },
     ];
     let payload = guest::encode_forwarded_cmdlist(
-        64, 64, [0.0; 4], 0, 0, &vspirv, &fspirv, c"m", c"m", 8, &attrs, &vertex_data, &[], false, 0, 0,
+        64, 64, [0.0; 4], 0, 0, &vspirv, &fspirv, c"m", c"m", 8, &attrs, &vertex_data, /*instance*/ 0, &[], &[], false, 0, 0,
         &[], &draws, &texs, &texpix, &[], 0, /*ssbo*/ &[], 0, /*tex_binding*/ 0, 0,
-        /*color_write_mask*/ 0,
+        /*color_write_mask*/ 0, /*clear_rect*/ None, /*blend_constants*/ None,
     );
     let o = decode_forwarded_cmdlist(&payload, CAP).expect("C by-resid cmdlist must decode");
     let g = o.geometry.expect("geometry");
@@ -298,10 +463,233 @@ fn c_cmdlist_encoder_pixels_by_resid_decode() {
     // Texture 0: referenced by res_id, no inline pixels.
     assert_eq!(g.textures[0].res_id, Some(RES_ID), "by-resid texture carries the res_id (from data_len)");
     assert!(g.textures[0].rgba.is_empty(), "by-resid texture has NO inline pixels");
+    assert_eq!(g.textures[0].desc_id, Some((1, 7)), "PIXELS_BY_RESID and DESC_IDENTITY compose");
     assert_eq!((g.textures[0].width, g.textures[0].height), (64, 32), "by-resid dims survive");
     assert!(g.textures[0].linear, "by-resid sampler bits coexist with the resid bit (linear on)");
     // Texture 1: inline — proves the by-resid texture consumed 0 bytes, so this landed at pixel offset 0.
     assert_eq!(g.textures[1].res_id, None, "inline texture has no res_id");
     assert_eq!(g.textures[1].rgba, t1, "inline texture after a by-resid one still decodes at offset 0");
     assert!(g.textures[1].repeat, "inline sampler flags survive");
+}
+
+// ---------------------------------------------------------------------------------------------
+// ABI 0.24 — SEGMENT BATCHING
+// ---------------------------------------------------------------------------------------------
+
+/// Build a small but non-degenerate cmdlist payload whose contents are keyed on `seed`, so two of
+/// them are distinguishable byte-for-byte after a round trip through a batch.
+fn seg_payload(seed: u8, topology: u32) -> Vec<u8> {
+    use infinigpu_abi::wire::{vk_vformat, DrawCmdWire, VertexAttrWire};
+    let vspirv: [u32; 3] = [SPIRV_MAGIC, 0x1000_0000 | seed as u32, 0x2000_0000];
+    let fspirv: [u32; 2] = [SPIRV_MAGIC, 0x3000_0000 | seed as u32];
+    let attrs = [VertexAttrWire {
+        location: 0,
+        format: vk_vformat::R32G32_SFLOAT,
+        offset: 0,
+        flags: 0,
+    }];
+    let vertex_data: Vec<u8> = (0u8..24).map(|i| i.wrapping_add(seed)).collect();
+    let draws = [DrawCmdWire {
+        count: 3,
+        instance_count: 1,
+        first: seed as u32,
+        vertex_offset: 0,
+        vp_x: 0.0,
+        vp_y: 0.0,
+        vp_w: 0.0,
+        vp_h: 0.0,
+        sc_x: 0,
+        sc_y: 0,
+        sc_w: 0,
+        sc_h: 0,
+        vp_min_depth: 0.0,
+        vp_max_depth: 0.0,
+        draw_flags: 0,
+        first_instance: 0,
+    }];
+    guest::encode_forwarded_cmdlist(
+        1920,
+        1080,
+        [0.0, 0.0, 0.0, 1.0],
+        0, // scanout_addr — the KMD patches the OUTER header only
+        0, // RGBA8
+        &vspirv,
+        &fspirv,
+        // Entry names of DIFFERENT, non-multiple-of-4 lengths per seed, so each sub-payload's total
+        // length is odd in a different way — which is exactly what the 4-byte alignment padding
+        // between sub-payloads has to absorb. If the walk got the padding rule wrong, segment 1
+        // would decode as garbage rather than fail cleanly.
+        if seed == 0 { c"vmain" } else { c"v" },
+        if seed == 0 { c"fm" } else { c"fragment_main" },
+        8,
+        &attrs,
+        &vertex_data,
+        0,
+        &[],
+        &[],
+        false,
+        topology,
+        0,
+        &[],
+        &draws,
+        &[],
+        &[],
+        &[],
+        0,
+        &[],
+        0,
+        0,
+        0,
+        0,
+        None,
+        None,
+    )
+}
+
+/// The load-bearing property of ABI 0.24: a segment carried in a batch is BYTE-FOR-BYTE the segment
+/// sent alone, so the host decodes it with the unmodified single-segment decoder. Encode two
+/// different segments, batch them with the C header encoder, split with the host's
+/// `split_forwarded_batch`, and assert the slices are identical to the originals and decode to the
+/// same fields. Anything the batch layout got wrong — the reserved length array, `data_offset`, the
+/// 4-byte padding between sub-payloads — shows up here rather than as wrong pixels.
+#[test]
+fn c_batch_carries_segments_byte_for_byte() {
+    let a = seg_payload(0, 0); // TRIANGLE_LIST
+    let b = seg_payload(7, 1); // TRIANGLE_STRIP
+    assert_ne!(a, b, "the two fixtures must differ or the test proves nothing");
+    // Deliberately different lengths mod 4 — the padding is only exercised when they are.
+    let batch = guest::encode_forwarded_batch(1920, 1080, 0, &[a.clone(), b.clone()]);
+
+    // The OUTER header is a batch op with the geometry the KMD patched, and no residency bits (a
+    // batch's positions live in its sub-payloads).
+    // Read the header's words positionally (`VulkanWorkload` is op/width/height/color_format then
+    // bg + scanout_addr) — this crate deliberately has no zerocopy dependency, and reading the bytes
+    // by offset is a stricter check anyway: it would catch a field reordering a typed read cannot.
+    use infinigpu_abi::wire::{pass_flags, vk_op};
+    let word = |b: &[u8], at: usize| u32::from_le_bytes(b[at..at + 4].try_into().unwrap());
+    assert_eq!(pass_flags::op(word(&batch, 0)), vk_op::FORWARDED_CMDLIST_BATCH);
+    assert_eq!((word(&batch, 4), word(&batch, 8)), (1920, 1080));
+
+    let subs = infinigpu_device::split_forwarded_batch(&batch).expect("batch must split");
+    assert_eq!(subs.len(), 2, "both segments are present");
+    assert_eq!(subs[0], &a[..], "segment 0 rides byte-for-byte");
+    assert_eq!(subs[1], &b[..], "segment 1 rides byte-for-byte (4-byte padding respected)");
+
+    // …and each decodes to the same thing it would have decoded to alone.
+    for (sub, solo) in subs.iter().zip([&a, &b]) {
+        let from_batch = decode_forwarded_cmdlist(sub, CAP).expect("batched segment decodes");
+        let from_solo = decode_forwarded_cmdlist(solo, CAP).expect("solo segment decodes");
+        assert_eq!(from_batch.vertex_spirv, from_solo.vertex_spirv);
+        assert_eq!(from_batch.fragment_spirv, from_solo.fragment_spirv);
+        assert_eq!(from_batch.topology, from_solo.topology);
+        assert_eq!(from_batch.vertex_entry, from_solo.vertex_entry);
+        assert_eq!(from_batch.fragment_entry, from_solo.fragment_entry);
+        let (gb, gs) = (
+            from_batch.geometry.expect("geometry"),
+            from_solo.geometry.expect("geometry"),
+        );
+        assert_eq!(gb.vertex_data, gs.vertex_data);
+        assert_eq!(gb.draws.len(), gs.draws.len());
+        assert_eq!(gb.draws[0].first, gs.draws[0].first);
+    }
+}
+
+/// Each sub-payload keeps its OWN op word — its load-op and its pass-residency position. Batching
+/// must not homogenize them: the first segment of a pass clears and is `first_in_pass`, the last one
+/// LOADs and is `last_in_pass`, and that is what tells the host to preload once and write back once.
+#[test]
+fn c_batch_preserves_each_segments_op_word() {
+    use infinigpu_abi::wire::{pass_flags, vk_op};
+    let word = |b: &[u8], at: usize| u32::from_le_bytes(b[at..at + 4].try_into().unwrap());
+
+    let mut first = seg_payload(1, 0);
+    let mut last = seg_payload(2, 0);
+    // Stamp them the way the ICD does: segment 0 clears and opens the pass; segment 1 LOADs and
+    // closes it. (Polarity is negative — a clear word means "first AND last".)
+    let stamp = |p: &mut Vec<u8>, op: u32, f: bool, l: bool| {
+        let w = pass_flags::pack(op, f, l);
+        p[..4].copy_from_slice(&w.to_le_bytes());
+    };
+    stamp(&mut first, vk_op::FORWARDED_CMDLIST, true, false);
+    stamp(&mut last, vk_op::FORWARDED_CMDLIST_LOAD, false, true);
+
+    let batch = guest::encode_forwarded_batch(800, 600, 0, &[first, last]);
+    let subs = infinigpu_device::split_forwarded_batch(&batch).expect("batch must split");
+
+    let w0 = word(subs[0], 0);
+    assert_eq!(pass_flags::op(w0), vk_op::FORWARDED_CMDLIST, "segment 0 clears");
+    assert!(pass_flags::first_in_pass(w0), "segment 0 opens the pass");
+    assert!(!pass_flags::last_in_pass(w0), "segment 0 does not close it");
+
+    let w1 = word(subs[1], 0);
+    assert_eq!(pass_flags::op(w1), vk_op::FORWARDED_CMDLIST_LOAD, "segment 1 LOADs");
+    assert!(!pass_flags::first_in_pass(w1), "segment 1 does not open the pass");
+    assert!(pass_flags::last_in_pass(w1), "segment 1 closes it ⇒ one write-back");
+}
+
+/// A batch of ONE is still a valid batch on the wire (the ICD ships it as a bare single-segment
+/// payload, but the host must not choke if it ever sees one).
+#[test]
+fn c_batch_of_one_splits() {
+    let a = seg_payload(3, 0);
+    let batch = guest::encode_forwarded_batch(64, 64, 0, &[a.clone()]);
+    let subs = infinigpu_device::split_forwarded_batch(&batch).expect("a one-segment batch splits");
+    assert_eq!(subs.len(), 1);
+    assert_eq!(subs[0], &a[..]);
+}
+
+/// Fail-closed on hostile/corrupt batch headers. Every rejection is all-or-nothing: returning a
+/// PARTIAL segment list would silently drop draws from a frame the guest believes is complete, which
+/// is the one failure mode this driver never accepts.
+#[test]
+fn batch_split_rejects_malformed_headers() {
+    use infinigpu_abi::wire::{ForwardedBatchTail, VulkanWorkload};
+    let hdr = std::mem::size_of::<VulkanWorkload>();
+    let tail_at = hdr;
+    let lens_at = hdr + std::mem::size_of::<ForwardedBatchTail>();
+    let data_off = guest::batch_data_offset();
+
+    let good = guest::encode_forwarded_batch(64, 64, 0, &[seg_payload(4, 0), seg_payload(5, 0)]);
+    assert!(infinigpu_device::split_forwarded_batch(&good).is_some(), "the fixture must be valid");
+
+    // Truncated before the tail.
+    assert!(infinigpu_device::split_forwarded_batch(&good[..hdr + 4]).is_none());
+
+    // seg_count = 0 (a batch carries at least one segment).
+    let mut z = good.clone();
+    z[tail_at..tail_at + 4].copy_from_slice(&0u32.to_le_bytes());
+    assert!(infinigpu_device::split_forwarded_batch(&z).is_none(), "seg_count 0 is malformed");
+
+    // seg_count past the host cap.
+    let mut big = good.clone();
+    big[tail_at..tail_at + 4]
+        .copy_from_slice(&((infinigpu_device::MAX_BATCH_SEGMENTS as u32) + 1).to_le_bytes());
+    assert!(infinigpu_device::split_forwarded_batch(&big).is_none(), "seg_count cap enforced");
+
+    // data_offset not 4-aligned.
+    let mut mis = good.clone();
+    mis[tail_at + 4..tail_at + 8].copy_from_slice(&((data_off as u32) + 1).to_le_bytes());
+    assert!(infinigpu_device::split_forwarded_batch(&mis).is_none(), "unaligned data_offset");
+
+    // data_offset overlapping the length array — a segment would be read out of the header.
+    let mut ov = good.clone();
+    ov[tail_at + 4..tail_at + 8].copy_from_slice(&(lens_at as u32).to_le_bytes());
+    assert!(infinigpu_device::split_forwarded_batch(&ov).is_none(), "data_offset must clear the lens");
+
+    // A length that runs off the end of the payload.
+    let mut over = good.clone();
+    let over_len = over.len() as u32;
+    over[lens_at..lens_at + 4].copy_from_slice(&over_len.to_le_bytes());
+    assert!(infinigpu_device::split_forwarded_batch(&over).is_none(), "overlong segment rejected");
+
+    // A length shorter than a VulkanWorkload — undecodable, so refuse at the boundary.
+    let mut tiny = good.clone();
+    tiny[lens_at..lens_at + 4].copy_from_slice(&4u32.to_le_bytes());
+    assert!(infinigpu_device::split_forwarded_batch(&tiny).is_none(), "sub-payload too short");
+
+    // A truncated body (the header promises more than the payload holds).
+    assert!(
+        infinigpu_device::split_forwarded_batch(&good[..good.len() - 8]).is_none(),
+        "truncated body rejected"
+    );
 }

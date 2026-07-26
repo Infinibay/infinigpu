@@ -9,6 +9,9 @@
  */
 
 #include "infinigpu_private.h"
+#include "infinigpu_kmd.h"   /* infinigpu_gem_close — the signalled-fence source BO */
+
+#include <unistd.h>
 
 #include "vk_alloc.h"
 #include "vk_log.h"
@@ -70,6 +73,9 @@ infinigpu_CreateDevice(VkPhysicalDevice physicalDevice,
    }
 
    device->physical_device = physical_device;
+   /* vk_zalloc2 zeroed the struct, but 0 is a legal fd — spell the "none" state out. */
+   device->signalled_fence_dmabuf_fd = -1;
+   mtx_init(&device->signalled_fence_mtx, mtx_plain);
    IGPU_TRACE("CreateDevice: vk_device_init OK");
 
    /* Direct-record command buffers (infinigpu_cmd_buffer.c). */
@@ -97,6 +103,12 @@ infinigpu_DestroyDevice(VkDevice _device,
 
    if (!device)
       return;
+
+   if (device->signalled_fence_dmabuf_fd >= 0)
+      close(device->signalled_fence_dmabuf_fd);
+   if (device->signalled_fence_bo)
+      infinigpu_gem_close(device->physical_device->drm_fd, device->signalled_fence_bo);
+   mtx_destroy(&device->signalled_fence_mtx);
 
    vk_queue_finish(&device->queue.vk);
    vk_device_finish(&device->vk);

@@ -78,7 +78,185 @@ pub const ABI_MAJOR: u16 = 0;
 /// contiguous-DMA forwarded-payload cap. NO struct size change (the flag reinterprets an existing field),
 /// so the layout asserts are unchanged; but the bit is NOT ignore-safe (an unaware host reads `data_len`
 /// as a pixel length → fail-closed over-read reject), so gate on `negotiated_minor >= 14` before sending.
-pub const ABI_MINOR: u16 = 14;
+/// v15–v18 landed without touching this constant (it stayed at 14 while the docs already spoke of 0.15+):
+/// v15 the clamp-to-border sampler + the full blend equation packed into `raster_flags`' reserved bits,
+/// v16 `TextureDescWire::format` + `VulkanWorkload::color_format` (20 B texdesc), v17 the per-draw scissor
+/// in `DrawCmdWire` (32→48 B) + `ForwardedCmdListTail::color_write_mask` (80→84 B), v18 pass residency in
+/// the op word's top two bits. All four are folded into the 19 below — this constant is the register the
+/// guest reads, and it now names the current wire again rather than a four-step-stale one.
+/// v19 grew `TextureDescWire` by `set` + `binding` (20→28 B) + `sampler_flags::DESC_IDENTITY`: a forwarded
+/// texture now carries the descriptor `(set, binding)` the GUEST bound it at, and the host routes it to the
+/// reflected sampler declared at that identity instead of to the i-th declared sampler. Position was never
+/// a bijection — zink leaves sets bound across draws, so the guest forwards textures the pipeline never
+/// samples, and ONE extra shifts every later texture onto the wrong sampler (item-6: the GNOME wallpaper
+/// quad sampled the 48×48 icon atlas, magnified over 1920×1080). `DESC_IDENTITY` clear ⇒ both words are
+/// ignored and the positional pairing is kept verbatim, because `set 0, binding 0` is a legal identity and
+/// a zero pair therefore cannot mean "absent". The texdesc SIZE changed, so a pre-v19 guest would be
+/// misparsed outright: gate on `negotiated_minor >= 19` before sending a textured command list.
+/// v20 grew `TextureDescWire` by `swizzle` (28→32 B) — the guest's `VkImageViewCreateInfo::components`
+/// packed one byte per channel (`wire::tex_swizzle`), which the host applies to the sampled image view.
+/// The ICD used to store only the view's image and throw the components away, so every GL swizzle was
+/// dropped: zink advertises `texture_swizzle` unconditionally and routes ALL of them through
+/// `components` — including its emulation of `GL_ALPHA`/`GL_LUMINANCE`/`GL_LUMINANCE_ALPHA` as an
+/// `R8`/`RG8` image plus a swizzle, and `zink_clamp_void_swizzle`'s `A = ONE` for an alpha-less texture
+/// (mutter's RGB background image). UNLIKE v19's `set`/`binding`, this field needs NO flag bit: each
+/// byte is a `VkComponentSwizzle` value verbatim and `VK_COMPONENT_SWIZZLE_IDENTITY` is `0`, so the
+/// all-zero word is exactly the unswizzled sample every pre-0.20 payload meant. The texdesc SIZE
+/// changed all the same, so gate on `negotiated_minor >= 20` before sending a textured command list.
+/// v20 ALSO grew `ForwardedCmdListTail` by the rect clear `clear_x/clear_y/clear_w/clear_h` (84→100 B):
+/// the load-op is all-or-nothing, so a clear covering less than the render area had no representation
+/// and the guest ICD's `vkCmdClearAttachments` either over-cleared the whole target or (once any draw
+/// had been recorded) dropped the clear entirely. zink issues that shape constantly — every clear
+/// inside an open render pass goes through `vkCmdClearAttachments`, and `zink_clear_texture_dynamic`
+/// clears a sub-box with `loadOp = LOAD`. `clear_w == 0` ⇒ no rect clear and the op word's load-op is
+/// the whole story, the same "zero width means the whole frame" convention `DrawCmdWire::sc_w` uses, so
+/// a zero-filled tail is pre-0.20 behaviour byte for byte. The tail SIZE changed, so the same
+/// `negotiated_minor >= 20` gate covers it.
+/// v21 closes four gaps mutter's Cogl conformance suite named, and grows `ForwardedCmdListTail` by
+/// `blend_flags` + `blend_constants[4]` (100→120 B):
+///   * **blend constants** (`blend-strings`). `raster_flags` has forwarded the full blend equation since
+///     0.15 with the `VkBlendFactor` values verbatim, which includes `CONSTANT_COLOR`/`CONSTANT_ALPHA` —
+///     but the guest ICD's `vkCmdSetBlendConstants` was an EMPTY STUB and the constants rode nowhere, so
+///     the host blended against an unset `(0,0,0,0)` and every `CONSTANT_*` factor collapsed to zero
+///     (`#000000` where `#404040` was expected). A textbook advertise-without-honour. UNLIKE 0.20's
+///     swizzle, the four floats need a marker bit (`blend_flags::CONSTANTS_SET`): `(0,0,0,0)` is a legal
+///     constant colour (GL's own `glBlendColor` default), so a zero quad cannot spell absence the way
+///     `VK_COMPONENT_SWIZZLE_IDENTITY == 0` could. Absent ⇒ `(0,0,0,0)`, the pre-0.21 render exactly.
+///     The host applies them as DYNAMIC state so the pipeline cache does not fork per constant colour.
+///   * **per-axis sampler wrap** (`wrap-modes`), no size change: `sampler_flags::WRAP_V` + `REPEAT_V` +
+///     `CLAMP_TO_BORDER_V`. The guest captured only `addressModeU` and one REPEAT bit covered both axes,
+///     so a `(REPEAT_s, CLAMP_TO_EDGE_t)` sampler wrongly repeated T. `WRAP_V` clear ⇒ V mirrors U (the
+///     pre-0.21 behaviour) — required, because `TextureDescWire` did NOT change size here, so an older
+///     texdesc is byte-compatible and is not caught by a struct-size gate, and "no V bits" is itself a
+///     legal mode (clamp-to-edge). W is not carried: every infinigpu image is `VK_IMAGE_TYPE_2D`, so
+///     `addressModeW` addresses a coordinate no sampler here has.
+///   * **16-bit UNORM textures** (`offscreen-texture-formats`), no size change: `tex_format` tags 16/17/18
+///     = `R16`/`RG16`/`RGBA16` UNORM at 2/4/8 B per pixel. With no 16-bit UNORM advertised, zink never
+///     exposed `GL_EXT_texture_norm16` and Cogl aborted in `cogl_driver_gles2_pixel_format_to_gl`
+///     ("code should not be reached") on `RGBA_16161616`.
+///   * **depth residency across submits** (`depth-test`), no size change: `depth_flags::LOAD`. ABI 0.18's
+///     residency keeps depth only WITHIN one guest render pass; Cogl puts every depth-state change in its
+///     own pass, so each one was "first" and cleared depth, making cross-draw depth comparison impossible.
+///     The bit is the depth half of the colour load-op and is set from the pass's
+///     `pDepthAttachment->loadOp` (and always for a pass's second and later segments). Absent ⇒ CLEAR,
+///     the pre-0.21 behaviour; a host honours it only while it genuinely still holds that target's depth
+///     image, else it falls back to the clear.
+/// The tail SIZE changed, so a pre-0.21 guest must not talk to a 0.21 device server at all — gate on
+/// `negotiated_minor >= 21`. That gate is what makes the three no-size-change items safe as well.
+/// v22 grows `DrawCmdWire` by the per-draw depth range `vp_min_depth`/`vp_max_depth` + a `draw_flags`
+/// marker word (48→60 B) — `glDepthRange` / `VkViewport::minDepth,maxDepth`, which was dropped at ALL
+/// THREE layers: the guest ICD's `vkCmdSetViewport` kept only `x/y/w/h`, the wire had no field, and every
+/// `vk::Viewport` the host built hardcoded `0.0..1.0`. The range remaps NDC z into the depth buffer
+/// (`z_window = minDepth + z_ndc * (maxDepth - minDepth)`), so dropping it silently changes which
+/// fragments win the depth test. Cogl's `depth-test` case isolates it by elimination — seven of its eight
+/// sub-cases pass, `(3,0)` already exercises `GREATER`, and the only variable left in the failing one is
+/// that its rectangles use `glDepthRange(0.5,1)` and `glDepthRange(0,0.5)`.
+/// It rides in `DrawCmdWire` rather than the tail for the same reason the 0.17 scissor does: viewport
+/// state is per-draw and is excluded from the guest's `infinigpu_state_differs`, so two draws in ONE
+/// submit may legitimately carry different ranges. `draw_flags::DEPTH_RANGE_SET` spells presence because
+/// `(0.0, 1.0)` is the legal default — the same argument as `blend_flags::CONSTANTS_SET`, and
+/// deliberately NOT hung off `vp_w == 0`, which already means "no viewport rect" and is an independent
+/// fact. `0` ⇒ absent ⇒ `(0.0, 1.0)`, so a zero-filled draw is pre-0.22 behaviour byte for byte.
+///
+/// **Two independent size gates now exist** and they are not redundant: `ForwardedCmdListTail` grew in
+/// 0.21 (100→120 B) and `DrawCmdWire` grows here (48→60 B). Either one alone makes a pre-0.22 payload
+/// misparse, and because the draw array is carved by `draw_count * size_of::<DrawCmdWire>()` BEFORE any
+/// trailing blob, a stride disagreement shifts every later section — SPIR-V included. Nothing about the
+/// gate changes in practice: `negotiated_minor >= 22` covers both, exactly as a single one would.
+/// v23 makes an INSTANCED DRAW expressible. Three growths, one feature:
+///   * `VertexAttrWire` gains `flags` (12→16 B) with one bit, `attr_flags::PER_INSTANCE`: this
+///     attribute is fetched from the per-INSTANCE stream (binding 1) instead of the per-vertex one.
+///   * `ForwardedCmdListTail` gains `instance_stride` + `instance_data_len` (120→128 B) — the second
+///     stream itself, carried between the vertex data and the index data.
+///   * `DrawCmdWire` gains `first_instance` (60→64 B) — `vkCmdDraw`'s `firstInstance`.
+///
+/// **What it fixes.** The ICD never read `VkVertexInputBindingDescription::inputRate` and never
+/// recorded `firstInstance`, so the submit-time gather packed a PER-INSTANCE binding one element per
+/// VERTEX and the host drew every instance from element 0. We were advertising instanced arrays
+/// (`VK_EXT_vertex_attribute_divisor`, and zink maps `glVertexAttribDivisor` straight onto a
+/// per-instance binding) while silently corrupting them — an advertise-without-honour. GTK4's GSK
+/// renderer is the extreme case: EVERY operation of a frame is `vkCmdDraw(6, n_ops, 0, op_index)`
+/// with the operation's geometry in per-instance attributes, so a whole window collapsed onto one
+/// operation's data.
+///
+/// **The flattening dead end** (recorded so nobody re-tries it): expanding `count × instance_count`
+/// real vertices and forwarding ONE non-instanced draw is primitive-safe for `TRIANGLE_LIST`, but GSK
+/// derives each quad corner from the vertex index itself (`offsets[GSK_VERTEX_INDEX]`, plus `/6u` and
+/// `%6u` in `border_get_position`). Vulkan gives every instance the SAME `gl_VertexIndex` range, and
+/// for a NON-INDEXED draw the vertex-fetch offset and `gl_VertexIndex` are the same number — so no
+/// arrangement of one packed buffer can separate them. It has to be a real instanced draw host-side.
+///
+/// **How absence is spelled, per field.** All three use the zero encoding, and all three are the
+/// 0.20-swizzle case rather than the 0.21/0.22 one — the zero IS the pre-0.23 no-op, not a legal value
+/// with a different meaning. `attr_flags == 0` ⇒ per-vertex, which is the only thing this wire could
+/// express before (one binding, implicitly `VK_VERTEX_INPUT_RATE_VERTEX`). `instance_stride == 0` ⇒ no
+/// instance stream, and zero is not a value a PRESENT stream can take because the stride is synthesized
+/// by the guest's packer (≥ 4 whenever one per-instance attribute exists) — the same convention
+/// `vertex_stride == 0` already carries. `first_instance == 0` is precisely the literal zero the host
+/// record path passed to `cmd_draw` before the field existed, so absence and an explicit zero describe
+/// the same draw and there is nothing for a marker to disambiguate.
+///
+/// All three structs changed size, so a pre-0.23 payload cannot be misparsed as a 0.23 one — gate on
+/// `negotiated_minor >= 23`.
+/// v24 adds **SEGMENT BATCHING**: one new op ([`crate::wire::vk_op::FORWARDED_CMDLIST_BATCH`]) and one
+/// new struct ([`crate::wire::ForwardedBatchTail`], 16 B). NO existing struct changed size, and no
+/// existing field changed meaning.
+///
+/// **What it fixes.** The guest ICD cuts one render pass into a SEGMENT per state change, and ABI 0.18
+/// made the host keep that pass's target resident across them — so a mid-pass segment already pays no
+/// guest-RAM read and no write-back. What 0.18 could not remove is that each segment is still its OWN
+/// ioctl: its own `dma_alloc_coherent` + `copy_from_user` in the KMD, its own trapped doorbell with the
+/// vCPU parked, its own `vkQueueSubmit` and its own blocking fence wait. Measured live on the GNOME
+/// session that multiplier is **8.7 segments per render pass**, and the per-segment FIXED cost it
+/// multiplies is ~0.9 ms of guest/KMD ioctl overhead plus ~0.7 ms of host submit+fence — i.e. roughly
+/// half of a 1080p segment's whole cost is paid because the segment is a separate submit, not because
+/// of anything it draws. v24 carries N segments in ONE payload: one ioctl, one command buffer, one
+/// fence.
+///
+/// **The sub-payloads are unchanged 0.23 payloads.** A batch is a header plus N complete
+/// `FORWARDED_CMDLIST`/`FORWARDED_CMDLIST_LOAD` payloads laid end to end at 4-aligned offsets, each
+/// with its own [`crate::wire::VulkanWorkload`] (hence its own load-op and [`crate::wire::pass_flags`])
+/// and its own [`crate::wire::ForwardedCmdListTail`]. The host decodes each with the UNMODIFIED
+/// single-segment decoder, so no segment can be interpreted differently for having ridden in a batch —
+/// which is the property that makes the change reviewable and the fallback (send them one at a time)
+/// exact rather than approximate.
+///
+/// **Absence is spelled by not sending the op**, so no field needs a marker: a guest that never emits
+/// `FORWARDED_CMDLIST_BATCH` puts exactly the 0.23 bytes on the wire. Because the op is NEW rather
+/// than a widened struct, an older host does not misparse a batch — it sees an unknown op, drops it
+/// and still retires the fence. That is fail-closed but it is still a dropped frame, so a guest MUST
+/// gate on `negotiated_minor >= 24` before sending one.
+/// v25 is the **DESKTOP GL 3.1** ABI: it carries the three capabilities that, together, were the only
+/// things pinning desktop OpenGL at 2.1 on this stack. It widens
+/// [`crate::wire::ForwardedCmdListTail`] by one word (128 → 132 B, `raster_samples` appended) and adds
+/// six [`crate::wire::tex_format`] tags (19-24). No existing field changed meaning, and a zero-filled
+/// new word is byte-for-byte the 0.24 behaviour.
+///
+/// **Why these three and no others.** Mesa's desktop version ladder is a conjunction
+/// (`src/mesa/main/version.c:269-299`, the 26.0.3 tree the guest actually runs), and against it the
+/// live driver was failing exactly three conjuncts:
+///   1. `consts->MaxSamples >= 4` (`version.c:272`) — we reported `framebufferColorSampleCounts` as
+///      1x. This is the transitive one: since `ver_3_1 = (ver_3_0 && ...)` it gated EVERY version
+///      above 2.1, and since Mesa refuses a core profile below 3.1 (`version.c:472`) it also meant no
+///      core context could exist at all. `raster_samples` is its wire channel.
+///   2. `extensions->ARB_texture_compression_rgtc` (`version.c:281`) — tags 21-24 (BC4/BC5).
+///   3. `extensions->EXT_texture_integer` (`version.c:287`) — tags 19/20 (RGBA32_UINT/SINT), which
+///      st probes as RENDER TARGETS as well as textures.
+///
+/// **3.1 came free with 3.0, and that is a 26.0.3-specific fact worth writing down.** Mesa 25.x lists
+/// `ARB_texture_buffer_object` as a `ver_3_1` conjunct; 26.0.3 dropped it. Every other `ver_3_1`
+/// requirement (`ARB_draw_instanced`, `ARB_uniform_buffer_object`, `EXT_texture_snorm`,
+/// `NV_primitive_restart`, `NV_texture_rectangle`, vertex `MaxTextureImageUnits >= 16`, GLSL >= 140)
+/// was already satisfied, so clearing the three `ver_3_0` blockers lands 3.0 AND 3.1 together. Reading
+/// the 25.x tree instead would have costed a whole extra work item for nothing.
+///
+/// **Where it stops, and why.** 3.2 additionally needs `EXT_vertex_array_bgra` (`version.c:309`, a
+/// B8G8R8A8_UNORM VERTEX-buffer format) and 3.3 needs `ARB_blend_func_extended` (`dualSrcBlend`),
+/// `ARB_texture_rgb10_a2ui`, `ARB_vertex_type_2_10_10_10_rev` (eight packed vertex formats) and
+/// `ARB_timer_query` — the last of which needs real host timestamp query pools, since
+/// `timestampValidBits` is deliberately 0 here. Those are separate, honest pieces of work; none is
+/// faked to reach a bigger number.
+pub const ABI_MINOR: u16 = 25;
 
 /// Packed `ABI_VERSION` register value (`major << 16 | minor`).
 pub const fn abi_version() -> u32 {

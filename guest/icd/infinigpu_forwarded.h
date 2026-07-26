@@ -23,6 +23,11 @@
  * later segments of a render pass (a pass's clear belongs to its first segment only, and the rest must
  * draw ON TOP of what those drew), and any pass the app opened with LOAD_OP_LOAD. */
 #define INFINIGPU_VK_OP_FORWARDED_CMDLIST_LOAD 4u
+/* Mirror of infinigpu_abi::wire::vk_op::FORWARDED_CMDLIST_BATCH (ABI 0.24 — SEGMENT BATCHING). One
+ * payload carrying N complete CMDLIST/CMDLIST_LOAD sub-payloads, which the host records into ONE
+ * command buffer and waits ONE fence for. See infinigpu_encode_batch_header below for the layout and
+ * infinigpu_abi::wire::vk_op::FORWARDED_CMDLIST_BATCH for why it exists. */
+#define INFINIGPU_VK_OP_FORWARDED_CMDLIST_BATCH 5u
 
 /* Mirror of infinigpu_abi::wire::pass_flags (ABI 0.18 — PASS RESIDENCY). Two flag bits in the TOP of
  * the same op word the load-op above lives in; the op enum is a dense 0–4 range so they can't collide.
@@ -60,6 +65,20 @@
  * bitfield: TEST | WRITE | (depth_compare << COMPARE_SHIFT)). 0 = no depth buffer. */
 #define INFINIGPU_DEPTH_TEST 0x1u
 #define INFINIGPU_DEPTH_WRITE 0x2u
+/* DEPTH RESIDENCY (ABI 0.21): LOAD the depth attachment the host already holds for this render target
+ * instead of clearing it to the far plane — the depth half of the colour load-op
+ * (INFINIGPU_VK_OP_FORWARDED_CMDLIST_LOAD). Set from the guest render pass's pDepthAttachment->loadOp,
+ * and always for the second and later SEGMENTS of one pass (a pass's depth clear belongs to its first
+ * segment, exactly like its colour clear).
+ *
+ * ABI 0.18's pass residency only keeps depth WITHIN one guest render pass. Cogl puts every depth-state
+ * change in its own render pass, so a depth-tested draw and the draw it must occlude land in two
+ * different passes — each of them "first", each clearing depth — and no cross-draw depth comparison
+ * could ever happen. This bit is what lets depth outlive a pass boundary.
+ *
+ * Clear ⇒ CLEAR, which is what every payload before this bit did, so it is ignore-safe. Bit 2 (bits 0–1
+ * are TEST/WRITE, 4–6 the compare sub-field). Keep in sync with the Rust `depth_flags::LOAD`. */
+#define INFINIGPU_DEPTH_LOAD 0x4u
 #define INFINIGPU_DEPTH_COMPARE_SHIFT 4u
 /* Mirror of infinigpu_abi::wire::depth_compare. */
 #define INFINIGPU_DEPTH_CMP_NEVER 0u
@@ -101,9 +120,68 @@
  * stretched over the compositor's full-screen quad painted the whole desktop WHITE (item-6). */
 #define INFINIGPU_TEX_FORMAT_B8G8R8A8_UNORM 14u
 #define INFINIGPU_TEX_FORMAT_B8G8R8A8_SRGB 15u
+/* 16-bit-per-channel UNORM (ABI 0.21) — the three formats GL_EXT_texture_norm16 is made of, at 2/4/8
+ * bytes per pixel. Advertising none of them meant zink never exposed the extension, so Cogl fell through
+ * cogl_driver_gles2_pixel_format_to_gl's switch into g_assert_not_reached() ("code should not be
+ * reached") on COGL_PIXEL_FORMAT_RGBA_16161616 and aborted its offscreen-texture-formats case.
+ * The byte sizes are the thing to get right (a mis-sized copy is the classic failure here): they are
+ * NOT the same as the same-width float tags 3/4/5 by coincidence — R16 is 2 B like R16F, RG16 is 4 B
+ * like RG16F, RGBA16 is 8 B like RGBA16F. Keep in sync with `tex_format::bytes_per_pixel`. */
+#define INFINIGPU_TEX_FORMAT_R16_UNORM 16u
+#define INFINIGPU_TEX_FORMAT_R16G16_UNORM 17u
+#define INFINIGPU_TEX_FORMAT_R16G16B16A16_UNORM 18u
+/* ABI 0.25 — the two families behind DESKTOP GL 3.0/3.1. Both are conjuncts of Mesa's ver_3_0 gate
+ * (src/mesa/main/version.c:287 EXT_texture_integer, :281 ARB_texture_compression_rgtc), and because
+ * ver_3_1 = (ver_3_0 && …) they gated every desktop version above 2.1.
+ *
+ * 19/20: pure-integer RGBA32, 16 B/px. st probes these as RENDER TARGETS as well as textures
+ * (st_extensions.c:787 is in `rendertarget_mapping`), which is why the ICD reports COLOR_ATTACHMENT for
+ * them — and why the host must clear them through the uint32/int32 arm of VkClearColorValue and keep
+ * blending off. */
+#define INFINIGPU_TEX_FORMAT_R32G32B32A32_UINT 19u
+#define INFINIGPU_TEX_FORMAT_R32G32B32A32_SINT 20u
+/* 21-24: the RGTC/BC4/BC5 family — SAMPLED ONLY (st_extensions.c:843 is in `texture_mapping`, probed
+ * with PIPE_BIND_SAMPLER_VIEW alone). These are the FIRST wire formats with no bytes-per-PIXEL: an
+ * image is ceil(w/4)*ceil(h/4) blocks of 8 B (BC4) or 16 B (BC5). Every size for them must come from
+ * infinigpu_tex_format_image_bytes(); vk_format_get_blocksize() returns the BLOCK size, not a pixel
+ * size, so the usual `w * h * blocksize` gather arithmetic is 16x wrong for these. */
+#define INFINIGPU_TEX_FORMAT_BC4_UNORM 21u
+#define INFINIGPU_TEX_FORMAT_BC4_SNORM 22u
+#define INFINIGPU_TEX_FORMAT_BC5_UNORM 23u
+#define INFINIGPU_TEX_FORMAT_BC5_SNORM 24u
 /* Sentinel returned by infinigpu_vkformat_to_tex_format() for a format the wire can't represent yet
  * (⇒ forward a placeholder rather than mis-tagging). Never sent on the wire. */
 #define INFINIGPU_TEX_FORMAT_UNSUPPORTED 0xffffffffu
+
+/* Mirror of infinigpu_abi::wire::tex_swizzle (ABI 0.20 — TextureDescWire.swizzle). The sampled view's
+ * VkImageViewCreateInfo::components, packed one byte per channel: r | g<<8 | b<<16 | a<<24. Each byte
+ * is a VkComponentSwizzle value DIRECTLY (the same way the CULL field mirrors VkCullModeFlagBits), and
+ * VK_COMPONENT_SWIZZLE_IDENTITY is 0 — which is what lets the whole word `0` mean "no swizzle" with NO
+ * flag bit to announce it, unlike DESC_IDENTITY's (set, binding) where 0 is a legal value. A
+ * zero-filled texdesc therefore samples unswizzled, exactly as every pre-0.20 payload did.
+ *
+ * Not carrying this dropped every GL swizzle: zink sets caps->texture_swizzle unconditionally and
+ * routes them all through `components`, including the GL_ALPHA / GL_LUMINANCE / GL_LUMINANCE_ALPHA
+ * emulation (an R8/RG8 image + a swizzle) and zink_clamp_void_swizzle's A = ONE for an alpha-less
+ * texture — mutter's RGB background image. Keep in sync with the Rust `tex_swizzle` module and the
+ * host's map_tex_swizzle. */
+#define INFINIGPU_TEX_SWIZZLE_IDENTITY 0u
+#define INFINIGPU_TEX_SWIZZLE_ZERO 1u
+#define INFINIGPU_TEX_SWIZZLE_ONE 2u
+#define INFINIGPU_TEX_SWIZZLE_R 3u
+#define INFINIGPU_TEX_SWIZZLE_G 4u
+#define INFINIGPU_TEX_SWIZZLE_B 5u
+#define INFINIGPU_TEX_SWIZZLE_A 6u
+#define INFINIGPU_TEX_SWIZZLE_R_SHIFT 0u
+#define INFINIGPU_TEX_SWIZZLE_G_SHIFT 8u
+#define INFINIGPU_TEX_SWIZZLE_B_SHIFT 16u
+#define INFINIGPU_TEX_SWIZZLE_A_SHIFT 24u
+#define INFINIGPU_TEX_SWIZZLE_CHANNEL_MASK 0xffu
+#define INFINIGPU_TEX_SWIZZLE_PACK(r, g, b, a)                                    \
+    ((((uint32_t)(r) & INFINIGPU_TEX_SWIZZLE_CHANNEL_MASK) << INFINIGPU_TEX_SWIZZLE_R_SHIFT) | \
+     (((uint32_t)(g) & INFINIGPU_TEX_SWIZZLE_CHANNEL_MASK) << INFINIGPU_TEX_SWIZZLE_G_SHIFT) | \
+     (((uint32_t)(b) & INFINIGPU_TEX_SWIZZLE_CHANNEL_MASK) << INFINIGPU_TEX_SWIZZLE_B_SHIFT) | \
+     (((uint32_t)(a) & INFINIGPU_TEX_SWIZZLE_CHANNEL_MASK) << INFINIGPU_TEX_SWIZZLE_A_SHIFT))
 
 /* Mirror of infinigpu_abi::wire::sampler_flags (Phase-2c — TextureDescWire.sampler_flags). */
 #define INFINIGPU_SAMPLER_LINEAR 0x1u
@@ -122,6 +200,33 @@
  * pages. This texture contributes 0 bytes to the trailing texpix region. Bit 5. Keep in sync with the
  * Rust `sampler_flags::PIXELS_BY_RESID`. */
 #define INFINIGPU_SAMPLER_PIXELS_BY_RESID 0x20u
+/* Bind by IDENTITY (ABI 0.19): TextureDescWire.set/.binding carry the (set, binding) THIS guest bound
+ * the texture at, and the host routes it to the reflected sampler declared at that exact identity.
+ * Clear ⇒ both words are ignored and the host keeps the pre-0.19 positional pairing (texture i → the
+ * i-th declared sampler), which is the only ignore-safe reading since set 0 / binding 0 is itself a
+ * legal identity. Positional was never a bijection: zink leaves sets bound across draws, so we forward
+ * textures the pipeline never samples and ONE extra shifts every later texture onto the wrong sampler —
+ * the item-6 desktop background sampling the 48x48 icon atlas magnified over 1920x1080. Bit 6. Keep in
+ * sync with the Rust `sampler_flags::DESC_IDENTITY`. */
+#define INFINIGPU_SAMPLER_DESC_IDENTITY 0x40u
+/* PER-AXIS WRAP (ABI 0.21). INFINIGPU_SAMPLER_REPEAT / _CLAMP_TO_BORDER describe the U (s) axis; with
+ * WRAP_V set, REPEAT_V / CLAMP_TO_BORDER_V describe V (t) independently. WRAP_V CLEAR ⇒ V MIRRORS U,
+ * which is exactly what the wire meant before: the ICD captured only addressModeU and the host applied
+ * that one mode to u, v and w.
+ *
+ * The marker bit is load-bearing, unlike ABI 0.20's swizzle. TextureDescWire did NOT change size in
+ * 0.21, so an older texdesc is byte-compatible and no struct-size gate catches it — and "no V bits" is
+ * itself a legal mode (clamp-to-edge), so a bare pair could not tell "V clamps" apart from "this
+ * encoder never heard of per-axis wrap". Reading a pre-0.21 REPEAT-only texdesc as (repeat_s, clamp_t)
+ * would silently change every wrapped texture.
+ *
+ * What it fixes: Cogl's wrap-modes conformance case builds (GL_REPEAT, GL_CLAMP_TO_EDGE) samplers and
+ * their mirror; with one shared bit the T axis wrongly repeated. W is deliberately NOT carried: every
+ * infinigpu image is VK_IMAGE_TYPE_2D and every sampled view VK_IMAGE_VIEW_TYPE_2D, so no sampler here
+ * evaluates an R coordinate. Bits 7–9. Keep in sync with the Rust `sampler_flags`. */
+#define INFINIGPU_SAMPLER_WRAP_V 0x80u
+#define INFINIGPU_SAMPLER_REPEAT_V 0x100u
+#define INFINIGPU_SAMPLER_CLAMP_TO_BORDER_V 0x200u
 
 /* Mirror of infinigpu_abi::wire::raster_flags (Phase-2d-A5 — the ForwardedCmdListTail.raster_flags
  * bitfield: (cull << CULL_SHIFT) | FRONT_FACE_CW? | BLEND?). 0 = cull NONE / front-face CCW / blend
@@ -175,6 +280,50 @@
 #define INFINIGPU_COLOR_WRITE_RGBA 0xfu
 #define INFINIGPU_COLOR_WRITE_SET 0x10u
 
+/* Mirror of infinigpu_abi::wire::blend_flags (ABI 0.21 — ForwardedCmdListTail.blend_flags), the
+ * companion word that says whether the four trailing blend_constants floats are authoritative.
+ *
+ * WHY THE FLAG EXISTS, when ABI 0.20's swizzle needed none: VK_COMPONENT_SWIZZLE_IDENTITY is literally
+ * 0, so an all-zero swizzle word IS the no-op and nothing meaningful had to be told apart from absent.
+ * Blend constants are the opposite — (0,0,0,0) is a perfectly legal constant colour (it is GL's own
+ * glBlendColor default, and CONSTANT_COLOR x 0 is a real equation), so a zero quad cannot spell
+ * absence. It happens to coincide with what the host rendered before only because
+ * VkPipelineColorBlendStateCreateInfo::blendConstants defaults to zero, and pinning the wire's meaning
+ * to that coincidence would break the day the host's fallback changed. Same spelling, same reason, as
+ * INFINIGPU_COLOR_WRITE_SET. Clear ⇒ the host uses (0,0,0,0), i.e. the pre-0.21 render exactly.
+ *
+ * What it fixes: raster_flags has forwarded the FULL blend equation since ABI 0.15 with the
+ * VkBlendFactor values verbatim — INCLUDING VK_BLEND_FACTOR_CONSTANT_COLOR/CONSTANT_ALPHA — while
+ * vkCmdSetBlendConstants was an EMPTY STUB here and the constants rode nowhere. Cogl's blend-strings
+ * case forwards raster_flags 0x401400ac (srcColor CONSTANT_COLOR, dstColor ZERO) and got #000000 where
+ * #404040 was expected: a textbook advertise-without-honour. */
+#define INFINIGPU_BLEND_CONSTANTS_SET 0x1u
+
+/* Mirror of infinigpu_abi::wire::draw_flags (ABI 0.22 — DrawCmdWire.draw_flags): which of the
+ * per-draw state carried alongside it is authoritative. One bit today, 31 free.
+ *
+ * DEPTH_RANGE_SET says DrawCmdWire.vp_min_depth/vp_max_depth (glDepthRange / VkViewport::minDepth,
+ * maxDepth) are meaningful. It is a MARKER, not a sentinel, for the same reason
+ * INFINIGPU_BLEND_CONSTANTS_SET is one: (0.0, 1.0) is the LEGAL default depth range, so absence cannot
+ * be inferred from the value. It is also deliberately NOT hung off `vp_w == 0` — that already means
+ * "no viewport rect, use the full render target", an independent fact, and a full-frame draw with a
+ * custom depth range is well-formed. Clear ⇒ the host uses (0.0, 1.0), which is what every
+ * vk::Viewport it built hardcoded before this field existed. */
+#define INFINIGPU_DRAW_DEPTH_RANGE_SET 0x1u
+
+/* Mirror of infinigpu_abi::wire::attr_flags (ABI 0.23 — VertexAttrWire.flags): which vertex-input
+ * STREAM the attribute is fetched from. One bit today, 31 free.
+ *
+ * PER_INSTANCE says the attribute comes from the per-INSTANCE stream (binding 1, stride
+ * ForwardedCmdListTail.instance_stride) at VK_VERTEX_INPUT_RATE_INSTANCE — one element per instance,
+ * indexed by firstInstance + instance — instead of the per-vertex stream (binding 0).
+ *
+ * Unlike DEPTH_RANGE_SET/BLEND_CONSTANTS_SET this is NOT a "the value beside me is meaningful" marker:
+ * it is the value. Clear ⇒ per-vertex, which is the only thing this wire could express before 0.23
+ * (one binding, implicitly VK_VERTEX_INPUT_RATE_VERTEX), so a zero-filled attr decodes to exactly what
+ * every pre-0.23 payload meant — the same reasoning that let the 0.20 swizzle skip a marker bit. */
+#define INFINIGPU_ATTR_PER_INSTANCE 0x1u
+
 /* Extended-dynamic-state (EDS1, core Vulkan 1.3) bits — an ICD-internal concept (NOT on the wire):
  * shared by infinigpu_pipeline::dynamic_mask (which states the pipeline declared dynamic) and
  * infinigpu_cmd_buffer::dyn_set_mask (which the app actually set via vkCmdSet*). The submit resolver
@@ -186,6 +335,12 @@
 #define INFINIGPU_DYN_DEPTH_WRITE (1u << 3)
 #define INFINIGPU_DYN_DEPTH_COMPARE (1u << 4)
 #define INFINIGPU_DYN_TOPOLOGY (1u << 5)
+/* ABI 0.21: VK_DYNAMIC_STATE_BLEND_CONSTANTS. Resolved in infinigpu_sync.c rather than in
+ * infinigpu_resolve_forwarded_state — that resolver is a pure u32-in/u32-out function pinned by the
+ * off-VM conformance crate, and four floats do not belong in its signature. The select itself is a
+ * one-liner (dynamic value if the pipeline declared it dynamic AND the app set it, else the
+ * pipeline's static blendConstants). */
+#define INFINIGPU_DYN_BLEND_CONSTANTS (1u << 6)
 
 /* Wire structs whose bytes this encoder copies (defined in the generated infinigpu_abi.h). Only
  * pointers appear in the prototype, so a forward declaration keeps this header light. */
@@ -233,7 +388,9 @@ size_t infinigpu_encode_forwarded(uint8_t *out, size_t cap,
  * `raster_flags` (Phase-2d-A5) is the static
  * fixed-function state bitfield (cull/front-face/blend); 0 ⇒ the pre-0.12 default (cull NONE / CCW /
  * blend off). `color_write_mask` (ABI 0.17) is the INFINIGPU_COLOR_WRITE_* bitfield; 0 ⇒ RGBA (write
- * every channel), the pre-0.17 default. Returns the total byte length, or 0 if it would not fit `cap`
+ * every channel), the pre-0.17 default. `blend_constants` (ABI 0.21) is the app's glBlendColor as four
+ * floats; NULL ⇒ leave blend_flags/blend_constants zero, i.e. the field is ABSENT and the host uses
+ * (0,0,0,0) — the pre-0.21 wire byte for byte. Returns the total byte length, or 0 if it would not fit `cap`
  * (or the geometry is degenerate). The caller wraps the result in a SUBMIT_CMD (encoding
  * VULKAN_VENUSLIKE), the same as the bufferless encoder.
  */
@@ -295,6 +452,11 @@ size_t infinigpu_encode_forwarded_cmdlist(
     uint32_t vertex_stride,
     const struct VertexAttrWire *attrs, uint32_t attr_count,
     const uint8_t *vertex_data, uint32_t vertex_data_len,
+    /* ABI 0.23 PER-INSTANCE STREAM (binding 1). `instance_stride == 0` with a NULL/zero-length blob ⇒
+     * no instance stream at all, which is the pre-0.23 payload byte for byte. Exactly one of the two
+     * being zero is rejected, mirroring the vertex_stride/vertex_data_len rule. */
+    uint32_t instance_stride,
+    const uint8_t *instance_data, uint32_t instance_data_len,
     const uint8_t *index_data, uint32_t index_data_len, uint32_t index_type,
     uint32_t topology, uint32_t depth_flags,
     const uint8_t *push_const, uint32_t push_const_len,
@@ -303,7 +465,47 @@ size_t infinigpu_encode_forwarded_cmdlist(
     const struct DrawCmdWire *draws, uint32_t draw_count,
     const struct TextureDescWire *texs, uint32_t tex_count, uint32_t tex_binding,
     const uint8_t *texpix, uint32_t texpix_len, uint32_t raster_flags,
-    uint32_t color_write_mask);
+    uint32_t color_write_mask, const int32_t clear_rect[4],
+    const float blend_constants[4],
+    /* ABI 0.25 MULTISAMPLE. Plain sample count: 0/1 ⇒ single-sample (the pre-0.25 payload byte for
+     * byte), otherwise 2 or 4. See ForwardedCmdListTail::raster_samples for what the host does with it. */
+    uint32_t raster_samples);
+
+/* ---- ABI 0.24 SEGMENT BATCHING -------------------------------------------------------------- */
+
+/* Largest number of segments one batch payload may carry. The length array is reserved for this many
+ * up front (the encoder does not know the final count until it has finished appending), so it costs
+ * 4 B each in every batch — 256 B, negligible next to a ~400 KiB payload. It also bounds the host's
+ * per-batch bookkeeping (one descriptor pool + one geometry binding kept alive per segment until the
+ * single fence). Measured live: a GNOME render pass averages ~8.7 segments, so 64 is headroom, not a
+ * limit that bites in practice — and a pass with more simply ships as several batches. */
+#define INFINIGPU_MAX_BATCH_SEGMENTS 64u
+
+/* Byte offset of sub-payload 0 in a batch: the outer VulkanWorkload (40) + ForwardedBatchTail (16) +
+ * the reserved length array. Everything before it is 4-aligned by construction, so this is too. */
+#define INFINIGPU_BATCH_DATA_OFFSET \
+    (sizeof(struct VulkanWorkload) + sizeof(struct ForwardedBatchTail) + \
+     INFINIGPU_MAX_BATCH_SEGMENTS * 4u)
+
+/* Round `n` up to the next multiple of 4 — sub-payloads must start 4-aligned so the host's zerocopy
+ * struct reads of each one's VulkanWorkload/tail are aligned. A cmdlist payload's length is NOT a
+ * multiple of 4 in general (the two entry-point names are NUL-terminated strings of any length), so
+ * this padding is load-bearing, not cosmetic. */
+#define INFINIGPU_BATCH_ALIGN(n) (((n) + 3u) & ~(size_t)3u)
+
+/* Write the batch header for `seg_count` sub-payloads whose byte lengths are `seg_lens[]`, into the
+ * first INFINIGPU_BATCH_DATA_OFFSET bytes of `out`. The caller has already encoded each sub-payload
+ * with infinigpu_encode_forwarded_cmdlist at offset INFINIGPU_BATCH_DATA_OFFSET + Σ aligned lengths.
+ *
+ * The outer VulkanWorkload is what the guest KMD patches (it sees one ioctl and one target BO), so it
+ * carries the authoritative width/height/scanout_addr; the sub-payloads keep their own op word (their
+ * own load-op + pass-residency bits) and their own `bg`. Returns 0 if the header does not fit or the
+ * count is out of range — the caller must then fall back to forwarding the segments one at a time,
+ * which is byte-for-byte the ABI 0.23 wire. */
+size_t infinigpu_encode_batch_header(uint8_t *out, size_t cap,
+                                     uint32_t width, uint32_t height,
+                                     uint32_t color_format,
+                                     const uint32_t *seg_lens, uint32_t seg_count);
 
 /*
  * Resolve the forwarded raster_flags / depth_flags / topology from the bound pipeline's STATIC capture

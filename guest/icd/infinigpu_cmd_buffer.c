@@ -25,6 +25,12 @@ infinigpu_cmd_reset_state(struct infinigpu_cmd_buffer *cmd)
    cmd->bound_pipeline = NULL;
    cmd->color_att = NULL;
    cmd->has_clear = false;
+   memset(&cmd->clear_rect, 0, sizeof(cmd->clear_rect));   /* zero extent ⇒ the whole render area */
+   /* DEPTH RESIDENCY (ABI 0.21): no pass is open, so nothing wants depth preserved. False ⇒ the wire's
+    * depth_flags::LOAD stays clear ⇒ the host clears depth, which is the pre-0.21 behaviour and the
+    * fail-safe default for every path that never opens a render pass. */
+   cmd->depth_load = false;
+   memset(cmd->dyn_blend_constants, 0, sizeof(cmd->dyn_blend_constants));
    cmd->draw_vertex_count = 0;
    cmd->draw_count = 0;
    cmd->vbuf = NULL;
@@ -36,6 +42,8 @@ infinigpu_cmd_reset_state(struct infinigpu_cmd_buffer *cmd)
    cmd->ibuf_offset = 0;
    cmd->index_type = INFINIGPU_INDEX_TYPE_U16;
    cmd->has_dyn_viewport = false;
+   cmd->dyn_depth_range[0] = 0.0f;
+   cmd->dyn_depth_range[1] = 1.0f;   /* the Vulkan/GL default, used until a viewport is set */
    cmd->has_dyn_scissor = false;
    cmd->dyn_set_mask = 0; /* EDS1 dynamic-state values are per-recording; drop them on reset */
    cmd->push_const_len = 0;
@@ -44,6 +52,7 @@ infinigpu_cmd_reset_state(struct infinigpu_cmd_buffer *cmd)
    cmd->upload_count = 0;
    cmd->copy_count = 0;
    cmd->image_copy_count = 0;
+   cmd->op_count = 0;
    cmd->pass_count = 0;
    cmd->cur_pass_draw_start = 0;
    cmd->seg_open = false;
@@ -56,6 +65,24 @@ infinigpu_cmd_reset_state(struct infinigpu_cmd_buffer *cmd)
    cmd->last_in_pass = true;
 }
 
+/* Append one deferred operation to the RECORD-ORDER list submit replays (see `struct infinigpu_op`).
+ * Called immediately after — and only after — the operation itself was appended to its own array, so
+ * `index` always names a live entry. INFINIGPU_MAX_OPS is the sum of the four array caps, so the
+ * overflow branch is unreachable by construction; it is kept because it costs one compare and keeps
+ * this fail-closed the same way every other cap in this file is (flag the recording, let
+ * vkEndCommandBuffer return the error) rather than silently dropping an operation. */
+static void
+infinigpu_record_op(struct infinigpu_cmd_buffer *cmd, enum infinigpu_op_kind kind, uint32_t index)
+{
+   if (cmd->op_count >= INFINIGPU_MAX_OPS) {
+      vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
+      return;
+   }
+   struct infinigpu_op *op = &cmd->ops[cmd->op_count++];
+   op->index = index;
+   op->kind = (uint8_t)kind;
+}
+
 /* The viewport in effect for a draw: the last CmdSetViewport, else all-zero so the host falls back
  * to the full render target (its `viewport[2] == 0` convention). */
 static void
@@ -66,6 +93,21 @@ infinigpu_current_viewport(const struct infinigpu_cmd_buffer *cmd, float out[4])
    } else {
       out[0] = out[1] = out[2] = out[3] = 0.0f;
    }
+}
+
+/* The depth range in effect for a draw (ABI 0.22) — the last CmdSetViewport's minDepth/maxDepth.
+ * Returns false when no viewport has been set, and the wire field is then left ABSENT so the host
+ * applies (0.0, 1.0). Kept SEPARATE from the rect above on purpose: `viewport[2] == 0` means "no rect,
+ * use the full render target", which is an independent fact from whether a depth range is known, and a
+ * full-frame draw with a custom range is well-formed. */
+static bool
+infinigpu_current_depth_range(const struct infinigpu_cmd_buffer *cmd, float out[2])
+{
+   if (!cmd->has_dyn_viewport)
+      return false;
+   out[0] = cmd->dyn_depth_range[0];
+   out[1] = cmd->dyn_depth_range[1];
+   return true;
 }
 
 /* The scissor in effect for a draw: the last CmdSetScissor, else all-zero so the host falls back to
@@ -165,6 +207,9 @@ infinigpu_CmdBeginRendering(VkCommandBuffer commandBuffer,
    cmd->render_area = pRenderingInfo->renderArea;
    cmd->color_att = NULL;
    cmd->has_clear = false;
+   /* A loadOp clear covers the WHOLE render area; the zero rect spells exactly that (ABI 0.20), so a
+    * pass that never calls vkCmdClearAttachments forwards a zero-filled clear_* and is unchanged. */
+   memset(&cmd->clear_rect, 0, sizeof(cmd->clear_rect));
    /* This pass's draws begin at the current tail of the shared draw list. */
    cmd->cur_pass_draw_start = cmd->draw_count;
    /* PASS RESIDENCY: this pass's segments begin at the current tail of passes[], and none has been
@@ -172,10 +217,58 @@ infinigpu_CmdBeginRendering(VkCommandBuffer commandBuffer,
    cmd->pass_seg_first = cmd->pass_count;
    cmd->pass_first_pending = true;
 
+   /* DEPTH RESIDENCY (ABI 0.21) — the depth half of the colour load-op, and the reason cross-pass depth
+    * comparison can work at all.
+    *
+    * pDepthAttachment was previously IGNORED outright, so the host cleared depth at the start of every
+    * forwarded submit. That is survivable while a whole frame is one render pass; it is fatal for Cogl,
+    * which flushes its journal per state batch and therefore opens a NEW render pass at every
+    * depth-state change (cogl-framebuffer-gl.c). The draw that should be occluded and the draw that
+    * should occlude it land in two different passes, each one "first", each one clearing depth first —
+    * so `depth-test` could never pass no matter how correct depth_flags itself was.
+    *
+    * CLEAR ⇒ clear (the pre-0.21 behaviour). LOAD ⇒ preserve. DONT_CARE ⇒ preserve as well: the app has
+    * declared the previous contents irrelevant, so keeping them is spec-legal AND cheaper than a clear
+    * the app did not ask for. A pass with no depth attachment leaves this false; the flag is inert then
+    * anyway, since the host only builds a depth attachment when depth_flags carries TEST|WRITE. */
+   cmd->depth_load = pRenderingInfo->pDepthAttachment != NULL &&
+                     pRenderingInfo->pDepthAttachment->imageView != VK_NULL_HANDLE &&
+                     pRenderingInfo->pDepthAttachment->loadOp != VK_ATTACHMENT_LOAD_OP_CLEAR;
+
    if (pRenderingInfo->colorAttachmentCount >= 1) {
       const VkRenderingAttachmentInfo *att = &pRenderingInfo->pColorAttachments[0];
-      cmd->color_att = infinigpu_image_view_from_handle(att->imageView);
-      if (att->loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR) {
+      struct infinigpu_image_view *iv = infinigpu_image_view_from_handle(att->imageView);
+      /* MIP / ARRAY LEVEL 0 ONLY. An infinigpu VkImage is one packed-linear level-0 plane: CreateImage
+       * sizes it `row_pitch * height * arrayLayers` (mipLevels is not in the formula), the forwarded
+       * submit takes its render extent from `img->vk.extent` (the LEVEL-0 size) and the KMD DMAs the
+       * host's result back to the BO BASE. So a pass whose attachment view selects level N > 0 does not
+       * render "into level N" — it renders into LEVEL 0, at level 0's full extent, with the level's
+       * smaller viewport, and OVERWRITES the real image.
+       *
+       * That is not hypothetical on this desktop: the wallpaper is the one texture Cogl mipmaps
+       * (meta-background-content.c:567 selects LINEAR_MIPMAP_NEAREST, meta-background.c:633
+       * LINEAR_MIPMAP_LINEAR for the pre-render), which makes _cogl_texture_2d_pre_paint call
+       * glGenerateMipmap (cogl-texture-driver-gl.c:459-478) on a screen-sized texture. zink turns that
+       * into a chain of draw-based blits, one render pass per level — every one of which used to land
+       * on level 0 and scribble nested downscaled copies of the wallpaper over it. (Notably the GDM
+       * greeter never does this: it creates no BackgroundManager at all, layout.js:543-560.)
+       *
+       * DROPPING the pass is strictly better than aliasing it: we have no storage for level N, so its
+       * contents are unavailable either way — but level 0 is what every sampler actually reads (the
+       * texture wire carries one level, sized from `vk.extent`), so leaving it INTACT is the difference
+       * between "mipmaps are absent" and "the base image is destroyed". Same argument for a non-zero
+       * base array layer, which the render path also folds onto layer 0.
+       *
+       * A NULL color_att makes the whole segment a no-op at submit (infinigpu_forward_current_pass
+       * requires it), and the clear is dropped with it so it cannot clear level 0 either. */
+      if (iv && (iv->vk.base_mip_level != 0 || iv->vk.base_array_layer != 0)) {
+         IGPU_TRACE("BeginRendering: DROPPING pass — attachment view is mip %u / layer %u, and this "
+                    "driver only backs level 0 (rendering it would overwrite the base image)",
+                    iv->vk.base_mip_level, iv->vk.base_array_layer);
+         iv = NULL;
+      }
+      cmd->color_att = iv;
+      if (iv && att->loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR) {
          cmd->clear_value = att->clearValue.color;
          cmd->has_clear = true;
       }
@@ -195,12 +288,17 @@ infinigpu_capture_bindings(const struct infinigpu_cmd_buffer *cmd,
    memset(snap, 0, sizeof(*snap));
 
    /* Textures: gather each set's image slots in set order (so the cap drops the same tail the gather
-    * always dropped), then insertion-sort by (set, binding) — N <= 8. ORDERING IS THE CONTRACT: the
-    * wire carries no per-texture (set, binding), so the host maps forwarded texture i onto the i-th
-    * sampler its SPIR-V reflection finds in that same order. A slot with no view, or a view with no
-    * image, is legal (a set zink is half-way through rebuilding) and is KEPT with a NULL image — it
-    * forwards a placeholder at ITS index rather than shifting every later texture onto the wrong
-    * sampler. */
+    * always dropped), then insertion-sort by (set, binding) — N <= 8. Since ABI 0.19 the (set, binding)
+    * captured here RIDES THE WIRE (TextureDescWire.set/.binding + DESC_IDENTITY) and the host binds each
+    * texture at that identity, so the sort is no longer load-bearing — it is kept because a stable,
+    * deterministic order makes the journal diffable and makes the cap drop a predictable tail. It USED
+    * to be the entire contract (forwarded texture i → the i-th reflected sampler), which broke whenever
+    * the two lists weren't in bijection: zink leaves sets bound across draws, so one forwarded texture
+    * the pipeline never samples shifted every later one onto the wrong sampler — the item-6 wallpaper
+    * quad rendering the 48x48 icon atlas blown up to 1920x1080.
+    * A slot with no view, or a view with no image, is legal (a set zink is half-way through rebuilding)
+    * and is KEPT with a NULL image — it forwards a 1x1 white placeholder at its own (set, binding), so
+    * the shader samples a benign default there rather than the host's stale descriptor memory. */
    uint32_t n = 0;
    for (uint32_t s = 0; s < INFINIGPU_MAX_BOUND_SETS && n < INFINIGPU_MAX_SET_TEXTURES; s++) {
       const struct infinigpu_descriptor_set *ds = cmd->bound_desc_sets[s];
@@ -212,6 +310,10 @@ infinigpu_capture_bindings(const struct infinigpu_cmd_buffer *cmd,
          snap->textures[n].sampler = t->sampler;
          snap->textures[n].set = s;
          snap->textures[n].binding = t->binding;
+         /* ABI 0.20: the VIEW's component mapping. Resolved here for the same reason the image is —
+          * the snapshot must hold VALUES, since zink rewrites and recycles the set object before
+          * submit. An image-less slot swizzles nothing (it forwards a 1x1 white placeholder). */
+         snap->textures[n].swizzle = t->image ? t->image->swizzle : 0u;
          n++;
       }
    }
@@ -270,6 +372,7 @@ infinigpu_capture_state(const struct infinigpu_cmd_buffer *cmd, struct infinigpu
    p->render_area = cmd->render_area;
    p->clear_value = cmd->clear_value;
    p->has_clear = cmd->has_clear;
+   p->clear_rect = cmd->clear_rect;   /* ABI 0.20: zero extent ⇒ the whole render area */
    p->bound_pipeline = cmd->bound_pipeline;
    p->draw_vertex_count = cmd->draw_vertex_count;
    p->vbuf = cmd->vbuf;
@@ -289,6 +392,11 @@ infinigpu_capture_state(const struct infinigpu_cmd_buffer *cmd, struct infinigpu
    p->dyn_depth_write = cmd->dyn_depth_write;
    p->dyn_depth_compare = cmd->dyn_depth_compare;
    p->dyn_topology = cmd->dyn_topology;
+   memcpy(p->dyn_blend_constants, cmd->dyn_blend_constants, sizeof(p->dyn_blend_constants));
+   /* DEPTH RESIDENCY (ABI 0.21): whether THIS segment must preserve the depth attachment. Latched true
+    * for a pass's second and later segments by infinigpu_record_draw, so a pass whose loadOp cleared
+    * depth clears it exactly once — on its first segment. */
+   p->depth_load = cmd->depth_load;
    p->push_const_len = cmd->push_const_len;
    memcpy(p->push_const, cmd->push_const, sizeof(p->push_const));
    memcpy(p->bound_desc_sets, cmd->bound_desc_sets, sizeof(p->bound_desc_sets));
@@ -334,6 +442,12 @@ infinigpu_state_differs(const struct infinigpu_cmd_buffer *cmd,
        cmd->dyn_depth_write != p->dyn_depth_write ||
        cmd->dyn_depth_compare != p->dyn_depth_compare || cmd->dyn_topology != p->dyn_topology)
       return true;
+   /* ABI 0.21: the wire carries ONE set of blend constants per submit, so a glBlendColor change between
+    * two draws has to split the segment — otherwise the later draws would blend with the earlier
+    * value. memcmp is exact here (both are plain float[4], no padding); a NaN constant compares
+    * unequal to itself bitwise only if the bits differ, which is the behaviour we want. */
+   if (memcmp(cmd->dyn_blend_constants, p->dyn_blend_constants, sizeof(p->dyn_blend_constants)) != 0)
+      return true;
    if (cmd->has_dyn_viewport != p->has_dyn_viewport ||
        memcmp(cmd->dyn_viewport, p->dyn_viewport, sizeof(p->dyn_viewport)) != 0)
       return true;
@@ -361,7 +475,26 @@ infinigpu_close_segment(struct infinigpu_cmd_buffer *cmd)
    *p = cmd->seg_state;
    p->draw_count = cmd->draw_count - p->draw_start;
    p->last_in_pass = false;
+   infinigpu_record_op(cmd, INFINIGPU_OP_PASS, cmd->pass_count - 1);
    cmd->cur_pass_draw_start = cmd->draw_count;
+}
+
+/* Close the host's RESIDENT window over the pass currently being recorded (ABI 0.18 pass residency).
+ *
+ * The host keeps ONE resident colour target for a guest render pass: it reads the target out of guest
+ * RAM at the segment marked first_in_pass and DMAs the result back only after the one marked
+ * last_in_pass. An explicit mid-pass clear is realised as a CPU fill of that same guest memory, so if
+ * it landed INSIDE the resident window the host's write-back would simply overwrite it. Stamping the
+ * segment just closed as the pass's last (write back NOW) and re-arming pass_first_pending (the next
+ * segment re-seeds from guest RAM, which by then holds the fill) makes the clear visible to everything
+ * that draws after it. Costs one extra readback+preload per mid-pass clear, which is the honest price
+ * of a clear the forwarded-draw wire has no load-op for. */
+static void
+infinigpu_break_pass_residency(struct infinigpu_cmd_buffer *cmd)
+{
+   if (cmd->pass_count > cmd->pass_seg_first)
+      cmd->passes[cmd->pass_count - 1].last_in_pass = true;
+   cmd->pass_first_pending = true;
 }
 
 VKAPI_ATTR void VKAPI_CALL
@@ -375,14 +508,27 @@ infinigpu_CmdEndRendering(VkCommandBuffer commandBuffer)
    infinigpu_close_segment(cmd);
 
    /* A pass that only clears (no draws) still has to reach the host, or an FBO that content clears and
-    * then samples keeps stale pixels. Emit a draw-less entry carrying just the clear. */
+    * then samples keeps stale pixels. Emit a draw-less entry carrying just the clear — a CPU fill of
+    * the attachment (infinigpu_run_clear), since there is no draw to hang a forwarded submit on. */
    if (cmd->has_clear) {
+      /* PASS RESIDENCY: the CPU fill writes GUEST memory, so any segment this pass already forwarded
+       * must be written back FIRST or the host's write-back would land on top of the fill. Nothing in
+       * this pass draws after it (the pass ends here), so no preload can be lost either. In the common
+       * case — a pass whose ONLY content is the clear — there is no earlier segment and this stamps
+       * nothing, leaving the historical path byte-identical. */
+      if (cmd->pass_count > cmd->pass_seg_first)
+         infinigpu_break_pass_residency(cmd);
       if (cmd->pass_count >= INFINIGPU_MAX_RENDER_PASSES) {
          vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
          return;
       }
       struct infinigpu_render_pass *p = &cmd->passes[cmd->pass_count++];
       infinigpu_capture_state(cmd, p);
+      /* ABI 0.20: run_clear fills the entry's `render_area`, so a scissored clear that reached the end
+       * of the pass with no draw to carry it must narrow that area to its own rect. A zero clear_rect
+       * (a loadOp clear, or any pre-0.20 recording) leaves the render area alone. */
+      if (cmd->clear_rect.extent.width != 0 && cmd->clear_rect.extent.height != 0)
+         p->render_area = cmd->clear_rect;
       p->draw_start = cmd->draw_count;
       p->draw_count = 0;
       /* A pass that still has a pending clear here had no segment to consume it, so this entry IS its
@@ -390,6 +536,7 @@ infinigpu_CmdEndRendering(VkCommandBuffer commandBuffer)
        * decides which entry closes the pass, whatever produced it). */
       p->first_in_pass = cmd->pass_first_pending;
       p->last_in_pass = false;
+      infinigpu_record_op(cmd, INFINIGPU_OP_PASS, cmd->pass_count - 1);
       cmd->pass_first_pending = false;
    }
 
@@ -411,8 +558,8 @@ infinigpu_CmdEndRendering(VkCommandBuffer commandBuffer)
  * flag it so the submit fails closed rather than dropping geometry. */
 static void
 infinigpu_record_draw(struct infinigpu_cmd_buffer *cmd, uint32_t count,
-                      uint32_t instance_count, uint32_t first, int32_t vertex_offset,
-                      bool indexed)
+                      uint32_t instance_count, uint32_t first, uint32_t first_instance,
+                      int32_t vertex_offset, bool indexed)
 {
    if (cmd->draw_count >= INFINIGPU_MAX_DRAWS) {
       vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
@@ -438,14 +585,25 @@ infinigpu_record_draw(struct infinigpu_cmd_buffer *cmd, uint32_t count,
       cmd->pass_first_pending = false;
       cmd->seg_open = true;
       cmd->has_clear = false;   /* consumed by this segment; later ones load instead of clearing */
+      /* DEPTH RESIDENCY (ABI 0.21): the pass's depth clear belongs to its FIRST segment, exactly like
+       * its colour clear on the line above. Every later segment must LOAD, or it would wipe the depth
+       * the earlier segments of this same pass just wrote. `capture_state` already copied this
+       * segment's value, so latching it here only affects the segments that follow. */
+      cmd->depth_load = true;
    }
    struct infinigpu_draw *d = &cmd->draws[cmd->draw_count++];
    d->count = count;
    d->instance_count = instance_count;
    d->first = first;
+   d->first_instance = first_instance;
    d->vertex_offset = vertex_offset;
    d->indexed = indexed;
    infinigpu_current_viewport(cmd, d->viewport);
+   /* ABI 0.22: sampled per draw, like the viewport rect and scissor around it. The RANGE is deliberately
+    * NOT compared by infinigpu_state_differs (the rect is, and splits — that is pre-existing and stays),
+    * so a bare glDepthRange between two draws does not cut a segment and both can ride one submit with
+    * different ranges. That is exactly why the pair lives in DrawCmdWire and not in the tail. */
+   d->has_depth_range = infinigpu_current_depth_range(cmd, d->depth_range);
    /* Per-draw like the viewport (Cogl changes its clip rect between draws of one pass), so it is
     * sampled here and deliberately absent from infinigpu_state_differs — a new clip must not split
     * the segment. */
@@ -467,7 +625,7 @@ infinigpu_CmdDraw(VkCommandBuffer commandBuffer, uint32_t vertexCount,
    VK_FROM_HANDLE(infinigpu_cmd_buffer, cmd, commandBuffer);
    /* Record the draw; a single forwarded submit replays the bound pipeline's shaders over the
     * bound vertex buffer (or SM-generated vertices if none) at submit time. */
-   infinigpu_record_draw(cmd, vertexCount, instanceCount, firstVertex, 0, false);
+   infinigpu_record_draw(cmd, vertexCount, instanceCount, firstVertex, firstInstance, 0, false);
 }
 
 VKAPI_ATTR void VKAPI_CALL
@@ -476,7 +634,7 @@ infinigpu_CmdDrawIndexed(VkCommandBuffer commandBuffer, uint32_t indexCount,
                          int32_t vertexOffset, uint32_t firstInstance)
 {
    VK_FROM_HANDLE(infinigpu_cmd_buffer, cmd, commandBuffer);
-   infinigpu_record_draw(cmd, indexCount, instanceCount, firstIndex, vertexOffset, true);
+   infinigpu_record_draw(cmd, indexCount, instanceCount, firstIndex, firstInstance, vertexOffset, true);
 }
 
 VKAPI_ATTR void VKAPI_CALL
@@ -524,6 +682,11 @@ infinigpu_CmdSetViewport(VkCommandBuffer commandBuffer, uint32_t firstViewport,
       cmd->dyn_viewport[1] = pViewports[0].y;
       cmd->dyn_viewport[2] = pViewports[0].width;
       cmd->dyn_viewport[3] = pViewports[0].height;
+      /* ABI 0.22: the depth range rides the same VkViewport. Dropping it here is where glDepthRange
+       * used to die — the host then hardcoded 0..1 and every non-default range silently changed which
+       * fragments won the depth test (Cogl's depth-test range case). */
+      cmd->dyn_depth_range[0] = pViewports[0].minDepth;
+      cmd->dyn_depth_range[1] = pViewports[0].maxDepth;
       cmd->has_dyn_viewport = true;
    }
 }
@@ -538,6 +701,11 @@ infinigpu_CmdSetViewportWithCount(VkCommandBuffer commandBuffer, uint32_t viewpo
       cmd->dyn_viewport[1] = pViewports[0].y;
       cmd->dyn_viewport[2] = pViewports[0].width;
       cmd->dyn_viewport[3] = pViewports[0].height;
+      /* ABI 0.22: the depth range rides the same VkViewport. Dropping it here is where glDepthRange
+       * used to die — the host then hardcoded 0..1 and every non-default range silently changed which
+       * fragments won the depth test (Cogl's depth-test range case). */
+      cmd->dyn_depth_range[0] = pViewports[0].minDepth;
+      cmd->dyn_depth_range[1] = pViewports[0].maxDepth;
       cmd->has_dyn_viewport = true;
    }
 }
@@ -670,8 +838,27 @@ VKAPI_ATTR void VKAPI_CALL
 infinigpu_CmdSetDepthBounds(VkCommandBuffer commandBuffer, float minDepthBounds,
                             float maxDepthBounds) { }
 
+/* ABI 0.21 — no longer a no-op. The host has honoured the FULL blend equation since ABI 0.15, with the
+ * VkBlendFactor values stored verbatim on the wire, and that includes VK_BLEND_FACTOR_CONSTANT_COLOR /
+ * CONSTANT_ALPHA and their ONE_MINUS_ siblings. With this entry point empty and the constants on no
+ * wire at all, the host blended against a never-written (0,0,0,0) and every CONSTANT_* factor collapsed
+ * to zero — Cogl's blend-strings case forwards raster_flags 0x401400ac (srcColor CONSTANT_COLOR,
+ * dstColor ZERO) and produced #000000 where #404040 was expected. Advertise == implement.
+ *
+ * zink declares VK_DYNAMIC_STATE_BLEND_CONSTANTS on EVERY graphics pipeline (zink_pipeline.c:208/522)
+ * and pushes glBlendColor through here (zink_draw.cpp CmdSetBlendConstants), so for a GL app this is
+ * the ONLY place the value ever appears — the pipeline's static blendConstants are spec-ignored
+ * placeholders. Recorded like the other EDS values and resolved at submit against the bound pipeline's
+ * dynamic_mask. */
 VKAPI_ATTR void VKAPI_CALL
-infinigpu_CmdSetBlendConstants(VkCommandBuffer commandBuffer, const float blendConstants[4]) { }
+infinigpu_CmdSetBlendConstants(VkCommandBuffer commandBuffer, const float blendConstants[4])
+{
+   VK_FROM_HANDLE(infinigpu_cmd_buffer, cmd, commandBuffer);
+   if (!blendConstants)
+      return;
+   memcpy(cmd->dyn_blend_constants, blendConstants, sizeof(cmd->dyn_blend_constants));
+   cmd->dyn_set_mask |= INFINIGPU_DYN_BLEND_CONSTANTS;
+}
 
 VKAPI_ATTR void VKAPI_CALL
 infinigpu_CmdSetLineWidth(VkCommandBuffer commandBuffer, float lineWidth) { }
@@ -739,9 +926,12 @@ VKAPI_ATTR void VKAPI_CALL
 infinigpu_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
                               const VkDependencyInfo *pDependencyInfo)
 {
-   /* Synchronous single-submit driver: the blocking ioctl serializes everything,
-    * so there is nothing to order here. (Required non-NULL so render-pass
-    * emulation's implicit layout transitions don't hit a NULL dispatch slot.) */
+   /* Synchronous single-submit driver: the blocking ioctl serializes everything, and submit replays
+    * this command buffer's deferred operations in RECORD ORDER (`struct infinigpu_op`), so a barrier
+    * between a copy and the pass that samples its result is already honoured by construction — there
+    * is nothing left to order here. (It used to be a no-op over a THREE-PHASE replay, where it was
+    * the app's only way to express an ordering we then ignored.) Required non-NULL so render-pass
+    * emulation's implicit layout transitions don't hit a NULL dispatch slot. */
 }
 
 VKAPI_ATTR void VKAPI_CALL
@@ -751,22 +941,165 @@ infinigpu_CmdCopyImage2(VkCommandBuffer commandBuffer, const VkCopyImageInfo2 *p
    struct infinigpu_image *src = infinigpu_image_from_handle(pInfo->srcImage);
    struct infinigpu_image *dst = infinigpu_image_from_handle(pInfo->dstImage);
 
-   /* Defer to submit, run AFTER the draw (like image->buffer copies): the source image's guest
-    * memory only holds the host DMA-writeback once its forwarded render has completed. zink emits
-    * vkCmdCopyImage for texture/resource copies (e.g. a rendered surface into a sampled texture);
-    * without this the destination stays zero and the composite samples black. */
+   /* Defer to submit and run IN RECORD ORDER: the source image's guest memory only holds the host
+    * DMA-writeback once its forwarded render has completed, and a render recorded LATER in this same
+    * command buffer may in turn sample the destination. zink emits vkCmdCopyImage for texture/resource
+    * copies (e.g. a rendered surface into a sampled texture); without this the destination stays zero
+    * and the composite samples black. */
    for (uint32_t i = 0; i < pInfo->regionCount; i++) {
       if (cmd->image_copy_count >= INFINIGPU_MAX_IMAGE_COPIES) {
          vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
          return;
       }
       const VkImageCopy2 *r = &pInfo->pRegions[i];
+      /* Level 0 only on the WRITE side — see the note in CmdBeginRendering. run_image_copy walks
+       * `row_pitch`-strided level-0 rows of both images, so a dstSubresource naming mip N > 0 (or a
+       * layer > 0) would blit over the base image. The SOURCE side is deliberately not filtered: a
+       * non-zero srcSubresource reads level 0's pixels, which is the wrong (unbacked) level but
+       * destroys nothing — failing the copy would lose a legitimate level-0 destination write. */
+      if (r->dstSubresource.mipLevel != 0 || r->dstSubresource.baseArrayLayer != 0) {
+         IGPU_TRACE("CopyImage2: skipping region writing mip %u / layer %u (level 0 only)",
+                    r->dstSubresource.mipLevel, r->dstSubresource.baseArrayLayer);
+         continue;
+      }
       struct infinigpu_pending_image_copy *pc = &cmd->image_copies[cmd->image_copy_count++];
       pc->src = src;
       pc->dst = dst;
       pc->src_offset = r->srcOffset;
       pc->dst_offset = r->dstOffset;
       pc->extent = r->extent;
+      pc->src_extent = r->extent;   /* a copy never scales */
+      pc->filter_linear = false;
+      infinigpu_record_op(cmd, INFINIGPU_OP_IMAGE_COPY, cmd->image_copy_count - 1);
+   }
+}
+
+/* vkCmdResolveImage2 — the MULTISAMPLE RESOLVE, and a hard requirement of ABI 0.25's 4x sample counts.
+ *
+ * THIS ENTRYPOINT IS NOT OPTIONAL ONCE framebufferColorSampleCounts CARRIES A BIT ABOVE 1x. zink's
+ * blit path calls it directly for exactly the shape a GL MSAA resolve produces — `src.nr_samples > 1 &&
+ * dst.nr_samples <= 1` (zink_blit.c:393-395 → blit_resolve() → VKCTX(CmdResolveImage) at :148), with no
+ * feature check and no null-check of the dispatch slot. Advertising 4x while leaving this NULL would
+ * therefore be the classic advertise-without-implement failure of this driver: Mesa's
+ * vk_common_CmdResolveImage forwards into the CmdResolveImage2 slot and the client jumps to 0. An app
+ * doing the single most ordinary thing you can do with a multisampled framebuffer — glBlitFramebuffer
+ * from it — would SIGSEGV.
+ *
+ * WHY A PLAIN COPY IS THE CORRECT IMPLEMENTATION HERE, not a shortcut. In this driver a multisampled
+ * image's guest memory never holds per-sample data: the sample count rides the wire
+ * (ForwardedCmdListTail::raster_samples) and the HOST rasterizes at N samples into a transient
+ * multisample image whose subpass names the guest's ordinary single-sample target as its RESOLVE
+ * attachment. The resolve therefore already happened on the A5000, at EndRenderPass, before these bytes
+ * were ever DMA'd back. What this guest image contains is resolved pixels — so resolving it again is a
+ * copy, and doing anything else (averaging, decimating) would corrupt already-correct output.
+ *
+ * That is also precisely why the ICD keeps every sampledImage*SampleCounts at 1x: with no per-sample
+ * texels retained there is no honest way to back a sampler2DMS, so GL is never allowed to create a
+ * multisample TEXTURE (see infinigpu_get_properties). The pair of decisions is what makes this a
+ * complete implementation of EXT_framebuffer_multisample rather than a partial one of
+ * ARB_texture_multisample.
+ *
+ * Deferred to submit in record order and run by the same runner as CmdCopyImage2, for the same reason:
+ * the source's host DMA-writeback has to have landed first. Scaling is impossible by spec (a resolve
+ * region has one extent), so src_extent == extent and filtering is off. */
+VKAPI_ATTR void VKAPI_CALL
+infinigpu_CmdResolveImage2(VkCommandBuffer commandBuffer, const VkResolveImageInfo2 *pInfo)
+{
+   VK_FROM_HANDLE(infinigpu_cmd_buffer, cmd, commandBuffer);
+   struct infinigpu_image *src = infinigpu_image_from_handle(pInfo->srcImage);
+   struct infinigpu_image *dst = infinigpu_image_from_handle(pInfo->dstImage);
+
+   for (uint32_t i = 0; i < pInfo->regionCount; i++) {
+      if (cmd->image_copy_count >= INFINIGPU_MAX_IMAGE_COPIES) {
+         vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
+         return;
+      }
+      const VkImageResolve2 *r = &pInfo->pRegions[i];
+      /* Level 0 / layer 0 only on the WRITE side, identically to CmdCopyImage2 and for the identical
+       * reason: run_image_copy walks level-0 rows at `row_pitch`, so honouring a higher destination
+       * level would write through the wrong stride and scribble over the base image. */
+      if (r->dstSubresource.mipLevel != 0 || r->dstSubresource.baseArrayLayer != 0) {
+         IGPU_TRACE("ResolveImage2: skipping region writing mip %u / layer %u (level 0 only)",
+                    r->dstSubresource.mipLevel, r->dstSubresource.baseArrayLayer);
+         continue;
+      }
+      struct infinigpu_pending_image_copy *pc = &cmd->image_copies[cmd->image_copy_count++];
+      pc->src = src;
+      pc->dst = dst;
+      pc->src_offset = r->srcOffset;
+      pc->dst_offset = r->dstOffset;
+      pc->extent = r->extent;
+      pc->src_extent = r->extent;   /* a resolve never scales — one extent covers both sides */
+      pc->filter_linear = false;
+      infinigpu_record_op(cmd, INFINIGPU_OP_IMAGE_COPY, cmd->image_copy_count - 1);
+   }
+}
+
+/* vkCmdBlitImage2 — vkCmdCopyImage2 plus a resample. Deferred to submit in record order for exactly
+ * the same reason (the source's host DMA-writeback has to have landed), and executed by the same
+ * runner; the only difference on the wire is a source extent that may not equal the destination's.
+ *
+ * WHY THIS EXISTS AT ALL, given no format here reports VK_FORMAT_FEATURE_BLIT_DST_BIT and zink
+ * therefore never issues a blit: GTK4 does. gsk_vulkan_image_flags_for_features
+ * (gsk/gpu/gskvulkanimage.c:176-178) sets GSK_GPU_IMAGE_BLIT from BLIT_SRC ALONE, and gsk_vulkan_
+ * device_supports_format (:242-245) then derives GSK_GPU_IMAGE_CAN_MIPMAP from BLIT|FILTERABLE|
+ * RENDERABLE. Both directions of that were fatal for us:
+ *   - WITH BLIT_SRC and no entrypoint, gsk_gpu_blit_op / gsk_gpu_mipmap_op call vkCmdBlitImage
+ *     (gskgpublitop.c:98, gskgpumipmapop.c:96), Mesa's vk_common_CmdBlitImage forwards into the NULL
+ *     CmdBlitImage2 slot, and the client dies on a jump to 0 — `nautilus: segfault at 0 ip 0x0`.
+ *   - WITHOUT BLIT_SRC there is no CAN_MIPMAP, so gsk_vulkan_device_check_format (:293-317) rejects
+ *     EVERY format and every fallback whenever GSK asks for a mipmappable offscreen; the image
+ *     constructor returns NULL, gsk_gpu_copy_image uses it unchecked, and the client dies on a NULL
+ *     deref inside libgtk-4 instead — `nautilus: segfault at fffffffffffffff0`. GTK has no path that
+ *     copes with a Vulkan driver that cannot blit; both were confirmed live, and bisected with
+ *     GSK_GPU_DISABLE=mipmap (the only value that kept nautilus alive).
+ * So the blit has to be real. It is: two LINEAR, host-mapped images and a resampling row copy.
+ *
+ * What is deliberately NOT backed, fail-closed and consistent with the rest of the driver:
+ *   - A destination mip level or array layer other than 0 is DROPPED, exactly as vkCmdCopyImage2
+ *     drops it and for the same reason — an infinigpu image is one packed-linear level-0 plane, and
+ *     writing level N through level 0's row stride would scribble over the base image. This is what
+ *     makes gsk_gpu_mipmap_op a no-op: GTK marks the image MIPMAP and samples it with a mipmap
+ *     sampler, and the wire delivers level 0 for every LOD — i.e. no mipmapping, never wrong pixels.
+ *   - A mirrored region (srcOffsets[1] < srcOffsets[0] on an axis, or the same on the destination) is
+ *     dropped rather than silently drawn unflipped.
+ *   - A format-converting blit is dropped by the runner's bytes-per-pixel guard. */
+VKAPI_ATTR void VKAPI_CALL
+infinigpu_CmdBlitImage2(VkCommandBuffer commandBuffer, const VkBlitImageInfo2 *pInfo)
+{
+   VK_FROM_HANDLE(infinigpu_cmd_buffer, cmd, commandBuffer);
+   struct infinigpu_image *src = infinigpu_image_from_handle(pInfo->srcImage);
+   struct infinigpu_image *dst = infinigpu_image_from_handle(pInfo->dstImage);
+
+   for (uint32_t i = 0; i < pInfo->regionCount; i++) {
+      if (cmd->image_copy_count >= INFINIGPU_MAX_IMAGE_COPIES) {
+         vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
+         return;
+      }
+      const VkImageBlit2 *r = &pInfo->pRegions[i];
+
+      if (r->dstSubresource.mipLevel != 0 || r->dstSubresource.baseArrayLayer != 0) {
+         IGPU_TRACE("BlitImage2: dropping region writing mip %u / layer %u (level 0 only)",
+                    r->dstSubresource.mipLevel, r->dstSubresource.baseArrayLayer);
+         continue;
+      }
+      if (r->srcOffsets[1].x < r->srcOffsets[0].x || r->srcOffsets[1].y < r->srcOffsets[0].y ||
+          r->dstOffsets[1].x < r->dstOffsets[0].x || r->dstOffsets[1].y < r->dstOffsets[0].y) {
+         IGPU_TRACE("BlitImage2: dropping mirrored region (flips are not backed)");
+         continue;
+      }
+
+      struct infinigpu_pending_image_copy *pc = &cmd->image_copies[cmd->image_copy_count++];
+      pc->src = src;
+      pc->dst = dst;
+      pc->src_offset = (VkOffset3D){ r->srcOffsets[0].x, r->srcOffsets[0].y, 0 };
+      pc->dst_offset = (VkOffset3D){ r->dstOffsets[0].x, r->dstOffsets[0].y, 0 };
+      pc->src_extent = (VkExtent3D){ (uint32_t)(r->srcOffsets[1].x - r->srcOffsets[0].x),
+                                     (uint32_t)(r->srcOffsets[1].y - r->srcOffsets[0].y), 1 };
+      pc->extent     = (VkExtent3D){ (uint32_t)(r->dstOffsets[1].x - r->dstOffsets[0].x),
+                                     (uint32_t)(r->dstOffsets[1].y - r->dstOffsets[0].y), 1 };
+      pc->filter_linear = (pInfo->filter == VK_FILTER_LINEAR);
+      infinigpu_record_op(cmd, INFINIGPU_OP_IMAGE_COPY, cmd->image_copy_count - 1);
    }
 }
 
@@ -778,7 +1111,7 @@ infinigpu_CmdCopyImageToBuffer2(VkCommandBuffer commandBuffer,
    struct infinigpu_image *src = infinigpu_image_from_handle(pInfo->srcImage);
    struct infinigpu_buffer *dst = infinigpu_buffer_from_handle(pInfo->dstBuffer);
 
-   /* Defer each region to submit — the host must render into the image first. */
+   /* Defer each region to submit, in record order — the host must render into the image first. */
    for (uint32_t i = 0; i < pInfo->regionCount; i++) {
       if (cmd->copy_count >= INFINIGPU_MAX_COPIES) {
          vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
@@ -792,6 +1125,7 @@ infinigpu_CmdCopyImageToBuffer2(VkCommandBuffer commandBuffer,
       pc->buffer_row_length = r->bufferRowLength;
       pc->image_offset = r->imageOffset;
       pc->image_extent = r->imageExtent;
+      infinigpu_record_op(cmd, INFINIGPU_OP_COPY, cmd->copy_count - 1);
    }
 }
 
@@ -803,14 +1137,26 @@ infinigpu_CmdCopyBufferToImage2(VkCommandBuffer commandBuffer,
    struct infinigpu_buffer *src = infinigpu_buffer_from_handle(pInfo->srcBuffer);
    struct infinigpu_image *dst = infinigpu_image_from_handle(pInfo->dstImage);
 
-   /* Defer each region to submit; uploads run BEFORE the forwarded draw so a staged texture is in
-    * the image's LINEAR-packed memory when the draw samples it. */
+   /* Defer each region to submit, in record order: an upload runs before every draw recorded AFTER
+    * it, so a staged texture is in the image's LINEAR-packed memory when the draw samples it. (It no
+    * longer jumps ahead of draws recorded BEFORE it — a texture re-uploaded mid-frame must not be
+    * seen by the earlier passes that sampled the old contents.) */
    for (uint32_t i = 0; i < pInfo->regionCount; i++) {
       if (cmd->upload_count >= INFINIGPU_MAX_UPLOADS) {
          vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
          return;
       }
       const VkBufferImageCopy2 *r = &pInfo->pRegions[i];
+      /* Level 0 only — see the note in CmdBeginRendering. The upload lands at
+       * `dst->mem->map + dst->mem_offset + y * dst->row_pitch`, i.e. LEVEL 0's plane at LEVEL 0's
+       * pitch, so a region targeting mip N > 0 (or array layer > 0) would write that level's smaller
+       * rows over the base image's top-left corner. Skip it: the level is unbacked either way, and a
+       * skipped upload leaves the base image correct. */
+      if (r->imageSubresource.mipLevel != 0 || r->imageSubresource.baseArrayLayer != 0) {
+         IGPU_TRACE("CopyBufferToImage2: skipping region for mip %u / layer %u (level 0 only)",
+                    r->imageSubresource.mipLevel, r->imageSubresource.baseArrayLayer);
+         continue;
+      }
       struct infinigpu_pending_upload *pu = &cmd->uploads[cmd->upload_count++];
       pu->src = src;
       pu->dst = dst;
@@ -818,6 +1164,7 @@ infinigpu_CmdCopyBufferToImage2(VkCommandBuffer commandBuffer,
       pu->buffer_row_length = r->bufferRowLength;
       pu->image_offset = r->imageOffset;
       pu->image_extent = r->imageExtent;
+      infinigpu_record_op(cmd, INFINIGPU_OP_UPLOAD, cmd->upload_count - 1);
    }
 }
 
@@ -851,30 +1198,178 @@ infinigpu_CmdCopyBuffer2(VkCommandBuffer commandBuffer,
    }
 }
 
-/* zink issues mid-render-pass attachment clears (glClear that can't be a loadOp) through
- * CmdClearAttachments (zink_clear.c). It is core VK 1.0 but weak/undefined in BOTH this ICD
- * and Mesa vk_common (no alias-merge), so leaving it NULL is a call-through-NULL SIGSEGV the
- * moment a GL app clears inside a pass — the immediate-mode glClear+glBegin/glEnd crash. We fold
- * a COLOR clear into the SAME has_clear/clear_value path CmdBeginRendering's loadOp=CLEAR uses,
- * so the forwarded draw's background is the requested colour. This is EXACT for the dominant case
- * (clear before any draw is recorded). A clear issued AFTER a draw is a true mid-pass wipe the
- * single-forwarded-draw wire can't express, so we only fold when no draw is pending yet and
- * otherwise leave the recorded geometry intact (best-effort, never a crash). DEPTH/STENCIL aspects
- * are intentionally ignored — run_clear (infinigpu_sync.c) packs 4-bpp RGBA8 only, so a depth
- * clear would silently no-op; honest to skip rather than pretend. Full-target clear (pRects is the
- * common full-framebuffer rect; a partial rect over-clears, acceptable for now). */
+/* The render area this pass actually covers, with the "zero extent means the whole image" convention
+ * infinigpu_run_clear already uses resolved into real numbers so rects can be intersected against it. */
+static VkRect2D
+infinigpu_effective_render_area(const struct infinigpu_cmd_buffer *cmd)
+{
+   VkRect2D a = cmd->render_area;
+   const struct infinigpu_image *img = cmd->color_att ? cmd->color_att->image : NULL;
+   if (a.extent.width == 0 || a.extent.height == 0) {
+      a.offset.x = 0;
+      a.offset.y = 0;
+      a.extent.width = img ? img->vk.extent.width : 0;
+      a.extent.height = img ? img->vk.extent.height : 0;
+   }
+   if (a.offset.x < 0) a.offset.x = 0;
+   if (a.offset.y < 0) a.offset.y = 0;
+   return a;
+}
+
+/* Intersect two rects into `out`; false ⇒ empty (nothing to clear). Arithmetic is done in int64 so a
+ * guest-supplied VkOffset2D near INT32_MAX cannot wrap the right/bottom edge. */
+static bool
+infinigpu_rect_intersect(const VkRect2D *a, const VkRect2D *b, VkRect2D *out)
+{
+   int64_t ax0 = a->offset.x, ay0 = a->offset.y;
+   int64_t bx0 = b->offset.x, by0 = b->offset.y;
+   int64_t x0 = ax0 > bx0 ? ax0 : bx0;
+   int64_t y0 = ay0 > by0 ? ay0 : by0;
+   int64_t ax1 = ax0 + (int64_t)a->extent.width, ay1 = ay0 + (int64_t)a->extent.height;
+   int64_t bx1 = bx0 + (int64_t)b->extent.width, by1 = by0 + (int64_t)b->extent.height;
+   int64_t x1 = ax1 < bx1 ? ax1 : bx1;
+   int64_t y1 = ay1 < by1 ? ay1 : by1;
+   if (x0 < 0) x0 = 0;
+   if (y0 < 0) y0 = 0;
+   if (x1 <= x0 || y1 <= y0)
+      return false;
+   out->offset.x = (int32_t)x0;
+   out->offset.y = (int32_t)y0;
+   out->extent.width = (uint32_t)(x1 - x0);
+   out->extent.height = (uint32_t)(y1 - y0);
+   return true;
+}
+
+/* Does `outer` cover every pixel of `inner`? (Both already clamped into the render area.) */
+static bool
+infinigpu_rect_covers(const VkRect2D *outer, const VkRect2D *inner)
+{
+   return outer->offset.x <= inner->offset.x && outer->offset.y <= inner->offset.y &&
+          (int64_t)outer->offset.x + outer->extent.width >=
+             (int64_t)inner->offset.x + inner->extent.width &&
+          (int64_t)outer->offset.y + outer->extent.height >=
+             (int64_t)inner->offset.y + inner->extent.height;
+}
+
+/* The pending clear's rect resolved against the render area ("zero extent means the whole area"). */
+static VkRect2D
+infinigpu_pending_clear_rect(const struct infinigpu_cmd_buffer *cmd, const VkRect2D *area)
+{
+   if (cmd->clear_rect.extent.width == 0 || cmd->clear_rect.extent.height == 0)
+      return *area;
+   return cmd->clear_rect;
+}
+
+/* Realise the CURRENTLY PENDING clear as a draw-less pass entry — a CPU fill of the attachment's
+ * host-mapped memory over `area` (infinigpu_run_clear, via infinigpu_forward_current_pass's
+ * draw_count == 0 && has_clear branch), recorded in the ordered op list so it runs exactly where the
+ * app issued it. Used only when a clear cannot ride a segment: the wire carries ONE clear rect per
+ * submit, so a second, non-overlapping clear arriving before any draw has to flush the first.
+ * The host's resident window over the pass is closed around it — see infinigpu_break_pass_residency. */
+static void
+infinigpu_flush_pending_clear(struct infinigpu_cmd_buffer *cmd, const VkRect2D *area)
+{
+   infinigpu_break_pass_residency(cmd);
+   if (cmd->pass_count >= INFINIGPU_MAX_RENDER_PASSES) {
+      vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
+      return;
+   }
+   struct infinigpu_render_pass *p = &cmd->passes[cmd->pass_count++];
+   infinigpu_capture_state(cmd, p);
+   p->render_area = *area;          /* the CLEAR's rect, which is what run_clear fills */
+   p->has_clear = true;
+   p->draw_start = cmd->draw_count;
+   p->draw_count = 0;
+   /* A CPU fill forwards nothing, so the residency stamps on it are never read; leave them false and
+    * let CmdEndRendering stay the one writer of last_in_pass. */
+   p->first_in_pass = false;
+   p->last_in_pass = false;
+   infinigpu_record_op(cmd, INFINIGPU_OP_PASS, cmd->pass_count - 1);
+   cmd->has_clear = false;
+}
+
+/* zink issues mid-render-pass attachment clears (glClear that can't be deferred to a loadOp) through
+ * CmdClearAttachments (zink_clear.c: clear_in_rp, and zink_clear_texture_dynamic's partial-box clear).
+ * It is core VK 1.0 but weak/undefined in BOTH this ICD and Mesa vk_common (no alias-merge), so leaving
+ * it NULL is a call-through-NULL SIGSEGV the moment a GL app clears inside a pass.
+ *
+ * There are three shapes, and this now services all three RATHER THAN DROPPING TWO OF THEM:
+ *
+ *   1. Whole render area, before any draw of this pass — the pass's clear. Folded into the same
+ *      has_clear/clear_value the loadOp=CLEAR path uses, so the host does a real GPU LOAD_OP_CLEAR.
+ *      Unchanged, and still the dominant case.
+ *   2. A SCISSORED rect (pRects smaller than the render area). The load-op is all-or-nothing, so
+ *      folding this into it would clear the WHOLE target. The rect is recorded as the pending clear's
+ *      rect and rides the wire (ABI 0.20 `ForwardedCmdListTail.clear_*`); the host replays it as the
+ *      vkCmdClearAttachments it is, inside the render pass, with the LOAD variant so everything
+ *      outside the rectangle survives. Not a corner case: zink turns every glScissor+glClear into
+ *      this, and zink_clear_texture_dynamic clears a sub-box with loadOp=LOAD (`if (!full_clear)`).
+ *   3. A clear issued AFTER draws in the same pass. Previously discarded outright — and the gate was
+ *      the whole COMMAND BUFFER's draw count, so any earlier pass having drawn dropped it too. Now the
+ *      open segment is CLOSED here, which is the exact semantics: the draws recorded before the clear
+ *      forward without it, and the clear rides the next segment, so it wipes what came before and not
+ *      what comes after. No CPU fill, no pass-residency break — the host clears inside the target it
+ *      already owns.
+ *
+ * A clear is PENDING until a segment consumes it, and the wire carries one per submit. A second clear
+ * arriving before any draw is therefore resolved here: if it covers the pending one it simply replaces
+ * it (exact), and otherwise the pending one is flushed as a draw-less CPU clear first (also exact, at
+ * the cost of one write-back + preload). Ordering is preserved either way, including the
+ * loadOp-clear-then-scissored-clear case, where the loadOp clear is the one that gets flushed —
+ * in Vulkan it happens at CmdBeginRendering, i.e. first.
+ *
+ * NOT handled, deliberately and without pretending otherwise:
+ *   - colorAttachment != 0. This driver forwards a single colour attachment (cmd->color_att), so a
+ *     clear aimed at attachment 1+ has no target here at all; skipping it is the same policy the pass
+ *     capture already applies to those attachments.
+ *   - A NULL color_att — a pass CmdBeginRendering dropped because its view selects mip/array level
+ *     N > 0 (this driver only backs level 0). The clear is dropped WITH the pass, exactly as
+ *     CmdBeginRendering drops the loadOp clear, so it cannot scribble on level 0 either.
+ *   - baseArrayLayer != 0: an infinigpu image is one packed level-0 plane, and every render path folds
+ *     onto layer 0; clearing layer 0 for a rect that names a different layer would corrupt the image.
+ *   - DEPTH/STENCIL aspects. Not a silent drop in effect: the guest has no depth storage at all, and
+ *     the host allocates + clears a fresh depth attachment for every forwarded segment that enables
+ *     depth, so depth is already cleared at least as often as the app asks. Stencil is unimplemented
+ *     driver-wide. Neither can be expressed by run_clear (it packs 4-bpp colour). */
 VKAPI_ATTR void VKAPI_CALL
 infinigpu_CmdClearAttachments(VkCommandBuffer commandBuffer, uint32_t attachmentCount,
-                              const VkClearAttachment *pAttachments, UNUSED uint32_t rectCount,
-                              UNUSED const VkClearRect *pRects)
+                              const VkClearAttachment *pAttachments, uint32_t rectCount,
+                              const VkClearRect *pRects)
 {
    VK_FROM_HANDLE(infinigpu_cmd_buffer, cmd, commandBuffer);
+   if (!cmd->color_att || !pAttachments || !pRects)
+      return;
+   const VkRect2D area = infinigpu_effective_render_area(cmd);
+   if (area.extent.width == 0 || area.extent.height == 0)
+      return;
+
    for (uint32_t i = 0; i < attachmentCount; i++) {
       const VkClearAttachment *a = &pAttachments[i];
-      if (!(a->aspectMask & VK_IMAGE_ASPECT_COLOR_BIT))
+      if (!(a->aspectMask & VK_IMAGE_ASPECT_COLOR_BIT) || a->colorAttachment != 0)
          continue;
-      if (cmd->draw_count == 0) {
+      for (uint32_t r = 0; r < rectCount; r++) {
+         const VkClearRect *cr = &pRects[r];
+         if (cr->baseArrayLayer != 0 || cr->layerCount == 0)
+            continue;
+         VkRect2D hit;
+         if (!infinigpu_rect_intersect(&cr->rect, &area, &hit))
+            continue;   /* fully scissored away — clearing nothing IS the correct result */
+         /* THE CLEAR APPLIES TO WHAT COMES AFTER IT, NOT WHAT CAME BEFORE. Closing the open segment
+          * is the whole fix for the post-draw case: those draws forward with the state (and load-op)
+          * they were recorded under, and this clear becomes the next segment's. */
+         infinigpu_close_segment(cmd);
+         /* One pending clear at a time (one rect per submit on the wire). A new clear that covers the
+          * pending one overwrites it outright — drop it. Otherwise flush the pending one first so both
+          * happen, in order. */
+         if (cmd->has_clear) {
+            const VkRect2D pending = infinigpu_pending_clear_rect(cmd, &area);
+            if (infinigpu_rect_covers(&hit, &pending))
+               cmd->has_clear = false;
+            else
+               infinigpu_flush_pending_clear(cmd, &pending);
+         }
          cmd->clear_value = a->clearValue.color;
+         cmd->clear_rect = hit;
          cmd->has_clear = true;
       }
    }

@@ -377,6 +377,42 @@ pub mod vk_op {
     /// with the current `scanout_addr` contents (upload + `LOAD_OP_LOAD`) rather than clearing to `bg`.
     /// A host that doesn't know this op fails closed (unknown op → dropped, fence still retires).
     pub const FORWARDED_CMDLIST_LOAD: u32 = 4;
+    /// **Batched forwarded command lists** (ABI 0.24 — SEGMENT BATCHING). One payload carrying N
+    /// complete [`FORWARDED_CMDLIST`]/[`FORWARDED_CMDLIST_LOAD`] sub-payloads, which the host records
+    /// into ONE command buffer and waits ONE fence for.
+    ///
+    /// **Why.** ABI 0.18 pass residency already keeps a guest render pass's target host-resident
+    /// across its segments, so a mid-pass segment pays no DMA read and no write-back — but each
+    /// segment was still its own ioctl, its own `dma_alloc_coherent`, its own doorbell trap, its own
+    /// `vkQueueSubmit` and its own fence wait. Measured on the live GNOME session that is **8.7
+    /// segments per render pass**, each paying ~0.9 ms of guest/KMD per-ioctl cost and ~0.7 ms of
+    /// host submit+fence — a per-submit FIXED cost multiplied by the state-change count, which is
+    /// what "the desktop is not fluid" is made of.
+    ///
+    /// **Layout.** `[VulkanWorkload][ForwardedBatchTail][u32 seg_len[seg_count]] … [sub-payload]…`,
+    /// each sub-payload starting at a 4-byte-aligned offset from the payload base and being **byte
+    /// for byte** what the same segment would have sent on its own — its own [`VulkanWorkload`]
+    /// (carrying its own op word, i.e. its own load-op and [`pass_flags`]), its own
+    /// [`ForwardedCmdListTail`] and its own trailing sections. That is deliberate: the host decodes a
+    /// sub-payload with the unmodified single-segment decoder, so batching cannot change how any
+    /// segment is interpreted.
+    ///
+    /// **Which fields are authoritative.** The guest KMD patches only the OUTER
+    /// [`VulkanWorkload`]'s `width`/`height`/`scanout_addr` (it sees one ioctl, one target BO), so
+    /// the outer header is the authority for all three and every sub-payload carries `scanout_addr
+    /// == 0`. This is sound because a batch may only ever contain segments of ONE guest render pass,
+    /// which by construction share one colour attachment: same target, same extent, same format. A
+    /// sub-payload's `bg` and op word remain its own.
+    ///
+    /// **Which segments may share a batch.** Only consecutive segments of a single guest render pass
+    /// — the same residency window ABI 0.18 defines. A copy/upload command is illegal inside a
+    /// dynamic-rendering pass, so record order can never interleave one between two segments of one
+    /// pass; batching therefore never reorders anything relative to the guest's own recording.
+    ///
+    /// A host that doesn't know this op fails closed (unknown op → dropped, fence still retires), so
+    /// a guest MUST gate on `negotiated_minor >= 24` before sending one — and a guest that never
+    /// sends one is byte-identical to ABI 0.23 on the wire.
+    pub const FORWARDED_CMDLIST_BATCH: u32 = 5;
 }
 
 /// **Pass residency** (ABI 0.18) — where one forwarded submit sits inside the guest render pass it
@@ -480,6 +516,29 @@ pub mod depth_flags {
     pub const TEST: u32 = 1 << 0;
     /// Write passing fragments' depth to the buffer.
     pub const WRITE: u32 = 1 << 1;
+    /// **DEPTH RESIDENCY** (ABI 0.21) — this submit's depth attachment must be `LOAD`ed from whatever
+    /// the host already holds for this render target, not cleared to the far plane. It is the depth
+    /// half of the colour load-op ([`vk_op::FORWARDED_CMDLIST_LOAD`]) and is set from the guest render
+    /// pass's `pDepthAttachment->loadOp` (plus, for the second and later SEGMENTS of one pass, always —
+    /// a pass's depth clear belongs to its first segment exactly like its colour clear).
+    ///
+    /// **Why it is needed even though ABI 0.18 already keeps depth across a pass.** 0.18's residency is
+    /// scoped to ONE guest render pass: only host-RESIDENT segments — i.e. the
+    /// second and later segments of the same pass — LOAD depth, and the pass's first segment always
+    /// clears. Cogl puts EVERY depth-state change in its own render pass (`cogl-framebuffer-gl.c` flushes
+    /// state per journal batch), so a depth-tested draw and the draw it must occlude land in two
+    /// different passes, each of which is "first" — the depth buffer was cleared between them and no
+    /// cross-draw comparison could ever happen. This bit is what lets depth outlive a pass boundary.
+    ///
+    /// **Absence ⇒ CLEAR**, the pre-0.21 behaviour byte for byte: a zero-filled `depth_flags`, or any
+    /// encoder that never learned about the bit, clears depth exactly as every payload did before.
+    /// The bit is therefore ignore-safe in the only direction that matters — a host that drops it
+    /// renders what it always rendered.
+    ///
+    /// A host honours it only when it genuinely still HOLDS that target's depth image (its own
+    /// residency bookkeeping); otherwise it falls back to the clear. Loading an undefined depth image
+    /// would be worse than the bug this fixes.
+    pub const LOAD: u32 = 1 << 2;
     /// Bit offset of the [`depth_compare`] sub-field.
     pub const COMPARE_SHIFT: u32 = 4;
     /// Mask (pre-shift applied) selecting the compare sub-field.
@@ -487,6 +546,11 @@ pub mod depth_flags {
     /// Pack a `(test, write, compare)` triple into the field.
     pub const fn pack(test: bool, write: bool, compare: u32) -> u32 {
         (test as u32) | ((write as u32) << 1) | ((compare & 0x7) << COMPARE_SHIFT)
+    }
+    /// True when the guest asked for the depth attachment to be preserved rather than cleared
+    /// (ABI 0.21). Clear ⇒ `false` ⇒ clear, the pre-0.21 default.
+    pub const fn loads(flags: u32) -> bool {
+        flags & LOAD != 0
     }
 }
 
@@ -647,6 +711,37 @@ pub mod color_write_mask {
     }
 }
 
+/// Bit layout of [`ForwardedCmdListTail::blend_flags`] (ABI 0.21) — the companion word that says which
+/// of the trailing blend state is authoritative. Today it holds exactly one bit; the rest is reserved
+/// headroom for the blend state still missing from the wire (per-attachment equations, advanced ops).
+///
+/// **Why the four `blend_constants` floats need a marker at all — the 0.20 swizzle argument does NOT
+/// carry over.** [`tex_swizzle`] could skip its flag bit because `VK_COMPONENT_SWIZZLE_IDENTITY` is
+/// literally `0`: the all-zero word *is* the no-op, and there is no meaningful value that has to be
+/// told apart from "absent". Blend constants are the opposite case — `(0,0,0,0)` is a perfectly legal
+/// constant colour (it is GL's own `glBlendColor` default, and `CONSTANT_COLOR × 0` is a real, useful
+/// equation), so a zero quad cannot spell absence. It coincides with the historical host behaviour only
+/// by accident of `VkPipelineColorBlendStateCreateInfo::blendConstants` defaulting to zero; pinning the
+/// wire's "field not present" meaning to that coincidence would silently break the day the host's
+/// fallback changed. Same reasoning, same spelling as [`color_write_mask::SET`] and
+/// [`sampler_flags::DESC_IDENTITY`]: an explicit bit, and a zero word decodes to the pre-0.21 default.
+pub mod blend_flags {
+    /// The four [`ForwardedCmdListTail::blend_constants`] floats are authoritative. Clear ⇒ they are
+    /// absent and the host uses `(0,0,0,0)` — the value `VkPipelineColorBlendStateCreateInfo` defaults
+    /// to and the value every pre-0.21 payload effectively rendered with.
+    pub const CONSTANTS_SET: u32 = 1 << 0;
+
+    /// The blend constants a host should apply: the packed quad when [`CONSTANTS_SET`], else the
+    /// pre-0.21 `(0,0,0,0)` default.
+    pub const fn unpack(flags: u32, constants: [f32; 4]) -> [f32; 4] {
+        if flags & CONSTANTS_SET != 0 {
+            constants
+        } else {
+            [0.0; 4]
+        }
+    }
+}
+
 /// Primitive topology on the wire ([`ForwardedDrawTail::topology`]) — our own small enum so the
 /// wire doesn't couple to any Vulkan header's numeric values; the host maps it to the real
 /// `VkPrimitiveTopology`. Phase 1 only needs the triangle list; unknown values map to it.
@@ -689,6 +784,35 @@ pub struct VulkanWorkload {
     pub scanout_addr: u64,
 }
 
+/// Trailing header for a [`vk_op::FORWARDED_CMDLIST_BATCH`] payload (ABI 0.24 — SEGMENT BATCHING).
+/// Sits immediately after the fixed [`VulkanWorkload`] and is followed by:
+///   1. `seg_count` × `u32` — the byte length of each sub-payload, in record order,
+///   2. (optional padding chosen by the encoder),
+///   3. the sub-payloads themselves, starting at `data_offset` and each 4-byte aligned.
+///
+/// `data_offset` is a byte offset from the START OF THE PAYLOAD (the outer [`VulkanWorkload`]), not
+/// from this tail. It exists so the encoder can reserve a fixed-size length array (it does not know
+/// `seg_count` until it has finished encoding) without a second pass over up to megabytes of
+/// sub-payload bytes. A decoder MUST NOT assume `data_offset == 40 + 16 + 4 * seg_count`; it must
+/// read the field, and reject a `data_offset` that is not 4-aligned, that overlaps the length array,
+/// or that lies past the payload.
+///
+/// Sub-payload `i` occupies `[off_i, off_i + seg_len[i])` where `off_0 = data_offset` and
+/// `off_{i+1} = align_up_4(off_i + seg_len[i])`. Every length is guest-controlled and MUST be
+/// bounds-checked against the actual payload length before use (fail-closed). 16 bytes, 4-aligned.
+#[derive(Debug, Clone, Copy, FromBytes, IntoBytes, Immutable, KnownLayout)]
+#[repr(C)]
+pub struct ForwardedBatchTail {
+    /// How many sub-payloads follow. Must be ≥ 1; a host caps it (see `MAX_BATCH_SEGMENTS`).
+    pub seg_count: u32,
+    /// Byte offset from the payload base to sub-payload 0. 4-aligned, ≥ the end of the length array.
+    pub data_offset: u32,
+    /// Reserved, zero. Keeps the tail 16 B so a later field lands without moving `data_offset`.
+    pub _reserved0: u32,
+    /// Reserved, zero.
+    pub _reserved1: u32,
+}
+
 /// Trailing header for a [`vk_op::FORWARDED`] draw. Sits immediately after the fixed
 /// [`VulkanWorkload`] in the `SUBMIT_CMD` payload and is itself followed, in order, by:
 ///   1. vertex-stage SPIR-V — `vertex_spirv_len` bytes (a multiple of 4),
@@ -717,11 +841,12 @@ pub struct ForwardedDrawTail {
 
 /// Trailing header for a [`vk_op::FORWARDED_CMDLIST`] draw (Phase-2b command list). Sits
 /// immediately after the fixed [`VulkanWorkload`] and is followed, **in this exact order**, by:
-///   1. `attr_count` × [`VertexAttrWire`]  (12 B each, 4-aligned),
-///   2. `draw_count` × [`DrawCmdWire`]     (48 B each, 4-aligned),
+///   1. `attr_count` × [`VertexAttrWire`]  (16 B each, 4-aligned),
+///   2. `draw_count` × [`DrawCmdWire`]     (64 B each, 4-aligned),
 ///   3. vertex-stage SPIR-V — `vertex_spirv_len` bytes (multiple of 4),
 ///   4. fragment-stage SPIR-V — `fragment_spirv_len` bytes,
 ///   5. vertex-buffer data — `vertex_data_len` bytes (arbitrary length),
+///   5b. instance-buffer data — `instance_data_len` bytes (ABI 0.23; 0 ⇒ no per-instance stream),
 ///   6. index-buffer data — `index_data_len` bytes (0 ⇒ non-indexed draws),
 ///   7. vertex entry-point name — `vertex_entry_len` bytes (incl. trailing NUL),
 ///   8. fragment entry-point name — `fragment_entry_len` bytes (incl. trailing NUL).
@@ -731,7 +856,7 @@ pub struct ForwardedDrawTail {
 /// pixels) come last, read as raw bytes so their odd lengths never misalign a fixed-layout array.
 /// Full order:
 ///   attrs[attr_count] · draws[draw_count] · texs[tex_count] ·
-///   vSPIR-V · fSPIR-V · vertex data · index data · vertex entry · fragment entry ·
+///   vSPIR-V · fSPIR-V · vertex data · instance data · index data · vertex entry · fragment entry ·
 ///   push-const bytes · UBO bytes (`ubo_len`) · SSBO bytes (`ssbo_len`) ·
 ///   texture pixels (RGBA8, concatenated in `texs` order).
 /// `push_const_len` is a transform block (ABI 0.9); `tex_count` textures (ABI 0.10) bind a sampled
@@ -746,8 +871,10 @@ pub struct ForwardedDrawTail {
 /// it carries no trailing bytes.
 ///
 /// `vertex_stride == 0` means "no vertex buffer" (bufferless, like [`ForwardedDrawTail`] — the
-/// shader synthesizes geometry); otherwise binding 0 has that stride and the `attr_count`
-/// attributes describe it. 84 bytes, 4-byte aligned (ABI 0.17 appended `color_write_mask`).
+/// shader synthesizes geometry); otherwise binding 0 has that stride and the per-vertex
+/// attributes describe it. 128 bytes, 4-byte aligned (ABI 0.17 appended `color_write_mask`; 0.20 the
+/// rect-clear `clear_x/y/w/h`; 0.21 `blend_flags` + `blend_constants`; 0.23 `instance_stride` +
+/// `instance_data_len`).
 #[derive(Debug, Clone, Copy, FromBytes, IntoBytes, Immutable, KnownLayout)]
 #[repr(C)]
 pub struct ForwardedCmdListTail {
@@ -788,6 +915,10 @@ pub struct ForwardedCmdListTail {
     /// fixed-array region after the draws) plus its RGBA8 pixels (in the trailing pixel region). Texture
     /// `i` binds at descriptor set 0 binding `tex_binding + 2i` (sampled image) + `tex_binding + 2i + 1`
     /// (sampler), matching a WGSL `texture_2d`/`sampler` pair. Host-bounded (fail-closed).
+    ///
+    /// Since ABI 0.19 that `tex_binding + 2i` derivation is the LAST resort: a texdesc that sets
+    /// [`sampler_flags::DESC_IDENTITY`] carries its own `(set, binding)` and a reflecting host routes it
+    /// there, so the count no longer implies any binding layout at all.
     pub tex_count: u32,
     /// Total byte length of the uniform-buffer (UBO) block (ABI 0.14) — a SELF-DESCRIBING blob at the
     /// same wire position as before (after the push constants, before the SSBO block). `0` ⇒ no UBOs.
@@ -838,11 +969,118 @@ pub struct ForwardedCmdListTail {
     /// blend 3, blend equation 4–29, `BLEND_CUSTOM` 30, `DEPTH_CLAMP` 31), and this state is needed
     /// whether or not blending is on, so it cannot share the blend-equation bits.
     pub color_write_mask: u32,
+    /// **Rect clear** x (pixels, **signed** — a guest `VkOffset2D` is `int32`), ABI 0.20. Ignored when
+    /// [`clear_w`](Self::clear_w) is `0`. See `clear_w` for what the whole rect means.
+    pub clear_x: i32,
+    /// Rect-clear y (pixels, **signed**), ABI 0.20. Ignored when `clear_w == 0`.
+    pub clear_y: i32,
+    /// **Rect clear width** (pixels), ABI 0.20. `0` ⇒ **no rect clear**: the colour attachment's
+    /// treatment is entirely the op word's load-op, exactly as before this field existed
+    /// ([`vk_op::FORWARDED_CMDLIST`] clears the whole target to `bg`,
+    /// [`vk_op::FORWARDED_CMDLIST_LOAD`] preserves it) — the same "zero width means the whole frame /
+    /// no rect" convention [`DrawCmdWire::sc_w`] and `vp_w` already use, so a zero-filled tail is the
+    /// pre-0.20 behaviour byte for byte.
+    ///
+    /// Non-zero ⇒ the host loads the target (the op is always the LOAD variant when a rect is present)
+    /// and then clears ONLY this rectangle to `bg` — a real `vkCmdClearAttachments` recorded at the
+    /// start of the render pass, which is precisely the guest command it came from.
+    ///
+    /// **Why a rect is needed at all.** The load-op is the whole attachment or nothing, so a clear that
+    /// covers less than the render area had no representation: the guest ICD either over-cleared the
+    /// entire target or, once any draw had been recorded, discarded the clear outright. zink issues
+    /// exactly this shape constantly — `zink_clear()` routes every clear inside an open render pass
+    /// through `vkCmdClearAttachments` (`clear_in_rp`), and `zink_clear_texture_dynamic` clears a
+    /// sub-box of a texture with `loadOp = LOAD` plus a rect (`if (!full_clear)`), i.e. a clear that
+    /// MUST NOT touch the rest of the image. Cogl's damage-driven redraw makes the scissored form the
+    /// common case, not an exotic one.
+    ///
+    /// A rect clear is deliberately NOT expressed as "CPU-fill the guest target between two segments":
+    /// under pass residency (ABI 0.18) the host holds the colour target across a whole guest pass and
+    /// writes it back only after the last segment, so a guest-side fill in the middle would be
+    /// overwritten — and forcing a residency break to avoid that would cost a full readback + preload
+    /// per clear. Letting the host clear inside the target it already owns is both correct and free.
+    pub clear_w: u32,
+    /// Rect-clear height (pixels), ABI 0.20. Ignored when `clear_w == 0`.
+    pub clear_h: u32,
+    /// Which of the trailing blend state is authoritative ([`blend_flags`], ABI 0.21). `0` ⇒ none of
+    /// it is, and the host uses its pre-0.21 defaults — so a zero-filled tail is unchanged.
+    pub blend_flags: u32,
+    /// **Blend constants** (ABI 0.21) — the pipeline's `blendConstants` / the app's
+    /// `vkCmdSetBlendConstants`, i.e. GL's `glBlendColor`. Meaningful only when
+    /// [`blend_flags::CONSTANTS_SET`] is set; see that module for why the flag is required here and was
+    /// not for the 0.20 swizzle.
+    ///
+    /// **This was an advertise-without-honour.** `raster_flags` has forwarded the FULL blend equation
+    /// since ABI 0.15, with the `VkBlendFactor` values stored verbatim — which includes
+    /// `VK_BLEND_FACTOR_CONSTANT_COLOR`/`CONSTANT_ALPHA` and their `ONE_MINUS_` siblings. The guest ICD's
+    /// `vkCmdSetBlendConstants` was an empty stub and the constants appeared nowhere on the wire, so the
+    /// host blended against an unset `(0,0,0,0)`: every `CONSTANT_*` factor evaluated to zero. Captured
+    /// live from Cogl's `blend-strings` conformance case, `raster_flags = 0x401400ac` = srcColor
+    /// `CONSTANT_COLOR` / dstColor `ZERO`, which must produce `#404040` and produced `#000000`.
+    ///
+    /// The host applies them as DYNAMIC state (`VK_DYNAMIC_STATE_BLEND_CONSTANTS` +
+    /// `vkCmdSetBlendConstants`), not baked into the pipeline: Cogl changes `glBlendColor` between
+    /// draws, and baking would multiply the pipeline cache by every constant colour a frame uses.
+    pub blend_constants: [f32; 4],
+    /// **Instance-stream stride** (ABI 0.23) — bytes per INSTANCE in the per-instance vertex stream
+    /// (binding 1), which every [`attr_flags::PER_INSTANCE`] attribute is fetched from at
+    /// `VK_VERTEX_INPUT_RATE_INSTANCE`. `0` ⇒ **there is no instance stream**: every attribute is
+    /// per-vertex and the host binds only binding 0, which is the pre-0.23 layout exactly.
+    ///
+    /// **Zero is a safe spelling for "absent" here**, unlike the 0.21/0.22 markers, because the stride
+    /// is SYNTHESIZED by the guest's gather (the packed size of the per-instance attributes) rather
+    /// than passed through from the app: it is ≥ 4 whenever a single per-instance attribute exists, so
+    /// `0` is not a value a present stream can take. Same convention `vertex_stride == 0` already uses
+    /// for "bufferless". A payload that sets [`attr_flags::PER_INSTANCE`] on any attribute while
+    /// leaving this `0` is malformed and a host MUST reject it fail-closed.
+    pub instance_stride: u32,
+    /// Byte length of the instance-buffer data blob (ABI 0.23), which sits between the vertex data and
+    /// the index data. `0` ⇒ no instance stream. Must be a whole multiple of `instance_stride`, and
+    /// exactly one of the two being zero is malformed — the same paired rule
+    /// `vertex_stride`/`vertex_data_len` already carry.
+    ///
+    /// The instance stream is indexed ABSOLUTELY: element `k` is instance `k`, so a draw with
+    /// [`DrawCmdWire::first_instance`] `= K` and `instance_count = N` reads elements `K .. K+N`. The
+    /// guest packs from element 0 for exactly that reason (same rule the vertex stream follows for
+    /// `first`).
+    pub instance_data_len: u32,
+    /// **Rasterization sample count** (ABI 0.25) — the pipeline's
+    /// `pMultisampleState->rasterizationSamples`. `0` **and** `1` both mean single-sample, so a
+    /// zero-filled tail is the pre-0.25 behaviour exactly; otherwise 2 or 4 (the counts the ICD
+    /// advertises in `framebufferColorSampleCounts`). A host MUST reject any other value fail-closed
+    /// rather than clamping — see `MAX_RASTER_SAMPLES`.
+    ///
+    /// **This field is what lifted desktop GL off 2.1.** `consts->MaxSamples >= 4` is a conjunct of
+    /// Mesa's `ver_3_0` gate (`main/version.c:272`) and, because `ver_3_1 = (ver_3_0 && ...)`, it
+    /// transitively gates every desktop version above 2.1 plus a CORE context of any version (Mesa
+    /// refuses core below 3.1, `version.c:472`). zink answers st's probe from
+    /// `framebufferColorSampleCounts` + `GetPhysicalDeviceImageFormatProperties2().sampleCounts`, and
+    /// zink never sets `fake_sw_msaa`, so there is no software escape hatch — the ICD had to promise
+    /// real 4x, and this is the channel that makes the promise true.
+    ///
+    /// **What the host does with it, and why the target is unchanged.** When this is > 1 the host
+    /// rasterizes into a TRANSIENT multisample colour image and names the ordinary single-sample
+    /// writeback target as that subpass's **resolve attachment**, so the resolve happens on the GPU at
+    /// `EndRenderPass` and the bytes DMA'd back to the guest are ordinary resolved pixels of exactly
+    /// the same size and layout as a single-sample pass. Nothing about the target's format, stride or
+    /// residency changes; the MSAA image never leaves the host.
+    ///
+    /// That is precisely the `EXT_framebuffer_multisample` contract (render multisampled, resolve out)
+    /// and precisely NOT the `ARB_texture_multisample` one (sample a multisample texture): per-sample
+    /// texels do not survive the resolve, which is why the ICD keeps every `sampledImage*SampleCounts`
+    /// at 1x so no app can ask. Do not raise those without giving the wire per-sample storage.
+    ///
+    /// A DEPTH attachment, when [`depth_flags`](Self::depth_flags) asks for one, is allocated at the
+    /// same count — Vulkan requires every attachment in a subpass to agree on `rasterizationSamples`,
+    /// and a depth-tested MSAA pass is the common case (it is what an app asking for a multisampled
+    /// FBO with depth gets). The depth buffer is transient too and is never resolved or read back.
+    pub raster_samples: u32,
 }
 
 /// One sampled texture in a [`ForwardedCmdListTail`] (in the fixed-array region after the draws).
 /// Its `data_len == width*height*bytes_per_pixel([format])` pixels live in the trailing pixel region,
-/// concatenated in texture order. 20 bytes, 4-aligned.
+/// concatenated in texture order. 32 bytes, 4-aligned (ABI 0.19 appended [`set`](Self::set) +
+/// [`binding`](Self::binding); 0.20 appended [`swizzle`](Self::swizzle)).
 #[derive(Debug, Clone, Copy, FromBytes, IntoBytes, Immutable, KnownLayout)]
 #[repr(C)]
 pub struct TextureDescWire {
@@ -853,8 +1091,8 @@ pub struct TextureDescWire {
     /// **Overloaded (ABI 0.14):** when [`sampler_flags::PIXELS_BY_RESID`] is set this field is instead a
     /// `u32` **`res_id`** into the per-VM `ResourceTable`, and the texture contributes ZERO bytes to the
     /// trailing inline-pixel region — the host reads its pixels from the referenced blob's guest-backed
-    /// pages (`ResourceTable::get(res_id).backing[0].addr` → `DmaTable::host_ptr`). The struct stays 20
-    /// bytes, so the layout is byte-identical to the inline-pixel form; only the interpretation of this
+    /// pages (`ResourceTable::get(res_id).backing[0].addr` → `DmaTable::host_ptr`). The struct does not
+    /// grow, so the layout is byte-identical to the inline-pixel form; only the interpretation of this
     /// field changes, selected by the flag (mirrors the `CursorUpdate.shape_ref` + `SHAPE_BY_RESID`
     /// precedent). Lets a compositor forward a full window texture (8+ MiB, over the guest kernel's 1 MiB
     /// contiguous-DMA payload cap) by reference instead of inlining it.
@@ -868,6 +1106,121 @@ pub struct TextureDescWire {
     /// backs (it uploads + samples the image in this format instead of a hardcoded `R8G8B8A8_UNORM`).
     /// The host maps an unknown tag fail-closed (rejects the submit) rather than mis-sizing the copy.
     pub format: u32,
+    /// Descriptor-set index this texture was bound in **on the guest** (ABI 0.19). Meaningful only
+    /// when [`sampler_flags::DESC_IDENTITY`] is set; ignored otherwise (see [`binding`](Self::binding)).
+    pub set: u32,
+    /// Binding number this texture was bound at inside [`set`](Self::set) (ABI 0.19) — the texture's
+    /// IDENTITY, which is what the host now routes it by.
+    ///
+    /// Before 0.19 the wire carried no identity at all and **position was the entire contract**:
+    /// forwarded texture `i` was bound to the `i`-th sampler the host's SPIR-V reflection found,
+    /// both sides sorting by `(set, binding)`. That only holds if the two lists are in bijection,
+    /// and they are not — zink leaves descriptor sets bound across draws, so the guest forwards
+    /// every texture bound in every set while the pipeline samples only some of them. One extra
+    /// forwarded texture shifts every later one onto the wrong sampler. Live item-6 symptom: the
+    /// GNOME desktop-background quad's sampler was handed the shell's 48×48 icon atlas, magnified
+    /// over 1920×1080 in place of the wallpaper; the lock screen's date label sampled a foreign
+    /// glyph atlas and smeared. With the identity on the wire the host binds each texture where the
+    /// guest bound it, and a forwarded texture the pipeline never declares is simply dropped.
+    ///
+    /// The pair is a genuine key, not a hint: zink's `zink_binding()` returns
+    /// `gl_shader_stage * PIPE_MAX_SAMPLERS + index` for a combined image sampler (`PIPE_MAX_SAMPLERS`
+    /// = 32), so the SHADER STAGE is baked into the number — vertex samplers at `0 + index`, fragment
+    /// samplers at `128 + index`. Two samplers can therefore never collide on one `(set, binding)`
+    /// inside a pipeline, which is what makes an exact match well-defined; and it is why the mismatch
+    /// was never an off-by-one but a whole-list skew (a sorted guest list puts a `(2, 0)` texture ahead
+    /// of the `(2, 128)` one the fragment shader actually samples).
+    ///
+    /// `0` is a legal binding, so ABSENCE cannot be spelled by a zero here — it is spelled by
+    /// [`sampler_flags::DESC_IDENTITY`] being clear, in which case both words are ignored and the
+    /// host falls back to the historical positional pairing (a zero-filled texdesc is therefore
+    /// byte- and behaviour-compatible with 0.18). The struct SIZE changed (20 → 28 B), so a pre-0.19
+    /// guest must not talk to a 0.19 host at all: gate on `negotiated_minor >= 19`.
+    pub binding: u32,
+    /// Component swizzle the guest's `VkImageViewCreateInfo::components` asked for (ABI 0.20), packed
+    /// one byte per channel — see [`tex_swizzle`]. The host applies it to the sampled image view it
+    /// creates for this texture, so `textureSample` returns the channels the guest's view names, not
+    /// the raw ones.
+    ///
+    /// **Absence needs NO flag bit, unlike [`set`](Self::set)/[`binding`](Self::binding).** Each byte
+    /// holds a `VkComponentSwizzle` value verbatim, and `VK_COMPONENT_SWIZZLE_IDENTITY` is `0` — so an
+    /// all-zero word is "identity on all four channels", which is exactly the no-op every pre-0.20
+    /// payload implicitly meant. A zero-filled texdesc therefore decodes to the historical unswizzled
+    /// sample: the field is ignore-safe by construction, and `0` cannot be confused with a meaningful
+    /// value the way `set 0, binding 0` could. (The struct SIZE still changed 28 → 32 B, so a pre-0.20
+    /// guest must not talk to a 0.20 host at all: gate on `negotiated_minor >= 20`.)
+    ///
+    /// The guest also NORMALIZES the component-identity mapping `(R, G, B, A)` back to `0` before
+    /// sending, so the common unswizzled texture keeps producing the zero word rather than an
+    /// equivalent-but-noisy `0x06050403`.
+    ///
+    /// Dropping this was never cosmetic. zink sets `caps->texture_swizzle` UNCONDITIONALLY
+    /// (`zink_screen.c`) and puts EVERY GL swizzle into `VkImageViewCreateInfo::components`
+    /// (`zink_context.c` `zink_create_sampler_view`), which includes two things the desktop depends on:
+    ///   * the emulation of `GL_ALPHA` / `GL_LUMINANCE` / `GL_LUMINANCE_ALPHA` as an `R8`/`RG8` image
+    ///     plus a swizzle — without it a luminance glyph atlas samples red-only and an alpha mask
+    ///     samples its coverage in the wrong channel entirely;
+    ///   * `zink_clamp_void_swizzle`, which forces `A = ONE` for an alpha-less texture (an `X8` variant
+    ///     of an RGBA image). mutter's RGB background image (`meta-background-image.c`) is exactly
+    ///     that: with the swizzle dropped the wallpaper samples the image's junk alpha byte instead of
+    ///     a constant 1.0 and composites at an arbitrary opacity.
+    pub swizzle: u32,
+}
+
+/// Component swizzle for a sampled texture ([`TextureDescWire::swizzle`], ABI 0.20) — the guest's
+/// `VkImageViewCreateInfo::components`, packed one byte per channel:
+/// `r | g << 8 | b << 16 | a << 24`.
+///
+/// Each byte is a `VkComponentSwizzle` value **directly** (the same discipline
+/// [`cull_mode`] uses for `VkCullModeFlagBits` and [`raster_flags`]' blend sub-fields use for
+/// `VkBlendFactor`), which is what makes `0` — `VK_COMPONENT_SWIZZLE_IDENTITY` on all four channels —
+/// the correct no-op default with no flag bit to carry it.
+pub mod tex_swizzle {
+    /// `VK_COMPONENT_SWIZZLE_IDENTITY` — this channel reads its own component.
+    pub const IDENTITY: u32 = 0;
+    /// `VK_COMPONENT_SWIZZLE_ZERO` — this channel reads a constant `0`.
+    pub const ZERO: u32 = 1;
+    /// `VK_COMPONENT_SWIZZLE_ONE` — this channel reads a constant `1` (what `zink_clamp_void_swizzle`
+    /// forces on the alpha of an alpha-less texture).
+    pub const ONE: u32 = 2;
+    pub const R: u32 = 3;
+    pub const G: u32 = 4;
+    pub const B: u32 = 5;
+    pub const A: u32 = 6;
+    /// Largest legal channel code; anything above it is a malformed wire (the host fails closed).
+    pub const MAX: u32 = A;
+
+    pub const R_SHIFT: u32 = 0;
+    pub const G_SHIFT: u32 = 8;
+    pub const B_SHIFT: u32 = 16;
+    pub const A_SHIFT: u32 = 24;
+    /// One channel's byte.
+    pub const CHANNEL_MASK: u32 = 0xff;
+
+    /// Pack four channel codes into the wire word.
+    pub const fn pack(r: u32, g: u32, b: u32, a: u32) -> u32 {
+        ((r & CHANNEL_MASK) << R_SHIFT)
+            | ((g & CHANNEL_MASK) << G_SHIFT)
+            | ((b & CHANNEL_MASK) << B_SHIFT)
+            | ((a & CHANNEL_MASK) << A_SHIFT)
+    }
+    /// One channel out of a packed word (`shift` is one of the `*_SHIFT` constants).
+    pub const fn channel(word: u32, shift: u32) -> u32 {
+        (word >> shift) & CHANNEL_MASK
+    }
+    /// `true` when every channel is in range — the host rejects a texdesc that fails this rather than
+    /// guessing at an unknown code.
+    pub const fn is_valid(word: u32) -> bool {
+        channel(word, R_SHIFT) <= MAX
+            && channel(word, G_SHIFT) <= MAX
+            && channel(word, B_SHIFT) <= MAX
+            && channel(word, A_SHIFT) <= MAX
+    }
+    /// `true` when the word is a no-op: the all-zero (all-IDENTITY) encoding the guest normalizes to,
+    /// or the explicit component-identity `(R, G, B, A)` a peer that doesn't normalize would send.
+    pub const fn is_identity(word: u32) -> bool {
+        word == IDENTITY || word == pack(R, G, B, A)
+    }
 }
 
 /// Sampled-texture pixel formats on the wire ([`TextureDescWire::format`], ABI 0.16). Our own small
@@ -904,18 +1257,136 @@ pub mod tex_format {
     pub const B8G8R8A8_UNORM: u32 = 14;
     /// `VK_FORMAT_B8G8R8A8_SRGB` — the sRGB sibling of [`B8G8R8A8_UNORM`]. 4 bytes/pixel.
     pub const B8G8R8A8_SRGB: u32 = 15;
+    /// `VK_FORMAT_R16_UNORM` (GL `R16`) — **2** bytes/pixel. ABI 0.21.
+    ///
+    /// The three 16-bit-per-channel UNORM formats below are the ones `GL_EXT_texture_norm16` is made of.
+    /// Advertising none of them meant zink never exposed the extension, and Cogl — which asks for
+    /// `COGL_PIXEL_FORMAT_RGBA_16161616` in its `offscreen-texture-formats` conformance case — fell
+    /// through `cogl_driver_gles2_pixel_format_to_gl`'s switch into its `g_assert_not_reached()`
+    /// ("code should not be reached") and aborted the whole test binary.
+    pub const R16_UNORM: u32 = 16;
+    /// `VK_FORMAT_R16G16_UNORM` (GL `RG16`) — **4** bytes/pixel. ABI 0.21.
+    pub const R16G16_UNORM: u32 = 17;
+    /// `VK_FORMAT_R16G16B16A16_UNORM` (GL `RGBA16`) — **8** bytes/pixel. ABI 0.21. This is the one
+    /// Cogl names `RGBA_16161616`.
+    pub const R16G16B16A16_UNORM: u32 = 18;
+
+    /// `VK_FORMAT_R32G32B32A32_UINT` (GL `RGBA32UI`) — **16** bytes/pixel. ABI 0.25.
+    ///
+    /// This tag and its `SINT` sibling exist for exactly one reason: `extensions->EXT_texture_integer`
+    /// is a conjunct of Mesa's desktop-GL `ver_3_0` gate (`main/version.c:287`), and st enables it only
+    /// when BOTH `R32G32B32A32_UINT` and `R32G32B32A32_SINT` are supported as `PIPE_BIND_RENDER_TARGET |
+    /// PIPE_BIND_SAMPLER_VIEW` (`st_extensions.c:787` in `rendertarget_mapping`, applied at `:1175`).
+    /// So both must be renderable, not merely sampleable — which is why they are wire render-target
+    /// formats and not just texture formats.
+    ///
+    /// **PURE-INTEGER TARGETS ARE NOT JUST "ANOTHER 16-BYTE FORMAT."** Two host-side rules follow from
+    /// the format being integer rather than normalized, and both are hard requirements, not polish:
+    ///   1. The clear value lives in the `uint32`/`int32` arm of `VkClearColorValue`, never `float32`.
+    ///      Writing the float arm for an integer attachment is undefined behaviour in Vulkan — not a
+    ///      wrong colour, an invalid command. The host converts [`VulkanWorkload::bg`] accordingly.
+    ///   2. Blending must be OFF. There is no integer blending in Vulkan or GL, and a pipeline that
+    ///      enables it on an integer attachment fails validation. The ICD reports neither
+    ///      `COLOR_ATTACHMENT_BLEND_BIT` nor `SAMPLED_IMAGE_FILTER_LINEAR_BIT` for these, so zink will
+    ///      not ask — but the host forces both off from the format anyway rather than trusting the wire.
+    pub const R32G32B32A32_UINT: u32 = 19;
+    /// `VK_FORMAT_R32G32B32A32_SINT` (GL `RGBA32I`) — **16** bytes/pixel. ABI 0.25. See
+    /// [`R32G32B32A32_UINT`] for the integer-target rules; the only difference is the signed clear arm.
+    pub const R32G32B32A32_SINT: u32 = 20;
+
+    /// `VK_FORMAT_BC4_UNORM_BLOCK` (GL `COMPRESSED_RED_RGTC1`) — **block-compressed**, 8 B per 4x4
+    /// block. ABI 0.25.
+    ///
+    /// Tags 21-24 are the four formats `ARB_texture_compression_rgtc` is made of, the second of the
+    /// three conjuncts that pinned desktop GL at 2.1 (`main/version.c:281`). st needs ALL FOUR
+    /// (`st_extensions.c:843`) and only as `PIPE_BIND_SAMPLER_VIEW` (`:1185`) — never render targets.
+    ///
+    /// **THESE ARE THE FIRST WIRE FORMATS WITHOUT A BYTES-PER-PIXEL**, and that is the whole hazard.
+    /// [`bytes_per_pixel`] returns `0` for them ON PURPOSE so that every existing caller — all of which
+    /// size a copy as `w * h * bytes_per_pixel(tag)` — fails closed instead of carving a region that is
+    /// 8x too small. A compressed image occupies `ceil(w/4) * ceil(h/4) * block_bytes(tag)`; use
+    /// [`image_bytes`], which is correct for compressed AND uncompressed tags alike and is the only
+    /// sizing helper new code should reach for.
+    pub const BC4_UNORM: u32 = 21;
+    /// `VK_FORMAT_BC4_SNORM_BLOCK` (GL `COMPRESSED_SIGNED_RED_RGTC1`) — 8 B per 4x4 block. ABI 0.25.
+    pub const BC4_SNORM: u32 = 22;
+    /// `VK_FORMAT_BC5_UNORM_BLOCK` (GL `COMPRESSED_RG_RGTC2`) — 16 B per 4x4 block. ABI 0.25.
+    pub const BC5_UNORM: u32 = 23;
+    /// `VK_FORMAT_BC5_SNORM_BLOCK` (GL `COMPRESSED_SIGNED_RG_RGTC2`) — 16 B per 4x4 block. ABI 0.25.
+    pub const BC5_SNORM: u32 = 24;
+
+    /// `true` for a block-compressed tag (the RGTC/BC family, tags 21-24), for which
+    /// [`bytes_per_pixel`] is meaningless and returns `0`. Use [`image_bytes`] to size these.
+    pub const fn is_block_compressed(tag: u32) -> bool {
+        matches!(tag, BC4_UNORM | BC4_SNORM | BC5_UNORM | BC5_SNORM)
+    }
+
+    /// Bytes per compressed block; `0` for every non-block format. BC4/RGTC1 is one channel at 8 B per
+    /// 4x4 block, BC5/RGTC2 is two channels at 16 B — the standard S3TC-family block sizes the A5000
+    /// decodes in its texture unit.
+    pub const fn block_bytes(tag: u32) -> u32 {
+        match tag {
+            BC4_UNORM | BC4_SNORM => 8,
+            BC5_UNORM | BC5_SNORM => 16,
+            _ => 0,
+        }
+    }
+
+    /// Block edge in texels (4 for every BC format, 1 for uncompressed).
+    pub const fn block_extent(tag: u32) -> u32 {
+        if is_block_compressed(tag) {
+            4
+        } else {
+            1
+        }
+    }
+
+    /// **The one correct size for a `width` x `height` image in `tag`**, for compressed and
+    /// uncompressed tags alike; `0` ⇒ unknown tag (fail closed, never guess).
+    ///
+    /// Uncompressed reduces to the familiar `w * h * bytes_per_pixel`. Compressed rounds UP to whole
+    /// 4x4 blocks — `ceil(w/4) * ceil(h/4) * block_bytes` — which matters for any non-multiple-of-4
+    /// extent: a 6x6 BC4 image is 2x2 blocks = 32 B, not 18. Returns a `u64` because a 16 B/px
+    /// RGBA32 target at 16384x16384 overflows `u32`.
+    pub const fn image_bytes(tag: u32, width: u32, height: u32) -> u64 {
+        if is_block_compressed(tag) {
+            let bw = (width as u64).div_ceil(4);
+            let bh = (height as u64).div_ceil(4);
+            bw * bh * block_bytes(tag) as u64
+        } else {
+            (width as u64) * (height as u64) * bytes_per_pixel(tag) as u64
+        }
+    }
+
+    /// `true` for a PURE-INTEGER colour tag (19/20). The host must clear these through the
+    /// `uint32`/`int32` arm of `VkClearColorValue` and must disable blending on them; see
+    /// [`R32G32B32A32_UINT`].
+    pub const fn is_integer(tag: u32) -> bool {
+        matches!(tag, R32G32B32A32_UINT | R32G32B32A32_SINT)
+    }
 
     /// Bytes per pixel for a `tex_format` tag; `0` ⇒ **unknown** (callers fail-closed on it rather than
     /// mis-sizing the pixel copy). Keep in sync with the host's `map_tex_format` in infinigpu-replay.
+    ///
+    /// This is the single sizing authority for BOTH the inline texture-pixel region (the device decode
+    /// checks `data_len == w*h*bytes_per_pixel`) and the render-target write-back (`w*h*bytes_per_pixel`
+    /// bytes DMA'd to `scanout_addr`), so a tag whose entry here disagrees with the `VkFormat`
+    /// `map_tex_format` picks corrupts memory in both directions. The 0.21 16-bit UNORM trio is
+    /// 2/4/8 B — deliberately spelled out next to the same-width float formats it is easy to confuse
+    /// with (`R16_SFLOAT` 2, `R16G16_SFLOAT` 4, `R16G16B16A16_SFLOAT` 8).
+    /// Since ABI 0.25 this deliberately returns `0` for the block-compressed tags 21-24 as well as for
+    /// an unknown one: they have no bytes-per-PIXEL, and every caller of this helper sizes a copy as
+    /// `w * h * bytes_per_pixel(tag)`, which for a BC image would be 8-16x too large. Failing closed
+    /// there is the point — [`image_bytes`] is the sizing helper that handles both families.
     pub const fn bytes_per_pixel(tag: u32) -> u32 {
         match tag {
             RGBA8_UNORM | R8G8B8A8_SRGB | R32_SFLOAT | R16G16_SFLOAT | B10G11R11_UFLOAT
             | A2B10G10R10_UNORM | E5B9G9R9_UFLOAT | R8G8B8A8_SNORM | B8G8R8A8_UNORM
-            | B8G8R8A8_SRGB => 4,
+            | B8G8R8A8_SRGB | R16G16_UNORM => 4,
             R8_UNORM => 1,
-            R8G8_UNORM | R16_SFLOAT => 2,
-            R16G16B16A16_SFLOAT | R32G32_SFLOAT => 8,
-            R32G32B32A32_SFLOAT => 16,
+            R8G8_UNORM | R16_SFLOAT | R16_UNORM => 2,
+            R16G16B16A16_SFLOAT | R32G32_SFLOAT | R16G16B16A16_UNORM => 8,
+            R32G32B32A32_SFLOAT | R32G32B32A32_UINT | R32G32B32A32_SINT => 16,
             _ => 0,
         }
     }
@@ -925,7 +1396,9 @@ pub mod tex_format {
 pub mod sampler_flags {
     /// Linear min+mag filtering; clear ⇒ nearest.
     pub const LINEAR: u32 = 1 << 0;
-    /// Repeat/wrap addressing; clear ⇒ clamp-to-edge.
+    /// Repeat/wrap addressing **on the U (s) axis**; clear ⇒ clamp-to-edge. Before ABI 0.21 this bit
+    /// (and [`CLAMP_TO_BORDER`]) described the WHOLE sampler — the guest captured only `addressModeU`
+    /// and the host applied that one mode to U, V and W. See [`WRAP_V`].
     pub const REPEAT: u32 = 1 << 1;
     /// Clamp-to-border addressing (ABI 0.15) — takes precedence over [`REPEAT`]: samples outside `[0,1)`
     /// return the border colour in [`BORDER_SHIFT`] instead of the edge texel. `VK_SAMPLER_ADDRESS_MODE_`
@@ -957,10 +1430,72 @@ pub mod sampler_flags {
     /// bit reads `data_len` as a pixel length and over-reads the (absent) inline region → fail-closed
     /// reject, never corruption. Gate on `negotiated_minor >= 14` before sending.
     pub const PIXELS_BY_RESID: u32 = 1 << 5;
+    /// **ABI 0.19 — bind by identity, not by position.** When set, [`super::TextureDescWire::set`] and
+    /// [`super::TextureDescWire::binding`] carry the `(set, binding)` the GUEST bound this texture at,
+    /// and the host routes it to the reflected sampler declared at that exact `(set, binding)` instead
+    /// of to the `i`-th declared sampler.
+    ///
+    /// The bit exists because `set == 0, binding == 0` is a perfectly legal identity, so a zero pair
+    /// cannot mean "absent" the way a zero [`super::tex_format`] tag can mean RGBA8. Clear ⇒ both words
+    /// are ignored and the host keeps the pre-0.19 positional pairing verbatim — the only ignore-safe
+    /// reading, and the one an encoder that zero-fills its texdescs gets for free. Bit 6 (bits 0–5 are
+    /// taken by `LINEAR`/`REPEAT`/`CLAMP_TO_BORDER`/`BORDER` hi+lo/`PIXELS_BY_RESID`).
+    ///
+    /// What it fixes: positional routing silently mis-bound every texture after the first one the
+    /// pipeline did not sample. On the GNOME desktop that painted the wallpaper quad with a 48×48
+    /// icon stretched to 1920×1080 (item-6). Gate on `negotiated_minor >= 19` — but note the struct
+    /// grew 20 → 28 B in the same step, so 0.19 is not wire-compatible with an older peer anyway.
+    pub const DESC_IDENTITY: u32 = 1 << 6;
+
+    /// **ABI 0.21 — the V (t) axis has its own wrap mode.** When set, [`REPEAT_V`] and
+    /// [`CLAMP_TO_BORDER_V`] describe `addressModeV` independently of [`REPEAT`]/[`CLAMP_TO_BORDER`],
+    /// which then describe only `addressModeU`. Clear ⇒ V MIRRORS U, which is exactly what every
+    /// pre-0.21 payload meant (the guest captured `addressModeU` alone and the host set all three axes
+    /// from it), so a texdesc that does not set this bit renders byte-identically to before.
+    ///
+    /// **This bit is not optional decoration.** `TextureDescWire` did NOT change size in 0.21, so —
+    /// unlike `set`/`binding` (0.19) or `swizzle` (0.20) — an older texdesc is byte-compatible and is
+    /// not caught by the struct-size gate. And both V spellings are legal values: "no V bits" is
+    /// clamp-to-edge, which is a real mode a real sampler uses. A bare pair of V bits therefore cannot
+    /// distinguish "V clamps to edge" from "this encoder never heard of per-axis wrap", and reading a
+    /// pre-0.21 `REPEAT`-only texdesc as (repeat_s, clamp_t) would silently change every wrapped
+    /// texture. The marker removes the ambiguity outright.
+    ///
+    /// What it fixes: `wrap-modes` in Cogl's conformance suite builds samplers whose axes differ —
+    /// `(GL_REPEAT, GL_CLAMP_TO_EDGE)` and its mirror — and with one shared bit the T axis wrongly
+    /// repeated. Bit 7 (bits 0–6 are `LINEAR`/`REPEAT`/`CLAMP_TO_BORDER`/`BORDER` hi+lo/
+    /// `PIXELS_BY_RESID`/`DESC_IDENTITY`).
+    pub const WRAP_V: u32 = 1 << 7;
+    /// Repeat/wrap addressing on the V (t) axis (ABI 0.21). Meaningful only with [`WRAP_V`].
+    pub const REPEAT_V: u32 = 1 << 8;
+    /// Clamp-to-border addressing on the V (t) axis (ABI 0.21) — takes precedence over [`REPEAT_V`],
+    /// exactly as [`CLAMP_TO_BORDER`] does over [`REPEAT`]. Meaningful only with [`WRAP_V`]. The border
+    /// COLOUR is not per-axis: Vulkan has one `borderColor` per sampler, so [`border`] still serves both.
+    pub const CLAMP_TO_BORDER_V: u32 = 1 << 9;
+
+    /// Pack the V axis's own wrap mode (always marks it [`WRAP_V`], so "V clamps to edge" survives the
+    /// round trip as itself rather than decaying to "V mirrors U").
+    pub const fn pack_wrap_v(repeat: bool, clamp_to_border: bool) -> u32 {
+        WRAP_V
+            | if repeat { REPEAT_V } else { 0 }
+            | if clamp_to_border { CLAMP_TO_BORDER_V } else { 0 }
+    }
+    /// The V axis's `(repeat, clamp_to_border)` a host should apply: its own bits when [`WRAP_V`],
+    /// else U's (the pre-0.21 one-mode-for-every-axis behaviour).
+    pub const fn wrap_v(flags: u32) -> (bool, bool) {
+        if flags & WRAP_V != 0 {
+            (flags & REPEAT_V != 0, flags & CLAMP_TO_BORDER_V != 0)
+        } else {
+            (flags & REPEAT != 0, flags & CLAMP_TO_BORDER != 0)
+        }
+    }
 }
 
 /// One vertex attribute in a [`ForwardedCmdListTail`] (follows the tail). Describes one input the
-/// vertex shader reads from binding 0. 12 bytes, 4-aligned.
+/// vertex shader reads — from the PER-VERTEX stream (binding 0, stride
+/// [`ForwardedCmdListTail::vertex_stride`]) or, since ABI 0.23, from the PER-INSTANCE stream
+/// (binding 1, stride [`ForwardedCmdListTail::instance_stride`]) when
+/// [`attr_flags::PER_INSTANCE`] is set. 16 bytes, 4-aligned (0.23 appended [`flags`](Self::flags)).
 #[derive(Debug, Clone, Copy, FromBytes, IntoBytes, Immutable, KnownLayout)]
 #[repr(C)]
 pub struct VertexAttrWire {
@@ -968,14 +1503,73 @@ pub struct VertexAttrWire {
     pub location: u32,
     /// [`vk_vformat`].
     pub format: u32,
-    /// Byte offset of this attribute within one vertex.
+    /// Byte offset of this attribute within one **element of its stream** — one vertex for a
+    /// per-vertex attribute, one instance for a [`attr_flags::PER_INSTANCE`] one.
     pub offset: u32,
+    /// [`attr_flags`] (ABI 0.23). `0` ⇒ a per-vertex attribute in binding 0, which is what EVERY
+    /// attribute on this wire meant before the field existed, so a zero-filled attr is unchanged.
+    pub flags: u32,
+}
+
+/// Bit layout of [`VertexAttrWire::flags`] (ABI 0.23) — which vertex-input STREAM the attribute is
+/// fetched from. One bit today; the remaining 31 are headroom (a per-attribute instance divisor is
+/// the obvious next one — `VK_EXT_vertex_attribute_divisor` with a divisor ≠ 1, which the guest
+/// currently collapses by packing one element per instance).
+pub mod attr_flags {
+    /// This attribute is fetched at `VK_VERTEX_INPUT_RATE_INSTANCE` from the instance stream
+    /// (binding 1, stride [`super::ForwardedCmdListTail::instance_stride`]) — one element per
+    /// INSTANCE, indexed by `firstInstance + instance`, not per vertex.
+    ///
+    /// **Why a flag and not a sentinel.** The rate is a genuine two-valued property of the binding
+    /// the guest captured (`VkVertexInputBindingDescription::inputRate`) and nothing else on the wire
+    /// implies it: an attribute's `offset` may legally be 0 in either stream, and both streams may
+    /// legally be present at once. Absence of the bit is not a guess — it is the ONLY thing this
+    /// wire could express before 0.23 (one binding, implicitly `VK_VERTEX_INPUT_RATE_VERTEX`), so
+    /// clear ⇒ per-vertex reproduces every pre-0.23 payload exactly. That is the same argument that
+    /// let 0.20's swizzle skip a marker (`VK_COMPONENT_SWIZZLE_IDENTITY == 0` is the genuine no-op)
+    /// and NOT the 0.21/0.22 situation, where the zero encoding was a legal value whose meaning
+    /// differed from the historical default.
+    pub const PER_INSTANCE: u32 = 1 << 0;
+
+    /// Which stream an attribute reads from: `true` ⇒ the per-instance stream (binding 1), `false` ⇒
+    /// the per-vertex stream (binding 0) — the pre-0.23 reading of every attribute.
+    pub const fn per_instance(flags: u32) -> bool {
+        flags & PER_INSTANCE != 0
+    }
+}
+
+/// Bit layout of [`DrawCmdWire::draw_flags`] (ABI 0.22) — which of the per-draw state that follows is
+/// authoritative. One bit today; the remaining 31 are headroom for the per-draw state still missing
+/// from the wire (depth bias, per-draw stencil reference).
+pub mod draw_flags {
+    /// [`DrawCmdWire::vp_min_depth`] / [`vp_max_depth`](DrawCmdWire::vp_max_depth) are authoritative.
+    /// Clear ⇒ they are absent and the host uses `(0.0, 1.0)` — the Vulkan/GL default and the value
+    /// every host `vk::Viewport` hardcoded before this field existed.
+    ///
+    /// **Why a marker rather than a sentinel.** `(0.0, 1.0)` is the LEGAL default `glDepthRange`, so —
+    /// exactly as with [`blend_flags::CONSTANTS_SET`] — absence must not be inferred from a legal
+    /// value. It deliberately does NOT hang off `vp_w == 0` either: that sentinel already means "no
+    /// viewport rect, fall back to the full render target", which is an independent fact from "this
+    /// draw carries a depth range", and a full-frame viewport with a custom depth range is perfectly
+    /// well-formed. Conflating the two would read as a bug the next time someone touches it.
+    pub const DEPTH_RANGE_SET: u32 = 1 << 0;
+
+    /// The `(min, max)` depth range a host should apply: the packed pair when [`DEPTH_RANGE_SET`],
+    /// else the pre-0.22 `(0.0, 1.0)`.
+    pub const fn depth_range(flags: u32, min: f32, max: f32) -> (f32, f32) {
+        if flags & DEPTH_RANGE_SET != 0 {
+            (min, max)
+        } else {
+            (0.0, 1.0)
+        }
+    }
 }
 
 /// One draw command in a [`ForwardedCmdListTail`] (follows the attribute array). Mirrors a guest
 /// `vkCmdDraw`/`vkCmdDrawIndexed`. Whether it is indexed is decided list-wide by
 /// `index_data_len != 0` (a single index buffer serves the list — the common "one mesh, many draws"
-/// shape). 48 bytes, 4-aligned (ABI 0.17 appended the scissor; it was 32).
+/// shape). 64 bytes, 4-aligned (ABI 0.17 appended the scissor, taking it 32 → 48; 0.22 the depth range
+/// + its marker, 48 → 60; 0.23 `first_instance`, 60 → 64).
 #[derive(Debug, Clone, Copy, FromBytes, IntoBytes, Immutable, KnownLayout)]
 #[repr(C)]
 pub struct DrawCmdWire {
@@ -1009,6 +1603,50 @@ pub struct DrawCmdWire {
     pub sc_w: u32,
     /// Scissor height (pixels). Ignored when `sc_w == 0`.
     pub sc_h: u32,
+    /// Viewport **minDepth** (ABI 0.22) — the near end of `glDepthRange` /
+    /// `VkViewport::minDepth`. Meaningful only with [`draw_flags::DEPTH_RANGE_SET`].
+    pub vp_min_depth: f32,
+    /// Viewport **maxDepth** (ABI 0.22) — the far end. Meaningful only with
+    /// [`draw_flags::DEPTH_RANGE_SET`].
+    ///
+    /// **What this fixes.** The depth range was dropped at ALL THREE layers: the guest ICD's
+    /// `vkCmdSetViewport` kept only `x/y/w/h`, the wire had no field, and every `vk::Viewport` the host
+    /// built hardcoded `min_depth: 0.0, max_depth: 1.0`. It remaps NDC z into the depth buffer
+    /// (`z_window = minDepth + z_ndc * (maxDepth - minDepth)`), so dropping it silently changes which
+    /// fragments win the depth test whenever an app uses a non-default range.
+    ///
+    /// Cogl's `depth-test` conformance case is exactly that, and it isolates the field by elimination:
+    /// seven of its eight sub-cases pass, `(3,0)` already exercises `GREATER`, and the only remaining
+    /// variable in the failing one is that its two rectangles use `glDepthRange(0.5, 1)` and
+    /// `glDepthRange(0, 0.5)` — the near-by-depth rectangle is made the far one by range alone.
+    ///
+    /// It rides in `DrawCmdWire`, not the tail, for the same reason the 0.17 scissor does: viewport
+    /// state is PER DRAW and is deliberately excluded from the guest's `infinigpu_state_differs`, so a
+    /// `vkCmdSetViewport` between two draws does not split a segment and the two may legitimately
+    /// differ inside one submit.
+    pub vp_max_depth: f32,
+    /// [`draw_flags`] — which of the per-draw state above is authoritative (ABI 0.22). `0` ⇒ none of
+    /// it, and the host uses its pre-0.22 defaults, so a zero-filled draw is unchanged.
+    pub draw_flags: u32,
+    /// `vkCmdDraw`/`vkCmdDrawIndexed`'s **`firstInstance`** (ABI 0.23) — the first instance index,
+    /// which both offsets the fetch from every [`attr_flags::PER_INSTANCE`] attribute and is the base
+    /// of `gl_InstanceIndex`.
+    ///
+    /// **No marker bit, deliberately.** `0` is both the value a zero-filled draw carries and EXACTLY
+    /// what the host passed before this field existed (`cmd_draw(count, inst, first, 0)` — a literal
+    /// zero in the record path). Absence and an explicit `0` therefore describe the same draw, so
+    /// there is nothing for a marker to disambiguate. This is the 0.20-swizzle rule (the zero encoding
+    /// IS the historical no-op), not the 0.21/0.22 one — there the zero encoding was a legal value
+    /// whose meaning (`(0,0,0,0)` constants, a `(0.0, 0.0)` depth range) differed from the default the
+    /// host had been using, so absence needed its own bit.
+    ///
+    /// **What it fixes.** GTK4's GSK renderer draws every operation of a frame as
+    /// `vkCmdDraw(6, n_ops, 0, op_index)` with the operation's geometry in per-instance attributes
+    /// (`gsk_gpu_shader_op_vk_command`, `gskgpushaderop.c:138`), so `firstInstance` IS the operation
+    /// selector. Dropping it collapsed every operation in a frame onto the first one's data. Not
+    /// GTK-specific: zink maps `glVertexAttribDivisor` onto a per-instance binding too, and we
+    /// advertise `VK_EXT_vertex_attribute_divisor`.
+    pub first_instance: u32,
 }
 
 /// `DISPLAY_SCANOUT` payload (see [`encoding::DISPLAY_SCANOUT`]): the guest's real

@@ -281,7 +281,11 @@ fn walk(words: &[u32], stage: vk::ShaderStageFlags) -> Option<Vec<ReflectedRes>>
         }
         out.push(ReflectedRes { set, binding, ty, count, stages: stage });
     }
-    // Sorted by (set, binding): the order the texture routing contract is expressed in.
+    // Sorted by (set, binding) — a stable, diffable order for the layout groups and the log, NOT a
+    // routing contract: since ABI 0.19 a forwarded texture is matched to its slot by an exact
+    // (set, binding) lookup, never by position. The list is deliberately SPARSE — zink's
+    // `zink_binding()` is `gl_shader_stage * 32 + index`, so a fragment sampler is binding 128+ with
+    // nothing declared between 0 and 128 — and no caller may assume contiguity.
     out.sort_by_key(|r| (r.set, r.binding));
     Some(out)
 }

@@ -13,6 +13,8 @@
 #include <stddef.h>
 #include <string.h>
 #include "infinigpu_abi.h"
+/* ABI 0.24: INFINIGPU_BATCH_DATA_OFFSET / INFINIGPU_MAX_BATCH_SEGMENTS live with the encoder. */
+#include "infinigpu_forwarded.h"
 
 /*
  * The ring index page — mirrors wire::RingIndices (host consumer: infinigpu_ring::Indices). One
@@ -135,4 +137,15 @@ uint32_t igpu_gref_flush(uint8_t *buf, uint32_t res_id, uint32_t x, uint32_t y,
 	b._reserved = 0;
 	memcpy(buf, &b, sizeof(b));
 	return (uint32_t)sizeof(b);
+}
+
+/*
+ * ABI 0.24 segment batching: expose the ICD's INFINIGPU_BATCH_DATA_OFFSET to the Rust test. The
+ * constant is derived from INFINIGPU_MAX_BATCH_SEGMENTS and two struct sizes, so recomputing it in
+ * Rust would create a second definition that could quietly drift from the encoder's. Reading it out
+ * of the C is the same discipline the _Static_asserts above use for the wire structs.
+ */
+size_t igpu_gref_batch_data_offset(void)
+{
+	return INFINIGPU_BATCH_DATA_OFFSET;
 }

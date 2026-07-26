@@ -84,6 +84,7 @@ fn main() {
                     bg,
                     infinigpu_replay::PassLoad::Clear,
                     0,
+                    1, // ABI 0.25: single-sample — this benchmark measures the steady-state hot path
                     0,
                     true,
                     &draw,

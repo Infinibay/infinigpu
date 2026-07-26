@@ -42,6 +42,19 @@ unsafe extern "C" {
     ) -> u32;
     fn igpu_gref_flush(buf: *mut u8, res_id: u32, x: u32, y: u32, w: u32, h: u32) -> u32;
 
+    // ABI 0.24 segment batching: the C header encoder shared with the ICD, plus a tiny shim that
+    // exposes the C-side layout constant so the test cannot silently disagree with it.
+    fn infinigpu_encode_batch_header(
+        out: *mut u8,
+        cap: usize,
+        width: u32,
+        height: u32,
+        color_format: u32,
+        seg_lens: *const u32,
+        seg_count: u32,
+    ) -> usize;
+    fn igpu_gref_batch_data_offset() -> usize;
+
     // The forwarded-draw encoder shared with the Mesa ICD (guest/icd/infinigpu_forwarded.c).
     fn infinigpu_encode_forwarded(
         out: *mut u8,
@@ -84,6 +97,10 @@ unsafe extern "C" {
         attr_count: u32,
         vertex_data: *const u8,
         vertex_data_len: u32,
+        // ABI 0.23 per-INSTANCE stream (binding 1). 0/NULL/0 ⇒ absent, the pre-0.23 payload.
+        instance_stride: u32,
+        instance_data: *const u8,
+        instance_data_len: u32,
         index_data: *const u8,
         index_data_len: u32,
         index_type: u32,
@@ -105,6 +122,17 @@ unsafe extern "C" {
         texpix_len: u32,
         raster_flags: u32,
         color_write_mask: u32,
+        clear_rect: *const i32,
+        blend_constants: *const f32,
+        // ABI 0.25 MULTISAMPLE. This MUST be declared: the C definition
+        // (guest/icd/infinigpu_forwarded.h) takes it as its final parameter, and omitting it here is
+        // undefined behaviour — the encoder reads the sample count from an uninitialised stack slot
+        // and stamps it into every payload's `ForwardedCmdListTail::raster_samples`. It was masked
+        // only because the device clamps anything that is not 2 or 4 back to 1; the moment the stale
+        // slot happened to hold a 2 or a 4 (both very common small integers here — a draw count, an
+        // attr count, a stride) the fixture would silently become a multisample payload and the
+        // byte-for-byte batch fixtures would stop being reproducible across build profiles.
+        raster_samples: u32,
     ) -> usize;
 
     // The EDS1 static-vs-dynamic state resolver the ICD's driver_submit uses to fold the app's
@@ -186,6 +214,11 @@ pub fn encode_forwarded_cmdlist(
     vertex_stride: u32,
     attrs: &[infinigpu_abi::wire::VertexAttrWire],
     vertex_data: &[u8],
+    // ABI 0.23 per-INSTANCE stream (binding 1) — one element per instance, fetched at
+    // `firstInstance + instance`. `(0, &[])` ⇒ no instance stream, which is the pre-0.23 wire byte for
+    // byte; every attribute then reads binding 0 at VK_VERTEX_INPUT_RATE_VERTEX, as it always did.
+    instance_stride: u32,
+    instance_data: &[u8],
     index_data: &[u8],
     index_u32: bool,
     topology: u32,
@@ -203,14 +236,27 @@ pub fn encode_forwarded_cmdlist(
     // ABI 0.17 `color_write_mask` bitfield (`wire::color_write_mask::pack`); `0` ⇒ RGBA, the pre-0.17
     // default, so a caller that passes 0 gets the historical bytes.
     color_write_mask: u32,
+    // ABI 0.20 rect clear `[x, y, w, h]`; `None` ⇒ no rect clear (the load-op alone decides the
+    // attachment), which is the pre-0.20 wire byte for byte.
+    clear_rect: Option<[i32; 4]>,
+    // ABI 0.21 blend constants (the app's glBlendColor). `None` ⇒ the field is ABSENT: the encoder
+    // leaves `blend_flags`/`blend_constants` zero and the host uses `(0,0,0,0)`, the pre-0.21 wire byte
+    // for byte. `Some([0.0; 4])` is a DIFFERENT payload — an explicit all-zero constant colour, which
+    // is a legal value and is exactly why the field needs a marker bit rather than a zero sentinel.
+    blend_constants: Option<[f32; 4]>,
 ) -> Vec<u8> {
-    let cap = 128
+    // The fixed header is counted EXACTLY (it was a hardcoded 128 B of slack, which the ABI 0.20 tail
+    // growth 84 → 100 B silently overran — the encoder then returned 0 and every interop test failed
+    // on "did not fit" rather than on anything to do with the new field).
+    let cap = std::mem::size_of::<infinigpu_abi::wire::VulkanWorkload>()
+        + std::mem::size_of::<infinigpu_abi::wire::ForwardedCmdListTail>()
         + vspirv.len() * 4
         + fspirv.len() * 4
-        + attrs.len() * 12
-        + std::mem::size_of_val(draws) // DrawCmdWire is 48 B since ABI 0.17 (was 32)
-        + std::mem::size_of_val(texs) // TextureDescWire is 20 B since ABI 0.16 (was 16)
+        + std::mem::size_of_val(attrs) // VertexAttrWire is 16 B since ABI 0.23 (was 12)
+        + std::mem::size_of_val(draws) // DrawCmdWire is 64 B since ABI 0.23 (60 in 0.22, 48 in 0.17)
+        + std::mem::size_of_val(texs) // TextureDescWire is 32 B since ABI 0.20 (28 in 0.19, 20 in 0.16)
         + vertex_data.len()
+        + instance_data.len()
         + index_data.len()
         + push_const.len()
         // The UBO block is self-describing (ABI 0.14): one `[binding][len]` header per record. It used
@@ -248,6 +294,9 @@ pub fn encode_forwarded_cmdlist(
             attrs.len() as u32,
             vertex_data.as_ptr(),
             vertex_data.len() as u32,
+            instance_stride,
+            instance_data.as_ptr(),
+            instance_data.len() as u32,
             index_data.as_ptr(),
             index_data.len() as u32,
             if index_u32 { 1 } else { 0 },
@@ -269,6 +318,22 @@ pub fn encode_forwarded_cmdlist(
             texpix.len() as u32,
             raster_flags,
             color_write_mask,
+            clear_rect.as_ref().map_or(std::ptr::null(), |r| r.as_ptr()),
+            blend_constants.as_ref().map_or(std::ptr::null(), |c| c.as_ptr()),
+            // ABI 0.25 `raster_samples`, passed EXPLICITLY. Until now this argument was simply absent
+            // from the `extern "C"` block while the C definition required it, so the encoder read the
+            // sample count off an uninitialised stack slot: undefined behaviour, and a payload whose
+            // multisample field varied with build profile and with whatever the caller last left in
+            // that slot. `1` is single-sample, which reproduces the pre-0.25 payload byte for byte —
+            // i.e. every existing fixture keeps its exact expected bytes, now by construction instead
+            // of by luck.
+            //
+            // KNOWN GAP, stated rather than papered over: this wrapper therefore only ever encodes
+            // single-sample payloads, so the conformance suite still has NO coverage of a
+            // `raster_samples` of 2 or 4 crossing the C encoder. Closing it means threading the count
+            // through this wrapper and its 15 call sites; until that lands, the multisample wire field
+            // is proven only by the host-side GPU test, not by the C-vs-Rust byte comparison.
+            1,
         )
     };
     assert!(n > 0, "C cmdlist encoder returned 0 (degenerate geometry or did not fit)");
@@ -322,6 +387,50 @@ pub fn encode_forwarded(
     assert!(n > 0, "C encoder returned 0 (payload did not fit the buffer)");
     out.truncate(n);
     out
+}
+
+/// Assemble a `vk_op::FORWARDED_CMDLIST_BATCH` payload (ABI 0.24) out of already-encoded
+/// single-segment payloads, using the C header encoder the guest ICD uses and the C layout macros for
+/// the data offset and the 4-byte sub-payload alignment. The sub-payloads are copied in VERBATIM —
+/// that is the property under test: a batched segment must be byte-for-byte the segment sent alone,
+/// so the host can decode it with the unmodified single-segment decoder.
+pub fn encode_forwarded_batch(
+    width: u32,
+    height: u32,
+    color_format: u32,
+    segments: &[Vec<u8>],
+) -> Vec<u8> {
+    assert!(!segments.is_empty(), "a batch carries at least one segment");
+    let data_off = unsafe { igpu_gref_batch_data_offset() };
+    let lens: Vec<u32> = segments.iter().map(|s| s.len() as u32).collect();
+    // Header + every sub-payload padded up to its 4-byte start.
+    let body: usize = segments.iter().map(|s| (s.len() + 3) & !3usize).sum();
+    let mut out = vec![0u8; data_off + body];
+    let n = unsafe {
+        infinigpu_encode_batch_header(
+            out.as_mut_ptr(),
+            out.len(),
+            width,
+            height,
+            color_format,
+            lens.as_ptr(),
+            lens.len() as u32,
+        )
+    };
+    assert_eq!(n, data_off, "C batch header must occupy exactly the reserved region");
+    let mut off = data_off;
+    for s in segments {
+        out[off..off + s.len()].copy_from_slice(s);
+        off = (off + s.len() + 3) & !3usize;
+    }
+    out.truncate(off);
+    out
+}
+
+/// The C `INFINIGPU_BATCH_DATA_OFFSET` — where sub-payload 0 starts. Read from C rather than
+/// recomputed in Rust so a change to `INFINIGPU_MAX_BATCH_SEGMENTS` cannot desynchronize the two.
+pub fn batch_data_offset() -> usize {
+    unsafe { igpu_gref_batch_data_offset() }
 }
 
 /// Push one descriptor through the C SPSC producer. Returns the assigned seqno (0 if the ring is

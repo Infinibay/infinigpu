@@ -134,17 +134,37 @@ pub struct ForwardedDraw<'a> {
     pub geometry: Option<Geometry<'a>>,
 }
 
+/// One segment of a batched guest render pass (ABI 0.24 — see
+/// [`HostGpu::render_forwarded_batch_present`]). `bg` is that segment's own clear colour: only a
+/// pass's FIRST segment ever owns a clear, but the field is carried per segment because the wire
+/// does — each sub-payload is a complete forwarded submit, and folding them into a shared value here
+/// would be the host inventing a fact the guest did not send.
+pub struct BatchSegment<'a> {
+    pub bg: [f32; 4],
+    pub draw: ForwardedDraw<'a>,
+}
+
 /// One vertex attribute: what the vertex shader reads at `location`, its format, and its byte
 /// offset within a vertex. Formats are the wire's `infinigpu_abi::wire::vk_vformat` u32 (mapped by
 /// [`map_vformat`]) so this public API needn't depend on ash — same discipline as [`topology`].
 ///
 /// [`topology`]: ForwardedDraw::topology
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Default)]
 pub struct VertexAttr {
     pub location: u32,
     /// Wire `vk_vformat` u32.
     pub format: u32,
+    /// Byte offset within one element of the attribute's STREAM — one vertex normally, one INSTANCE
+    /// when [`per_instance`](Self::per_instance) is set.
     pub offset: u32,
+    /// ABI 0.23 (`attr_flags::PER_INSTANCE`): fetch this attribute from the per-INSTANCE stream
+    /// ([`Geometry::instance_data`], binding 1, `VK_VERTEX_INPUT_RATE_INSTANCE`) instead of the
+    /// per-vertex one. `false` ⇒ binding 0, which is what every attribute on this wire meant before.
+    ///
+    /// The host used to build one binding at `VK_VERTEX_INPUT_RATE_VERTEX` unconditionally, so an
+    /// app's per-instance data was read once per VERTEX starting at element 0 — every instance got the
+    /// first one's values.
+    pub per_instance: bool,
 }
 
 /// One draw in a forwarded command list — a `vkCmdDraw`/`vkCmdDrawIndexed` with its own viewport and
@@ -167,6 +187,22 @@ pub struct DrawCmd {
     /// applied. Per-draw, like the viewport: Cogl changes its clip between draws of one pass, and
     /// without it clipped content bled outside its clip rectangle (item-6).
     pub scissor: [i32; 4],
+    /// Viewport depth range `(minDepth, maxDepth)` (ABI 0.22) — the guest's `glDepthRange`. `None` ⇒
+    /// the pre-0.22 `(0.0, 1.0)`, which is what every host viewport hardcoded before this existed.
+    ///
+    /// It remaps NDC z into the depth buffer (`z_window = min + z_ndc * (max - min)`), so it decides
+    /// which fragments win the depth test. Per-DRAW, like the viewport rect and the scissor: a
+    /// `vkCmdSetViewport` between two draws does not split a guest segment, so two draws in ONE submit
+    /// may carry different ranges — precisely the shape Cogl's `depth-test` uses to make its
+    /// nearest-by-depth rectangle the farthest by range.
+    pub depth_range: Option<[f32; 2]>,
+    /// `firstInstance` (ABI 0.23) — the first instance index, which offsets the fetch from every
+    /// [`VertexAttr::per_instance`] attribute and is the base of `gl_InstanceIndex`. `0` is both the
+    /// default and what this host passed to `cmd_draw` before the field existed.
+    ///
+    /// GTK4's GSK renderer draws every operation of a frame as `vkCmdDraw(6, n_ops, 0, op_index)` with
+    /// the operation's geometry in per-instance attributes, so this IS the operation selector.
+    pub first_instance: u32,
 }
 
 /// Depth-test state for a forwarded mesh (Phase-2d). Applies to the whole draw list. When present
@@ -181,6 +217,18 @@ pub struct DepthState {
     pub write: bool,
     /// Wire compare-op (`infinigpu_abi::wire::depth_compare`); mapped by [`map_compare`].
     pub compare: u32,
+    /// **DEPTH RESIDENCY** (ABI 0.21, `depth_flags::LOAD`): this submit must `LOAD` the depth
+    /// attachment the host already holds for its render target instead of clearing it to the far plane.
+    ///
+    /// It is what makes depth survive a guest render-pass BOUNDARY. ABI 0.18's pass residency keeps
+    /// depth only within one pass (a `PassLoad::Resident` segment), and Cogl opens a new render pass for
+    /// every depth-state change — so the draw that should occlude and the draw it should occlude landed
+    /// in two passes, each of which cleared depth first. `false` ⇒ clear, the pre-0.21 behaviour.
+    ///
+    /// A request, not a promise: the host honours it only while it genuinely still holds that target's
+    /// depth image (`SizedScratch::depth_valid`), and otherwise clears — loading an undefined depth
+    /// image would be worse than the bug this fixes.
+    pub load: bool,
 }
 
 impl DepthState {
@@ -199,7 +247,15 @@ pub struct Geometry<'a> {
     pub vertex_data: &'a [u8],
     /// Bytes per vertex (binding 0 stride). Must be non-zero when `vertex_data` is non-empty.
     pub vertex_stride: u32,
-    /// Vertex-input attribute layout the vertex shader reads.
+    /// PER-INSTANCE vertex bytes (binding 1, ABI 0.23) — one element per instance, fetched at
+    /// `firstInstance + instance`. Empty ⇒ no instance stream (every pre-0.23 payload).
+    pub instance_data: &'a [u8],
+    /// Bytes per instance (binding 1 stride). `0` ⇒ no instance stream; must be non-zero exactly when
+    /// `instance_data` is non-empty. A list may carry ONLY this stream (`vertex_stride == 0`): that is
+    /// GSK, whose vertex shader derives its quad corners from `gl_VertexIndex`.
+    pub instance_stride: u32,
+    /// Vertex-input attribute layout the vertex shader reads. Each attribute names its own stream via
+    /// [`VertexAttr::per_instance`].
     pub attrs: &'a [VertexAttr],
     /// Index bytes; empty ⇒ non-indexed draws.
     pub index_data: &'a [u8],
@@ -213,14 +269,20 @@ pub struct Geometry<'a> {
     /// `var<push_constant>` / `layout(push_constant)`. Empty ⇒ an empty pipeline layout (no
     /// transform, raw NDC). Applied to the VERTEX|FRAGMENT stages at offset 0 before the draws.
     pub push_constants: &'a [u8],
-    /// Sampled textures (Phase-2c) bound into descriptor set 0. Texture `i` binds a sampled image at
-    /// `tex_binding + 2i` and a sampler at `tex_binding + 2i + 1`, matching consecutive WGSL
-    /// `texture_2d`/`sampler` pairs — the layout a real material shader (albedo/normal/roughness/…) uses.
-    /// Empty ⇒ untextured. Capped at [`MAX_TEXTURES`].
+    /// Sampled textures (Phase-2c). Each one goes to the reflected sampler declared at ITS OWN
+    /// [`Texture::desc_id`] `(set, binding)` (ABI 0.19); one whose identity nothing declares is dropped,
+    /// which is the normal case — the guest forwards every texture bound in every set, not just the ones
+    /// this pipeline samples. Without an identity (or when reflection failed and the layout was
+    /// synthesized positionally) the pre-0.19 fallback applies: texture `i` → the `i`-th declared
+    /// sampler, i.e. a sampled image at `tex_binding + 2i` and a sampler at `tex_binding + 2i + 1`,
+    /// matching consecutive WGSL `texture_2d`/`sampler` pairs — the layout a real material shader
+    /// (albedo/normal/roughness/…) uses. Empty ⇒ untextured. Capped at [`MAX_TEXTURES`].
     pub textures: &'a [Texture<'a>],
-    /// Base binding of texture 0's sampled image (its sampler is at `tex_binding + 1`; texture `i` at
-    /// `tex_binding + 2i` / `+ 2i + 1`). `0` ⇒ image@0 / sampler@1 (the pre-UBO default). Non-zero lets a
-    /// UBO and the textures share set 0 at distinct bindings. Ignored when `textures` is empty.
+    /// Base binding of texture 0's sampled image on the POSITIONAL fallback (its sampler is at
+    /// `tex_binding + 1`; texture `i` at `tex_binding + 2i` / `+ 2i + 1`). `0` ⇒ image@0 / sampler@1 (the
+    /// pre-UBO default). Non-zero lets a UBO and the textures share set 0 at distinct bindings. Ignored
+    /// when `textures` is empty, and ignored per-texture once [`Texture::desc_id`] carries the real
+    /// identity (ABI 0.19) — it only still drives the legacy set-0 layout synthesis.
     pub tex_binding: u32,
     /// Uniform buffers (Phase-2c) bound at descriptor set 0, each at its own `binding` (VERTEX|FRAGMENT),
     /// for a shader's `var<uniform>` blocks. Empty ⇒ no UBOs. ABI 0.14 carries SEVERAL — zink's
@@ -248,6 +310,31 @@ pub struct Geometry<'a> {
     /// opaque-WHITE geometry, including a full-screen quad, drawn under
     /// `glColorMask(FALSE,FALSE,FALSE,FALSE)` — got composited as solid white over the desktop (item-6).
     pub color_write_mask: u32,
+    /// Rect clear `(x, y, w, h)` in pixels (ABI 0.20), already unpacked from the wire's
+    /// `clear_x/clear_y/clear_w/clear_h`. `None` (which is what a zero `clear_w` decodes to) ⇒ the
+    /// colour attachment's treatment is entirely the submit's load-op, exactly as before this existed.
+    ///
+    /// `Some` ⇒ the host records a real `vkCmdClearAttachments` for that rectangle, to the frame's
+    /// background colour, at the start of the render pass — the guest command it came from, replayed
+    /// as itself. The submit always arrives as the LOAD variant when a rect is present, so everything
+    /// OUTSIDE the rectangle is preserved; that is the whole point (`zink_clear_texture_dynamic`
+    /// clears a sub-box with `loadOp = LOAD`, and Cogl's damage-driven redraw clears only the damaged
+    /// region). `x`/`y` are signed (a guest `VkOffset2D`) and clamped into the target when applied.
+    pub clear_rect: Option<[i32; 4]>,
+    /// **Blend constants** (ABI 0.21) — the guest pipeline's `blendConstants` / its
+    /// `vkCmdSetBlendConstants`, i.e. GL's `glBlendColor`. Already resolved from the wire, so `[0.0; 4]`
+    /// here means the pre-0.21 default (which is also `VkPipelineColorBlendStateCreateInfo`'s own
+    /// default, and what the host silently blended against while this was missing).
+    ///
+    /// Applied as DYNAMIC state (`vkCmdSetBlendConstants`), NOT baked into the pipeline — so it is
+    /// deliberately absent from [`PipelineKey`]. Cogl changes `glBlendColor` between draws; baking it
+    /// would fork the pipeline cache per constant colour for no benefit.
+    ///
+    /// Without it, every `VK_BLEND_FACTOR_CONSTANT_*` in the ABI-0.15 blend equation — which
+    /// [`raster_flags`](Self::raster_flags) has forwarded faithfully all along — evaluated against
+    /// `(0,0,0,0)` and collapsed to black. Cogl's `blend-strings` case is exactly that: `raster_flags`
+    /// `0x401400ac` (srcColor `CONSTANT_COLOR`, dstColor `ZERO`) rendering `#000000` for `#404040`.
+    pub blend_constants: [f32; 4],
 }
 
 /// Max sampled textures a single forwarded draw may bind into descriptor set 0 (Phase-2c multi-texture).
@@ -285,18 +372,31 @@ pub struct StorageBlock<'a> {
 }
 
 /// Sampler configuration for a forwarded [`Texture`].
+///
+/// Addressing is **per axis** since ABI 0.21: `repeat`/`clamp_to_border` describe U (s) and
+/// `repeat_v`/`clamp_to_border_v` describe V (t). The wire's `WRAP_V` marker is already resolved by the
+/// time a `SamplerCfg` exists — an older texdesc arrives here with the V pair equal to the U pair, which
+/// is what one shared mode always meant. An in-process caller that sets only the U pair gets
+/// `Default`'s `false, false` on V, i.e. clamp-to-edge; set both pairs to describe a wrapped texture.
 #[derive(Clone, Copy, Default)]
 pub struct SamplerCfg {
     /// Linear min+mag filtering; `false` ⇒ nearest.
     pub linear: bool,
-    /// Repeat/wrap addressing; `false` ⇒ clamp-to-edge. Ignored when [`clamp_to_border`](Self::clamp_to_border).
+    /// Repeat/wrap addressing on **U (s)**; `false` ⇒ clamp-to-edge. Ignored when [`clamp_to_border`](Self::clamp_to_border).
     pub repeat: bool,
-    /// Clamp-to-border addressing (ABI 0.15) — overrides `repeat`. Samples outside `[0,1)` return the
-    /// [`border`](Self::border) colour rather than the edge texel (shadow maps, decal atlases).
+    /// Clamp-to-border addressing on **U (s)** (ABI 0.15) — overrides `repeat`. Samples outside `[0,1)`
+    /// return the [`border`](Self::border) colour rather than the edge texel (shadow maps, decal atlases).
     pub clamp_to_border: bool,
-    /// Border-colour preset when [`clamp_to_border`](Self::clamp_to_border): one of the
-    /// `sampler_flags::BORDER_*` values (0 = transparent black, 1 = opaque black, 2 = opaque white).
+    /// Border-colour preset when clamping to border: one of the `sampler_flags::BORDER_*` values
+    /// (0 = transparent black, 1 = opaque black, 2 = opaque white). **Not** per-axis — Vulkan carries one
+    /// `borderColor` per sampler, so it serves whichever axes clamp to border.
     pub border: u8,
+    /// Repeat/wrap addressing on **V (t)** (ABI 0.21). Independent of `repeat`: Cogl's `wrap-modes`
+    /// conformance case builds `(GL_REPEAT, GL_CLAMP_TO_EDGE)` samplers and its mirror, and one shared
+    /// mode wrongly repeated T.
+    pub repeat_v: bool,
+    /// Clamp-to-border addressing on **V (t)** (ABI 0.21) — overrides `repeat_v`.
+    pub clamp_to_border_v: bool,
 }
 
 /// A sampled texture forwarded from the guest: tightly-packed pixels (`width*height*format_bpp(format)`
@@ -314,6 +414,65 @@ pub struct Texture<'a> {
     /// [`vk::Format::R8G8B8A8_UNORM`] for the classic RGBA8 texture.
     pub format: vk::Format,
     pub sampler: SamplerCfg,
+    /// The descriptor `(set, binding)` the GUEST bound this texture at (ABI 0.19), when the wire
+    /// carried it (`sampler_flags::DESC_IDENTITY`). `None` ⇒ no identity — a pre-0.19 payload or an
+    /// in-process caller that doesn't bind through descriptor sets — and the frame falls back to the
+    /// historical positional pairing (texture `i` → the `i`-th declared sampler).
+    ///
+    /// The identity is what makes the routing correct: the guest forwards every texture bound in every
+    /// set, the pipeline samples only some of them, and under positional routing one unsampled texture
+    /// shifted every later one onto the wrong sampler — the GNOME desktop background quad sampling a
+    /// 48x48 icon atlas magnified over 1920x1080 (item-6).
+    pub desc_id: Option<(u32, u32)>,
+    /// Component swizzle for the sampled image view (ABI 0.20) — the guest's
+    /// `VkImageViewCreateInfo::components`, already mapped from the wire's
+    /// [`tex_swizzle`](infinigpu_abi::wire::tex_swizzle) word. The all-zero `VkComponentMapping`
+    /// (`IDENTITY` on all four channels) ⇒ sample every channel unchanged, the pre-0.20 behaviour.
+    ///
+    /// zink puts EVERY GL swizzle here, so this is how `GL_ALPHA`/`GL_LUMINANCE` — which it emulates as
+    /// an `R8`/`RG8` image plus a swizzle — sample the right channels at all, and how an alpha-less
+    /// texture gets its `A = 1` (`zink_clamp_void_swizzle`) instead of sampling a junk alpha byte;
+    /// mutter's RGB background image is exactly that case.
+    ///
+    /// It is part of [`tex_key`], not just of the view: two views of the SAME pixels with different
+    /// swizzles are different textures, and a cache keyed on content alone would hand the second one
+    /// the first one's view.
+    pub swizzle: vk::ComponentMapping,
+}
+
+/// Map a wire [`tex_swizzle`](infinigpu_abi::wire::tex_swizzle) word (ABI 0.20) → `VkComponentMapping`
+/// for a sampled image view. The host owns the ash types, so the device crate calls this instead of
+/// naming `vk::ComponentSwizzle`. Each byte is a `VkComponentSwizzle` value verbatim, so `0` is
+/// `IDENTITY` on all four channels — the correct no-op for a pre-0.20 payload or a zero-filled texdesc.
+/// An out-of-range code degrades to `IDENTITY` for that channel; the device decoder already fails the
+/// submit closed on one (`tex_swizzle::is_valid`), so this is only reachable for an in-process caller.
+pub fn map_tex_swizzle(word: u32) -> vk::ComponentMapping {
+    use infinigpu_abi::wire::tex_swizzle as TS;
+    // Both spellings of "no swizzle" collapse to ONE mapping: the zero word the guest normalizes to,
+    // and the explicit `(R, G, B, A)` a peer that forwards Mesa's canonicalized `vk_image_view::swizzle`
+    // verbatim would send. They describe the same view, and `tex_key` folds this mapping in — so
+    // letting them differ here would cache every unswizzled texture twice.
+    if TS::is_identity(word) {
+        return vk::ComponentMapping::default();
+    }
+    fn chan(code: u32) -> vk::ComponentSwizzle {
+        use infinigpu_abi::wire::tex_swizzle as TS;
+        match code {
+            TS::ZERO => vk::ComponentSwizzle::ZERO,
+            TS::ONE => vk::ComponentSwizzle::ONE,
+            TS::R => vk::ComponentSwizzle::R,
+            TS::G => vk::ComponentSwizzle::G,
+            TS::B => vk::ComponentSwizzle::B,
+            TS::A => vk::ComponentSwizzle::A,
+            _ => vk::ComponentSwizzle::IDENTITY,
+        }
+    }
+    vk::ComponentMapping {
+        r: chan(TS::channel(word, TS::R_SHIFT)),
+        g: chan(TS::channel(word, TS::G_SHIFT)),
+        b: chan(TS::channel(word, TS::B_SHIFT)),
+        a: chan(TS::channel(word, TS::A_SHIFT)),
+    }
 }
 
 /// Map a wire [`infinigpu_abi::wire::tex_format`] tag → `VkFormat` for a sampled texture (ABI 0.16).
@@ -339,7 +498,86 @@ pub fn map_tex_format(tag: u32) -> vk::Format {
         T::R8G8B8A8_SNORM => vk::Format::R8G8B8A8_SNORM,
         T::B8G8R8A8_UNORM => vk::Format::B8G8R8A8_UNORM,
         T::B8G8R8A8_SRGB => vk::Format::B8G8R8A8_SRGB,
+        // ABI 0.21 — the `GL_EXT_texture_norm16` trio. Every one is a plain uncompressed UNORM the
+        // A5000 supports as SAMPLED + COLOR_ATTACHMENT + BLEND + linear-filterable, so uploading and
+        // sampling them is the same code path as the existing formats; the only thing that had to be
+        // got right is the byte size (2/4/8), which `tex_format::bytes_per_pixel` owns and
+        // `format_bpp` below mirrors.
+        T::R16_UNORM => vk::Format::R16_UNORM,
+        T::R16G16_UNORM => vk::Format::R16G16_UNORM,
+        T::R16G16B16A16_UNORM => vk::Format::R16G16B16A16_UNORM,
+        // ABI 0.25 — the two families behind desktop GL 3.0/3.1 (`EXT_texture_integer` and
+        // `ARB_texture_compression_rgtc`, conjuncts of Mesa's ver_3_0 gate at version.c:287 and :281).
+        //
+        // The RGBA32 integer pair are ordinary 16 B/px images to CREATE and to UPLOAD, but they are NOT
+        // ordinary to RENDER INTO: `clear_color_value` below must use the uint32/int32 arm of
+        // VkClearColorValue (a float32 clear on an integer attachment is undefined behaviour, not a
+        // wrong colour) and blending must be disabled. Both are keyed off `tex_format::is_integer`.
+        T::R32G32B32A32_UINT => vk::Format::R32G32B32A32_UINT,
+        T::R32G32B32A32_SINT => vk::Format::R32G32B32A32_SINT,
+        // The BC/RGTC family is sampled-only and, uniquely, has no bytes-per-PIXEL: `format_bpp`
+        // returns 0 for these and every size must come from `tex_format::image_bytes`, which rounds up
+        // to whole 4x4 blocks. The A5000 decodes them in its texture unit; the host never compresses
+        // anything, it just uploads the app's pre-compressed blocks verbatim.
+        T::BC4_UNORM => vk::Format::BC4_UNORM_BLOCK,
+        T::BC4_SNORM => vk::Format::BC4_SNORM_BLOCK,
+        T::BC5_UNORM => vk::Format::BC5_UNORM_BLOCK,
+        T::BC5_SNORM => vk::Format::BC5_SNORM_BLOCK,
         _ => vk::Format::R8G8B8A8_UNORM,
+    }
+}
+
+/// `true` for a pure-integer colour format (the ABI 0.25 RGBA32_UINT/SINT pair). Two Vulkan rules hang
+/// off this and both are hard requirements rather than polish: the clear value must come from the
+/// `uint32`/`int32` arm of `VkClearColorValue`, and blending must be off.
+fn is_integer_format(format: vk::Format) -> bool {
+    matches!(
+        format,
+        vk::Format::R32G32B32A32_UINT | vk::Format::R32G32B32A32_SINT
+    )
+}
+
+/// `true` for a block-compressed format, for which [`format_bpp`] is meaningless and returns 0.
+fn is_compressed_format(format: vk::Format) -> bool {
+    matches!(
+        format,
+        vk::Format::BC4_UNORM_BLOCK
+            | vk::Format::BC4_SNORM_BLOCK
+            | vk::Format::BC5_UNORM_BLOCK
+            | vk::Format::BC5_SNORM_BLOCK
+    )
+}
+
+/// The clear value for a colour attachment of `format`, from the wire's `f32` background.
+///
+/// For every normalized/float format this is the `float32` arm, exactly as before. For a PURE-INTEGER
+/// attachment it must not be: the Vulkan spec ties the active arm of the `VkClearColorValue` union to
+/// the attachment's numeric type, and using `float32` on an integer attachment is undefined behaviour —
+/// it is not merely a wrong colour, so it cannot be left to "close enough". The wire carries the clear
+/// as four floats (it predates integer targets and GL itself hands `glClearBufferuiv` values through a
+/// separate entry point), so convert: GL's own rule for clearing an integer buffer is that the value is
+/// taken verbatim, hence a straight truncating cast rather than a 0..1 scale.
+fn clear_color_value(format: vk::Format, bg: [f32; 4]) -> vk::ClearColorValue {
+    if format == vk::Format::R32G32B32A32_UINT {
+        vk::ClearColorValue {
+            uint32: [
+                bg[0] as u32,
+                bg[1] as u32,
+                bg[2] as u32,
+                bg[3] as u32,
+            ],
+        }
+    } else if format == vk::Format::R32G32B32A32_SINT {
+        vk::ClearColorValue {
+            int32: [
+                bg[0] as i32,
+                bg[1] as i32,
+                bg[2] as i32,
+                bg[3] as i32,
+            ],
+        }
+    } else {
+        vk::ClearColorValue { float32: bg }
     }
 }
 
@@ -449,31 +687,88 @@ fn format_bpp(format: vk::Format) -> u32 {
         | vk::Format::B10G11R11_UFLOAT_PACK32
         | vk::Format::A2B10G10R10_UNORM_PACK32
         | vk::Format::R8G8B8A8_SNORM
-        | vk::Format::E5B9G9R9_UFLOAT_PACK32 => 4,
-        vk::Format::R16G16B16A16_SFLOAT | vk::Format::R32G32_SFLOAT => 8,
-        vk::Format::R32G32B32A32_SFLOAT => 16,
+        | vk::Format::E5B9G9R9_UFLOAT_PACK32
+        // ABI 0.21 norm16 (RG16 is 4 B — keep it beside R16G16_SFLOAT, which it is easy to confuse with).
+        | vk::Format::R16G16_UNORM => 4,
+        vk::Format::R16G16B16A16_SFLOAT
+        | vk::Format::R32G32_SFLOAT
+        | vk::Format::R16G16B16A16_UNORM => 8,
+        // ABI 0.25 — the integer pair is the same 16 B/px as the float sibling beside it; they differ
+        // only in the clear arm and whether blending is legal, never in size.
+        vk::Format::R32G32B32A32_SFLOAT
+        | vk::Format::R32G32B32A32_UINT
+        | vk::Format::R32G32B32A32_SINT => 16,
+        // Block-compressed formats have NO bytes-per-pixel. Returning the historical `4` fallback for
+        // them would size a BC4 upload 8x too large, so they are called out explicitly and return 0 —
+        // the value every caller already treats as "fail closed". Use `tex_format::image_bytes` (or
+        // `image_bytes_for`) for these.
+        vk::Format::BC4_UNORM_BLOCK
+        | vk::Format::BC4_SNORM_BLOCK
+        | vk::Format::BC5_UNORM_BLOCK
+        | vk::Format::BC5_SNORM_BLOCK => 0,
         _ => 4,
     }
 }
 
-/// Map a [`SamplerCfg`]'s addressing to a `VkSamplerAddressMode` + the matching `VkBorderColor`
-/// (ABI 0.15). Clamp-to-border wins over repeat; its border preset picks one of the three standard
-/// FLOAT presets (no custom-border-colour EXT). Without clamp-to-border the border colour is unused,
-/// so a neutral opaque-black is returned. Both host sampler-creation sites share this.
-fn map_sampler_address(s: &SamplerCfg) -> (vk::SamplerAddressMode, vk::BorderColor) {
+/// Byte size of a `width` x `height` image in `format`, correct for block-compressed AND uncompressed
+/// formats. The compressed arm rounds UP to whole 4x4 blocks, so a 6x6 BC4 image is 2x2 blocks = 32 B
+/// rather than the 18 B a `w * h * bpp` would produce.
+fn image_bytes_for(format: vk::Format, width: u32, height: u32) -> u64 {
+    if is_compressed_format(format) {
+        let block = match format {
+            vk::Format::BC4_UNORM_BLOCK | vk::Format::BC4_SNORM_BLOCK => 8u64,
+            _ => 16u64,
+        };
+        (width as u64).div_ceil(4) * (height as u64).div_ceil(4) * block
+    } else {
+        (width as u64) * (height as u64) * format_bpp(format) as u64
+    }
+}
+
+/// One axis's `(repeat, clamp_to_border)` pair → a `VkSamplerAddressMode`. Clamp-to-border wins over
+/// repeat (a sampler cannot do both), matching the wire's documented precedence.
+fn map_address_mode(repeat: bool, clamp_to_border: bool) -> vk::SamplerAddressMode {
+    if clamp_to_border {
+        vk::SamplerAddressMode::CLAMP_TO_BORDER
+    } else if repeat {
+        vk::SamplerAddressMode::REPEAT
+    } else {
+        vk::SamplerAddressMode::CLAMP_TO_EDGE
+    }
+}
+
+/// Map a [`SamplerCfg`]'s addressing to the **per-axis** `VkSamplerAddressMode`s + the matching
+/// `VkBorderColor` (ABI 0.15 border, 0.21 per-axis). Returns `(u, v, border_colour)`.
+///
+/// U and V are independent (ABI 0.21): the guest used to capture only `addressModeU` and the host set
+/// all three axes from it, so a `(GL_REPEAT, GL_CLAMP_TO_EDGE)` sampler repeated T as well — Cogl's
+/// `wrap-modes` case. **W is deliberately not carried on the wire and is set from U here.** Every
+/// infinigpu image is `VK_IMAGE_TYPE_2D` (the guest ICD rejects any other type outright in
+/// `GetPhysicalDeviceImageFormatProperties2`) and every sampled view is `VK_IMAGE_VIEW_TYPE_2D`, so a
+/// 2D sampler never evaluates an R coordinate and `addressModeW` addresses something that does not
+/// exist. Mirroring U keeps the sampler well-defined without inventing state the guest never sent.
+///
+/// The border colour is a single per-sampler value in Vulkan, so the preset applies to whichever axes
+/// clamp to border. When neither does it is unused, and a neutral opaque-black is returned. Both host
+/// sampler-creation sites share this.
+fn map_sampler_address(
+    s: &SamplerCfg,
+) -> (vk::SamplerAddressMode, vk::SamplerAddressMode, vk::BorderColor) {
     use infinigpu_abi::wire::sampler_flags as SF;
-    if s.clamp_to_border {
-        let bc = match s.border as u32 {
+    let border = if s.clamp_to_border || s.clamp_to_border_v {
+        match s.border as u32 {
             SF::BORDER_OPAQUE_WHITE => vk::BorderColor::FLOAT_OPAQUE_WHITE,
             SF::BORDER_OPAQUE_BLACK => vk::BorderColor::FLOAT_OPAQUE_BLACK,
             _ => vk::BorderColor::FLOAT_TRANSPARENT_BLACK,
-        };
-        (vk::SamplerAddressMode::CLAMP_TO_BORDER, bc)
-    } else if s.repeat {
-        (vk::SamplerAddressMode::REPEAT, vk::BorderColor::FLOAT_OPAQUE_BLACK)
+        }
     } else {
-        (vk::SamplerAddressMode::CLAMP_TO_EDGE, vk::BorderColor::FLOAT_OPAQUE_BLACK)
-    }
+        vk::BorderColor::FLOAT_OPAQUE_BLACK
+    };
+    (
+        map_address_mode(s.repeat, s.clamp_to_border),
+        map_address_mode(s.repeat_v, s.clamp_to_border_v),
+        border,
+    )
 }
 
 impl<'a> ForwardedDraw<'a> {
@@ -586,6 +881,10 @@ pub struct HostGpu {
     /// uploads ONCE (env `INFINIGPU_RESOURCE_CACHE`, default **on**; `=0` restores the per-frame-upload
     /// path for an A/B). Gated behind `cache_enabled` (shares its lifetime discipline).
     resource_cache_enabled: bool,
+    /// Entry cap for `geom_cache`, from `INFINIGPU_MAX_CACHED_GEOM` (default [`MAX_CACHED_GEOM`]).
+    /// Exists so the segment-batching regression test can force the bulk eviction that once corrupted
+    /// a batch's already-recorded vertex buffers.
+    max_cached_geom: usize,
     /// Fix F: resident meshes keyed by content hash; hands out a binding-only `GeometryGpu` copy on a
     /// hit. Bulk-evicted at [`MAX_CACHED_GEOM`] / [`MAX_CACHED_GEOM_BYTES`]; all destroyed on drop.
     geom_cache: Mutex<GeomCache>,
@@ -595,6 +894,22 @@ pub struct HostGpu {
     tex_cache: Mutex<TexCache>,
     /// Fix F: lazily-built reusable command buffer + fence for the dedicated cache-miss texture upload.
     upload_ctx: Mutex<Option<UploadCtx>>,
+    /// Kill the per-SEGMENT `vkCreateDescriptorPool` + `vkAllocateMemory` churn (`resources`, ~50 %
+    /// of a segment) by pooling both across submits. Env `INFINIGPU_DESC_ARENA` (default **on**;
+    /// `=0` restores the per-segment allocate-and-free path for an A/B on one binary).
+    desc_arena_enabled: bool,
+    /// Sets one arena pool holds ([`ARENA_POOL_SETS`]) and bytes one arena chunk holds
+    /// ([`ARENA_CHUNK_BYTES`]), overridable via `INFINIGPU_ARENA_POOL_SETS` /
+    /// `INFINIGPU_ARENA_CHUNK_BYTES`. They exist so the regression test can force a mid-batch SPILL
+    /// (and the at-cap fallback) deterministically instead of synthesising a frame big enough to
+    /// exhaust a production-sized arena — same role `INFINIGPU_MAX_CACHED_GEOM` plays for the
+    /// geometry-cache eviction test.
+    arena_pool_sets: u32,
+    arena_chunk_bytes: u64,
+    /// Persistent descriptor pools, reset at frame start and allocated from during the frame.
+    desc_pools: Mutex<DescPools>,
+    /// Persistent, permanently-mapped host-visible arena the submit's UBO/SSBO bytes live in.
+    buf_arena: Mutex<BufArena>,
 }
 
 /// Fix D: a guest-RAM region imported as a `TRANSFER_DST` buffer the GPU can copy a frame into.
@@ -1016,6 +1331,10 @@ struct PipelineKey {
     fs_hash: u64,
     topology: i32,
     format: i32,
+    /// ABI 0.25 rasterization sample count (1/2/4). The pipeline bakes it into
+    /// `pMultisampleState->rasterizationSamples` and it must match the render pass's attachments, so
+    /// two sample counts are two pipelines. `1` for every pre-0.25 path, which keys exactly as before.
+    samples: u32,
     /// Hash of the vertex-input state (stride + each attribute's location/format/offset); `0` for
     /// the bufferless empty-vertex-input path so the built-in triangle keys exactly as before.
     vinput_hash: u64,
@@ -1122,7 +1441,78 @@ impl DescriptorSig {
     }
 }
 
-/// Rate-limit the per-frame `[DESC] UNMATCHED` reports. A real mismatch repeats on EVERY frame, and
+/// Which forwarded texture ends up in which reflected sampler slot — the ABI 0.19 routing decision.
+/// Lives outside [`HostGpu::build_frame_descriptors`] on purpose: it is pure index arithmetic over the
+/// guest's identities and the shaders' declarations, and the bug it replaces (a background quad
+/// sampling an icon) is one nobody can see from a unit test unless the decision itself is testable
+/// without a Vulkan device.
+#[derive(Debug, Default)]
+struct SlotClaims {
+    /// `texture index → slot index`. `None` ⇒ the texture is DROPPED — normally because this pipeline
+    /// declares no sampler at the identity the guest bound it at, which is the expected case now that
+    /// zink leaves whole descriptor sets bound across draws.
+    pick: Vec<Option<usize>>,
+    /// `slot index → texture index`. `None` ⇒ nothing claimed that declared slot, so the caller pads
+    /// it with 1x1 white rather than leaving a descriptor the shader reads undefined.
+    claim: Vec<Option<usize>>,
+    /// Textures dropped because their identity was already claimed (a malformed payload — the guest
+    /// gathers each `(set, binding)` exactly once).
+    collided: usize,
+    /// Textures dropped because they arrived with no identity in a frame where others had one (an
+    /// encoder bug: the guest sets `DESC_IDENTITY` for all three of its texture modes).
+    anonymous: usize,
+}
+
+/// Match `ids` (each forwarded texture's guest `(set, binding)`, in wire order) against `slots` (the
+/// sampler slots the shaders declare, in `(set, binding)` order).
+///
+/// `by_identity` picks the era: with it, a texture goes to the slot declared at its OWN identity and
+/// an unmatched one is dropped; without it (a pre-0.19 payload, or a legacy set-0 synthesis whose slot
+/// numbers were derived positionally in the first place) texture `i` goes to slot `i`, verbatim as
+/// before. First claim wins in both, so a duplicate never overwrites a descriptor already routed.
+///
+/// The lookup is an exact `(set, binding)` scan, never an index or a range: zink's binding numbers are
+/// `gl_shader_stage * 32 + index` (`zink_binding()`), so a real pipeline's sampler slots are SPARSE —
+/// 128, 129 for two fragment samplers, with nothing between 0 and 128. Anything here that assumed a
+/// dense or contiguous slot space would silently mis-route. `claim` is indexed by a slot's POSITION in
+/// `slots` (dense by construction), never by its binding number.
+fn claim_sampler_slots(
+    slots: &[ReflectedRes],
+    ids: impl Iterator<Item = Option<(u32, u32)>>,
+    by_identity: bool,
+) -> SlotClaims {
+    let mut out = SlotClaims { claim: vec![None; slots.len()], ..Default::default() };
+    for (i, id) in ids.enumerate() {
+        let want = if by_identity {
+            match id {
+                Some((set, binding)) => {
+                    slots.iter().position(|r| r.set == set && r.binding == binding)
+                }
+                None => {
+                    out.anonymous += 1;
+                    None
+                }
+            }
+        } else {
+            (i < slots.len()).then_some(i)
+        };
+        out.pick.push(match want {
+            Some(s) if out.claim[s].is_none() => {
+                out.claim[s] = Some(i);
+                Some(s)
+            }
+            Some(_) => {
+                out.collided += 1;
+                None
+            }
+            None => None,
+        });
+    }
+    out
+}
+
+/// Rate-limit the per-frame `[DESC]` reports (an UNMATCHED buffer binding, an UNCLAIMED sampler slot,
+/// a colliding texture identity). A real mismatch repeats on EVERY frame, and
 /// at 60 fps an unthrottled report would bury the rest of the log — but it must not be silent either
 /// (a dropped descriptor write is wrong output, and a headless host has no screen to notice on). So:
 /// the first few, then one in every 600.
@@ -1266,6 +1656,20 @@ fn color_write_mask_of(draw: &ForwardedDraw) -> u32 {
         .unwrap_or(infinigpu_abi::wire::color_write_mask::RGBA)
 }
 
+/// Blend constants of a draw (ABI 0.21), i.e. the guest's `glBlendColor`. `[0.0; 4]` for a bufferless
+/// draw — the built-in triangle / fullscreen passes carry no forwarded blend state, and zero is both
+/// `VkPipelineColorBlendStateCreateInfo`'s own default and what the host used before this existed.
+///
+/// Applied as DYNAMIC state, so — unlike [`color_write_mask_of`] — it is deliberately NOT part of
+/// [`PipelineKey`]: a pipeline is valid for every constant colour, and baking it would fork the cache
+/// per `glBlendColor` a frame uses.
+fn blend_constants_of(draw: &ForwardedDraw) -> [f32; 4] {
+    draw.geometry
+        .as_ref()
+        .map(|g| g.blend_constants)
+        .unwrap_or([0.0; 4])
+}
+
 /// A forwarded per-draw clip rect ([`DrawCmd::scissor`], ABI 0.17) as a `VkRect2D` clamped into a
 /// `width`×`height` render target. `None` ⇒ **no scissor** (`scissor[2] == 0`, i.e. a draw recorded
 /// before any `vkCmdSetScissor`) — the caller keeps the full-frame rect, exactly the pre-0.17 path.
@@ -1310,14 +1714,23 @@ fn hash_vinput(draw: &ForwardedDraw) -> u64 {
     let Some(g) = draw.geometry.as_ref() else {
         return 0;
     };
-    if g.vertex_stride == 0 {
+    // ABI 0.23: an instance-only mesh (no per-vertex stream at all) still has a real vertex-input
+    // state, so the bufferless `0` must be reserved for "no streams whatsoever".
+    if g.vertex_stride == 0 && g.instance_stride == 0 {
         return 0;
     }
     let mut h: u64 = 0xcbf2_9ce4_8422_2325 ^ (g.vertex_stride as u64).rotate_left(1);
+    // The instance stride is a BINDING description baked into the pipeline, so it keys it — and at a
+    // different rotation from the vertex stride so swapping the two cannot collide.
+    h ^= (g.instance_stride as u64).rotate_left(33);
     for a in g.attrs {
         for v in [a.location, a.format, a.offset] {
             h = (h ^ v as u64).wrapping_mul(0x0000_0100_0000_01b3);
         }
+        // The attribute's RATE selects which binding it is declared against, so two otherwise
+        // identical layouts that differ only by rate MUST NOT share a pipeline. This is the edit that
+        // has no compiler pressure behind it: decoding the flag and honouring it are separate steps.
+        h = (h ^ (a.per_instance as u64 + 0x9e37_79b9)).wrapping_mul(0x0000_0100_0000_01b3);
     }
     h
 }
@@ -1338,7 +1751,7 @@ struct GpuObjCache {
     /// Keyed by `(color format raw, with_depth, load)` — the render-pass variants (Phase-2d added the
     /// depth variant; item-6 gate 6 added the LOAD-op variant for cmdlist segments that must draw
     /// over the target's existing contents instead of clearing it).
-    render_passes: HashMap<(i32, bool, bool, bool), vk::RenderPass>,
+    render_passes: HashMap<(i32, bool, bool, bool, u32), vk::RenderPass>,
     pipelines: HashMap<PipelineKey, CachedPipeline>,
     /// Cumulative pipeline-cache hit/miss counts (Phase-2 instrumentation): the hit rate quantifies
     /// Fix A's effect — in steady state it should approach 100%.
@@ -1412,13 +1825,115 @@ const MAX_RESIDENT_BYTES: u64 = 512 * 1024 * 1024;
 ///
 /// `target == 0` means "not addressable" (a render-only submit, the zero-copy path, a test): such an
 /// entry is never treated as resident, so those keep the pre-residency aliasing-is-fine behaviour.
-type ScratchKey = (u64, u32, u32, i32);
+type ScratchKey = (u64, u32, u32, i32, u32);
 
 /// Build a [`ScratchKey`]. One function so the residency probe ([`HostGpu::pass_resident`]) and the
 /// render that relies on it cannot drift apart — a disagreement there would render a segment into a
 /// different surface than the one the caller proved was seeded.
-fn scratch_key(target: u64, width: u32, height: u32, format: vk::Format) -> ScratchKey {
-    (target, width, height, format.as_raw())
+fn scratch_key(
+    target: u64,
+    width: u32,
+    height: u32,
+    format: vk::Format,
+    samples: u32,
+) -> ScratchKey {
+    (target, width, height, format.as_raw(), samples)
+}
+
+/// The sample count a segment may actually render at, given what its colour attachment must LOAD.
+///
+/// ABI 0.25. A multisampled attachment cannot be seeded from single-sample pixels: Vulkan has no
+/// copy or blit between different sample counts, and a resolve only runs the other way. So a segment
+/// whose colour LOADs — either `Preload` (pixels read out of guest RAM) or `Resident` (an earlier
+/// segment's result, which lives in this scratch as ALREADY-RESOLVED single-sample pixels) — has no
+/// legal way to begin from that content at N samples. Such a segment therefore renders at 1x.
+///
+/// The consequence is bounded and, importantly, is never WRONG pixels: a multisample pass that starts
+/// by clearing (which is what an app rendering an MSAA framebuffer does, and the case
+/// `EXT_framebuffer_multisample` exists for) gets true Nx throughout; a pass that resumes from
+/// existing content renders that pass without antialiasing. Aliased is a quality shortfall; garbage
+/// would be a correctness one, and the whole reason this function exists is to make the second
+/// impossible.
+///
+/// Keeping the rule in ONE function matters because `pass_resident` and the render that trusts it
+/// must agree — the same reason `scratch_key` is a function. See [`HostGpu::pass_resident`], which
+/// refuses residency outright for a multisampled request so the device sends a `Preload` (which this
+/// then pins to 1x) instead of a `Resident` the surface could not honour.
+/// Every sample count a scratch surface may exist at, in probe order. Single-sample first because it
+/// is overwhelmingly the common case and because a preloading pass is pinned to it.
+const SCRATCH_SAMPLE_COUNTS: [u32; 3] = [1, 2, 4];
+
+/// The sample count at which a surface for `(target, width, height, format)` is ALREADY resident, if
+/// any — the answer to "what count is this guest render pass running at?".
+///
+/// ABI 0.25 and PASS RESIDENCY interact badly without this. [`effective_samples`] pins a PRELOADING
+/// segment to 1x, which is right on its own terms (guest RAM carries no per-sample data, so there is
+/// no legal way to seed an N-sample attachment from it). But a guest pass whose FIRST segment
+/// preloads and whose later segments continue would then key its first surface at 1x while the
+/// residency probe asked for Nx. The two keys never meet, and both outcomes are silent corruption:
+/// the probe misses, the device preloads again, and the re-seed overwrites the earlier segments'
+/// output with stale guest pixels — every segment but the last is lost, with no error anywhere. Or
+/// an older Nx surface for the same target is still valid and the pass continues into LAST FRAME's
+/// pixels.
+///
+/// The invariant that fixes it is **one pass, one surface**: whatever count the pass's first segment
+/// established is the count every later segment must use. So the probe and the record path both ask
+/// THIS rather than recomputing from the wire.
+fn resident_samples(
+    cache: &HashMap<ScratchKey, SizedScratch>,
+    target: u64,
+    width: u32,
+    height: u32,
+    format: vk::Format,
+) -> Option<u32> {
+    SCRATCH_SAMPLE_COUNTS.into_iter().find(|&s| {
+        cache
+            .get(&scratch_key(target, width, height, format, s))
+            .is_some_and(|ss| ss.color_valid)
+    })
+}
+
+fn vk_sample_flags(samples: u32) -> vk::SampleCountFlags {
+    match samples {
+        2 => vk::SampleCountFlags::TYPE_2,
+        4 => vk::SampleCountFlags::TYPE_4,
+        // Fail SAFE, not closed: an unexpected count degrades to single-sample (aliased but correct)
+        // rather than producing an invalid attachment that would fail render-pass creation and drop
+        // the frame. The guest ICD already clamps to {1,2,4} and the device re-validates, so reaching
+        // this arm means a malformed payload, not a legitimate count.
+        _ => vk::SampleCountFlags::TYPE_1,
+    }
+}
+
+/// The sample count a segment may actually render at, given what its colour attachment must LOAD.
+///
+/// ABI 0.25. Vulkan has no copy or blit between different sample counts and a resolve only runs
+/// multi->single, so the question is whether the content a segment starts from exists AT N SAMPLES.
+/// That differs by load flavour, and only one of the three is a problem:
+///
+/// * [`PassLoad::Clear`] - nothing to seed. True Nx. This is what an app rendering a multisampled
+///   framebuffer does, and the case `EXT_framebuffer_multisample` exists for.
+/// * [`PassLoad::Resident`] - a later segment of the SAME guest render pass, rendering into the SAME
+///   scratch. The multisample image is right there holding the earlier segments at full sample
+///   resolution, so the MSAA attachment simply LOADs it. True Nx, and the per-sample data is never
+///   round-tripped through a resolve. (The scratch key includes the sample count, so a resident
+///   surface is always the same count as the segment claiming it.)
+/// * [`PassLoad::Preload`] - the seed is `width*height*4` bytes read out of GUEST RAM: single-sample
+///   pixels, with no per-sample information to reconstruct. There is no legal way to begin an
+///   N-sample attachment from them, so such a segment renders at 1x.
+///
+/// The fallback is bounded and, importantly, never produces WRONG pixels - a pass that resumes from
+/// guest memory renders without antialiasing. Aliased is a quality shortfall; garbage would be a
+/// correctness one, and making the second impossible is the whole point of this function.
+///
+/// Keeping the rule in ONE place matters because the render pass, the pipeline, the framebuffer and
+/// the scratch key must all agree on the count - the same reason [`scratch_key`] is a function.
+fn effective_samples(requested: u32, preloads: bool) -> u32 {
+    if preloads || requested == 0 {
+        1
+    } else {
+        requested
+    }
 }
 
 /// Per-(w,h) reusable per-frame objects for the 3D readback path (Fix B). The alloc-heavy pieces —
@@ -1430,6 +1945,24 @@ struct SizedScratch {
     image: vk::Image,
     img_mem: vk::DeviceMemory,
     view: vk::ImageView,
+    /// The colour attachment's format — the same one [`ScratchKey`] is keyed on. Kept here so the
+    /// record path can pick the correct `VkClearColorValue` arm without re-deriving it from the wire
+    /// tag: for ABI 0.25's pure-integer targets the `float32` arm is undefined behaviour.
+    format: vk::Format,
+    /// ABI 0.25 MULTISAMPLE: rasterization samples for this surface (1, 2 or 4), fixed at build time
+    /// and part of [`ScratchKey`] — two sample counts cannot share a render pass, a framebuffer or an
+    /// image, so they get separate surfaces rather than a mutable one.
+    samples: u32,
+    /// The transient multisample colour attachment, present only when `samples > 1` (null otherwise).
+    ///
+    /// It is attachment 0 of the render pass and `image` is its `pResolveAttachments` entry, so the
+    /// GPU resolves into the ordinary single-sample target at `EndRenderPass`. That is what keeps the
+    /// whole rest of the pipeline — readback, residency, write-back, present — completely unaware
+    /// that a pass was multisampled: `image`, its size, format and layout are identical either way,
+    /// and the MSAA image never leaves the host. DEVICE_LOCAL only; it is never mapped or read back.
+    msaa_image: vk::Image,
+    msaa_mem: vk::DeviceMemory,
+    msaa_view: vk::ImageView,
     /// Colour-only framebuffer (`[view]`), built on first use by [`HostGpu::ensure_framebuffer`].
     framebuffer: vk::Framebuffer,
     /// Colour+depth framebuffer (`[view, depth_view]`), built on first use. BOTH live here because
@@ -1480,8 +2013,12 @@ struct SizedScratch {
 /// buffer while the cache retains the sole `destroy` right.
 #[derive(Clone, Copy)]
 struct GeometryGpu {
-    vbo: vk::Buffer,
-    vbo_mem: vk::DeviceMemory,
+    /// `(buffer, memory)` for the PER-VERTEX stream (binding 0) — `None` for an instance-only mesh
+    /// (ABI 0.23), whose vertex shader synthesizes its positions from `gl_VertexIndex`.
+    vbo: Option<(vk::Buffer, vk::DeviceMemory)>,
+    /// `(buffer, memory)` for the PER-INSTANCE stream (binding 1, ABI 0.23) — `None` when the mesh has
+    /// no per-instance attributes, which is every pre-0.23 payload.
+    inst: Option<(vk::Buffer, vk::DeviceMemory)>,
     /// `(buffer, memory)` — `None` for non-indexed geometry.
     ibo: Option<(vk::Buffer, vk::DeviceMemory)>,
 }
@@ -1491,9 +2028,7 @@ impl GeometryGpu {
     /// `dev` must be the device the buffers were created on, and no command buffer referencing them
     /// may still be executing (the caller waits the submit fence first).
     unsafe fn destroy(&self, dev: &ash::Device) {
-        dev.destroy_buffer(self.vbo, None);
-        dev.free_memory(self.vbo_mem, None);
-        if let Some((b, m)) = self.ibo {
+        for (b, m) in [self.vbo, self.inst, self.ibo].into_iter().flatten() {
             dev.destroy_buffer(b, None);
             dev.free_memory(m, None);
         }
@@ -1579,6 +2114,57 @@ fn content_hash(data: &[u8]) -> u64 {
     acc ^ (data.len() as u64).wrapping_mul(PRIME)
 }
 
+/// Submit-scoped memo of [`content_hash`] results, keyed by the exact `(address, length)` of the
+/// bytes hashed.
+///
+/// The forwarding ICD re-sends every bound texture on EVERY segment, and ABI 0.24 puts ~8 segments
+/// of one render pass into a single submit — so the compositor's wallpaper and glyph atlases are
+/// walked byte by byte once per segment, for a cache lookup that hits 96 % of the time. Live
+/// (`tex_resid` profile counter): **1.93 MiB of by-resid texture per segment**, i.e. ~15 MiB
+/// re-walked per submit to learn nothing new.
+///
+/// **Why `(ptr, len)` is a sound key, and only for one submit.** A by-resid texture is BORROWED
+/// from guest RAM, which the guest can mutate in place at the same address — so the memo may not
+/// outlive the window in which those bytes are known to be still. That window is exactly one
+/// submit: the guest vCPU is blocked inside its synchronous, trapped doorbell ioctl for the whole
+/// of it, which is the same invariant that already lets the miss path read the pixels twice
+/// (`resolve_frame_textures` hashes, stages, then re-hashes to catch a violation).
+///
+/// This type is therefore always a LOCAL of the render call and dropped with it. It is deliberately
+/// **not** a field of [`HostGpu`]: a memo that survived a submit would return a stale hash for
+/// mutated pixels and the content-addressed cache would hand back the PREVIOUS image — a silently
+/// wrong frame, which is the worst failure mode in this file.
+#[derive(Default)]
+struct HashMemo {
+    map: HashMap<(usize, usize), u64>,
+    /// Re-walks avoided, and bytes actually walked — the counters that say whether the memo did
+    /// anything, so a win here cannot be claimed from a changed workload.
+    hits: u64,
+    walked_bytes: u64,
+}
+
+impl HashMemo {
+    /// [`content_hash`] of `data`, computed once per distinct `(address, length)` per submit.
+    fn hash(&mut self, data: &[u8]) -> u64 {
+        if data.is_empty() {
+            return content_hash(data); // one multiply; not worth a map entry
+        }
+        let key = (data.as_ptr() as usize, data.len());
+        if let Some(&h) = self.map.get(&key) {
+            self.hits += 1;
+            return h;
+        }
+        let h = content_hash(data);
+        self.walked_bytes += data.len() as u64;
+        // A pathological batch cannot grow this without bound; dropping it only costs re-walks.
+        if self.map.len() >= 4096 {
+            self.map.clear();
+        }
+        self.map.insert(key, h);
+        h
+    }
+}
+
 /// Fix F cache bounds. A guest flooding unique meshes/textures can't grow the caches without limit:
 /// at either the entry-count or the byte cap the whole cache is bulk-evicted and repopulated on
 /// demand (fail-closed, matching the pipeline/scratch caches). The byte caps bound host VRAM.
@@ -1589,27 +2175,79 @@ const MAX_CACHED_TEX_BYTES: usize = 512 * 1024 * 1024;
 
 /// Content key for a cached mesh: the vertex bytes, the index bytes, both lengths, and the index
 /// width — anything that changes the uploaded buffers changes the key.
+/// (The hot path calls [`geom_key_from`] with memoized hashes; this unmemoized form is the
+/// reference the equivalence tests pin the two against.)
+#[allow(dead_code)]
 fn geom_key(g: &Geometry) -> u64 {
-    let mut h = content_hash(g.vertex_data) ^ content_hash(g.index_data).rotate_left(32);
+    geom_key_from(
+        content_hash(g.vertex_data),
+        content_hash(g.index_data),
+        content_hash(g.instance_data),
+        g,
+    )
+}
+
+/// [`geom_key`] with the three content hashes supplied — so the hot path can take them from a
+/// submit-scoped [`HashMemo`] instead of re-walking bytes it already walked this submit. The mixing
+/// is identical; splitting it is what keeps the memoized and unmemoized keys byte-for-byte equal.
+fn geom_key_from(vertex: u64, index: u64, instance: u64, g: &Geometry) -> u64 {
+    let mut h = vertex ^ index.rotate_left(32);
     h ^= (g.vertex_data.len() as u64).wrapping_mul(0x0000_0100_0000_01b3);
     h ^= (g.index_data.len() as u64).rotate_left(17);
     h ^= (g.index_u32 as u64) << 1;
+    // ABI 0.23: the per-instance stream is a THIRD uploaded buffer this entry owns, so it is part of
+    // the key — two draws with identical vertices but different per-instance data are different meshes,
+    // which for an instanced renderer is the common case (the vertex stream is often empty and the
+    // instance stream is the entire frame).
+    h ^= instance.rotate_left(48);
+    h ^= (g.instance_data.len() as u64).rotate_left(5);
     h
 }
 
-/// Content key for a cached texture: the RGBA bytes, the dimensions, and the sampler mode (a linear
+/// Content key for a cached texture: the RGBA bytes, the dimensions, the sampler mode (a linear
 /// vs. nearest / repeat vs. clamp-edge/clamp-border / border-colour change produces a different
-/// sampler, so it is part of the key — else a re-sample with new addressing reuses a stale sampler).
+/// sampler, so it is part of the key — else a re-sample with new addressing reuses a stale sampler),
+/// the pixel format, and the component swizzle.
+///
+/// **The cache entry owns a `VkImageView`, so EVERYTHING baked into that view has to be in the key.**
+/// The swizzle (ABI 0.20) is baked into the view, and GL hands the same image to several views with
+/// different swizzles as a matter of course: zink emulates `GL_ALPHA` / `GL_LUMINANCE` /
+/// `GL_LUMINANCE_ALPHA` as one `R8`/`RG8` image seen through three different component mappings, and
+/// `zink_clamp_void_swizzle` gives an alpha-less view of an RGBA image `A = ONE` while a plain view of
+/// the same bytes keeps the real alpha. Keyed on content alone, the second of any such pair is a cache
+/// HIT on the first and silently samples the first one's channels.
 fn tex_key(t: &Texture) -> u64 {
-    let mut h = content_hash(t.rgba);
+    tex_key_from(content_hash(t.rgba), t)
+}
+
+/// [`tex_key`] with the pixel content hash supplied — see [`geom_key_from`]. The volatile re-check
+/// in [`HostGpu::resolve_frame_textures`] deliberately keeps calling [`tex_key`]: its whole job is to
+/// walk the bytes a SECOND time and notice if they moved, which a memo would defeat.
+fn tex_key_from(content: u64, t: &Texture) -> u64 {
+    let mut h = content;
     h ^= ((t.width as u64) << 40) ^ ((t.height as u64) << 8);
     h ^= (t.sampler.linear as u64) << 2;
     h ^= (t.sampler.repeat as u64) << 3;
     h ^= (t.sampler.clamp_to_border as u64) << 4;
     h ^= (t.sampler.border as u64) << 5;
+    // Fold the V axis's own wrap (ABI 0.21). The cache hands back a whole VkSampler, so two textures
+    // with identical pixels but different T addressing MUST NOT collide — that is precisely the
+    // `(REPEAT_s, CLAMP_TO_EDGE_t)` vs `(CLAMP_TO_EDGE_s, REPEAT_t)` pair `wrap-modes` draws
+    // side-by-side. Distinct shifts from the U bits above so no swap of the two cancels out.
+    // side-by-side. Bits 60/61 are above every other lane here (width tops out at 16384 ⇒ bits 40–54,
+    // the swizzle codes end at bit 58), so neither can be cancelled by the fields around it.
+    h ^= (t.sampler.repeat_v as u64) << 60;
+    h ^= (t.sampler.clamp_to_border_v as u64) << 61;
     // Fold the pixel format (ABI 0.16): same bytes reinterpreted in a different format are a distinct
     // texture, so they must not collide in the resident-texture cache.
     h ^= (t.format.as_raw() as u64) << 20;
+    // Fold the component swizzle (ABI 0.20). Four independent 3-bit-wide codes (VK_COMPONENT_SWIZZLE_
+    // IDENTITY..A = 0..6) placed at distinct shifts so no permutation of them cancels out; rotated away
+    // from the format/dimension lanes above.
+    h ^= (t.swizzle.r.as_raw() as u64) << 44;
+    h ^= (t.swizzle.g.as_raw() as u64) << 48;
+    h ^= (t.swizzle.b.as_raw() as u64) << 52;
+    h ^= (t.swizzle.a.as_raw() as u64) << 56;
     h
 }
 
@@ -1728,6 +2366,25 @@ struct TexCache {
     bytes: usize,
     hits: u64,
     misses: u64,
+    /// Misses whose source bytes changed *while* they were being staged (see
+    /// [`HostGpu::resolve_frame_textures`]). Filed under an unreachable key instead of the content
+    /// key, so the frame still renders but no future lookup can match a stale upload. Expected to
+    /// stay 0; a non-zero value means the guest is mutating a texture it is concurrently sampling.
+    volatile: u64,
+    /// Sequence for minting those unreachable keys.
+    volatile_seq: u64,
+}
+
+impl TexCache {
+    /// A key no `tex_key` lookup will produce, for an entry the cache must OWN (so it is destroyed at
+    /// the next bulk evict / on drop) but must never HAND OUT again. Derived from the real key so the
+    /// values stay uniformly spread across the map; the residual chance of colliding with a future
+    /// real key is the same 2⁻⁶⁴ the content-addressed cache already accepts everywhere else.
+    fn unreachable_key(&mut self, real: u64) -> u64 {
+        self.volatile += 1;
+        self.volatile_seq = self.volatile_seq.wrapping_add(1);
+        real.rotate_left(1) ^ self.volatile_seq.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ 0xD1B5_4A32_D192_ED03
+    }
 }
 
 /// Fix F: a reusable one-off command buffer + fence for the dedicated staging→image upload of a
@@ -1829,6 +2486,124 @@ impl FrameDescriptors {
     }
 }
 
+// ─── Per-submit allocation churn: pooled descriptor sets + a suballocated UBO/SSBO arena ───────
+//
+// Live on the GNOME desktop (`INFINIGPU_BREAKDOWN=1`), `resources` — everything a segment does
+// before one command is recorded — was ~50 % of a segment and the largest single item left after
+// ABI 0.24 batching. None of it is GPU work. Per segment the host created a `VkDescriptorPool`,
+// allocated its sets, then for EVERY uniform block created a `VkBuffer`, `vkAllocateMemory`'d it,
+// mapped it, memcpy'd ~150 bytes in and unmapped it — and destroyed the lot after the fence.
+// `vkAllocateMemory` is a kernel-level allocation on the NVIDIA driver and is by far the most
+// expensive call in that list; a segment did two to four of them for a few hundred bytes, ~8
+// segments to a submit.
+//
+// The fix is the shape the rest of this file already uses for pipelines, meshes and textures:
+// allocate once, reuse, and recycle at FRAME START — never between the first record and the fence.
+//
+//   * [`DescPools`] — persistent `VkDescriptorPool`s, `vkResetDescriptorPool`'d at frame start and
+//     allocated from during the frame. A pool that runs out mid-frame is **not** reset; the arena
+//     spills to the next pool. Resetting mid-batch would invalidate the sets earlier segments of
+//     the same command buffer are already recorded to bind — the inline-geometry-eviction bug
+//     (`trim_geom_cache`: `Xid 31` MMU fault, then `VK_ERROR_DEVICE_LOST`) with a different name.
+//   * [`BufArena`] — persistent, permanently-mapped `HOST_VISIBLE|HOST_COHERENT` chunks that a
+//     submit's uniform and storage blocks are suballocated from. No create/allocate/map/unmap/
+//     destroy per segment: a memcpy into a live mapping and a descriptor write at an offset.
+//
+// Both DECLINE rather than fail: an oversized block, an exhausted cap or an unusual descriptor
+// signature falls back to the pre-arena per-segment allocation, freed after the fence exactly as
+// before. So the worst case is the old speed, never a wrong pixel. `INFINIGPU_DESC_ARENA=0`
+// forces that path for an A/B on one binary.
+
+/// Sets and descriptors one arena pool carries. Sized for a whole batch (live: ~8 segments/submit,
+/// 1–3 sets and a handful of descriptors each) with wide margin, so steady state is one pool
+/// created once per process and reset once per frame.
+const ARENA_POOL_SETS: u32 = 512;
+const ARENA_POOL_DESCRIPTORS: u32 = 2048;
+/// Ceiling on arena pools. A guest whose frame needs more sets than this cannot grow host memory
+/// without bound — past it every further request takes the per-segment pool path.
+const MAX_ARENA_POOLS: usize = 8;
+/// Default arena chunk. A live segment's uniform blocks total ~150 B and it usually carries no
+/// SSBO, so one chunk holds a frame's worth many times over; an oversized block gets its own chunk.
+const ARENA_CHUNK_BYTES: u64 = 1 << 20;
+/// Ceiling on arena chunks (32 MiB of persistently-mapped host memory), same posture as the pools.
+const MAX_ARENA_CHUNKS: usize = 32;
+/// Size of the zero block that seals a declared-but-unwritten buffer binding.
+const SEAL_BYTES: u64 = 256;
+
+/// Persistent descriptor pools recycled per frame — see the block comment above.
+#[derive(Default)]
+struct DescPools {
+    pools: Vec<vk::DescriptorPool>,
+    /// The pool being allocated from. Advances on `OUT_OF_POOL_MEMORY`; returns to 0 **only** at
+    /// frame start, where nothing is recorded and the previous submit's fence is waited.
+    cur: usize,
+    /// Requests served from the arena / requests handed to the per-segment fallback.
+    served: u64,
+    fell_back: u64,
+}
+
+impl DescPools {
+    /// # Safety
+    /// `dev` must be the owning device and no submit referencing sets from these pools may still be
+    /// in flight.
+    unsafe fn destroy(&mut self, dev: &ash::Device) {
+        for p in self.pools.drain(..) {
+            dev.destroy_descriptor_pool(p, None); // frees every set allocated from it
+        }
+        self.cur = 0;
+    }
+}
+
+/// One permanently-mapped host-visible buffer the arena bump-allocates out of.
+struct BufChunk {
+    buffer: vk::Buffer,
+    mem: vk::DeviceMemory,
+    /// The persistent mapping, as a `usize` so the arena stays `Send` (a raw pointer is not).
+    /// Valid for `size` bytes for the chunk's whole life.
+    ptr: usize,
+    size: u64,
+    /// Bump cursor; zeroed at frame start.
+    used: u64,
+}
+
+/// Persistent, permanently-mapped host-visible storage for a submit's UBO/SSBO bytes — see the
+/// block comment above.
+#[derive(Default)]
+struct BufArena {
+    chunks: Vec<BufChunk>,
+    cur: usize,
+    /// `max(minUniformBufferOffsetAlignment, minStorageBufferOffsetAlignment)`. Every suballocation
+    /// starts on it because a `VkDescriptorBufferInfo::offset` must satisfy whichever of the two
+    /// applies, and one arena serves both.
+    align: u64,
+    /// 256 read-only zero bytes shared by every UNIFORM_BUFFER seal. A uniform buffer cannot be
+    /// written by any shader stage, so one instance cannot be perturbed by the draws that read it
+    /// and the deterministic zeros the seal exists to provide stay deterministic. A STORAGE seal
+    /// deliberately does **not** share it — a shader may write a storage buffer.
+    seal: Option<(vk::Buffer, vk::DeviceMemory)>,
+    /// Blocks suballocated from the arena / blocks handed to the per-segment fallback.
+    suballocs: u64,
+    fell_back: u64,
+}
+
+impl BufArena {
+    /// # Safety
+    /// `dev` must be the owning device and no submit referencing these buffers may still be in
+    /// flight. Freeing mapped memory implicitly unmaps it, so the persistent mappings need no
+    /// explicit `vkUnmapMemory`.
+    unsafe fn destroy(&mut self, dev: &ash::Device) {
+        for c in self.chunks.drain(..) {
+            dev.destroy_buffer(c.buffer, None);
+            dev.free_memory(c.mem, None);
+        }
+        if let Some((b, m)) = self.seal.take() {
+            dev.destroy_buffer(b, None);
+            dev.free_memory(m, None);
+        }
+        self.cur = 0;
+    }
+}
+
 impl SizedScratch {
     /// # Safety
     /// `dev` must be the owning device and no submit using these objects may still be in flight.
@@ -1849,6 +2624,14 @@ impl SizedScratch {
             dev.destroy_image(self.depth_image, None);
             dev.free_memory(self.depth_mem, None);
         }
+        // ABI 0.25: the multisample attachment, when this surface has one. Built eagerly in
+        // `build_sized_scratch` (unlike depth, which is lazy) because `samples` is part of the
+        // scratch key, so a surface either is multisampled for its whole life or never is.
+        if self.samples > 1 {
+            dev.destroy_image_view(self.msaa_view, None);
+            dev.destroy_image(self.msaa_image, None);
+            dev.free_memory(self.msaa_mem, None);
+        }
     }
 }
 
@@ -1865,7 +2648,62 @@ struct Breakdown {
     /// The `present` closure alone (the readback→dst memcpy); `copy_ns - present_ns` ≈ the
     /// per-frame `vkInvalidateMappedMemoryRanges`.
     present_ns: AtomicU64,
+    /// Sub-split of `setup`: staging a LOAD segment's starting pixels into the readback mapping
+    /// (a whole-frame memcpy + flush). Zero for a CLEAR segment and for a RESIDENT one.
+    preload_ns: AtomicU64,
+    /// Sub-split of `record`: uploading/looking up this submit's geometry, descriptors and textures
+    /// (everything before a single command-buffer call is recorded).
+    resources_ns: AtomicU64,
+    /// Sub-split of `gpu`: `vkQueueSubmit` alone, i.e. the driver-side submit cost.
+    submit_ns: AtomicU64,
+    /// Sub-split of `gpu`: the fence wait — the CPU stalled on the GPU. `gpu - submit - fence` ≈ 0.
+    fence_ns: AtomicU64,
+    /// Like [`Self::resources_ns`] but summed over EVERY segment of a batch instead of sampled on
+    /// segment 0. `resources` is kept as it was so the historical figure still compares; `res_all`
+    /// is the honest per-segment resource cost once ABI 0.24 puts ~8 segments in one submit.
+    res_all_ns: AtomicU64,
+    /// Bytes [`content_hash`] actually walked, and re-walks the submit-scoped [`HashMemo`] avoided.
+    /// The control counters for the memo: a falling `resources` with an unchanged `hash_bytes` did
+    /// not come from here.
+    hash_bytes: AtomicU64,
+    hash_memo_hits: AtomicU64,
     count: AtomicU64,
+}
+
+impl Breakdown {
+    /// Log the running per-segment averages each time the segment count crosses a multiple of 1000.
+    ///
+    /// Called from BOTH render paths. It used to live inline in the single-segment one, which meant
+    /// that once ABI 0.24 batching landed the line stopped appearing at all on a live desktop —
+    /// every submit went down the batch path and nothing there printed. Crossing rather than
+    /// equality for the same reason: a batch advances the count by ~8 at a time and would step over
+    /// an exact multiple almost every time.
+    fn report(&self, prev: u64, added: u64) {
+        let n = prev + added;
+        if n == 0 || n / 1000 == prev / 1000 {
+            return;
+        }
+        let g = |a: &AtomicU64| a.load(Ordering::Relaxed) / n;
+        eprintln!(
+            "breakdown (avg/{n}): setup={}ns (preload={}ns) record={}ns (resources={}ns \
+             res_all={}ns cmdrec={}ns) gpu={}ns (submit={}ns fence_wait={}ns) copy={}ns \
+             (memcpy={}ns invalidate={}ns) hash={}B/seg memo_hits={}",
+            g(&self.setup_ns),
+            g(&self.preload_ns),
+            g(&self.record_ns),
+            g(&self.resources_ns),
+            g(&self.res_all_ns),
+            g(&self.record_ns).saturating_sub(g(&self.res_all_ns)),
+            g(&self.gpu_ns),
+            g(&self.submit_ns),
+            g(&self.fence_ns),
+            g(&self.copy_ns),
+            g(&self.present_ns),
+            g(&self.copy_ns).saturating_sub(g(&self.present_ns)),
+            g(&self.hash_bytes),
+            self.hash_memo_hits.load(Ordering::Relaxed),
+        );
+    }
 }
 
 impl HostGpu {
@@ -2055,6 +2893,16 @@ impl HostGpu {
             vk::PipelineCache::null()
         };
 
+        // A `VkDescriptorBufferInfo::offset` must be a multiple of the limit for its own descriptor
+        // type; one arena serves uniforms AND storage, so it uses the stricter of the two (256 for
+        // uniforms on NVIDIA, 16 for storage). Never 0 — `next_multiple_of(0)` panics.
+        let arena_align = {
+            let l = unsafe { instance.get_physical_device_properties(physical) }.limits;
+            l.min_uniform_buffer_offset_alignment
+                .max(l.min_storage_buffer_offset_alignment)
+                .max(4)
+        };
+
         Ok(HostGpu {
             entry,
             instance,
@@ -2097,9 +2945,38 @@ impl HostGpu {
                 && std::env::var("INFINIGPU_RESOURCE_CACHE")
                     .map(|v| v != "0" && !v.eq_ignore_ascii_case("false"))
                     .unwrap_or(true),
+            // The geometry cache's entry cap, overridable so the batching regression test can force
+            // an eviction deterministically instead of uploading 256 real meshes. Production leaves it
+            // at MAX_CACHED_GEOM; the byte cap is not overridable because the count is enough to drive
+            // the eviction path under test.
+            max_cached_geom: std::env::var("INFINIGPU_MAX_CACHED_GEOM")
+                .ok()
+                .and_then(|v| v.parse::<usize>().ok())
+                .filter(|n| *n > 0)
+                .unwrap_or(MAX_CACHED_GEOM),
             geom_cache: Mutex::new(GeomCache::default()),
             tex_cache: Mutex::new(TexCache::default()),
             upload_ctx: Mutex::new(None),
+            // Pooled descriptor sets + suballocated UBO/SSBO storage: default ON, gated behind the
+            // scratch cache because the "recycle at FRAME START, never mid-batch" rule it depends on
+            // is the cached render path's invariant (previous fence waited, nothing recorded yet).
+            // `INFINIGPU_DESC_ARENA=0` restores the per-segment allocate-and-free path for an A/B.
+            desc_arena_enabled: cache_enabled
+                && std::env::var("INFINIGPU_DESC_ARENA")
+                    .map(|v| v != "0" && !v.eq_ignore_ascii_case("false"))
+                    .unwrap_or(true),
+            arena_pool_sets: std::env::var("INFINIGPU_ARENA_POOL_SETS")
+                .ok()
+                .and_then(|v| v.parse::<u32>().ok())
+                .filter(|n| *n > 0)
+                .unwrap_or(ARENA_POOL_SETS),
+            arena_chunk_bytes: std::env::var("INFINIGPU_ARENA_CHUNK_BYTES")
+                .ok()
+                .and_then(|v| v.parse::<u64>().ok())
+                .filter(|n| *n > 0)
+                .unwrap_or(ARENA_CHUNK_BYTES),
+            desc_pools: Mutex::new(DescPools::default()),
+            buf_arena: Mutex::new(BufArena { align: arena_align, ..BufArena::default() }),
         })
     }
 
@@ -2188,6 +3065,15 @@ impl HostGpu {
         (c.hits, c.misses, c.pipelines.len())
     }
 
+    /// Resident-texture cache `(hits, misses)`. A MISS is a full guest→host texture upload
+    /// (staging buffer + image + view + sampler) inside the frame; a HIT reuses the resident image.
+    /// The compositor re-binds the same glyph/icon atlases every frame, so a hit rate short of ~100%
+    /// in steady state means real per-frame upload bandwidth that should not be there.
+    pub fn tex_cache_stats(&self) -> (u64, u64, u64) {
+        let c = self.tex_cache.lock().unwrap_or_else(|e| e.into_inner());
+        (c.hits, c.misses, c.volatile)
+    }
+
     /// Fix A: build the color render pass (CLEAR → STORE, ending TRANSFER_SRC) for `format`, with
     /// an explicit external subpass dependency ordering the color write before the post-pass
     /// transfer read (the image→buffer readback) — previously left to implicit sync (audit LOW).
@@ -2209,20 +3095,36 @@ impl HostGpu {
     /// writes stencil in one batch and tests it in later ones, which no amount of per-segment clearing
     /// could ever support. Stencil itself is deliberately NOT wired here — the aspect is still
     /// DONT_CARE and `DEPTH_FORMAT` carries no stencil; adding it is now a self-contained follow-up.
+    ///
+    /// ABI 0.25 MULTISAMPLE (`samples > 1`): the attachment list becomes
+    /// `[MSAA colour, resolve, (depth)]` — the pass rasterizes into a transient N-sample image and
+    /// names the ordinary single-sample target as its `pResolveAttachments` entry, so the GPU resolves
+    /// at `EndRenderPass` and everything downstream (readback, residency, write-back) sees exactly the
+    /// bytes a single-sample pass would have produced. The MSAA attachment always CLEARs and stores
+    /// nothing: [`effective_samples`] guarantees a loading segment is pinned to 1x, precisely because
+    /// a multisample attachment cannot be seeded from single-sample pixels.
     fn build_render_pass(
         &self,
         format: vk::Format,
         with_depth: bool,
         load: bool,
         depth_load: bool,
+        samples: u32,
     ) -> R<vk::RenderPass> {
+        let sample_flags = vk_sample_flags(samples);
         let (color_load_op, color_initial) = if load {
             (vk::AttachmentLoadOp::LOAD, vk::ImageLayout::TRANSFER_DST_OPTIMAL)
         } else {
             (vk::AttachmentLoadOp::CLEAR, vk::ImageLayout::UNDEFINED)
         };
-        // Depth can only LOAD when the colour does (both live in the one resident scratch).
-        let (depth_load_op, depth_initial) = if load && depth_load {
+        // Depth's load-op is INDEPENDENT of the colour's (ABI 0.21). It used to be gated on `load`,
+        // which scoped depth residency to a single guest render pass: only a segment whose COLOUR
+        // loaded could keep depth. Cogl opens a fresh pass per depth-state change, and such a pass's
+        // first segment preloads its colour from guest RAM (a Preload, i.e. `load` true) or clears it —
+        // either way depth had to be wiped, so the depth test never saw the previous pass's geometry.
+        // Two attachments in one render pass are free to have different load-ops; `rp_key` already
+        // carries both flags, so the four combinations each get their own (cheap) render-pass object.
+        let (depth_load_op, depth_initial) = if depth_load {
             (
                 vk::AttachmentLoadOp::LOAD,
                 vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
@@ -2239,13 +3141,54 @@ impl HostGpu {
             .stencil_store_op(vk::AttachmentStoreOp::DONT_CARE)
             .initial_layout(color_initial)
             .final_layout(vk::ImageLayout::TRANSFER_SRC_OPTIMAL);
+        // ABI 0.25: the transient N-sample colour attachment (attachment 0 under MSAA). DONT_CARE on
+        // store — nothing ever reads it; the resolve is the output.
+        // STORE, not DONT_CARE: under PASS RESIDENCY a later segment of the same guest render pass
+        // LOADs this very image to keep the earlier segments' geometry at full sample resolution, so
+        // its contents must survive the pass. `load` therefore means exactly what it means for the
+        // single-sample colour attachment, and `effective_samples` has already guaranteed the one load
+        // flavour that CANNOT be honoured (`Preload`, seeded from single-sample guest RAM) never
+        // reaches here with samples > 1.
+        let msaa_color = vk::AttachmentDescription::default()
+            .format(format)
+            .samples(sample_flags)
+            .load_op(if load {
+                vk::AttachmentLoadOp::LOAD
+            } else {
+                vk::AttachmentLoadOp::CLEAR
+            })
+            .store_op(vk::AttachmentStoreOp::STORE)
+            .stencil_load_op(vk::AttachmentLoadOp::DONT_CARE)
+            .stencil_store_op(vk::AttachmentStoreOp::DONT_CARE)
+            .initial_layout(if load {
+                vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL
+            } else {
+                vk::ImageLayout::UNDEFINED
+            })
+            .final_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL);
+        // The resolve target (attachment 1 under MSAA) — the SAME image, layout and final state the
+        // single-sample path uses for `color`, so the readback after the pass is unchanged. It is
+        // never loaded: the resolve writes every pixel of the render area.
+        let resolve_color = vk::AttachmentDescription::default()
+            .format(format)
+            .samples(vk::SampleCountFlags::TYPE_1)
+            .load_op(vk::AttachmentLoadOp::DONT_CARE)
+            .store_op(vk::AttachmentStoreOp::STORE)
+            .stencil_load_op(vk::AttachmentLoadOp::DONT_CARE)
+            .stencil_store_op(vk::AttachmentStoreOp::DONT_CARE)
+            .initial_layout(vk::ImageLayout::UNDEFINED)
+            .final_layout(vk::ImageLayout::TRANSFER_SRC_OPTIMAL);
         // Phase-2d: an optional depth attachment (index 1). Its own external dependency orders
         // early/late fragment-test writes after any prior frame's use of the reused image. STORE
         // (not DONT_CARE) since PASS RESIDENCY: the readback still only wants colour, but the NEXT
         // segment of this guest pass LOADs this very image, so its contents must survive the pass.
+        // Vulkan requires EVERY attachment in a subpass to agree on the sample count, so depth is
+        // built at `sample_flags` too (a depth-tested MSAA pass is the ordinary case for an app asking
+        // for a multisampled framebuffer with depth). Transient either way — never resolved, never
+        // read back.
         let depth = vk::AttachmentDescription::default()
             .format(DEPTH_FORMAT)
-            .samples(vk::SampleCountFlags::TYPE_1)
+            .samples(sample_flags)
             .load_op(depth_load_op)
             .store_op(vk::AttachmentStoreOp::STORE)
             .stencil_load_op(vk::AttachmentLoadOp::DONT_CARE)
@@ -2296,6 +3239,37 @@ impl HostGpu {
             })
         };
 
+        if samples > 1 {
+            // [0] = MSAA colour (rendered into), [1] = resolve (the real target), [2] = depth.
+            let msaa_ref = [vk::AttachmentReference::default()
+                .attachment(0)
+                .layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)];
+            let resolve_ref = [vk::AttachmentReference::default()
+                .attachment(1)
+                .layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)];
+            let msaa_depth_ref = vk::AttachmentReference::default()
+                .attachment(2)
+                .layout(vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL);
+            return if with_depth {
+                let attachs = [msaa_color, resolve_color, depth];
+                let subpass = [vk::SubpassDescription::default()
+                    .pipeline_bind_point(vk::PipelineBindPoint::GRAPHICS)
+                    .color_attachments(&msaa_ref)
+                    .resolve_attachments(&resolve_ref)
+                    .depth_stencil_attachment(&msaa_depth_ref)];
+                let deps = [color_dep, depth_dep];
+                create(&attachs, &subpass, &deps)
+            } else {
+                let attachs = [msaa_color, resolve_color];
+                let subpass = [vk::SubpassDescription::default()
+                    .pipeline_bind_point(vk::PipelineBindPoint::GRAPHICS)
+                    .color_attachments(&msaa_ref)
+                    .resolve_attachments(&resolve_ref)];
+                let deps = [color_dep];
+                create(&attachs, &subpass, &deps)
+            };
+        }
+
         if with_depth {
             let attachs = [color, depth];
             let subpass = [vk::SubpassDescription::default()
@@ -2322,6 +3296,12 @@ impl HostGpu {
     fn build_pipeline(
         &self,
         render_pass: vk::RenderPass,
+        // The colour attachment's format. Needed because blend LEGALITY depends on it: a pure-integer
+        // attachment (ABI 0.25's RGBA32_UINT/SINT) cannot blend, and enabling it fails validation.
+        format: vk::Format,
+        // ABI 0.25 rasterization sample count. MUST equal the render pass's attachment sample count —
+        // Vulkan rejects the pipeline otherwise — which is why both are driven by the same `samples`.
+        samples: u32,
         draw: &ForwardedDraw,
         topology: vk::PrimitiveTopology,
         vs_module: vk::ShaderModule,
@@ -2368,22 +3348,49 @@ impl HostGpu {
             Vec<vk::VertexInputBindingDescription>,
             Vec<vk::VertexInputAttributeDescription>,
         ) = match draw.geometry.as_ref() {
-            Some(g) if g.vertex_stride != 0 => (
-                vec![vk::VertexInputBindingDescription::default()
-                    .binding(0)
-                    .stride(g.vertex_stride)
-                    .input_rate(vk::VertexInputRate::VERTEX)],
-                g.attrs
+            // ABI 0.23: TWO streams. Binding 0 is per-VERTEX, binding 1 is per-INSTANCE
+            // (`VK_VERTEX_INPUT_RATE_INSTANCE`), and each attribute is declared against the one its
+            // `per_instance` flag names. Either may be absent — a classic mesh has only binding 0, and
+            // an instanced renderer whose vertex shader synthesizes its corners from `gl_VertexIndex`
+            // (GSK) has only binding 1. Declaring the rate is the whole point: without it the driver
+            // fetched per-instance data once per VERTEX from element 0, so every instance drew the
+            // first one's geometry.
+            Some(g) if g.vertex_stride != 0 || g.instance_stride != 0 => {
+                let mut bindings = Vec::with_capacity(2);
+                if g.vertex_stride != 0 {
+                    bindings.push(
+                        vk::VertexInputBindingDescription::default()
+                            .binding(0)
+                            .stride(g.vertex_stride)
+                            .input_rate(vk::VertexInputRate::VERTEX),
+                    );
+                }
+                if g.instance_stride != 0 {
+                    bindings.push(
+                        vk::VertexInputBindingDescription::default()
+                            .binding(1)
+                            .stride(g.instance_stride)
+                            .input_rate(vk::VertexInputRate::INSTANCE),
+                    );
+                }
+                let attrs = g
+                    .attrs
                     .iter()
+                    // An attribute whose stream is absent has no binding to name — drop it rather
+                    // than declare it against a binding that is not described (a validation error
+                    // that would kill the device, not just this frame). The decoder already rejects
+                    // that payload; this is the belt-and-braces half.
+                    .filter(|a| if a.per_instance { g.instance_stride != 0 } else { g.vertex_stride != 0 })
                     .map(|a| {
                         vk::VertexInputAttributeDescription::default()
                             .location(a.location)
-                            .binding(0)
+                            .binding(u32::from(a.per_instance))
                             .format(map_vformat(a.format))
                             .offset(a.offset)
                     })
-                    .collect(),
-            ),
+                    .collect();
+                (bindings, attrs)
+            }
             _ => (Vec::new(), Vec::new()),
         };
         let vertex_input = vk::PipelineVertexInputStateCreateInfo::default()
@@ -2393,7 +3400,17 @@ impl HostGpu {
         let viewport_state = vk::PipelineViewportStateCreateInfo::default()
             .viewport_count(1)
             .scissor_count(1);
-        let dyn_states = [vk::DynamicState::VIEWPORT, vk::DynamicState::SCISSOR];
+        // ABI 0.21: BLEND_CONSTANTS is dynamic UNCONDITIONALLY, so every record path that binds a
+        // pipeline from here also calls `cmd_set_blend_constants` before its draws. Dynamic rather than
+        // baked into `pColorBlendState.blendConstants` on purpose: Cogl changes `glBlendColor` between
+        // draws of one frame, and a baked constant would have to join `PipelineKey` — forking the
+        // pipeline cache per constant colour for no benefit. Declaring it on a pipeline that does not
+        // blend costs nothing (an unused dynamic state is ignored) and keeps ONE pipeline shape.
+        let dyn_states = [
+            vk::DynamicState::VIEWPORT,
+            vk::DynamicState::SCISSOR,
+            vk::DynamicState::BLEND_CONSTANTS,
+        ];
         let dynamic_state =
             vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&dyn_states);
         // Phase-2d-A5: static rasterization + blend state from the mesh's `raster_flags` (cull mode,
@@ -2416,7 +3433,7 @@ impl HostGpu {
             })
             .line_width(1.0);
         let multisample = vk::PipelineMultisampleStateCreateInfo::default()
-            .rasterization_samples(vk::SampleCountFlags::TYPE_1);
+            .rasterization_samples(vk_sample_flags(samples));
         // Blending. When `BLEND` is set the guest may also pack the FULL equation (ABI 0.15,
         // `BLEND_CUSTOM`): six VkBlendFactor/VkBlendOp sub-fields carrying the app's real state.
         // Without `BLEND_CUSTOM` (older guest, or an advanced/unrepresentable op the guest declined to
@@ -2454,6 +3471,12 @@ impl HostGpu {
         // as solid white over the desktop (item-6). The wire's `0` decodes to RGBA upstream, so a
         // pre-0.17 guest still gets the historical mask.
         let write_mask = vk::ColorComponentFlags::from_raw(color_write_mask_of(draw));
+        // ABI 0.25: there is no blending of integers in Vulkan or GL, and a pipeline that enables it on
+        // a pure-integer attachment fails validation outright. The ICD does not report
+        // COLOR_ATTACHMENT_BLEND_BIT for those formats so zink should never ask — but the host derives
+        // it from the TARGET FORMAT rather than trusting the wire, because a malformed or hostile
+        // payload must not be able to make pipeline creation fail and drop the frame.
+        let blend_on = blend_on && !is_integer_format(format);
         let blend_attach = [vk::PipelineColorBlendAttachmentState::default()
             .color_write_mask(write_mask)
             .blend_enable(blend_on)
@@ -2527,6 +3550,10 @@ impl HostGpu {
         sc: &mut RenderScratch,
         draw: &ForwardedDraw,
         format: vk::Format,
+        // ABI 0.25 rasterization sample count, ALREADY through `effective_samples` — this function
+        // takes it as given and never re-derives it, so the render pass, the pipeline and the
+        // framebuffer cannot disagree about how many samples the segment has.
+        samples: u32,
         sig: Option<&DescriptorSig>,
         load: bool,
         depth_load: bool,
@@ -2536,7 +3563,7 @@ impl HostGpu {
         let (with_depth, depth_key) = depth_key_of(draw);
 
         if !self.cache_enabled {
-            let rp = self.build_render_pass(format, with_depth, load, depth_load)?;
+            let rp = self.build_render_pass(format, with_depth, load, depth_load, samples)?;
             sc.render_pass = rp;
             let vs = unsafe {
                 dev.create_shader_module(
@@ -2553,7 +3580,7 @@ impl HostGpu {
             };
             sc.fs_module = fs;
             let (layout, pipe) =
-                self.build_pipeline(rp, draw, topology, vs, fs, vk::PipelineCache::null(), sig)?;
+                self.build_pipeline(rp, format, samples, draw, topology, vs, fs, vk::PipelineCache::null(), sig)?;
             sc.layout = layout;
             sc.pipeline = pipe;
             return Ok((rp, pipe, layout));
@@ -2566,6 +3593,7 @@ impl HostGpu {
             fs_hash,
             topology: topology.as_raw(),
             format: format.as_raw(),
+            samples,
             vinput_hash: hash_vinput(draw),
             depth_key,
             pc_size: push_const_size_of(draw),
@@ -2585,11 +3613,11 @@ impl HostGpu {
         }
         // Each load variant is its own cache entry (same format+depth, different load op + initial
         // layout); the pipeline below is shared between them (render-pass compatible).
-        let rp_key = (format.as_raw(), with_depth, load, depth_load);
+        let rp_key = (format.as_raw(), with_depth, load, depth_load, samples);
         let rp = match cache.render_passes.get(&rp_key) {
             Some(&rp) => rp,
             None => {
-                let rp = self.build_render_pass(format, with_depth, load, depth_load)?;
+                let rp = self.build_render_pass(format, with_depth, load, depth_load, samples)?;
                 cache.render_passes.insert(rp_key, rp);
                 rp
             }
@@ -2633,7 +3661,7 @@ impl HostGpu {
                 },
             }
         };
-        match self.build_pipeline(rp, draw, topology, vs, fs, self.pipeline_cache, sig) {
+        match self.build_pipeline(rp, format, samples, draw, topology, vs, fs, self.pipeline_cache, sig) {
             Ok((layout, pipe)) => {
                 if vs_new {
                     cache.shader_modules.insert(vs_hash, vs);
@@ -4441,6 +5469,8 @@ impl HostGpu {
         bg: [f32; 4],
         load: PassLoad<'_>,
         color_tag: u32,
+        // ABI 0.25 rasterization sample count as it arrived on the wire (1/2/4).
+        samples: u32,
         target: u64,
         write_back: bool,
         draw: &ForwardedDraw,
@@ -4448,7 +5478,7 @@ impl HostGpu {
     ) -> R<PresentStats> {
         if self.scratch_enabled {
             return self.render_forwarded_cached_present(
-                width, height, bg, load, color_tag, target, write_back, draw, present,
+                width, height, bg, load, color_tag, samples, target, write_back, draw, present,
             );
         }
         // The uncached fallback builds a throwaway image + framebuffer per frame, keeps nothing
@@ -4497,13 +5527,32 @@ impl HostGpu {
     /// back to the pre-residency preload. It shares [`scratch_key`] with the render, so the two cannot
     /// disagree about which surface is being asked about — and because that key excludes per-draw
     /// depth state, the answer cannot change just because the next segment toggles depth testing.
-    pub fn pass_resident(&self, target: u64, width: u32, height: u32, color_tag: u32) -> bool {
+    ///
+    /// ABI 0.25: `samples` participates because the scratch key does — a resident surface is always
+    /// the same sample count as the segment claiming it, so a multisampled continuation LOADs the
+    /// multisample image rather than a resolved copy of it.
+    pub fn pass_resident(
+        &self,
+        target: u64,
+        width: u32,
+        height: u32,
+        color_tag: u32,
+        samples: u32,
+    ) -> bool {
         if !self.scratch_enabled || target == 0 {
             return false;
         }
-        let sk = scratch_key(target, width, height, map_tex_format(color_tag));
+        // Deliberately IGNORE the requested count and ask what is actually resident — see
+        // `resident_samples`. Keying this probe off the wire's count instead was a real defect: a
+        // pass whose first segment preloaded stored its surface at 1x (because `effective_samples`
+        // pins a preload) while this probe looked for Nx, so residency silently collapsed and the
+        // pass lost every segment but its last. `samples` is kept in the signature because the
+        // caller's intent is still meaningful to read at the call site, and because a future
+        // sample-count change mid-pass would have to be rejected here rather than silently keyed
+        // around.
+        let _ = samples;
         let cache = self.scratch_cache.lock().unwrap_or_else(|e| e.into_inner());
-        cache.get(&sk).is_some_and(|ss| ss.color_valid)
+        resident_samples(&cache, target, width, height, map_tex_format(color_tag)).is_some()
     }
 
     /// Make room in the scratch cache for one more surface of `incoming` frame bytes, evicting the
@@ -4549,6 +5598,28 @@ impl HostGpu {
         }
     }
 
+    /// DEPTH RESIDENCY eviction (ABI 0.21): drop every claim that a resident DEPTH image still belongs
+    /// to the guest target it is filed under, so the next depth-LOADing submit clears instead.
+    ///
+    /// Deliberately SEPARATE from [`Self::forget_resident_targets`], which is about colour. The two
+    /// invalidate for different reasons and on different hooks:
+    ///
+    ///   * Colour is a mirror of guest RAM, so ANY foreign write to that RAM (a 2D present, a resource
+    ///     flush, a clear-present) makes the host copy an untruthful starting point.
+    ///   * Depth lives ONLY here — the guest allocates no depth storage and nothing it does to the
+    ///     colour buffer can change it. What breaks depth is the guest ADDRESS ceasing to mean the same
+    ///     surface: a DMA remap/unmap or a device reset, after which the same key could name a
+    ///     different render target and inherit a foreign depth buffer.
+    ///
+    /// Folding depth into the colour hook would clear depth on every 2D present, which on a composited
+    /// desktop is every frame — and that is exactly the per-pass clearing ABI 0.21 exists to stop.
+    pub fn forget_resident_depth(&self) {
+        let mut cache = self.scratch_cache.lock().unwrap_or_else(|e| e.into_inner());
+        for ss in cache.values_mut() {
+            ss.depth_valid = false;
+        }
+    }
+
     /// Fix B: allocation-free forwarded render — reuses the persistent [`SizedScratch`] for
     /// `(width,height)` (built once, then only the command buffer is re-recorded). Requires the
     /// pipeline cache (guaranteed: `scratch_enabled` implies `cache_enabled`), so `pipeline_for`
@@ -4571,6 +5642,8 @@ impl HostGpu {
         bg: [f32; 4],
         load: PassLoad<'_>,
         color_tag: u32,
+        // ABI 0.25 rasterization sample count as it arrived on the wire (1/2/4).
+        samples: u32,
         target: u64,
         write_back: bool,
         draw: &ForwardedDraw,
@@ -4594,11 +5667,39 @@ impl HostGpu {
         // re-seeds) covers a recycled address. Depth is NOT in the key — it is per-draw state that
         // flips inside one pass — so the surface carries whichever attachment set each segment needs.
         let (with_depth, _) = depth_key_of(draw);
-        let sk = scratch_key(target, width, height, color_format);
-        // Whether the depth image already holds this pass's depth decides the render-pass variant, and
-        // the variant has to be resolved before the surface is locked (`pipeline_for` takes the object
+        // ABI 0.25: resolve the count ONCE, here, and use it for the key, the render pass, the
+        // pipeline and the framebuffer — see `effective_samples` for why a preload pins it to 1x.
+        //
+        // A CONTINUING segment must inherit the count its pass already established rather than
+        // recompute it from the wire: `effective_samples` pins a preloading FIRST segment to 1x, so a
+        // pass that began with a preload lives at 1x for its whole life even though every later
+        // segment's payload still says N. Recomputing here keyed the continuation to a different
+        // surface than the one holding the earlier segments' pixels. See `resident_samples`.
+        let samples = {
+            let want = effective_samples(samples, matches!(load, PassLoad::Preload(_)));
+            if load == PassLoad::Resident {
+                let cache = self.scratch_cache.lock().unwrap_or_else(|e| e.into_inner());
+                resident_samples(&cache, target, width, height, color_format).unwrap_or(want)
+            } else {
+                want
+            }
+        };
+        let sk = scratch_key(target, width, height, color_format, samples);
+        // Does this submit want the depth attachment PRESERVED rather than cleared?
+        //   * `PassLoad::Resident` — a continuing segment of the same guest render pass (ABI 0.18):
+        //     wiping depth mid-pass would break a pass that depth-tests across its own segments.
+        //   * `DepthState::load` — the guest's own `pDepthAttachment->loadOp` (ABI 0.21), which is what
+        //     carries depth ACROSS a pass boundary. Cogl puts every depth-state change in its own
+        //     render pass, so without this each pass was "first" and cleared, and no depth comparison
+        //     between two Cogl draws could ever succeed.
+        let depth_wants_load =
+            load == PassLoad::Resident || draw.geometry.as_ref().and_then(|g| g.depth).is_some_and(|d| d.load);
+        // …and may it? Only over a depth image this host still holds. `depth_valid` is the honest
+        // answer (it is false for a freshly built scratch, an evicted one, and one whose target was
+        // invalidated), and LOADing an undefined depth image would be worse than the clear it replaces.
+        // The variant has to be resolved before the surface is locked (`pipeline_for` takes the object
         // cache). Peek under a short-lived lock, then re-verify under the real one below.
-        let depth_load = load == PassLoad::Resident && with_depth && {
+        let depth_load = depth_wants_load && with_depth && {
             let cache = self.scratch_cache.lock().unwrap_or_else(|e| e.into_inner());
             cache.get(&sk).is_some_and(|ss| ss.depth_valid)
         };
@@ -4606,6 +5707,7 @@ impl HostGpu {
             &mut throwaway,
             draw,
             color_format,
+            samples,
             sig.as_ref(),
             load.color_loads(),
             depth_load,
@@ -4615,7 +5717,7 @@ impl HostGpu {
         let mut cache = self.scratch_cache.lock().unwrap_or_else(|e| e.into_inner());
         if !cache.contains_key(&sk) {
             self.make_room_for_scratch(&mut cache, width as u64 * height as u64 * 4);
-            let ss = self.build_sized_scratch(width, height, color_format)?;
+            let ss = self.build_sized_scratch(width, height, color_format, samples)?;
             cache.insert(sk, ss);
         }
         let ss = cache.get_mut(&sk).expect("just inserted above");
@@ -4626,7 +5728,7 @@ impl HostGpu {
         // rather than LOAD an undefined image: the device logs it, retires the fence, and the guest
         // re-renders. It cannot silently degrade to a clear — that would drop every earlier segment of
         // the pass onto the floor.
-        if load == PassLoad::Resident && (!ss.color_valid || (depth_load && !ss.depth_valid)) {
+        if (load == PassLoad::Resident && !ss.color_valid) || (depth_load && !ss.depth_valid) {
             return Err(format!(
                 "pass-residency: target {target:#x} {width}x{height} lost its resident surface \
                  between the probe and the render — segment dropped"
@@ -4648,6 +5750,7 @@ impl HostGpu {
         // `record_forwarded_frame` then copies into the color image in front of the pass. Fail closed
         // on a length mismatch — a short copy would seed garbage rows into the frame the guest keeps,
         // which is far worse than an error the caller can log and skip on.
+        let t_preload = bd.map(|_| Instant::now());
         if let PassLoad::Preload(px) = load {
             if px.len() != ss.size as usize {
                 return Err(format!(
@@ -4677,22 +5780,36 @@ impl HostGpu {
         // Fix F: evict the texture cache HERE (frame start) if it hit a cap — sound only before this
         // frame references any texture (the previous frame's fence is already waited, and this frame's
         // descriptor set is not yet built). Never evict mid-fetch (a multi-texture set would dangle).
+        // The geometry cache is trimmed on the same rule and for the same reason (see
+        // `trim_geom_cache`: it used to evict inline, which segment batching made unsound).
         if self.resource_cache_enabled {
             self.trim_tex_cache();
+            self.trim_geom_cache();
         }
+        // Same frame-start rule, same reason: recycle the descriptor pools and the UBO/SSBO arena
+        // now, while the previous fence is waited and this frame has recorded nothing.
+        self.begin_frame_pools();
+        // Submit-scoped: dropped with this call, so a hash can never describe bytes the guest has
+        // since mutated (see `HashMemo`).
+        let mut memo = HashMemo::default();
         // Phase-2b/2c: upload the mesh + texture (if any) for this submit. Fix F: a cache-resident mesh
         // (and its textures) is uploaded once and reused — the cache owns it, so it is NOT freed after
         // the fence; only a legacy (cache-off) per-frame mesh is. A failure here is a clean early
         // return (the scratch is untouched; each upload frees its own partials).
         let geom_owned = !self.resource_cache_enabled;
         let geom_gpu = match draw.geometry.as_ref() {
-            Some(g) if g.vertex_stride != 0 && !g.vertex_data.is_empty() => Some(
-                if self.resource_cache_enabled {
-                    self.get_or_upload_geometry(g)?
+            // ABI 0.23: an instance-only mesh has no per-vertex bytes at all but still needs an
+            // upload — its whole geometry is in the instance stream.
+            Some(g)
+                if (g.vertex_stride != 0 && !g.vertex_data.is_empty())
+                    || (g.instance_stride != 0 && !g.instance_data.is_empty()) =>
+            {
+                Some(if self.resource_cache_enabled {
+                    self.get_or_upload_geometry(g, &mut memo)?
                 } else {
                     self.upload_geometry(g)?
-                },
-            ),
+                })
+            }
             _ => None,
         };
         // Phase-2c: build descriptor set 0 (a UBO and/or a texture, composed into one set) for this
@@ -4701,7 +5818,14 @@ impl HostGpu {
             Some(sig) => {
                 let g = draw.geometry.as_ref().expect("desc_sig_of ⇒ geometry present");
                 let built = self.desc_set_layouts(sig).and_then(|sl| {
-                    self.build_frame_descriptors(&g.uniforms, g.storage.as_ref(), g.textures, sig, &sl)
+                    self.build_frame_descriptors(
+                        &g.uniforms,
+                        g.storage.as_ref(),
+                        g.textures,
+                        sig,
+                        &sl,
+                        &mut memo,
+                    )
                 });
                 match built {
                     Ok(d) => Some(d),
@@ -4716,6 +5840,8 @@ impl HostGpu {
             None => None,
         };
 
+        let t_res = bd.map(|_| Instant::now());
+
         // Single submit thread per device process + fence-wait before return ⇒ no frame N+1 vs. N
         // hazard on the reused objects; reset the pool + fence and re-record for this frame. The
         // record/submit/wait steps are fallible (device-lost / OOM); on any failure the per-submit
@@ -4724,6 +5850,7 @@ impl HostGpu {
         // them on the long-lived tenant-shared device. Fold the fallible steps into one result so a
         // single cleanup arm covers all three exits.
         let mut t_record = None;
+        let mut t_submit = None;
         let submit_result: R<()> = (|| {
             self.record_forwarded_frame(
                 ss,
@@ -4749,6 +5876,7 @@ impl HostGpu {
                 let submit = [vk::SubmitInfo::default().command_buffers(&cmds)];
                 dev.queue_submit(self.queue, &submit, ss.fence)?;
             }
+            t_submit = bd.map(|_| Instant::now());
             self.wait_fence(ss.fence)?;
             Ok(())
         })();
@@ -4783,9 +5911,17 @@ impl HostGpu {
                     a.zip(b).map(|(x, y)| (y - x).as_nanos() as u64).unwrap_or(0)
                 };
                 bd.setup_ns.fetch_add(d(t0, t_setup), Ordering::Relaxed);
+                bd.preload_ns.fetch_add(d(t_preload, t_setup), Ordering::Relaxed);
                 bd.record_ns.fetch_add(d(t_setup, t_record), Ordering::Relaxed);
+                bd.resources_ns.fetch_add(d(t_setup, t_res), Ordering::Relaxed);
+                // One segment ⇒ "all segments" IS segment 0.
+                bd.res_all_ns.fetch_add(d(t_setup, t_res), Ordering::Relaxed);
                 bd.gpu_ns.fetch_add(d(t_record, t_gpu), Ordering::Relaxed);
-                bd.count.fetch_add(1, Ordering::Relaxed);
+                bd.submit_ns.fetch_add(d(t_record, t_submit), Ordering::Relaxed);
+                bd.fence_ns.fetch_add(d(t_submit, t_gpu), Ordering::Relaxed);
+                bd.hash_bytes.fetch_add(memo.walked_bytes, Ordering::Relaxed);
+                bd.hash_memo_hits.fetch_add(memo.hits, Ordering::Relaxed);
+                bd.report(bd.count.fetch_add(1, Ordering::Relaxed), 1);
             }
             return Ok(PresentStats { present_us: 0, presented: true });
         }
@@ -4816,25 +5952,389 @@ impl HostGpu {
                 a.zip(b).map(|(x, y)| (y - x).as_nanos() as u64).unwrap_or(0)
             };
             bd.setup_ns.fetch_add(d(t0, t_setup), Ordering::Relaxed);
+            bd.preload_ns.fetch_add(d(t_preload, t_setup), Ordering::Relaxed);
             bd.record_ns.fetch_add(d(t_setup, t_record), Ordering::Relaxed);
+            bd.resources_ns.fetch_add(d(t_setup, t_res), Ordering::Relaxed);
+            bd.res_all_ns.fetch_add(d(t_setup, t_res), Ordering::Relaxed);
             bd.gpu_ns.fetch_add(d(t_record, t_gpu), Ordering::Relaxed);
+            bd.submit_ns.fetch_add(d(t_record, t_submit), Ordering::Relaxed);
+            bd.fence_ns.fetch_add(d(t_submit, t_gpu), Ordering::Relaxed);
             bd.copy_ns.fetch_add(d(t_gpu, Some(t_copy)), Ordering::Relaxed);
             bd.present_ns
                 .fetch_add(present_dur.as_nanos() as u64, Ordering::Relaxed);
-            let n = bd.count.fetch_add(1, Ordering::Relaxed) + 1;
-            if n.is_multiple_of(1000) {
-                eprintln!(
-                    "breakdown (avg/{n}): setup={}ns record={}ns gpu(submit+wait)={}ns copy={}ns (memcpy={}ns invalidate={}ns)",
-                    bd.setup_ns.load(Ordering::Relaxed) / n,
-                    bd.record_ns.load(Ordering::Relaxed) / n,
-                    bd.gpu_ns.load(Ordering::Relaxed) / n,
-                    bd.copy_ns.load(Ordering::Relaxed) / n,
-                    bd.present_ns.load(Ordering::Relaxed) / n,
-                    (bd.copy_ns.load(Ordering::Relaxed).saturating_sub(bd.present_ns.load(Ordering::Relaxed))) / n,
-                );
-            }
+            bd.hash_bytes.fetch_add(memo.walked_bytes, Ordering::Relaxed);
+            bd.hash_memo_hits.fetch_add(memo.hits, Ordering::Relaxed);
+            bd.report(bd.count.fetch_add(1, Ordering::Relaxed), 1);
         }
         Ok(PresentStats { present_us, presented })
+    }
+
+    /// ABI 0.24 SEGMENT BATCHING — render N consecutive segments of ONE guest render pass into ONE
+    /// command buffer, submitted once and fence-waited once.
+    ///
+    /// **What this removes, and what it does not.** ABI 0.18 residency already spared a mid-pass
+    /// segment the guest-RAM read and the write-back; what remained per segment was the FIXED cost of
+    /// being its own submission — a `vkQueueSubmit` plus a blocking fence wait (measured live at
+    /// ~0.7 ms of a ~2.3 ms 1080p segment), on top of the guest-side ioctl + doorbell it also had to
+    /// be. Batching collapses those to once per pass. It does NOT make a segment's own work cheaper:
+    /// every segment still resolves its own pipeline, uploads its own geometry and builds its own
+    /// descriptor sets, because those describe genuinely different state — that is what a segment IS.
+    ///
+    /// **The segments must be one residency window, in record order.** `load` is the FIRST segment's
+    /// load (a clear, a guest-RAM preload, or a resident surface); every later one is
+    /// [`PassLoad::Resident`] by construction — it draws onto what its predecessor left in this very
+    /// image, inside this very command buffer. `write_back` applies to the LAST. Handing this two
+    /// different passes' segments would put pass A's write-back and pass B's preload in one command
+    /// buffer, and B would seed from guest RAM the host has not written A into yet; the guest ICD is
+    /// what enforces that (it closes a batch at `last_in_pass`), and the host does not re-derive it.
+    ///
+    /// Falls back by returning `Err` — never by rendering something approximate — when it cannot do
+    /// this exactly (no scratch cache, no segments). The caller then replays the segments one at a
+    /// time through [`Self::render_forwarded_present`], which is what they would have been anyway.
+    #[allow(clippy::too_many_arguments)]
+    pub fn render_forwarded_batch_present<F: FnOnce(&[u8]) -> bool>(
+        &self,
+        width: u32,
+        height: u32,
+        load: PassLoad<'_>,
+        color_tag: u32,
+        // ABI 0.25 rasterization sample count for the whole batch. One value is correct by
+        // construction: a batch is one guest render pass, and Vulkan requires every pipeline in a
+        // render pass to match the render pass's sample count, so it cannot vary between segments.
+        samples: u32,
+        target: u64,
+        write_back: bool,
+        segs: &[BatchSegment<'_>],
+        present: F,
+    ) -> R<PresentStats> {
+        if segs.is_empty() {
+            return Err("render_forwarded_batch_present: empty batch".into());
+        }
+        // One segment IS the single-segment path; take it verbatim rather than re-implementing it, so
+        // the overwhelmingly common case cannot drift from the code that has been validated on screen.
+        if segs.len() == 1 {
+            return self.render_forwarded_present(
+                width, height, segs[0].bg, load, color_tag, samples, target, write_back, &segs[0].draw,
+                present,
+            );
+        }
+        if !self.scratch_enabled {
+            // Without the cached scratch there is no persistent colour image for later segments to
+            // draw onto, so a batch has no meaning here. Err ⇒ the caller sends them one at a time,
+            // and that path fails loudly on a LOAD segment exactly as it does today.
+            return Err(
+                "render_forwarded_batch_present: segment batching requires the scratch cache (Fix B)"
+                    .into(),
+            );
+        }
+        let color_format: vk::Format = map_tex_format(color_tag);
+        let dev = &self.device;
+        let bd = self.breakdown.as_ref();
+        let t0 = bd.map(|_| Instant::now());
+        // Same pass-inherits-its-count rule as the cached path above — see `resident_samples`.
+        let samples = {
+            let want = effective_samples(samples, matches!(load, PassLoad::Preload(_)));
+            if load == PassLoad::Resident {
+                let cache = self.scratch_cache.lock().unwrap_or_else(|e| e.into_inner());
+                resident_samples(&cache, target, width, height, color_format).unwrap_or(want)
+            } else {
+                want
+            }
+        };
+        let sk = scratch_key(target, width, height, color_format, samples);
+
+        // ---- plan every segment BEFORE touching the scratch ------------------------------------
+        //
+        // `depth_valid_now` tracks, segment by segment, whether the depth image will hold defined
+        // contents by the time that segment's render pass begins — starting from what the cache holds
+        // and turning true as soon as any segment in this batch attaches depth (whether it clears it
+        // or loads it, it is defined afterwards). Deciding this up front is what lets every
+        // `pipeline_for` call happen before the scratch-cache lock, which is the order the
+        // single-segment path uses and the order the object cache expects.
+        let mut depth_valid_now = {
+            let cache = self.scratch_cache.lock().unwrap_or_else(|e| e.into_inner());
+            cache.get(&sk).is_some_and(|ss| ss.depth_valid)
+        };
+        struct SegPlan {
+            with_depth: bool,
+            depth_load: bool,
+        }
+        let mut plans: Vec<SegPlan> = Vec::with_capacity(segs.len());
+        for (i, s) in segs.iter().enumerate() {
+            let seg_load = if i == 0 { load } else { PassLoad::Resident };
+            let (with_depth, _) = depth_key_of(&s.draw);
+            let depth_wants_load = seg_load == PassLoad::Resident
+                || s.draw.geometry.as_ref().and_then(|g| g.depth).is_some_and(|d| d.load);
+            let depth_load = depth_wants_load && with_depth && depth_valid_now;
+            if with_depth {
+                depth_valid_now = true;
+            }
+            plans.push(SegPlan { with_depth, depth_load });
+        }
+
+        // NOTHING may be freed between the first record and the fence. Both GPU-resource caches this
+        // path touches are evict-ALL, so make room for the WHOLE batch up front, while no segment has
+        // been recorded and the previous frame's fence is already waited. (Textures are trimmed a few
+        // lines further down, right before the first `build_frame_descriptors` — same rule.)
+        if self.resource_cache_enabled {
+            self.trim_geom_cache();
+        }
+        self.reserve_pipeline_room(segs.len());
+
+        // Reflect + resolve each segment's pipeline. `throwaways` exists only for the cache-off
+        // pipeline path (which stores the per-submit modules in it); they must outlive the fence, so
+        // they are kept in a Vec rather than dropped per segment.
+        let mut throwaways: Vec<RenderScratch> = Vec::with_capacity(segs.len());
+        let sigs: Vec<Option<DescriptorSig>> = segs.iter().map(|s| desc_sig_of(&s.draw)).collect();
+        let mut pipes: Vec<(vk::RenderPass, vk::Pipeline, vk::PipelineLayout)> =
+            Vec::with_capacity(segs.len());
+        for (i, s) in segs.iter().enumerate() {
+            throwaways.push(RenderScratch::new(dev));
+            let tw = throwaways.last_mut().expect("just pushed");
+            let seg_load = if i == 0 { load } else { PassLoad::Resident };
+            pipes.push(self.pipeline_for(
+                tw,
+                &s.draw,
+                color_format,
+                // Every segment of a batch shares the pass's sample count — see the parameter note on
+                // this function. Segments 1.. are `Resident`, which `effective_samples` already
+                // permits at N samples (they LOAD the multisample image, not a resolved copy).
+                samples,
+                sigs[i].as_ref(),
+                seg_load.color_loads(),
+                plans[i].depth_load,
+            )?);
+        }
+
+        let tick = self.scratch_tick.fetch_add(1, Ordering::Relaxed);
+        let mut cache = self.scratch_cache.lock().unwrap_or_else(|e| e.into_inner());
+        if !cache.contains_key(&sk) {
+            self.make_room_for_scratch(&mut cache, width as u64 * height as u64 * 4);
+            let ss = self.build_sized_scratch(width, height, color_format, samples)?;
+            cache.insert(sk, ss);
+        }
+        let ss = cache.get_mut(&sk).expect("just inserted above");
+        ss.last_used = tick;
+        // The residency guard applies to the FIRST segment only: it is the one whose starting pixels
+        // come from outside this command buffer. Every later segment's starting pixels are its
+        // predecessor's output, recorded a few commands earlier in the same buffer, so no cache flag
+        // can speak to their validity and none is consulted.
+        if (load == PassLoad::Resident && !ss.color_valid) || (plans[0].depth_load && !ss.depth_valid)
+        {
+            return Err(format!(
+                "pass-residency: target {target:#x} {width}x{height} lost its resident surface \
+                 between the probe and the render — batch of {} segments dropped",
+                segs.len()
+            )
+            .into());
+        }
+        let prev_depth_valid = ss.depth_valid;
+        ss.color_valid = false;
+        ss.depth_valid = false;
+
+        let t_preload = bd.map(|_| Instant::now());
+        if let PassLoad::Preload(px) = load {
+            if px.len() != ss.size as usize {
+                return Err(format!(
+                    "preload is {} B but the {width}x{height} scratch readback is {} B",
+                    px.len(),
+                    ss.size
+                )
+                .into());
+            }
+            // SAFETY: identical to the single-segment path — `rb_ptr` is the persistent mapping of
+            // `rb_mem`, valid for `ss.size` bytes while the cache mutex is held, and the previous
+            // frame's fence was waited before it returned ⇒ nothing is in flight on this buffer.
+            unsafe { std::ptr::copy_nonoverlapping(px.as_ptr(), ss.rb_ptr as *mut u8, px.len()) };
+            if !ss.rb_coherent {
+                unsafe {
+                    dev.flush_mapped_memory_ranges(&[vk::MappedMemoryRange::default()
+                        .memory(ss.rb_mem)
+                        .offset(0)
+                        .size(vk::WHOLE_SIZE)])?;
+                }
+            }
+        }
+        let t_setup = bd.map(|_| Instant::now());
+
+        // ONCE for the whole batch, and this placement is load-bearing: `trim_tex_cache` destroys
+        // texture images, and it is only sound before the frame references any of them. Run per
+        // segment it could free a texture an ALREADY-RECORDED segment of this same command buffer
+        // still binds — a use-after-free the single-segment path is structurally immune to. The
+        // geometry cache had exactly that bug (it evicted inline) and it cost a GPU MMU fault; see
+        // `trim_geom_cache`.
+        if self.resource_cache_enabled {
+            self.trim_tex_cache();
+        }
+        // ONCE for the whole batch, for the same reason and under the same rule: resetting the
+        // descriptor pools or rewinding the buffer arena between two segments would pull the
+        // descriptors and uniform bytes out from under every segment already recorded into this
+        // command buffer. Recycle here, then never again before the fence.
+        self.begin_frame_pools();
+        // Submit-scoped, dropped with this call — see `HashMemo`. This is where it earns its keep:
+        // a batch re-sends the same textures and meshes across ~8 segments.
+        let mut memo = HashMemo::default();
+
+        // ---- resources + record, segment by segment, into ONE command buffer -------------------
+        //
+        // Every per-segment allocation (mesh when the geometry cache is off, descriptor pool + its
+        // UBO/SSBO buffers always) must stay alive until the single fence, so they are collected and
+        // freed together below — exactly the discipline the single-segment path applies to its one
+        // segment, widened to N.
+        let geom_owned = !self.resource_cache_enabled;
+        let mut geoms: Vec<Option<GeometryGpu>> = Vec::with_capacity(segs.len());
+        let mut descs: Vec<Option<FrameDescriptors>> = Vec::with_capacity(segs.len());
+        let mut t_record = None;
+        let mut t_submit = None;
+        let mut t_res = None;
+        // Summed over ALL segments (see below) rather than sampled on segment 0 like `t_res`.
+        let mut res_all = std::time::Duration::ZERO;
+
+        // One fallible block so a single cleanup arm covers every exit — a `?` here would leak the
+        // pools/buffers already built (they have no Drop impl).
+        let build_and_submit: R<()> = (|| {
+            self.begin_frame_cmd(ss)?;
+            for (i, s) in segs.iter().enumerate() {
+                let t_seg = bd.map(|_| Instant::now());
+                let g_gpu = match s.draw.geometry.as_ref() {
+                    Some(g)
+                        if (g.vertex_stride != 0 && !g.vertex_data.is_empty())
+                            || (g.instance_stride != 0 && !g.instance_data.is_empty()) =>
+                    {
+                        Some(if self.resource_cache_enabled {
+                            self.get_or_upload_geometry(g, &mut memo)?
+                        } else {
+                            self.upload_geometry(g)?
+                        })
+                    }
+                    _ => None,
+                };
+                geoms.push(g_gpu);
+                let d = match sigs[i].as_ref() {
+                    Some(sig) => {
+                        let g = s.draw.geometry.as_ref().expect("desc_sig_of ⇒ geometry present");
+                        let sl = self.desc_set_layouts(sig)?;
+                        Some(self.build_frame_descriptors(
+                            &g.uniforms,
+                            g.storage.as_ref(),
+                            g.textures,
+                            sig,
+                            &sl,
+                            &mut memo,
+                        )?)
+                    }
+                    None => None,
+                };
+                descs.push(d);
+                if i == 0 {
+                    t_res = bd.map(|_| Instant::now());
+                }
+                // EVERY segment's resource cost, not just segment 0's — `resources` below is
+                // seg-0-only and under-reports a batch by ~8×, which is exactly the number this
+                // work is about. Kept as a separate counter so the historical row still compares.
+                res_all += t_seg.map(|t| t.elapsed()).unwrap_or_default();
+                let (render_pass, pipeline, layout) = pipes[i];
+                let framebuffer =
+                    self.ensure_framebuffer(ss, render_pass, plans[i].with_depth, width, height)?;
+                let seg_load = if i == 0 { load } else { PassLoad::Resident };
+                self.record_forwarded_segment(
+                    ss,
+                    render_pass,
+                    framebuffer,
+                    plans[i].with_depth,
+                    pipeline,
+                    layout,
+                    width,
+                    height,
+                    s.bg,
+                    seg_load,
+                    &s.draw,
+                    geoms[i].as_ref(),
+                    descs[i].as_ref(),
+                )?;
+            }
+            self.end_frame_cmd(ss, width, height, write_back, ss.readback)?;
+            t_record = bd.map(|_| Instant::now());
+            unsafe {
+                dev.reset_fences(&[ss.fence])?;
+                let cmds = [ss.cmd];
+                let submit = [vk::SubmitInfo::default().command_buffers(&cmds)];
+                dev.queue_submit(self.queue, &submit, ss.fence)?;
+            }
+            t_submit = bd.map(|_| Instant::now());
+            self.wait_fence(ss.fence)?;
+            Ok(())
+        })();
+        // The fence is no longer pending on any of these (on success it is signaled; on failure the
+        // submit either never happened or the wait returned), so free them exactly once.
+        for g in geoms.into_iter().flatten() {
+            if geom_owned {
+                unsafe { g.destroy(dev) };
+            }
+        }
+        for d in descs.into_iter().flatten() {
+            unsafe { d.destroy(dev) };
+        }
+        build_and_submit?;
+
+        ss.color_valid = target != 0;
+        // Depth: the batch wrote it if ANY of its segments attached one; otherwise the image was not
+        // referenced at all and whatever an earlier pass left there is still intact.
+        ss.depth_valid = plans.iter().any(|p| p.with_depth) || prev_depth_valid;
+        let t_gpu = bd.map(|_| Instant::now());
+        let fold = |present_ns: u64, copy_end: Option<Instant>| {
+            if let Some(bd) = bd {
+                let d = |a: Option<Instant>, b: Option<Instant>| {
+                    a.zip(b).map(|(x, y)| (y - x).as_nanos() as u64).unwrap_or(0)
+                };
+                // The batch's WHOLE cost goes in, and `count` advances by its segment count — so the
+                // reported figure, `Σ cost / Σ segments`, is the per-segment mean, comparable with
+                // the single-segment path (which adds one cost and advances count by one).
+                //
+                // This used to pre-divide each value by `n` **and** advance `count` by `n`, i.e.
+                // divide by the segment count twice — every batched figure came out ~8× low. It went
+                // unnoticed because the batch path never printed the breakdown line at all: the
+                // report lived inline in the single-segment path, so once ABI 0.24 sent every live
+                // submit here, the line simply stopped being emitted on a running desktop. Both are
+                // fixed here, which is why a batched `resources` figure is NOT comparable with the
+                // pre-0.24 one quoted in the audit — only the guest-side per-frame numbers are.
+                let n = segs.len() as u64;
+                bd.setup_ns.fetch_add(d(t0, t_setup), Ordering::Relaxed);
+                bd.preload_ns.fetch_add(d(t_preload, t_setup), Ordering::Relaxed);
+                bd.record_ns.fetch_add(d(t_setup, t_record), Ordering::Relaxed);
+                // Segment 0's resources only (what `resources` has always meant); `res_all` is the
+                // same measurement taken on EVERY segment, which is what a batch actually pays.
+                bd.resources_ns.fetch_add(d(t_setup, t_res), Ordering::Relaxed);
+                bd.res_all_ns.fetch_add(res_all.as_nanos() as u64, Ordering::Relaxed);
+                bd.gpu_ns.fetch_add(d(t_record, t_gpu), Ordering::Relaxed);
+                bd.submit_ns.fetch_add(d(t_record, t_submit), Ordering::Relaxed);
+                bd.fence_ns.fetch_add(d(t_submit, t_gpu), Ordering::Relaxed);
+                bd.copy_ns.fetch_add(d(t_gpu, copy_end), Ordering::Relaxed);
+                bd.present_ns.fetch_add(present_ns, Ordering::Relaxed);
+                bd.hash_bytes.fetch_add(memo.walked_bytes, Ordering::Relaxed);
+                bd.hash_memo_hits.fetch_add(memo.hits, Ordering::Relaxed);
+                bd.report(bd.count.fetch_add(n, Ordering::Relaxed), n);
+            }
+        };
+        if !write_back {
+            fold(0, t_gpu);
+            return Ok(PresentStats { present_us: 0, presented: true });
+        }
+        if !ss.rb_coherent {
+            unsafe {
+                dev.invalidate_mapped_memory_ranges(&[vk::MappedMemoryRange::default()
+                    .memory(ss.rb_mem)
+                    .offset(0)
+                    .size(vk::WHOLE_SIZE)])?;
+            }
+        }
+        // SAFETY: the mapping lives as long as `ss`, and the cache mutex is still held here.
+        let slice = unsafe { std::slice::from_raw_parts(ss.rb_ptr as *const u8, ss.size as usize) };
+        let tp = Instant::now();
+        let presented = present(slice);
+        let present_dur = tp.elapsed();
+        fold(present_dur.as_nanos() as u64, Some(Instant::now()));
+        Ok(PresentStats { present_us: present_dur.as_micros() as u64, presented })
     }
 
     /// Vec-returning wrapper over [`Self::render_forwarded_cached_present`] — adds the copy back
@@ -4855,6 +6355,7 @@ impl HostGpu {
             bg,
             PassLoad::Clear,
             0,
+            1, // single-sample: this wrapper exists for tests/benches that want the pixels back
             0,
             true,
             draw,
@@ -4920,52 +6421,337 @@ impl HostGpu {
                 Ok((buf, mem))
             }
         };
-        let (vbo, vbo_mem) = mk(g.vertex_data, vk::BufferUsageFlags::VERTEX_BUFFER)?;
-        let ibo = if g.index_data.is_empty() {
-            None
-        } else {
-            match mk(g.index_data, vk::BufferUsageFlags::INDEX_BUFFER) {
-                Ok(x) => Some(x),
-                Err(e) => {
-                    unsafe {
-                        dev.destroy_buffer(vbo, None);
-                        dev.free_memory(vbo_mem, None);
-                    }
-                    return Err(e);
+        // Three optional streams (ABI 0.23 added the per-instance one). Upload them in order and free
+        // whatever already succeeded if a later one fails — none of them has a Drop impl.
+        let mut built: Vec<(vk::Buffer, vk::DeviceMemory)> = Vec::with_capacity(3);
+        let upload = |data: &[u8], usage, built: &mut Vec<_>| -> R<Option<(vk::Buffer, vk::DeviceMemory)>> {
+            if data.is_empty() {
+                return Ok(None);
+            }
+            let x = mk(data, usage)?;
+            built.push(x);
+            Ok(Some(x))
+        };
+        let out = (|built: &mut Vec<_>| -> R<GeometryGpu> {
+            let vbo = upload(g.vertex_data, vk::BufferUsageFlags::VERTEX_BUFFER, built)?;
+            let inst = upload(g.instance_data, vk::BufferUsageFlags::VERTEX_BUFFER, built)?;
+            let ibo = upload(g.index_data, vk::BufferUsageFlags::INDEX_BUFFER, built)?;
+            Ok(GeometryGpu { vbo, inst, ibo })
+        })(&mut built);
+        if out.is_err() {
+            for (b, m) in built {
+                unsafe {
+                    dev.destroy_buffer(b, None);
+                    dev.free_memory(m, None);
                 }
             }
-        };
-        Ok(GeometryGpu { vbo, vbo_mem, ibo })
+        }
+        out
     }
 
     /// Fix F: return a resident mesh for `g`, uploading it once on a miss and reusing it on every
     /// later frame. The returned [`GeometryGpu`] is a **binding-only copy** of cache-owned handles —
-    /// the caller binds it but must NOT destroy it (the cache owns the lifetime). Bulk-evicts at the
-    /// cap before inserting; safe because eviction runs under the lock while the previous frame's fence
-    /// is already waited and this frame has not yet referenced any other mesh (a frame binds one mesh).
-    fn get_or_upload_geometry(&self, g: &Geometry) -> R<GeometryGpu> {
-        let key = geom_key(g);
+    /// the caller binds it but must NOT destroy it (the cache owns the lifetime). **Never evicts** —
+    /// the caps are enforced by [`Self::trim_geom_cache`] at frame start, because a mid-record
+    /// eviction can free a mesh an earlier segment of the same command buffer already bound.
+    fn get_or_upload_geometry(&self, g: &Geometry, memo: &mut HashMemo) -> R<GeometryGpu> {
+        // The three content hashes come from the submit-scoped memo: a batch's segments routinely
+        // re-send the same vertex/index/instance bytes at the same guest address, and the key is
+        // byte-identical either way ([`geom_key_from`]).
+        let key = geom_key_from(
+            memo.hash(g.vertex_data),
+            memo.hash(g.index_data),
+            memo.hash(g.instance_data),
+            g,
+        );
         let mut c = self.geom_cache.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(r) = c.map.get(&key) {
             let gpu = r.gpu;
             c.hits += 1;
             return Ok(gpu);
         }
-        // Miss — upload, then insert (evicting in bulk first if this would exceed a cap).
+        // Miss — upload and insert. NOTHING is evicted here; see `trim_geom_cache`.
         let gpu = self.upload_geometry(g)?;
-        let bytes = g.vertex_data.len() + g.index_data.len();
+        let bytes = g.vertex_data.len() + g.instance_data.len() + g.index_data.len();
         c.misses += 1;
-        if c.map.len() >= MAX_CACHED_GEOM || c.bytes.saturating_add(bytes) > MAX_CACHED_GEOM_BYTES {
-            // No in-flight submit references these (previous frame fence-waited; this frame binds only
-            // the mesh we are about to insert), so a bulk free is sound.
-            for (_, r) in c.map.drain() {
-                unsafe { r.gpu.destroy(&self.device) };
-            }
-            c.bytes = 0;
-        }
         c.map.insert(key, ResidentGeometry { gpu, bytes });
         c.bytes += bytes;
         Ok(gpu)
+    }
+
+    /// Evict the whole geometry cache iff it has reached a cap. Called at frame start — BEFORE the
+    /// frame references any mesh — for exactly the reason [`Self::trim_tex_cache`] is.
+    ///
+    /// **This used to evict INLINE, on the insert that would cross the cap**, and the safety argument
+    /// written next to it was "this frame binds only the mesh we are about to insert". That was true
+    /// while one submit meant one mesh. ABI 0.24 segment batching made it false: a batch records N
+    /// segments into ONE command buffer before submitting any of them, so segment i's cache miss could
+    /// bulk-free the vertex/index buffers segments 0..i-1 had already been recorded to bind. The
+    /// result is a submit whose vertex fetch reads freed device memory — observed on the A5000 as
+    /// **Xid 31, MMU Fault, ENGINE GRAPHICS GPCCLIENT_PE_0, FAULT_PTE ACCESS_TYPE_VIRT_READ**,
+    /// followed by `VK_ERROR_DEVICE_LOST` on every later submit. Hoisting the eviction to frame start
+    /// is the same fix the texture cache already carries, for the same reason, and it makes the rule
+    /// uniform: **no GPU-resource cache may free anything between the first record and the fence.**
+    ///
+    /// The cost is a bounded overshoot — at most one batch's worth of meshes past the cap until the
+    /// next frame trims — which is exactly the posture `resolve_frame_textures` documents for
+    /// textures.
+    fn trim_geom_cache(&self) {
+        let mut c = self.geom_cache.lock().unwrap_or_else(|e| e.into_inner());
+        if c.map.len() >= self.max_cached_geom || c.bytes >= MAX_CACHED_GEOM_BYTES {
+            unsafe {
+                let _ = self.device.device_wait_idle();
+                for (_, r) in c.map.drain() {
+                    r.gpu.destroy(&self.device);
+                }
+            }
+            c.bytes = 0;
+        }
+    }
+
+    /// Make room for `n` more pipeline-cache inserts up front, so a MISS partway through recording
+    /// cannot evict a pipeline or render pass an earlier segment of the same command buffer already
+    /// bound. Same hazard and same fix as [`Self::trim_geom_cache`]: `pipeline_for`'s bound is
+    /// evict-ALL, and a batch resolves N pipelines before it records anything.
+    ///
+    /// Called once per batch. Clearing here is sound for the same reason it is sound inside
+    /// `pipeline_for`: the previous frame's fence is waited and this frame has recorded nothing yet.
+    fn reserve_pipeline_room(&self, n: usize) {
+        let mut cache = self.obj_cache.lock().unwrap_or_else(|e| e.into_inner());
+        if cache.pipelines.len() + n >= MAX_CACHED_PIPELINES
+            || cache.shader_modules.len() + 2 * n >= MAX_CACHED_MODULES
+        {
+            eprintln!(
+                "infinigpu-replay: pipeline cache near cap — evicting all before a {n}-segment batch"
+            );
+            unsafe { cache.clear(&self.device) };
+        }
+    }
+
+    /// **Frame start for the per-submit pools**: recycle everything the LAST submit took from them.
+    ///
+    /// Called from exactly where [`Self::trim_tex_cache`] / [`Self::trim_geom_cache`] are, and for
+    /// exactly their reason: the previous submit's fence is waited and this one has recorded
+    /// nothing, so no descriptor set and no uniform range is referenced by anything in flight.
+    ///
+    /// **It must never be called again before the fence.** `vkResetDescriptorPool` invalidates every
+    /// set allocated from the pool, and rewinding the buffer arena hands the next segment memory an
+    /// earlier segment's descriptors still point at — a batch records N segments into ONE command
+    /// buffer, so either one would corrupt segments already recorded. That is the inline geometry
+    /// eviction (`trim_geom_cache`) exactly: `Xid 31 GPCCLIENT_PE_0 MMU Fault`, then
+    /// `VK_ERROR_DEVICE_LOST`, or — worse and more likely — silently wrong pixels.
+    fn begin_frame_pools(&self) {
+        if !self.desc_arena_enabled {
+            return;
+        }
+        let dev = &self.device;
+        {
+            let mut p = self.desc_pools.lock().unwrap_or_else(|e| e.into_inner());
+            for &pool in &p.pools {
+                // Can only fail on a lost device, which the submit that follows reports properly.
+                let _ = unsafe {
+                    dev.reset_descriptor_pool(pool, vk::DescriptorPoolResetFlags::empty())
+                };
+            }
+            p.cur = 0;
+        }
+        let mut a = self.buf_arena.lock().unwrap_or_else(|e| e.into_inner());
+        for c in &mut a.chunks {
+            c.used = 0;
+        }
+        a.cur = 0;
+    }
+
+    /// Allocate one descriptor set per entry of `set_layouts` from the persistent pools.
+    ///
+    /// `None` ⇒ the arena declines and the caller must build a per-segment pool sized exactly for
+    /// this signature (what every segment used to do): the arena is off, at its pool cap, or the
+    /// request does not fit an arena pool at all — too many sets, or a descriptor type these pools
+    /// do not stock. **Never resets a pool**; an exhausted one is left alone and the next is used.
+    fn arena_alloc_sets(
+        &self,
+        set_layouts: &[vk::DescriptorSetLayout],
+    ) -> Option<Vec<vk::DescriptorSet>> {
+        if !self.desc_arena_enabled || set_layouts.is_empty() {
+            return None;
+        }
+        let dev = &self.device;
+        let mut p = self.desc_pools.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            // A pool with nothing allocated from it yet. If even that cannot serve the request, no
+            // pool of this shape ever will, so spilling again would mint one per segment forever —
+            // hand it to the fallback instead.
+            let fresh = p.cur >= p.pools.len();
+            if fresh {
+                if p.pools.len() >= MAX_ARENA_POOLS {
+                    p.fell_back += 1;
+                    return None;
+                }
+                // Stocked with every descriptor type `spirv_reflect` can emit plus the legacy
+                // set-0 synthesis's pair, because `vkAllocateDescriptorSets` returns
+                // OUT_OF_POOL_MEMORY if the pool lacks a size for a type the LAYOUT declares —
+                // even one nothing is ever written into.
+                let sizes: Vec<vk::DescriptorPoolSize> = [
+                    vk::DescriptorType::UNIFORM_BUFFER,
+                    vk::DescriptorType::STORAGE_BUFFER,
+                    vk::DescriptorType::COMBINED_IMAGE_SAMPLER,
+                    vk::DescriptorType::SAMPLED_IMAGE,
+                    vk::DescriptorType::STORAGE_IMAGE,
+                    vk::DescriptorType::SAMPLER,
+                ]
+                .into_iter()
+                .map(|ty| {
+                    vk::DescriptorPoolSize::default().ty(ty).descriptor_count(ARENA_POOL_DESCRIPTORS)
+                })
+                .collect();
+                let ci = vk::DescriptorPoolCreateInfo::default()
+                    .max_sets(self.arena_pool_sets)
+                    .pool_sizes(&sizes);
+                match unsafe { dev.create_descriptor_pool(&ci, None) } {
+                    Ok(pool) => p.pools.push(pool),
+                    Err(_) => {
+                        p.fell_back += 1;
+                        return None;
+                    }
+                }
+            }
+            let pool = p.pools[p.cur];
+            let info = vk::DescriptorSetAllocateInfo::default()
+                .descriptor_pool(pool)
+                .set_layouts(set_layouts);
+            // On failure Vulkan frees whatever it managed to allocate, so a spill leaks nothing.
+            match unsafe { dev.allocate_descriptor_sets(&info) } {
+                Ok(sets) => {
+                    p.served += 1;
+                    return Some(sets);
+                }
+                Err(_) if !fresh => p.cur += 1, // spill to the next pool — NEVER reset mid-frame
+                Err(_) => {
+                    p.fell_back += 1;
+                    return None;
+                }
+            }
+        }
+    }
+
+    /// Suballocate `len` bytes of permanently-mapped `HOST_VISIBLE|HOST_COHERENT` buffer for ONE
+    /// submit. Returns `(buffer, offset, host pointer)`; the range stays valid until the next
+    /// [`Self::begin_frame_pools`], i.e. exactly as long as the submit that asked for it, and needs
+    /// no flush (coherent) and no free (the arena owns it).
+    ///
+    /// `None` ⇒ the arena declines (off, or at its chunk cap) and the caller allocates its own
+    /// buffer + memory and frees it after the fence, exactly as before this existed.
+    fn arena_alloc(&self, len: u64) -> Option<(vk::Buffer, u64, *mut u8)> {
+        if !self.desc_arena_enabled || len == 0 {
+            return None;
+        }
+        let mut a = self.buf_arena.lock().unwrap_or_else(|e| e.into_inner());
+        let align = a.align.max(1);
+        loop {
+            let cur = a.cur;
+            if cur < a.chunks.len() {
+                let c = &mut a.chunks[cur];
+                let off = c.used.next_multiple_of(align);
+                if off.checked_add(len).is_some_and(|end| end <= c.size) {
+                    c.used = off + len;
+                    let ptr = (c.ptr + off as usize) as *mut u8;
+                    let buffer = c.buffer;
+                    a.suballocs += 1;
+                    return Some((buffer, off, ptr));
+                }
+                // Whatever is left in this chunk is abandoned for the rest of the frame; frame
+                // start rewinds every chunk, so nothing is lost beyond one frame.
+                a.cur += 1;
+                continue;
+            }
+            if a.chunks.len() >= MAX_ARENA_CHUNKS {
+                a.fell_back += 1;
+                return None;
+            }
+            // Sized so the block that just failed to fit is guaranteed to fit the new chunk even
+            // after alignment — otherwise the loop could add chunks forever.
+            let size = self.arena_chunk_bytes.max(len.saturating_add(align));
+            match self.new_arena_chunk(size) {
+                Some(c) => a.chunks.push(c),
+                None => {
+                    a.fell_back += 1;
+                    return None;
+                }
+            }
+        }
+    }
+
+    /// Create + bind + permanently map one [`BufChunk`]. `None` on any driver failure — the caller
+    /// then falls back to per-segment allocation rather than failing the frame.
+    fn new_arena_chunk(&self, size: u64) -> Option<BufChunk> {
+        let dev = &self.device;
+        unsafe {
+            let buffer = dev
+                .create_buffer(
+                    &vk::BufferCreateInfo::default()
+                        .size(size)
+                        .usage(
+                            vk::BufferUsageFlags::UNIFORM_BUFFER
+                                | vk::BufferUsageFlags::STORAGE_BUFFER,
+                        )
+                        .sharing_mode(vk::SharingMode::EXCLUSIVE),
+                    None,
+                )
+                .ok()?;
+            let req = dev.get_buffer_memory_requirements(buffer);
+            let drop_buf = || dev.destroy_buffer(buffer, None);
+            let Ok(mt) = self.find_mem(
+                req.memory_type_bits,
+                vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
+            ) else {
+                drop_buf();
+                return None;
+            };
+            let Ok(mem) = dev.allocate_memory(
+                &vk::MemoryAllocateInfo::default()
+                    .allocation_size(req.size)
+                    .memory_type_index(mt),
+                None,
+            ) else {
+                drop_buf();
+                return None;
+            };
+            let drop_both = || {
+                dev.free_memory(mem, None);
+                dev.destroy_buffer(buffer, None);
+            };
+            if dev.bind_buffer_memory(buffer, mem, 0).is_err() {
+                drop_both();
+                return None;
+            }
+            let Ok(ptr) = dev.map_memory(mem, 0, vk::WHOLE_SIZE, vk::MemoryMapFlags::empty()) else {
+                drop_both();
+                return None;
+            };
+            Some(BufChunk { buffer, mem, ptr: ptr as usize, size, used: 0 })
+        }
+    }
+
+    /// The shared, permanently-zero `UNIFORM_BUFFER` that seals a declared-but-unwritten uniform
+    /// binding (see [`Self::build_frame_descriptors`]). Created once per process.
+    ///
+    /// Sharing one instance is sound *because it is a uniform buffer*: no shader stage can write
+    /// one, so the zeros it is created with are the zeros every reader sees, on every frame,
+    /// forever — which is precisely the deterministic default the seal exists to provide. A
+    /// STORAGE seal is not served from here for the mirror-image reason.
+    fn seal_buffer(&self) -> Option<vk::Buffer> {
+        if !self.desc_arena_enabled {
+            return None;
+        }
+        let mut a = self.buf_arena.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((b, _)) = a.seal {
+            return Some(b);
+        }
+        let c = self.new_arena_chunk(SEAL_BYTES)?;
+        // Vulkan does not zero fresh memory; the seal's whole contract is that it reads as zero.
+        unsafe { std::ptr::write_bytes(c.ptr as *mut u8, 0, SEAL_BYTES as usize) };
+        a.seal = Some((c.buffer, c.mem));
+        Some(c.buffer)
     }
 
     /// Fix F: evict the whole texture cache iff it has reached a cap. Called at frame start — BEFORE
@@ -4995,7 +6781,12 @@ impl HostGpu {
     /// mid-frame (that happens only in [`Self::trim_tex_cache`] at frame start) so a miss can't
     /// destroy a sibling texture already bound into this frame's sets. On any error every partially
     /// built miss is freed and no half-populated texture enters the cache.
-    fn resolve_frame_textures(&self, textures: &[Texture], slots: &[Option<TexSlot>]) -> R<()> {
+    fn resolve_frame_textures(
+        &self,
+        textures: &[Texture],
+        slots: &[Option<TexSlot>],
+        memo: &mut HashMemo,
+    ) -> R<()> {
         let dev = &self.device;
         let mut c = self.tex_cache.lock().unwrap_or_else(|e| e.into_inner());
         let mut pending: Vec<PendingTexUpload> = Vec::new();
@@ -5007,9 +6798,11 @@ impl HostGpu {
         for (i, tex) in textures.iter().enumerate() {
             let (w, h) = (tex.width, tex.height);
             // ABI 0.16: texel size follows tex.format (RGBA8 ⇒ 4) — the cached resource path mirrors the
-            // per-frame upload's size check.
-            let bpp = format_bpp(tex.format) as usize;
-            let expected = (w as usize).checked_mul(h as usize).and_then(|p| p.checked_mul(bpp));
+            // per-frame upload's size check. ABI 0.25: `image_bytes_for` replaces the bare `w*h*bpp`
+            // because the BC4/BC5 family has no bytes-per-pixel at all — its size is
+            // ceil(w/4)*ceil(h/4)*block, and `format_bpp` deliberately returns 0 for it so a stale
+            // `w*h*bpp` call site can only ever under-size and be rejected here, never over-read.
+            let expected = usize::try_from(image_bytes_for(tex.format, w, h)).ok().filter(|n| *n != 0);
             if w == 0 || h == 0 || w > 16384 || h > 16384 || expected != Some(tex.rgba.len()) {
                 free_pending(&pending);
                 return Err(format!("bad texture {w}x{h} fmt {:?} ({} bytes)", tex.format, tex.rgba.len()).into());
@@ -5018,7 +6811,11 @@ impl HostGpu {
             let Some(slot) = slots.get(i).copied().flatten() else {
                 continue;
             };
-            let key = tex_key(tex);
+            // Memoized for THIS submit only: the compositor re-sends the same by-resid atlas on
+            // every segment of a batch (live: 1.93 MiB/segment), and walking those bytes once per
+            // segment to reach a 96 %-hit lookup is pure waste. See [`HashMemo`] for why the memo
+            // may not outlive the submit.
+            let key = tex_key_from(memo.hash(tex.rgba), tex);
             if let Some(r) = c.map.get(&key) {
                 let (view, sampler) = (r.view, r.sampler);
                 c.hits += 1;
@@ -5028,7 +6825,22 @@ impl HostGpu {
             // Miss — allocate + stage now, defer the copy to the single shared submit below. Inserts
             // past the soft cap (bounded to +MAX_TEXTURES until the next frame-start trim).
             match self.alloc_resident_texture(tex, slot, key) {
-                Ok(p) => pending.push(p),
+                Ok(mut p) => {
+                    // `tex.rgba` may be a BORROW of shared guest RAM (the device's ABI-0.14
+                    // texture-by-reference path hands the blob's pages straight through instead of
+                    // snapshotting them). The cache's whole contract is "key describes content", and
+                    // `key` was read before the staging copy — so re-read it now, after. If it moved,
+                    // the guest mutated a texture it is concurrently sampling and the bytes we staged
+                    // are NOT the bytes `key` names; caching them under it would serve wrong pixels to
+                    // every later frame that legitimately hashes to `key`. Use the texture for THIS
+                    // frame (it renders, nothing is dropped) but file it where no lookup can reach it.
+                    // Costs one extra hash pass, and only on a miss — the hit path, which is 97% of
+                    // the live compositor's textures, pays nothing.
+                    if tex_key(tex) != key {
+                        p.key = c.unreachable_key(key);
+                    }
+                    pending.push(p)
+                }
                 Err(e) => {
                     free_pending(&pending);
                     return Err(e);
@@ -5156,23 +6968,32 @@ impl HostGpu {
                     None,
                 )?;
                 dev.bind_image_memory(image, image_mem, 0)?;
+                // ABI 0.20: the guest's VkImageViewCreateInfo::components. All-IDENTITY (the zero
+                // mapping) is the unswizzled pre-0.20 view; a non-identity one is how GL_ALPHA /
+                // GL_LUMINANCE emulation and `A = ONE` for an alpha-less texture reach the sampler.
+                // `tex_key` folds it in, so a second view of the same pixels with a different swizzle
+                // is a distinct cache entry rather than a hit on this one.
                 view = dev.create_image_view(
                     &vk::ImageViewCreateInfo::default()
                         .image(image)
                         .view_type(vk::ImageViewType::TYPE_2D)
                         .format(tex.format)
+                        .components(tex.swizzle)
                         .subresource_range(color_range()),
                     None,
                 )?;
                 let filter = if tex.sampler.linear { vk::Filter::LINEAR } else { vk::Filter::NEAREST };
-                let (addr, border_color) = map_sampler_address(&tex.sampler);
+                // ABI 0.21: U and V get their OWN modes (a `(REPEAT_s, CLAMP_TO_EDGE_t)` sampler is
+                // real content, not a corner case). W mirrors U — see `map_sampler_address`: these
+                // images are 2D-only, so no sampler here ever evaluates an R coordinate.
+                let (addr_u, addr_v, border_color) = map_sampler_address(&tex.sampler);
                 sampler = dev.create_sampler(
                     &vk::SamplerCreateInfo::default()
                         .mag_filter(filter)
                         .min_filter(filter)
-                        .address_mode_u(addr)
-                        .address_mode_v(addr)
-                        .address_mode_w(addr)
+                        .address_mode_u(addr_u)
+                        .address_mode_v(addr_v)
+                        .address_mode_w(addr_u)
                         .border_color(border_color),
                     None,
                 )?;
@@ -5431,8 +7252,9 @@ impl HostGpu {
         // ABI 0.16: the texel size follows tex.format (RGBA8 ⇒ 4). Fail-closed on an unknown format
         // (format_bpp returns 4 for unknown, but the device decoder already rejected an unknown wire tag,
         // so a bad format here would only be a caller bug — the size check still guards it).
-        let bpp = format_bpp(tex.format) as usize;
-        let expected = (w as usize).checked_mul(h as usize).and_then(|p| p.checked_mul(bpp));
+        // ABI 0.25: block-aware, so a BC4/BC5 texture is sized ceil(w/4)*ceil(h/4)*block rather than
+        // w*h*(a bytes-per-pixel it does not have). Zero ⇒ unknown format ⇒ rejected below.
+        let expected = usize::try_from(image_bytes_for(tex.format, w, h)).ok().filter(|n| *n != 0);
         if w == 0 || h == 0 || w > 16384 || h > 16384 || expected != Some(tex.rgba.len()) {
             return Err(format!("bad texture {w}x{h} fmt {:?} ({} bytes)", tex.format, tex.rgba.len()).into());
         }
@@ -5491,23 +7313,29 @@ impl HostGpu {
                     None,
                 )?;
                 dev.bind_image_memory(image, image_mem, 0)?;
+                // ABI 0.20: the guest's VkImageViewCreateInfo::components (see the resident-cache
+                // path); all-IDENTITY reproduces the pre-0.20 unswizzled view exactly.
                 view = dev.create_image_view(
                     &vk::ImageViewCreateInfo::default()
                         .image(image)
                         .view_type(vk::ImageViewType::TYPE_2D)
                         .format(tex.format)
+                        .components(tex.swizzle)
                         .subresource_range(color_range()),
                     None,
                 )?;
                 let filter = if tex.sampler.linear { vk::Filter::LINEAR } else { vk::Filter::NEAREST };
-                let (addr, border_color) = map_sampler_address(&tex.sampler);
+                // ABI 0.21: U and V get their OWN modes (a `(REPEAT_s, CLAMP_TO_EDGE_t)` sampler is
+                // real content, not a corner case). W mirrors U — see `map_sampler_address`: these
+                // images are 2D-only, so no sampler here ever evaluates an R coordinate.
+                let (addr_u, addr_v, border_color) = map_sampler_address(&tex.sampler);
                 sampler = dev.create_sampler(
                     &vk::SamplerCreateInfo::default()
                         .mag_filter(filter)
                         .min_filter(filter)
-                        .address_mode_u(addr)
-                        .address_mode_v(addr)
-                        .address_mode_w(addr)
+                        .address_mode_u(addr_u)
+                        .address_mode_v(addr_v)
+                        .address_mode_w(addr_u)
                         .border_color(border_color),
                     None,
                 )?;
@@ -5565,6 +7393,7 @@ impl HostGpu {
         textures: &[Texture],
         sig: &DescriptorSig,
         set_layouts: &[vk::DescriptorSetLayout],
+        memo: &mut HashMemo,
     ) -> R<FrameDescriptors> {
         let dev = &self.device;
         // Reject a degenerate/oversized UBO before allocating anything (mirrors the device decode cap).
@@ -5587,48 +7416,59 @@ impl HostGpu {
         if set_layouts.is_empty() || sig.res.is_empty() {
             return Err("descriptor signature declares no sets".into());
         }
+        // Null unless the arena declined this signature and a per-segment pool had to be built.
         let mut pool = vk::DescriptorPool::null();
-        // Track every UBO buffer/memory in Vecs (ABI 0.14 multi-UBO) so the outer error path frees them
-        // all; on success FrameDescriptors owns the equivalent UniformGpu Vec (handles are Copy, so the
-        // tracking Vecs just drop without a double-free).
+        // Track every FALLBACK-allocated buffer/memory in Vecs (ABI 0.14 multi-UBO; the SSBO's
+        // fallback goes here too) so the outer error path frees them all; on success FrameDescriptors
+        // owns the equivalent UniformGpu Vec (handles are Copy, so the tracking Vecs just drop without
+        // a double-free). Arena-served ranges appear in neither — the arena keeps them across submits.
         let mut ubo_bufs: Vec<vk::Buffer> = Vec::new();
         let mut ubo_mems: Vec<vk::DeviceMemory> = Vec::new();
-        let mut ssbo_buf = vk::Buffer::null();
-        let mut ssbo_mem = vk::DeviceMemory::null();
         let mut build = || -> R<FrameDescriptors> {
             unsafe {
-                // Pool sizes come from the REFLECTED types, not from what this draw happens to
-                // forward: the layouts we allocate from declare everything the shaders declare
-                // (a COMBINED_IMAGE_SAMPLER for zink, an image + a sampler for the split shape),
-                // and `vkAllocateDescriptorSets` fails OUT_OF_POOL_MEMORY if the pool lacks a size
-                // for a declared type — even one nothing is ever written into.
-                let mut tally: Vec<(vk::DescriptorType, u32)> = Vec::new();
-                for r in &sig.res {
-                    match tally.iter().position(|(t, _)| *t == r.ty) {
-                        Some(i) => tally[i].1 = tally[i].1.saturating_add(r.count),
-                        None => tally.push((r.ty, r.count)),
-                    }
-                }
-                let sizes: Vec<vk::DescriptorPoolSize> = tally
-                    .iter()
-                    .map(|&(ty, n)| {
-                        vk::DescriptorPoolSize::default().ty(ty).descriptor_count(n.max(1))
-                    })
-                    .collect();
-                pool = dev.create_descriptor_pool(
-                    &vk::DescriptorPoolCreateInfo::default()
-                        .max_sets(set_layouts.len() as u32)
-                        .pool_sizes(&sizes),
-                    None,
-                )?;
                 // ONE allocate for every set the layout declares — gap indices included, since they
                 // come from the shared EMPTY layout — so the record path binds the whole run in a
                 // single `cmd_bind_descriptor_sets` at first_set 0.
-                let sets = dev.allocate_descriptor_sets(
-                    &vk::DescriptorSetAllocateInfo::default()
-                        .descriptor_pool(pool)
-                        .set_layouts(set_layouts),
-                )?;
+                //
+                // From the persistent pools when they can serve it (the steady state: no
+                // `vkCreateDescriptorPool` and no `vkDestroyDescriptorPool` per segment at all).
+                // When they decline, build a pool sized exactly for THIS signature and destroy it
+                // after the fence, which is what every segment used to do unconditionally.
+                let sets = match self.arena_alloc_sets(set_layouts) {
+                    Some(sets) => sets,
+                    None => {
+                        // Pool sizes come from the REFLECTED types, not from what this draw happens
+                        // to forward: the layouts we allocate from declare everything the shaders
+                        // declare (a COMBINED_IMAGE_SAMPLER for zink, an image + a sampler for the
+                        // split shape), and `vkAllocateDescriptorSets` fails OUT_OF_POOL_MEMORY if
+                        // the pool lacks a size for a declared type — even one nothing is ever
+                        // written into.
+                        let mut tally: Vec<(vk::DescriptorType, u32)> = Vec::new();
+                        for r in &sig.res {
+                            match tally.iter().position(|(t, _)| *t == r.ty) {
+                                Some(i) => tally[i].1 = tally[i].1.saturating_add(r.count),
+                                None => tally.push((r.ty, r.count)),
+                            }
+                        }
+                        let sizes: Vec<vk::DescriptorPoolSize> = tally
+                            .iter()
+                            .map(|&(ty, n)| {
+                                vk::DescriptorPoolSize::default().ty(ty).descriptor_count(n.max(1))
+                            })
+                            .collect();
+                        pool = dev.create_descriptor_pool(
+                            &vk::DescriptorPoolCreateInfo::default()
+                                .max_sets(set_layouts.len() as u32)
+                                .pool_sizes(&sizes),
+                            None,
+                        )?;
+                        dev.allocate_descriptor_sets(
+                            &vk::DescriptorSetAllocateInfo::default()
+                                .descriptor_pool(pool)
+                                .set_layouts(set_layouts),
+                        )?
+                    }
+                };
                 // Route a forwarded BUFFER resource to the set the shaders declared it in. The legacy
                 // synthesis declares every forwarded resource at (set 0, its own binding), so on an
                 // unreflected signature this always resolves to set 0 — exactly the previous
@@ -5641,7 +7481,7 @@ impl HostGpu {
                              ty: vk::DescriptorType,
                              binding: u32,
                              what: &str|
-                 -> Option<vk::DescriptorSet> {
+                 -> Option<(u32, vk::DescriptorSet)> {
                     let Some(set_ix) = sig.buffer_set(ty, binding) else {
                         if desc_report_due() {
                             log::error!(
@@ -5651,7 +7491,9 @@ impl HostGpu {
                         return None;
                     };
                     match sets.get(set_ix as usize) {
-                        Some(&d) => Some(d),
+                        // The set INDEX comes back too, so the seal below can record which
+                        // (set, binding) was actually written rather than just the binding number.
+                        Some(&d) => Some((set_ix, d)),
                         None => {
                             if desc_report_due() {
                                 log::error!(
@@ -5672,115 +7514,37 @@ impl HostGpu {
                 // Which declared buffer bindings actually received a write — the seal below fills
                 // in every declared one that did NOT (same undefined-descriptor hazard as the
                 // samplers, just read as numbers instead of texels).
-                let mut written_bufs: Vec<(vk::DescriptorType, u32)> = Vec::new();
+                // Keyed by (SET, type, binding), not (type, binding). The set index is load-bearing:
+                // zink puts the per-stage default uniform block in the push set (set 0, binding =
+                // stage, so VS=0 and FS=4) and user uniform blocks in set 1 at
+                // stage*PIPE_MAX_CONSTANT_BUFFERS + index — so a program can genuinely declare
+                // UNIFORM_BUFFER at BOTH (0,4) and (1,4). The wire carries only the binding number, so
+                // both arrive as 4 and `route` sends both to the lowest declaring set. Recording just
+                // the binding then suppressed the zero-seal for the OTHER set's declaration, leaving a
+                // descriptor the shader statically reads completely unwritten — and since the arena
+                // serves sets from a pool that lives for the whole process, that slot holds whatever
+                // descriptor the same offset held on an earlier frame: a live buffer from another
+                // draw, read as a uniform block. This is the same hazard the sampler side was already
+                // fixed for (`claim` is indexed by slot POSITION precisely so two slots sharing a
+                // binding number in different sets stay distinct); the buffer side had not been.
+                let mut written_bufs: Vec<(u32, vk::DescriptorType, u32)> = Vec::new();
                 let mut ubos: Vec<UniformGpu> = Vec::with_capacity(uniforms.len());
-                for u in uniforms {
+                // One suballocation out of the persistent arena per uniform block, or — when the
+                // arena declines — the historical fresh buffer + `vkAllocateMemory` + map, tracked
+                // for the post-fence free. Returns the `(buffer, offset)` the descriptor names and
+                // the host pointer the bytes go to.
+                let stage = |len: usize,
+                             usage: vk::BufferUsageFlags,
+                             ubo_bufs: &mut Vec<vk::Buffer>,
+                             ubo_mems: &mut Vec<vk::DeviceMemory>,
+                             owned: &mut Option<UniformGpu>|
+                 -> R<(vk::Buffer, u64, *mut u8)> {
+                    if let Some((buf, off, ptr)) = self.arena_alloc(len as u64) {
+                        return Ok((buf, off, ptr));
+                    }
                     let buf = dev.create_buffer(
                         &vk::BufferCreateInfo::default()
-                            .size(u.bytes.len() as u64)
-                            .usage(vk::BufferUsageFlags::UNIFORM_BUFFER)
-                            .sharing_mode(vk::SharingMode::EXCLUSIVE),
-                        None,
-                    )?;
-                    ubo_bufs.push(buf);
-                    let req = dev.get_buffer_memory_requirements(buf);
-                    let mem = dev.allocate_memory(
-                        &vk::MemoryAllocateInfo::default().allocation_size(req.size).memory_type_index(
-                            self.find_mem(
-                                req.memory_type_bits,
-                                vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
-                            )?,
-                        ),
-                        None,
-                    )?;
-                    ubo_mems.push(mem);
-                    dev.bind_buffer_memory(buf, mem, 0)?;
-                    let ptr = dev.map_memory(mem, 0, u.bytes.len() as u64, vk::MemoryMapFlags::empty())?;
-                    std::ptr::copy_nonoverlapping(u.bytes.as_ptr(), ptr as *mut u8, u.bytes.len());
-                    dev.unmap_memory(mem);
-                    // Owned from here on, so skipping the write below can never leak the buffer.
-                    ubos.push(UniformGpu { buffer: buf, mem });
-                    if let Some(dst) = route(&sets, vk::DescriptorType::UNIFORM_BUFFER, u.binding, "ubo") {
-                        let binfo = [vk::DescriptorBufferInfo::default()
-                            .buffer(buf)
-                            .offset(0)
-                            .range(u.bytes.len() as u64)];
-                        let writes = [vk::WriteDescriptorSet::default()
-                            .dst_set(dst)
-                            .dst_binding(u.binding)
-                            .descriptor_type(vk::DescriptorType::UNIFORM_BUFFER)
-                            .buffer_info(&binfo)];
-                        dev.update_descriptor_sets(&writes, &[]);
-                        written_bufs.push((vk::DescriptorType::UNIFORM_BUFFER, u.binding));
-                    }
-                }
-
-                // SSBO next — identical to the UBO block but STORAGE_BUFFER, read-only, bound at offset 0
-                // (sidesteps minStorageBufferOffsetAlignment). No barrier: host-coherent + read-only.
-                let ssbo = if let Some(s) = storage {
-                    ssbo_buf = dev.create_buffer(
-                        &vk::BufferCreateInfo::default()
-                            .size(s.bytes.len() as u64)
-                            .usage(vk::BufferUsageFlags::STORAGE_BUFFER)
-                            .sharing_mode(vk::SharingMode::EXCLUSIVE),
-                        None,
-                    )?;
-                    let req = dev.get_buffer_memory_requirements(ssbo_buf);
-                    ssbo_mem = dev.allocate_memory(
-                        &vk::MemoryAllocateInfo::default().allocation_size(req.size).memory_type_index(
-                            self.find_mem(
-                                req.memory_type_bits,
-                                vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
-                            )?,
-                        ),
-                        None,
-                    )?;
-                    dev.bind_buffer_memory(ssbo_buf, ssbo_mem, 0)?;
-                    let ptr = dev.map_memory(ssbo_mem, 0, s.bytes.len() as u64, vk::MemoryMapFlags::empty())?;
-                    std::ptr::copy_nonoverlapping(s.bytes.as_ptr(), ptr as *mut u8, s.bytes.len());
-                    dev.unmap_memory(ssbo_mem);
-                    // Same routing as the UBO: the set the shaders declared this binding in.
-                    if let Some(dst) = route(&sets, vk::DescriptorType::STORAGE_BUFFER, s.binding, "ssbo") {
-                        let binfo = [vk::DescriptorBufferInfo::default()
-                            .buffer(ssbo_buf)
-                            .offset(0)
-                            .range(s.bytes.len() as u64)];
-                        let writes = [vk::WriteDescriptorSet::default()
-                            .dst_set(dst)
-                            .dst_binding(s.binding)
-                            .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
-                            .buffer_info(&binfo)];
-                        dev.update_descriptor_sets(&writes, &[]);
-                        written_bufs.push((vk::DescriptorType::STORAGE_BUFFER, s.binding));
-                    }
-                    Some(StorageGpu { buffer: ssbo_buf, mem: ssbo_mem })
-                } else {
-                    None
-                };
-
-                // Seal every DECLARED buffer binding the wire did not carry with a zeroed 256-byte
-                // buffer. Same rule as the sampler padding above: a descriptor the shaders declare
-                // and read but nothing writes is undefined, and the recycled pool memory makes that
-                // "undefined" the previous draw's buffer — a wrong MVP or a wrong colour block that
-                // varies frame to frame. Zeros are the deterministic, debuggable default.
-                for r in sig.res.clone() {
-                    if !matches!(
-                        r.ty,
-                        vk::DescriptorType::UNIFORM_BUFFER | vk::DescriptorType::STORAGE_BUFFER
-                    ) || written_bufs.contains(&(r.ty, r.binding))
-                    {
-                        continue;
-                    }
-                    let Some(&dst) = sets.get(r.set as usize) else { continue };
-                    let usage = if r.ty == vk::DescriptorType::UNIFORM_BUFFER {
-                        vk::BufferUsageFlags::UNIFORM_BUFFER
-                    } else {
-                        vk::BufferUsageFlags::STORAGE_BUFFER
-                    };
-                    const SEAL_BYTES: u64 = 256;
-                    let buf = dev.create_buffer(
-                        &vk::BufferCreateInfo::default()
-                            .size(SEAL_BYTES)
+                            .size(len as u64)
                             .usage(usage)
                             .sharing_mode(vk::SharingMode::EXCLUSIVE),
                         None,
@@ -5798,14 +7562,129 @@ impl HostGpu {
                     )?;
                     ubo_mems.push(mem);
                     dev.bind_buffer_memory(buf, mem, 0)?;
-                    let ptr = dev.map_memory(mem, 0, SEAL_BYTES, vk::MemoryMapFlags::empty())?;
-                    std::ptr::write_bytes(ptr as *mut u8, 0, SEAL_BYTES as usize);
-                    dev.unmap_memory(mem);
-                    // Owned by `ubos` so the frame's teardown frees it exactly once.
-                    ubos.push(UniformGpu { buffer: buf, mem });
+                    // Left mapped: `vkFreeMemory` implicitly unmaps, and the mapping is only ever
+                    // touched below, before the submit that reads it.
+                    let ptr = dev.map_memory(mem, 0, len as u64, vk::MemoryMapFlags::empty())?;
+                    *owned = Some(UniformGpu { buffer: buf, mem });
+                    Ok((buf, 0, ptr as *mut u8))
+                };
+                for u in uniforms {
+                    let mut owned = None;
+                    let (buf, off, ptr) = stage(
+                        u.bytes.len(),
+                        vk::BufferUsageFlags::UNIFORM_BUFFER,
+                        &mut ubo_bufs,
+                        &mut ubo_mems,
+                        &mut owned,
+                    )?;
+                    std::ptr::copy_nonoverlapping(u.bytes.as_ptr(), ptr, u.bytes.len());
+                    // Owned from here on, so skipping the write below can never leak the buffer.
+                    // (Arena-served ranges have no owner — the arena keeps them.)
+                    ubos.extend(owned);
+                    if let Some((set_ix, dst)) = route(&sets, vk::DescriptorType::UNIFORM_BUFFER, u.binding, "ubo") {
+                        let binfo = [vk::DescriptorBufferInfo::default()
+                            .buffer(buf)
+                            .offset(off)
+                            .range(u.bytes.len() as u64)];
+                        let writes = [vk::WriteDescriptorSet::default()
+                            .dst_set(dst)
+                            .dst_binding(u.binding)
+                            .descriptor_type(vk::DescriptorType::UNIFORM_BUFFER)
+                            .buffer_info(&binfo)];
+                        dev.update_descriptor_sets(&writes, &[]);
+                        written_bufs.push((set_ix, vk::DescriptorType::UNIFORM_BUFFER, u.binding));
+                    }
+                }
+
+                // SSBO next — identical to the UBO block but STORAGE_BUFFER, read-only, bound at offset 0
+                // (sidesteps minStorageBufferOffsetAlignment). No barrier: host-coherent + read-only.
+                let ssbo = if let Some(s) = storage {
+                    // Arena first, exactly as the UBOs above; the fallback still allocates its own
+                    // buffer+memory and is freed after the fence. A storage block is bump-allocated
+                    // fresh within the frame, so one segment's shader writes can never be read by
+                    // another's — and every byte is overwritten from the wire before any read.
+                    let mut owned = None;
+                    let (sbuf, soff, sptr) = stage(
+                        s.bytes.len(),
+                        vk::BufferUsageFlags::STORAGE_BUFFER,
+                        &mut ubo_bufs,
+                        &mut ubo_mems,
+                        &mut owned,
+                    )?;
+                    std::ptr::copy_nonoverlapping(s.bytes.as_ptr(), sptr, s.bytes.len());
+                    // A fallback storage allocation is freed after the fence through the SAME list
+                    // as the uniforms (`UniformGpu::destroy` and `StorageGpu::destroy` are the same
+                    // two calls) — one owner, so the error arm's `ubo_bufs`/`ubo_mems` tracking and
+                    // the success path's `ubos` can never both free it.
+                    ubos.extend(owned);
+                    // Same routing as the UBO: the set the shaders declared this binding in.
+                    if let Some((set_ix, dst)) = route(&sets, vk::DescriptorType::STORAGE_BUFFER, s.binding, "ssbo") {
+                        let binfo = [vk::DescriptorBufferInfo::default()
+                            .buffer(sbuf)
+                            .offset(soff)
+                            .range(s.bytes.len() as u64)];
+                        let writes = [vk::WriteDescriptorSet::default()
+                            .dst_set(dst)
+                            .dst_binding(s.binding)
+                            .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                            .buffer_info(&binfo)];
+                        dev.update_descriptor_sets(&writes, &[]);
+                        written_bufs.push((set_ix, vk::DescriptorType::STORAGE_BUFFER, s.binding));
+                    }
+                    // Nothing separately owned: an arena range belongs to the arena and a fallback
+                    // one is already in `ubos`. The field stays for the API's shape.
+                    None
+                } else {
+                    None
+                };
+
+                // Seal every DECLARED buffer binding the wire did not carry with a zeroed 256-byte
+                // buffer. Same rule as the sampler padding above: a descriptor the shaders declare
+                // and read but nothing writes is undefined, and the recycled pool memory makes that
+                // "undefined" the previous draw's buffer — a wrong MVP or a wrong colour block that
+                // varies frame to frame. Zeros are the deterministic, debuggable default.
+                // Iterated by reference: this used to clone the whole resource list per SEGMENT for
+                // a loop that only reads it.
+                for r in &sig.res {
+                    if !matches!(
+                        r.ty,
+                        vk::DescriptorType::UNIFORM_BUFFER | vk::DescriptorType::STORAGE_BUFFER
+                    ) || written_bufs.contains(&(r.set, r.ty, r.binding))
+                    {
+                        continue;
+                    }
+                    let Some(&dst) = sets.get(r.set as usize) else { continue };
+                    let uniform = r.ty == vk::DescriptorType::UNIFORM_BUFFER;
+                    let usage = if uniform {
+                        vk::BufferUsageFlags::UNIFORM_BUFFER
+                    } else {
+                        vk::BufferUsageFlags::STORAGE_BUFFER
+                    };
+                    // A uniform seal comes from the process-wide zero block: a shader cannot write a
+                    // uniform buffer, so one shared instance reads as zero for every seal on every
+                    // frame — which IS the guarantee. A storage seal gets its own zeroed range
+                    // (arena or fallback), because a shader may write a storage buffer and a shared
+                    // one would then stop being zero for the next reader.
+                    let (buf, off) = match uniform.then(|| self.seal_buffer()).flatten() {
+                        Some(b) => (b, 0),
+                        None => {
+                            let mut owned = None;
+                            let (b, o, ptr) = stage(
+                                SEAL_BYTES as usize,
+                                usage,
+                                &mut ubo_bufs,
+                                &mut ubo_mems,
+                                &mut owned,
+                            )?;
+                            std::ptr::write_bytes(ptr, 0, SEAL_BYTES as usize);
+                            // Owned by `ubos` so the frame's teardown frees it exactly once.
+                            ubos.extend(owned);
+                            (b, o)
+                        }
+                    };
                     let binfo = [vk::DescriptorBufferInfo::default()
                         .buffer(buf)
-                        .offset(0)
+                        .offset(off)
                         .range(SEAL_BYTES)];
                     let writes = [vk::WriteDescriptorSet::default()
                         .dst_set(dst)
@@ -5813,19 +7692,71 @@ impl HostGpu {
                         .descriptor_type(r.ty)
                         .buffer_info(&binfo)];
                     dev.update_descriptor_sets(&writes, &[]);
-                    written_bufs.push((r.ty, r.binding));
+                    written_bufs.push((r.set, r.ty, r.binding));
                 }
 
-                // Textures: forwarded texture `i` goes to reflected sampler slot `i`. BOTH SIDES SORT
-                // BY (set, binding) — the guest emits its textures in ascending (set, binding) order,
-                // `sampler_slots()` returns the declarations in that same order, and index `i` is the
-                // only thing that ties them together, because the wire carries no set index. This is
-                // what replaces `tex_binding + 2i`: zink's combined samplers are consecutive by ONE.
+                // Textures: each forwarded texture goes to the reflected sampler declared at the SAME
+                // (set, binding) the guest bound it at (ABI 0.19 — `Texture::desc_id`).
+                //
+                // It used to go to the sampler at the same POSITION: texture `i` → slot `i`, both sides
+                // sorted by (set, binding), index `i` the only tie because the wire carried no set
+                // index. That is a bijection assumption, and the two lists are not in bijection. The
+                // guest gathers every texture bound in every bound set, but zink leaves sets bound
+                // across draws, so a draw routinely forwards textures its pipeline never samples — and
+                // ONE unsampled texture shifts every later one onto the wrong sampler. Measured live on
+                // the GNOME desktop: the wallpaper's full-screen quad sampled the shell's 48x48 icon
+                // atlas, magnified to 1920x1080 in place of the background; the lock screen's date label
+                // sampled a foreign glyph atlas and rendered as a smear. Both sides had the "right"
+                // texture, on the wrong sampler.
+                //
+                // And the gap is not an off-by-one — it is structural, because zink BAKES THE SHADER
+                // STAGE INTO THE BINDING NUMBER. `zink_binding()` (zink_compiler.c) returns
+                // `base * PIPE_MAX_SAMPLERS + index` for a COMBINED_IMAGE_SAMPLER, with `base` the
+                // `gl_shader_stage` and `PIPE_MAX_SAMPLERS == 32`: a VERTEX sampler lands at `0 + index`
+                // and a FRAGMENT sampler at `128 + index`. So a fragment shader sampling exactly ONE
+                // texture declares it at binding 128, while the guest's (set, binding)-sorted list puts
+                // any vertex-stage or low-binding texture first — and position handed the fragment
+                // shader that one instead. It also means (set, binding) is UNIQUE per sampler within a
+                // pipeline (stages cannot collide by construction), so an exact-match lookup is exactly
+                // right and a duplicate among the forwarded textures is a guest bug, not a legal shape.
+                //
+                // `tex_binding + 2i` is what position replaced, and identity is what replaces position:
+                // an unmatched forwarded texture is now DROPPED as the normal case (it is a texture this
+                // pipeline does not sample) instead of being blamed on a shader that declares too few
+                // slots. That report — "the shaders declare N bindable sampler slot(s) — dropped" —
+                // fired 11 times in one live desktop log precisely because the normal case had been
+                // classified as an error.
                 let slots = sig.sampler_slots();
+                // Resolve one reflected declaration into the concrete write target. `None` ⇒ nothing can
+                // be written there: either the set index has no allocated descriptor set, or this is the
+                // split SAMPLED_IMAGE@b + SAMPLER@b+1 shape whose SAMPLER the shaders never declared —
+                // and writing an undeclared binding is a Vulkan error, not a graceful degradation.
+                let resolved: Vec<Option<TexSlot>> = slots
+                    .iter()
+                    .map(|r| {
+                        let set = *sets.get(r.set as usize)?;
+                        let combined = r.ty == vk::DescriptorType::COMBINED_IMAGE_SAMPLER;
+                        if !combined && !sig.declares_sampler(r.set, r.binding.saturating_add(1)) {
+                            return None;
+                        }
+                        Some(TexSlot { set, binding: r.binding, combined })
+                    })
+                    .collect();
+
+                // Identity routing needs BOTH ends of the mapping to be real: a wire that carried the
+                // identity, and slots that came from reflecting the actual shaders. When reflection
+                // failed, `sig` is the legacy set-0 synthesis built FROM this very texture list at
+                // `tex_binding + 2i` — those slot numbers are positional by construction and no guest
+                // identity can match them, so that path stays positional. Same for a payload that
+                // carries no identity at all (pre-0.19, or an in-process caller): position verbatim.
+                let by_identity = sig.reflected && textures.iter().any(|t| t.desc_id.is_some());
+                let SlotClaims { pick, claim, collided, anonymous } =
+                    claim_sampler_slots(&slots, textures.iter().map(|t| t.desc_id), by_identity);
+
                 // *** NEVER BIND A SET WITH A DECLARED-BUT-UNWRITTEN SAMPLER. ***
                 // The layouts allocated above declare everything the SHADERS declare; the loop below
-                // writes only what the WIRE carried. A slot past `textures.len()` was therefore left
-                // untouched, and Vulkan leaves an unwritten descriptor a shader statically uses
+                // writes only what the WIRE carried. A slot no forwarded texture claimed is therefore
+                // left untouched, and Vulkan leaves an unwritten descriptor a shader statically uses
                 // UNDEFINED. The pool is created and destroyed per frame, so the driver hands back
                 // recycled descriptor memory: the "undefined" content is literally the PREVIOUS
                 // draw's image view. That is the whole item-6 tail — a full-screen background quad
@@ -5834,55 +7765,68 @@ impl HostGpu {
                 // from one build. Pad the list so EVERY declared slot gets a real, deterministic
                 // write; an opaque-white 1x1 is the same benign default the guest ICD and
                 // `resolve_resid_textures` already substitute, and the resident cache uploads it
-                // exactly once for the whole session.
+                // exactly once for the whole session. (Identity routing does NOT retire this: it
+                // stops textures landing on the wrong slot, it cannot conjure one for a slot the
+                // guest never bound — a half-rebuilt descriptor set still arrives short.)
                 static WHITE_1X1: [u8; 4] = [255, 255, 255, 255];
-                let want = slots.len().min(MAX_TEXTURES);
-                let padded: Vec<Texture<'_>> = if textures.len() < want {
+                // The declared-but-unclaimed slots, in declaration order. An UNRESOLVABLE one is left
+                // out rather than padded: its write would be exactly as invalid as the real one's.
+                // Capped at `MAX_TEXTURES`, the same bound the wire's own texture count carries.
+                let unclaimed: Vec<usize> = claim
+                    .iter()
+                    .enumerate()
+                    .filter(|(s, c)| c.is_none() && resolved[*s].is_some())
+                    .map(|(s, _)| s)
+                    .take(MAX_TEXTURES)
+                    .collect();
+                let mut tex_slots: Vec<Option<TexSlot>> =
+                    Vec::with_capacity(textures.len() + unclaimed.len());
+                tex_slots.extend(pick.iter().map(|p| p.and_then(|s| resolved[s])));
+                // Only reallocate the texture list when there is actually something to append — the
+                // common frame binds exactly what it declares and keeps borrowing the decoded slice.
+                let padded: Vec<Texture<'_>> = if unclaimed.is_empty() {
+                    Vec::new()
+                } else {
                     if desc_report_due() {
                         log::error!(
-                            "[DESC] SHORT texture list: {} forwarded vs {} declared sampler slot(s) \
-                             — padding with 1x1 white (an unwritten slot would sample the previous \
-                             draw's texture)",
+                            "[DESC] UNCLAIMED sampler slot(s) {unclaimed:?}: the shaders declare {} and \
+                             the wire's {} forwarded texture(s) claimed {} of them — padding the rest \
+                             with 1x1 white (an unwritten slot would sample the previous draw's texture)",
+                            slots.len(),
                             textures.len(),
-                            slots.len()
+                            claim.iter().filter(|c| c.is_some()).count()
                         );
                     }
-                    let mut v = textures.to_vec();
-                    v.resize(
-                        want,
-                        Texture {
+                    let mut v = Vec::with_capacity(textures.len() + unclaimed.len());
+                    v.extend_from_slice(textures);
+                    for &s in &unclaimed {
+                        v.push(Texture {
                             width: 1,
                             height: 1,
                             rgba: &WHITE_1X1,
                             format: vk::Format::R8G8B8A8_UNORM,
                             sampler: SamplerCfg::default(),
-                        },
-                    );
+                            desc_id: Some((slots[s].set, slots[s].binding)),
+                            // An unclaimed slot's placeholder samples one opaque-white texel; no
+                            // swizzle can improve on that, and identity keeps it a single cache entry.
+                            swizzle: vk::ComponentMapping::default(),
+                        });
+                        tex_slots.push(resolved[s]);
+                    }
                     v
-                } else {
-                    Vec::new()
                 };
                 let textures: &[Texture<'_>] = if padded.is_empty() { textures } else { &padded };
-                let tex_slots: Vec<Option<TexSlot>> = (0..textures.len())
-                    .map(|i| -> Option<TexSlot> {
-                        let r = slots.get(i)?;
-                        let set = *sets.get(r.set as usize)?;
-                        let combined = r.ty == vk::DescriptorType::COMBINED_IMAGE_SAMPLER;
-                        // The split shape writes SAMPLED_IMAGE@b + SAMPLER@b+1; only take it when the
-                        // shaders really declare that sampler, since writing an undeclared binding is
-                        // a Vulkan error rather than a graceful degradation.
-                        if !combined && !sig.declares_sampler(r.set, r.binding.saturating_add(1)) {
-                            return None;
-                        }
-                        Some(TexSlot { set, binding: r.binding, combined })
-                    })
-                    .collect();
-                if tex_slots.iter().any(|s| s.is_none()) && desc_report_due() {
-                    let unmatched: Vec<usize> =
-                        tex_slots.iter().enumerate().filter(|(_, s)| s.is_none()).map(|(i, _)| i).collect();
-                    log::error!(
-                        "[DESC] UNMATCHED texture(s) {unmatched:?} of {}: the shaders declare {} bindable sampler slot(s) — dropped",
-                        textures.len(),
+                // A forwarded texture with no declared sampler at its identity is NOT an error — it is
+                // a texture this pipeline does not sample, left bound by zink from an earlier draw, and
+                // dropping it is the entire point of routing by identity. Only report what identity
+                // cannot explain: two textures claiming one slot, or a texture that arrived without an
+                // identity in a frame where the others had one.
+                if (collided > 0 || anonymous > 0) && desc_report_due() {
+                    log::warn!(
+                        "[DESC] {collided} texture(s) collided on an already-claimed (set, binding) and \
+                         {anonymous} arrived without one, of {} forwarded — dropped (the shaders declare \
+                         {} bindable sampler slot(s))",
+                        pick.len(),
                         slots.len()
                     );
                 }
@@ -5902,7 +7846,7 @@ impl HostGpu {
                 if self.resource_cache_enabled {
                     // Resolve all of the frame's textures at once — hits are written straight from the
                     // cache; every miss rides ONE shared upload submit (no per-texture round-trip).
-                    self.resolve_frame_textures(textures, &tex_slots)?;
+                    self.resolve_frame_textures(textures, &tex_slots, memo)?;
                 } else {
                     tgpu.reserve(textures.len());
                     for (t, slot) in textures.iter().zip(tex_slots.iter()) {
@@ -5932,15 +7876,12 @@ impl HostGpu {
                 for m in &ubo_mems {
                     dev.free_memory(*m, None);
                 }
-                if ssbo_buf != vk::Buffer::null() {
-                    dev.destroy_buffer(ssbo_buf, None);
-                }
-                if ssbo_mem != vk::DeviceMemory::null() {
-                    dev.free_memory(ssbo_mem, None);
-                }
                 if pool != vk::DescriptorPool::null() {
                     dev.destroy_descriptor_pool(pool, None); // frees the set
                 }
+                // The arena is deliberately NOT rewound here. Its ranges are recycled at frame
+                // start, and rewinding mid-frame is the one thing that would hand an already
+                // recorded segment of this command buffer memory the next one overwrites.
             }
             e
         })
@@ -5982,6 +7923,18 @@ impl HostGpu {
         descs: Option<&FrameDescriptors>,
         dst: vk::Buffer,
     ) -> R<()> {
+        self.begin_frame_cmd(ss)?;
+        self.record_forwarded_segment(
+            ss, render_pass, framebuffer, with_depth, pipeline, layout, width, height, bg, load,
+            draw, geom, descs,
+        )?;
+        self.end_frame_cmd(ss, width, height, write_back, dst)
+    }
+
+    /// Open `ss`'s (reset) command buffer. Split out of [`Self::record_forwarded_frame`] for ABI 0.24
+    /// SEGMENT BATCHING, which records N segments between one begin and one end so the whole guest
+    /// render pass costs ONE `vkQueueSubmit` and ONE fence wait instead of N of each.
+    fn begin_frame_cmd(&self, ss: &SizedScratch) -> R<()> {
         let dev = &self.device;
         unsafe {
             dev.reset_command_pool(ss.pool, vk::CommandPoolResetFlags::empty())?;
@@ -5990,6 +7943,72 @@ impl HostGpu {
                 &vk::CommandBufferBeginInfo::default()
                     .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
             )?;
+        }
+        Ok(())
+    }
+
+    /// Close `ss`'s command buffer, optionally reading the finished colour image back into `dst`
+    /// first. In a BATCH only the last segment writes back — same rule as pass residency, one level
+    /// up: one guest render pass, one readback.
+    fn end_frame_cmd(
+        &self,
+        ss: &SizedScratch,
+        width: u32,
+        height: u32,
+        write_back: bool,
+        dst: vk::Buffer,
+    ) -> R<()> {
+        let dev = &self.device;
+        unsafe {
+            // PASS RESIDENCY: only the segment that CLOSES the guest render pass reads the frame back
+            // out of the device. A mid-pass segment leaves it in the image (already in the pass's
+            // final TRANSFER_SRC_OPTIMAL, ready for the next segment's barrier) and skips a full-frame
+            // device→host copy — one of the four full-frame traversals every segment used to pay.
+            if write_back {
+                let region = vk::BufferImageCopy::default()
+                    .image_subresource(
+                        vk::ImageSubresourceLayers::default()
+                            .aspect_mask(vk::ImageAspectFlags::COLOR)
+                            .mip_level(0)
+                            .base_array_layer(0)
+                            .layer_count(1),
+                    )
+                    .image_extent(vk::Extent3D { width, height, depth: 1 });
+                dev.cmd_copy_image_to_buffer(
+                    ss.cmd,
+                    ss.image,
+                    vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                    dst,
+                    &[region],
+                );
+            }
+            dev.end_command_buffer(ss.cmd)?;
+        }
+        Ok(())
+    }
+
+    /// Record ONE segment — texture uploads, the colour-image seed/barrier its `load` calls for, the
+    /// render pass, and its draws — into an ALREADY-OPEN command buffer. Records no begin/end and no
+    /// readback, so N of these compose into one submit (ABI 0.24 segment batching).
+    #[allow(clippy::too_many_arguments)]
+    fn record_forwarded_segment(
+        &self,
+        ss: &SizedScratch,
+        render_pass: vk::RenderPass,
+        framebuffer: vk::Framebuffer,
+        with_depth: bool,
+        pipeline: vk::Pipeline,
+        layout: vk::PipelineLayout,
+        width: u32,
+        height: u32,
+        bg: [f32; 4],
+        load: PassLoad<'_>,
+        draw: &ForwardedDraw,
+        geom: Option<&GeometryGpu>,
+        descs: Option<&FrameDescriptors>,
+    ) -> R<()> {
+        let dev = &self.device;
+        unsafe {
             // Phase-2c: upload the texture BEFORE the render pass — transition UNDEFINED→TRANSFER_DST,
             // copy staging→image, transition TRANSFER_DST→SHADER_READ_ONLY so the fragment shader can
             // sample it. Same command buffer as the render (one submit), so no extra sync needed. (The
@@ -6146,17 +8165,34 @@ impl HostGpu {
             // to the far plane (1.0) so LESS/LESS_OR_EQUAL admits the first fragment at every pixel.
             // Under LOAD the color entry is ignored (there is no color clear), but the array must
             // still be long enough for the depth attachment at index 1 — so its shape is unchanged.
-            let color_clear = vk::ClearValue { color: vk::ClearColorValue { float32: bg } };
+            // ABI 0.25: the clear value's UNION ARM is chosen by the attachment's numeric type, not by
+            // convenience. For a pure-integer target (RGBA32_UINT/SINT, the formats EXT_texture_integer
+            // and hence desktop GL 3.0 needs) the `float32` arm is undefined behaviour rather than a
+            // wrong colour, so `clear_color_value` routes to `uint32`/`int32`. Every other format is
+            // the historical float clear, unchanged.
+            let color_clear = vk::ClearValue { color: clear_color_value(ss.format, bg) };
             let depth_clear = vk::ClearValue {
                 depth_stencil: vk::ClearDepthStencilValue { depth: 1.0, stencil: 0 },
             };
             let clears_depth = [color_clear, depth_clear];
             let clears_color = [color_clear];
+            // ABI 0.25: clear values are indexed BY ATTACHMENT, and MSAA inserts the resolve target at
+            // index 1 — so the arrays become [MSAA colour, resolve, (depth)]. The resolve entry is
+            // never used (its load op is DONT_CARE) but the array must still be long enough to reach
+            // depth at index 2, exactly the reason the single-sample colour-only array already carries
+            // an entry it ignores under LOAD.
+            let clears_msaa_depth = [color_clear, color_clear, depth_clear];
+            let clears_msaa_color = [color_clear, color_clear];
             // Keyed off the RENDER PASS's attachment set (`with_depth`), not off whether the scratch
             // happens to own a depth image: PASS RESIDENCY attaches depth lazily and keeps it for the
             // whole target, so a depth-less segment renders through the colour-only framebuffer even
             // when a depth attachment exists alongside it.
-            let clears: &[vk::ClearValue] = if with_depth { &clears_depth } else { &clears_color };
+            let clears: &[vk::ClearValue] = match (ss.samples > 1, with_depth) {
+                (true, true) => &clears_msaa_depth,
+                (true, false) => &clears_msaa_color,
+                (false, true) => &clears_depth,
+                (false, false) => &clears_color,
+            };
             dev.cmd_begin_render_pass(
                 ss.cmd,
                 &vk::RenderPassBeginInfo::default()
@@ -6169,6 +8205,34 @@ impl HostGpu {
                     .clear_values(clears),
                 vk::SubpassContents::INLINE,
             );
+            // ABI 0.20 RECT CLEAR — the guest's vkCmdClearAttachments, replayed as itself. The load-op
+            // above is all-or-nothing, so a clear covering less than the render area cannot ride on it;
+            // zink emits exactly that shape for every clear inside an open render pass (`clear_in_rp`)
+            // and for `zink_clear_texture_dynamic`'s sub-box clear with loadOp=LOAD. The guest always
+            // sends the LOAD variant alongside a rect, so everything outside the rectangle survives.
+            //
+            // It runs HERE, before the draws, because that is where the guest recorded it: a segment is
+            // cut at the clear, so this submit's draws are the ones that come after it.
+            //
+            // The rect is clamped into the target by the same `clamp_scissor` the per-draw clip uses
+            // (a negative origin crops rather than grows). A rect that clamps to nothing is SKIPPED:
+            // clearing an empty region is a no-op, and Vulkan forbids a zero-extent `VkClearRect`
+            // outright (VUID-vkCmdClearAttachments-rect-02682).
+            if let Some(r) = draw.geometry.as_ref().and_then(|g| g.clear_rect) {
+                if let Some(rect) = clamp_scissor(r, width, height)
+                    .filter(|c| c.extent.width > 0 && c.extent.height > 0)
+                {
+                    let att = [vk::ClearAttachment::default()
+                        .aspect_mask(vk::ImageAspectFlags::COLOR)
+                        .color_attachment(0)
+                        .clear_value(color_clear)];
+                    let rects = [vk::ClearRect::default()
+                        .rect(rect)
+                        .base_array_layer(0)
+                        .layer_count(1)];
+                    dev.cmd_clear_attachments(ss.cmd, &att, &rects);
+                }
+            }
             dev.cmd_bind_pipeline(ss.cmd, vk::PipelineBindPoint::GRAPHICS, pipeline);
             // Phase-2c: bind EVERY descriptor set the layout declares, as one contiguous run from
             // first_set 0. Not just one: zink binds its push set (set 0, the MVP UBO) AND its sampler
@@ -6198,6 +8262,16 @@ impl HostGpu {
                     pc,
                 );
             }
+            // ABI 0.21 BLEND CONSTANTS — the guest's `glBlendColor` / `vkCmdSetBlendConstants`, set
+            // once for the whole segment (a segment is by construction one bound state; the guest ICD
+            // splits on a constants change like it does on any other). The pipeline declares
+            // BLEND_CONSTANTS dynamic unconditionally, so this must run before the first draw whether
+            // or not the blend equation names a CONSTANT_* factor.
+            //
+            // This is what closes the advertise-without-honour: `raster_flags` has carried the full
+            // equation — CONSTANT_COLOR included — since ABI 0.15, while the constants themselves rode
+            // nowhere, so every CONSTANT_* factor multiplied by the never-written (0,0,0,0).
+            dev.cmd_set_blend_constants(ss.cmd, &blend_constants_of(draw));
             // Full-frame scissor up front: it is what the bufferless path and any draw that forwards
             // no clip rect (`scissor[2] == 0`) render under, and the pipeline declares SCISSOR dynamic
             // so it must be set before the first draw either way.
@@ -6223,7 +8297,16 @@ impl HostGpu {
                 (_, Some(g)) if !g.draws.is_empty() => {
                     let indexed = match geom {
                         Some(gg) => {
-                            dev.cmd_bind_vertex_buffers(ss.cmd, 0, &[gg.vbo], &[0]);
+                            // ABI 0.23: bind each stream at the binding its `VertexInputBindingDescription`
+                            // declares — 0 per-vertex, 1 per-instance. Bound separately (not as one
+                            // contiguous range) because either may be absent: a classic mesh has only
+                            // binding 0, GSK's instanced draws only binding 1.
+                            if let Some((vbo, _)) = gg.vbo {
+                                dev.cmd_bind_vertex_buffers(ss.cmd, 0, &[vbo], &[0]);
+                            }
+                            if let Some((ibo, _)) = gg.inst {
+                                dev.cmd_bind_vertex_buffers(ss.cmd, 1, &[ibo], &[0]);
+                            }
                             if let Some((ibo, _)) = gg.ibo {
                                 let it = if g.index_u32 {
                                     vk::IndexType::UINT32
@@ -6237,17 +8320,25 @@ impl HostGpu {
                         None => false,
                     };
                     for d in g.draws {
+                        // ABI 0.22 per-draw DEPTH RANGE. Absent ⇒ `0.0..1.0`, which is both the GL/
+                        // Vulkan default and what every payload before 0.22 meant, so an old guest
+                        // renders bit-identically. It is deliberately independent of the `viewport[2]
+                        // == 0` sentinel: that sentinel says "no viewport rect, use the whole target",
+                        // a different fact from "no depth range", and a draw may forward either
+                        // without the other — hence the range rides its own marker bit
+                        // (`draw_flags::DEPTH_RANGE_SET`) and is applied on BOTH branches below.
+                        let (min_depth, max_depth) = d.depth_range.map_or((0.0, 1.0), |r| (r[0], r[1]));
                         let vp = if d.viewport[2] > 0.0 {
                             vk::Viewport {
                                 x: d.viewport[0],
                                 y: d.viewport[1],
                                 width: d.viewport[2],
                                 height: d.viewport[3],
-                                min_depth: 0.0,
-                                max_depth: 1.0,
+                                min_depth,
+                                max_depth,
                             }
                         } else {
-                            full_viewport
+                            vk::Viewport { min_depth, max_depth, ..full_viewport }
                         };
                         dev.cmd_set_viewport(ss.cmd, 0, &[vp]);
                         // ABI 0.17 per-draw clip rect. `w == 0` ⇒ no scissor: fall back to the full
@@ -6261,6 +8352,9 @@ impl HostGpu {
                         let sc = clamp_scissor(d.scissor, width, height).unwrap_or(full_scissor);
                         dev.cmd_set_scissor(ss.cmd, 0, &[sc]);
                         let inst = d.instance_count.max(1);
+                        // ABI 0.23 `firstInstance` — this used to be a hardcoded `0`, which is why an
+                        // instanced app's every instance fetched element 0 and why GSK's whole frame
+                        // collapsed onto one operation. `0` still means exactly what it did.
                         if indexed {
                             dev.cmd_draw_indexed(
                                 ss.cmd,
@@ -6268,10 +8362,10 @@ impl HostGpu {
                                 inst,
                                 d.first,
                                 d.vertex_offset,
-                                0,
+                                d.first_instance,
                             );
                         } else {
-                            dev.cmd_draw(ss.cmd, d.count, inst, d.first, 0);
+                            dev.cmd_draw(ss.cmd, d.count, inst, d.first, d.first_instance);
                         }
                     }
                 }
@@ -6282,29 +8376,6 @@ impl HostGpu {
                 }
             }
             dev.cmd_end_render_pass(ss.cmd);
-            // PASS RESIDENCY: only the segment that CLOSES the guest render pass reads the frame back
-            // out of the device. A mid-pass segment leaves it in the image (already in the pass's
-            // final TRANSFER_SRC_OPTIMAL, ready for the next segment's barrier) and skips a full-frame
-            // device→host copy — one of the four full-frame traversals every segment used to pay.
-            if write_back {
-                let region = vk::BufferImageCopy::default()
-                    .image_subresource(
-                        vk::ImageSubresourceLayers::default()
-                            .aspect_mask(vk::ImageAspectFlags::COLOR)
-                            .mip_level(0)
-                            .base_array_layer(0)
-                            .layer_count(1),
-                    )
-                    .image_extent(vk::Extent3D { width, height, depth: 1 });
-                dev.cmd_copy_image_to_buffer(
-                    ss.cmd,
-                    ss.image,
-                    vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
-                    dst,
-                    &[region],
-                );
-            }
-            dev.end_command_buffer(ss.cmd)?;
         }
         Ok(())
     }
@@ -6416,7 +8487,7 @@ impl HostGpu {
         // Never a LOAD segment either: this DMAs straight into guest RAM, so there is no host image
         // to seed — the device routes LOAD-op cmdlists to the one-copy present path instead.
         let (render_pass, pipeline, layout) =
-            self.pipeline_for(&mut throwaway, draw, FORMAT, None, false, false)?;
+            self.pipeline_for(&mut throwaway, draw, FORMAT, 1, None, false, false)?;
 
         // Import (cached) — do it first so a failure returns before we touch the render scratch.
         let dst = {
@@ -6437,12 +8508,12 @@ impl HostGpu {
         // Target 0: this path DMAs into guest RAM and always clears, so it never holds — nor claims —
         // a resident surface, and it keeps the pre-residency "any same-size scratch will do" sharing
         // (safe precisely because it re-seeds the image on every submit).
-        let sk = scratch_key(0, width, height, FORMAT);
+        let sk = scratch_key(0, width, height, FORMAT, 1);
         let tick = self.scratch_tick.fetch_add(1, Ordering::Relaxed);
         let mut cache = self.scratch_cache.lock().unwrap_or_else(|e| e.into_inner());
         if !cache.contains_key(&sk) {
             self.make_room_for_scratch(&mut cache, size);
-            let ss = self.build_sized_scratch(width, height, FORMAT)?;
+            let ss = self.build_sized_scratch(width, height, FORMAT, 1)?;
             cache.insert(sk, ss);
         }
         let ss = cache.get_mut(&sk).expect("just inserted above");
@@ -6497,7 +8568,13 @@ impl HostGpu {
     /// They depend on per-draw state that varies across the segments of one guest render pass, while
     /// everything above is per-target and must survive the whole pass; [`Self::ensure_framebuffer`]
     /// attaches them on demand.
-    fn build_sized_scratch(&self, width: u32, height: u32, format: vk::Format) -> R<SizedScratch> {
+    fn build_sized_scratch(
+        &self,
+        width: u32,
+        height: u32,
+        format: vk::Format,
+        samples: u32,
+    ) -> R<SizedScratch> {
         // The colour attachment is built in the GUEST's own 4-byte channel order (RGBA8 or BGRA8), so
         // the readback bytes drop into the guest scanout as-is. Rendering a BGRA8 target as RGBA8
         // would swap R and B on every pixel — Ubuntu orange (#e95420) came out blue (#2054e9).
@@ -6600,12 +8677,68 @@ impl HostGpu {
         let rb_ptr =
             unsafe { dev.map_memory(rb_mem, 0, size, vk::MemoryMapFlags::empty())? } as usize;
 
+        // ABI 0.25: the transient multisample attachment, built eagerly because `samples` is part of
+        // the scratch key — a surface is multisampled for its whole life or never is, so there is no
+        // lazy-attach case to handle (unlike depth, which flips per draw inside one pass).
+        // DEVICE_LOCAL and TRANSIENT-shaped usage: it is only ever a colour attachment, never mapped,
+        // copied or read back — the resolve into `image` is the sole consumer of its contents.
+        let (msaa_image, msaa_mem, msaa_view) = if samples > 1 {
+            let mimg = unsafe {
+                dev.create_image(
+                    &vk::ImageCreateInfo::default()
+                        .image_type(vk::ImageType::TYPE_2D)
+                        .format(format)
+                        .extent(vk::Extent3D { width, height, depth: 1 })
+                        .mip_levels(1)
+                        .array_layers(1)
+                        .samples(vk_sample_flags(samples))
+                        .tiling(vk::ImageTiling::OPTIMAL)
+                        .usage(vk::ImageUsageFlags::COLOR_ATTACHMENT)
+                        .initial_layout(vk::ImageLayout::UNDEFINED),
+                    None,
+                )?
+            };
+            sc.depth_image = mimg; // parked in the guard's generic slots so an early `?` frees it
+            let mreq = unsafe { dev.get_image_memory_requirements(mimg) };
+            let mmem = unsafe {
+                dev.allocate_memory(
+                    &vk::MemoryAllocateInfo::default()
+                        .allocation_size(mreq.size)
+                        .memory_type_index(
+                            self.find_mem(mreq.memory_type_bits, vk::MemoryPropertyFlags::DEVICE_LOCAL)?,
+                        ),
+                    None,
+                )?
+            };
+            sc.depth_mem = mmem;
+            unsafe { dev.bind_image_memory(mimg, mmem, 0)? };
+            let mview = unsafe {
+                dev.create_image_view(
+                    &vk::ImageViewCreateInfo::default()
+                        .image(mimg)
+                        .view_type(vk::ImageViewType::TYPE_2D)
+                        .format(format)
+                        .subresource_range(color_range()),
+                    None,
+                )?
+            };
+            sc.depth_view = mview;
+            (mimg, mmem, mview)
+        } else {
+            (vk::Image::null(), vk::DeviceMemory::null(), vk::ImageView::null())
+        };
+
         // Success — transfer ownership out of the RAII guard so Drop won't free these objects.
         sc.disarm();
         Ok(SizedScratch {
             image,
             img_mem,
             view,
+            format,
+            samples,
+            msaa_image,
+            msaa_mem,
+            msaa_view,
             // Both framebuffers (and the depth attachment) attach lazily — see `ensure_framebuffer`.
             framebuffer: vk::Framebuffer::null(),
             framebuffer_depth: vk::Framebuffer::null(),
@@ -6650,14 +8783,21 @@ impl HostGpu {
         height: u32,
     ) -> R<vk::Framebuffer> {
         let dev = &self.device;
+        // ABI 0.25: under MSAA the framebuffer's attachment ORDER must match the render pass's —
+        // [MSAA colour, resolve, (depth)] — so the MSAA view leads and `ss.view` (the real target)
+        // becomes the resolve entry. `ss.samples` is fixed for the surface's life, so the two can
+        // never disagree.
+        let msaa = ss.samples > 1;
         if !with_depth {
             if ss.framebuffer == vk::Framebuffer::null() {
-                let views = [ss.view];
+                let single = [ss.view];
+                let resolved = [ss.msaa_view, ss.view];
+                let views: &[vk::ImageView] = if msaa { &resolved } else { &single };
                 ss.framebuffer = unsafe {
                     dev.create_framebuffer(
                         &vk::FramebufferCreateInfo::default()
                             .render_pass(render_pass)
-                            .attachments(&views)
+                            .attachments(views)
                             .width(width)
                             .height(height)
                             .layers(1),
@@ -6679,7 +8819,8 @@ impl HostGpu {
                         .extent(vk::Extent3D { width, height, depth: 1 })
                         .mip_levels(1)
                         .array_layers(1)
-                        .samples(vk::SampleCountFlags::TYPE_1)
+                        // Must agree with the colour attachments — see build_render_pass.
+                        .samples(vk_sample_flags(ss.samples))
                         .tiling(vk::ImageTiling::OPTIMAL)
                         .usage(vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT)
                         .initial_layout(vk::ImageLayout::UNDEFINED),
@@ -6737,12 +8878,15 @@ impl HostGpu {
             }
         }
         if ss.framebuffer_depth == vk::Framebuffer::null() {
-            let views = [ss.view, ss.depth_view];
+            let single = [ss.view, ss.depth_view];
+            let resolved = [ss.msaa_view, ss.view, ss.depth_view];
+            let views: &[vk::ImageView] = if msaa { &resolved } else { &single };
+
             ss.framebuffer_depth = unsafe {
                 dev.create_framebuffer(
                     &vk::FramebufferCreateInfo::default()
                         .render_pass(render_pass)
-                        .attachments(&views)
+                        .attachments(views)
                         .width(width)
                         .height(height)
                         .layers(1),
@@ -6845,7 +8989,7 @@ impl HostGpu {
         // (`render_forwarded_present` rejects one here, and `pass_resident` reports false for it).
         let sig = desc_sig_of(draw);
         let (render_pass, pipeline, _layout) =
-            self.pipeline_for(&mut sc, draw, format, sig.as_ref(), false, false)?;
+            self.pipeline_for(&mut sc, draw, format, 1, sig.as_ref(), false, false)?;
 
         // ---- framebuffer (per-frame; binds this frame's view to the render pass) ----
         let views = [view];
@@ -6967,6 +9111,10 @@ impl HostGpu {
                 vk::SubpassContents::INLINE,
             );
             dev.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::GRAPHICS, pipeline);
+            // ABI 0.21: `build_pipeline` declares BLEND_CONSTANTS dynamic on EVERY pipeline, so this
+            // uncached path has to set them too or the state would be undefined at the draw. A
+            // bufferless draw carries no forwarded blend state, so this is `[0; 4]` in practice.
+            dev.cmd_set_blend_constants(cmd, &blend_constants_of(draw));
             // Dynamic viewport+scissor for this frame's size (Fix A: keeps the pipeline itself
             // resolution-independent so it is reused across differently-sized submits).
             dev.cmd_set_viewport(
@@ -7134,6 +9282,26 @@ impl Drop for HostGpu {
             if let Some(ctx) = self.upload_ctx.lock().unwrap_or_else(|e| e.into_inner()).take() {
                 ctx.destroy(&self.device);
             }
+            // Pooled descriptor sets + the suballocated UBO/SSBO arena. Report how much of the
+            // per-segment churn they actually absorbed — a high `fallback` means the arena is
+            // declining real work and the win is smaller than the design implies.
+            {
+                let mut p = self.desc_pools.lock().unwrap_or_else(|e| e.into_inner());
+                let mut a = self.buf_arena.lock().unwrap_or_else(|e| e.into_inner());
+                if p.served + p.fell_back + a.suballocs + a.fell_back > 0 {
+                    eprintln!(
+                        "desc arena: sets {} pooled / {} fallback ({} pool(s)); buffers {} suballocated / {} fallback ({} chunk(s))",
+                        p.served,
+                        p.fell_back,
+                        p.pools.len(),
+                        a.suballocs,
+                        a.fell_back,
+                        a.chunks.len()
+                    );
+                }
+                p.destroy(&self.device);
+                a.destroy(&self.device);
+            }
             self.device.destroy_device(None);
             self.instance.destroy_instance(None);
         }
@@ -7174,6 +9342,152 @@ fn cstr_from_arr(buf: &[c_char]) -> &CStr {
 mod tests {
     use super::*;
 
+    /// ABI 0.19 texture routing. This is the item-6 desktop-background bug in miniature, and it is
+    /// arithmetic, so it belongs off-hardware: a GPU test would only show "something rendered", never
+    /// that the wallpaper quad had been handed the icon atlas.
+    ///
+    /// The live shape: zink declares its combined samplers at (2, 128) and (2, 129) — `zink_binding()`
+    /// is `gl_shader_stage * 32 + index`, so FRAGMENT samplers start at 128 — but the guest, which
+    /// forwards every texture bound in every bound set, hands over THREE, because a set left bound by
+    /// an earlier draw is still resident. Its list is sorted by (set, binding), so the stale
+    /// low-binding texture sorts FIRST; under positional routing it took slot 0 and the wallpaper
+    /// landed on the icon's sampler, rendering a 48x48 icon magnified over 1920x1080. The skew is
+    /// whole-list, not off-by-one. Under identity routing the stale texture matches nothing and is
+    /// dropped, and every other texture lands where the guest bound it.
+    #[test]
+    fn textures_bind_by_identity_not_by_position() {
+        let slot = |set, binding| ReflectedRes {
+            set,
+            binding,
+            ty: vk::DescriptorType::COMBINED_IMAGE_SAMPLER,
+            count: 1,
+            stages: vk::ShaderStageFlags::FRAGMENT,
+        };
+        // Deliberately SPARSE: nothing is declared between binding 0 and 128, so anything that indexed
+        // by binding number (rather than by an exact match) would break here.
+        let slots = [slot(2, 128), slot(2, 129)];
+
+        // Texture 0 is bound at (2, 0) — a slot from an earlier draw's shader that this pipeline never
+        // declares, and the lowest binding, so it sorts first. 1 and 2 are the ones actually sampled.
+        let ids = [Some((2, 0)), Some((2, 128)), Some((2, 129))];
+        let c = claim_sampler_slots(&slots, ids.into_iter(), true);
+        assert_eq!(c.pick, vec![None, Some(0), Some(1)], "the unsampled texture is dropped, not shifted");
+        assert_eq!(c.claim, vec![Some(1), Some(2)], "every declared slot gets the texture bound there");
+        assert_eq!((c.collided, c.anonymous), (0, 0), "a texture this pipeline ignores is NOT an anomaly");
+
+        // The same input under the old positional rule: texture 0 steals slot 0 and texture 1 — the
+        // wallpaper — lands on the icon's sampler. Pinned so the regression is legible, not to bless it.
+        let c = claim_sampler_slots(&slots, ids.into_iter(), false);
+        assert_eq!(c.pick, vec![Some(0), Some(1), None], "positional: everything shifted by one");
+
+        // Order on the wire is irrelevant now — identity, not index, decides.
+        let c = claim_sampler_slots(&slots, [Some((2, 129)), Some((2, 128))].into_iter(), true);
+        assert_eq!(c.pick, vec![Some(1), Some(0)], "reversed wire order still routes correctly");
+
+        // Fewer forwarded than declared: slot 1 stays unclaimed so the caller pads it with 1x1 white
+        // (an unwritten descriptor would sample the previous draw's image out of recycled pool memory).
+        let c = claim_sampler_slots(&slots, [Some((2, 128))].into_iter(), true);
+        assert_eq!(c.claim, vec![Some(0), None], "an unclaimed declared slot is reported for padding");
+
+        // Two textures claiming one identity (malformed — the guest gathers each (set, binding) once):
+        // first writer wins, the loser is dropped rather than overwriting a good descriptor.
+        let c = claim_sampler_slots(&slots, [Some((2, 128)), Some((2, 128))].into_iter(), true);
+        assert_eq!(c.pick, vec![Some(0), None]);
+        assert_eq!(c.collided, 1, "a duplicate identity IS an anomaly worth reporting");
+
+        // An identity-carrying frame with one texture that has none: dropped and counted. There is no
+        // index left to fall back on once its neighbours have been routed by identity.
+        let c = claim_sampler_slots(&slots, [Some((2, 128)), None].into_iter(), true);
+        assert_eq!(c.pick, vec![Some(0), None]);
+        assert_eq!(c.anonymous, 1);
+
+        // No slots at all (an untextured pipeline): everything drops, nothing panics on the empty vec.
+        let c = claim_sampler_slots(&[], [Some((2, 128))].into_iter(), true);
+        assert_eq!(c.pick, vec![None]);
+        assert!(c.claim.is_empty());
+    }
+
+    /// ABI 0.20 swizzle: the wire word → `VkComponentMapping`, including the zero-is-identity rule that
+    /// is why the field needs no flag bit.
+    #[test]
+    fn swizzle_word_maps_to_a_component_mapping_and_zero_is_identity() {
+        use infinigpu_abi::wire::tex_swizzle as TS;
+        let m = map_tex_swizzle(0);
+        assert_eq!(
+            (m.r, m.g, m.b, m.a),
+            (
+                vk::ComponentSwizzle::IDENTITY,
+                vk::ComponentSwizzle::IDENTITY,
+                vk::ComponentSwizzle::IDENTITY,
+                vk::ComponentSwizzle::IDENTITY
+            ),
+            "an absent/zero swizzle word is the unswizzled view — the pre-0.20 behaviour"
+        );
+        let z = vk::ComponentMapping::default();
+        assert_eq!((m.r, m.g, m.b, m.a), (z.r, z.g, z.b, z.a), "it is the zero VkComponentMapping");
+        // GL_LUMINANCE emulated on an R8 image: rgb all read red, alpha reads a constant 1.
+        let m = map_tex_swizzle(TS::pack(TS::R, TS::R, TS::R, TS::ONE));
+        assert_eq!(
+            (m.r, m.g, m.b, m.a),
+            (
+                vk::ComponentSwizzle::R,
+                vk::ComponentSwizzle::R,
+                vk::ComponentSwizzle::R,
+                vk::ComponentSwizzle::ONE
+            )
+        );
+        // Channels are independent — a packing bug that leaked one byte into another would show here.
+        let m = map_tex_swizzle(TS::pack(TS::A, TS::B, TS::G, TS::ZERO));
+        assert_eq!(
+            (m.r, m.g, m.b, m.a),
+            (
+                vk::ComponentSwizzle::A,
+                vk::ComponentSwizzle::B,
+                vk::ComponentSwizzle::G,
+                vk::ComponentSwizzle::ZERO
+            )
+        );
+    }
+
+    /// **The resident-texture cache must not alias two views of the same pixels.** The cache entry owns
+    /// a `VkImageView`, and the swizzle is baked into that view — so a key made of content + dimensions
+    /// + sampler + format alone would make the SECOND of any such pair a cache HIT on the first and
+    /// silently sample the first one's channels. GL produces that pair routinely: zink emulates
+    /// `GL_ALPHA` / `GL_LUMINANCE` / `GL_LUMINANCE_ALPHA` as ONE `R8`/`RG8` image seen through three
+    /// different component mappings, and `zink_clamp_void_swizzle` gives an alpha-less view of an RGBA
+    /// image `A = ONE` while a plain view of the same bytes keeps the real alpha.
+    #[test]
+    fn tex_key_separates_two_swizzles_of_the_same_pixels() {
+        use infinigpu_abi::wire::tex_swizzle as TS;
+        let px = [1u8, 2, 3, 4];
+        let tex = |swz: u32| Texture {
+            width: 1,
+            height: 1,
+            rgba: &px,
+            format: vk::Format::R8G8B8A8_UNORM,
+            sampler: SamplerCfg::default(),
+            desc_id: None,
+            swizzle: map_tex_swizzle(swz),
+        };
+        let plain = tex_key(&tex(TS::IDENTITY));
+        // mutter's alpha-less RGB background image: same bytes, A forced to 1.
+        let void_alpha = tex_key(&tex(TS::pack(TS::R, TS::G, TS::B, TS::ONE)));
+        // GL_LUMINANCE and GL_ALPHA over the same single-channel bytes.
+        let luminance = tex_key(&tex(TS::pack(TS::R, TS::R, TS::R, TS::ONE)));
+        let alpha = tex_key(&tex(TS::pack(TS::ZERO, TS::ZERO, TS::ZERO, TS::R)));
+        assert_ne!(plain, void_alpha, "A=ONE must not reuse the unswizzled view");
+        assert_ne!(plain, luminance);
+        assert_ne!(luminance, alpha, "two emulated GL formats over one image are distinct textures");
+        assert_ne!(void_alpha, luminance);
+        // The explicit component-identity spelling is the same view as the zero word, so it MUST hit
+        // the same entry — otherwise every unswizzled texture would be cached twice.
+        assert_eq!(
+            plain,
+            tex_key(&tex(TS::pack(TS::R, TS::G, TS::B, TS::A))),
+            "identity spelled out is still identity — one cache entry, not two"
+        );
+    }
+
     /// ABI 0.17 per-draw scissor: the wire rect → `VkRect2D` clamp. Pure arithmetic, so it is pinned
     /// off-hardware — a clip rect that is wrong by a pixel is invisible in a test that only checks
     /// "something rendered", and a negative offset is a Vulkan validation error, not a soft failure.
@@ -7207,6 +9521,7 @@ mod tests {
     /// memfd-backed guest scanout) and prove the pixels are byte-identical to the CPU-copy path.
     /// Validates the whole `VK_EXT_external_memory_host` import + `cmd_copy_image_to_buffer` →
     /// guest-RAM writeback mechanic on real silicon, without needing a full guest/QEMU stack.
+
     #[test]
     #[ignore = "needs a Vulkan GPU"]
     fn render_forwarded_zerocopy_matches_builtin() {
@@ -7257,6 +9572,95 @@ mod tests {
             "zerocopy pixels must be identical to the copy path"
         );
         unsafe { dealloc(raw, layout) };
+    }
+
+    /// ABI 0.25 MULTISAMPLE — **the detector for a decoded-but-never-honoured field.**
+    ///
+    /// This test exists because of a specific, expensive failure. `MaxSamples = 4` was advertised to
+    /// clear Mesa's `ver_3_0` gate (`main/version.c:272`) while the host still hardcoded
+    /// `VK_SAMPLE_COUNT_1_BIT`, on the prediction that an unhonoured sample count would degrade to
+    /// "correct pixels, no antialiasing". That prediction was wrong in a way worth naming: advertising
+    /// a capability does not leave the client on the same code path. zink began REQUESTING
+    /// multisampled attachments and issuing render-to-MSAA + resolve, the paths diverged, and the live
+    /// GNOME desktop composited BLACK (whole-frame mean 16.8, 199 distinct colours).
+    ///
+    /// The reason an equality test could never have caught that is the point of the pattern here: a
+    /// field that is decoded and then ignored produces output IDENTICAL to the field being absent, so
+    /// every "matches the reference" assertion passes. Only asserting that present-vs-absent produce
+    /// **DIFFERENT** pixels can distinguish honouring a field from parsing it.
+    ///
+    /// So: render the same geometry twice into the same-size target, once at 1 sample and once at 4,
+    /// and require the results to differ — specifically along the triangle's edges, where 4x coverage
+    /// creates partial-coverage texels that a hard edge cannot produce. Interior and background pixels
+    /// must still agree, which is what makes this an antialiasing assertion rather than a
+    /// "something changed" assertion.
+    #[test]
+    #[ignore = "needs a real GPU"]
+    fn forwarded_msaa_resolves_and_differs_from_single_sample_on_gpu() {
+        std::env::set_var("INFINIGPU_SCRATCH_CACHE", "1");
+        let gpu = match HostGpu::open() {
+            Ok(g) => g,
+            Err(e) => {
+                eprintln!("skipping: no GPU ({e})");
+                return;
+            }
+        };
+        let (w, h) = (256u32, 256u32);
+        let draw = ForwardedDraw::builtin_triangle();
+        let bg = [0.0f32, 0.0, 0.0, 1.0];
+
+        // Distinct target addresses so the two runs cannot share a scratch for any reason other than
+        // the sample count (which is itself part of the scratch key).
+        let mut one = Vec::new();
+        gpu.render_forwarded_present(w, h, bg, PassLoad::Clear, 0, 1, 0xE100, true, &draw, |px| {
+            one.extend_from_slice(px);
+            true
+        })
+        .expect("1x forwarded render");
+
+        let mut four = Vec::new();
+        gpu.render_forwarded_present(w, h, bg, PassLoad::Clear, 0, 4, 0xE200, true, &draw, |px| {
+            four.extend_from_slice(px);
+            true
+        })
+        .expect("4x forwarded render");
+
+        assert_eq!(one.len(), four.len(), "MSAA must not change the readback size");
+        assert_eq!(one.len(), (w * h * 4) as usize, "resolved output is single-sample sized");
+
+        // THE ASSERTION. If `raster_samples` were decoded and dropped, these would be byte-identical.
+        assert_ne!(
+            one, four,
+            "4x produced pixel-identical output to 1x — the sample count is being decoded but not \
+             honoured (this is exactly the failure mode that turned the desktop black)"
+        );
+
+        // …and the difference must be ANTIALIASING, not corruption. Count pixels that are neither the
+        // clear colour nor fully-saturated triangle interior: at 1x a hard edge yields almost none, at
+        // 4x every boundary texel is a coverage blend.
+        let partial = |buf: &[u8]| -> usize {
+            buf.chunks_exact(4)
+                .filter(|p| {
+                    let lit = p[0] as u32 + p[1] as u32 + p[2] as u32;
+                    // strictly between "background" and "clearly inside the triangle"
+                    lit > 12 && lit < 700
+                })
+                .count()
+        };
+        let (p1, p4) = (partial(&one), partial(&four));
+        assert!(
+            p4 > p1,
+            "4x must add partial-coverage edge pixels a hard edge cannot produce (1x={p1}, 4x={p4})"
+        );
+
+        // The BACKGROUND must be untouched by multisampling — a resolve that read an unwritten image
+        // (the actual black-desktop mechanism) would show up here as the corner going dark or garbage.
+        for corner in [0usize, (w - 1) as usize] {
+            let a = &one[corner * 4..corner * 4 + 4];
+            let b = &four[corner * 4..corner * 4 + 4];
+            assert_eq!(a, b, "background pixel {corner} differs between 1x and 4x");
+        }
+        eprintln!("MSAA edge pixels: 1x={p1} 4x={p4} (+{} from coverage)", p4 - p1);
     }
 
     // GPU-touching; #[ignore]'d so `cargo test` stays green on hosts without a Vulkan device.
@@ -7640,8 +10044,8 @@ mod tests {
         );
         use infinigpu_abi::wire::vk_vformat as V;
         let attrs = [
-            VertexAttr { location: 0, format: V::R32G32_SFLOAT, offset: 0 },
-            VertexAttr { location: 1, format: V::R32G32_SFLOAT, offset: 8 },
+            VertexAttr { location: 0, format: V::R32G32_SFLOAT, offset: 0, per_instance: false },
+            VertexAttr { location: 1, format: V::R32G32_SFLOAT, offset: 8, per_instance: false },
         ];
         let quad: [[f32; 4]; 4] = [
             [-1.0, -1.0, 0.0, 0.0],
@@ -7657,7 +10061,7 @@ mod tests {
             255, 0, /* row0: (255,0)   */ 0, 255, /* (0,255)   */
             255, 255, /* row1: (255,255) */ 0, 0, /* (0,0)     */
         ];
-        let draws = [DrawCmd { count: 6, instance_count: 1, first: 0, vertex_offset: 0, viewport: [0.0; 4], scissor: [0; 4] }];
+        let draws = [DrawCmd { count: 6, instance_count: 1, first: 0, vertex_offset: 0, viewport: [0.0; 4], scissor: [0; 4], depth_range: None, first_instance: 0 }];
         let draw = ForwardedDraw {
             vertex_spirv: &vs,
             vertex_entry: c"main",
@@ -7680,12 +10084,18 @@ mod tests {
                     rgba: &tex_px,
                     format: vk::Format::R8G8_UNORM,
                     sampler: SamplerCfg { linear: false, repeat: false, ..Default::default() },
+                    desc_id: None,
+                    swizzle: vk::ComponentMapping::default(),
                 }],
                 tex_binding: 0,
                 uniforms: vec![],
                 storage: None,
                 raster_flags: 0,
                 color_write_mask: 0xf,
+                clear_rect: None,
+                blend_constants: [0.0; 4],
+                instance_data: &[],
+                instance_stride: 0,
             }),
         };
         let (w, h) = (128u32, 128u32);
@@ -7925,8 +10335,8 @@ fn main(@location(0) c: vec3<f32>) -> @location(0) vec4<f32> {
     fn mesh_attrs() -> [VertexAttr; 2] {
         use infinigpu_abi::wire::vk_vformat as V;
         [
-            VertexAttr { location: 0, format: V::R32G32_SFLOAT, offset: 0 },
-            VertexAttr { location: 1, format: V::R32G32B32_SFLOAT, offset: 8 },
+            VertexAttr { location: 0, format: V::R32G32_SFLOAT, offset: 0, per_instance: false },
+            VertexAttr { location: 1, format: V::R32G32B32_SFLOAT, offset: 8, per_instance: false },
         ]
     }
 
@@ -7957,7 +10367,7 @@ fn main(@location(0) c: vec3<f32>) -> @location(0) vec4<f32> {
             [0.0, -0.6, 0.0, 0.0, 1.0],  // top-center   = blue
         ]);
         let attrs = mesh_attrs();
-        let draws = [DrawCmd { count: 3, instance_count: 1, first: 0, vertex_offset: 0, viewport: [0.0; 4], scissor: [0; 4] }];
+        let draws = [DrawCmd { count: 3, instance_count: 1, first: 0, vertex_offset: 0, viewport: [0.0; 4], scissor: [0; 4], depth_range: None, first_instance: 0 }];
         let draw = ForwardedDraw {
             vertex_spirv: &vs,
             vertex_entry: c"main",
@@ -7980,6 +10390,10 @@ fn main(@location(0) c: vec3<f32>) -> @location(0) vec4<f32> {
                 storage: None,
                 raster_flags: 0,
                 color_write_mask: 0xf,
+                clear_rect: None,
+                blend_constants: [0.0; 4],
+                instance_data: &[],
+                instance_stride: 0,
             }),
         };
         let (w, h) = (256u32, 256u32);
@@ -8074,9 +10488,9 @@ fn main(@location(0) c: vec3<f32>) -> @location(0) vec4<f32> {
         let hw = w as f32 / 2.0;
         let draws = [
             // Left half: red quad (vertices 0..3).
-            DrawCmd { count: 6, instance_count: 1, first: 0, vertex_offset: 0, viewport: [0.0, 0.0, hw, h as f32], scissor: [0; 4] },
+            DrawCmd { count: 6, instance_count: 1, first: 0, vertex_offset: 0, viewport: [0.0, 0.0, hw, h as f32], scissor: [0; 4], depth_range: None, first_instance: 0 },
             // Right half: green quad (same 6 indices + vertex_offset 4 → vertices 4..7).
-            DrawCmd { count: 6, instance_count: 1, first: 0, vertex_offset: 4, viewport: [hw, 0.0, hw, h as f32], scissor: [0; 4] },
+            DrawCmd { count: 6, instance_count: 1, first: 0, vertex_offset: 4, viewport: [hw, 0.0, hw, h as f32], scissor: [0; 4], depth_range: None, first_instance: 0 },
         ];
         let draw = ForwardedDraw {
             vertex_spirv: &vs,
@@ -8100,6 +10514,10 @@ fn main(@location(0) c: vec3<f32>) -> @location(0) vec4<f32> {
                 storage: None,
                 raster_flags: 0,
                 color_write_mask: 0xf,
+                clear_rect: None,
+                blend_constants: [0.0; 4],
+                instance_data: &[],
+                instance_stride: 0,
             }),
         };
         let bg = [0.0, 0.0, 0.0, 1.0];
@@ -8145,8 +10563,8 @@ fn main(@location(0) c: vec3<f32>) -> @location(0) vec4<f32> {
         // stride = 6 f32 = 24 B: pos(vec3)@0, color(vec3)@12.
         use infinigpu_abi::wire::vk_vformat as V;
         let attrs = [
-            VertexAttr { location: 0, format: V::R32G32B32_SFLOAT, offset: 0 },
-            VertexAttr { location: 1, format: V::R32G32B32_SFLOAT, offset: 12 },
+            VertexAttr { location: 0, format: V::R32G32B32_SFLOAT, offset: 0, per_instance: false },
+            VertexAttr { location: 1, format: V::R32G32B32_SFLOAT, offset: 12, per_instance: false },
         ];
         // Same centered triangle twice, differing only in z and colour. Near = red (z=0.3),
         // far = green (z=0.7). One shared vertex buffer; two draws select their half via vertex_offset.
@@ -8163,8 +10581,8 @@ fn main(@location(0) c: vec3<f32>) -> @location(0) vec4<f32> {
         let verts: Vec<u8> = vv.iter().flat_map(|v| v.iter().flat_map(|f| f.to_le_bytes())).collect();
         // Draw NEAR (red) first, then FAR (green) — so painter's order (no depth) yields green.
         let draws = [
-            DrawCmd { count: 3, instance_count: 1, first: 0, vertex_offset: 0, viewport: [0.0; 4], scissor: [0; 4] },
-            DrawCmd { count: 3, instance_count: 1, first: 3, vertex_offset: 0, viewport: [0.0; 4], scissor: [0; 4] },
+            DrawCmd { count: 3, instance_count: 1, first: 0, vertex_offset: 0, viewport: [0.0; 4], scissor: [0; 4], depth_range: None, first_instance: 0 },
+            DrawCmd { count: 3, instance_count: 1, first: 3, vertex_offset: 0, viewport: [0.0; 4], scissor: [0; 4], depth_range: None, first_instance: 0 },
         ];
         let (w, h) = (128u32, 128u32);
         let bg = [0.0, 0.0, 0.0, 1.0];
@@ -8192,6 +10610,10 @@ fn main(@location(0) c: vec3<f32>) -> @location(0) vec4<f32> {
                     storage: None,
                     raster_flags: 0,
                     color_write_mask: 0xf,
+                    clear_rect: None,
+                    blend_constants: [0.0; 4],
+                    instance_data: &[],
+                    instance_stride: 0,
                 }),
             };
             gpu.render_forwarded(w, h, bg, &draw).expect("depth render").pixel(w / 2, h / 2)
@@ -8208,6 +10630,9 @@ fn main(@location(0) c: vec3<f32>) -> @location(0) vec4<f32> {
             test: true,
             write: true,
             compare: infinigpu_abi::wire::depth_compare::LESS,
+            // Within ONE submit, depth never needs loading — the pass clears it and both draws are
+            // inside that pass. `load` is the cross-pass case (ABI 0.21), covered by its own test.
+            load: false,
         }));
         assert!(
             with_depth[0] > 150 && with_depth[0] > with_depth[1] + 60,
@@ -8250,7 +10675,7 @@ fn main(@location(0) c: vec3<f32>) -> @location(0) vec4<f32> {
             [0.0, -0.25, 1.0, 1.0, 1.0],
         ]);
         let attrs = mesh_attrs();
-        let draws = [DrawCmd { count: 3, instance_count: 1, first: 0, vertex_offset: 0, viewport: [0.0; 4], scissor: [0; 4] }];
+        let draws = [DrawCmd { count: 3, instance_count: 1, first: 0, vertex_offset: 0, viewport: [0.0; 4], scissor: [0; 4], depth_range: None, first_instance: 0 }];
         // Column-major mat4: columns are contiguous. Translation puts (tx,ty,tz) in the 4th column.
         let mat = |tx: f32, ty: f32| -> [u8; 64] {
             let m: [f32; 16] = [
@@ -8308,6 +10733,10 @@ fn main(@location(0) c: vec3<f32>) -> @location(0) vec4<f32> {
                     storage: None,
                     raster_flags: 0,
                     color_write_mask: 0xf,
+                    clear_rect: None,
+                    blend_constants: [0.0; 4],
+                    instance_data: &[],
+                    instance_stride: 0,
                 }),
             };
             gpu.render_forwarded(w, h, bg, &draw).expect("transform render")
@@ -8370,8 +10799,8 @@ fn main(@location(0) c: vec3<f32>) -> @location(0) vec4<f32> {
         // Fullscreen quad: pos(vec2)@0 + uv(vec2)@8, stride 16.
         use infinigpu_abi::wire::vk_vformat as V;
         let attrs = [
-            VertexAttr { location: 0, format: V::R32G32_SFLOAT, offset: 0 },
-            VertexAttr { location: 1, format: V::R32G32_SFLOAT, offset: 8 },
+            VertexAttr { location: 0, format: V::R32G32_SFLOAT, offset: 0, per_instance: false },
+            VertexAttr { location: 1, format: V::R32G32_SFLOAT, offset: 8, per_instance: false },
         ];
         let quad: [[f32; 4]; 4] = [
             [-1.0, -1.0, 0.0, 0.0],
@@ -8387,7 +10816,7 @@ fn main(@location(0) c: vec3<f32>) -> @location(0) vec4<f32> {
             255, 0, 0, 255, 0, 255, 0, 255, // row 0: red, green
             0, 0, 255, 255, 255, 255, 255, 255, // row 1: blue, white
         ];
-        let draws = [DrawCmd { count: 6, instance_count: 1, first: 0, vertex_offset: 0, viewport: [0.0; 4], scissor: [0; 4] }];
+        let draws = [DrawCmd { count: 6, instance_count: 1, first: 0, vertex_offset: 0, viewport: [0.0; 4], scissor: [0; 4], depth_range: None, first_instance: 0 }];
         let draw = ForwardedDraw {
             vertex_spirv: &vs,
             vertex_entry: c"main",
@@ -8410,12 +10839,18 @@ fn main(@location(0) c: vec3<f32>) -> @location(0) vec4<f32> {
                     rgba: &tex_px,
                     format: vk::Format::R8G8B8A8_UNORM,
                     sampler: SamplerCfg { linear: false, repeat: false, ..Default::default() },
+                    desc_id: None,
+                    swizzle: vk::ComponentMapping::default(),
                 }],
                 tex_binding: 0,
                 uniforms: vec![],
                 storage: None,
                 raster_flags: 0,
                 color_write_mask: 0xf,
+                clear_rect: None,
+                blend_constants: [0.0; 4],
+                instance_data: &[],
+                instance_stride: 0,
             }),
         };
         let (w, h) = (128u32, 128u32);
@@ -8441,6 +10876,1136 @@ fn main(@location(0) c: vec3<f32>) -> @location(0) vec4<f32> {
         eprintln!("forwarded_texture_samples_onto_a_quad: OK (r={red} g={green} b={blue} w={white})");
     }
 
+    /// **ABI 0.20 GAP 1 — the component swizzle reaches the sampler.** The same 1×1 texel is sampled
+    /// through three different `VkImageViewCreateInfo::components` mappings and must come out as three
+    /// different colours. That is the whole claim: the guest's view swizzle survives the wire and is
+    /// applied to the host's sampled image view.
+    ///
+    /// The texel is deliberately asymmetric (R=200, G=40, B=10, A=17) so every permutation is
+    /// distinguishable, and the cases are the ones GL actually produces:
+    ///   * identity — the unswizzled control, and the pre-0.20 output for ALL THREE cases;
+    ///   * `(R,G,B,ONE)` — `zink_clamp_void_swizzle` on an alpha-less texture (mutter's RGB background
+    ///     image): the junk alpha 17/255 must become an opaque 1.0;
+    ///   * `(R,R,R,ONE)` — `GL_LUMINANCE` emulated on a single-channel image: the red value must
+    ///     appear in green and blue too.
+    /// It also pins the cache trap: all three sample the SAME pixel bytes at the same dimensions and
+    /// sampler, so a `tex_key` that ignored the swizzle would make the 2nd and 3rd cache-hit the 1st
+    /// and reproduce the identity colour — which is exactly what this asserts they do not do.
+    #[test]
+    #[ignore = "needs a Vulkan GPU"]
+    fn forwarded_texture_swizzle_changes_sampled_channels_on_gpu() {
+        use infinigpu_abi::wire::tex_swizzle as TS;
+        let gpu = match HostGpu::open() {
+            Ok(g) => g,
+            Err(e) => {
+                eprintln!("skipping: no GPU ({e})");
+                return;
+            }
+        };
+        let vs = compile_wgsl(
+            "struct VOut { @builtin(position) pos: vec4<f32>, @location(0) uv: vec2<f32> };\n\
+             @vertex fn main(@location(0) p: vec2<f32>, @location(1) uv: vec2<f32>) -> VOut {\n\
+               return VOut(vec4<f32>(p, 0.0, 1.0), uv);\n}",
+            naga::ShaderStage::Vertex,
+        );
+        // Writes the sampled RGB straight out, and the sampled ALPHA into... the output alpha, which the
+        // readback keeps — so an `A = ONE` swizzle is observable without any blending in the way.
+        let fs = compile_wgsl(
+            "@group(0) @binding(0) var tex: texture_2d<f32>;\n\
+             @group(0) @binding(1) var samp: sampler;\n\
+             @fragment fn main(@location(0) uv: vec2<f32>) -> @location(0) vec4<f32> {\n\
+               return textureSample(tex, samp, uv);\n}",
+            naga::ShaderStage::Fragment,
+        );
+        use infinigpu_abi::wire::vk_vformat as V;
+        let attrs = [
+            VertexAttr { location: 0, format: V::R32G32_SFLOAT, offset: 0, per_instance: false },
+            VertexAttr { location: 1, format: V::R32G32_SFLOAT, offset: 8, per_instance: false },
+        ];
+        let quad: [[f32; 4]; 4] = [
+            [-1.0, -1.0, 0.0, 0.0],
+            [1.0, -1.0, 1.0, 0.0],
+            [1.0, 1.0, 1.0, 1.0],
+            [-1.0, 1.0, 0.0, 1.0],
+        ];
+        let verts: Vec<u8> = quad.iter().flat_map(|v| v.iter().flat_map(|f| f.to_le_bytes())).collect();
+        let indices: [u16; 6] = [0, 1, 2, 0, 2, 3];
+        let index_data: Vec<u8> = indices.iter().flat_map(|i| i.to_le_bytes()).collect();
+        // One asymmetric texel, so any channel mix-up is legible.
+        let tex_px: [u8; 4] = [200, 40, 10, 17];
+        let draws = [DrawCmd { count: 6, instance_count: 1, first: 0, vertex_offset: 0, viewport: [0.0; 4], scissor: [0; 4], depth_range: None, first_instance: 0 }];
+
+        let sample_with = |swz: u32| -> [u8; 4] {
+            let tex = [Texture {
+                width: 1,
+                height: 1,
+                rgba: &tex_px,
+                format: vk::Format::R8G8B8A8_UNORM,
+                sampler: SamplerCfg { linear: false, repeat: false, ..Default::default() },
+                desc_id: None,
+                swizzle: map_tex_swizzle(swz),
+            }];
+            let draw = ForwardedDraw {
+                vertex_spirv: &vs,
+                vertex_entry: c"main",
+                fragment_spirv: &fs,
+                fragment_entry: c"main",
+                vertex_count: 0,
+                topology: 0,
+                geometry: Some(Geometry {
+                    vertex_data: &verts,
+                    vertex_stride: 16,
+                    attrs: &attrs,
+                    index_data: &index_data,
+                    index_u32: false,
+                    draws: &draws,
+                    depth: None,
+                    push_constants: &[],
+                    textures: &tex,
+                    tex_binding: 0,
+                    uniforms: vec![],
+                    storage: None,
+                    raster_flags: 0,
+                    color_write_mask: 0xf,
+                    clear_rect: None,
+                    blend_constants: [0.0; 4],
+                    instance_data: &[],
+                    instance_stride: 0,
+                }),
+            };
+            let f = gpu.render_forwarded(64, 64, [0.0, 0.0, 0.0, 1.0], &draw).expect("swizzled render");
+            let c = &f.rgba[(32 * 64 + 32) * 4..(32 * 64 + 32) * 4 + 4]; // centre texel
+            [c[0], c[1], c[2], c[3]]
+        };
+
+        let near = |a: u8, b: u8| (a as i32 - b as i32).abs() <= 3;
+        let ident = sample_with(TS::IDENTITY);
+        assert!(
+            near(ident[0], 200) && near(ident[1], 40) && near(ident[2], 10),
+            "identity must sample the texel verbatim, got {ident:?}"
+        );
+
+        // zink_clamp_void_swizzle: alpha forced to 1 for an alpha-less texture.
+        let void_a = sample_with(TS::pack(TS::R, TS::G, TS::B, TS::ONE));
+        assert!(
+            near(void_a[0], 200) && near(void_a[1], 40) && near(void_a[2], 10),
+            "A=ONE must leave RGB alone, got {void_a:?}"
+        );
+        assert!(
+            near(void_a[3], 255),
+            "A=ONE must sample opaque, got alpha {} (identity gave {}) — the swizzle was DROPPED",
+            void_a[3], ident[3]
+        );
+
+        // GL_LUMINANCE emulated as one channel broadcast to RGB.
+        let lum = sample_with(TS::pack(TS::R, TS::R, TS::R, TS::ONE));
+        assert!(
+            near(lum[0], 200) && near(lum[1], 200) && near(lum[2], 200),
+            "(R,R,R,ONE) must broadcast red into green+blue, got {lum:?} (identity was {ident:?}) — \
+             either the swizzle was dropped or the resident-texture cache aliased it onto an earlier view"
+        );
+        eprintln!(
+            "forwarded_texture_swizzle_changes_sampled_channels_on_gpu: OK \
+             (identity={ident:?} voidA={void_a:?} luminance={lum:?})"
+        );
+    }
+
+    /// **ABI 0.20 GAP 2 — a SCISSORED clear clears its rect and nothing else.** The load-op is
+    /// all-or-nothing, so this is the shape the guest ICD used to either over-clear (wiping the whole
+    /// target) or drop outright once any draw had been recorded.
+    ///
+    /// Set up exactly as the guest produces it: a **LOAD** segment (the target already holds content —
+    /// here a preload of solid BLUE), a rect clear over the left half to the frame's background (RED),
+    /// then the segment's draws — a small GREEN box in the centre, kept away from the probes so the
+    /// draw can't be mistaken for the clear. Correct output:
+    ///   * left half  → RED   (the rect was cleared)
+    ///   * right half → BLUE  (the preload survived — the clear did NOT spill)
+    ///   * centre     → GREEN (the draws still ran, after the clear)
+    /// Dropping the clear leaves the left half blue; over-clearing (folding the rect into the load-op)
+    /// turns the right half red. Both are distinguished here.
+    #[test]
+    #[ignore = "needs a Vulkan GPU"]
+    fn forwarded_rect_clear_clears_only_its_rect_on_gpu() {
+        let gpu = match HostGpu::open() {
+            Ok(g) => g,
+            Err(e) => {
+                eprintln!("skipping: no GPU ({e})");
+                return;
+            }
+        };
+        let vs = compile_wgsl(
+            "@vertex fn main(@location(0) p: vec2<f32>) -> @builtin(position) vec4<f32> {\n\
+               return vec4<f32>(p, 0.0, 1.0);\n}",
+            naga::ShaderStage::Vertex,
+        );
+        let fs = compile_wgsl(
+            "@fragment fn main() -> @location(0) vec4<f32> { return vec4<f32>(0.0, 1.0, 0.0, 1.0); }",
+            naga::ShaderStage::Fragment,
+        );
+        use infinigpu_abi::wire::vk_vformat as V;
+        let attrs = [VertexAttr { location: 0, format: V::R32G32_SFLOAT, offset: 0, per_instance: false }];
+        // A small centred box, so the corners stay untouched by the draw.
+        let quad: [[f32; 2]; 4] = [[-0.2, -0.2], [0.2, -0.2], [0.2, 0.2], [-0.2, 0.2]];
+        let verts: Vec<u8> = quad.iter().flat_map(|v| v.iter().flat_map(|f| f.to_le_bytes())).collect();
+        let indices: [u16; 6] = [0, 1, 2, 0, 2, 3];
+        let index_data: Vec<u8> = indices.iter().flat_map(|i| i.to_le_bytes()).collect();
+        let draws = [DrawCmd { count: 6, instance_count: 1, first: 0, vertex_offset: 0, viewport: [0.0; 4], scissor: [0; 4], depth_range: None, first_instance: 0 }];
+        let (w, h) = (64u32, 64u32);
+        // What the target already holds when the segment starts: solid opaque blue.
+        let preload: Vec<u8> = (0..(w * h) as usize).flat_map(|_| [0u8, 0, 255, 255]).collect();
+
+        // Each render targets a DISTINCT guest address so the residency cache can't hand one run the
+        // other's surface — these two frames differ only by the clear rect, which is the whole point.
+        let render = |clear_rect: Option<[i32; 4]>, target: u64| -> Vec<u8> {
+            let draw = ForwardedDraw {
+                vertex_spirv: &vs,
+                vertex_entry: c"main",
+                fragment_spirv: &fs,
+                fragment_entry: c"main",
+                vertex_count: 0,
+                topology: 0,
+                geometry: Some(Geometry {
+                    vertex_data: &verts,
+                    vertex_stride: 8,
+                    attrs: &attrs,
+                    index_data: &index_data,
+                    index_u32: false,
+                    draws: &draws,
+                    depth: None,
+                    push_constants: &[],
+                    textures: &[],
+                    tex_binding: 0,
+                    uniforms: vec![],
+                    storage: None,
+                    raster_flags: 0,
+                    color_write_mask: 0xf,
+                    clear_rect,
+                    blend_constants: [0.0; 4],
+                    instance_data: &[],
+                    instance_stride: 0,
+                }),
+            };
+            let mut out = Vec::new();
+            gpu.render_forwarded_present(
+                w, h, /*bg (the clear colour)*/ [1.0, 0.0, 0.0, 1.0],
+                PassLoad::Preload(&preload),
+                /*color_tag*/ 0, /*samples*/ 1, target, /*write_back*/ true, &draw,
+                |px| { out.extend_from_slice(px); true },
+            )
+            .expect("rect-clear render");
+            out
+        };
+        let px = |f: &[u8], x: u32, y: u32| {
+            let o = ((y * w + x) * 4) as usize;
+            (f[o], f[o + 1], f[o + 2])
+        };
+
+        // Control: LOAD with no rect clear ⇒ the preload survives everywhere the box doesn't cover.
+        let plain = render(None, 0x1000);
+        assert_eq!(px(&plain, 8, 32), (0, 0, 255), "control: LOAD preserves the preload on the left");
+        assert_eq!(px(&plain, 56, 32), (0, 0, 255), "control: …and on the right");
+        assert_eq!(px(&plain, 32, 32), (0, 255, 0), "control: the draws still run");
+
+        // Rect clear over the LEFT half (x 0..32), to the background red.
+        let clipped = render(Some([0, 0, (w / 2) as i32, h as i32]), 0x2000);
+        assert_eq!(px(&clipped, 8, 32), (255, 0, 0), "inside the rect must be CLEARED — clear dropped?");
+        assert_eq!(px(&clipped, 8, 4), (255, 0, 0), "…including the corner (the rect is full-height)");
+        // The centred draw box spans px ~26..38, so probe just outside it on both sides of the
+        // rect's x=32 edge — otherwise "green" would be mistaken for a clear/preload result.
+        assert_eq!(px(&clipped, 20, 32), (255, 0, 0), "…across the whole rect, not just its origin");
+        assert_eq!(px(&clipped, 45, 32), (0, 0, 255), "outside the rect must SURVIVE — over-cleared?");
+        assert_eq!(px(&clipped, 56, 32), (0, 0, 255), "…all the way to the far edge");
+        assert_eq!(px(&clipped, 32, 32), (0, 255, 0), "the draws run AFTER the clear, not before it");
+        eprintln!(
+            "forwarded_rect_clear_clears_only_its_rect_on_gpu: OK \
+             (left cleared to bg, right preserved from the preload, draws on top)"
+        );
+    }
+
+    /// **ABI 0.21 GAP 1 — blend CONSTANTS reach the GPU.** Reproduces Cogl's `blend-strings` shape
+    /// exactly: blending on with `srcColor = VK_BLEND_FACTOR_CONSTANT_COLOR`, `dstColor = ZERO`, i.e.
+    /// `out.rgb = src.rgb * constant.rgb`. A white quad over a black clear therefore renders the
+    /// CONSTANT COLOUR itself, so the constants are the only thing the output can be measuring.
+    ///
+    /// The equation has ridden the wire since ABI 0.15 (`raster_flags` stores the `VkBlendFactor`
+    /// values verbatim, `CONSTANT_COLOR` included) while `vkCmdSetBlendConstants` was an empty stub in
+    /// the guest ICD and the constants appeared on no wire at all — so the host blended against a
+    /// never-written `(0,0,0,0)` and every `CONSTANT_*` factor collapsed to black. The control below
+    /// renders that exact bug (`#000000`), which is what makes the passing case meaningful rather
+    /// than a tautology.
+    ///
+    /// It also pins the pipeline-cache decision: both renders use identical shaders, geometry and
+    /// `raster_flags`, so they hit the SAME `PipelineKey`. Different pixels can only come from
+    /// `vkCmdSetBlendConstants` being real dynamic state — had the constants been baked into
+    /// `pColorBlendState`, the second render would have reused the first's pipeline and its colour.
+    #[test]
+    #[ignore = "needs a Vulkan GPU"]
+    fn forwarded_blend_constants_are_honoured_on_gpu() {
+        use infinigpu_abi::wire::raster_flags as RF;
+        let gpu = match HostGpu::open() {
+            Ok(g) => g,
+            Err(e) => {
+                eprintln!("skipping: no GPU ({e})");
+                return;
+            }
+        };
+        let vs = compile_wgsl(MESH_VS, naga::ShaderStage::Vertex);
+        let fs = compile_wgsl(MESH_FS, naga::ShaderStage::Fragment);
+        // A full-screen WHITE quad: src.rgb = (1,1,1), so out.rgb == the constant colour verbatim.
+        let verts = pack_verts(&[
+            [-1.0, -1.0, 1.0, 1.0, 1.0],
+            [1.0, -1.0, 1.0, 1.0, 1.0],
+            [1.0, 1.0, 1.0, 1.0, 1.0],
+            [-1.0, 1.0, 1.0, 1.0, 1.0],
+        ]);
+        let attrs = mesh_attrs();
+        let indices: [u16; 6] = [0, 1, 2, 0, 2, 3];
+        let index_data: Vec<u8> = indices.iter().flat_map(|i| i.to_le_bytes()).collect();
+        let draws = [DrawCmd { count: 6, instance_count: 1, first: 0, vertex_offset: 0, viewport: [0.0; 4], scissor: [0; 4], depth_range: None, first_instance: 0 }];
+        // VkBlendFactor values verbatim, the way the wire carries them: CONSTANT_COLOR = 10,
+        // CONSTANT_ALPHA = 12, ZERO = 0, VK_BLEND_OP_ADD = 0. This is the live capture from
+        // blend-strings (`raster_flags = 0x401400ac`) reconstructed from its parts.
+        let rf = RF::pack(infinigpu_abi::wire::cull_mode::NONE, false, true)
+            | RF::pack_blend(10, 0, 0, 12, 0, 0);
+        assert!(RF::has_custom_blend(rf) && RF::blend_src_color(rf) == 10);
+
+        let render = |constants: [f32; 4]| -> [u8; 4] {
+            let draw = ForwardedDraw {
+                vertex_spirv: &vs,
+                vertex_entry: c"main",
+                fragment_spirv: &fs,
+                fragment_entry: c"main",
+                vertex_count: 0,
+                topology: 0,
+                geometry: Some(Geometry {
+                    vertex_data: &verts,
+                    vertex_stride: 20,
+                    attrs: &attrs,
+                    index_data: &index_data,
+                    index_u32: false,
+                    draws: &draws,
+                    depth: None,
+                    push_constants: &[],
+                    textures: &[],
+                    tex_binding: 0,
+                    uniforms: vec![],
+                    storage: None,
+                    raster_flags: rf,
+                    color_write_mask: 0xf,
+                    clear_rect: None,
+                    blend_constants: constants,
+                    instance_data: &[],
+                    instance_stride: 0,
+                }),
+            };
+            gpu.render_forwarded(64, 64, [0.0, 0.0, 0.0, 1.0], &draw)
+                .expect("blend-constant render")
+                .pixel(32, 32)
+        };
+
+        // The bug, rendered on purpose: absent constants ⇒ (0,0,0,0) ⇒ CONSTANT_COLOR × white = black.
+        let unset = render([0.0; 4]);
+        assert!(
+            unset[0] < 8 && unset[1] < 8 && unset[2] < 8,
+            "with no blend constants CONSTANT_COLOR must multiply by zero (the pre-0.21 bug), got {unset:?}"
+        );
+        // Asymmetric constants, so a channel swap or a truncated field is legible rather than plausible.
+        let set = render([0.25, 0.5, 0.75, 1.0]);
+        let near = |a: u8, b: u8| (a as i32 - b as i32).abs() <= 3;
+        assert!(
+            near(set[0], 64) && near(set[1], 128) && near(set[2], 191),
+            "out.rgb must BE the constant colour (0.25,0.5,0.75) → (64,128,191), got {set:?} — \
+             the constants were dropped, or the pipeline cache reused the unset render's pipeline"
+        );
+        // 0x404040, the value blend-strings actually asserts, through the same path.
+        let cogl = render([0.25, 0.25, 0.25, 1.0]);
+        assert!(
+            near(cogl[0], 64) && near(cogl[1], 64) && near(cogl[2], 64),
+            "the blend-strings case must render #404040, got {cogl:?}"
+        );
+        eprintln!("forwarded_blend_constants_are_honoured_on_gpu: OK (unset={unset:?} set={set:?} cogl={cogl:?})");
+    }
+
+    /// **ABI 0.21 GAP 2 — sampler wrap is PER AXIS.** A 2×2 texture with four distinct texels is
+    /// sampled at the single UV `(1.25, 1.25)`, which is outside `[0,1)` on BOTH axes — so each axis's
+    /// wrap mode independently selects which texel is read, and all four combinations land on a
+    /// different colour:
+    ///
+    /// | u        | v        | resolved uv   | texel     |
+    /// |----------|----------|---------------|-----------|
+    /// | repeat   | repeat   | (0.25, 0.25)  | RED       |
+    /// | clamp    | clamp    | (~1, ~1)      | WHITE     |
+    /// | repeat   | clamp    | (0.25, ~1)    | BLUE      |
+    /// | clamp    | repeat   | (~1, 0.25)    | GREEN     |
+    ///
+    /// The two mixed rows are the ones the driver could not express before: the guest captured only
+    /// `addressModeU` and one wire bit covered every axis, so `(REPEAT_s, CLAMP_TO_EDGE_t)` sampled RED
+    /// (both repeated) and its mirror sampled WHITE (both clamped). Cogl's `wrap-modes` case draws
+    /// exactly this pair.
+    ///
+    /// It also pins the cache: all four sample the SAME pixels at the same dimensions and filter, so a
+    /// `tex_key` that ignored the V bits would hand the last three the first one's `VkSampler` and
+    /// reproduce RED four times.
+    #[test]
+    #[ignore = "needs a Vulkan GPU"]
+    fn forwarded_sampler_wrap_is_per_axis_on_gpu() {
+        let gpu = match HostGpu::open() {
+            Ok(g) => g,
+            Err(e) => {
+                eprintln!("skipping: no GPU ({e})");
+                return;
+            }
+        };
+        let vs = compile_wgsl(
+            "struct VOut { @builtin(position) pos: vec4<f32>, @location(0) uv: vec2<f32> };\n\
+             @vertex fn main(@location(0) p: vec2<f32>, @location(1) uv: vec2<f32>) -> VOut {\n\
+               return VOut(vec4<f32>(p, 0.0, 1.0), uv);\n}",
+            naga::ShaderStage::Vertex,
+        );
+        let fs = compile_wgsl(
+            "@group(0) @binding(0) var tex: texture_2d<f32>;\n\
+             @group(0) @binding(1) var samp: sampler;\n\
+             @fragment fn main(@location(0) uv: vec2<f32>) -> @location(0) vec4<f32> {\n\
+               return textureSample(tex, samp, uv);\n}",
+            naga::ShaderStage::Fragment,
+        );
+        use infinigpu_abi::wire::vk_vformat as V;
+        let attrs = [
+            VertexAttr { location: 0, format: V::R32G32_SFLOAT, offset: 0, per_instance: false },
+            VertexAttr { location: 1, format: V::R32G32_SFLOAT, offset: 8, per_instance: false },
+        ];
+        // Every vertex carries the SAME uv, so the whole quad samples one constant coordinate and the
+        // readback needs no care about interpolation or derivatives.
+        const UV: f32 = 1.25;
+        let quad: [[f32; 4]; 4] = [
+            [-1.0, -1.0, UV, UV],
+            [1.0, -1.0, UV, UV],
+            [1.0, 1.0, UV, UV],
+            [-1.0, 1.0, UV, UV],
+        ];
+        let verts: Vec<u8> = quad.iter().flat_map(|v| v.iter().flat_map(|f| f.to_le_bytes())).collect();
+        let indices: [u16; 6] = [0, 1, 2, 0, 2, 3];
+        let index_data: Vec<u8> = indices.iter().flat_map(|i| i.to_le_bytes()).collect();
+        // Row-major 2x2: (0,0)=RED (1,0)=GREEN / (0,1)=BLUE (1,1)=WHITE.
+        let tex_px: [u8; 16] = [
+            255, 0, 0, 255, /**/ 0, 255, 0, 255, //
+            0, 0, 255, 255, /**/ 255, 255, 255, 255,
+        ];
+        let draws = [DrawCmd { count: 6, instance_count: 1, first: 0, vertex_offset: 0, viewport: [0.0; 4], scissor: [0; 4], depth_range: None, first_instance: 0 }];
+
+        let sample = |repeat_u: bool, repeat_v: bool| -> [u8; 4] {
+            let tex = [Texture {
+                width: 2,
+                height: 2,
+                rgba: &tex_px,
+                format: vk::Format::R8G8B8A8_UNORM,
+                // NEAREST on purpose: linear filtering across a wrap seam would blend two texels and
+                // turn a crisp four-way discriminator into a mush.
+                sampler: SamplerCfg {
+                    linear: false,
+                    repeat: repeat_u,
+                    clamp_to_border: false,
+                    border: 0,
+                    repeat_v,
+                    clamp_to_border_v: false,
+                },
+                desc_id: None,
+                swizzle: vk::ComponentMapping::default(),
+            }];
+            let draw = ForwardedDraw {
+                vertex_spirv: &vs,
+                vertex_entry: c"main",
+                fragment_spirv: &fs,
+                fragment_entry: c"main",
+                vertex_count: 0,
+                topology: 0,
+                geometry: Some(Geometry {
+                    vertex_data: &verts,
+                    vertex_stride: 16,
+                    attrs: &attrs,
+                    index_data: &index_data,
+                    index_u32: false,
+                    draws: &draws,
+                    depth: None,
+                    push_constants: &[],
+                    textures: &tex,
+                    tex_binding: 0,
+                    uniforms: vec![],
+                    storage: None,
+                    raster_flags: 0,
+                    color_write_mask: 0xf,
+                    clear_rect: None,
+                    blend_constants: [0.0; 4],
+                    instance_data: &[],
+                    instance_stride: 0,
+                }),
+            };
+            gpu.render_forwarded(64, 64, [0.0, 0.0, 0.0, 1.0], &draw)
+                .expect("wrap render")
+                .pixel(32, 32)
+        };
+        let rgb = |p: [u8; 4]| (p[0], p[1], p[2]);
+
+        // Controls: the two symmetric samplers, which worked before per-axis wrap existed too.
+        assert_eq!(rgb(sample(true, true)), (255, 0, 0), "repeat/repeat must wrap to texel (0,0) = RED");
+        assert_eq!(rgb(sample(false, false)), (255, 255, 255), "clamp/clamp must reach texel (1,1) = WHITE");
+        // The cases the old one-bit encoding could not express.
+        let ru_cv = rgb(sample(true, false));
+        assert_eq!(
+            ru_cv,
+            (0, 0, 255),
+            "repeat_s + clamp_t must sample texel (0,1) = BLUE, got {ru_cv:?} — RED means T wrongly \
+             repeated (the pre-0.21 shared bit), WHITE means S wrongly clamped"
+        );
+        let cu_rv = rgb(sample(false, true));
+        assert_eq!(
+            cu_rv,
+            (0, 255, 0),
+            "clamp_s + repeat_t must sample texel (1,0) = GREEN, got {cu_rv:?} — WHITE means T wrongly \
+             clamped, RED means S wrongly repeated"
+        );
+        eprintln!("forwarded_sampler_wrap_is_per_axis_on_gpu: OK (RR=red CC=white RC=blue CR=green)");
+    }
+
+    /// **ABI 0.21 GAP 3 — the 16-bit UNORM formats upload and sample correctly.** `R16`, `RG16` and
+    /// `RGBA16` are what `GL_EXT_texture_norm16` is made of; with none of them advertised zink never
+    /// exposed the extension and Cogl aborted in `cogl_driver_gles2_pixel_format_to_gl` on
+    /// `RGBA_16161616`.
+    ///
+    /// The thing that actually has to be right is the BYTE SIZE — 2/4/8, not the 4 an RGBA8 reader
+    /// assumes — because it sizes both the upload staging copy and the wire's pixel-region carve. A
+    /// mis-sized copy is the classic failure here, and it is *visible*: this samples an asymmetric
+    /// texel through each format, so reading the wrong stride yields the wrong channel values rather
+    /// than a plausible-looking colour. `0x8000/0xffff ≈ 0.5002`, so a u16 read as two u8s (or a
+    /// half-stride slip) cannot accidentally land on the expected 128.
+    #[test]
+    #[ignore = "needs a Vulkan GPU"]
+    fn forwarded_norm16_textures_sample_on_gpu() {
+        let gpu = match HostGpu::open() {
+            Ok(g) => g,
+            Err(e) => {
+                eprintln!("skipping: no GPU ({e})");
+                return;
+            }
+        };
+        let vs = compile_wgsl(
+            "struct VOut { @builtin(position) pos: vec4<f32>, @location(0) uv: vec2<f32> };\n\
+             @vertex fn main(@location(0) p: vec2<f32>, @location(1) uv: vec2<f32>) -> VOut {\n\
+               return VOut(vec4<f32>(p, 0.0, 1.0), uv);\n}",
+            naga::ShaderStage::Vertex,
+        );
+        let fs = compile_wgsl(
+            "@group(0) @binding(0) var tex: texture_2d<f32>;\n\
+             @group(0) @binding(1) var samp: sampler;\n\
+             @fragment fn main(@location(0) uv: vec2<f32>) -> @location(0) vec4<f32> {\n\
+               return textureSample(tex, samp, uv);\n}",
+            naga::ShaderStage::Fragment,
+        );
+        use infinigpu_abi::wire::{tex_format as T, vk_vformat as V};
+        let attrs = [
+            VertexAttr { location: 0, format: V::R32G32_SFLOAT, offset: 0, per_instance: false },
+            VertexAttr { location: 1, format: V::R32G32_SFLOAT, offset: 8, per_instance: false },
+        ];
+        let quad: [[f32; 4]; 4] = [
+            [-1.0, -1.0, 0.5, 0.5],
+            [1.0, -1.0, 0.5, 0.5],
+            [1.0, 1.0, 0.5, 0.5],
+            [-1.0, 1.0, 0.5, 0.5],
+        ];
+        let verts: Vec<u8> = quad.iter().flat_map(|v| v.iter().flat_map(|f| f.to_le_bytes())).collect();
+        let indices: [u16; 6] = [0, 1, 2, 0, 2, 3];
+        let index_data: Vec<u8> = indices.iter().flat_map(|i| i.to_le_bytes()).collect();
+        let draws = [DrawCmd { count: 6, instance_count: 1, first: 0, vertex_offset: 0, viewport: [0.0; 4], scissor: [0; 4], depth_range: None, first_instance: 0 }];
+
+        let sample = |tag: u32, texels: &[u16]| -> [u8; 4] {
+            // The wire's own sizing authority, checked against what this test hands over — the exact
+            // agreement a mis-sized copy breaks.
+            let bpp = T::bytes_per_pixel(tag) as usize;
+            let px: Vec<u8> = texels.iter().flat_map(|t| t.to_le_bytes()).collect();
+            assert_eq!(px.len(), bpp, "1x1 texel must be exactly bytes_per_pixel({tag}) = {bpp} B");
+            let tex = [Texture {
+                width: 1,
+                height: 1,
+                rgba: &px,
+                format: map_tex_format(tag),
+                sampler: SamplerCfg { linear: false, repeat: false, ..Default::default() },
+                desc_id: None,
+                swizzle: vk::ComponentMapping::default(),
+            }];
+            let draw = ForwardedDraw {
+                vertex_spirv: &vs,
+                vertex_entry: c"main",
+                fragment_spirv: &fs,
+                fragment_entry: c"main",
+                vertex_count: 0,
+                topology: 0,
+                geometry: Some(Geometry {
+                    vertex_data: &verts,
+                    vertex_stride: 16,
+                    attrs: &attrs,
+                    index_data: &index_data,
+                    index_u32: false,
+                    draws: &draws,
+                    depth: None,
+                    push_constants: &[],
+                    textures: &tex,
+                    tex_binding: 0,
+                    uniforms: vec![],
+                    storage: None,
+                    raster_flags: 0,
+                    color_write_mask: 0xf,
+                    clear_rect: None,
+                    blend_constants: [0.0; 4],
+                    instance_data: &[],
+                    instance_stride: 0,
+                }),
+            };
+            gpu.render_forwarded(64, 64, [0.0, 0.0, 0.0, 1.0], &draw)
+                .expect("norm16 render")
+                .pixel(32, 32)
+        };
+        let near = |a: u8, b: u8| (a as i32 - b as i32).abs() <= 2;
+
+        // R16: sampling a one-channel format yields (r, 0, 0, 1).
+        let r16 = sample(T::R16_UNORM, &[0x8000]);
+        assert!(near(r16[0], 128), "R16 must sample 0x8000 as ~0.5, got {r16:?}");
+        assert!(r16[1] < 4 && r16[2] < 4, "R16's G/B must read 0, got {r16:?}");
+        assert!(near(r16[3], 255), "R16's A must read 1.0, got {r16:?}");
+        // RG16 → (r, g, 0, 1).
+        let rg16 = sample(T::R16G16_UNORM, &[0xffff, 0x4000]);
+        assert!(near(rg16[0], 255) && near(rg16[1], 64), "RG16 channels, got {rg16:?}");
+        assert!(rg16[2] < 4 && near(rg16[3], 255), "RG16's B/A, got {rg16:?}");
+        // RGBA16 — the format Cogl names RGBA_16161616, and the one that aborted the suite.
+        let rgba16 = sample(T::R16G16B16A16_UNORM, &[0xffff, 0x8000, 0x4000, 0xffff]);
+        assert!(
+            near(rgba16[0], 255) && near(rgba16[1], 128) && near(rgba16[2], 64) && near(rgba16[3], 255),
+            "RGBA16 must sample (1.0, 0.5, 0.25, 1.0) → (255,128,64,255), got {rgba16:?} — a wrong \
+             bytes-per-pixel would slide the channels"
+        );
+        eprintln!("forwarded_norm16_textures_sample_on_gpu: OK (r16={r16:?} rg16={rg16:?} rgba16={rgba16:?})");
+    }
+
+    /// **ABI 0.21 GAP 4 — depth survives a guest render-pass BOUNDARY.** Two separate whole-pass
+    /// submits into the same guest target, exactly the shape Cogl produces: it flushes its journal per
+    /// state batch, so every depth-state change opens a new render pass and a depth-tested draw never
+    /// shares a pass with the draw it must occlude.
+    ///
+    ///   * submit 1 — depth test+write, `load: false` ⇒ the pass CLEARS depth, then draws a NEAR red
+    ///     triangle (z = 0.3) and writes its depth.
+    ///   * submit 2 — the same state but `load: true`, colour preloaded from submit 1's output, drawing
+    ///     a FAR green triangle (z = 0.7) over the same pixels.
+    ///
+    /// With depth residency the far triangle FAILS the `LESS` test and the centre stays RED. The
+    /// control re-runs submit 2 with `load: false` — the pre-0.21 behaviour, where the pass cleared
+    /// depth first — and the centre comes out GREEN, which is precisely the `depth-test` failure. Note
+    /// this is NOT ABI 0.18 residency: both submits are whole passes (`first_in_pass && last_in_pass`),
+    /// so the colour is re-seeded from guest RAM each time and only the DEPTH image persists.
+    #[test]
+    #[ignore = "needs a Vulkan GPU"]
+    fn forwarded_depth_survives_a_pass_boundary_on_gpu() {
+        let gpu = match HostGpu::open() {
+            Ok(g) => g,
+            Err(e) => {
+                eprintln!("skipping: no GPU ({e})");
+                return;
+            }
+        };
+        let vs = compile_wgsl(
+            "struct VOut { @builtin(position) pos: vec4<f32>, @location(0) color: vec3<f32> };\n\
+             @vertex fn main(@location(0) p: vec3<f32>, @location(1) c: vec3<f32>) -> VOut {\n\
+               return VOut(vec4<f32>(p, 1.0), c);\n}",
+            naga::ShaderStage::Vertex,
+        );
+        let fs = compile_wgsl(MESH_FS, naga::ShaderStage::Fragment);
+        use infinigpu_abi::wire::vk_vformat as V;
+        // stride = 6 f32 = 24 B: pos(vec3)@0, color(vec3)@12.
+        let attrs = [
+            VertexAttr { location: 0, format: V::R32G32B32_SFLOAT, offset: 0, per_instance: false },
+            VertexAttr { location: 1, format: V::R32G32B32_SFLOAT, offset: 12, per_instance: false },
+        ];
+        let tri = |z: f32, c: [f32; 3]| -> Vec<u8> {
+            [
+                [-0.7f32, 0.6, z, c[0], c[1], c[2]],
+                [0.7, 0.6, z, c[0], c[1], c[2]],
+                [0.0, -0.7, z, c[0], c[1], c[2]],
+            ]
+            .iter()
+            .flat_map(|v| v.iter().flat_map(|f| f.to_le_bytes()))
+            .collect()
+        };
+        let near_red = tri(0.3, [1.0, 0.0, 0.0]);
+        let far_green = tri(0.7, [0.0, 1.0, 0.0]);
+        let draws = [DrawCmd { count: 3, instance_count: 1, first: 0, vertex_offset: 0, viewport: [0.0; 4], scissor: [0; 4], depth_range: None, first_instance: 0 }];
+        let (w, h) = (64u32, 64u32);
+
+        // One whole-pass submit into `target`, returning the frame it wrote back.
+        let pass = |verts: &[u8], depth_load: bool, load: PassLoad<'_>, target: u64| -> Vec<u8> {
+            let draw = ForwardedDraw {
+                vertex_spirv: &vs,
+                vertex_entry: c"main",
+                fragment_spirv: &fs,
+                fragment_entry: c"main",
+                vertex_count: 0,
+                topology: 0,
+                geometry: Some(Geometry {
+                    vertex_data: verts,
+                    vertex_stride: 24,
+                    attrs: &attrs,
+                    index_data: &[],
+                    index_u32: false,
+                    draws: &draws,
+                    depth: Some(DepthState {
+                        test: true,
+                        write: true,
+                        compare: infinigpu_abi::wire::depth_compare::LESS,
+                        load: depth_load,
+                    }),
+                    push_constants: &[],
+                    textures: &[],
+                    tex_binding: 0,
+                    uniforms: vec![],
+                    storage: None,
+                    raster_flags: 0,
+                    color_write_mask: 0xf,
+                    clear_rect: None,
+                    blend_constants: [0.0; 4],
+                    instance_data: &[],
+                    instance_stride: 0,
+                }),
+            };
+            let mut out = Vec::new();
+            gpu.render_forwarded_present(
+                w, h, [0.0, 0.0, 0.0, 1.0], load, /*color_tag*/ 0, /*samples*/ 1, target,
+                /*write_back*/ true, &draw,
+                |px| { out.extend_from_slice(px); true },
+            )
+            .expect("depth-residency render");
+            out
+        };
+        let centre = |f: &[u8]| {
+            let o = ((h / 2 * w) + w / 2) as usize * 4;
+            (f[o], f[o + 1], f[o + 2])
+        };
+
+        // Each scenario gets its OWN guest target, so the two runs cannot share a depth image — which
+        // is exactly the resource whose persistence is under test.
+        for (depth_load, target, want, why) in [
+            (
+                true,
+                0x21_0000u64,
+                (255u8, 0u8, 0u8),
+                "depth LOADed across the pass boundary ⇒ the near red triangle still occludes",
+            ),
+            (
+                false,
+                0x21_1000u64,
+                (0u8, 255u8, 0u8),
+                "depth CLEARED at the second pass (pre-0.21) ⇒ the far green triangle wins",
+            ),
+        ] {
+            // Pass 1 always clears depth and writes the near red triangle.
+            let first = pass(&near_red, /*depth_load*/ false, PassLoad::Clear, target);
+            assert_eq!(centre(&first), (255, 0, 0), "pass 1 must render the near red triangle");
+            // Pass 2 draws the far green triangle over pass 1's colour. Only the DEPTH treatment varies.
+            let second = pass(&far_green, depth_load, PassLoad::Preload(&first), target);
+            let got = centre(&second);
+            assert_eq!(got, want, "{why} — got {got:?}");
+        }
+        eprintln!(
+            "forwarded_depth_survives_a_pass_boundary_on_gpu: OK \
+             (LOAD ⇒ red survives, CLEAR ⇒ green wins — the pre-0.21 depth-test failure)"
+        );
+    }
+
+
+
+    /// **ABI 0.22 — the per-draw depth RANGE reaches the GPU and decides the depth test.** This is
+    /// Cogl's `depth-test` range case reduced to its mechanism: the range remaps NDC z into the depth
+    /// buffer (`z_window = min + z_ndc * (max - min)`), so it can make the nearer-by-z primitive the
+    /// FARTHER one in the buffer — which is the whole reason dropping it changed which fragments won.
+    ///
+    /// Two draws in ONE submit, same depth state (`LESS` + write), differing only in depth range:
+    ///   * red   at `z_ndc = 0.25`, range `[0.5, 1.0]` → stores `0.625`
+    ///   * green at `z_ndc = 0.75`, range `[0.0, 0.5]` → stores `0.375`
+    ///
+    /// With the ranges honoured green's `0.375 < 0.625` passes and **green wins**. With them dropped
+    /// (the pre-0.22 hardcoded `0.0..1.0`) the stored values are the raw `0.25` and `0.75`, green's
+    /// `0.75 < 0.25` fails, and **red wins**. The two outcomes are opposite colours, so this cannot pass
+    /// by accident — and because both draws live in one submit it also pins the field as PER-DRAW,
+    /// which is why it rides in `DrawCmdWire` rather than the tail.
+    #[test]
+    #[ignore = "needs a Vulkan GPU"]
+    fn forwarded_per_draw_depth_range_decides_the_depth_test_on_gpu() {
+        let gpu = match HostGpu::open() {
+            Ok(g) => g,
+            Err(e) => {
+                eprintln!("skipping: no GPU ({e})");
+                return;
+            }
+        };
+        // vec3 position so each triangle carries its own NDC depth (Vulkan NDC z is already [0,1]).
+        let vs = compile_wgsl(
+            "struct VOut { @builtin(position) pos: vec4<f32>, @location(0) color: vec3<f32> };\n\
+             @vertex fn main(@location(0) p: vec3<f32>, @location(1) c: vec3<f32>) -> VOut {\n\
+               return VOut(vec4<f32>(p, 1.0), c);\n}",
+            naga::ShaderStage::Vertex,
+        );
+        let fs = compile_wgsl(MESH_FS, naga::ShaderStage::Fragment);
+        use infinigpu_abi::wire::vk_vformat as V;
+        let attrs = [
+            VertexAttr { location: 0, format: V::R32G32B32_SFLOAT, offset: 0, per_instance: false },
+            VertexAttr { location: 1, format: V::R32G32B32_SFLOAT, offset: 12, per_instance: false },
+        ];
+        // Two overlapping full-ish triangles: red at z=0.25, green at z=0.75.
+        let tri = |z: f32, c: [f32; 3]| {
+            [
+                [-0.8f32, 0.7, z, c[0], c[1], c[2]],
+                [0.8, 0.7, z, c[0], c[1], c[2]],
+                [0.0, -0.8, z, c[0], c[1], c[2]],
+            ]
+        };
+        let mut vv = Vec::new();
+        vv.extend_from_slice(&tri(0.25, [1.0, 0.0, 0.0])); // 0..2 red,  nearer by raw z
+        vv.extend_from_slice(&tri(0.75, [0.0, 1.0, 0.0])); // 3..5 green, farther by raw z
+        let verts: Vec<u8> = vv.iter().flat_map(|v| v.iter().flat_map(|f| f.to_le_bytes())).collect();
+        let (w, h) = (64u32, 64u32);
+
+        let centre = |ranges: Option<([f32; 2], [f32; 2])>| -> [u8; 4] {
+            let (r0, r1) = match ranges {
+                Some((a, b)) => (Some(a), Some(b)),
+                None => (None, None),
+            };
+            let draws = [
+                DrawCmd { count: 3, instance_count: 1, first: 0, vertex_offset: 0, viewport: [0.0; 4], scissor: [0; 4], depth_range: r0, first_instance: 0 },
+                DrawCmd { count: 3, instance_count: 1, first: 3, vertex_offset: 0, viewport: [0.0; 4], scissor: [0; 4], depth_range: r1, first_instance: 0 },
+            ];
+            let draw = ForwardedDraw {
+                vertex_spirv: &vs,
+                vertex_entry: c"main",
+                fragment_spirv: &fs,
+                fragment_entry: c"main",
+                vertex_count: 0,
+                topology: 0,
+                geometry: Some(Geometry {
+                    vertex_data: &verts,
+                    vertex_stride: 24,
+                    attrs: &attrs,
+                    index_data: &[],
+                    index_u32: false,
+                    draws: &draws,
+                    depth: Some(DepthState {
+                        test: true,
+                        write: true,
+                        compare: infinigpu_abi::wire::depth_compare::LESS,
+                        load: false,
+                    }),
+                    push_constants: &[],
+                    textures: &[],
+                    tex_binding: 0,
+                    uniforms: vec![],
+                    storage: None,
+                    raster_flags: 0,
+                    color_write_mask: 0xf,
+                    clear_rect: None,
+                    blend_constants: [0.0; 4],
+                    instance_data: &[],
+                    instance_stride: 0,
+                }),
+            };
+            gpu.render_forwarded(w, h, [0.0, 0.0, 0.0, 1.0], &draw)
+                .expect("depth-range render")
+                .pixel(w / 2, h / 2)
+        };
+
+        // The pre-0.22 behaviour, rendered on purpose: no range ⇒ both draws use 0.0..1.0 ⇒ the
+        // nearer-by-raw-z red wins. This is the answer the driver gave for every app that used
+        // glDepthRange, and it is what made Cogl's depth-test read #00ff00 for #ff0000.
+        let dropped = centre(None);
+        assert!(
+            dropped[0] > 150 && dropped[0] > dropped[1] + 60,
+            "with the range dropped the raw-z-nearer RED must win, got {dropped:?}"
+        );
+        // Ranges honoured: green's 0.375 beats red's 0.625 under LESS, so the order INVERTS.
+        let applied = centre(Some(([0.5, 1.0], [0.0, 0.5])));
+        assert!(
+            applied[1] > 150 && applied[1] > applied[0] + 60,
+            "with per-draw depth ranges applied GREEN must win (0.375 < 0.625), got {applied:?} — \
+             the range was dropped, or both draws got the same one"
+        );
+        // An EXPLICIT default range must behave exactly like absence — the marker distinguishes them
+        // on the wire, but they describe the same viewport, so the pixels must agree.
+        let explicit_default = centre(Some(([0.0, 1.0], [0.0, 1.0])));
+        assert_eq!(
+            explicit_default, dropped,
+            "an explicit (0.0, 1.0) must render identically to no range at all"
+        );
+        eprintln!(
+            "forwarded_per_draw_depth_range_decides_the_depth_test_on_gpu: OK \
+             (dropped={dropped:?} applied={applied:?})"
+        );
+    }
+
+    /// **ABI 0.23 — per-INSTANCE vertex attributes and `firstInstance` reach the GPU.** Three
+    /// assertions, each of which fails if a field is decoded but not HONOURED — the trap this pattern
+    /// exists for, since decoding a wire field and applying it are separate edits with no compiler
+    /// pressure linking them.
+    ///
+    /// The scene: one 3-vertex triangle in the PER-VERTEX stream (local corners around the origin) and
+    /// four records in the PER-INSTANCE stream, each a `(centre, colour)` that parks the triangle in
+    /// one screen quadrant in its own colour — red top-left, green top-right, blue bottom-left, yellow
+    /// bottom-right.
+    ///
+    ///   1. **`firstInstance` selects the instance.** Two renders that differ in NOTHING but
+    ///      `DrawCmd::first_instance` must paint DIFFERENT quadrants. Dropped (the pre-0.23 hardcoded
+    ///      `0` in the record path), both renders are byte-identical — which is exactly how GSK's whole
+    ///      frame collapsed onto one operation, since `firstInstance` IS its operation selector.
+    ///   2. **The rate is per-INSTANCE, not per-vertex.** One `instance_count = 4` draw must paint all
+    ///      four quadrants in four different colours. If the attributes were declared
+    ///      `VK_VERTEX_INPUT_RATE_VERTEX` — what the host did for every binding before 0.23 — the three
+    ///      vertices of every instance would take instance elements 0/1/2, producing ONE stretched
+    ///      tri-colour triangle drawn four times over and leaving the fourth quadrant empty.
+    ///   3. **The instanced result is CORRECT, not merely different.** It must match the same
+    ///      primitives drawn as a flattened 12-vertex non-instanced list. (That equivalence is a
+    ///      reference for THIS shader only — flattening is not a general fix, because a shader that
+    ///      derives geometry from `gl_VertexIndex` sees one continuous index range across the flattened
+    ///      draw and the same range restarted per instance in a real one. GSK does exactly that.)
+    #[test]
+    #[ignore = "needs a Vulkan GPU"]
+    fn forwarded_per_instance_attributes_and_first_instance_on_gpu() {
+        let gpu = match HostGpu::open() {
+            Ok(g) => g,
+            Err(e) => {
+                eprintln!("skipping: no GPU ({e})");
+                return;
+            }
+        };
+        // location 0 is per-VERTEX (the triangle's local corners); locations 1 and 2 are per-INSTANCE.
+        let vs = compile_wgsl(
+            "struct VOut { @builtin(position) pos: vec4<f32>, @location(0) color: vec3<f32> };\n\
+             @vertex fn main(@location(0) corner: vec2<f32>, @location(1) centre: vec2<f32>,\n\
+                             @location(2) col: vec3<f32>) -> VOut {\n\
+               return VOut(vec4<f32>(corner + centre, 0.0, 1.0), col);\n}",
+            naga::ShaderStage::Vertex,
+        );
+        let fs = compile_wgsl(MESH_FS, naga::ShaderStage::Fragment);
+        use infinigpu_abi::wire::vk_vformat as V;
+        let f32s = |v: &[f32]| -> Vec<u8> { v.iter().flat_map(|f| f.to_le_bytes()).collect() };
+
+        // Per-vertex stream: one triangle, stride 8 (vec2), comfortably covering its quadrant centre.
+        const CORNERS: [[f32; 2]; 3] = [[-0.35, -0.35], [0.35, -0.35], [0.0, 0.35]];
+        let vertex_data = f32s(&CORNERS.concat());
+        // Per-instance stream: 4 × (vec2 centre @0, vec3 colour @8) = stride 20.
+        const QUADRANTS: [([f32; 2], [f32; 3]); 4] = [
+            ([-0.5, -0.5], [1.0, 0.0, 0.0]), // instance 0 — red
+            ([0.5, -0.5], [0.0, 1.0, 0.0]),  // instance 1 — green
+            ([-0.5, 0.5], [0.0, 0.0, 1.0]),  // instance 2 — blue
+            ([0.5, 0.5], [1.0, 1.0, 0.0]),   // instance 3 — yellow
+        ];
+        let instance_data: Vec<u8> = QUADRANTS
+            .iter()
+            .flat_map(|(c, col)| f32s(c).into_iter().chain(f32s(col)))
+            .collect();
+        let attrs = [
+            VertexAttr { location: 0, format: V::R32G32_SFLOAT, offset: 0, per_instance: false },
+            VertexAttr { location: 1, format: V::R32G32_SFLOAT, offset: 0, per_instance: true },
+            VertexAttr { location: 2, format: V::R32G32B32_SFLOAT, offset: 8, per_instance: true },
+        ];
+        let (w, h) = (64u32, 64u32);
+        // NDC (x, y) → the pixel at that quadrant's centre. The host Y-FLIPS NDC (a pre-existing
+        // property of this replay path, also relied on by `forwarded_ubo_and_ssbo_*`), so +y is UP in
+        // pixel space here. Which way it flips does not matter to what this test proves — every
+        // quadrant is checked, and a flip would only permute which colour lands where — but the
+        // mapping has to agree with reality or the assertions sample the background.
+        let at = |ndc: [f32; 2]| -> (u32, u32) {
+            (
+                ((ndc[0] + 1.0) * 0.5 * w as f32) as u32,
+                ((1.0 - ndc[1]) * 0.5 * h as f32) as u32,
+            )
+        };
+
+        let render = |draws: &[DrawCmd]| -> Frame {
+            let draw = ForwardedDraw {
+                vertex_spirv: &vs,
+                vertex_entry: c"main",
+                fragment_spirv: &fs,
+                fragment_entry: c"main",
+                vertex_count: 0,
+                topology: 0,
+                geometry: Some(Geometry {
+                    vertex_data: &vertex_data,
+                    vertex_stride: 8,
+                    instance_data: &instance_data,
+                    instance_stride: 20,
+                    attrs: &attrs,
+                    index_data: &[],
+                    index_u32: false,
+                    draws,
+                    depth: None,
+                    push_constants: &[],
+                    textures: &[],
+                    tex_binding: 0,
+                    uniforms: vec![],
+                    storage: None,
+                    raster_flags: 0,
+                    color_write_mask: 0xf,
+                    clear_rect: None,
+                    blend_constants: [0.0; 4],
+                }),
+            };
+            gpu.render_forwarded(w, h, [0.0, 0.0, 0.0, 1.0], &draw).expect("instanced render")
+        };
+        let one = |first_instance: u32| -> Frame {
+            render(&[DrawCmd {
+                count: 3,
+                instance_count: 1,
+                first: 0,
+                vertex_offset: 0,
+                viewport: [0.0; 4],
+                scissor: [0; 4],
+                depth_range: None,
+                first_instance,
+            }])
+        };
+
+        // ── 1. firstInstance selects WHICH instance is drawn ───────────────────────────────────────
+        let f0 = one(0);
+        let f3 = one(3);
+        let (x0, y0) = at(QUADRANTS[0].0);
+        let (x3, y3) = at(QUADRANTS[3].0);
+        let p0_in_f0 = f0.pixel(x0, y0);
+        let p3_in_f3 = f3.pixel(x3, y3);
+        assert!(
+            p0_in_f0[0] > 150 && p0_in_f0[1] < 80 && p0_in_f0[2] < 80,
+            "firstInstance=0 must draw instance 0 (RED) in its own quadrant, got {p0_in_f0:?}"
+        );
+        assert!(
+            p3_in_f3[0] > 150 && p3_in_f3[1] > 150 && p3_in_f3[2] < 80,
+            "firstInstance=3 must draw instance 3 (YELLOW) in its own quadrant, got {p3_in_f3:?} — \
+             the field was decoded but not passed to vkCmdDraw"
+        );
+        // …and each render must leave the OTHER instance's quadrant untouched. Two renders identical
+        // in every other byte producing different pixels is what a dropped firstInstance cannot do.
+        assert_ne!(
+            f0.pixel(x3, y3),
+            p3_in_f3,
+            "firstInstance had no effect: both renders painted the same quadrant"
+        );
+        assert_eq!(
+            f0.pixel(x3, y3),
+            [0, 0, 0, 255],
+            "firstInstance=0 must NOT paint instance 3's quadrant, got {:?}",
+            f0.pixel(x3, y3)
+        );
+        assert_eq!(
+            f3.pixel(x0, y0),
+            [0, 0, 0, 255],
+            "firstInstance=3 must NOT paint instance 0's quadrant, got {:?}",
+            f3.pixel(x0, y0)
+        );
+
+        // ── 2. the RATE is per-instance: 4 instances ⇒ 4 quadrants, 4 colours ──────────────────────
+        let all = render(&[DrawCmd {
+            count: 3,
+            instance_count: 4,
+            first: 0,
+            vertex_offset: 0,
+            viewport: [0.0; 4],
+            scissor: [0; 4],
+            depth_range: None,
+            first_instance: 0,
+        }]);
+        let expect = |col: [f32; 3]| -> [u8; 3] { [col[0] as u8 * 255, col[1] as u8 * 255, col[2] as u8 * 255] };
+        for (i, (centre, col)) in QUADRANTS.iter().enumerate() {
+            let (px, py) = at(*centre);
+            let got = all.pixel(px, py);
+            let want = expect(*col);
+            for c in 0..3 {
+                let (g, e) = (got[c] as i32, want[c] as i32);
+                assert!(
+                    (g - e).abs() < 80,
+                    "instance {i} must paint its quadrant {want:?}, got {got:?} — a per-instance \
+                     attribute read at VERTEX rate would smear instances 0..2 into one triangle and \
+                     leave instance 3 unpainted"
+                );
+            }
+        }
+
+        // ── 3. the instanced result equals the same primitives drawn flattened ─────────────────────
+        // Reference only (see the doc comment): 12 real vertices, one non-instanced draw. This shader
+        // reads no gl_VertexIndex, so for a TRIANGLE_LIST the two are primitive-equivalent — which
+        // makes it a clean "is the instanced path CORRECT" check without asserting exact pixels.
+        let flat_verts: Vec<u8> = QUADRANTS
+            .iter()
+            .flat_map(|(c, col)| {
+                CORNERS.iter().flat_map(move |k| {
+                    f32s(k).into_iter().chain(f32s(c)).chain(f32s(col))
+                })
+            })
+            .collect();
+        let flat_attrs = [
+            VertexAttr { location: 0, format: V::R32G32_SFLOAT, offset: 0, per_instance: false },
+            VertexAttr { location: 1, format: V::R32G32_SFLOAT, offset: 8, per_instance: false },
+            VertexAttr { location: 2, format: V::R32G32B32_SFLOAT, offset: 16, per_instance: false },
+        ];
+        let flat_draws = [DrawCmd {
+            count: 12,
+            instance_count: 1,
+            first: 0,
+            vertex_offset: 0,
+            viewport: [0.0; 4],
+            scissor: [0; 4],
+            depth_range: None,
+            first_instance: 0,
+        }];
+        let flat = {
+            let draw = ForwardedDraw {
+                vertex_spirv: &vs,
+                vertex_entry: c"main",
+                fragment_spirv: &fs,
+                fragment_entry: c"main",
+                vertex_count: 0,
+                topology: 0,
+                geometry: Some(Geometry {
+                    vertex_data: &flat_verts,
+                    vertex_stride: 28,
+                    instance_data: &[],
+                    instance_stride: 0,
+                    attrs: &flat_attrs,
+                    index_data: &[],
+                    index_u32: false,
+                    draws: &flat_draws,
+                    depth: None,
+                    push_constants: &[],
+                    textures: &[],
+                    tex_binding: 0,
+                    uniforms: vec![],
+                    storage: None,
+                    raster_flags: 0,
+                    color_write_mask: 0xf,
+                    clear_rect: None,
+                    blend_constants: [0.0; 4],
+                }),
+            };
+            gpu.render_forwarded(w, h, [0.0, 0.0, 0.0, 1.0], &draw).expect("flattened render")
+        };
+        for (centre, _) in QUADRANTS.iter() {
+            let (px, py) = at(*centre);
+            assert_eq!(
+                all.pixel(px, py),
+                flat.pixel(px, py),
+                "the instanced draw must reproduce the flattened one at ({px},{py})"
+            );
+        }
+        // And the single-instance render is NOT the four-instance one — the instance COUNT reaches the
+        // GPU too, so nothing here can be satisfied by drawing everything every time.
+        assert_ne!(f0.pixel(x3, y3), all.pixel(x3, y3));
+        eprintln!(
+            "forwarded_per_instance_attributes_and_first_instance_on_gpu: OK \
+             (first0={p0_in_f0:?} first3={p3_in_f3:?})"
+        );
+    }
+
+
     /// Fix F: the fast content hash is deterministic, length-sensitive, one-bit sensitive, and
     /// handles every tail length (0..32) without panicking on `chunks_exact` remainders. A stable hash
     /// is what makes a cache HIT happen; sensitivity is what stops two distinct resources aliasing.
@@ -8464,6 +12029,63 @@ fn main(@location(0) c: vec3<f32>) -> @location(0) vec4<f32> {
         // Length is folded in: a prefix must not collide with the longer buffer.
         assert_ne!(content_hash(b"abc"), content_hash(b"abcd"));
         assert_ne!(content_hash(b""), content_hash(b"\0"));
+    }
+
+    /// The submit-scoped [`HashMemo`] must be an EXACT stand-in for [`content_hash`], never an
+    /// approximation of it: the cache keys it feeds decide which pixels get sampled, so a memoized
+    /// key that differs from the walked one by a single bit would either miss forever (slow) or —
+    /// far worse — collide onto another resource. Asserts the memoized and unmemoized `tex_key` /
+    /// `geom_key` are equal for the same bytes, that a hit is served without re-walking (the whole
+    /// point), and that two DIFFERENT buffers at different addresses still get different hashes.
+    #[test]
+    fn hash_memo_returns_exactly_the_walked_hash() {
+        let mut memo = HashMemo::default();
+        let a: Vec<u8> = (0..4096u32).map(|i| (i * 31 + 7) as u8).collect();
+        let b: Vec<u8> = (0..4096u32).map(|i| (i * 17 + 3) as u8).collect();
+        assert_eq!(memo.hash(&a), content_hash(&a), "first (walking) call must equal content_hash");
+        assert_eq!(memo.hash(&a), content_hash(&a), "memo hit must equal content_hash too");
+        assert_eq!(memo.hits, 1, "the second call must be served from the memo, not re-walked");
+        assert_eq!(memo.walked_bytes, a.len() as u64, "only the first call may walk the bytes");
+        assert_ne!(memo.hash(&b), memo.hash(&a), "distinct buffers must not share a memo entry");
+
+        // Whole-key equivalence, which is what the cache actually looks up.
+        let t = Texture {
+            width: 32,
+            height: 32,
+            rgba: &a,
+            format: vk::Format::R8G8B8A8_UNORM,
+            sampler: SamplerCfg { linear: true, repeat: true, ..SamplerCfg::default() },
+            desc_id: Some((2, 128)),
+            swizzle: vk::ComponentMapping::default(),
+        };
+        let mut m2 = HashMemo::default();
+        assert_eq!(tex_key_from(m2.hash(t.rgba), &t), tex_key(&t), "memoized tex_key must be identical");
+        let g = Geometry {
+            vertex_data: &a,
+            vertex_stride: 20,
+            attrs: &[],
+            index_data: &b,
+            index_u32: false,
+            draws: &[],
+            depth: None,
+            push_constants: &[],
+            textures: &[],
+            tex_binding: 0,
+            uniforms: vec![],
+            storage: None,
+            raster_flags: 0,
+            color_write_mask: 0xf,
+            clear_rect: None,
+            blend_constants: [0.0; 4],
+            instance_data: &[],
+            instance_stride: 0,
+        };
+        let mut m3 = HashMemo::default();
+        assert_eq!(
+            geom_key_from(m3.hash(g.vertex_data), m3.hash(g.index_data), m3.hash(g.instance_data), &g),
+            geom_key(&g),
+            "memoized geom_key must be identical"
+        );
     }
 
     /// Fix F: the resource cache reuses a texture + mesh across frames WITHOUT changing the pixels.
@@ -8500,8 +12122,8 @@ fn main(@location(0) c: vec3<f32>) -> @location(0) vec4<f32> {
         );
         use infinigpu_abi::wire::vk_vformat as V;
         let attrs = [
-            VertexAttr { location: 0, format: V::R32G32_SFLOAT, offset: 0 },
-            VertexAttr { location: 1, format: V::R32G32_SFLOAT, offset: 8 },
+            VertexAttr { location: 0, format: V::R32G32_SFLOAT, offset: 0, per_instance: false },
+            VertexAttr { location: 1, format: V::R32G32_SFLOAT, offset: 8, per_instance: false },
         ];
         let quad: [[f32; 4]; 4] = [
             [-1.0, -1.0, 0.0, 0.0],
@@ -8512,7 +12134,7 @@ fn main(@location(0) c: vec3<f32>) -> @location(0) vec4<f32> {
         let verts: Vec<u8> = quad.iter().flat_map(|v| v.iter().flat_map(|f| f.to_le_bytes())).collect();
         let indices: [u16; 6] = [0, 1, 2, 0, 2, 3];
         let index_data: Vec<u8> = indices.iter().flat_map(|i| i.to_le_bytes()).collect();
-        let draws = [DrawCmd { count: 6, instance_count: 1, first: 0, vertex_offset: 0, viewport: [0.0; 4], scissor: [0; 4] }];
+        let draws = [DrawCmd { count: 6, instance_count: 1, first: 0, vertex_offset: 0, viewport: [0.0; 4], scissor: [0; 4], depth_range: None, first_instance: 0 }];
         let (w, h) = (128u32, 128u32);
         let bg = [0.0, 0.0, 0.0, 1.0];
         // Render a textured, indexed-quad frame over `px` (all other geometry identical across calls).
@@ -8525,6 +12147,8 @@ fn main(@location(0) c: vec3<f32>) -> @location(0) vec4<f32> {
                 rgba: px,
                 format: vk::Format::R8G8B8A8_UNORM,
                 sampler: SamplerCfg { linear: false, repeat: false, ..Default::default() },
+                desc_id: None,
+                swizzle: vk::ComponentMapping::default(),
             }];
             let draw = ForwardedDraw {
                 vertex_spirv: &vs,
@@ -8548,6 +12172,10 @@ fn main(@location(0) c: vec3<f32>) -> @location(0) vec4<f32> {
                     storage: None,
                     raster_flags: 0,
                     color_write_mask: 0xf,
+                    clear_rect: None,
+                    blend_constants: [0.0; 4],
+                    instance_data: &[],
+                    instance_stride: 0,
                 }),
             };
             gpu.render_forwarded(w, h, bg, &draw).expect("textured render")
@@ -8613,14 +12241,14 @@ fn main(@location(0) c: vec3<f32>) -> @location(0) vec4<f32> {
         );
         use infinigpu_abi::wire::vk_vformat as V;
         let attrs = [
-            VertexAttr { location: 0, format: V::R32G32_SFLOAT, offset: 0 },
-            VertexAttr { location: 1, format: V::R32G32B32_SFLOAT, offset: 8 },
+            VertexAttr { location: 0, format: V::R32G32_SFLOAT, offset: 0, per_instance: false },
+            VertexAttr { location: 1, format: V::R32G32B32_SFLOAT, offset: 8, per_instance: false },
         ];
         // A small red triangle (pos vec2 + color vec3), stride 20.
         let tri: [[f32; 5]; 3] =
             [[0.0, -0.3, 1.0, 0.0, 0.0], [-0.3, 0.3, 1.0, 0.0, 0.0], [0.3, 0.3, 1.0, 0.0, 0.0]];
         let verts: Vec<u8> = tri.iter().flat_map(|v| v.iter().flat_map(|f| f.to_le_bytes())).collect();
-        let draws = [DrawCmd { count: 3, instance_count: 1, first: 0, vertex_offset: 0, viewport: [0.0; 4], scissor: [0; 4] }];
+        let draws = [DrawCmd { count: 3, instance_count: 1, first: 0, vertex_offset: 0, viewport: [0.0; 4], scissor: [0; 4], depth_range: None, first_instance: 0 }];
         let (w, h) = (128u32, 128u32);
         let bg = [0.0, 0.0, 0.0, 1.0];
 
@@ -8648,6 +12276,10 @@ fn main(@location(0) c: vec3<f32>) -> @location(0) vec4<f32> {
                     storage: None,
                     raster_flags: 0,
                     color_write_mask: 0xf,
+                    clear_rect: None,
+                    blend_constants: [0.0; 4],
+                    instance_data: &[],
+                    instance_stride: 0,
                 }),
             };
             let frame = gpu.render_forwarded(w, h, bg, &draw).expect("uniform render");
@@ -8701,13 +12333,13 @@ fn main(@location(0) c: vec3<f32>) -> @location(0) vec4<f32> {
         );
         use infinigpu_abi::wire::vk_vformat as V;
         let attrs = [
-            VertexAttr { location: 0, format: V::R32G32_SFLOAT, offset: 0 },
-            VertexAttr { location: 1, format: V::R32G32B32_SFLOAT, offset: 8 },
+            VertexAttr { location: 0, format: V::R32G32_SFLOAT, offset: 0, per_instance: false },
+            VertexAttr { location: 1, format: V::R32G32B32_SFLOAT, offset: 8, per_instance: false },
         ];
         let tri: [[f32; 5]; 3] =
             [[0.0, -0.3, 1.0, 0.0, 0.0], [-0.3, 0.3, 1.0, 0.0, 0.0], [0.3, 0.3, 1.0, 0.0, 0.0]];
         let verts: Vec<u8> = tri.iter().flat_map(|v| v.iter().flat_map(|f| f.to_le_bytes())).collect();
-        let draws = [DrawCmd { count: 3, instance_count: 1, first: 0, vertex_offset: 0, viewport: [0.0; 4], scissor: [0; 4] }];
+        let draws = [DrawCmd { count: 3, instance_count: 1, first: 0, vertex_offset: 0, viewport: [0.0; 4], scissor: [0; 4], depth_range: None, first_instance: 0 }];
         let (w, h) = (128u32, 128u32);
         let bg = [0.0, 0.0, 0.0, 1.0];
 
@@ -8735,6 +12367,10 @@ fn main(@location(0) c: vec3<f32>) -> @location(0) vec4<f32> {
                     storage: Some(StorageBlock { binding: 0, bytes: &ssbo }),
                     raster_flags: 0,
                     color_write_mask: 0xf,
+                    clear_rect: None,
+                    blend_constants: [0.0; 4],
+                    instance_data: &[],
+                    instance_stride: 0,
                 }),
             };
             let frame = gpu.render_forwarded(w, h, bg, &draw).expect("storage render");
@@ -8789,13 +12425,13 @@ fn main(@location(0) c: vec3<f32>) -> @location(0) vec4<f32> {
         );
         use infinigpu_abi::wire::vk_vformat as V;
         let attrs = [
-            VertexAttr { location: 0, format: V::R32G32_SFLOAT, offset: 0 },
-            VertexAttr { location: 1, format: V::R32G32B32_SFLOAT, offset: 8 },
+            VertexAttr { location: 0, format: V::R32G32_SFLOAT, offset: 0, per_instance: false },
+            VertexAttr { location: 1, format: V::R32G32B32_SFLOAT, offset: 8, per_instance: false },
         ];
         let tri: [[f32; 5]; 3] =
             [[0.0, -0.3, 1.0, 0.0, 0.0], [-0.3, 0.3, 1.0, 0.0, 0.0], [0.3, 0.3, 1.0, 0.0, 0.0]];
         let verts: Vec<u8> = tri.iter().flat_map(|v| v.iter().flat_map(|f| f.to_le_bytes())).collect();
-        let draws = [DrawCmd { count: 3, instance_count: 1, first: 0, vertex_offset: 0, viewport: [0.0; 4], scissor: [0; 4] }];
+        let draws = [DrawCmd { count: 3, instance_count: 1, first: 0, vertex_offset: 0, viewport: [0.0; 4], scissor: [0; 4], depth_range: None, first_instance: 0 }];
         let (w, h) = (128u32, 128u32);
         let bg = [0.0, 0.0, 0.0, 1.0];
 
@@ -8825,6 +12461,10 @@ fn main(@location(0) c: vec3<f32>) -> @location(0) vec4<f32> {
                     storage: Some(StorageBlock { binding: 1, bytes: &ssbo }),
                     raster_flags: 0,
                     color_write_mask: 0xf,
+                    clear_rect: None,
+                    blend_constants: [0.0; 4],
+                    instance_data: &[],
+                    instance_stride: 0,
                 }),
             };
             let frame = gpu.render_forwarded(w, h, bg, &draw).expect("compose render");
@@ -8888,8 +12528,8 @@ fn main(@location(0) c: vec3<f32>) -> @location(0) vec4<f32> {
         );
         use infinigpu_abi::wire::vk_vformat as V;
         let attrs = [
-            VertexAttr { location: 0, format: V::R32G32_SFLOAT, offset: 0 },
-            VertexAttr { location: 1, format: V::R32G32_SFLOAT, offset: 8 },
+            VertexAttr { location: 0, format: V::R32G32_SFLOAT, offset: 0, per_instance: false },
+            VertexAttr { location: 1, format: V::R32G32_SFLOAT, offset: 8, per_instance: false },
         ];
         let quad: [[f32; 4]; 4] =
             [[-1.0, -1.0, 0.0, 0.0], [1.0, -1.0, 1.0, 0.0], [1.0, 1.0, 1.0, 1.0], [-1.0, 1.0, 0.0, 1.0]];
@@ -8900,7 +12540,7 @@ fn main(@location(0) c: vec3<f32>) -> @location(0) vec4<f32> {
             255, 0, 0, 255, 0, 255, 0, 255, // red, green
             0, 0, 255, 255, 255, 255, 255, 255, // blue, white
         ];
-        let draws = [DrawCmd { count: 6, instance_count: 1, first: 0, vertex_offset: 0, viewport: [0.0; 4], scissor: [0; 4] }];
+        let draws = [DrawCmd { count: 6, instance_count: 1, first: 0, vertex_offset: 0, viewport: [0.0; 4], scissor: [0; 4], depth_range: None, first_instance: 0 }];
         let (w, h) = (128u32, 128u32);
         let bg = [0.0, 0.0, 0.0, 1.0];
 
@@ -8928,12 +12568,18 @@ fn main(@location(0) c: vec3<f32>) -> @location(0) vec4<f32> {
                         rgba: &tex_px,
                         format: vk::Format::R8G8B8A8_UNORM,
                         sampler: SamplerCfg { linear: false, repeat: false, ..Default::default() },
+                        desc_id: None,
+                        swizzle: vk::ComponentMapping::default(),
                     }],
                     tex_binding: 1, // image@1, sampler@2 — composes with the UBO@0
                     uniforms: vec![UniformBlock { binding: 0, bytes: &ubo }],
                     storage: None,
                     raster_flags: 0,
                     color_write_mask: 0xf,
+                    clear_rect: None,
+                    blend_constants: [0.0; 4],
+                    instance_data: &[],
+                    instance_stride: 0,
                 }),
             };
             gpu.render_forwarded(w, h, bg, &draw).expect("composed render")
@@ -9005,10 +12651,10 @@ fn main(@location(0) c: vec3<f32>) -> @location(0) vec4<f32> {
             naga::ShaderStage::Fragment,
         );
         use infinigpu_abi::wire::{cull_mode, raster_flags, vk_vformat as V};
-        let attrs = [VertexAttr { location: 0, format: V::R32G32_SFLOAT, offset: 0 }];
+        let attrs = [VertexAttr { location: 0, format: V::R32G32_SFLOAT, offset: 0, per_instance: false }];
         let tri: [[f32; 2]; 3] = [[0.0, -0.6], [-0.6, 0.6], [0.6, 0.6]];
         let verts: Vec<u8> = tri.iter().flat_map(|v| v.iter().flat_map(|f| f.to_le_bytes())).collect();
-        let draws = [DrawCmd { count: 3, instance_count: 1, first: 0, vertex_offset: 0, viewport: [0.0; 4], scissor: [0; 4] }];
+        let draws = [DrawCmd { count: 3, instance_count: 1, first: 0, vertex_offset: 0, viewport: [0.0; 4], scissor: [0; 4], depth_range: None, first_instance: 0 }];
         let (w, h) = (128u32, 128u32);
         let bg = [0.0, 0.0, 0.0, 1.0];
 
@@ -9035,6 +12681,10 @@ fn main(@location(0) c: vec3<f32>) -> @location(0) vec4<f32> {
                     storage: None,
                     raster_flags: rf,
                     color_write_mask: 0xf,
+                    clear_rect: None,
+                    blend_constants: [0.0; 4],
+                    instance_data: &[],
+                    instance_stride: 0,
                 }),
             };
             let frame = gpu.render_forwarded(w, h, bg, &draw).expect("cull render");
@@ -9079,11 +12729,11 @@ fn main(@location(0) c: vec3<f32>) -> @location(0) vec4<f32> {
             naga::ShaderStage::Fragment,
         );
         use infinigpu_abi::wire::{raster_flags, vk_vformat as V};
-        let attrs = [VertexAttr { location: 0, format: V::R32G32_SFLOAT, offset: 0 }];
+        let attrs = [VertexAttr { location: 0, format: V::R32G32_SFLOAT, offset: 0, per_instance: false }];
         // A big centred triangle so the centre pixel is definitely covered.
         let tri: [[f32; 2]; 3] = [[0.0, -0.8], [-0.8, 0.8], [0.8, 0.8]];
         let verts: Vec<u8> = tri.iter().flat_map(|v| v.iter().flat_map(|f| f.to_le_bytes())).collect();
-        let draws = [DrawCmd { count: 3, instance_count: 1, first: 0, vertex_offset: 0, viewport: [0.0; 4], scissor: [0; 4] }];
+        let draws = [DrawCmd { count: 3, instance_count: 1, first: 0, vertex_offset: 0, viewport: [0.0; 4], scissor: [0; 4], depth_range: None, first_instance: 0 }];
         let (w, h) = (64u32, 64u32);
         let bg = [1.0, 0.0, 0.0, 1.0]; // red background
 
@@ -9110,6 +12760,10 @@ fn main(@location(0) c: vec3<f32>) -> @location(0) vec4<f32> {
                     storage: None,
                     raster_flags: rf,
                     color_write_mask: 0xf,
+                    clear_rect: None,
+                    blend_constants: [0.0; 4],
+                    instance_data: &[],
+                    instance_stride: 0,
                 }),
             };
             let frame = gpu.render_forwarded(w, h, bg, &draw).expect("blend render");
@@ -9156,10 +12810,10 @@ fn main(@location(0) c: vec3<f32>) -> @location(0) vec4<f32> {
             naga::ShaderStage::Fragment,
         );
         use infinigpu_abi::wire::{raster_flags, vk_vformat as V};
-        let attrs = [VertexAttr { location: 0, format: V::R32G32_SFLOAT, offset: 0 }];
+        let attrs = [VertexAttr { location: 0, format: V::R32G32_SFLOAT, offset: 0, per_instance: false }];
         let tri: [[f32; 2]; 3] = [[0.0, -0.8], [-0.8, 0.8], [0.8, 0.8]];
         let verts: Vec<u8> = tri.iter().flat_map(|v| v.iter().flat_map(|f| f.to_le_bytes())).collect();
-        let draws = [DrawCmd { count: 3, instance_count: 1, first: 0, vertex_offset: 0, viewport: [0.0; 4], scissor: [0; 4] }];
+        let draws = [DrawCmd { count: 3, instance_count: 1, first: 0, vertex_offset: 0, viewport: [0.0; 4], scissor: [0; 4], depth_range: None, first_instance: 0 }];
         let (w, h) = (64u32, 64u32);
         let bg = [1.0, 0.0, 0.0, 1.0]; // red background
 
@@ -9197,6 +12851,10 @@ fn main(@location(0) c: vec3<f32>) -> @location(0) vec4<f32> {
                 storage: None,
                 raster_flags: additive,
                 color_write_mask: 0xf,
+                clear_rect: None,
+                blend_constants: [0.0; 4],
+                instance_data: &[],
+                instance_stride: 0,
             }),
         };
         let frame = gpu.render_forwarded(w, h, bg, &draw).expect("additive blend render");
@@ -9237,10 +12895,10 @@ fn main(@location(0) c: vec3<f32>) -> @location(0) vec4<f32> {
             naga::ShaderStage::Fragment,
         );
         use infinigpu_abi::wire::{raster_flags, vk_vformat as V};
-        let attrs = [VertexAttr { location: 0, format: V::R32G32_SFLOAT, offset: 0 }];
+        let attrs = [VertexAttr { location: 0, format: V::R32G32_SFLOAT, offset: 0, per_instance: false }];
         let tri: [[f32; 2]; 3] = [[0.0, -0.8], [-0.8, 0.8], [0.8, 0.8]];
         let verts: Vec<u8> = tri.iter().flat_map(|v| v.iter().flat_map(|f| f.to_le_bytes())).collect();
-        let draws = [DrawCmd { count: 3, instance_count: 1, first: 0, vertex_offset: 0, viewport: [0.0; 4], scissor: [0; 4] }];
+        let draws = [DrawCmd { count: 3, instance_count: 1, first: 0, vertex_offset: 0, viewport: [0.0; 4], scissor: [0; 4], depth_range: None, first_instance: 0 }];
         let (w, h) = (64u32, 64u32);
         let bg = [1.0, 0.0, 0.0, 1.0]; // red background
 
@@ -9267,6 +12925,10 @@ fn main(@location(0) c: vec3<f32>) -> @location(0) vec4<f32> {
                     storage: None,
                     raster_flags: rf,
                     color_write_mask: 0xf,
+                    clear_rect: None,
+                    blend_constants: [0.0; 4],
+                    instance_data: &[],
+                    instance_stride: 0,
                 }),
             };
             let frame = gpu.render_forwarded(w, h, bg, &draw).expect("depth-clamp render");
@@ -9316,8 +12978,8 @@ fn main(@location(0) c: vec3<f32>) -> @location(0) vec4<f32> {
         );
         use infinigpu_abi::wire::{sampler_flags, vk_vformat as V};
         let attrs = [
-            VertexAttr { location: 0, format: V::R32G32_SFLOAT, offset: 0 },
-            VertexAttr { location: 1, format: V::R32G32_SFLOAT, offset: 8 },
+            VertexAttr { location: 0, format: V::R32G32_SFLOAT, offset: 0, per_instance: false },
+            VertexAttr { location: 1, format: V::R32G32_SFLOAT, offset: 8, per_instance: false },
         ];
         // Fullscreen quad, but UV spans [-1,2] so the centre samples inside [0,1] and the corners far
         // outside — where the border colour (not the edge texel) must show under clamp-to-border.
@@ -9331,7 +12993,7 @@ fn main(@location(0) c: vec3<f32>) -> @location(0) vec4<f32> {
         let indices: [u16; 6] = [0, 1, 2, 0, 2, 3];
         let index_data: Vec<u8> = indices.iter().flat_map(|i| i.to_le_bytes()).collect();
         let red_px: [u8; 4] = [255, 0, 0, 255]; // 1×1 red texture
-        let draws = [DrawCmd { count: 6, instance_count: 1, first: 0, vertex_offset: 0, viewport: [0.0; 4], scissor: [0; 4] }];
+        let draws = [DrawCmd { count: 6, instance_count: 1, first: 0, vertex_offset: 0, viewport: [0.0; 4], scissor: [0; 4], depth_range: None, first_instance: 0 }];
         let (w, h) = (64u32, 64u32);
         let bg = [0.0, 0.0, 0.0, 1.0];
 
@@ -9352,12 +13014,16 @@ fn main(@location(0) c: vec3<f32>) -> @location(0) vec4<f32> {
                     draws: &draws,
                     depth: None,
                     push_constants: &[],
-                    textures: &[Texture { width: 1, height: 1, rgba: &red_px, format: vk::Format::R8G8B8A8_UNORM, sampler: cfg }],
+                    textures: &[Texture { width: 1, height: 1, rgba: &red_px, format: vk::Format::R8G8B8A8_UNORM, sampler: cfg, desc_id: None, swizzle: vk::ComponentMapping::default() }],
                     tex_binding: 0,
                     uniforms: vec![],
                     storage: None,
                     raster_flags: 0,
                     color_write_mask: 0xf,
+                    clear_rect: None,
+                    blend_constants: [0.0; 4],
+                    instance_data: &[],
+                    instance_stride: 0,
                 }),
             };
             let frame = gpu.render_forwarded(w, h, bg, &draw).expect("border render");
@@ -9369,11 +13035,16 @@ fn main(@location(0) c: vec3<f32>) -> @location(0) vec4<f32> {
         };
 
         let edge = SamplerCfg { linear: false, repeat: false, ..Default::default() };
+        // ABI 0.21: addressing is per axis, and this case clamps to border on BOTH — the corner probe
+        // is outside [0,1] in u and v alike, so a V axis left at clamp-to-edge would return the edge
+        // texel there and the test would be asserting the wrong thing.
         let border = SamplerCfg {
             linear: false,
             repeat: false,
             clamp_to_border: true,
             border: sampler_flags::BORDER_OPAQUE_WHITE as u8,
+            repeat_v: false,
+            clamp_to_border_v: true,
         };
         let (edge_corner, _edge_centre) = sample(edge);
         let (border_corner, border_centre) = sample(border);
@@ -9429,8 +13100,8 @@ fn main(@location(0) c: vec3<f32>) -> @location(0) vec4<f32> {
         );
         use infinigpu_abi::wire::vk_vformat as V;
         let attrs = [
-            VertexAttr { location: 0, format: V::R32G32_SFLOAT, offset: 0 },
-            VertexAttr { location: 1, format: V::R32G32_SFLOAT, offset: 8 },
+            VertexAttr { location: 0, format: V::R32G32_SFLOAT, offset: 0, per_instance: false },
+            VertexAttr { location: 1, format: V::R32G32_SFLOAT, offset: 8, per_instance: false },
         ];
         let quad: [[f32; 4]; 4] =
             [[-1.0, -1.0, 0.0, 0.0], [1.0, -1.0, 1.0, 0.0], [1.0, 1.0, 1.0, 1.0], [-1.0, 1.0, 0.0, 1.0]];
@@ -9439,13 +13110,13 @@ fn main(@location(0) c: vec3<f32>) -> @location(0) vec4<f32> {
         let index_data: Vec<u8> = indices.iter().flat_map(|i| i.to_le_bytes()).collect();
         let red: [u8; 4] = [255, 0, 0, 255];
         let blue: [u8; 4] = [0, 0, 255, 255];
-        let draws = [DrawCmd { count: 6, instance_count: 1, first: 0, vertex_offset: 0, viewport: [0.0; 4], scissor: [0; 4] }];
+        let draws = [DrawCmd { count: 6, instance_count: 1, first: 0, vertex_offset: 0, viewport: [0.0; 4], scissor: [0; 4], depth_range: None, first_instance: 0 }];
         let (w, h) = (64u32, 64u32);
         let bg = [0.0, 0.0, 0.0, 1.0];
         let nearest = SamplerCfg { linear: false, repeat: false, ..Default::default() };
         let textures = [
-            Texture { width: 1, height: 1, rgba: &red, format: vk::Format::R8G8B8A8_UNORM, sampler: nearest },
-            Texture { width: 1, height: 1, rgba: &blue, format: vk::Format::R8G8B8A8_UNORM, sampler: nearest },
+            Texture { width: 1, height: 1, rgba: &red, format: vk::Format::R8G8B8A8_UNORM, sampler: nearest, desc_id: None, swizzle: vk::ComponentMapping::default() },
+            Texture { width: 1, height: 1, rgba: &blue, format: vk::Format::R8G8B8A8_UNORM, sampler: nearest, desc_id: None, swizzle: vk::ComponentMapping::default() },
         ];
         let draw = ForwardedDraw {
             vertex_spirv: &vs,
@@ -9469,6 +13140,10 @@ fn main(@location(0) c: vec3<f32>) -> @location(0) vec4<f32> {
                 storage: None,
                 raster_flags: 0,
                 color_write_mask: 0xf,
+                clear_rect: None,
+                blend_constants: [0.0; 4],
+                instance_data: &[],
+                instance_stride: 0,
             }),
         };
         let frame = gpu.render_forwarded(w, h, bg, &draw).expect("two-texture render");
@@ -9482,5 +13157,975 @@ fn main(@location(0) c: vec3<f32>) -> @location(0) vec4<f32> {
         assert!(left[0] > 200 && left[2] < 60, "left half must sample texture 0 (red), got {left:?}");
         assert!(right[2] > 200 && right[0] < 60, "right half must sample texture 1 (blue), got {right:?}");
         eprintln!("forwarded_two_textures_sample_at_distinct_bindings: OK (left={left:?}, right={right:?})");
+    }
+
+    /// **ABI 0.24 SEGMENT BATCHING — a batched pass renders BIT-IDENTICALLY to the same segments sent
+    /// one at a time.** This is the whole correctness claim of the change, and it is asserted as an
+    /// equivalence rather than by probing colours: batching is only allowed to move WHERE the work is
+    /// submitted, never what it draws, so any difference at all — one pixel, one channel — is a bug.
+    ///
+    /// Three segments of one guest render pass, arranged so every property that could break is
+    /// observable: segment 0 CLEARS and draws a red band, segments 1 and 2 LOAD (residency) and draw a
+    /// green and a blue band. If a segment were dropped, reordered, or rendered over a clear instead
+    /// of over its predecessor, a band would be missing or the wrong colour — and the two runs would
+    /// diverge. Distinct target addresses keep the sequential run's resident surface from being the
+    /// one the batched run then draws onto.
+    #[test]
+    #[ignore = "needs a Vulkan GPU"]
+    fn forwarded_batch_matches_sequential_segments_on_gpu() {
+        let gpu = match HostGpu::open() {
+            Ok(g) => g,
+            Err(e) => {
+                eprintln!("skipping: no GPU ({e})");
+                return;
+            }
+        };
+        let vs = compile_wgsl(
+            "struct VOut { @builtin(position) pos: vec4<f32>, @location(0) col: vec3<f32> };\n\
+             @vertex fn main(@location(0) p: vec2<f32>, @location(1) c: vec3<f32>) -> VOut {\n\
+               return VOut(vec4<f32>(p, 0.0, 1.0), c);\n}",
+            naga::ShaderStage::Vertex,
+        );
+        let fs = compile_wgsl(
+            "@fragment fn main(@location(0) c: vec3<f32>) -> @location(0) vec4<f32> {\n\
+               return vec4<f32>(c, 1.0);\n}",
+            naga::ShaderStage::Fragment,
+        );
+        use infinigpu_abi::wire::vk_vformat as V;
+        let attrs = [
+            VertexAttr { location: 0, format: V::R32G32_SFLOAT, offset: 0, per_instance: false },
+            VertexAttr { location: 1, format: V::R32G32B32_SFLOAT, offset: 8, per_instance: false },
+        ];
+        // One horizontal band per segment, in its own NDC y-range and its own colour. Each band is a
+        // two-triangle strip of 4 vertices (pos.xy + rgb, stride 20).
+        let band = |y0: f32, y1: f32, c: [f32; 3]| -> Vec<u8> {
+            let v: [[f32; 5]; 4] = [
+                [-1.0, y0, c[0], c[1], c[2]],
+                [1.0, y0, c[0], c[1], c[2]],
+                [-1.0, y1, c[0], c[1], c[2]],
+                [1.0, y1, c[0], c[1], c[2]],
+            ];
+            v.iter().flat_map(|r| r.iter().flat_map(|f| f.to_le_bytes())).collect()
+        };
+        let bands = [
+            band(-1.0, -0.34, [1.0, 0.0, 0.0]),
+            band(-0.33, 0.33, [0.0, 1.0, 0.0]),
+            band(0.34, 1.0, [0.0, 0.0, 1.0]),
+        ];
+        let draws = [DrawCmd {
+            count: 4,
+            instance_count: 1,
+            first: 0,
+            vertex_offset: 0,
+            viewport: [0.0; 4],
+            scissor: [0; 4],
+            depth_range: None,
+            first_instance: 0,
+        }];
+        fn mk<'a>(
+            vs: &'a [u32],
+            fs: &'a [u32],
+            attrs: &'a [VertexAttr],
+            draws: &'a [DrawCmd],
+            verts: &'a [u8],
+        ) -> ForwardedDraw<'a> {
+            ForwardedDraw {
+            vertex_spirv: vs,
+            vertex_entry: c"main",
+            fragment_spirv: fs,
+            fragment_entry: c"main",
+            vertex_count: 0,
+            topology: 1, // TRIANGLE_STRIP
+            geometry: Some(Geometry {
+                vertex_data: verts,
+                vertex_stride: 20,
+                attrs,
+                index_data: &[],
+                index_u32: false,
+                draws,
+                depth: None,
+                push_constants: &[],
+                textures: &[],
+                tex_binding: 0,
+                uniforms: vec![],
+                storage: None,
+                raster_flags: 0,
+                color_write_mask: 0xf,
+                clear_rect: None,
+                blend_constants: [0.0; 4],
+                instance_data: &[],
+                instance_stride: 0,
+            }),
+        }
+        }
+        let (w, h) = (128u32, 128u32);
+        let bg = [0.0, 0.0, 0.0, 1.0];
+
+        // ---- run A: three separate submits, exactly as ABI 0.18 residency does it today ----------
+        let seq_target = 0xB000u64;
+        let mut sequential = Vec::new();
+        for (i, verts) in bands.iter().enumerate() {
+            let load = if i == 0 {
+                PassLoad::Clear
+            } else {
+                assert!(
+                    gpu.pass_resident(seq_target, w, h, 0, 1),
+                    "segment {i} must find the previous segment's surface resident"
+                );
+                PassLoad::Resident
+            };
+            let last = i + 1 == bands.len();
+            let d = mk(&vs, &fs, &attrs, &draws, verts);
+            gpu.render_forwarded_present(w, h, bg, load, 0, 1, seq_target, last, &d, |px| {
+                if last {
+                    sequential.extend_from_slice(px);
+                }
+                true
+            })
+            .expect("sequential segment renders");
+        }
+        assert_eq!(sequential.len(), (w * h * 4) as usize, "the last segment wrote the frame back");
+
+        // ---- run B: the same three segments as ONE batch -----------------------------------------
+        let segs: Vec<BatchSegment> = bands
+            .iter()
+            .map(|v| BatchSegment { bg, draw: mk(&vs, &fs, &attrs, &draws, v) })
+            .collect();
+        let mut batched = Vec::new();
+        gpu.render_forwarded_batch_present(
+            w,
+            h,
+            PassLoad::Clear,
+            0,
+            1, // single-sample
+            0xB100, // a DIFFERENT target, so this run cannot inherit run A's resident surface
+            true,
+            &segs,
+            |px| {
+                batched.extend_from_slice(px);
+                true
+            },
+        )
+        .expect("batched pass renders");
+
+        assert_eq!(batched.len(), sequential.len());
+        let diff = sequential
+            .iter()
+            .zip(batched.iter())
+            .filter(|(a, b)| a != b)
+            .count();
+        assert_eq!(
+            diff, 0,
+            "a batched render pass must be BIT-IDENTICAL to the same segments sent one at a time \
+             ({diff} of {} bytes differ)",
+            sequential.len()
+        );
+        // …and the frame is actually the three bands, not three identical blanks (which would make
+        // the equivalence above vacuous).
+        let at = |y: u32| {
+            let o = ((y * w + w / 2) * 4) as usize;
+            (batched[o], batched[o + 1], batched[o + 2])
+        };
+        let (top, mid, bot) = (at(8), at(h / 2), at(h - 8));
+        let three = [top, mid, bot];
+        assert!(
+            three.iter().all(|c| *c != (0, 0, 0)) && top != mid && mid != bot,
+            "the fixture must draw three DISTINCT non-black bands or the equivalence proves nothing \
+             (got {three:?})"
+        );
+        eprintln!(
+            "forwarded_batch_matches_sequential_segments_on_gpu: OK \
+             (3 segments, 1 submit, bit-identical; bands {three:?})"
+        );
+    }
+
+    /// **REGRESSION — a mid-batch cache eviction must not free a mesh the batch already bound.**
+    ///
+    /// This reproduces a real GPU fault. `get_or_upload_geometry` used to bulk-drain the geometry
+    /// cache inline, on the insert that crossed its cap, justified by "this frame binds only the mesh
+    /// we are about to insert". Segment batching (ABI 0.24) records N segments into ONE command buffer
+    /// before submitting any of them, so segment i's miss could destroy the vertex buffers segments
+    /// 0..i-1 were already recorded to bind. On the A5000 that surfaced as
+    /// **Xid 31 — MMU Fault, ENGINE GRAPHICS GPCCLIENT_PE_0, FAULT_PTE ACCESS_TYPE_VIRT_READ** — and
+    /// then `VK_ERROR_DEVICE_LOST` on every subsequent submit, i.e. the whole VM's rendering stopped.
+    ///
+    /// `INFINIGPU_MAX_CACHED_GEOM=2` forces the eviction with 8 tiny meshes instead of 256 real ones.
+    /// Every segment carries a DISTINCT mesh, so each is a cache miss and the cap is crossed several
+    /// times mid-batch. The assertion is the same bit-identity as the plain batch test: if anything
+    /// was freed underneath the command buffer, the render either faults or differs.
+    #[test]
+    #[ignore = "needs a Vulkan GPU"]
+    fn batch_survives_a_geometry_cache_eviction_mid_record() {
+        // SAFETY: the GPU tests in this crate are run with `--test-threads=1` (documented in the
+        // repo's verify command), and the value is read once by `HostGpu::open()` below.
+        unsafe { std::env::set_var("INFINIGPU_MAX_CACHED_GEOM", "2") };
+        let gpu = match HostGpu::open() {
+            Ok(g) => g,
+            Err(e) => {
+                eprintln!("skipping: no GPU ({e})");
+                unsafe { std::env::remove_var("INFINIGPU_MAX_CACHED_GEOM") };
+                return;
+            }
+        };
+        let vs = compile_wgsl(
+            "struct VOut { @builtin(position) pos: vec4<f32>, @location(0) col: vec3<f32> };\n\
+             @vertex fn main(@location(0) p: vec2<f32>, @location(1) c: vec3<f32>) -> VOut {\n\
+               return VOut(vec4<f32>(p, 0.0, 1.0), c);\n}",
+            naga::ShaderStage::Vertex,
+        );
+        let fs = compile_wgsl(
+            "@fragment fn main(@location(0) c: vec3<f32>) -> @location(0) vec4<f32> {\n\
+               return vec4<f32>(c, 1.0);\n}",
+            naga::ShaderStage::Fragment,
+        );
+        use infinigpu_abi::wire::vk_vformat as V;
+        let attrs = [
+            VertexAttr { location: 0, format: V::R32G32_SFLOAT, offset: 0, per_instance: false },
+            VertexAttr { location: 1, format: V::R32G32B32_SFLOAT, offset: 8, per_instance: false },
+        ];
+        // N horizontal bands, each its own y-range AND its own colour ⇒ N distinct `geom_key`s ⇒ N
+        // consecutive cache misses inside one batch.
+        const N: usize = 8;
+        let bands: Vec<Vec<u8>> = (0..N)
+            .map(|i| {
+                let t = i as f32 / N as f32;
+                let (y0, y1) = (-1.0 + 2.0 * t, -1.0 + 2.0 * (t + 1.0 / N as f32) - 0.02);
+                let c = [1.0 - t, t, 0.25 + 0.5 * t];
+                let v: [[f32; 5]; 4] = [
+                    [-1.0, y0, c[0], c[1], c[2]],
+                    [1.0, y0, c[0], c[1], c[2]],
+                    [-1.0, y1, c[0], c[1], c[2]],
+                    [1.0, y1, c[0], c[1], c[2]],
+                ];
+                v.iter().flat_map(|r| r.iter().flat_map(|f| f.to_le_bytes())).collect()
+            })
+            .collect();
+        let draws = [DrawCmd {
+            count: 4,
+            instance_count: 1,
+            first: 0,
+            vertex_offset: 0,
+            viewport: [0.0; 4],
+            scissor: [0; 4],
+            depth_range: None,
+            first_instance: 0,
+        }];
+        fn mk2<'a>(
+            vs: &'a [u32],
+            fs: &'a [u32],
+            attrs: &'a [VertexAttr],
+            draws: &'a [DrawCmd],
+            verts: &'a [u8],
+        ) -> ForwardedDraw<'a> {
+            ForwardedDraw {
+                vertex_spirv: vs,
+                vertex_entry: c"main",
+                fragment_spirv: fs,
+                fragment_entry: c"main",
+                vertex_count: 0,
+                topology: 1,
+                geometry: Some(Geometry {
+                    vertex_data: verts,
+                    vertex_stride: 20,
+                    attrs,
+                    index_data: &[],
+                    index_u32: false,
+                    draws,
+                    depth: None,
+                    push_constants: &[],
+                    textures: &[],
+                    tex_binding: 0,
+                    uniforms: vec![],
+                    storage: None,
+                    raster_flags: 0,
+                    color_write_mask: 0xf,
+                    clear_rect: None,
+                    blend_constants: [0.0; 4],
+                    instance_data: &[],
+                    instance_stride: 0,
+                }),
+            }
+        }
+        let (w, h) = (128u32, 128u32);
+        let bg = [0.0, 0.0, 0.0, 1.0];
+
+        let seq_target = 0xC000u64;
+        let mut sequential = Vec::new();
+        for (i, verts) in bands.iter().enumerate() {
+            let load = if i == 0 { PassLoad::Clear } else { PassLoad::Resident };
+            let last = i + 1 == N;
+            let d = mk2(&vs, &fs, &attrs, &draws, verts);
+            gpu.render_forwarded_present(w, h, bg, load, 0, 1, seq_target, last, &d, |px| {
+                if last {
+                    sequential.extend_from_slice(px);
+                }
+                true
+            })
+            .expect("sequential segment renders");
+        }
+
+        let segs: Vec<BatchSegment> = bands
+            .iter()
+            .map(|v| BatchSegment { bg, draw: mk2(&vs, &fs, &attrs, &draws, v) })
+            .collect();
+        let mut batched = Vec::new();
+        gpu.render_forwarded_batch_present(w, h, PassLoad::Clear, 0, 1, 0xC100, true, &segs, |px| {
+            batched.extend_from_slice(px);
+            true
+        })
+        .expect("batched pass renders across a geometry-cache eviction");
+        unsafe { std::env::remove_var("INFINIGPU_MAX_CACHED_GEOM") };
+
+        assert_eq!(batched.len(), sequential.len());
+        let diff = sequential.iter().zip(batched.iter()).filter(|(a, b)| a != b).count();
+        assert_eq!(
+            diff, 0,
+            "a batch that crosses the geometry-cache cap mid-record must still be bit-identical to \
+             the sequential run ({diff} of {} bytes differ) — a mesh was freed underneath the \
+             command buffer",
+            sequential.len()
+        );
+        // Every band must be present and distinct: an evicted mesh renders as nothing (the draw
+        // fetches freed memory), so a vacuous all-black frame must not pass.
+        let at = |y: u32| {
+            let o = ((y * w + w / 2) * 4) as usize;
+            (batched[o], batched[o + 1], batched[o + 2])
+        };
+        let probes: Vec<_> = (0..N).map(|i| at((i as u32 * h / N as u32) + h / (2 * N as u32))).collect();
+        assert!(
+            probes.iter().all(|c| *c != (0, 0, 0)),
+            "every one of the {N} meshes must have drawn — a black band means its buffer was freed \
+             ({probes:?})"
+        );
+        eprintln!("batch_survives_a_geometry_cache_eviction_mid_record: OK ({N} distinct meshes, cap 2)");
+    }
+
+    /// Build one segment of the descriptor-arena fixtures: a full-width band at row-band `i` of `n`,
+    /// whose colour comes from a **UBO** (so every segment allocates uniform storage and a descriptor
+    /// set) rather than from the vertex stream. Colour and geometry both vary with `i`, so a segment
+    /// that ends up reading another segment's uniform range, or binding another segment's descriptor
+    /// set, paints a visibly wrong band instead of failing silently.
+    #[cfg(test)]
+    fn arena_band_fixture(i: usize, n: usize) -> (Vec<u8>, Vec<u8>) {
+        let t = i as f32 / n as f32;
+        let (y0, y1) = (-1.0 + 2.0 * t, -1.0 + 2.0 * (t + 1.0 / n as f32) - 0.02);
+        let v: [[f32; 2]; 4] = [[-1.0, y0], [1.0, y0], [-1.0, y1], [1.0, y1]];
+        let verts = v.iter().flat_map(|r| r.iter().flat_map(|f| f.to_le_bytes())).collect();
+        // vec4 colour, std140 — distinct per band and never black, so "nothing drew" cannot pass.
+        let col = [0.15 + 0.8 * t, 0.9 - 0.7 * t, 0.25 + 0.5 * (1.0 - t), 1.0f32];
+        let ubo = col.iter().flat_map(|f| f.to_le_bytes()).collect();
+        (verts, ubo)
+    }
+
+    /// **The equivalence the descriptor arena rests on.** Pooling the descriptor sets across submits
+    /// and suballocating every UBO/SSBO out of one persistent, permanently-mapped buffer replaces a
+    /// `vkCreateDescriptorPool` + a `vkAllocateMemory` per uniform block per SEGMENT — measured at
+    /// ~50 % of a segment on the live desktop. It is only allowed to do that if the pixels are
+    /// *identical*, so this renders the same multi-segment pass on two `HostGpu`s — one with
+    /// `INFINIGPU_DESC_ARENA=0` (the historical allocate-and-free-per-segment path) and one with it
+    /// on — and requires the two frames to be **bit-identical**.
+    ///
+    /// The fixture puts each band's colour in its own UBO precisely because that is what moved: a
+    /// suballocated uniform lives at a non-zero OFFSET inside a shared buffer, so a forgotten
+    /// `VkDescriptorBufferInfo::offset`, a misaligned one, or a range reused between two segments all
+    /// show up as a band with the wrong colour — a frame that still looks plausible, which is why the
+    /// assertion is byte equality and not "it rendered".
+    #[test]
+    #[ignore = "needs a Vulkan GPU"]
+    fn descriptor_arena_matches_the_per_segment_allocation_path_on_gpu() {
+        const N: usize = 6;
+        let vs = compile_wgsl(
+            "@vertex fn main(@location(0) p: vec2<f32>) -> @builtin(position) vec4<f32> {\n\
+               return vec4<f32>(p, 0.0, 1.0);\n}",
+            naga::ShaderStage::Vertex,
+        );
+        let fs = compile_wgsl(
+            "struct U { col: vec4<f32> };\n\
+             @group(0) @binding(0) var<uniform> u: U;\n\
+             @fragment fn main() -> @location(0) vec4<f32> { return u.col; }",
+            naga::ShaderStage::Fragment,
+        );
+        use infinigpu_abi::wire::vk_vformat as V;
+        let attrs = [VertexAttr { location: 0, format: V::R32G32_SFLOAT, offset: 0, per_instance: false }];
+        let draws = [DrawCmd {
+            count: 4,
+            instance_count: 1,
+            first: 0,
+            vertex_offset: 0,
+            viewport: [0.0; 4],
+            scissor: [0; 4],
+            depth_range: None,
+            first_instance: 0,
+        }];
+        let fixtures: Vec<(Vec<u8>, Vec<u8>)> = (0..N).map(|i| arena_band_fixture(i, N)).collect();
+        let (w, h) = (128u32, 128u32);
+        let bg = [0.0, 0.0, 0.0, 1.0];
+
+        // One arm: open a HostGpu with the arena in the requested state and render the batch.
+        let run = |arena: &str, target: u64| -> Option<Vec<u8>> {
+            // SAFETY: the GPU tests in this crate run with `--test-threads=1` (documented in the
+            // repo's verify command) and the value is read once, by the `HostGpu::open()` below.
+            unsafe { std::env::set_var("INFINIGPU_DESC_ARENA", arena) };
+            let gpu = match HostGpu::open() {
+                Ok(g) => g,
+                Err(e) => {
+                    eprintln!("skipping: no GPU ({e})");
+                    unsafe { std::env::remove_var("INFINIGPU_DESC_ARENA") };
+                    return None;
+                }
+            };
+            let segs: Vec<BatchSegment> = fixtures
+                .iter()
+                .map(|(verts, ubo)| BatchSegment {
+                    bg,
+                    draw: ForwardedDraw {
+                        vertex_spirv: &vs,
+                        vertex_entry: c"main",
+                        fragment_spirv: &fs,
+                        fragment_entry: c"main",
+                        vertex_count: 0,
+                        topology: 1,
+                        geometry: Some(Geometry {
+                            vertex_data: verts,
+                            vertex_stride: 8,
+                            attrs: &attrs,
+                            index_data: &[],
+                            index_u32: false,
+                            draws: &draws,
+                            depth: None,
+                            push_constants: &[],
+                            textures: &[],
+                            tex_binding: 0,
+                            uniforms: vec![UniformBlock { binding: 0, bytes: ubo }],
+                            storage: None,
+                            raster_flags: 0,
+                            color_write_mask: 0xf,
+                            clear_rect: None,
+                            blend_constants: [0.0; 4],
+                            instance_data: &[],
+                            instance_stride: 0,
+                        }),
+                    },
+                })
+                .collect();
+            let mut out = Vec::new();
+            gpu.render_forwarded_batch_present(w, h, PassLoad::Clear, 0, 1, target, true, &segs, |px| {
+                out.extend_from_slice(px);
+                true
+            })
+            .expect("batched pass renders");
+            unsafe { std::env::remove_var("INFINIGPU_DESC_ARENA") };
+            Some(out)
+        };
+
+        let Some(off) = run("0", 0xD000) else { return };
+        let Some(on) = run("1", 0xD000) else { return };
+        assert_eq!(off.len(), on.len());
+        let diff = off.iter().zip(on.iter()).filter(|(a, b)| a != b).count();
+        assert_eq!(
+            diff, 0,
+            "the pooled-descriptor / suballocated-UBO path must be bit-identical to the per-segment \
+             allocate-and-free path ({diff} of {} bytes differ)",
+            off.len()
+        );
+        // The fixture has to be able to FAIL: N distinct, non-black bands, or a uniform mix-up
+        // would have nothing to show.
+        let at = |px: &[u8], y: u32| {
+            let o = ((y * w + w / 2) * 4) as usize;
+            (px[o], px[o + 1], px[o + 2])
+        };
+        let bands: Vec<_> =
+            (0..N).map(|i| at(&on, (i as u32 * h / N as u32) + h / (2 * N as u32))).collect();
+        assert!(
+            bands.iter().all(|c| *c != (0, 0, 0)),
+            "every band must have drawn its own UBO colour — a black band means the uniform never \
+             reached the shader ({bands:?})"
+        );
+        let mut uniq = bands.clone();
+        uniq.sort_unstable();
+        uniq.dedup();
+        assert_eq!(
+            uniq.len(),
+            N,
+            "the {N} bands must be DISTINCT or two segments sharing one uniform range would pass \
+             unnoticed ({bands:?})"
+        );
+        eprintln!(
+            "descriptor_arena_matches_the_per_segment_allocation_path_on_gpu: OK \
+             ({N} segments, bit-identical, bands {bands:?})"
+        );
+    }
+
+    /// The same equivalence as `descriptor_arena_matches_the_per_segment_allocation_path_on_gpu`, but
+    /// on the shape the LIVE COMPOSITOR actually sends after ABI 0.25: one **textured** quad per
+    /// segment, several segments to a batch, each sampling a different image, with a UBO alongside.
+    ///
+    /// Written to attribute a live black-desktop regression rather than to explore: the arena moved
+    /// descriptor-set allocation and uniform storage, and the compositor's frame is ~4 segments of
+    /// exactly this form. If pooling could disturb a textured multi-segment batch, this is where it
+    /// would show — each segment's texture is a distinct solid colour, so a set bound to the wrong
+    /// segment's texture, an unwritten sampler, or a recycled uniform range all come out as a wrong
+    /// or black band rather than as a crash.
+    #[test]
+    #[ignore = "needs a Vulkan GPU"]
+    fn descriptor_arena_matches_on_a_textured_multi_segment_batch_on_gpu() {
+        const N: usize = 5;
+        let vs = compile_wgsl(
+            "struct VOut { @builtin(position) pos: vec4<f32>, @location(0) uv: vec2<f32> };\n\
+             @vertex fn main(@location(0) p: vec2<f32>, @location(1) uv: vec2<f32>) -> VOut {\n\
+               return VOut(vec4<f32>(p, 0.0, 1.0), uv);\n}",
+            naga::ShaderStage::Vertex,
+        );
+        let fs = compile_wgsl(
+            "struct U { tint: vec4<f32> };\n\
+             @group(0) @binding(0) var<uniform> u: U;\n\
+             @group(0) @binding(1) var t0: texture_2d<f32>;\n\
+             @group(0) @binding(2) var s0: sampler;\n\
+             @fragment fn main(@location(0) uv: vec2<f32>) -> @location(0) vec4<f32> {\n\
+               return textureSample(t0, s0, uv) * u.tint;\n}",
+            naga::ShaderStage::Fragment,
+        );
+        use infinigpu_abi::wire::vk_vformat as V;
+        let attrs = [
+            VertexAttr { location: 0, format: V::R32G32_SFLOAT, offset: 0, per_instance: false },
+            VertexAttr { location: 1, format: V::R32G32_SFLOAT, offset: 8, per_instance: false },
+        ];
+        let draws = [DrawCmd {
+            count: 4,
+            instance_count: 1,
+            first: 0,
+            vertex_offset: 0,
+            viewport: [0.0; 4],
+            scissor: [0; 4],
+            depth_range: None,
+            first_instance: 0,
+        }];
+        // Band `i` covers its own horizontal strip, samples its own 2x2 texture and tints it with its
+        // own UBO — so texture, geometry and uniform all vary together, exactly as they do per segment
+        // on the desktop.
+        let (w, h) = (128u32, 128u32);
+        let bg = [0.0, 0.0, 0.0, 1.0];
+        let fixtures: Vec<(Vec<u8>, Vec<u8>, Vec<u8>)> = (0..N)
+            .map(|i| {
+                let t = i as f32 / N as f32;
+                let (y0, y1) = (-1.0 + 2.0 * t, -1.0 + 2.0 * (t + 1.0 / N as f32) - 0.02);
+                let q: [[f32; 4]; 4] =
+                    [[-1.0, y0, 0.0, 0.0], [1.0, y0, 1.0, 0.0], [-1.0, y1, 0.0, 1.0], [1.0, y1, 1.0, 1.0]];
+                let verts = q.iter().flat_map(|v| v.iter().flat_map(|f| f.to_le_bytes())).collect();
+                // A distinct 2x2 texel block per band (never black, never equal to another band's).
+                let base = (30 + 40 * i) as u8;
+                let px: Vec<u8> = (0..4)
+                    .flat_map(|k| [base, 255 - base, (base / 2).wrapping_add(k * 7), 255])
+                    .collect();
+                let tint = [1.0f32, 1.0, 1.0, 1.0];
+                let ubo = tint.iter().flat_map(|f| f.to_le_bytes()).collect();
+                (verts, px, ubo)
+            })
+            .collect();
+
+        let run = |arena: &str, target: u64| -> Option<Vec<u8>> {
+            // SAFETY: `--test-threads=1`; read once by the `HostGpu::open()` below.
+            unsafe { std::env::set_var("INFINIGPU_DESC_ARENA", arena) };
+            let gpu = match HostGpu::open() {
+                Ok(g) => g,
+                Err(e) => {
+                    eprintln!("skipping: no GPU ({e})");
+                    unsafe { std::env::remove_var("INFINIGPU_DESC_ARENA") };
+                    return None;
+                }
+            };
+            let nearest = SamplerCfg { linear: false, repeat: false, ..Default::default() };
+            let texs: Vec<[Texture; 1]> = fixtures
+                .iter()
+                .map(|(_, px, _)| {
+                    [Texture {
+                        width: 2,
+                        height: 2,
+                        rgba: px,
+                        format: vk::Format::R8G8B8A8_UNORM,
+                        sampler: nearest,
+                        desc_id: Some((0, 1)),
+                        swizzle: vk::ComponentMapping::default(),
+                    }]
+                })
+                .collect();
+            let segs: Vec<BatchSegment> = fixtures
+                .iter()
+                .zip(texs.iter())
+                .map(|((verts, _, ubo), tx)| BatchSegment {
+                    bg,
+                    draw: ForwardedDraw {
+                        vertex_spirv: &vs,
+                        vertex_entry: c"main",
+                        fragment_spirv: &fs,
+                        fragment_entry: c"main",
+                        vertex_count: 0,
+                        topology: 1,
+                        geometry: Some(Geometry {
+                            vertex_data: verts,
+                            vertex_stride: 16,
+                            attrs: &attrs,
+                            index_data: &[],
+                            index_u32: false,
+                            draws: &draws,
+                            depth: None,
+                            push_constants: &[],
+                            textures: tx,
+                            tex_binding: 1,
+                            uniforms: vec![UniformBlock { binding: 0, bytes: ubo }],
+                            storage: None,
+                            raster_flags: 0,
+                            color_write_mask: 0xf,
+                            clear_rect: None,
+                            blend_constants: [0.0; 4],
+                            instance_data: &[],
+                            instance_stride: 0,
+                        }),
+                    },
+                })
+                .collect();
+            let mut out = Vec::new();
+            gpu.render_forwarded_batch_present(w, h, PassLoad::Clear, 0, 1, target, true, &segs, |px| {
+                out.extend_from_slice(px);
+                true
+            })
+            .expect("textured batched pass renders");
+            unsafe { std::env::remove_var("INFINIGPU_DESC_ARENA") };
+            Some(out)
+        };
+
+        let Some(off) = run("0", 0xD400) else { return };
+        let Some(on) = run("1", 0xD400) else { return };
+        assert_eq!(off.len(), on.len());
+        let diff = off.iter().zip(on.iter()).filter(|(a, b)| a != b).count();
+        assert_eq!(
+            diff, 0,
+            "a TEXTURED multi-segment batch (the live compositor's shape) must be bit-identical with \
+             the arena on and off ({diff} of {} bytes differ)",
+            off.len()
+        );
+        let at = |px: &[u8], y: u32| {
+            let o = ((y * w + w / 2) * 4) as usize;
+            (px[o], px[o + 1], px[o + 2])
+        };
+        let bands: Vec<_> =
+            (0..N).map(|i| at(&on, (i as u32 * h / N as u32) + h / (2 * N as u32))).collect();
+        let mut uniq = bands.clone();
+        uniq.sort_unstable();
+        uniq.dedup();
+        assert!(
+            bands.iter().all(|c| *c != (0, 0, 0)) && uniq.len() == N,
+            "all {N} textured bands must have sampled their OWN texture — a black band is exactly the \
+             live symptom this test exists to attribute ({bands:?})"
+        );
+        eprintln!(
+            "descriptor_arena_matches_on_a_textured_multi_segment_batch_on_gpu: OK \
+             ({N} textured segments, bit-identical, bands {bands:?})"
+        );
+    }
+
+    /// **REGRESSION — an arena that runs out MID-BATCH must spill, never rewind.**
+    ///
+    /// The sibling hazard to `batch_survives_a_geometry_cache_eviction_mid_record`, and the reason
+    /// the arena is recycled only in `begin_frame_pools`: a batch records N segments into ONE command
+    /// buffer, so `vkResetDescriptorPool` or a rewound bump cursor partway through would hand the GPU
+    /// descriptors and uniform bytes that earlier segments are already recorded to read. The geometry
+    /// cache's version of this mistake produced an `Xid 31` MMU fault — but its regression test
+    /// records that at 128×128 it did **not** fault, it silently rendered 32 640 of 65 536 bytes
+    /// wrong, so this asserts bit-identity too rather than "it survived".
+    ///
+    /// `INFINIGPU_ARENA_POOL_SETS=1` + `INFINIGPU_ARENA_CHUNK_BYTES=256` shrink both arenas to less
+    /// than ONE segment's worth, so every segment of the batch spills to a new pool/chunk and the
+    /// later ones fall past the caps onto the per-segment fallback — all three paths, in one pass.
+    #[test]
+    #[ignore = "needs a Vulkan GPU"]
+    fn batch_survives_a_descriptor_arena_spill_mid_record() {
+        // SAFETY: `--test-threads=1`; both are read once by `HostGpu::open()` below.
+        unsafe {
+            std::env::set_var("INFINIGPU_ARENA_POOL_SETS", "1");
+            std::env::set_var("INFINIGPU_ARENA_CHUNK_BYTES", "256");
+        }
+        let clear = || unsafe {
+            std::env::remove_var("INFINIGPU_ARENA_POOL_SETS");
+            std::env::remove_var("INFINIGPU_ARENA_CHUNK_BYTES");
+        };
+        let gpu = match HostGpu::open() {
+            Ok(g) => g,
+            Err(e) => {
+                eprintln!("skipping: no GPU ({e})");
+                clear();
+                return;
+            }
+        };
+        const N: usize = 8;
+        let vs = compile_wgsl(
+            "@vertex fn main(@location(0) p: vec2<f32>) -> @builtin(position) vec4<f32> {\n\
+               return vec4<f32>(p, 0.0, 1.0);\n}",
+            naga::ShaderStage::Vertex,
+        );
+        let fs = compile_wgsl(
+            "struct U { col: vec4<f32> };\n\
+             @group(0) @binding(0) var<uniform> u: U;\n\
+             @fragment fn main() -> @location(0) vec4<f32> { return u.col; }",
+            naga::ShaderStage::Fragment,
+        );
+        use infinigpu_abi::wire::vk_vformat as V;
+        let attrs = [VertexAttr { location: 0, format: V::R32G32_SFLOAT, offset: 0, per_instance: false }];
+        let draws = [DrawCmd {
+            count: 4,
+            instance_count: 1,
+            first: 0,
+            vertex_offset: 0,
+            viewport: [0.0; 4],
+            scissor: [0; 4],
+            depth_range: None,
+            first_instance: 0,
+        }];
+        let fixtures: Vec<(Vec<u8>, Vec<u8>)> = (0..N).map(|i| arena_band_fixture(i, N)).collect();
+        // A `fn` rather than a closure: every borrow has to share ONE lifetime, which closure
+        // inference will not do for a returned borrowing struct.
+        #[allow(clippy::too_many_arguments)]
+        fn mk<'a>(
+            vs: &'a [u32],
+            fs: &'a [u32],
+            attrs: &'a [VertexAttr],
+            draws: &'a [DrawCmd],
+            verts: &'a [u8],
+            ubo: &'a [u8],
+        ) -> ForwardedDraw<'a> {
+            ForwardedDraw {
+                vertex_spirv: vs,
+                vertex_entry: c"main",
+                fragment_spirv: fs,
+                fragment_entry: c"main",
+                vertex_count: 0,
+                topology: 1,
+                geometry: Some(Geometry {
+                    vertex_data: verts,
+                    vertex_stride: 8,
+                    attrs,
+                    index_data: &[],
+                    index_u32: false,
+                    draws,
+                    depth: None,
+                    push_constants: &[],
+                    textures: &[],
+                    tex_binding: 0,
+                    uniforms: vec![UniformBlock { binding: 0, bytes: ubo }],
+                    storage: None,
+                    raster_flags: 0,
+                    color_write_mask: 0xf,
+                    clear_rect: None,
+                    blend_constants: [0.0; 4],
+                    instance_data: &[],
+                    instance_stride: 0,
+                }),
+            }
+        }
+        let (w, h) = (128u32, 128u32);
+        let bg = [0.0, 0.0, 0.0, 1.0];
+
+        // Reference: the same segments one submit at a time — one segment can never observe another
+        // segment's arena range, so this is the answer a spilling batch has to reproduce exactly.
+        let mut sequential = Vec::new();
+        for (i, (verts, ubo)) in fixtures.iter().enumerate() {
+            let load = if i == 0 { PassLoad::Clear } else { PassLoad::Resident };
+            let last = i + 1 == N;
+            let d = mk(&vs, &fs, &attrs, &draws, verts, ubo);
+            gpu.render_forwarded_present(w, h, bg, load, 0, 1, 0xD200, last, &d, |px| {
+                if last {
+                    sequential.extend_from_slice(px);
+                }
+                true
+            })
+            .expect("sequential segment renders");
+        }
+        let segs: Vec<BatchSegment> = fixtures
+            .iter()
+            .map(|(verts, ubo)| BatchSegment { bg, draw: mk(&vs, &fs, &attrs, &draws, verts, ubo) })
+            .collect();
+        let mut batched = Vec::new();
+        gpu.render_forwarded_batch_present(w, h, PassLoad::Clear, 0, 1, 0xD300, true, &segs, |px| {
+            batched.extend_from_slice(px);
+            true
+        })
+        .expect("batched pass renders across an arena spill");
+        clear();
+
+        assert_eq!(batched.len(), sequential.len());
+        let diff = sequential.iter().zip(batched.iter()).filter(|(a, b)| a != b).count();
+        assert_eq!(
+            diff, 0,
+            "a batch that exhausts the descriptor pool AND the uniform arena mid-record must still \
+             be bit-identical to the sequential run ({diff} of {} bytes differ) — a descriptor set \
+             or a uniform range was recycled underneath the command buffer",
+            sequential.len()
+        );
+        let at = |y: u32| {
+            let o = ((y * w + w / 2) * 4) as usize;
+            (batched[o], batched[o + 1], batched[o + 2])
+        };
+        let bands: Vec<_> =
+            (0..N).map(|i| at((i as u32 * h / N as u32) + h / (2 * N as u32))).collect();
+        let mut uniq = bands.clone();
+        uniq.sort_unstable();
+        uniq.dedup();
+        assert!(
+            bands.iter().all(|c| *c != (0, 0, 0)) && uniq.len() == N,
+            "the {N} bands must all have drawn and be DISTINCT, else a recycled uniform range would \
+             pass unnoticed ({bands:?})"
+        );
+        eprintln!(
+            "batch_survives_a_descriptor_arena_spill_mid_record: OK \
+             ({N} segments, 1-set pools / 256-byte chunks, bit-identical)"
+        );
+    }
+
+    /// **The equivalence the guest's INDEX SPAN rests on.** The ICD forwards only
+    /// `[min(first), max(first + count))` of the bound index buffer and rebases each indexed draw's
+    /// `firstIndex` into it, instead of shipping the whole buffer (measured at 1 MiB per segment —
+    /// 99.3 % of the payload — because zink sub-allocates every draw inside one streaming index
+    /// buffer). That is only sound if the host renders a rebased sub-range EXACTLY as it renders the
+    /// full buffer with the original `firstIndex`. This asserts that directly, on the GPU, and it is
+    /// the reason the change needed no wire field: `DrawCmdWire::first` always meant "offset into the
+    /// forwarded index data", and the data merely used to start at element 0.
+    ///
+    /// The fixture makes a wrong answer visible rather than plausible: the index buffer's leading
+    /// region indexes a DIFFERENT, wrongly-coloured triangle, so forwarding the span but forgetting
+    /// the rebase (or rebasing a non-indexed draw) draws the decoy instead of the real geometry —
+    /// a frame that still looks like a triangle. Both `u16` and `u32` strides are covered, because the
+    /// span arithmetic converts elements to bytes and a stride slip would land mid-index.
+    #[test]
+    #[ignore = "needs a Vulkan GPU"]
+    fn forwarded_index_span_rebase_matches_the_whole_buffer_on_gpu() {
+        let gpu = match HostGpu::open() {
+            Ok(g) => g,
+            Err(e) => {
+                eprintln!("skipping: no GPU ({e})");
+                return;
+            }
+        };
+        let vs = compile_wgsl(
+            "struct VOut { @builtin(position) pos: vec4<f32>, @location(0) col: vec3<f32> };\n\
+             @vertex fn main(@location(0) p: vec2<f32>, @location(1) c: vec3<f32>) -> VOut {\n\
+               return VOut(vec4<f32>(p, 0.0, 1.0), c);\n}",
+            naga::ShaderStage::Vertex,
+        );
+        let fs = compile_wgsl(
+            "@fragment fn main(@location(0) c: vec3<f32>) -> @location(0) vec4<f32> {\n\
+               return vec4<f32>(c, 1.0);\n}",
+            naga::ShaderStage::Fragment,
+        );
+        use infinigpu_abi::wire::vk_vformat as V;
+        let attrs = [
+            VertexAttr { location: 0, format: V::R32G32_SFLOAT, offset: 0, per_instance: false },
+            VertexAttr { location: 1, format: V::R32G32B32_SFLOAT, offset: 8, per_instance: false },
+        ];
+        // 6 vertices: 0..3 = a GREEN full-width band (the decoy the leading indices point at),
+        // 3..6 = a RED band elsewhere (the geometry the draw actually wants).
+        let verts: [[f32; 5]; 6] = [
+            [-1.0, -1.0, 0.0, 1.0, 0.0],
+            [1.0, -1.0, 0.0, 1.0, 0.0],
+            [0.0, -0.2, 0.0, 1.0, 0.0],
+            [-1.0, 0.2, 1.0, 0.0, 0.0],
+            [1.0, 0.2, 1.0, 0.0, 0.0],
+            [0.0, 1.0, 1.0, 0.0, 0.0],
+        ];
+        let vdata: Vec<u8> =
+            verts.iter().flat_map(|r| r.iter().flat_map(|f| f.to_le_bytes())).collect();
+
+        // The index buffer: LEAD decoy elements (pointing at the green triangle) then the real three.
+        const LEAD: u32 = 300;
+        let idx_u32: Vec<u32> = (0..LEAD).map(|i| i % 3).chain([3u32, 4, 5]).collect();
+        let (w, h) = (96u32, 96u32);
+
+        // `stride32` selects the index width so the byte arithmetic is exercised both ways.
+        let render = |stride32: bool, span: bool, target: u64| -> Vec<u8> {
+            // Whole buffer + original firstIndex, vs. the LEAD-element-rebased span + firstIndex 0 —
+            // the two forms the guest chooses between.
+            let (elems, first): (&[u32], u32) = if span {
+                (&idx_u32[LEAD as usize..], 0)
+            } else {
+                (&idx_u32[..], LEAD)
+            };
+            let index_data: Vec<u8> = if stride32 {
+                elems.iter().flat_map(|i| i.to_le_bytes()).collect()
+            } else {
+                elems.iter().flat_map(|i| (*i as u16).to_le_bytes()).collect()
+            };
+            let draws = [DrawCmd {
+                count: 3,
+                instance_count: 1,
+                first,
+                vertex_offset: 0,
+                viewport: [0.0; 4],
+                scissor: [0; 4],
+                depth_range: None,
+                first_instance: 0,
+            }];
+            let draw = ForwardedDraw {
+                vertex_spirv: &vs,
+                vertex_entry: c"main",
+                fragment_spirv: &fs,
+                fragment_entry: c"main",
+                vertex_count: 0,
+                topology: 0, // TRIANGLE_LIST
+                geometry: Some(Geometry {
+                    vertex_data: &vdata,
+                    vertex_stride: 20,
+                    attrs: &attrs,
+                    index_data: &index_data,
+                    index_u32: stride32,
+                    draws: &draws,
+                    depth: None,
+                    push_constants: &[],
+                    textures: &[],
+                    tex_binding: 0,
+                    uniforms: vec![],
+                    storage: None,
+                    raster_flags: 0,
+                    color_write_mask: 0xf,
+                    clear_rect: None,
+                    blend_constants: [0.0; 4],
+                    instance_data: &[],
+                    instance_stride: 0,
+                }),
+            };
+            let mut out = Vec::new();
+            gpu.render_forwarded_present(
+                w, h, [0.0, 0.0, 0.0, 1.0], PassLoad::Clear, 0, 1, target, true, &draw,
+                |px| { out.extend_from_slice(px); true },
+            )
+            .expect("indexed render");
+            out
+        };
+
+        for (stride32, tag) in [(false, "u16"), (true, "u32")] {
+            let full = render(stride32, false, 0xD000);
+            let spanned = render(stride32, true, 0xD100);
+            let diff = full.iter().zip(spanned.iter()).filter(|(a, b)| a != b).count();
+            assert_eq!(
+                diff, 0,
+                "{tag}: a rebased index SPAN must render bit-identically to the whole buffer with the \
+                 original firstIndex ({diff} of {} bytes differ)",
+                full.len()
+            );
+            // …and it drew the RED geometry, not the decoy the leading indices point at — otherwise
+            // both forms could be equally wrong and the equivalence above would be vacuous.
+            let red = spanned
+                .chunks_exact(4)
+                .filter(|p| p[0] > 200 && p[1] < 60 && p[2] < 60)
+                .count();
+            let green = spanned
+                .chunks_exact(4)
+                .filter(|p| p[1] > 200 && p[0] < 60 && p[2] < 60)
+                .count();
+            assert!(
+                red > 200 && green == 0,
+                "{tag}: the span must draw the indices the draw asked for (red={red} px) and NOT the \
+                 decoy the leading indices point at (green={green} px)"
+            );
+        }
+        eprintln!("forwarded_index_span_rebase_matches_the_whole_buffer_on_gpu: OK (u16 + u32, {LEAD} lead elements skipped)");
     }
 }

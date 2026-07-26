@@ -77,9 +77,104 @@ pub struct HopSample {
     pub render_us: u64,
     pub dma_us: u64,
     pub total_us: u64,
+    /// The LOAD-segment preload: allocating + zeroing a whole-frame `Vec` and DMA-reading the render
+    /// target out of guest RAM so the host can seed `LOAD_OP_LOAD`. Paid by every `first_in_pass`
+    /// LOAD segment; ~8.3 MB of allocation + zero-fill + read at 1080p.
+    pub preload_us: u64,
+    /// Render-target geometry, so every hop can be attributed per WORKLOAD KIND — the compositor's
+    /// jobs are distinguishable by size (1920x1080 = final composite, 1923x35 = top bar,
+    /// 70x1051 = dock) and they do not cost the same.
+    pub width: u32,
+    pub height: u32,
+    /// Forwarded payload size (SPIR-V + vertex + texture bytes) — the guest KMD DMA-allocates and
+    /// copies this per submit, so it is a cost driver independent of the render-target size.
+    pub payload_bytes: u64,
 }
 
-/// Accumulates per-hop histograms for one VM and flushes p50/p99/p999 every `flush_every` submits.
+/// One presented frame's per-hop timing (µs) — the 2D scanout half of the pipeline, which the 3D
+/// profiler never saw. All of it runs INLINE on the vfio-user callback thread with the guest vCPU
+/// parked, so it is frame latency, not background work.
+#[derive(Clone, Copy, Default)]
+pub struct PresentSample {
+    /// DMA-reading the damaged region (or the whole framebuffer) out of guest RAM.
+    pub read_us: u64,
+    /// Repacking those rows into the persistent BGRA surface the encoder consumes.
+    pub swizzle_us: u64,
+    /// `PixelStreamer::submit_bgra` on this thread: the full-frame dedup hash, the frame `to_vec`,
+    /// and the mailbox hand-off (plus an inline ffmpeg respawn if one is due).
+    pub encode_us: u64,
+    pub total_us: u64,
+    pub bytes_read: u64,
+    pub full_frame: bool,
+}
+
+/// Cheap-to-count things that explain a stall.
+#[derive(Clone, Copy, Default)]
+pub struct Counters {
+    pub submits: u64,
+    pub segments_first: u64,
+    pub segments_last: u64,
+    pub elided: u64,
+    pub zerocopy: u64,
+    pub preloads: u64,
+    pub payload_bytes: u64,
+    pub texture_bytes: u64,
+    /// ABI 0.14 texture-by-reference pixels the segment referenced. These bytes used to be
+    /// `resize`-with-zeroed **and** copied out of guest RAM into an owned `Vec` per segment (two full
+    /// passes) before the resident-texture cache was consulted; they are now borrowed in place, so
+    /// this counter measures the traffic that is NO LONGER paid on a cache hit. Report it next to
+    /// `tex_cache=Nh/Mm` — hits × these bytes is the memcpy that stopped happening.
+    pub tex_resid_bytes: u64,
+    pub pipeline_hit: u64,
+    pub pipeline_miss: u64,
+    pub tex_hit: u64,
+    pub tex_miss: u64,
+    /// Resident-texture uploads whose source bytes changed mid-staging and were therefore filed under
+    /// an unreachable key rather than cached (see `HostGpu::resolve_frame_textures`). Must stay 0;
+    /// non-zero means a guest is mutating a texture it is concurrently sampling.
+    pub tex_volatile: u64,
+    pub presents: u64,
+    pub present_full: u64,
+    pub present_bytes: u64,
+    /// ABI 0.24 SEGMENT BATCHING — the control counters for the win. `batched_segments / batches` is
+    /// the batching factor; report it beside any per-segment latency, because it is what distinguishes
+    /// "each segment got cheaper" from "there are fewer segments". A `submits` count that falls while
+    /// `batched_segments` rises by the same amount means the SAME work arrived in fewer submissions,
+    /// which is the whole intent — and reading a per-submit mean without it would over-claim.
+    pub batches: u64,
+    pub batched_segments: u64,
+}
+
+/// Per-workload-kind slot, keyed by the render target's geometry. Bounded: once full, further
+/// geometries fold into a shared "other" row rather than growing without limit.
+const MAX_KINDS: usize = 14;
+
+struct Kind {
+    w: u32,
+    h: u32,
+    total: Histogram,
+    render: Histogram,
+    dma: Histogram,
+    preload: Histogram,
+    payload_bytes: u64,
+}
+
+impl Kind {
+    fn new(w: u32, h: u32) -> Self {
+        Kind {
+            w,
+            h,
+            total: Histogram::new(),
+            render: Histogram::new(),
+            dma: Histogram::new(),
+            preload: Histogram::new(),
+            payload_bytes: 0,
+        }
+    }
+}
+
+/// Accumulates per-hop histograms for one VM and flushes p50/p95/p99/p999 every `flush_every`
+/// submits. Cumulative since process start, so the final line is a whole-run summary.
 pub struct SubmitProfiler {
     vm_id: String,
     frame_budget_us: u64,
@@ -89,7 +184,16 @@ pub struct SubmitProfiler {
     wait: Histogram,
     render: Histogram,
     dma: Histogram,
+    preload: Histogram,
     total: Histogram,
+    kinds: Vec<Kind>,
+    other: Kind,
+    // 2D present half.
+    p_read: Histogram,
+    p_swizzle: Histogram,
+    p_encode: Histogram,
+    p_total: Histogram,
+    counters: Counters,
 }
 
 impl SubmitProfiler {
@@ -121,7 +225,15 @@ impl SubmitProfiler {
             wait: Histogram::new(),
             render: Histogram::new(),
             dma: Histogram::new(),
+            preload: Histogram::new(),
             total: Histogram::new(),
+            kinds: Vec::new(),
+            other: Kind::new(0, 0),
+            p_read: Histogram::new(),
+            p_swizzle: Histogram::new(),
+            p_encode: Histogram::new(),
+            p_total: Histogram::new(),
+            counters: Counters::default(),
         })
     }
 
@@ -130,11 +242,48 @@ impl SubmitProfiler {
         self.wait.record(s.wait_us);
         self.render.record(s.render_us);
         self.dma.record(s.dma_us);
+        self.preload.record(s.preload_us);
         self.total.record(s.total_us);
+        self.counters.submits += 1;
+        self.counters.payload_bytes += s.payload_bytes;
+
+        let k = match self.kinds.iter().position(|k| k.w == s.width && k.h == s.height) {
+            Some(i) => &mut self.kinds[i],
+            None if self.kinds.len() < MAX_KINDS => {
+                self.kinds.push(Kind::new(s.width, s.height));
+                self.kinds.last_mut().expect("just pushed")
+            }
+            None => &mut self.other,
+        };
+        k.total.record(s.total_us);
+        k.render.record(s.render_us);
+        k.dma.record(s.dma_us);
+        k.preload.record(s.preload_us);
+        k.payload_bytes += s.payload_bytes;
+
         self.since_flush += 1;
         if self.since_flush >= self.flush_every {
             self.flush();
         }
+    }
+
+    /// One presented frame (the 2D scanout half). Shares the flush cadence with the 3D submits so a
+    /// report always covers the same interval on both halves.
+    pub fn record_present(&mut self, s: PresentSample) {
+        self.p_read.record(s.read_us);
+        self.p_swizzle.record(s.swizzle_us);
+        self.p_encode.record(s.encode_us);
+        self.p_total.record(s.total_us);
+        self.counters.presents += 1;
+        self.counters.present_bytes += s.bytes_read;
+        if s.full_frame {
+            self.counters.present_full += 1;
+        }
+    }
+
+    /// Mutable access to the counters so call sites can bump them without a method each.
+    pub fn counters(&mut self) -> &mut Counters {
+        &mut self.counters
     }
 
     /// Log cumulative p50/p99/p999 per hop. Histograms are cumulative since process start, so the
@@ -149,24 +298,97 @@ impl SubmitProfiler {
         let line = |name: &str, h: &Histogram| -> String {
             let p99 = h.pct(0.99);
             format!(
-                "{name} p50={}µs p99={}µs p999={}µs max={}µs mean={}µs (p99={:.0}% frame)",
+                "{name} n={} total={:.0}ms mean={}µs p50={}µs p95={}µs p99={}µs p999={}µs max={}µs \
+                 (p99={:.1}% frame, {:.0}µs/submit)",
+                h.count,
+                h.sum_us as f64 / 1000.0,
+                h.mean_us(),
                 h.pct(0.50),
+                h.pct(0.95),
                 p99,
                 h.pct(0.999),
                 h.max_us,
-                h.mean_us(),
                 (p99 as f64) / fb * 100.0,
+                h.sum_us as f64 / n as f64,
             )
         };
+        info!("profile vm={} ===== {n} submits (cumulative) =====", self.vm_id);
+        for (name, h) in [
+            ("total    ", &self.total),
+            ("decode   ", &self.decode),
+            ("preload  ", &self.preload),
+            ("runlockwt", &self.wait),
+            ("render   ", &self.render),
+            ("dma_write", &self.dma),
+        ] {
+            info!("profile vm={}   {}", self.vm_id, line(name, h));
+        }
+        if self.p_total.count > 0 {
+            info!("profile vm={}   --- present/encode (2D scanout half) ---", self.vm_id);
+            for (name, h) in [
+                ("p_total  ", &self.p_total),
+                ("p_read   ", &self.p_read),
+                ("p_swizzle", &self.p_swizzle),
+                ("p_encode ", &self.p_encode),
+            ] {
+                info!("profile vm={}   {}", self.vm_id, line(name, h));
+            }
+        }
+
+        let c = &self.counters;
         info!(
-            "profile vm={} n={n} | {} | {} | {} | {} | {}",
+            "profile vm={}   counters: submits={} first={} last={} elided={} zerocopy={} preloads={} \
+             payload={:.1}MiB tex={:.1}MiB tex_resid={:.1}MiB pipeline={}h/{}m tex_cache={}h/{}m/{}vol \
+             presents={} (full={}) present_read={:.1}MiB batches={} (segs={}, {:.2}/batch)",
             self.vm_id,
-            line("total", &self.total),
-            line("decode", &self.decode),
-            line("runlock_wait", &self.wait),
-            line("render", &self.render),
-            line("dma_write", &self.dma),
+            c.submits,
+            c.segments_first,
+            c.segments_last,
+            c.elided,
+            c.zerocopy,
+            c.preloads,
+            c.payload_bytes as f64 / (1024.0 * 1024.0),
+            c.texture_bytes as f64 / (1024.0 * 1024.0),
+            c.tex_resid_bytes as f64 / (1024.0 * 1024.0),
+            c.pipeline_hit,
+            c.pipeline_miss,
+            c.tex_hit,
+            c.tex_miss,
+            c.tex_volatile,
+            c.presents,
+            c.present_full,
+            c.present_bytes as f64 / (1024.0 * 1024.0),
+            c.batches,
+            c.batched_segments,
+            if c.batches > 0 { c.batched_segments as f64 / c.batches as f64 } else { 0.0 },
         );
+
+        info!("profile vm={}   --- per workload kind (render-target geometry) ---", self.vm_id);
+        for k in self.kinds.iter().chain(std::iter::once(&self.other)) {
+            if k.total.count == 0 {
+                continue;
+            }
+            let label = if k.w == 0 { "(other)".to_string() } else { format!("{}x{}", k.w, k.h) };
+            info!(
+                "profile vm={}     {label:<12} n={:<6} total p50={}µs p95={}µs p99={}µs max={}µs | \
+                 render p50={}µs p99={}µs | dma p50={}µs p99={}µs | preload p50={}µs p99={}µs | \
+                 sum={:.0}ms payload={:.1}MiB",
+                self.vm_id,
+                k.total.count,
+                k.total.pct(0.50),
+                k.total.pct(0.95),
+                k.total.pct(0.99),
+                k.total.max_us,
+                k.render.pct(0.50),
+                k.render.pct(0.99),
+                k.dma.pct(0.50),
+                k.dma.pct(0.99),
+                k.preload.pct(0.50),
+                k.preload.pct(0.99),
+                k.total.sum_us as f64 / 1000.0,
+                k.payload_bytes as f64 / (1024.0 * 1024.0),
+            );
+        }
     }
 }
 

@@ -202,6 +202,8 @@ impl SharedGpu {
         bg: [f32; 4],
         load: PassLoad<'_>,
         color_tag: u32,
+        // ABI 0.25 rasterization sample count from `ForwardedCmdListTail::raster_samples`.
+        samples: u32,
         target: u64,
         write_back: bool,
         draw: &ForwardedDraw,
@@ -221,11 +223,57 @@ impl SharedGpu {
             }
         }
         match g.as_ref().unwrap().render_forwarded_present(
-            width, height, bg, load, color_tag, target, write_back, draw, present,
+            width, height, bg, load, color_tag, samples, target, write_back, draw, present,
         ) {
             Ok(st) => Some(st),
             Err(e) => {
                 log::error!("forwarded render failed: {e}");
+                None
+            }
+        }
+    }
+
+    /// ABI 0.24 SEGMENT BATCHING (see [`infinigpu_replay::HostGpu::render_forwarded_batch_present`]):
+    /// render N consecutive segments of ONE guest render pass into one command buffer, one
+    /// `vkQueueSubmit` and one fence wait, presenting once at the end. `segs` is in record order;
+    /// `load` is the FIRST segment's starting point and `write_back` the LAST one's.
+    ///
+    /// `None` on GPU-open/render failure (logged), exactly like [`Self::render_forwarded_present`] —
+    /// including the cases where batching does not apply (scratch cache off, a target the batch path
+    /// cannot serve), so a caller sees one uniform failure mode.
+    #[allow(clippy::too_many_arguments)]
+    pub fn render_forwarded_batch_present<F: FnOnce(&[u8]) -> bool>(
+        &self,
+        width: u32,
+        height: u32,
+        load: PassLoad<'_>,
+        color_tag: u32,
+        // ABI 0.25 rasterization sample count for the whole batch (one guest render pass).
+        samples: u32,
+        target: u64,
+        write_back: bool,
+        segs: &[infinigpu_replay::BatchSegment<'_>],
+        present: F,
+    ) -> Option<PresentStats> {
+        let mut g = self.gpu.lock().unwrap_or_else(|e| e.into_inner());
+        if g.is_none() {
+            match HostGpu::open() {
+                Ok(x) => {
+                    info!("replay GPU: {} ({:?})", x.device_name(), x.driver_id());
+                    *g = Some(x);
+                }
+                Err(e) => {
+                    log::error!("cannot open replay GPU: {e}");
+                    return None;
+                }
+            }
+        }
+        match g.as_ref().unwrap().render_forwarded_batch_present(
+            width, height, load, color_tag, samples, target, write_back, segs, present,
+        ) {
+            Ok(st) => Some(st),
+            Err(e) => {
+                log::error!("forwarded batch render failed: {e}");
                 None
             }
         }
@@ -238,10 +286,17 @@ impl SharedGpu {
     /// `false` whenever residency is unavailable for ANY reason — GPU not open yet, scratch cache off,
     /// unaddressable target, never rendered, evicted, invalidated — and the caller then does exactly
     /// what it did before this optimization existed.
-    pub fn pass_resident(&self, target: u64, width: u32, height: u32, color_tag: u32) -> bool {
+    pub fn pass_resident(
+        &self,
+        target: u64,
+        width: u32,
+        height: u32,
+        color_tag: u32,
+        samples: u32,
+    ) -> bool {
         let g = self.gpu.lock().unwrap_or_else(|e| e.into_inner());
         g.as_ref()
-            .is_some_and(|x| x.pass_resident(target, width, height, color_tag))
+            .is_some_and(|x| x.pass_resident(target, width, height, color_tag, samples))
     }
 
     /// PASS RESIDENCY eviction: drop every claim that a host-resident surface still mirrors its guest
@@ -250,6 +305,20 @@ impl SharedGpu {
         let g = self.gpu.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(x) = g.as_ref() {
             x.forget_resident_targets();
+        }
+    }
+
+    /// DEPTH RESIDENCY eviction (ABI 0.21): drop every claim that a resident depth image still belongs
+    /// to its guest target, so the next depth-LOADing submit clears instead. No-op if the GPU isn't open.
+    ///
+    /// Separate hook from [`Self::forget_resident_targets`] on purpose — see
+    /// `HostGpu::forget_resident_depth`. In short: depth is host-only storage, so a guest write to the
+    /// colour buffer cannot invalidate it; only a guest ADDRESS changing meaning can (DMA remap/unmap,
+    /// device reset). Clearing depth on the colour hook would wipe it every 2D present.
+    pub fn forget_resident_depth(&self) {
+        let g = self.gpu.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(x) = g.as_ref() {
+            x.forget_resident_depth();
         }
     }
 
@@ -288,6 +357,13 @@ impl SharedGpu {
     pub fn cache_stats(&self) -> Option<(u64, u64, usize)> {
         let g = self.gpu.lock().unwrap_or_else(|e| e.into_inner());
         g.as_ref().map(|x| x.cache_stats())
+    }
+
+    /// Instrumentation passthrough: resident-texture cache `(hits, misses)`. `None` before the GPU
+    /// is lazily opened.
+    pub fn tex_cache_stats(&self) -> Option<(u64, u64, u64)> {
+        let g = self.gpu.lock().unwrap_or_else(|e| e.into_inner());
+        g.as_ref().map(|x| x.tex_cache_stats())
     }
 
     /// Fix D: whether the open GPU can DMA a frame straight into an imported guest pointer
@@ -370,6 +446,14 @@ pub struct OwnedForwardedDraw {
     /// Phase-2b command list (`vk_op::FORWARDED_CMDLIST`): the owned mesh — a vertex buffer, optional
     /// index buffer, attribute layout, and draw list. `None` for a bufferless `vk_op::FORWARDED`.
     pub geometry: Option<OwnedGeometry>,
+    /// ABI 0.25 rasterization sample count (1, 2 or 4) from `ForwardedCmdListTail::raster_samples`.
+    ///
+    /// It sits on the DRAW rather than the geometry because it is a property of the PASS — the render
+    /// pass, the pipeline and every attachment must agree on it — and because a bufferless
+    /// `vk_op::FORWARDED` payload (which has no geometry) is still single-sample and must say so.
+    /// Normalized at decode: anything outside {1,2,4} becomes 1, so the host never has to re-validate
+    /// a guest-controlled count before handing it to `vkCreateRenderPass`.
+    pub raster_samples: u32,
 }
 
 /// Owning form of a decoded Phase-2b mesh (see [`decode_forwarded_cmdlist`]). Holds the vertex/index
@@ -378,6 +462,11 @@ pub struct OwnedForwardedDraw {
 pub struct OwnedGeometry {
     pub vertex_data: Vec<u8>,
     pub vertex_stride: u32,
+    /// ABI 0.23 per-INSTANCE vertex stream (binding 1) — one element per instance, fetched at
+    /// `firstInstance + instance`. Empty with `instance_stride == 0` ⇒ no instance stream, which is
+    /// every pre-0.23 payload.
+    pub instance_data: Vec<u8>,
+    pub instance_stride: u32,
     pub attrs: Vec<VertexAttr>,
     pub index_data: Vec<u8>,
     pub index_u32: bool,
@@ -405,6 +494,14 @@ pub struct OwnedGeometry {
     /// pre-0.17 payload (field `0`, `SET` clear) arrives here as `RGBA`, the value the host used to
     /// hardcode.
     pub color_write_mask: u32,
+    /// Rect clear `(x, y, w, h)` in pixels (ABI 0.20), already unpacked from the wire's
+    /// `clear_x/clear_y/clear_w/clear_h`; `None` when `clear_w == 0` (no rect clear — the load-op is
+    /// the whole story, the pre-0.20 behaviour).
+    pub clear_rect: Option<[i32; 4]>,
+    /// Blend constants (ABI 0.21), already unpacked from `blend_flags` + `blend_constants` — so a tail
+    /// whose `CONSTANTS_SET` bit is clear arrives here as `[0.0; 4]`, the value the host implicitly
+    /// blended against while this field did not exist.
+    pub blend_constants: [f32; 4],
 }
 
 /// Owning form of a decoded Phase-2c texture (see [`decode_forwarded_cmdlist`]).
@@ -413,9 +510,23 @@ pub struct OwnedTexture {
     pub height: u32,
     /// Tightly-packed pixels; `width*height*bytes_per_pixel(format)` bytes (named `rgba` for history —
     /// it is RGBA8 iff `format == tex_format::RGBA8_UNORM`, the ABI ≤0.15 default). Empty at decode time
-    /// for a [`res_id`](Self::res_id) (texture-by-reference) texture — the caller fills it from the
-    /// referenced blob's guest pages before use (`resolve_resid_textures`).
+    /// for a [`res_id`](Self::res_id) (texture-by-reference) texture — `resolve_resid_textures` points
+    /// [`guest_pixels`](Self::guest_pixels) at the referenced blob's pages instead of copying them here.
     pub rgba: Vec<u8>,
+    /// Texture-by-reference pixels, **borrowed in place from the guest's mapped pages**: the resolved
+    /// host address (as a `usize`, so `OwnedTexture` needs no raw pointer and stays `Send`) and the
+    /// byte length. `None` ⇒ the pixels are the inline [`rgba`](Self::rgba) Vec.
+    ///
+    /// **Why a borrow and not a copy.** `resolve_resid_textures` used to `resize`-with-zero **and**
+    /// `DmaTable::read` the whole texture into `rgba` — two full passes over ~2.2 MiB *per segment*,
+    /// paid before `infinigpu-replay`'s resident-texture cache (97% hit on the live compositor) even
+    /// got a chance to say "I already have this image". Both passes were pure waste on a hit: the
+    /// only thing the cache needs from the pixels is their content hash. Pointing at the guest pages
+    /// makes the hash the *single* pass over the bytes, and on a hit nothing is copied at all.
+    ///
+    /// The pointer aliases shared guest RAM, so treat the bytes as untrusted and never assume
+    /// exclusive access — the same contract as [`DmaTable::host_ptr`], which validated the range.
+    pub guest_pixels: Option<(usize, usize)>,
     /// `Some(res_id)` (ABI 0.14, [`sampler_flags::PIXELS_BY_RESID`]) when the pixels are NOT inline but
     /// referenced by a blob in the per-VM `ResourceTable`; `None` for the classic inline-pixel form.
     pub res_id: Option<u32>,
@@ -425,8 +536,26 @@ pub struct OwnedTexture {
     pub repeat: bool,
     /// Clamp-to-border addressing (ABI 0.15); overrides `repeat`.
     pub clamp_to_border: bool,
-    /// Border-colour preset (`sampler_flags::BORDER_*`) when `clamp_to_border`.
+    /// Border-colour preset (`sampler_flags::BORDER_*`) when clamping to border. Not per-axis (Vulkan
+    /// carries one `borderColor` per sampler).
     pub border: u8,
+    /// Repeat/wrap addressing on the **V (t)** axis (ABI 0.21), already resolved from
+    /// `sampler_flags::wrap_v`: a texdesc without the `WRAP_V` marker resolves to U's mode, which is
+    /// exactly what one shared bit meant before per-axis wrap existed.
+    pub repeat_v: bool,
+    /// Clamp-to-border addressing on the **V (t)** axis (ABI 0.21); overrides `repeat_v`.
+    pub clamp_to_border_v: bool,
+    /// The descriptor `(set, binding)` the GUEST bound this texture at (ABI 0.19), present iff the
+    /// texdesc set [`sampler_flags::DESC_IDENTITY`]. `None` ⇒ no identity on the wire, and the host
+    /// keeps the pre-0.19 positional routing. A zero pair can't stand in for "absent" — `set 0,
+    /// binding 0` is a real binding — which is why the flag, not the values, decides.
+    pub desc_id: Option<(u32, u32)>,
+    /// Wire component-swizzle word (`tex_swizzle`, ABI 0.20) — the guest's
+    /// `VkImageViewCreateInfo::components`, one `VkComponentSwizzle` byte per channel. `0` is
+    /// `IDENTITY` on all four channels, so a zero-filled texdesc means "unswizzled", the pre-0.20
+    /// behaviour — no flag bit is needed to spell absence here (contrast `desc_id`, where `0` is a
+    /// legal value). Validated at decode: an out-of-range channel code fails the submit closed.
+    pub swizzle: u32,
 }
 
 /// Owning form of a decoded Phase-2c uniform buffer: the descriptor-set-0 binding + the raw bytes.
@@ -453,7 +582,22 @@ impl OwnedForwardedDraw {
                 .map(|t| Texture {
                     width: t.width,
                     height: t.height,
-                    rgba: &t.rgba,
+                    rgba: match t.guest_pixels {
+                        // ABI 0.14 texture-by-reference, borrowed in place. SAFETY: the address came
+                        // from `DmaTable::host_ptr`, which bounds-checked `[addr, addr+len)` against a
+                        // single live mapping, and `resolve_resid_textures` produced it earlier in
+                        // THIS submit. The only things that unmap that region — `dma_map`/`dma_unmap`/
+                        // `reset` — take `&mut self` on the very backend whose `&mut self` borrow
+                        // `submit_vulkan` already holds for its whole duration, so the borrow checker
+                        // itself forbids one running while this view exists; it cannot dangle. Guest
+                        // RAM is shared, so the bytes are untrusted (every consumer already
+                        // range-checks `width*height*bpp` against the length) — but they are plain
+                        // `u8`, so no bit pattern is invalid, and a concurrent guest write can only
+                        // change *which* valid pixels are read, which the resident-texture cache's
+                        // post-staging key re-check handles.
+                        Some((p, n)) => unsafe { std::slice::from_raw_parts(p as *const u8, n) },
+                        None => &t.rgba,
+                    },
                     // ABI 0.16: map the wire tag → VkFormat host-side (infinigpu-replay owns the ash
                     // types); an unknown tag maps to RGBA8 — but the decoder already fail-closed on it.
                     format: infinigpu_replay::map_tex_format(t.format),
@@ -462,7 +606,18 @@ impl OwnedForwardedDraw {
                         repeat: t.repeat,
                         clamp_to_border: t.clamp_to_border,
                         border: t.border,
+                        // ABI 0.21: the V axis's own wrap, already resolved at decode (an older
+                        // texdesc, which carries no WRAP_V marker, resolves to U's mode — the one
+                        // shared mode the wire used to mean).
+                        repeat_v: t.repeat_v,
+                        clamp_to_border_v: t.clamp_to_border_v,
                     },
+                    // ABI 0.19: carry the guest's descriptor identity through to the replayer, which
+                    // binds by it instead of by this vector's index.
+                    desc_id: t.desc_id,
+                    // ABI 0.20: map the wire swizzle word → VkComponentMapping host-side (infinigpu-
+                    // replay owns the ash types), the same split map_tex_format uses for the format.
+                    swizzle: infinigpu_replay::map_tex_swizzle(t.swizzle),
                 })
                 .collect(),
             None => Vec::new(),
@@ -480,6 +635,8 @@ impl OwnedForwardedDraw {
             geometry: self.geometry.as_ref().map(|g| Geometry {
                 vertex_data: &g.vertex_data,
                 vertex_stride: g.vertex_stride,
+                instance_data: &g.instance_data,
+                instance_stride: g.instance_stride,
                 attrs: &g.attrs,
                 index_data: &g.index_data,
                 index_u32: g.index_u32,
@@ -499,9 +656,73 @@ impl OwnedForwardedDraw {
                 }),
                 raster_flags: g.raster_flags,
                 color_write_mask: g.color_write_mask,
+                clear_rect: g.clear_rect,
+                blend_constants: g.blend_constants,
             }),
         }
     }
+}
+
+/// Largest number of segments the host will accept in one ABI 0.24 batch payload. Mirrors the guest
+/// ICD's `INFINIGPU_MAX_BATCH_SEGMENTS`; it is enforced independently here because the count is
+/// guest-controlled and each segment costs a descriptor pool + a geometry binding held alive until the
+/// batch's single fence.
+pub const MAX_BATCH_SEGMENTS: usize = 64;
+
+/// Split a `vk_op::FORWARDED_CMDLIST_BATCH` payload into its sub-payloads (ABI 0.24 — SEGMENT
+/// BATCHING). Each returned slice is a COMPLETE single-segment forwarded payload, starting with its
+/// own [`VulkanWorkload`], so the caller decodes it with the unmodified single-segment decoder — the
+/// property that makes a batched segment provably identical to the same segment sent alone.
+///
+/// Fully bounds-checked against hostile guest input, fail-closed on any violation: the count must be
+/// in `1..=MAX_BATCH_SEGMENTS`, `data_offset` must be 4-aligned and clear of the length array, each
+/// sub-payload must fit the remaining bytes without overflow, and each must be at least a
+/// `VulkanWorkload` (anything shorter cannot be decoded and would only fail later, further from the
+/// input that caused it). Returns `None` rather than a partial list — a batch is all or nothing,
+/// because dropping its tail would silently omit draws from a frame the guest believes is complete.
+pub fn split_forwarded_batch(payload: &[u8]) -> Option<Vec<&[u8]>> {
+    use infinigpu_abi::wire::{ForwardedBatchTail, VulkanWorkload};
+    use zerocopy::FromBytes;
+
+    let hdr = size_of::<VulkanWorkload>();
+    let (tail, _) = ForwardedBatchTail::read_from_prefix(payload.get(hdr..)?).ok()?;
+    let n = tail.seg_count as usize;
+    let data_off = tail.data_offset as usize;
+    let lens_at = hdr + size_of::<ForwardedBatchTail>();
+    if n == 0
+        || n > MAX_BATCH_SEGMENTS
+        || !data_off.is_multiple_of(4)
+        || data_off < lens_at + n * 4
+        || data_off > payload.len()
+    {
+        return None;
+    }
+    let lens_end = lens_at.checked_add(n.checked_mul(4)?)?;
+    let lens_bytes = payload.get(lens_at..lens_end)?;
+
+    let mut out: Vec<&[u8]> = Vec::with_capacity(n);
+    let mut off = data_off;
+    for i in 0..n {
+        let len = u32::from_le_bytes(lens_bytes[i * 4..i * 4 + 4].try_into().ok()?) as usize;
+        if len < hdr {
+            return None;
+        }
+        let end = off.checked_add(len)?;
+        out.push(payload.get(off..end)?);
+        // Sub-payloads are 4-aligned so each one's zerocopy struct reads are aligned; the encoder
+        // pads, and the walk must apply the identical rule or every later segment shifts.
+        off = end.checked_add(3)? & !3usize;
+        if off > payload.len() {
+            // Only the padding may reach exactly the end; a start past it is malformed. (The last
+            // segment's padding legitimately rounds up to at most 3 bytes past `end`, so compare
+            // against the length only when another segment follows.)
+            if i + 1 != n {
+                return None;
+            }
+            off = payload.len();
+        }
+    }
+    Some(out)
 }
 
 /// Decode the [`ForwardedDrawTail`](infinigpu_abi::wire::ForwardedDrawTail) + trailing SPIR-V/entry
@@ -579,6 +800,9 @@ pub fn decode_forwarded(payload: &[u8], max_bytes: usize) -> Option<OwnedForward
         fragment_entry: cstr(fentry_b)?,
         vertex_count: tail.vertex_count,
         topology: tail.topology,
+        // The bufferless `vk_op::FORWARDED` payload has no tail field for this and is always
+        // single-sample (it predates ABI 0.25 and carries only the built-in/synthesized geometry).
+        raster_samples: 1,
         geometry: None,
     })
 }
@@ -597,7 +821,8 @@ const SPIRV_MAGIC: u32 = 0x0723_0203;
 /// off-VM conformance test can drive it with the guest encoder's bytes.
 pub fn decode_forwarded_cmdlist(payload: &[u8], max_bytes: usize) -> Option<OwnedForwardedDraw> {
     use infinigpu_abi::wire::{
-        tex_format, DrawCmdWire, ForwardedCmdListTail, TextureDescWire, VertexAttrWire, VulkanWorkload,
+        draw_flags, tex_format, DrawCmdWire, ForwardedCmdListTail, TextureDescWire, VertexAttrWire,
+        VulkanWorkload,
     };
     use zerocopy::FromBytes;
 
@@ -620,6 +845,10 @@ pub fn decode_forwarded_cmdlist(payload: &[u8], max_bytes: usize) -> Option<Owne
     let ssbo_binding = tail.ssbo_binding;
     let tex_binding = tail.tex_binding;
     let stride = tail.vertex_stride;
+    // ABI 0.23: the per-INSTANCE vertex stream (binding 1). Both words `0` ⇒ absent, which is every
+    // pre-0.23 payload; see the paired-rule check below.
+    let inst_stride = tail.instance_stride;
+    let inst_data_len = tail.instance_data_len as usize;
 
     // Scalar bounds (cheap rejects before any arithmetic on attacker lengths). Push constants are
     // hardware-capped (256 B on every Vulkan implementation) — reject anything larger fail-closed. The
@@ -638,6 +867,7 @@ pub fn decode_forwarded_cmdlist(payload: &[u8], max_bytes: usize) -> Option<Owne
         || draw_count > 4096
         || attr_count > 32
         || vdata_len > max_bytes
+        || inst_data_len > max_bytes
         || idata_len > max_bytes
         || pc_len > 256
         || tex_count > infinigpu_replay::MAX_TEXTURES
@@ -679,6 +909,17 @@ pub fn decode_forwarded_cmdlist(payload: &[u8], max_bytes: usize) -> Option<Owne
     if stride != 0 && !vdata_len.is_multiple_of(stride as usize) {
         return None;
     }
+    // ABI 0.23: the per-instance stream obeys the identical paired rule — both zero (no instance
+    // stream, the pre-0.23 wire), or both non-zero with a whole number of instances. Note a command
+    // list may legitimately carry ONLY an instance stream (`stride == 0` with a non-zero
+    // `inst_stride`): that is GSK, whose vertex shader derives its quad corners from `gl_VertexIndex`
+    // and reads every real input from per-instance attributes.
+    if (inst_stride == 0) != (inst_data_len == 0) {
+        return None;
+    }
+    if inst_stride != 0 && !inst_data_len.is_multiple_of(inst_stride as usize) {
+        return None;
+    }
 
     // Total of the fixed-array + variable-blob sections, in wire order. All checked_* so a hostile
     // length can't wrap. The fixed-size arrays (attrs, draws, texdescs) and the SPIR-V blobs are
@@ -696,6 +937,7 @@ pub fn decode_forwarded_cmdlist(payload: &[u8], max_bytes: usize) -> Option<Owne
         .checked_add(vlen)?
         .checked_add(flen)?
         .checked_add(vdata_len)?
+        .checked_add(inst_data_len)?
         .checked_add(idata_len)?
         .checked_add(velen)?
         .checked_add(felen)?
@@ -711,6 +953,8 @@ pub fn decode_forwarded_cmdlist(payload: &[u8], max_bytes: usize) -> Option<Owne
     let (vspirv_b, r) = r.split_at(vlen);
     let (fspirv_b, r) = r.split_at(flen);
     let (vdata_b, r) = r.split_at(vdata_len);
+    // ABI 0.23: the instance stream sits between the vertex data and the index data.
+    let (instdata_b, r) = r.split_at(inst_data_len);
     let (idata_b, r) = r.split_at(idata_len);
     let (ventry_b, r) = r.split_at(velen);
     let (fentry_b, r) = r.split_at(felen);
@@ -727,10 +971,19 @@ pub fn decode_forwarded_cmdlist(payload: &[u8], max_bytes: usize) -> Option<Owne
     for _ in 0..attr_count {
         let (a, next) = VertexAttrWire::read_from_prefix(ab).ok()?;
         ab = next;
+        // ABI 0.23: which vertex-input STREAM this attribute reads. Clear ⇒ per-vertex (binding 0),
+        // the only thing this wire could express before the field existed, so a zero-filled attr
+        // decodes exactly as it always did. An attribute that claims the instance stream while the
+        // tail declares none is malformed — reject fail-closed rather than binding it to nothing.
+        let per_instance = infinigpu_abi::wire::attr_flags::per_instance(a.flags);
+        if per_instance && inst_stride == 0 {
+            return None;
+        }
         attrs.push(VertexAttr {
             location: a.location,
             format: a.format,
             offset: a.offset,
+            per_instance,
         });
     }
     let mut draws = Vec::with_capacity(draw_count);
@@ -754,6 +1007,26 @@ pub fn decode_forwarded_cmdlist(payload: &[u8], max_bytes: usize) -> Option<Owne
                 d.sc_w.min(i32::MAX as u32) as i32,
                 d.sc_h.min(i32::MAX as u32) as i32,
             ],
+            // ABI 0.22 per-draw depth range. The marker (not a sentinel) decides presence, because
+            // `(0.0, 1.0)` is the legal default glDepthRange. Absent ⇒ `None`, which every consumer
+            // reads as the pre-0.22 hardcoded `(0.0, 1.0)`.
+            //
+            // Vulkan requires both ends in [0,1] (VUID-VkViewport-minDepth-00752/00753 absent the
+            // depth-range-unrestricted feature, which the host does not enable), so a hostile or
+            // malformed pair is CLAMPED here rather than handed to the driver — an out-of-range
+            // viewport is a validation error that would kill the whole device, not just this frame.
+            // NaN cannot survive the clamp either: `clamp` on a NaN input returns NaN, so it is mapped
+            // explicitly to the default.
+            depth_range: (d.draw_flags & draw_flags::DEPTH_RANGE_SET != 0).then(|| {
+                let fix = |v: f32| if v.is_finite() { v.clamp(0.0, 1.0) } else { 0.0 };
+                [fix(d.vp_min_depth), fix(d.vp_max_depth)]
+            }),
+            // ABI 0.23 `firstInstance`, passed through verbatim. It needs no marker word and no range
+            // check: `0` is both a zero-filled draw and the literal zero this host passed to
+            // `cmd_draw` before the field existed, and a value that reaches past the forwarded
+            // instance stream is caught by the vertex-input bound check below (`inst_count`), not by
+            // guessing here.
+            first_instance: d.first_instance,
         });
     }
 
@@ -790,6 +1063,11 @@ pub fn decode_forwarded_cmdlist(payload: &[u8], max_bytes: usize) -> Option<Owne
                 test,
                 write,
                 compare: (f & DF::COMPARE_MASK) >> DF::COMPARE_SHIFT,
+                // ABI 0.21 DEPTH RESIDENCY: the guest render pass's `pDepthAttachment->loadOp` (plus
+                // any segment of a pass that is not its first). Clear ⇒ clear the depth attachment,
+                // the pre-0.21 behaviour, so a zero-filled tail is unchanged. The host honours it only
+                // while it still holds that target's depth image; there is nothing to validate here.
+                load: DF::loads(f),
             })
         } else {
             None
@@ -821,6 +1099,14 @@ pub fn decode_forwarded_cmdlist(payload: &[u8], max_bytes: usize) -> Option<Owne
             if bpp == 0 {
                 return None;
             }
+            // ABI 0.20: every channel of the swizzle word must be a real VkComponentSwizzle code
+            // (0..=6). Fail closed on anything else rather than silently degrading a channel — an
+            // out-of-range code means the two sides disagree about this field's encoding, and guessing
+            // would sample the wrong channels while looking like it worked. `0` (all IDENTITY) is the
+            // pre-0.20 no-op and passes trivially.
+            if !infinigpu_abi::wire::tex_swizzle::is_valid(td.swizzle) {
+                return None;
+            }
             // ABI 0.14 texture-by-reference: when PIXELS_BY_RESID is set, `data_len` is a res_id (not a
             // pixel length) and NOTHING is carved from the trailing region — the caller fills `rgba` from
             // the referenced blob's guest pages later (resolve_resid_textures). We still validate w/h/bpp
@@ -840,12 +1126,33 @@ pub fn decode_forwarded_cmdlist(payload: &[u8], max_bytes: usize) -> Option<Owne
                 width: td.width,
                 height: td.height,
                 rgba,
+                // Filled by `resolve_resid_textures` for a by-resid texture; the wire decoder never
+                // touches guest pages itself (it has no DmaTable).
+                guest_pixels: None,
                 res_id,
                 format: td.format,
                 linear: td.sampler_flags & SF::LINEAR != 0,
                 repeat: td.sampler_flags & SF::REPEAT != 0,
                 clamp_to_border: td.sampler_flags & SF::CLAMP_TO_BORDER != 0,
                 border: SF::border(td.sampler_flags) as u8,
+                // ABI 0.21 per-axis wrap. `SF::wrap_v` resolves the compatibility rule in ONE place:
+                // with the `WRAP_V` marker set the V bits are authoritative, without it V mirrors U —
+                // which is what the single REPEAT/CLAMP_TO_BORDER pair meant for every axis before.
+                // The marker is load-bearing here because `TextureDescWire` did NOT change size in
+                // 0.21, so an older texdesc is byte-compatible and no struct-size gate catches it.
+                repeat_v: SF::wrap_v(td.sampler_flags).0,
+                clamp_to_border_v: SF::wrap_v(td.sampler_flags).1,
+                // ABI 0.19: the (set, binding) the guest bound this texture at, taken ONLY when the
+                // flag says the two words are meaningful — a zero-filled texdesc would otherwise claim
+                // (set 0, binding 0) and steal the slot of whatever the guest really bound there. The
+                // values are passed through unvalidated on purpose: the host matches them against its
+                // own SPIR-V reflection, so an identity nothing declares simply matches nothing and the
+                // texture is dropped (fail-closed by construction, no range to check).
+                desc_id: (td.sampler_flags & SF::DESC_IDENTITY != 0).then_some((td.set, td.binding)),
+                // ABI 0.20: the sampled view's component mapping, already range-checked above. Carried
+                // as the raw wire word — the ash mapping happens in `textures_view`, where the replay
+                // crate's types are in scope.
+                swizzle: td.swizzle,
             });
         }
         out
@@ -892,9 +1199,21 @@ pub fn decode_forwarded_cmdlist(payload: &[u8], max_bytes: usize) -> Option<Owne
         fragment_entry: cstr(fentry_b)?,
         vertex_count: 0,
         topology: tail.topology,
+        // ABI 0.25. Clamp here, once, at the trust boundary: `raster_samples` is guest-controlled and
+        // feeds `vkCreateRenderPass`/`vkCreateGraphicsPipelines`, where an unsupported count fails
+        // creation and drops the frame. 0 (any pre-0.25 zero-filled tail) and anything unexpected mean
+        // single-sample, which is byte-for-byte the old behaviour.
+        raster_samples: match tail.raster_samples {
+            2 => 2,
+            4 => 4,
+            _ => 1,
+        },
         geometry: Some(OwnedGeometry {
             vertex_data: vdata_b.to_vec(),
             vertex_stride: stride,
+            // ABI 0.23: the per-instance stream. `0`/empty ⇒ absent, which is the pre-0.23 payload.
+            instance_data: instdata_b.to_vec(),
+            instance_stride: inst_stride,
             attrs,
             index_data: idata_b.to_vec(),
             index_u32,
@@ -910,6 +1229,23 @@ pub fn decode_forwarded_cmdlist(payload: &[u8], max_bytes: usize) -> Option<Owne
             // `SET` clear (a pre-0.17 guest, or any zero-filled tail) ⇒ RGBA — the mask the host's
             // build_pipeline hardcoded, so an older payload renders identically.
             color_write_mask: infinigpu_abi::wire::color_write_mask::unpack(tail.color_write_mask),
+            // ABI 0.20: the rect clear. `clear_w == 0` ⇒ absent (the load-op alone decides the
+            // attachment's fate), which is what any pre-0.20 / zero-filled tail decodes to. A rect is
+            // NOT bounds-checked here: the host clamps it into the render area when it records the
+            // vkCmdClearAttachments, and a clear can only ever write the target it is already
+            // rendering into — there is no memory to over-run.
+            clear_rect: (tail.clear_w != 0)
+                .then_some([tail.clear_x, tail.clear_y, tail.clear_w as i32, tail.clear_h as i32]),
+            // ABI 0.21: unpack once here so everything downstream sees plain floats. `CONSTANTS_SET`
+            // clear (a zero-filled tail, or an encoder that never learned the field) ⇒ `(0,0,0,0)`,
+            // which is both `VkPipelineColorBlendStateCreateInfo`'s default and what the host
+            // implicitly blended against before. The values are NOT range-checked: any float — NaN
+            // included — is a legal `blendConstants` entry, it feeds no allocation or index, and the
+            // worst a hostile one can do is discolour the guest's own frame.
+            blend_constants: infinigpu_abi::wire::blend_flags::unpack(
+                tail.blend_flags,
+                tail.blend_constants,
+            ),
         }),
     })
 }
@@ -1019,6 +1355,40 @@ fn swizzle_row_to_bgra(dst: &mut [u8], src: &[u8], is_copy: bool) {
             o[3] = 255;
         }
     }
+}
+
+/// Swizzle one row into `dst`, recording in `changed` whether it actually moved `dst`.
+///
+/// This is what replaces the encoder's old full-frame content hash. The streamer only needs
+/// to know *whether the persistent surface moved*, and only the damaged rows can move it — so
+/// checking them costs bytes proportional to the damage rect instead of a latency-bound FNV
+/// pass over the whole 8 MB surface on every present (measured: ~1.16 ms/frame at 1080p, a
+/// serial multiply chain that neither vectorises nor pipelines).
+///
+/// The guest's damage rect alone is NOT a sufficient signal: an idle GNOME desktop damages a
+/// small rect (8×16 at the origin) every frame with byte-identical content, so trusting damage
+/// would re-encode forever and lose the "idle ⇒ ~0 bits" property. Comparing the actual bytes
+/// keeps that property exactly, at a cost proportional to what the guest claims changed.
+///
+/// Once a difference is found the comparison stops and later rows are written straight through,
+/// so the common (something-moved) case pays at most one extra scratch row.
+fn swizzle_row_tracking(
+    dst: &mut [u8],
+    src: &[u8],
+    is_copy: bool,
+    scratch: &mut [u8],
+    changed: &mut bool,
+) {
+    if *changed {
+        swizzle_row_to_bgra(dst, src, is_copy);
+        return;
+    }
+    let s = &mut scratch[..dst.len()];
+    swizzle_row_to_bgra(s, src, is_copy);
+    if dst != s {
+        *changed = true;
+    }
+    dst.copy_from_slice(s);
 }
 
 /// Clamp a guest-supplied damage rect into the `[0,w]×[0,h]` frame. Saturating `min`
@@ -1134,6 +1504,24 @@ pub struct InfinigpuBackend {
     /// 3D-forwarding VM drives the real ring, where the Phase-0 `process_ring` dispatch never runs, so
     /// without the drainer branch every cursor move is silently dropped. Reset on device reset.
     cursor_updates: u64,
+    /// Scratch for the `VK_ATTACHMENT_LOAD_OP_LOAD` preload — the render target's current pixels,
+    /// DMA-read out of guest RAM so the host pass can start from them.
+    ///
+    /// **Persistent on purpose.** This used to be a fresh `vec![0u8; w*h*4]` per LOAD segment: at
+    /// 1080p that is an 8.3 MB `mmap`, ~2000 minor page faults as `DmaTable::read` touches it, and a
+    /// `munmap` at the end of the submit — every time, for a buffer whose every byte the very next
+    /// line overwrites. Measured at **3.5 ms per preload** (2.4 GB/s for a plain memcpy) on 11% of
+    /// live segments. Kept at its high-water length and re-`resize`d only when the geometry grows, so
+    /// the steady state is one memcpy into warm, already-faulted pages and nothing else. Never read
+    /// beyond the `[..len]` the current segment just filled, so stale bytes from a bigger predecessor
+    /// can never leak into a smaller frame.
+    preload_buf: Vec<u8>,
+    /// Compute the streamer's "did this frame change?" answer while swizzling the damaged rows
+    /// (see [`swizzle_row_tracking`]) instead of letting the streamer re-derive it by hashing the
+    /// whole surface. Default **on**; `INFINIGPU_PRESENT_HINT=0` restores the hashing path for an
+    /// A/B on one binary — the same knob shape as `INFINIGPU_DESC_ARENA`, and the reason a
+    /// before/after can be measured on ONE build under ONE workload instead of two deploys.
+    present_hint: bool,
 }
 
 impl Default for InfinigpuBackend {
@@ -1285,6 +1673,10 @@ impl InfinigpuBackend {
             last_forwarded_hash: HashMap::new(),
             frames_elided: 0,
             cursor_updates: 0,
+            preload_buf: Vec::new(),
+            present_hint: std::env::var("INFINIGPU_PRESENT_HINT")
+                .map(|v| v != "0" && !v.eq_ignore_ascii_case("false"))
+                .unwrap_or(true),
         }
     }
 
@@ -1379,6 +1771,10 @@ impl InfinigpuBackend {
         // (PASS RESIDENCY: a fresh generation re-creates its BOs, so the addresses are up for grabs).
         self.last_forwarded_hash.clear();
         self.shared_gpu.forget_resident_targets();
+        // DEPTH RESIDENCY (ABI 0.21): a reset re-creates the guest's BOs, so every target address is
+        // up for grabs — a resident depth image must not be inherited by whatever lands on its old
+        // address next. (Colour has the same exposure and is covered above.)
+        self.shared_gpu.forget_resident_depth();
         self.frames_elided = 0;
         self.cursor_updates = 0;
         // The VRAM true-up re-runs on the next present after a reset (fresh mode negotiation).
@@ -1882,17 +2278,30 @@ impl InfinigpuBackend {
     }
 
     /// ABI 0.14 texture-by-reference (Tier B): for every `PIXELS_BY_RESID` texture in a decoded
-    /// forwarded draw, read its pixels from the referenced blob's guest-backed pages into the
-    /// [`OwnedTexture::rgba`] Vec, so the existing texture-upload path (which borrows `&rgba` via
+    /// forwarded draw, point [`OwnedTexture::guest_pixels`] at the referenced blob's guest-backed pages,
+    /// so the existing texture-upload path (which borrows the pixels via
     /// [`OwnedForwardedDraw::textures_view`]) works unchanged. This is what lets a compositor forward a
     /// full window texture (8+ MiB) that can't ride the guest kernel's 1 MiB contiguous-DMA payload cap:
-    /// the pixels travel by reference on the ring and are pulled here from the blob's mapped pages (the
-    /// same guest-page mapping scanout uses), not inlined in the submit. One host CPU copy remains;
-    /// eliminating it (import the pages as a sampled `VkImage`) is the Tier A follow-up. A resolve miss
+    /// the pixels travel by reference on the ring and are read here straight out of the blob's mapped
+    /// pages (the same guest-page mapping scanout uses), not inlined in the submit. A resolve miss
     /// degrades that texture to a 1×1 opaque-white placeholder — the draw still renders (never dropped).
-    fn resolve_resid_textures(&self, fwd: &mut OwnedForwardedDraw) {
+    ///
+    /// **This used to copy.** It `resize`-with-zeroed an owned `Vec` and then `DmaTable::read` it full
+    /// — two whole passes over every by-resid texture (~2.2 MiB/segment on the live GNOME composite,
+    /// measured at **916 µs/segment = 25% of the entire host round trip**), and it ran *before*
+    /// infinigpu-replay's resident-texture cache, which hits 97% of the time and needs nothing from the
+    /// pixels but their content hash. Both passes were therefore dead work on 97% of textures. Resolving
+    /// to a borrow leaves the cache's own hash as the single pass over the bytes, and a hit copies
+    /// nothing at all. Correctness is unchanged because the key still comes from the live bytes:
+    /// residency is never assumed from `res_id` (which the guest reuses across in-place mutations),
+    /// only from content — see `resolve_frame_textures`, which re-checks the key after staging a miss.
+    ///
+    /// Returns the total by-resid pixel bytes referenced — the guest-RAM traffic this used to copy,
+    /// reported as the `tex_resid` profiler counter so the saving stays visible.
+    fn resolve_resid_textures(&self, fwd: &mut OwnedForwardedDraw) -> u64 {
         use infinigpu_abi::wire::tex_format;
-        let Some(g) = fwd.geometry.as_mut() else { return };
+        let mut resid_bytes = 0u64;
+        let Some(g) = fwd.geometry.as_mut() else { return 0 };
         for t in g.textures.iter_mut() {
             let Some(res_id) = t.res_id else { continue };
             let bpp = tex_format::bytes_per_pixel(t.format) as usize;
@@ -1900,37 +2309,53 @@ impl InfinigpuBackend {
                 .checked_mul(t.height as usize)
                 .and_then(|n| n.checked_mul(bpp));
             let ok = match len {
-                Some(len) if len != 0 => self.read_resource_pixels(res_id, len, &mut t.rgba),
+                Some(len) if len != 0 => match self.map_resource_pixels(res_id, len) {
+                    Some(addr) => {
+                        t.guest_pixels = Some((addr, len));
+                        resid_bytes += len as u64;
+                        true
+                    }
+                    None => false,
+                },
                 _ => false,
             };
             if !ok {
                 // Fail-safe: a 1×1 opaque-white RGBA8 placeholder (matches the guest ICD's
-                // unmapped-slot fallback) — keeps the binding present so a later texture never
-                // mis-binds, and the draw renders untextured-ish rather than the frame being dropped.
+                // unmapped-slot fallback). It keeps this texture — and, since ABI 0.19, its
+                // (set, binding) identity — in the list, so the sampler the guest bound it at gets a
+                // benign default written rather than being left to the host's recycled descriptor
+                // memory, and the draw renders untextured-ish instead of the frame being dropped.
                 t.width = 1;
                 t.height = 1;
                 t.format = tex_format::RGBA8_UNORM;
                 t.rgba = vec![255u8; 4];
+                // Belt and braces: a half-resolved texture must not keep a stale borrow that would
+                // out-size the 1×1 placeholder above.
+                t.guest_pixels = None;
             }
         }
+        resid_bytes
     }
 
-    /// Read exactly `len` bytes of a single-segment blob's guest-backed pixels into `out`. Fail-closed:
-    /// returns false on an unknown res_id, multi-segment / short backing, or an unmapped/OOB DMA range
-    /// (`DmaTable::read` bounds-checks the full range against one mapping). `out` is (re)sized to `len`.
-    fn read_resource_pixels(&self, res_id: u32, len: usize, out: &mut Vec<u8>) -> bool {
-        let Some(r) = self.resources.get(res_id) else {
-            return false;
-        };
+    /// Resolve exactly `len` bytes of a single-segment blob's guest-backed pixels to a **host address**
+    /// (no copy). Fail-closed — `None` on an unknown res_id, multi-segment / short backing, or an
+    /// unmapped/OOB DMA range (`DmaTable::host_ptr` bounds-checks the full range against one mapping,
+    /// exactly as `read` did) — so a caller can never get a partial or out-of-bounds view.
+    ///
+    /// Returned as a `usize` rather than a pointer so [`OwnedTexture`] stores no raw pointer; the
+    /// single `unsafe` that turns it back into a slice lives in
+    /// [`OwnedForwardedDraw::textures_view`], where the safety argument is written down.
+    fn map_resource_pixels(&self, res_id: u32, len: usize) -> Option<usize> {
+        let r = self.resources.get(res_id)?;
         // Single contiguous backing only (CMA GEM), covering the whole texture — same shortcut as
         // present_resource_flush; multi-segment scatter is a later rung.
         let addr = match r.backing.as_slice() {
             [seg] if (seg.len as usize) >= len => seg.addr,
-            _ => return false,
+            _ => return None,
         };
-        out.clear();
-        out.resize(len, 0);
-        self.dma.read(addr, out)
+        // SAFETY: nothing is dereferenced here; the pointer is range-validated and handed on as an
+        // address, and every deref site documents its own liveness argument.
+        unsafe { self.dma.host_ptr(addr, len) }.map(|p| p as usize)
     }
 
     /// 3D command submission (`encoding::VULKAN_VENUSLIKE`) — the own-remoting datapath
@@ -2053,11 +2478,20 @@ impl InfinigpuBackend {
         // says nothing about the pass around it, and skipping a mid-pass segment would silently omit
         // its draws from the resident target while a later segment writes the result back.
         let whole_pass = first_in_pass && last_in_pass;
-        let payload_hash =
-            (self.elide_unchanged && wl.scanout_addr != 0 && whole_pass).then(|| fnv1a_64(payload));
+        // ABI 0.24 SEGMENT BATCHING. The outer op word of a batch carries no residency bits (the bits
+        // that matter are each SUB-payload's own), so `whole_pass` above reads `true` for it without
+        // that having been asserted by anyone — and elision, which is a claim about a FINISHED frame,
+        // must never rest on a default. A batch is excluded outright rather than taught to derive the
+        // fact: elision is off by default, so this costs nothing real.
+        let is_batch = op == vk_op::FORWARDED_CMDLIST_BATCH;
+        let payload_hash = (self.elide_unchanged && wl.scanout_addr != 0 && whole_pass && !is_batch)
+            .then(|| fnv1a_64(payload));
         if let Some(h) = payload_hash {
             if self.last_forwarded_hash.get(&wl.scanout_addr) == Some(&h) {
                 self.frames_elided += 1;
+                if let Some(p) = self.profiler.as_mut() {
+                    p.counters().elided += 1;
+                }
                 if self.frames_elided.is_multiple_of(300) {
                     info!(
                         "3D: vm={} elided {} unchanged frames (GPU skipped)",
@@ -2093,6 +2527,13 @@ impl InfinigpuBackend {
         // them in when the profiler is enabled.
         let t_start = std::time::Instant::now();
         let mut decode_us = 0u64;
+        // The LOAD-segment preload (whole-frame Vec alloc + zero + guest-RAM DMA read). Timed
+        // separately because it is the one hop that is neither GPU work nor the writeback, and at
+        // 1080p it moves ~25 MB of memory per segment that pays it.
+        let mut preload_us = 0u64;
+        // ABI 0.14 by-resid texture bytes this segment referenced (counter only — they are borrowed
+        // from guest RAM now, not copied).
+        let mut resid_bytes = 0u64;
         let scanout_addr = wl.scanout_addr; // 0 → render-only (no scanout present)
         // Fix D: DMA straight into the guest scanout when enabled + supported. Checked once here
         // (after the prewarm opened the GPU) so the hot path just branches on a bool.
@@ -2110,8 +2551,175 @@ impl InfinigpuBackend {
         // Zero-copy is off for a LOAD segment (it DMAs straight into guest RAM with no host image to
         // seed) and — PASS RESIDENCY — for any segment that does not close its pass: it leaves nothing
         // host-resident for the next segment to draw onto, which is the whole point of keeping one.
-        let use_zerocopy = use_zerocopy && !is_load && last_in_pass;
-        let (wait_us, render_us, dma_us, presented) = if op == vk_op::FORWARDED
+        // A batch never takes the zero-copy path: it needs a host-resident colour image for its later
+        // segments to draw onto, and zero-copy DMAs straight into guest RAM leaving none. Excluded
+        // here rather than only inside the branch so the counter at the bottom cannot over-report it.
+        let use_zerocopy = use_zerocopy && !is_load && last_in_pass && !is_batch;
+        // PASS RESIDENCY counters for a batch come from its SUB-payloads (the outer word carries no
+        // residency bits), so they are filled in by the branch below and read at the bottom. A
+        // non-batch submit keeps the outer word's answer, which is where it has always come from.
+        let mut count_first = first_in_pass;
+        let mut count_last = last_in_pass;
+        let (wait_us, render_us, dma_us, presented) = if is_batch {
+            // ---- ABI 0.24 SEGMENT BATCHING ----------------------------------------------------
+            //
+            // N consecutive segments of ONE guest render pass arrived in one payload, one ioctl and
+            // one doorbell. Decode each with the single-segment decoder (they ARE single-segment
+            // payloads), then hand the whole run to the replayer, which records them into one command
+            // buffer and waits one fence.
+            let Some(subs) = split_forwarded_batch(payload) else {
+                log::warn!("vulkan submit ctx={ctx}: malformed forwarded batch — dropped");
+                self.ring_retired[ctx] = sc.seqno;
+                return;
+            };
+            let mut fwds = Vec::with_capacity(subs.len());
+            let mut bgs = Vec::with_capacity(subs.len());
+            // Each sub-payload's OWN op word: its load-op and its position in the pass. The outer
+            // header says nothing about any of this on purpose — a segment means the same thing
+            // whether it rode alone or in a batch.
+            let mut seg_first = false;
+            let mut seg_last = false;
+            let mut seg0_loads = false;
+            for (i, sub) in subs.iter().enumerate() {
+                let Ok((swl, _)) = VulkanWorkload::read_from_prefix(sub) else {
+                    log::warn!("vulkan submit ctx={ctx}: batch segment {i} short — batch dropped");
+                    self.ring_retired[ctx] = sc.seqno;
+                    return;
+                };
+                let sop = pass_flags::op(swl.op);
+                if sop != vk_op::FORWARDED_CMDLIST && sop != vk_op::FORWARDED_CMDLIST_LOAD {
+                    // A batch carries command lists only. Anything else (a bufferless FORWARDED, a
+                    // nested batch) has no defined place in a shared command buffer; refuse the whole
+                    // batch rather than render part of a frame.
+                    log::warn!(
+                        "vulkan submit ctx={ctx}: batch segment {i} has op {sop} — batch dropped"
+                    );
+                    self.ring_retired[ctx] = sc.seqno;
+                    return;
+                }
+                let Some(mut fwd) = decode_forwarded_cmdlist(sub, MAX_CMD_BYTES as usize) else {
+                    log::warn!(
+                        "vulkan submit ctx={ctx}: batch segment {i} malformed — batch dropped"
+                    );
+                    self.ring_retired[ctx] = sc.seqno;
+                    return;
+                };
+                resid_bytes += self.resolve_resid_textures(&mut fwd);
+                if i == 0 {
+                    seg_first = pass_flags::first_in_pass(swl.op);
+                    seg0_loads = sop == vk_op::FORWARDED_CMDLIST_LOAD;
+                }
+                if i + 1 == subs.len() {
+                    seg_last = pass_flags::last_in_pass(swl.op);
+                }
+                // A LOAD segment's clear value is ignored; keep it transparent black so a degraded
+                // clear-and-draw is still sane, exactly as the single-segment path does.
+                bgs.push(if sop == vk_op::FORWARDED_CMDLIST_LOAD { [0.0f32; 4] } else { swl.bg });
+                fwds.push(fwd);
+            }
+            count_first = seg_first;
+            count_last = seg_last;
+            if let Some(p) = self.profiler.as_mut() {
+                let c = p.counters();
+                c.batches += 1;
+                c.batched_segments += subs.len() as u64;
+            }
+            decode_us = t_start.elapsed().as_micros() as u64;
+
+            // The first segment's starting pixels: the host-resident surface if this batch continues
+            // a pass an earlier submit opened, else a guest-RAM read, else a clear. Identical rule
+            // and identical persistent buffer as the single-segment path — a batch changes only how
+            // many segments ride behind it.
+            // ABI 0.25: one sample count for the whole batch, taken from its first segment. A batch is
+            // exactly one guest render pass and Vulkan requires every pipeline in a render pass to
+            // match the render pass's sample count, so it cannot differ between segments; the decode
+            // has already clamped it to {1,2,4}.
+            let batch_samples = fwds.first().map_or(1, |f| f.raster_samples);
+            let resident = seg0_loads
+                && !seg_first
+                && self.shared_gpu.pass_resident(scanout_addr, w, h, cfmt_tag, batch_samples);
+            let mut prev = std::mem::take(&mut self.preload_buf);
+            let mut cur: Option<usize> = None;
+            if seg0_loads && !resident && scanout_addr != 0 {
+                let t_pre = std::time::Instant::now();
+                let n = (w as usize) * (h as usize) * 4;
+                if prev.len() < n {
+                    prev.resize(n, 0);
+                }
+                let got = self.dma.read(scanout_addr, &mut prev[..n]);
+                preload_us = t_pre.elapsed().as_micros() as u64;
+                if got {
+                    cur = Some(n);
+                } else {
+                    use std::sync::atomic::{AtomicBool, Ordering};
+                    static WARNED: AtomicBool = AtomicBool::new(false);
+                    if !WARNED.swap(true, Ordering::Relaxed) {
+                        log::warn!(
+                            "vulkan submit ctx={ctx}: batch cannot read scanout {scanout_addr:#x} \
+                             — rendering its first segment over a clear"
+                        );
+                    }
+                }
+            }
+            let load = match (resident, cur) {
+                (true, _) => PassLoad::Resident,
+                (false, Some(n)) => PassLoad::Preload(&prev[..n]),
+                (false, None) => PassLoad::Clear,
+            };
+
+            let tvs: Vec<Vec<infinigpu_replay::Texture<'_>>> =
+                fwds.iter().map(|f| f.textures_view()).collect();
+            let segs: Vec<infinigpu_replay::BatchSegment<'_>> = fwds
+                .iter()
+                .zip(tvs.iter())
+                .zip(bgs.iter())
+                .map(|((f, tv), bg)| infinigpu_replay::BatchSegment {
+                    bg: *bg,
+                    draw: f.as_draw(tv),
+                })
+                .collect();
+
+            let gpu_b = Arc::clone(&self.shared_gpu);
+            let dma = &self.dma;
+            let outcome = self.ticket.as_ref().unwrap().run_timed(|| {
+                gpu_b.render_forwarded_batch_present(
+                    w,
+                    h,
+                    load,
+                    cfmt_tag,
+                    batch_samples,
+                    scanout_addr,
+                    seg_last,
+                    &segs,
+                    |px| {
+                        if scanout_addr == 0 {
+                            return true;
+                        }
+                        dma.write(scanout_addr, px)
+                    },
+                )
+            });
+            drop(segs);
+            drop(tvs);
+            self.preload_buf = prev;
+            match outcome {
+                Ok((Some(ps), st)) => (
+                    st.wait_us,
+                    st.gpu_us.saturating_sub(ps.present_us),
+                    ps.present_us,
+                    ps.presented,
+                ),
+                _ => {
+                    // The batch render failed (already logged by the replayer — a non-RGBA8 target,
+                    // the scratch cache off, or a real device error). Retire so the ring never
+                    // wedges. Deliberately NOT retried segment-by-segment here: a partial re-render
+                    // would blend this frame's surviving segments with the last frame's, and a
+                    // dropped frame is recoverable where wrong pixels are not.
+                    self.ring_retired[ctx] = sc.seqno;
+                    return;
+                }
+            }
+        } else if op == vk_op::FORWARDED
             || op == vk_op::FORWARDED_CMDLIST
             || is_load
         {
@@ -2131,7 +2739,7 @@ impl InfinigpuBackend {
             };
             // ABI 0.14: fill any texture-by-reference (PIXELS_BY_RESID) textures from their blobs'
             // guest pages — so the rest of the path (textures_view/upload) is unchanged.
-            self.resolve_resid_textures(&mut fwd);
+            resid_bytes = self.resolve_resid_textures(&mut fwd);
             decode_us = t_start.elapsed().as_micros() as u64;
 
             // Zero-copy scanout is bufferless-only (the mesh path uploads + frees vertex buffers per
@@ -2186,6 +2794,36 @@ impl InfinigpuBackend {
             }
             match zc_result {
                 Some(t) => t,
+                // A LOAD segment can NOT go down the format-aware executor: it has no preload of any
+                // kind (`render_forwarded_format` → `render_triangle_inner` builds a throwaway colour
+                // image with COLOR_ATTACHMENT|TRANSFER_SRC and always starts it from the clear), so it
+                // would render this segment over a clear and then DMA the whole frame back — silently
+                // destroying every earlier segment of the same guest render pass. Refuse instead: the
+                // guest target keeps what the earlier segments already wrote, and the loss is bounded
+                // to this segment's draws and LOGGED, rather than being wrong pixels nobody can see.
+                //
+                // Why not fix it properly here: honouring LOAD on this path means teaching the uncached
+                // executor a preload (TRANSFER_DST usage + a staging buffer + a LOAD render-pass
+                // variant, all format-general), and rerouting to the cached present instead is unsound
+                // — its scratch is sized `w*h*4` (build_sized_scratch), and a pass whose FIRST segment
+                // took this format path never invalidates the cached surface, so the next LOAD segment
+                // would find `pass_resident` true over LAST FRAME's pixels. Both are real work in
+                // infinigpu-replay, out of proportion to a hole that only opens on a multi-segment pass
+                // targeting a genuinely non-4-byte FBO.
+                None if !cfmt_cached_ok && is_load => {
+                    use std::sync::atomic::{AtomicBool, Ordering};
+                    static WARNED: AtomicBool = AtomicBool::new(false);
+                    if !WARNED.swap(true, Ordering::Relaxed) {
+                        log::error!(
+                            "vulkan submit ctx={ctx}: LOAD segment on a non-RGBA8 render target \
+                             (format tag {cfmt_tag}, {w}x{h}) — the format-aware path cannot preload, \
+                             so the segment is DROPPED rather than rendered over a clear (its draws \
+                             are lost; earlier segments of the pass survive)"
+                        );
+                    }
+                    self.ring_retired[ctx] = sc.seqno;
+                    return;
+                }
                 None if !cfmt_cached_ok => {
                     // ABI 0.16 non-RGBA8 render target (a GLES3 FBO: fp16/RG/…). Render in the guest's
                     // format on the A5000 (render_forwarded_format — the format-flexible executor), then
@@ -2226,16 +2864,37 @@ impl InfinigpuBackend {
                     // recycled target address safe.
                     let resident = is_load
                         && !first_in_pass
-                        && self.shared_gpu.pass_resident(scanout_addr, w, h, cfmt_tag);
+                        && self.shared_gpu.pass_resident(
+                            scanout_addr,
+                            w,
+                            h,
+                            cfmt_tag,
+                            fwd.raster_samples,
+                        );
                     // Item-6 gate 6: a non-resident LOAD segment starts from what the render target
                     // ALREADY holds in guest RAM, so read it here — before the closure, so the read
                     // borrows `self.dma` on its own — and hand it to the host as the color image's
-                    // preload. `cur` is declared here so it outlives the closure that borrows it.
-                    let mut cur: Option<Vec<u8>> = None;
+                    // preload.
+                    //
+                    // The destination is the PERSISTENT `preload_buf`, moved out for the duration so
+                    // the closure below can borrow it while `self` stays otherwise usable, and moved
+                    // back the moment the render returns. `resize` only ever runs when the geometry
+                    // grows past the high-water mark, so the steady state allocates nothing and zeroes
+                    // nothing — `dma.read` overwrites all `n` bytes, which is exactly why the old
+                    // `vec![0u8; n]` zero-fill was dead work. `cur` carries the length actually filled
+                    // so a bigger predecessor's tail is never visible.
+                    let mut prev = std::mem::take(&mut self.preload_buf);
+                    let mut cur: Option<usize> = None;
                     if is_load && !resident && scanout_addr != 0 {
-                        let mut prev = vec![0u8; (w as usize) * (h as usize) * 4];
-                        if self.dma.read(scanout_addr, &mut prev) {
-                            cur = Some(prev);
+                        let t_pre = std::time::Instant::now();
+                        let n = (w as usize) * (h as usize) * 4;
+                        if prev.len() < n {
+                            prev.resize(n, 0);
+                        }
+                        let got = self.dma.read(scanout_addr, &mut prev[..n]);
+                        preload_us = t_pre.elapsed().as_micros() as u64;
+                        if got {
+                            cur = Some(n);
                         } else {
                             // Unmapped/OOB target: degrade to a clear-and-draw segment rather than
                             // dropping the frame. Warn ONCE — this would otherwise fire every frame.
@@ -2250,18 +2909,20 @@ impl InfinigpuBackend {
                             }
                         }
                     }
-                    let load = match (resident, cur.as_deref()) {
+                    let load = match (resident, cur) {
                         (true, _) => PassLoad::Resident,
-                        (false, Some(px)) => PassLoad::Preload(px),
+                        (false, Some(n)) => PassLoad::Preload(&prev[..n]),
                         // Not a LOAD segment at all, or its preload read failed: clear and draw —
                         // byte-for-byte what this path did before residency existed.
                         (false, None) => PassLoad::Clear,
                     };
-                    match self.ticket.as_ref().unwrap().run_timed(|| {
+                    // ABI 0.25: hoisted out of the closure (which borrows `fwd` through `as_draw`).
+                    let samples_p = fwd.raster_samples;
+                    let outcome = self.ticket.as_ref().unwrap().run_timed(|| {
                         // `last_in_pass` gates the write-back: only the segment that CLOSES the guest
                         // render pass reads the frame off the device and DMAs it into guest RAM. Unset
                         // flags mean "last", so a pre-0.18 guest writes back every submit as before.
-                        gpu_p.render_forwarded_present(w, h, bg, load, cfmt_tag, scanout_addr, last_in_pass, &fwd.as_draw(&tv), |px| {
+                        gpu_p.render_forwarded_present(w, h, bg, load, cfmt_tag, samples_p, scanout_addr, last_in_pass, &fwd.as_draw(&tv), |px| {
                             if scanout_addr == 0 {
                                 return true;
                             }
@@ -2270,7 +2931,11 @@ impl InfinigpuBackend {
                             // to blend host-side.
                             dma.write(scanout_addr, px)
                         })
-                    }) {
+                    });
+                    // The render is done, so the borrow of `prev` (as `PassLoad::Preload`) is over —
+                    // hand the allocation back so the next LOAD segment reuses these warm pages.
+                    self.preload_buf = prev;
+                    match outcome {
                         Ok((Some(ps), st)) => (
                             st.wait_us,
                             st.gpu_us.saturating_sub(ps.present_us),
@@ -2327,12 +2992,43 @@ impl InfinigpuBackend {
         }
         if let Some(p) = self.profiler.as_mut() {
             let now = std::time::Instant::now();
+            {
+                let c = p.counters();
+                if count_first {
+                    c.segments_first += 1;
+                }
+                if count_last {
+                    c.segments_last += 1;
+                }
+                if preload_us > 0 {
+                    c.preloads += 1;
+                }
+                if use_zerocopy {
+                    c.zerocopy += 1;
+                }
+                c.tex_resid_bytes += resid_bytes;
+            }
+            if let Some((hits, misses, _)) = self.shared_gpu.cache_stats() {
+                let c = p.counters();
+                c.pipeline_hit = hits as u64;
+                c.pipeline_miss = misses as u64;
+            }
+            if let Some((th, tm, tvol)) = self.shared_gpu.tex_cache_stats() {
+                let c = p.counters();
+                c.tex_hit = th;
+                c.tex_miss = tm;
+                c.tex_volatile = tvol;
+            }
             p.record(profile::HopSample {
                 decode_us,
                 wait_us,
                 render_us,
                 dma_us,
                 total_us: now.saturating_duration_since(t_start).as_micros() as u64,
+                preload_us,
+                width: w,
+                height: h,
+                payload_bytes: payload.len() as u64,
             });
         }
         self.ring_retired[ctx] = sc.seqno;
@@ -2543,9 +3239,23 @@ impl InfinigpuBackend {
         let full_damage = dx == 0 && dy == 0 && dw == w && dh == h;
         let need_full = full_damage || !matches!(&self.last_scanout, Some(b) if b.w == w && b.h == h);
 
+        // Per-hop present timing (opt-in, env INFINIGPU_PROFILE). Every hop below runs INLINE on the
+        // vfio-user callback thread with the guest vCPU parked, so it is frame latency the guest pays,
+        // not background work — the same reason the 3D submit is timed here rather than host-side only.
+        let t_present = std::time::Instant::now();
+        let mut read_us = 0u64;
+        let mut swizzle_us = 0u64;
+        // Whether this present actually moved the persistent surface. Computed while swizzling
+        // (see `swizzle_row_tracking`) and handed to the streamer, which would otherwise
+        // re-derive it by hashing the whole surface on the guest's critical path.
+        let mut changed = false;
+
         if need_full {
+            let t_read = std::time::Instant::now();
             let mut buf = vec![0u8; fb_bytes];
-            if !self.dma.read(sp.scanout_addr, &mut buf) {
+            let ok = self.dma.read(sp.scanout_addr, &mut buf);
+            read_us = t_read.elapsed().as_micros() as u64;
+            if !ok {
                 log::error!("present(dmg): framebuffer {:#x} not mapped", sp.scanout_addr);
                 return;
             }
@@ -2553,13 +3263,25 @@ impl InfinigpuBackend {
             // per-frame case); only allocate on a real resize/first-frame.
             let mut bgra = match self.last_scanout.take() {
                 Some(b) if b.w == w && b.h == h => b.bgra,
-                _ => vec![0u8; w * h * 4],
+                // First frame or a resize: the surface is new, so it changed by construction
+                // and there is nothing meaningful to compare the incoming rows against.
+                _ => {
+                    changed = true;
+                    vec![0u8; w * h * 4]
+                }
             };
+            let t_sw = std::time::Instant::now();
+            let mut scratch = vec![0u8; if self.present_hint { w * 4 } else { 0 }];
             for y in 0..h {
                 let src = &buf[y * pitch..y * pitch + w * 4];
                 let dst = &mut bgra[y * w * 4..(y * w + w) * 4];
-                swizzle_row_to_bgra(dst, src, bgra_is_copy);
+                if self.present_hint {
+                    swizzle_row_tracking(dst, src, bgra_is_copy, &mut scratch, &mut changed);
+                } else {
+                    swizzle_row_to_bgra(dst, src, bgra_is_copy);
+                }
             }
+            swizzle_us = t_sw.elapsed().as_micros() as u64;
             self.last_scanout = Some(ScanoutBuffer { w, h, bgra });
             self.bytes_read_last = fb_bytes;
         } else if dw > 0 && dh > 0 {
@@ -2568,6 +3290,7 @@ impl InfinigpuBackend {
             // a mid-rect DMA failure leaves the surface untouched (no partial/torn update) and we
             // don't retire, letting the guest re-present. (Previously the writes were interleaved
             // with the reads, so a failure left the already-processed rows applied — audit finding.)
+            let t_read = std::time::Instant::now();
             let mut rows = vec![0u8; dw * dh * 4];
             for r in 0..dh {
                 let y = dy + r;
@@ -2577,15 +3300,24 @@ impl InfinigpuBackend {
                     return;
                 }
             }
+            read_us = t_read.elapsed().as_micros() as u64;
+            let t_sw = std::time::Instant::now();
             // `unwrap` is sound — `need_full` was false, so `last_scanout` is `Some`.
             let b = self.last_scanout.as_mut().unwrap();
+            let hint = self.present_hint;
+            let mut scratch = vec![0u8; if hint { dw * 4 } else { 0 }];
             for r in 0..dh {
                 let y = dy + r;
                 let dst_row = (y * w + dx) * 4;
                 let src = &rows[r * dw * 4..(r + 1) * dw * 4];
                 let dst = &mut b.bgra[dst_row..dst_row + dw * 4];
-                swizzle_row_to_bgra(dst, src, bgra_is_copy);
+                if hint {
+                    swizzle_row_tracking(dst, src, bgra_is_copy, &mut scratch, &mut changed);
+                } else {
+                    swizzle_row_to_bgra(dst, src, bgra_is_copy);
+                }
             }
+            swizzle_us = t_sw.elapsed().as_micros() as u64;
             self.bytes_read_last = dw * dh * 4;
         } else {
             // Empty damage after clamp: nothing changed — re-stream the persistent surface
@@ -2621,12 +3353,26 @@ impl InfinigpuBackend {
 
         // Stream the whole persistent surface. Borrow `last_scanout` (shared) and `pixel`
         // (mut) as disjoint fields directly so the borrow checker allows both at once.
+        let t_enc = std::time::Instant::now();
         if let (Some(b), Some(p)) = (self.last_scanout.as_ref(), self.pixel.as_mut()) {
-            if let Err(e) = p.submit_bgra(&b.bgra, b.w as u32, b.h as u32) {
+            // `None` hands the decision back to the streamer's full-surface hash — the pre-fix
+            // behaviour, kept reachable so the two paths can be compared on one binary.
+            let hint = if self.present_hint { Some(changed) } else { None };
+            if let Err(e) = p.submit_bgra_hinted(&b.bgra, b.w as u32, b.h as u32, hint) {
                 if self.present_count.is_multiple_of(60) {
                     log::warn!("infiniPixel: frame submit failed ({e}); stream may be down");
                 }
             }
+        }
+        if let Some(prof) = self.profiler.as_mut() {
+            prof.record_present(profile::PresentSample {
+                read_us,
+                swizzle_us,
+                encode_us: t_enc.elapsed().as_micros() as u64,
+                total_us: t_present.elapsed().as_micros() as u64,
+                bytes_read: self.bytes_read_last as u64,
+                full_frame: need_full,
+            });
         }
     }
 
@@ -2929,6 +3675,9 @@ impl ServerBackend for InfinigpuBackend {
                 // Fix D: any remap can invalidate the host pointers behind cached scanout imports.
                 self.shared_gpu.forget_all_guest_imports();
                 self.invalidate_elision(); // remapped guest RAM ⇒ cached frame content is unknowable
+                // …and a remapped address may now name a different render target, so the depth image
+                // filed under it is no longer that target's (ABI 0.21 depth residency).
+                self.shared_gpu.forget_resident_depth();
                 self.dma.map(address, offset, size, f)
             }
             // No fd: a region QEMU can't share by fd (BIOS/ROM shadow, MMIO holes).
@@ -2952,6 +3701,7 @@ impl ServerBackend for InfinigpuBackend {
         // (re-imported lazily on the next zero-copy render).
         self.shared_gpu.forget_all_guest_imports();
         self.invalidate_elision(); // unmapped guest RAM ⇒ any cached frame content is gone
+        self.shared_gpu.forget_resident_depth(); // …and the address stops naming that render target
         if flags.contains(DmaUnmapFlags::UNMAP_ALL) {
             self.dma.clear();
         } else {
@@ -3192,6 +3942,57 @@ mod tests {
         assert!(!cursor_shape_ok(32, 32, 32 * 4 - 1, format::B8G8R8A8));
         // A hostile u32::MAX pitch must be rejected without overflowing (no panic).
         assert!(!cursor_shape_ok(256, 256, u32::MAX, format::B8G8R8A8));
+    }
+
+    /// The change-detector must be EXACT in both directions, because it replaced the streamer's
+    /// full-frame content hash: a false negative drops a frame the viewer needed (a visibly stuck
+    /// desktop), a false positive re-encodes an idle screen forever (losing "idle ⇒ ~0 bits").
+    #[test]
+    fn swizzle_tracking_reports_change_only_when_pixels_move() {
+        // R8G8B8A8 → the true-swizzle path (is_copy = false), the one where the written bytes are
+        // NOT the source bytes, so a naive src-vs-dst comparison would be wrong.
+        let src: Vec<u8> = (0..16u8).collect();
+        let mut scratch = vec![0u8; 16];
+
+        // First write into a zeroed row: the row moves.
+        let mut dst = vec![0u8; 16];
+        let mut changed = false;
+        swizzle_row_tracking(&mut dst, &src, false, &mut scratch, &mut changed);
+        assert!(changed, "writing into a fresh row is a change");
+        // And it really did swizzle R↔B with opaque alpha, not just memcpy.
+        assert_eq!(&dst[..4], &[2, 1, 0, 255]);
+
+        // Re-writing the SAME source over the result must NOT report a change — this is the idle
+        // desktop, which damages a small rect every frame with identical content.
+        let mut changed = false;
+        swizzle_row_tracking(&mut dst, &src, false, &mut scratch, &mut changed);
+        assert!(!changed, "an identical repaint must not count as a change");
+
+        // One differing source byte must be caught.
+        let mut src2 = src.clone();
+        src2[9] ^= 0x01;
+        let mut changed = false;
+        swizzle_row_tracking(&mut dst, &src2, false, &mut scratch, &mut changed);
+        assert!(changed, "a one-byte difference must be detected");
+
+        // The alpha-forcing copy path: a source differing ONLY in the ignored X byte writes the
+        // same 255 alpha, so the surface does not move and must not be reported as changed.
+        let mut dst = vec![0u8; 8];
+        let mut scratch = vec![0u8; 8];
+        let a = [10u8, 20, 30, 0, 40, 50, 60, 0];
+        let mut changed = false;
+        swizzle_row_tracking(&mut dst, &a, true, &mut scratch, &mut changed);
+        assert_eq!(dst, [10, 20, 30, 255, 40, 50, 60, 255]);
+        let b = [10u8, 20, 30, 7, 40, 50, 60, 9]; // only the X bytes differ
+        let mut changed = false;
+        swizzle_row_tracking(&mut dst, &b, true, &mut scratch, &mut changed);
+        assert!(!changed, "a difference only in the discarded X byte does not move the surface");
+
+        // Once latched, later rows are written straight through and the flag stays set.
+        let mut changed = true;
+        swizzle_row_tracking(&mut dst, &a, true, &mut scratch, &mut changed);
+        assert!(changed, "the latch is sticky across rows");
+        assert_eq!(dst, [10, 20, 30, 255, 40, 50, 60, 255], "straight-through still writes");
     }
 
     #[test]
@@ -4052,6 +4853,9 @@ mod tests {
             scanout_addr,
         };
         let tail = ForwardedCmdListTail {
+            // ABI 0.25: this synthetic payload is single-sample, which is also what a zero-filled
+            // (pre-0.25) tail means — so the builder stays byte-identical to what it produced before.
+            raster_samples: 1,
             vertex_spirv_len: vspv.len() as u32,
             fragment_spirv_len: fspv.len() as u32,
             vertex_entry_len: ve.len() as u32,
@@ -4076,6 +4880,19 @@ mod tests {
             ssbo_binding,
             // ABI 0.17: 0 ⇒ RGBA (the pre-0.17 default), so these decode tests keep their old meaning.
             color_write_mask: 0,
+            // ABI 0.20: 0 width ⇒ no rect clear, so the load-op alone decides the attachment — again
+            // the pre-0.20 meaning these tests were written against.
+            clear_x: 0,
+            clear_y: 0,
+            clear_w: 0,
+            clear_h: 0,
+            // ABI 0.21: CONSTANTS_SET clear ⇒ the constants are absent and decode to (0,0,0,0) — the
+            // value the host implicitly blended against before the field existed, so these tests keep
+            // their old meaning too.
+            blend_flags: 0,
+            blend_constants: [0.0; 4],
+            instance_stride: 0,
+            instance_data_len: 0,
         };
         let mut p = Vec::new();
         p.extend_from_slice(wl.as_bytes());
@@ -4118,15 +4935,15 @@ mod tests {
         let vspirv: [u32; 3] = [MAGIC, 0xAAAA_AAAA, 0xBBBB_BBBB];
         let fspirv: [u32; 4] = [MAGIC, 0xCCCC_CCCC, 0xDDDD_DDDD, 0xEEEE_EEEE];
         let attrs = [
-            VertexAttrWire { location: 0, format: vk_vformat::R32G32_SFLOAT, offset: 0 },
-            VertexAttrWire { location: 1, format: vk_vformat::R32G32B32_SFLOAT, offset: 8 },
+            VertexAttrWire { location: 0, format: vk_vformat::R32G32_SFLOAT, offset: 0, flags: 0 },
+            VertexAttrWire { location: 1, format: vk_vformat::R32G32B32_SFLOAT, offset: 8, flags: 0 },
         ];
         // 3 vertices × stride 20; a u16 index buffer of 3 indices.
         let vdata = vec![0u8; 60];
         let idata: Vec<u8> = [0u16, 1, 2].iter().flat_map(|i| i.to_le_bytes()).collect();
         let draws = [
-            DrawCmdWire { count: 3, instance_count: 1, first: 0, vertex_offset: 0, vp_x: 0.0, vp_y: 0.0, vp_w: 0.0, vp_h: 0.0, sc_x: 0, sc_y: 0, sc_w: 0, sc_h: 0 },
-            DrawCmdWire { count: 3, instance_count: 2, first: 0, vertex_offset: 1, vp_x: 8.0, vp_y: 9.0, vp_w: 10.0, vp_h: 11.0, sc_x: 0, sc_y: 0, sc_w: 0, sc_h: 0 },
+            DrawCmdWire { count: 3, instance_count: 1, first: 0, vertex_offset: 0, vp_x: 0.0, vp_y: 0.0, vp_w: 0.0, vp_h: 0.0, sc_x: 0, sc_y: 0, sc_w: 0, sc_h: 0 , vp_min_depth: 0.0, vp_max_depth: 0.0, draw_flags: 0, first_instance: 0 },
+            DrawCmdWire { count: 3, instance_count: 2, first: 0, vertex_offset: 1, vp_x: 8.0, vp_y: 9.0, vp_w: 10.0, vp_h: 11.0, sc_x: 0, sc_y: 0, sc_w: 0, sc_h: 0 , vp_min_depth: 0.0, vp_max_depth: 0.0, draw_flags: 0, first_instance: 0 },
         ];
         use infinigpu_abi::wire::{
             cull_mode, depth_compare, depth_flags, raster_flags, sampler_flags, tex_format, TextureDescWire,
@@ -4136,12 +4953,20 @@ mod tests {
         let texpix: Vec<u8> = vec![
             255, 0, 0, 255, /**/ 0, 255, 0, 255, /**/ 0, 0, 255, 255, /**/ 255, 255, 0, 255,
         ];
+        // ABI 0.19: the texture also carries the identity it was bound at (set 0, binding 1 — the
+        // image half of image@1 / sampler@2) with DESC_IDENTITY set, so a decode that dropped either
+        // new word, or the flag that makes them meaningful, surfaces here.
         let texs = [TextureDescWire {
             width: 2,
             height: 2,
             data_len: texpix.len() as u32,
-            sampler_flags: sampler_flags::LINEAR | sampler_flags::REPEAT,
+            sampler_flags: sampler_flags::LINEAR
+                | sampler_flags::REPEAT
+                | sampler_flags::DESC_IDENTITY,
             format: tex_format::RGBA8_UNORM,
+            set: 0,
+            binding: 1,
+            swizzle: 0,
         }];
         // A 64-byte UBO at binding 0 composing with the texture at image@1 / sampler@2 (tex_binding=1).
         let ubo: Vec<u8> = (0u8..64).collect();
@@ -4184,6 +5009,7 @@ mod tests {
         assert_eq!((t.width, t.height), (2, 2), "texture dims round-trip");
         assert_eq!(t.rgba, texpix, "texture pixels round-trip");
         assert!(t.linear && t.repeat, "sampler flags round-trip");
+        assert_eq!(t.desc_id, Some((0, 1)), "ABI 0.19 (set, binding) identity round-trips");
         assert_eq!(g.tex_binding, 1, "tex_binding round-trips (image@1 / sampler@2)");
         assert_eq!(g.uniforms.len(), 1, "one UBO decodes");
         let u = &g.uniforms[0];
@@ -4238,6 +5064,118 @@ mod tests {
         assert!(decode_forwarded_cmdlist(&bad_magic, CAP).is_none(), "non-SPIR-V vertex blob rejected");
     }
 
+    /// ABI 0.14 texture-by-reference, **resolved to a borrow of the guest's pages** (the perf fix that
+    /// removed the per-segment `resize`-with-zero + `DmaTable::read` copy). Asserts the two things that
+    /// change if that borrow is ever wrong:
+    ///
+    /// 1. `textures_view()` hands back **exactly the bytes in guest RAM**, including a write made
+    ///    *after* the resolve — proving it is a live view of the mapped pages and not a stale snapshot,
+    ///    which is what makes the downstream content hash (the resident-texture cache key) truthful.
+    /// 2. Every way the resolve can fail (unknown res_id, backing shorter than `w*h*bpp`, an unmapped
+    ///    address) still degrades to the 1×1 opaque-white placeholder and never to an out-of-bounds
+    ///    borrow — `DmaTable::host_ptr` bounds-checks exactly as `read` used to.
+    #[test]
+    fn by_resid_texture_resolves_to_a_live_guest_borrow() {
+        use infinigpu_abi::wire::{sampler_flags, tex_format, vk_vformat, DrawCmdWire, TextureDescWire, VertexAttrWire};
+        use resource::BackingSegment;
+        use std::os::unix::io::FromRawFd;
+        use std::ptr;
+        use zerocopy::FromZeros;
+        const CAP: usize = 64 * 1024 * 1024;
+        const MAGIC: u32 = 0x0723_0203;
+        const GUEST_BASE: u64 = 0x8000_0000;
+        const SIZE: usize = 0x10000;
+        const BLOB_OFF: usize = 0x1000;
+        const RES_ID: u32 = 42;
+        let (tw, th) = (8u32, 4u32);
+        let tex_bytes = (tw * th * 4) as usize;
+
+        // Guest RAM (memfd), mapped BOTH by us (to write pixels) and by the device (to resolve them).
+        let fd = unsafe { libc::memfd_create(c"residtex".as_ptr(), 0) };
+        assert!(fd >= 0, "memfd_create");
+        assert_eq!(unsafe { libc::ftruncate(fd, SIZE as libc::off_t) }, 0);
+        let ram = unsafe {
+            libc::mmap(ptr::null_mut(), SIZE, libc::PROT_READ | libc::PROT_WRITE, libc::MAP_SHARED, fd, 0)
+        } as *mut u8;
+        assert_ne!(ram as *mut libc::c_void, libc::MAP_FAILED, "mmap guest ram");
+        let pixels: Vec<u8> = (0..tex_bytes).map(|i| (i * 7 + 3) as u8).collect();
+        unsafe { ptr::copy_nonoverlapping(pixels.as_ptr(), ram.add(BLOB_OFF), tex_bytes) };
+
+        let mut b = InfinigpuBackend::new();
+        let file = unsafe { <std::fs::File as FromRawFd>::from_raw_fd(fd) };
+        b.dma.map(GUEST_BASE, 0, SIZE as u64, file).unwrap();
+        b.resources.create_blob(RES_ID, 1, tex_bytes as u64).unwrap();
+        b.resources
+            .attach_backing(RES_ID, &[BackingSegment { addr: GUEST_BASE + BLOB_OFF as u64, len: tex_bytes as u64 }])
+            .unwrap();
+
+        let vspirv: [u32; 2] = [MAGIC, 0x11];
+        let fspirv: [u32; 2] = [MAGIC, 0x22];
+        let attrs = [VertexAttrWire { location: 0, format: vk_vformat::R32G32_SFLOAT, offset: 0, flags: 0 }];
+        let vdata: Vec<u8> = (0u8..24).collect();
+        // `..new_zeroed()` rather than spelling every field: zero is the ABI's own "absent/default"
+        // for all of this struct's optional state (viewport 0 ⇒ full target, sc_w 0 ⇒ no scissor,
+        // draw_flags 0 ⇒ no per-draw overrides), so this stays correct — and keeps compiling —
+        // across the wire-struct growth these tests are not about.
+        let draws = [DrawCmdWire { count: 3, instance_count: 1, ..DrawCmdWire::new_zeroed() }];
+        let texdesc = |w: u32, h: u32, res: u32| TextureDescWire {
+            width: w,
+            height: h,
+            data_len: res, // reinterpreted as a res_id because PIXELS_BY_RESID is set
+            sampler_flags: sampler_flags::PIXELS_BY_RESID | sampler_flags::DESC_IDENTITY,
+            format: tex_format::RGBA8_UNORM,
+            set: 0,
+            binding: 1,
+            swizzle: 0,
+        };
+        let build = |texs: &[TextureDescWire]| {
+            let payload = encode_forwarded_cmdlist(
+                16, 16, [0.0; 4], 0, &vspirv, &fspirv, c"vs", c"fs", 8, &attrs, &vdata, &[], false, 0,
+                0, &[], &draws, texs, &[], &[], 0, 1, 0, &[], 0,
+            );
+            decode_forwarded_cmdlist(&payload, CAP).expect("by-resid cmdlist decodes")
+        };
+
+        // ---- 1. the happy path is a LIVE borrow of the guest pages ----
+        let mut fwd = build(&[texdesc(tw, th, RES_ID)]);
+        assert!(fwd.geometry.as_ref().unwrap().textures[0].rgba.is_empty(), "no inline pixels on the wire");
+        let n = b.resolve_resid_textures(&mut fwd);
+        assert_eq!(n, tex_bytes as u64, "the resolve reports the referenced byte count");
+        assert_eq!(
+            fwd.geometry.as_ref().unwrap().textures[0].guest_pixels.map(|(_, l)| l),
+            Some(tex_bytes),
+            "the texture points at the blob's pages, sized w*h*bpp"
+        );
+        assert_eq!(fwd.textures_view()[0].rgba, &pixels[..], "the borrow yields the guest's pixels");
+        // Mutate guest RAM AFTER the resolve: a borrow must see it, a snapshot could not. This is the
+        // property the resident-texture cache depends on — its key is hashed from this slice, so if the
+        // slice could go stale the cache would serve pixels the guest has already replaced.
+        unsafe { *ram.add(BLOB_OFF) = 0xAB };
+        assert_eq!(fwd.textures_view()[0].rgba[0], 0xAB, "the view is live, not a snapshot");
+        assert_eq!(fwd.textures_view()[0].rgba[1..], pixels[1..], "the rest of the texture is untouched");
+
+        // ---- 2. every failure mode degrades to the 1x1 placeholder, never an OOB borrow ----
+        let placeholder = |fwd: &OwnedForwardedDraw, why: &str| {
+            let t = &fwd.geometry.as_ref().unwrap().textures[0];
+            assert_eq!((t.width, t.height), (1, 1), "{why}: degraded to 1x1");
+            assert_eq!(t.rgba, vec![255u8; 4], "{why}: opaque-white placeholder");
+            assert!(t.guest_pixels.is_none(), "{why}: no dangling/oversized borrow left behind");
+            assert_eq!(fwd.textures_view()[0].rgba, [255u8; 4], "{why}: the view is the placeholder");
+        };
+        let mut unknown = build(&[texdesc(tw, th, RES_ID + 1)]);
+        assert_eq!(b.resolve_resid_textures(&mut unknown), 0);
+        placeholder(&unknown, "unknown res_id");
+        // Backing is exactly w*h*4 for 8x4; asking for 8x5 needs more than the blob has.
+        let mut short = build(&[texdesc(tw, th + 1, RES_ID)]);
+        assert_eq!(b.resolve_resid_textures(&mut short), 0);
+        placeholder(&short, "backing shorter than the texture");
+        // Same resource, but the guest RAM behind it is gone.
+        b.dma.unmap(GUEST_BASE);
+        let mut unmapped = build(&[texdesc(tw, th, RES_ID)]);
+        assert_eq!(b.resolve_resid_textures(&mut unmapped), 0);
+        placeholder(&unmapped, "unmapped guest RAM");
+    }
+
     /// Phase-2c multi-texture: the decoder unpacks TWO textures — distinct dims + a concatenated pixel
     /// region — into `OwnedGeometry::textures[0..2]` in order, and rejects a `tex_count` past the cap.
     /// Proves the per-texture bounds-checked carve (each `data_len` out of the trailing region) and that
@@ -4249,18 +5187,22 @@ mod tests {
         const MAGIC: u32 = 0x0723_0203;
         let vspirv: [u32; 2] = [MAGIC, 0x11];
         let fspirv: [u32; 2] = [MAGIC, 0x22];
-        let attrs = [VertexAttrWire { location: 0, format: vk_vformat::R32G32_SFLOAT, offset: 0 }];
+        let attrs = [VertexAttrWire { location: 0, format: vk_vformat::R32G32_SFLOAT, offset: 0, flags: 0 }];
         let vdata = vec![0u8; 24]; // 3 verts × stride 8
-        let draws = [DrawCmdWire { count: 3, instance_count: 1, first: 0, vertex_offset: 0, vp_x: 0.0, vp_y: 0.0, vp_w: 0.0, vp_h: 0.0, sc_x: 0, sc_y: 0, sc_w: 0, sc_h: 0 }];
+        let draws = [DrawCmdWire { count: 3, instance_count: 1, first: 0, vertex_offset: 0, vp_x: 0.0, vp_y: 0.0, vp_w: 0.0, vp_h: 0.0, sc_x: 0, sc_y: 0, sc_w: 0, sc_h: 0 , vp_min_depth: 0.0, vp_max_depth: 0.0, draw_flags: 0, first_instance: 0 }];
         // Texture 0: 1×1 red. Texture 1: 2×1 green|blue. Pixels concatenated in texture order.
         let t0: [u8; 4] = [255, 0, 0, 255];
         let t1: [u8; 8] = [0, 255, 0, 255, 0, 0, 255, 255];
         let mut texpix = Vec::new();
         texpix.extend_from_slice(&t0);
         texpix.extend_from_slice(&t1);
+        // Texture 0 carries an ABI 0.19 identity (set 2, binding 129 — the zink shape: combined
+        // samplers high in a non-zero set); texture 1 deliberately does NOT set DESC_IDENTITY, so the
+        // decoder must report `None` for it rather than reading (set 0, binding 0) out of the zero
+        // words. That distinction is the whole reason absence is a FLAG and not a zero pair.
         let texs = [
-            TextureDescWire { width: 1, height: 1, data_len: 4, sampler_flags: sampler_flags::LINEAR, format: tex_format::RGBA8_UNORM },
-            TextureDescWire { width: 2, height: 1, data_len: 8, sampler_flags: 0, format: tex_format::RGBA8_UNORM },
+            TextureDescWire { width: 1, height: 1, data_len: 4, sampler_flags: sampler_flags::LINEAR | sampler_flags::DESC_IDENTITY, format: tex_format::RGBA8_UNORM, set: 2, binding: 129, swizzle: 0 },
+            TextureDescWire { width: 2, height: 1, data_len: 8, sampler_flags: 0, format: tex_format::RGBA8_UNORM, set: 0, binding: 0, swizzle: 0 },
         ];
         let payload = encode_forwarded_cmdlist(
             8, 8, [0.0; 4], 0, &vspirv, &fspirv, c"m", c"m", 8, &attrs, &vdata, &[], false, 0, 0, &[],
@@ -4275,12 +5217,207 @@ mod tests {
         assert_eq!((g.textures[1].width, g.textures[1].height), (2, 1));
         assert_eq!(g.textures[1].rgba, t1, "texture 1 pixels (green|blue) after texture 0");
         assert!(!g.textures[1].linear, "texture 1 sampler flags (nearest)");
+        // ABI 0.19: the identity survives the round trip, and the texture that never set the flag has
+        // NONE — not (0, 0). Reading a zero pair as a real identity would let it claim set 0/binding 0
+        // and displace whatever the guest genuinely bound there.
+        assert_eq!(g.textures[0].desc_id, Some((2, 129)), "texture 0 (set, binding) round-trips");
+        assert_eq!(g.textures[1].desc_id, None, "no DESC_IDENTITY ⇒ no identity, not (0, 0)");
 
         // tex_count past the cap (MAX_TEXTURES) is rejected fail-closed: forge a huge tex_count in the
         // tail (offset 52) — the decoder must bail before allocating.
         let mut too_many = payload.clone();
         too_many[40 + 52..40 + 56].copy_from_slice(&(infinigpu_replay::MAX_TEXTURES as u32 + 1).to_le_bytes());
         assert!(decode_forwarded_cmdlist(&too_many, CAP).is_none(), "tex_count past the cap rejected");
+    }
+
+    /// ABI 0.20 component swizzle: the per-texture word survives the decode, `0` decodes as the
+    /// unswizzled pre-0.20 view WITHOUT needing a flag bit to say so, and an out-of-range channel code
+    /// fails the submit closed instead of being guessed at.
+    ///
+    /// This is the field that carries every GL swizzle: zink advertises `texture_swizzle`
+    /// unconditionally and puts them all in `VkImageViewCreateInfo::components`, including its
+    /// emulation of `GL_ALPHA`/`GL_LUMINANCE`/`GL_LUMINANCE_ALPHA` as an `R8`/`RG8` image plus a
+    /// swizzle, and `zink_clamp_void_swizzle`'s `A = ONE` for an alpha-less texture (mutter's RGB
+    /// background image). Dropping it made all of those sample the wrong channels.
+    #[test]
+    fn forwarded_cmdlist_decodes_the_texture_swizzle() {
+        use infinigpu_abi::wire::{
+            sampler_flags, tex_format, tex_swizzle, vk_vformat, DrawCmdWire, TextureDescWire,
+            VertexAttrWire,
+        };
+        const CAP: usize = 64 * 1024 * 1024;
+        const MAGIC: u32 = 0x0723_0203;
+        let vspirv: [u32; 2] = [MAGIC, 0x11];
+        let fspirv: [u32; 2] = [MAGIC, 0x22];
+        let attrs = [VertexAttrWire { location: 0, format: vk_vformat::R32G32_SFLOAT, offset: 0, flags: 0 }];
+        let vdata = vec![0u8; 24];
+        let draws = [DrawCmdWire { count: 3, instance_count: 1, first: 0, vertex_offset: 0, vp_x: 0.0, vp_y: 0.0, vp_w: 0.0, vp_h: 0.0, sc_x: 0, sc_y: 0, sc_w: 0, sc_h: 0 , vp_min_depth: 0.0, vp_max_depth: 0.0, draw_flags: 0, first_instance: 0 }];
+        let texpix: Vec<u8> = vec![7, 7, 7, 7, /**/ 9, 9, 9, 9];
+        // Texture 0 carries the alpha-less-RGB swizzle (A = ONE); texture 1 carries none at all.
+        let void_alpha = tex_swizzle::pack(tex_swizzle::R, tex_swizzle::G, tex_swizzle::B, tex_swizzle::ONE);
+        let mk = |swizzle| TextureDescWire {
+            width: 1, height: 1, data_len: 4,
+            sampler_flags: sampler_flags::DESC_IDENTITY,
+            format: tex_format::RGBA8_UNORM, set: 2, binding: 128, swizzle,
+        };
+        let texs = [mk(void_alpha), mk(tex_swizzle::IDENTITY)];
+        let payload = encode_forwarded_cmdlist(
+            8, 8, [0.0; 4], 0, &vspirv, &fspirv, c"m", c"m", 8, &attrs, &vdata, &[], false, 0, 0, &[],
+            &draws, &texs, &texpix, &[], 0, /*tex_binding*/ 0, 0, /*ssbo*/ &[], 0,
+        );
+        let g = decode_forwarded_cmdlist(&payload, CAP).expect("decodes").geometry.expect("geometry");
+        assert_eq!(g.textures[0].swizzle, void_alpha, "the swizzle word round-trips per texture");
+        assert_eq!(
+            g.textures[1].swizzle, 0,
+            "a zero word IS identity — no flag bit needed, unlike (set, binding) where 0 is legal"
+        );
+
+        // An out-of-range channel code means the two sides disagree about the encoding. Fail the whole
+        // submit rather than degrade a channel and sample the wrong thing while looking fine. The
+        // swizzle is the LAST word of the 32-byte texdesc, i.e. at texdesc offset 28.
+        let tex0 = 40 + std::mem::size_of::<infinigpu_abi::wire::ForwardedCmdListTail>()
+            + std::mem::size_of_val(&attrs)
+            + std::mem::size_of_val(&draws);
+        let mut bad = payload.clone();
+        bad[tex0 + 28..tex0 + 32].copy_from_slice(&(tex_swizzle::MAX + 1).to_le_bytes());
+        assert!(decode_forwarded_cmdlist(&bad, CAP).is_none(), "an unknown swizzle code is rejected");
+    }
+
+    /// The by-resid path **on real silicon, end to end**: a `FORWARDED_CMDLIST` whose texture carries
+    /// only a `res_id`, whose pixels live in guest RAM, must sample those exact pixels onto the
+    /// scanout. This is the GPU-side counterpart to `by_resid_texture_resolves_to_a_live_guest_borrow`
+    /// (which proves the borrow) — it proves the borrowed pointer survives decode → resolve →
+    /// descriptor write → staging upload → draw without the intermediate owned `Vec` the resolve used
+    /// to build, i.e. that removing the copy did not remove the pixels. Renders a fullscreen quad from
+    /// a 2×2 red/green/blue/white texture and checks all four quadrants. GPU-gated.
+    #[test]
+    #[ignore = "needs a Vulkan GPU"]
+    fn by_resid_texture_samples_onto_the_scanout_on_gpu() {
+        use infinigpu_abi::wire::{sampler_flags, tex_format, vk_vformat, DrawCmdWire, TextureDescWire, VertexAttrWire};
+        use resource::BackingSegment;
+        use std::os::unix::io::FromRawFd;
+        use std::ptr;
+        use zerocopy::FromZeros;
+
+        let vs = compile_wgsl(
+            "struct VOut { @builtin(position) pos: vec4<f32>, @location(0) uv: vec2<f32> };\n\
+             @vertex fn main(@location(0) p: vec2<f32>, @location(1) uv: vec2<f32>) -> VOut {\n\
+               return VOut(vec4<f32>(p, 0.0, 1.0), uv);\n}",
+            naga::ShaderStage::Vertex,
+        );
+        let fs = compile_wgsl(
+            "@group(0) @binding(0) var tex: texture_2d<f32>;\n\
+             @group(0) @binding(1) var samp: sampler;\n\
+             @fragment fn main(@location(0) uv: vec2<f32>) -> @location(0) vec4<f32> {\n\
+               return textureSample(tex, samp, uv);\n}",
+            naga::ShaderStage::Fragment,
+        );
+        // Fullscreen quad: pos(vec2)@0 + uv(vec2)@8, stride 16.
+        let quad: [[f32; 4]; 4] = [
+            [-1.0, -1.0, 0.0, 0.0],
+            [1.0, -1.0, 1.0, 0.0],
+            [1.0, 1.0, 1.0, 1.0],
+            [-1.0, 1.0, 0.0, 1.0],
+        ];
+        let vdata: Vec<u8> = quad.iter().flat_map(|v| v.iter().flat_map(|f| f.to_le_bytes())).collect();
+        let idata: Vec<u8> = [0u16, 1, 2, 0, 2, 3].iter().flat_map(|i| i.to_le_bytes()).collect();
+        let attrs = [
+            VertexAttrWire { location: 0, format: vk_vformat::R32G32_SFLOAT, offset: 0, flags: 0 },
+            VertexAttrWire { location: 1, format: vk_vformat::R32G32_SFLOAT, offset: 8, flags: 0 },
+        ];
+        // See the sibling test: zero is the ABI's "absent" for every optional field here.
+        let draws = [DrawCmdWire { count: 6, instance_count: 1, ..DrawCmdWire::new_zeroed() }];
+        // 2x2 RGBA8 in GUEST RAM (never on the wire): red, green / blue, white.
+        const TEX_PX: [u8; 16] = [
+            255, 0, 0, 255, 0, 255, 0, 255, // row 0: red, green
+            0, 0, 255, 255, 255, 255, 255, 255, // row 1: blue, white
+        ];
+        const RES_ID: u32 = 7;
+        let texs = [TextureDescWire {
+            width: 2,
+            height: 2,
+            data_len: RES_ID, // res_id, because PIXELS_BY_RESID is set
+            sampler_flags: sampler_flags::PIXELS_BY_RESID | sampler_flags::DESC_IDENTITY,
+            format: tex_format::RGBA8_UNORM,
+            set: 0,
+            binding: 0,
+            swizzle: 0,
+        }];
+
+        const GUEST_BASE: u64 = 0xD000_0000;
+        const TEX_OFF: usize = 0x800;
+        const SCAN_OFF: usize = 0x1000;
+        let (w, h): (u32, u32) = (64, 64);
+        let fb_bytes = (w * h * 4) as usize;
+        let size = SCAN_OFF + fb_bytes + 0x1000;
+        let bg = [0.0f32, 0.0, 0.0, 1.0];
+        let scanout_addr = GUEST_BASE + SCAN_OFF as u64;
+        let payload = encode_forwarded_cmdlist(
+            w, h, bg, scanout_addr, &vs, &fs, c"main", c"main", 16, &attrs, &vdata, &idata, false, 0,
+            0, &[], &draws, &texs, /*texpix*/ &[], &[], 0, 0, 0, /*ssbo*/ &[], 0,
+        );
+        let sc = infinigpu_abi::wire::SubmitCmd {
+            ctx_id: 0,
+            encoding: infinigpu_abi::wire::encoding::VULKAN_VENUSLIKE,
+            payload_len: payload.len() as u32,
+            flags: 0,
+            seqno: 11,
+            in_fence: 0,
+            out_fence: 11,
+        };
+
+        let fd = unsafe { libc::memfd_create(c"residgpu".as_ptr(), 0) };
+        assert!(fd >= 0);
+        assert_eq!(unsafe { libc::ftruncate(fd, size as libc::off_t) }, 0);
+        let ram = unsafe {
+            libc::mmap(ptr::null_mut(), size, libc::PROT_READ | libc::PROT_WRITE, libc::MAP_SHARED, fd, 0)
+        } as *mut u8;
+        assert_ne!(ram as *mut libc::c_void, libc::MAP_FAILED);
+        unsafe { ptr::copy_nonoverlapping(TEX_PX.as_ptr(), ram.add(TEX_OFF), TEX_PX.len()) };
+
+        let mut b = InfinigpuBackend::new();
+        let file = unsafe { <std::fs::File as FromRawFd>::from_raw_fd(fd) };
+        b.dma.map(GUEST_BASE, 0, size as u64, file).unwrap();
+        b.resources.create_blob(RES_ID, 1, TEX_PX.len() as u64).unwrap();
+        b.resources
+            .attach_backing(RES_ID, &[BackingSegment { addr: GUEST_BASE + TEX_OFF as u64, len: TEX_PX.len() as u64 }])
+            .unwrap();
+        if b.shared_gpu.device_name().is_none() {
+            eprintln!("skipping: no GPU");
+            unsafe { libc::munmap(ram as *mut libc::c_void, size) };
+            return;
+        }
+
+        b.submit_vulkan(&sc, &payload, 0);
+        assert_eq!(b.ring_retired[0], 11, "the by-resid fence retired");
+
+        let px = unsafe { std::slice::from_raw_parts(ram.add(SCAN_OFF), fb_bytes) };
+        let at = |x: u32, y: u32| {
+            let i = ((y * w + x) * 4) as usize;
+            [px[i], px[i + 1], px[i + 2]]
+        };
+        // uv origin is the quad's bottom-left, so texel row 0 (red|green) lands on the LOWER half of
+        // the scanout and row 1 (blue|white) on the upper — the same orientation the inline-pixel
+        // texture test sees. What matters here is that all four texels arrived distinctly.
+        let q = [at(w / 4, h / 4), at(3 * w / 4, h / 4), at(w / 4, 3 * h / 4), at(3 * w / 4, 3 * h / 4)];
+        let dominant = |c: [u8; 3]| -> char {
+            match c {
+                _ if c[0] > 200 && c[1] > 200 && c[2] > 200 => 'w',
+                _ if c[0] > 200 && c[1] < 60 && c[2] < 60 => 'r',
+                _ if c[1] > 200 && c[0] < 60 && c[2] < 60 => 'g',
+                _ if c[2] > 200 && c[0] < 60 && c[1] < 60 => 'b',
+                _ => '?',
+            }
+        };
+        let got: String = q.iter().map(|&c| dominant(c)).collect();
+        let mut sorted: Vec<char> = got.chars().collect();
+        sorted.sort_unstable();
+        assert_eq!(
+            sorted.iter().collect::<String>(),
+            "bgrw",
+            "all four by-resid texels sampled distinctly (quadrants read {got}, raw {q:?})"
+        );
+        unsafe { libc::munmap(ram as *mut libc::c_void, size) };
     }
 
     /// WGSL → SPIR-V via naga (pure-Rust; no glslang) so the device GPU test drives a real VBO-reading
@@ -4336,10 +5473,10 @@ mod tests {
             }
         }
         let attrs = [
-            VertexAttrWire { location: 0, format: vk_vformat::R32G32_SFLOAT, offset: 0 },
-            VertexAttrWire { location: 1, format: vk_vformat::R32G32B32_SFLOAT, offset: 8 },
+            VertexAttrWire { location: 0, format: vk_vformat::R32G32_SFLOAT, offset: 0, flags: 0 },
+            VertexAttrWire { location: 1, format: vk_vformat::R32G32B32_SFLOAT, offset: 8, flags: 0 },
         ];
-        let draws = [DrawCmdWire { count: 3, instance_count: 1, first: 0, vertex_offset: 0, vp_x: 0.0, vp_y: 0.0, vp_w: 0.0, vp_h: 0.0, sc_x: 0, sc_y: 0, sc_w: 0, sc_h: 0 }];
+        let draws = [DrawCmdWire { count: 3, instance_count: 1, first: 0, vertex_offset: 0, vp_x: 0.0, vp_y: 0.0, vp_w: 0.0, vp_h: 0.0, sc_x: 0, sc_y: 0, sc_w: 0, sc_h: 0 , vp_min_depth: 0.0, vp_max_depth: 0.0, draw_flags: 0, first_instance: 0 }];
 
         const GUEST_BASE: u64 = 0xD000_0000;
         const SCAN_OFF: usize = 0x1000;

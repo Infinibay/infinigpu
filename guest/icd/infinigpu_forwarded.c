@@ -19,11 +19,23 @@ _Static_assert(offsetof(struct VulkanWorkload, scanout_addr) == 32, "scanout_add
 /* Phase-2b command-list structs — the cmdlist encoder copies these; drift is a compile error. The
  * tail grew to 52 B in ABI 0.9 (push_const_len), 56 B in 0.10 (tex_count), 68 B in 0.11
  * (ubo_len/ubo_binding/tex_binding), 72 B in 0.12 (raster_flags), 80 B in 0.13 (ssbo_len/ssbo_binding),
- * and 84 B in 0.17 (color_write_mask). DrawCmdWire grew to 48 B in 0.17 (the per-draw scissor). */
-_Static_assert(sizeof(struct ForwardedCmdListTail) == 84, "ForwardedCmdListTail is 84 bytes");
-_Static_assert(sizeof(struct VertexAttrWire) == 12, "VertexAttrWire is 12 bytes");
-_Static_assert(sizeof(struct DrawCmdWire) == 48, "DrawCmdWire is 48 bytes");
-_Static_assert(sizeof(struct TextureDescWire) == 20, "TextureDescWire is 20 bytes"); /* 0.16: + format */
+ * 84 B in 0.17 (color_write_mask), 100 B in 0.20 (the rect clear), 120 B in 0.21 (blend_flags + the
+ * four blend_constants floats), 128 B in 0.23 (instance_stride + instance_data_len — the per-instance
+ * vertex stream) and 132 B in 0.25 (raster_samples — the MSAA count behind desktop GL 3.1). DrawCmdWire grew to 48 B in 0.17 (the per-draw scissor), 60 B in 0.22 (the per-draw
+ * depth range + its draw_flags marker) and 64 B in 0.23 (first_instance); VertexAttrWire to 16 B in 0.23
+ * (the flags word naming the attribute's stream) — both arrays are memcpy'd wholesale, so their STRIDE
+ * has to agree with the host or every trailing section shifts. */
+_Static_assert(sizeof(struct ForwardedCmdListTail) == 132, "ForwardedCmdListTail is 132 bytes");
+_Static_assert(sizeof(struct VertexAttrWire) == 16, "VertexAttrWire is 16 bytes");
+_Static_assert(sizeof(struct DrawCmdWire) == 64, "DrawCmdWire is 64 bytes");
+/* TextureDescWire grew to 20 B in 0.16 (format), 28 B in 0.19 (the guest-side (set, binding) the host
+ * routes the texture by) and 32 B in 0.20 (the sampled view's component swizzle), each appended after
+ * the previous last field. The array is memcpy'd wholesale below, so the stride is the only thing that
+ * has to agree with the host — assert it. */
+_Static_assert(sizeof(struct TextureDescWire) == 32, "TextureDescWire is 32 bytes");
+/* ABI 0.24 batch header — the one struct added by segment batching. */
+_Static_assert(sizeof(struct ForwardedBatchTail) == 16, "ForwardedBatchTail is 16 bytes");
+_Static_assert(offsetof(struct ForwardedBatchTail, data_offset) == 4, "batch data_offset@4");
 
 size_t infinigpu_encode_forwarded(uint8_t *out, size_t cap,
                                   uint32_t width, uint32_t height,
@@ -90,6 +102,11 @@ size_t infinigpu_encode_forwarded_cmdlist(
     uint32_t vertex_stride,
     const struct VertexAttrWire *attrs, uint32_t attr_count,
     const uint8_t *vertex_data, uint32_t vertex_data_len,
+    /* ABI 0.23 PER-INSTANCE STREAM (binding 1). `instance_stride == 0` with a NULL/zero-length blob ⇒
+     * no instance stream at all, which is the pre-0.23 payload byte for byte. Exactly one of the two
+     * being zero is rejected, mirroring the vertex_stride/vertex_data_len rule. */
+    uint32_t instance_stride,
+    const uint8_t *instance_data, uint32_t instance_data_len,
     const uint8_t *index_data, uint32_t index_data_len, uint32_t index_type,
     uint32_t topology, uint32_t depth_flags,
     const uint8_t *push_const, uint32_t push_const_len,
@@ -98,7 +115,11 @@ size_t infinigpu_encode_forwarded_cmdlist(
     const struct DrawCmdWire *draws, uint32_t draw_count,
     const struct TextureDescWire *texs, uint32_t tex_count, uint32_t tex_binding,
     const uint8_t *texpix, uint32_t texpix_len, uint32_t raster_flags,
-    uint32_t color_write_mask)
+    uint32_t color_write_mask, const int32_t clear_rect[4],
+    const float blend_constants[4],
+    /* ABI 0.25 MULTISAMPLE. Plain sample count: 0/1 ⇒ single-sample (the pre-0.25 payload byte for
+     * byte), otherwise 2 or 4. See ForwardedCmdListTail::raster_samples for what the host does with it. */
+    uint32_t raster_samples)
 {
 	const size_t vbytes = (size_t)vspirv_words * 4u;
 	const size_t fbytes = (size_t)fspirv_words * 4u;
@@ -117,13 +138,21 @@ size_t infinigpu_encode_forwarded_cmdlist(
 	/* A command list carries at least one draw. It is either a MESH (a vertex buffer: stride>0 with
 	 * vertex bytes) or a BUFFERLESS draw (gl_VertexIndex pulling from a UBO, like vkcube: stride==0 AND
 	 * vertex_data_len==0). Reject a degenerate list (no draw) or the mixed case (exactly one of
-	 * stride/data is zero) — mirrors the host's decode_forwarded_cmdlist guard. */
-	if (draw_count == 0u || (vertex_stride == 0u) != (vertex_data_len == 0u))
+	 * stride/data is zero) — mirrors the host's decode_forwarded_cmdlist guard.
+	 *
+	 * ABI 0.23: the per-INSTANCE stream obeys the identical paired rule. Both zero ⇒ no instance stream
+	 * (the pre-0.23 wire); both non-zero ⇒ a real one; exactly one zero is malformed. Note a command list
+	 * may now legitimately have NO per-vertex stream while having an instance one — that is precisely
+	 * GSK, whose vertex shader derives its quad corners from gl_VertexIndex and reads every real input
+	 * from per-instance attributes. */
+	if (draw_count == 0u || (vertex_stride == 0u) != (vertex_data_len == 0u) ||
+	    (instance_stride == 0u) != (instance_data_len == 0u))
 		return 0;
 
 	const size_t total = sizeof(struct VulkanWorkload) + sizeof(struct ForwardedCmdListTail) +
 	                     attrs_bytes + draws_bytes + texs_bytes + vbytes + fbytes +
-	                     (size_t)vertex_data_len + (size_t)index_data_len + velen + felen +
+	                     (size_t)vertex_data_len + (size_t)instance_data_len +
+	                     (size_t)index_data_len + velen + felen +
 	                     (size_t)push_const_len + ubo_bytes + (size_t)ssbo_len + (size_t)texpix_len;
 	if (out == NULL || total > cap)
 		return 0;
@@ -150,6 +179,14 @@ size_t infinigpu_encode_forwarded_cmdlist(
 	tail.vertex_stride = vertex_stride;
 	tail.attr_count = attr_count;
 	tail.vertex_data_len = vertex_data_len;
+	/* ABI 0.23: 0/0 ⇒ no per-instance stream, which is every pre-0.23 payload byte for byte. Zero is a
+	 * sound "absent" spelling because the stride is SYNTHESIZED by the caller's gather (the packed size
+	 * of the per-instance attributes, hence >= 4 whenever one exists), not passed through from the app. */
+	tail.instance_stride = instance_stride;
+	tail.instance_data_len = instance_data_len;
+	/* Normalise 0 to 1 so the host sees one spelling of "single sample"; both mean the same on the
+	 * wire, and a pre-0.25 guest leaves the word zero. */
+	tail.raster_samples = (raster_samples == 0u) ? 1u : raster_samples;
 	tail.index_data_len = index_data_len;
 	tail.index_type = index_type;
 	tail.draw_count = draw_count;
@@ -166,11 +203,28 @@ size_t infinigpu_encode_forwarded_cmdlist(
 	/* ABI 0.17: 0 ⇒ RGBA (the pre-0.17 host default), so a caller that doesn't know the field is
 	 * byte-identical to before; INFINIGPU_COLOR_WRITE_SET is what makes "write nothing" expressible. */
 	tail.color_write_mask = color_write_mask;
+	/* ABI 0.20 rect clear: NULL or a zero width ⇒ leave the four words zero, which is "no rect clear"
+	 * — the attachment's fate is the op word's load-op alone, exactly as before this field existed. */
+	if (clear_rect != NULL && clear_rect[2] > 0 && clear_rect[3] > 0) {
+		tail.clear_x = clear_rect[0];
+		tail.clear_y = clear_rect[1];
+		tail.clear_w = (uint32_t)clear_rect[2];
+		tail.clear_h = (uint32_t)clear_rect[3];
+	}
+	/* ABI 0.21 blend constants (glBlendColor). NULL ⇒ leave both words zero: the field is ABSENT and
+	 * the host uses (0,0,0,0). The marker is what makes an EXPLICIT (0,0,0,0) distinguishable from
+	 * that — a zero quad is a legal constant colour, so unlike the 0.20 swizzle it cannot spell
+	 * absence by itself. */
+	if (blend_constants != NULL) {
+		tail.blend_flags = INFINIGPU_BLEND_CONSTANTS_SET;
+		memcpy(tail.blend_constants, blend_constants, sizeof tail.blend_constants);
+	}
 	memcpy(out + o, &tail, sizeof tail);
 	o += sizeof tail;
 
 	/* Sections in the order the host decoder reads them: attrs, draws, texdescs, vSPIR-V, fSPIR-V,
-	 * vertex data, index data, vertex entry, fragment entry, push constants, UBO bytes, SSBO bytes,
+	 * vertex data, INSTANCE data (ABI 0.23), index data, vertex entry, fragment entry, push constants,
+	 * UBO bytes, SSBO bytes,
 	 * texture pixels. Each memcpy is guarded so a zero-length section with a NULL pointer isn't passed
 	 * to memcpy (undefined behaviour). The texdescs are in the fixed-array region (after draws); the
 	 * UBO and SSBO bytes are fixed-length blobs after the push constants (UBO then SSBO); the texture
@@ -191,8 +245,18 @@ size_t infinigpu_encode_forwarded_cmdlist(
 	o += vbytes;
 	memcpy(out + o, fspirv, fbytes);
 	o += fbytes;
-	memcpy(out + o, vertex_data, vertex_data_len);
-	o += vertex_data_len;
+	/* Guarded like every other blob: since ABI 0.23 a command list may legitimately carry NO per-vertex
+	 * stream (vertex_data == NULL, len 0) while carrying a per-instance one, and memcpy(dst, NULL, 0) is
+	 * undefined behaviour even though it copies nothing. */
+	if (vertex_data_len) {
+		memcpy(out + o, vertex_data, vertex_data_len);
+		o += vertex_data_len;
+	}
+	/* ABI 0.23 per-INSTANCE stream, between the vertex data and the index data. */
+	if (instance_data_len) {
+		memcpy(out + o, instance_data, instance_data_len);
+		o += instance_data_len;
+	}
 	if (index_data_len) {
 		memcpy(out + o, index_data, index_data_len);
 		o += index_data_len;
@@ -229,6 +293,40 @@ size_t infinigpu_encode_forwarded_cmdlist(
 	}
 
 	return o;
+}
+
+size_t infinigpu_encode_batch_header(uint8_t *out, size_t cap,
+                                     uint32_t width, uint32_t height,
+                                     uint32_t color_format,
+                                     const uint32_t *seg_lens, uint32_t seg_count)
+{
+	if (out == NULL || seg_lens == NULL || seg_count == 0u ||
+	    seg_count > INFINIGPU_MAX_BATCH_SEGMENTS || cap < INFINIGPU_BATCH_DATA_OFFSET)
+		return 0;
+
+	/* Zero the WHOLE header region, not just the structs: the reserved tail of the length array is
+	 * on the wire and a host that (wrongly) read past seg_count must find zeros, never stack junk. */
+	memset(out, 0, INFINIGPU_BATCH_DATA_OFFSET);
+
+	struct VulkanWorkload wl;
+	memset(&wl, 0, sizeof wl);
+	wl.op = INFINIGPU_VK_OP_FORWARDED_CMDLIST_BATCH;
+	wl.width = width;
+	wl.height = height;
+	wl.color_format = color_format;
+	/* `bg` and `scanout_addr` stay zero on the OUTER header: the clear colour is per-segment (only a
+	 * pass's first segment owns a clear) and the KMD overwrites scanout_addr with the target BO's
+	 * dma_addr, exactly as it does for a single-segment payload. */
+	memcpy(out, &wl, sizeof wl);
+
+	struct ForwardedBatchTail tail;
+	memset(&tail, 0, sizeof tail);
+	tail.seg_count = seg_count;
+	tail.data_offset = (uint32_t)INFINIGPU_BATCH_DATA_OFFSET;
+	memcpy(out + sizeof wl, &tail, sizeof tail);
+
+	memcpy(out + sizeof wl + sizeof tail, seg_lens, (size_t)seg_count * sizeof(uint32_t));
+	return INFINIGPU_BATCH_DATA_OFFSET;
 }
 
 void infinigpu_resolve_forwarded_state(

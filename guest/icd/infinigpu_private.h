@@ -127,6 +127,15 @@ struct infinigpu_device {
    struct vk_device vk;
    struct infinigpu_physical_device *physical_device;
    struct infinigpu_queue queue;
+
+   /* Source of an ALREADY-SIGNALLED sync file for VK_KHR_external_semaphore_fd's SYNC_FD export:
+    * a 4 KiB dumb BO exported as a dma-buf, kept fence-less for the device's lifetime, so
+    * DMA_BUF_IOCTL_EXPORT_SYNC_FILE on it yields the kernel's permanently-signalled stub fence.
+    * Lazily created on the first export (many devices never export one). See
+    * infinigpu_sync_export_sync_file for why -1 is not an acceptable answer. */
+   mtx_t signalled_fence_mtx;
+   uint32_t signalled_fence_bo;     /* GEM handle; 0 = not created */
+   int signalled_fence_dmabuf_fd;   /* dma-buf fd; -1 = not created */
 };
 
 /* ---- VkDeviceMemory: a DRM dumb buffer + its persistent host mmap ---- */
@@ -152,6 +161,14 @@ struct infinigpu_image {
 struct infinigpu_image_view {
    struct vk_image_view vk;      /* base, filled by vk_image_view_init */
    struct infinigpu_image *image;/* the image this view targets (path to bound memory) */
+   /* ABI 0.20: VkImageViewCreateInfo::components, pre-packed into the wire's tex_swizzle word (one
+    * VkComponentSwizzle byte per channel; 0 = identity on all four). A view is the ONLY place a GL
+    * swizzle exists — zink advertises texture_swizzle unconditionally and funnels every one of them
+    * through `components`, including its emulation of GL_ALPHA / GL_LUMINANCE / GL_LUMINANCE_ALPHA as
+    * an R8/RG8 image plus a swizzle, and zink_clamp_void_swizzle's A = ONE for an alpha-less texture
+    * (mutter's RGB background image). Storing only `image` threw all of that away, so every such
+    * texture sampled the wrong channels. */
+   uint32_t swizzle;
 };
 
 struct infinigpu_buffer {
@@ -197,6 +214,13 @@ struct infinigpu_pipeline {
    uint32_t attr_count;
    struct infinigpu_vertex_attr attrs[INFINIGPU_MAX_ATTRS];
    uint32_t binding_stride[INFINIGPU_MAX_VBINDINGS];
+   /* VK_VERTEX_INPUT_RATE_INSTANCE per binding. Until GTK4 arrived nothing here ever set it: zink emits
+    * per-vertex bindings only, so the gather's "one element per vertex" assumption held for every client
+    * this driver had. GSK's whole draw model is the opposite — see the two-stream note in
+    * infinigpu_sync.c — and reading a per-instance binding as per-vertex is silent garbage geometry.
+    * Since ABI 0.23 the gather partitions attributes by this flag into a per-vertex and a per-instance
+    * stream and the host issues a genuinely instanced vkCmdDraw. */
+   bool binding_instance_rate[INFINIGPU_MAX_VBINDINGS];
    /* Phase-2d depth-test state, pre-packed as a ForwardedCmdListTail.depth_flags bitfield (0 ⇒ none). */
    uint32_t depth_flags;
    /* Phase-2d-A5 static rasterization+blend state, pre-packed as a ForwardedCmdListTail.raster_flags
@@ -207,11 +231,24 @@ struct infinigpu_pipeline {
     * so a pipeline that never set it is unchanged. It could not live in raster_flags: that word has no
     * free bit left, and the mask matters with blending off too. */
    uint32_t color_write_mask;
+   /* ABI 0.21: pColorBlendState->blendConstants — the app's glBlendColor. `has_blend_constants` is
+    * false only when the pipeline carries no colour-blend state at all, in which case the submit leaves
+    * the wire field ABSENT and the host uses (0,0,0,0). Captured even when blending is off: a later
+    * pipeline in the same segment could enable it, and the value is four bytes either way. */
+   float blend_constants[4];
+   bool has_blend_constants;
    /* Extended-dynamic-state (EDS1, core Vulkan 1.3) mask: which of the states this driver forwards the
     * pipeline declared DYNAMIC via pDynamicState (INFINIGPU_DYN_*). For each set bit the static field
     * above is IGNORED per spec and the app supplies the value with a vkCmdSet* — resolved at submit from
     * the command buffer's dynamic values (infinigpu_sync.c). 0 ⇒ everything is static (the common path). */
    uint32_t dynamic_mask;
+   /* ABI 0.25: pMultisampleState->rasterizationSamples, as a plain count (1/2/4). 1 for every pipeline
+    * that predates or omits multisampling, which is the single-sample wire value, so nothing changes
+    * for the compositor's pipelines. Forwarded as ForwardedCmdListTail::raster_samples, off which the
+    * host builds a multisample colour attachment whose RESOLVE attachment is the ordinary
+    * single-sample target — the mechanism behind GL_MAX_SAMPLES = 4, and hence behind desktop GL
+    * leaving 2.1 (Mesa gates ver_3_0 on MaxSamples >= 4, src/mesa/main/version.c:272). */
+   uint32_t raster_samples;
 };
 
 /* A dummy pipeline cache (we never cache — SPIR-V is forwarded, not compiled). */
@@ -228,9 +265,16 @@ struct infinigpu_pipeline_cache {
 struct infinigpu_sampler {
    struct vk_sampler vk;   /* MUST be first (runtime base) */
    bool linear;            /* magFilter == VK_FILTER_LINEAR */
+   /* PER-AXIS WRAP (ABI 0.21). This used to capture addressModeU ALONE and the wire carried one repeat
+    * bit for the whole sampler, so a (REPEAT_s, CLAMP_TO_EDGE_t) sampler repeated T as well — Cogl's
+    * wrap-modes conformance case. addressModeW is deliberately not captured: every infinigpu image is
+    * VK_IMAGE_TYPE_2D and every sampled view VK_IMAGE_VIEW_TYPE_2D, so no sampler here ever evaluates
+    * an R coordinate and the host mirrors U onto W to keep the VkSampler well-defined. */
    bool repeat;            /* addressModeU == VK_SAMPLER_ADDRESS_MODE_REPEAT */
    bool clamp_to_border;   /* addressModeU == VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER (ABI 0.15) */
-   uint32_t border;        /* INFINIGPU_SAMPLER_BORDER_* preset (ABI 0.15) */
+   bool repeat_v;          /* addressModeV == VK_SAMPLER_ADDRESS_MODE_REPEAT (ABI 0.21) */
+   bool clamp_to_border_v; /* addressModeV == VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER (ABI 0.21) */
+   uint32_t border;        /* INFINIGPU_SAMPLER_BORDER_* preset (ABI 0.15); one per sampler, not per axis */
 };
 
 struct infinigpu_descriptor_set_layout {
@@ -267,7 +311,8 @@ struct infinigpu_descriptor_set {
    struct list_head link;                 /* in its pool's `sets` list */
    struct infinigpu_descriptor_pool *pool;
    /* Phase-2c multi-texture: the sampled images bound here (empty ⇒ untextured). Each carries its own
-    * dstBinding; at submit they are sorted by binding and forwarded as texture i at tex_binding + 2i. */
+    * dstBinding, and since ABI 0.19 that (set, binding) is forwarded WITH the texture — the host binds
+    * it there instead of deriving tex_binding + 2i from its position in the submit. */
    struct infinigpu_desc_texture textures[INFINIGPU_MAX_SET_TEXTURES];
    uint32_t texture_count;
    /* Phase-2c uniform buffers bound here (ubo_count == 0 ⇒ none). Each is keyed by its dstBinding so a
@@ -297,12 +342,22 @@ struct infinigpu_bound_texture {
    struct infinigpu_sampler *sampler;  /* NULL ⇒ the host's default sampler state */
    uint32_t set;                       /* the (set, binding) this array index reflects back onto */
    uint32_t binding;
+   /* ABI 0.20: the VIEW's packed tex_swizzle word, resolved at capture alongside its image (0 ⇒
+    * identity). The snapshot deliberately keeps values rather than the view pointer, and the swizzle is
+    * a value the view owns — capturing only `image` is exactly how the swizzle used to be lost between
+    * the descriptor write and the submit-time gather. It is also part of what
+    * infinigpu_state_differs memcmp's, so rebinding the SAME image through a differently-swizzled view
+    * splits the segment instead of drawing with the previous view's channels. */
+   uint32_t swizzle;
 };
 
 struct infinigpu_desc_snapshot {
-   /* The sampled images across every bound set, ALREADY sorted by (set, binding) — the ordering the
-    * host reflects forwarded texture i onto the i-th shader-declared sampler with. An image-less slot
-    * KEEPS its index (it forwards a placeholder); dropping it would shift every later texture. */
+   /* The sampled images across every bound set, ALREADY sorted by (set, binding). Since ABI 0.19 that
+    * pair is forwarded WITH each texture and the host binds by it, so the order is only for a stable,
+    * diffable journal + a predictable drop at the cap — it is no longer the routing contract it was
+    * (forwarded texture i → the i-th shader-declared sampler, which mis-bound everything after the
+    * first texture the pipeline didn't sample). An image-less slot is KEPT: it forwards a 1x1 white
+    * placeholder at its own (set, binding) instead of leaving that sampler to stale host state. */
    struct infinigpu_bound_texture textures[INFINIGPU_MAX_SET_TEXTURES];
    uint32_t texture_count;
    /* The uniform buffers across every bound set, flattened in (set index, slot) order — the order the
@@ -353,7 +408,12 @@ struct infinigpu_pending_image_copy {
    struct infinigpu_image *dst;
    VkOffset3D src_offset;
    VkOffset3D dst_offset;
-   VkExtent3D extent;
+   VkExtent3D extent;       /* DESTINATION extent */
+   /* SOURCE extent. Equal to `extent` for vkCmdCopyImage2 (a copy never scales); it differs only for
+    * vkCmdBlitImage2, which is the same operation plus a resample. One struct serves both so the
+    * submit-time runner and the record-order op list stay single-path. */
+   VkExtent3D src_extent;
+   bool filter_linear;      /* vkCmdBlitImage2's VK_FILTER_LINEAR — see infinigpu_run_image_copy */
 };
 
 /* One recorded draw (CmdDraw / CmdDrawIndexed) with the dynamic viewport + scissor in effect. Both are
@@ -363,9 +423,20 @@ struct infinigpu_draw {
    uint32_t count;            /* vertexCount (non-indexed) or indexCount (indexed) */
    uint32_t instance_count;
    uint32_t first;           /* firstVertex or firstIndex */
+   /* vkCmdDraw's firstInstance. Only meaningful when some binding is per-instance, which is why it was
+    * never recorded before; GSK uses it as the INDEX OF THE OP being drawn, so dropping it collapses
+    * every operation in a frame onto the first one. */
+   uint32_t first_instance;
    int32_t vertex_offset;    /* CmdDrawIndexed vertexOffset (0 for non-indexed) */
    bool indexed;
    float viewport[4];        /* (x,y,w,h); w == 0 ⇒ host uses the full render target */
+   /* ABI 0.22: VkViewport::minDepth/maxDepth (glDepthRange) in effect for this draw. `has_depth_range`
+    * is false only when no vkCmdSetViewport has been recorded, in which case the wire field is ABSENT
+    * and the host uses (0.0, 1.0). PER-DRAW like the viewport rect and the scissor — a
+    * vkCmdSetViewport between two draws does not split a segment, so two draws in ONE submit may
+    * carry different ranges, which is exactly what Cogl's depth-test does. */
+   float depth_range[2];
+   bool has_depth_range;
    /* (x,y,w,h) clip rect; w == 0 ⇒ NO scissor, host clips to the full render target — the same
     * "zero means full frame" convention viewport[2] uses, so an unset rect is today's behaviour.
     * Cogl enables GL_SCISSOR_TEST for every non-empty clip stack and its bounding box is correct even
@@ -387,6 +458,11 @@ struct infinigpu_render_pass {
    VkRect2D render_area;
    VkClearColorValue clear_value;
    bool has_clear;
+   /* ABI 0.20: the rect the pending clear covers. A zero extent means the WHOLE render area — the
+    * loadOp=CLEAR shape, and what every clear meant before rects existed. A smaller rect rides the wire
+    * as ForwardedCmdListTail.clear_* and the host replays it as a real vkCmdClearAttachments inside the
+    * render pass, because the load-op is all-or-nothing and cannot express it. */
+   VkRect2D clear_rect;
    /* PASS RESIDENCY (ABI 0.18) — where this SEGMENT sits inside the guest render pass it was cut out
     * of. A pass is split on every state change, so the segment count tracks STATE CHANGES, not damage
     * (the top bar is 11 draws in one pass ⇒ 11 submits). Telling the host the boundaries lets it keep
@@ -418,6 +494,14 @@ struct infinigpu_render_pass {
    VkBool32 dyn_depth_write;
    VkCompareOp dyn_depth_compare;
    VkPrimitiveTopology dyn_topology;
+   float dyn_blend_constants[4];                 /* ABI 0.21 */
+   /* DEPTH RESIDENCY (ABI 0.21): this segment must LOAD the host's depth attachment rather than clear
+    * it. True when the guest pass opened with pDepthAttachment->loadOp != CLEAR, and ALWAYS for a
+    * pass's second and later segments — a pass's depth clear belongs to its first segment exactly like
+    * its colour clear, so a later segment that cleared would wipe what the earlier ones depth-wrote.
+    * Rides the wire as depth_flags::LOAD; the host honours it only while it still holds that target's
+    * depth image, else it clears. */
+   bool depth_load;
    uint32_t push_const_len;
    uint8_t push_const[INFINIGPU_MAX_PUSH_CONST];
    struct infinigpu_descriptor_set *bound_desc_sets[INFINIGPU_MAX_BOUND_SETS];
@@ -426,6 +510,39 @@ struct infinigpu_render_pass {
     * to state that moves; this is the value. */
    struct infinigpu_desc_snapshot desc_snap;
 };
+
+/* ---- ONE ordered list of the deferred work a command buffer recorded ----
+ *
+ * Uploads, render-pass segments, image->buffer copies and image->image copies each live in their own
+ * array above, and submit used to replay them in THREE PHASES: ALL uploads, then ALL passes, then ALL
+ * copies. That INVERTS any intra-frame copy->sample dependency, and real content has them. mutter's
+ * shell-blur-effect paint_background() builds a clutter_blit_node whose SOURCE is the partially-
+ * composited stage framebuffer, blits it into `background_fb`, and the blur/brightness passes that
+ * SAMPLE background_fb are recorded immediately after in the SAME command buffer (BACKGROUND mode
+ * cannot cache its result, so the lock screen re-blits every frame). Phase-ordered replay ran that
+ * blur BEFORE the blit that feeds it, so it sampled a background_fb nobody had written yet. And
+ * CmdPipelineBarrier2 is a no-op here (a synchronous single-submit driver has nothing to order), so
+ * the barrier the app dutifully records cannot rescue the order either — the ORDER ITSELF is the
+ * thing that has to be recorded.
+ *
+ * An entry is just (kind, index of the entry the recorder appended to that kind's array): every
+ * operation keeps its existing implementation, the list only says WHEN each one runs. Capacity is the
+ * SUM of the four caps and exactly one op is appended per array append, so the list can never overflow
+ * before the array it points into does — the guard in infinigpu_record_op is belt-and-braces. */
+enum infinigpu_op_kind {
+   INFINIGPU_OP_UPLOAD = 0,   /* uploads[]      — buffer->image (texture upload)   */
+   INFINIGPU_OP_PASS,         /* passes[]       — one forwarded render-pass segment */
+   INFINIGPU_OP_COPY,         /* copies[]       — image->buffer (readback)          */
+   INFINIGPU_OP_IMAGE_COPY,   /* image_copies[] — image->image                      */
+};
+
+struct infinigpu_op {
+   uint32_t index;   /* index into the array named by `kind` */
+   uint8_t kind;     /* enum infinigpu_op_kind */
+};
+
+#define INFINIGPU_MAX_OPS (INFINIGPU_MAX_UPLOADS + INFINIGPU_MAX_RENDER_PASSES + \
+                           INFINIGPU_MAX_COPIES + INFINIGPU_MAX_IMAGE_COPIES)
 
 /* ---- VkCommandBuffer: direct-record model (no enqueue/replay) ---- */
 struct infinigpu_cmd_buffer {
@@ -438,6 +555,14 @@ struct infinigpu_cmd_buffer {
    VkRect2D render_area;
    VkClearColorValue clear_value;               /* pColorAttachments[0].clearValue (LOAD_OP_CLEAR) */
    bool has_clear;
+   /* The rect that clear covers (ABI 0.20); zero extent ⇒ the whole render area. Set to the full area
+    * by a loadOp=CLEAR and to the scissor box by vkCmdClearAttachments. */
+   VkRect2D clear_rect;
+   /* DEPTH RESIDENCY (ABI 0.21): does the CURRENT pass want its depth attachment preserved? Set at
+    * CmdBeginRendering from pDepthAttachment->loadOp, then latched TRUE once this pass's first segment
+    * has consumed the clear — mirroring how `has_clear` is consumed by the first segment. Also the slot
+    * infinigpu_load_pass copies the segment's value into for the submit encoder. */
+   bool depth_load;
    /* The pass-position of the segment currently LOADED for submit (infinigpu_load_pass copies them out
     * of the recorded segment; infinigpu_forward_current_pass stamps them onto the wire). Both start
     * true so the no-recorded-pass fallback path — which never loads a segment — forwards its single
@@ -461,6 +586,9 @@ struct infinigpu_cmd_buffer {
    uint32_t index_type;                         /* INFINIGPU_INDEX_TYPE_U16 / _U32 */
    bool has_dyn_viewport;
    float dyn_viewport[4];                       /* last CmdSetViewport viewport 0 (x,y,w,h) */
+   /* Last CmdSetViewport viewport 0's minDepth/maxDepth (ABI 0.22). Gated by has_dyn_viewport rather
+    * than its own flag: a VkViewport ALWAYS carries both, so the two facts are never independent. */
+   float dyn_depth_range[2];
    /* Last CmdSetScissor scissor 0 (x,y,w,h). Sampled into each recorded draw (like the viewport), NOT
     * into the segment snapshot: it is per-draw state and must not force a segment split. */
    bool has_dyn_scissor;
@@ -476,6 +604,7 @@ struct infinigpu_cmd_buffer {
    VkBool32 dyn_depth_write;                    /* vkCmdSetDepthWriteEnable */
    VkCompareOp dyn_depth_compare;               /* vkCmdSetDepthCompareOp */
    VkPrimitiveTopology dyn_topology;            /* vkCmdSetPrimitiveTopology */
+   float dyn_blend_constants[4];                /* vkCmdSetBlendConstants (ABI 0.21) */
 
    struct infinigpu_draw draws[INFINIGPU_MAX_DRAWS];
    uint32_t push_const_len;                      /* highest push-constant byte written */
@@ -497,9 +626,14 @@ struct infinigpu_cmd_buffer {
    struct infinigpu_pending_copy copies[INFINIGPU_MAX_COPIES];
    uint32_t copy_count;
 
-   /* Image->image copies (vkCmdCopyImage2), run AFTER the draw. */
+   /* Image->image copies (vkCmdCopyImage2). */
    struct infinigpu_pending_image_copy image_copies[INFINIGPU_MAX_IMAGE_COPIES];
    uint32_t image_copy_count;
+
+   /* The RECORD-ORDER index over the four arrays above + passes[] — what submit actually replays.
+    * See `struct infinigpu_op`: the arrays hold WHAT each operation does, this holds WHEN. */
+   struct infinigpu_op ops[INFINIGPU_MAX_OPS];
+   uint32_t op_count;
 
    /* The render passes recorded in THIS command buffer (one per CmdBeginRendering/EndRendering pair),
     * each forwarded to its own attachment at submit. `cur_pass_draw_start` marks where the in-progress
