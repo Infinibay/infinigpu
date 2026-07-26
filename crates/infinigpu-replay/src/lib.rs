@@ -1859,6 +1859,29 @@ fn scratch_key(
 /// must agree — the same reason `scratch_key` is a function. See [`HostGpu::pass_resident`], which
 /// refuses residency outright for a multisampled request so the device sends a `Preload` (which this
 /// then pins to 1x) instead of a `Resident` the surface could not honour.
+/// What [`HostGpu::verify_scanout`] found. `hit` without `exact` is the dangerous case: the host holds
+/// a surface for this target and it does NOT match guest memory, so sourcing the present from it would
+/// stream a stale but entirely plausible frame.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct VerifyReport {
+    /// A single-sample scratch surface exists for this target and geometry.
+    pub hit: bool,
+    /// That surface holds a finished render (its fence was waited).
+    pub color_valid: bool,
+    /// Its bytes are identical to the guest's scanout.
+    pub exact: bool,
+    pub diff_bytes: usize,
+    pub first_off: usize,
+    /// The format the surface was actually keyed at — reported rather than assumed, so a mismatch
+    /// between the present's `wire::format` and the scratch's `tex_format` shows up as a wrong format
+    /// instead of as a silent miss.
+    pub format: i32,
+    pub samples: u32,
+    /// The comparison was abandoned because the non-coherent readback could not be invalidated; the
+    /// other fields carry no information in that case.
+    pub invalidate_failed: bool,
+}
+
 /// Every sample count a scratch surface may exist at, in probe order. Single-sample first because it
 /// is overwhelmingly the common case and because a preloading pass is pinned to it.
 const SCRATCH_SAMPLE_COUNTS: [u32; 3] = [1, 2, 4];
@@ -5553,6 +5576,80 @@ impl HostGpu {
         let _ = samples;
         let cache = self.scratch_cache.lock().unwrap_or_else(|e| e.into_inner());
         resident_samples(&cache, target, width, height, map_tex_format(color_tag)).is_some()
+    }
+
+    /// PRESENT-SOURCE AUDIT: is the host-resident composite for `target` byte-identical to what the
+    /// guest actually holds in its scanout?
+    ///
+    /// This is the gate on sourcing the 2D present from the host image instead of DMA-reading guest
+    /// RAM. The whole GPU-direct family rests on one assumption — that the readback mapping this host
+    /// already owns IS the frame the viewer should see — and that assumption is exactly the kind this
+    /// project has been burned by: it keeps every log clean and every counter healthy while shipping
+    /// stale pixels. So it gets measured against the guest's own memory before any code depends on it,
+    /// never inferred from cache presence.
+    ///
+    /// Deliberately compares RAW readback bytes against RAW guest bytes. Comparing against the
+    /// device's swizzled `last_scanout` would report total divergence for an `R8G8B8A8` guest for a
+    /// reason that has nothing to do with freshness.
+    ///
+    /// Looks the surface up FORMAT-AGNOSTICALLY (any single-sample entry matching target/w/h) and
+    /// reports the format it found, because the present carries a `wire::format` while the scratch is
+    /// keyed on a `tex_format`-derived `vk::Format`, and mapping one through the other is precisely
+    /// where a probe would silently miss and report a structural zero hit rate.
+    ///
+    /// Costs one full-frame `memcmp` (~600 us at 1080p), so the caller audits a sampled subset of
+    /// frames. Off unless `INFINIGPU_PRESENT_VERIFY=1`.
+    pub fn verify_scanout(&self, target: u64, width: u32, height: u32, guest: *const u8) -> VerifyReport {
+        let mut r = VerifyReport { hit: false, ..Default::default() };
+        if target == 0 || guest.is_null() {
+            return r;
+        }
+        let bytes = width as usize * height as usize * 4;
+        let cache = self.scratch_cache.lock().unwrap_or_else(|e| e.into_inner());
+        let Some((sk, ss)) = cache
+            .iter()
+            .find(|(k, ss)| k.0 == target && k.1 == width && k.2 == height && ss.samples == 1)
+        else {
+            return r;
+        };
+        r.hit = true;
+        r.format = sk.3;
+        r.samples = ss.samples;
+        if ss.rb_ptr == 0 || !ss.color_valid {
+            return r;
+        }
+        r.color_valid = true;
+        if !ss.rb_coherent {
+            let range = [vk::MappedMemoryRange::default()
+                .memory(ss.rb_mem)
+                .offset(0)
+                .size(vk::WHOLE_SIZE)];
+            // A failed invalidate means the comparison below would read stale CPU cache lines and
+            // report a divergence that is an artefact of this probe, not of the pipeline. Say so
+            // rather than produce a number that looks like evidence.
+            if unsafe { self.device.invalidate_mapped_memory_ranges(&range) }.is_err() {
+                r.invalidate_failed = true;
+                return r;
+            }
+        }
+        // SAFETY: `rb_ptr` maps at least `bytes` (the scratch was built for this exact w*h*4), and the
+        // caller bounds-checked `guest` for the same length against a single guest mapping.
+        let host = unsafe { std::slice::from_raw_parts(ss.rb_ptr as *const u8, bytes) };
+        let gst = unsafe { std::slice::from_raw_parts(guest, bytes) };
+        let mut diff = 0usize;
+        let mut first = usize::MAX;
+        for i in 0..bytes {
+            if host[i] != gst[i] {
+                diff += 1;
+                if first == usize::MAX {
+                    first = i;
+                }
+            }
+        }
+        r.exact = diff == 0;
+        r.diff_bytes = diff;
+        r.first_off = if first == usize::MAX { 0 } else { first };
+        r
     }
 
     /// Make room in the scratch cache for one more surface of `incoming` frame bytes, evicting the

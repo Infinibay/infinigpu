@@ -299,6 +299,23 @@ impl SharedGpu {
             .is_some_and(|x| x.pass_resident(target, width, height, color_tag, samples))
     }
 
+    /// PRESENT-SOURCE AUDIT passthrough — see [`infinigpu_replay::HostGpu::verify_scanout`]. Returns
+    /// a miss when the GPU is not open, which is the honest answer rather than a fabricated one.
+    ///
+    /// # Safety
+    /// `guest` must be valid for `width*height*4` bytes for the duration of the call; the caller gets
+    /// it from `Dma::host_ptr`, which bounds-checks the range against a single guest mapping.
+    pub unsafe fn verify_scanout(
+        &self,
+        target: u64,
+        width: u32,
+        height: u32,
+        guest: *const u8,
+    ) -> Option<infinigpu_replay::VerifyReport> {
+        let g = self.gpu.lock().unwrap_or_else(|e| e.into_inner());
+        g.as_ref().map(|x| x.verify_scanout(target, width, height, guest))
+    }
+
     /// PASS RESIDENCY eviction: drop every claim that a host-resident surface still mirrors its guest
     /// target, so the next LOAD segment re-seeds from guest RAM. No-op if the GPU isn't open.
     pub fn forget_resident_targets(&self) {
@@ -1521,6 +1538,14 @@ pub struct InfinigpuBackend {
     /// was an 8.3 MB calloc/free on the guest's critical path whose every byte the DMA read
     /// immediately overwrites. Grown to its high-water length and never shrunk.
     present_read_buf: Vec<u8>,
+    /// PRESENT-SOURCE AUDIT (`INFINIGPU_PRESENT_VERIFY=1`): every Nth present, compare the
+    /// host-resident composite against the guest's own scanout. This is the gate on ever sourcing the
+    /// present from the host image, and it exists because the failure it guards against — a stale but
+    /// entirely plausible frame — is invisible to every log and counter this stack has.
+    present_verify: u32,
+    present_verify_n: u64,
+    present_verify_hit: u64,
+    present_verify_exact: u64,
     /// Compute the streamer's "did this frame change?" answer while swizzling the damaged rows
     /// (see [`swizzle_row_tracking`]) instead of letting the streamer re-derive it by hashing the
     /// whole surface. Default **on**; `INFINIGPU_PRESENT_HINT=0` restores the hashing path for an
@@ -1680,6 +1705,16 @@ impl InfinigpuBackend {
             cursor_updates: 0,
             preload_buf: Vec::new(),
             present_read_buf: Vec::new(),
+            // Audit 1 present in N. Off by default: one full-frame memcmp is ~600 us at 1080p, which
+            // is instrumentation cost, not a path.
+            present_verify: std::env::var("INFINIGPU_PRESENT_VERIFY")
+                .ok()
+                .and_then(|v| v.parse::<u32>().ok())
+                .map(|n| if n == 1 { 60 } else { n })
+                .unwrap_or(0),
+            present_verify_n: 0,
+            present_verify_hit: 0,
+            present_verify_exact: 0,
             present_hint: std::env::var("INFINIGPU_PRESENT_HINT")
                 .map(|v| v != "0" && !v.eq_ignore_ascii_case("false"))
                 .unwrap_or(true),
@@ -3383,6 +3418,46 @@ impl InfinigpuBackend {
                 }
             }
         }
+        // PRESENT-SOURCE AUDIT. After the frame is on its way, so it never adds to guest-visible
+        // latency, and sampled so the full-frame memcmp is amortised. Compares the host-resident
+        // composite against the GUEST's bytes — raw against raw — because the whole GPU-direct plan
+        // rests on those being the same thing, and "the cache has an entry" is not evidence that they
+        // are.
+        if self.present_verify != 0 && w > 0 && h > 0 {
+            self.present_verify_n += 1;
+            if self.present_verify_n.is_multiple_of(self.present_verify as u64) {
+                // SAFETY: `host_ptr` bounds-checks the full frame against one guest mapping and
+                // returns None otherwise; the pointer is only read inside the call below.
+                if let Some(gp) = unsafe { self.dma.host_ptr(sp.scanout_addr, w * h * 4) } {
+                    if let Some(r) = unsafe {
+                        self.shared_gpu.verify_scanout(sp.scanout_addr, w as u32, h as u32, gp)
+                    } {
+                        if r.hit {
+                            self.present_verify_hit += 1;
+                        }
+                        if r.exact {
+                            self.present_verify_exact += 1;
+                        }
+                        let audits = self.present_verify_n / self.present_verify as u64;
+                        log::info!(
+                            "[PRESENT-VERIFY] audits={audits} hit={}/{audits} exact={}/{audits} \
+                             this: hit={} valid={} exact={} diff={}B first={:#x} fmt={} samples={} inval_fail={}",
+                            self.present_verify_hit,
+                            self.present_verify_exact,
+                            r.hit,
+                            r.color_valid,
+                            r.exact,
+                            r.diff_bytes,
+                            r.first_off,
+                            r.format,
+                            r.samples,
+                            r.invalidate_failed
+                        );
+                    }
+                }
+            }
+        }
+
         if let Some(prof) = self.profiler.as_mut() {
             prof.record_present(profile::PresentSample {
                 read_us,
