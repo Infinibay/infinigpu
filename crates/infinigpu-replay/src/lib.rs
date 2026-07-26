@@ -609,6 +609,33 @@ fn map_vformat(f: u32) -> vk::Format {
         V::R32G32B32_SFLOAT => vk::Format::R32G32B32_SFLOAT,
         V::R8G8B8A8_UNORM => vk::Format::R8G8B8A8_UNORM,
         V::R32_UINT => vk::Format::R32_UINT,
+        // ABI 0.26: the integer and 16-bit families. A vertex attribute's format is not cosmetic —
+        // Vulkan requires its numeric type to match the shader input's, so an `ivec4` input fed a
+        // float format reads garbage. Before these existed the guest had to forward every one of them
+        // as RGBA32F, which is exactly that mismatch (and, guest-side, a size lie that cost the
+        // device — see the note on `vk_vformat`).
+        V::R32_SINT => vk::Format::R32_SINT,
+        V::R32G32_UINT => vk::Format::R32G32_UINT,
+        V::R32G32_SINT => vk::Format::R32G32_SINT,
+        V::R32G32B32_UINT => vk::Format::R32G32B32_UINT,
+        V::R32G32B32_SINT => vk::Format::R32G32B32_SINT,
+        V::R32G32B32A32_UINT => vk::Format::R32G32B32A32_UINT,
+        V::R32G32B32A32_SINT => vk::Format::R32G32B32A32_SINT,
+        V::R16G16_SFLOAT => vk::Format::R16G16_SFLOAT,
+        V::R16G16B16A16_SFLOAT => vk::Format::R16G16B16A16_SFLOAT,
+        V::R16G16_SINT => vk::Format::R16G16_SINT,
+        V::R16G16B16A16_SINT => vk::Format::R16G16B16A16_SINT,
+        V::R16G16_UINT => vk::Format::R16G16_UINT,
+        V::R16G16B16A16_UINT => vk::Format::R16G16B16A16_UINT,
+        V::R16G16_UNORM => vk::Format::R16G16_UNORM,
+        V::R16G16B16A16_UNORM => vk::Format::R16G16B16A16_UNORM,
+        V::R16G16_SNORM => vk::Format::R16G16_SNORM,
+        V::R16G16B16A16_SNORM => vk::Format::R16G16B16A16_SNORM,
+        V::R8G8B8A8_SNORM => vk::Format::R8G8B8A8_SNORM,
+        V::R8G8B8A8_UINT => vk::Format::R8G8B8A8_UINT,
+        V::R8G8B8A8_SINT => vk::Format::R8G8B8A8_SINT,
+        V::B8G8R8A8_UNORM => vk::Format::B8G8R8A8_UNORM,
+        V::A2B10G10R10_UNORM_PACK32 => vk::Format::A2B10G10R10_UNORM_PACK32,
         _ => vk::Format::R32G32B32A32_SFLOAT,
     }
 }

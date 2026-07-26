@@ -16,13 +16,22 @@
 #include <string.h>
 
 #include "vk_alloc.h"
+#include "vk_format.h"   /* vk_format_get_blocksize — the attribute's true byte size */
 #include "vk_log.h"
 #include "vk_object.h"
 #include "vk_util.h"
 
-/* Map a VkFormat used for a vertex attribute to the wire `vk_vformat`. The host's `map_vformat`
- * has a safe fallback, but we only forward the formats the encoder documents; an unrecognized
- * attribute format forwards as RGBA32F (won't crash, may misread — rare in practice). */
+/* Map a VkFormat used for a vertex attribute to the wire `vk_vformat`.
+ *
+ * The old note here called an unmapped format a "won't crash, may misread — rare in practice" case.
+ * All three were wrong. It is not rare: Firefox's WebRender uses R32_SINT instance attributes, and
+ * every GL app that feeds `GL_SHORT` / `GL_INT` / `GL_HALF_FLOAT` arrays lands here. It does not just
+ * misread: the substitute is RGBA32F, whose numeric type does not match an integer shader input, so
+ * the values arrive as garbage. And it did crash the device, indirectly — attribute SIZE used to be
+ * derived from this tag, so a 4-byte attribute counted as 16, a buffer holding four instances looked
+ * like it held three, and the fail-closed stream check refused the draw. Size no longer comes from
+ * here (infinigpu_vertex_attr::size holds the VkFormat's own), and ABI 0.26 covers the families that
+ * were missing, so the fallback below is now genuinely a last resort — and it says so out loud. */
 static uint32_t
 infinigpu_map_vformat(VkFormat f)
 {
@@ -33,7 +42,38 @@ infinigpu_map_vformat(VkFormat f)
    case VK_FORMAT_R32G32B32A32_SFLOAT: return INFINIGPU_VFORMAT_R32G32B32A32_SFLOAT;
    case VK_FORMAT_R8G8B8A8_UNORM:      return INFINIGPU_VFORMAT_R8G8B8A8_UNORM;
    case VK_FORMAT_R32_UINT:            return INFINIGPU_VFORMAT_R32_UINT;
-   default:                            return INFINIGPU_VFORMAT_R32G32B32A32_SFLOAT;
+   /* ABI 0.26 — the integer and 16-bit families. */
+   case VK_FORMAT_R32_SINT:                 return INFINIGPU_VFORMAT_R32_SINT;
+   case VK_FORMAT_R32G32_UINT:              return INFINIGPU_VFORMAT_R32G32_UINT;
+   case VK_FORMAT_R32G32_SINT:              return INFINIGPU_VFORMAT_R32G32_SINT;
+   case VK_FORMAT_R32G32B32_UINT:           return INFINIGPU_VFORMAT_R32G32B32_UINT;
+   case VK_FORMAT_R32G32B32_SINT:           return INFINIGPU_VFORMAT_R32G32B32_SINT;
+   case VK_FORMAT_R32G32B32A32_UINT:        return INFINIGPU_VFORMAT_R32G32B32A32_UINT;
+   case VK_FORMAT_R32G32B32A32_SINT:        return INFINIGPU_VFORMAT_R32G32B32A32_SINT;
+   case VK_FORMAT_R16G16_SFLOAT:            return INFINIGPU_VFORMAT_R16G16_SFLOAT;
+   case VK_FORMAT_R16G16B16A16_SFLOAT:      return INFINIGPU_VFORMAT_R16G16B16A16_SFLOAT;
+   case VK_FORMAT_R16G16_SINT:              return INFINIGPU_VFORMAT_R16G16_SINT;
+   case VK_FORMAT_R16G16B16A16_SINT:        return INFINIGPU_VFORMAT_R16G16B16A16_SINT;
+   case VK_FORMAT_R16G16_UINT:              return INFINIGPU_VFORMAT_R16G16_UINT;
+   case VK_FORMAT_R16G16B16A16_UINT:        return INFINIGPU_VFORMAT_R16G16B16A16_UINT;
+   case VK_FORMAT_R16G16_UNORM:             return INFINIGPU_VFORMAT_R16G16_UNORM;
+   case VK_FORMAT_R16G16B16A16_UNORM:       return INFINIGPU_VFORMAT_R16G16B16A16_UNORM;
+   case VK_FORMAT_R16G16_SNORM:             return INFINIGPU_VFORMAT_R16G16_SNORM;
+   case VK_FORMAT_R16G16B16A16_SNORM:       return INFINIGPU_VFORMAT_R16G16B16A16_SNORM;
+   case VK_FORMAT_R8G8B8A8_SNORM:           return INFINIGPU_VFORMAT_R8G8B8A8_SNORM;
+   case VK_FORMAT_R8G8B8A8_UINT:            return INFINIGPU_VFORMAT_R8G8B8A8_UINT;
+   case VK_FORMAT_R8G8B8A8_SINT:            return INFINIGPU_VFORMAT_R8G8B8A8_SINT;
+   case VK_FORMAT_B8G8R8A8_UNORM:           return INFINIGPU_VFORMAT_B8G8R8A8_UNORM;
+   case VK_FORMAT_A2B10G10R10_UNORM_PACK32: return INFINIGPU_VFORMAT_A2B10G10R10_UNORM_PACK32;
+   default:
+      /* Name the format instead of substituting in silence. The substitution is not the harmless
+       * "may misread" the comment above claimed: RGBA32F is 16 bytes, so a 4-byte attribute mapped
+       * here is also SIZED as 16 everywhere downstream — and the vertex-stream capacity check then
+       * computes that a buffer holding 4 instances holds 3, refuses the draw, and loses the device.
+       * That is how Firefox's WebGL went black on a driver that renders correctly. */
+      IGPU_TRACE("vertex attribute format %d is not on the wire — forwarding it as RGBA32F, which "
+                 "also mis-sizes it as 16 bytes", (int)f);
+      return INFINIGPU_VFORMAT_R32G32B32A32_SFLOAT;
    }
 }
 
@@ -77,7 +117,7 @@ infinigpu_pipeline_add_stage(struct infinigpu_device *dev,
                              const VkPipelineShaderStageCreateInfo *s)
 {
    if (p->stage_count >= INFINIGPU_MAX_STAGES)
-      return vk_errorf(dev, VK_ERROR_UNKNOWN, "too many pipeline stages");
+      return IGPU_REFUSE(dev, VK_ERROR_UNKNOWN, "too many pipeline stages");
 
    /* SPIR-V source: either a VkShaderModule handle, or an inline
     * VkShaderModuleCreateInfo in pNext (VK_KHR_maintenance5 / 1.3). */
@@ -91,7 +131,7 @@ infinigpu_pipeline_add_stage(struct infinigpu_device *dev,
       const VkShaderModuleCreateInfo *minfo =
          vk_find_struct_const(s->pNext, SHADER_MODULE_CREATE_INFO);
       if (minfo == NULL)
-         return vk_errorf(dev, VK_ERROR_UNKNOWN, "no shader module provided");
+         return IGPU_REFUSE(dev, VK_ERROR_UNKNOWN, "no shader module provided");
       spirv_data = minfo->pCode;
       spirv_size = minfo->codeSize;
    }
@@ -164,11 +204,14 @@ infinigpu_graphics_pipeline_init(struct infinigpu_device *dev,
          if (ad->binding >= INFINIGPU_MAX_VBINDINGS)
             continue; /* out of the bindings we can gather from — skip (fail-safe: a zeroed attribute) */
          if (p->attr_count >= INFINIGPU_MAX_ATTRS)
-            return vk_errorf(dev, VK_ERROR_UNKNOWN, "too many vertex attributes");
+            return IGPU_REFUSE(dev, VK_ERROR_UNKNOWN, "too many vertex attributes");
          p->attrs[p->attr_count].location = ad->location;
          p->attrs[p->attr_count].format = infinigpu_map_vformat(ad->format);
          p->attrs[p->attr_count].offset = ad->offset;
          p->attrs[p->attr_count].binding = ad->binding;
+         /* From the VkFormat, so it is right even for a format the wire tag above cannot name.
+          * Vertex formats are never block-compressed, so blocksize == bytes per attribute. */
+         p->attrs[p->attr_count].size = vk_format_get_blocksize(ad->format);
          p->attr_count++;
       }
    }

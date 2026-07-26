@@ -39,6 +39,27 @@
       fprintf(stderr, "[infinigpu] %s: not implemented yet — %s\n", (what), (consequence)); \
    } } while (0)
 
+/* A FAILED vkQueueSubmit, reported once per process and unconditionally.
+ *
+ * Every error out of the submit path is terminal in practice: zink hands it straight to the Vulkan
+ * runtime, which marks the device LOST, and a lost device never recovers — so one refused submit
+ * turns every later frame in that process black. The reason is normally invisible, because the
+ * vk_errorf() messages that carry it go through vk_log at WARNING severity, and vk_log compiles to
+ * an early return in a non-MESA_DEBUG build unless the app installed a VK_EXT_debug_utils messenger.
+ * Nothing does. So the user's whole experience of this failure is "the window is black" and the
+ * driver's own explanation is discarded on the way out. Twice now that has cost an afternoon of
+ * bisection to recover information the driver already had. `where` names the submit stage; the
+ * VkResult is printed raw because the message needs no lookup table to be actionable. */
+#define IGPU_SUBMIT_FAILED(where, res) ({ \
+   static bool _igpu_submit_reported = false; \
+   if (!_igpu_submit_reported) { \
+      _igpu_submit_reported = true; \
+      fprintf(stderr, "[infinigpu] vkQueueSubmit FAILED in %s (VkResult %d) — the device is now " \
+                      "LOST and every later frame in this process will be blank\n", \
+              (where), (int)(res)); \
+   } \
+   (res); })
+
 #include "c11/threads.h"
 #include "util/list.h"
 
@@ -67,6 +88,24 @@
  * declares infinigpu_{instance,physical_device,device}_entrypoints tables and
  * VKAPI_ATTR prototypes for every infinigpu_* entrypoint. */
 #include "infinigpu_entrypoints.h"
+
+/* A refusal this driver cannot recover from — use instead of vk_errorf() on any path that ends a
+ * frame.
+ *
+ * Identical VkResult and identical Vulkan-side logging; it additionally echoes the message under
+ * INFINIGPU_DEBUG, where every other trace here goes. That matters because vk_errorf's own message
+ * is normally thrown away: it logs at WARNING severity through vk_log, whose first act in a
+ * non-MESA_DEBUG build is to return early unless the app installed a VK_EXT_debug_utils messenger,
+ * and neither zink nor any GL app does. Meanwhile zink turns any error out of the submit path into a
+ * lost device, and a lost device never recovers — so the user's entire view of these failures is a
+ * permanently black window, while the driver's precise explanation of it was written and discarded.
+ *
+ * This deliberately does NOT shadow vk_errorf: vk_log.h has no include guard, so it is re-processed
+ * on every include and re-defines vk_errorf each time, silently overwriting any local redefinition
+ * no matter where it is placed. A distinct name is the only version that stays applied. */
+#define IGPU_REFUSE(obj, err, ...) ({ \
+   IGPU_TRACE("refused: " __VA_ARGS__); \
+   vk_errorf((obj), (err), __VA_ARGS__); })
 
 #ifdef __cplusplus
 extern "C" {
@@ -209,6 +248,17 @@ struct infinigpu_vertex_attr {
    uint32_t format;   /* infinigpu_abi vk_vformat (INFINIGPU_VFORMAT_*) */
    uint32_t offset;
    uint32_t binding;
+   /* Bytes this attribute occupies, taken from the VkFormat the app declared — NOT derived from the
+    * wire tag above. The two are different questions: the tag says how the HOST should interpret the
+    * bytes, and it is best-effort (an unmapped format still has to forward as something); the size
+    * says how many bytes the guest-side gather must copy and how many elements a bound buffer can
+    * supply, and it is never allowed to be a guess. Deriving size from the tag meant that any format
+    * missing from the tag table was silently sized as RGBA32F's 16 bytes: a 4-byte R32_SINT instance
+    * attribute then made a buffer holding 4 instances look like it held 3, the fail-closed stream
+    * check refused the draw, and the device was lost — Firefox's WebGL rendered black on a driver
+    * that draws it correctly. Size is a local fact and Mesa can answer it for every VkFormat, so it
+    * is recorded here rather than inferred later. */
+   uint32_t size;
 };
 
 struct infinigpu_pipeline {

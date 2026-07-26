@@ -117,7 +117,7 @@ infinigpu_sync_wait(struct vk_device *vk_device, struct vk_sync *vk_sync,
       }
       if (ret == thrd_error) {
          mtx_unlock(&sync->lock);
-         return vk_errorf(vk_device, VK_ERROR_UNKNOWN, "cnd_timedwait failed");
+         return IGPU_REFUSE(vk_device, VK_ERROR_UNKNOWN, "cnd_timedwait failed");
       }
       now_ns = os_time_get_nano();
    }
@@ -529,9 +529,21 @@ infinigpu_forward_to_image(struct infinigpu_device *dev, struct infinigpu_image 
                                                  payload, n);
       IGPU_PERF_ADD(IGPU_PERF_IOCTL, t_ioctl);
       if (ret != 0) {
-         IGPU_TRACE("SUBMIT_FORWARDED failed: errno=%d payload=%uB %ux%u gem=%u", ret, n, width,
-                    height, img->mem->gem_handle);
-         return vk_errorf(dev, VK_ERROR_DEVICE_LOST, "SUBMIT_FORWARDED failed (%d)", ret);
+         /* Print the target's FORMAT and both size figures, not just the errno. The KMD's -EINVAL is
+          * ambiguous by itself — it fires for the payload cap, the geometry cap and the target-size
+          * check alike — and the one that actually bites is the size check, whose `need` the KMD
+          * computes as w*h*4 regardless of format. So a 1- or 2-byte-per-pixel target (WebRender's
+          * R8 glyph atlas) is refused for being "too small" at exactly the right size. Naming the
+          * format next to the two byte counts makes that visible in the first log line instead of
+          * after an afternoon of bisection. Note the loss is not local: the ICD turns this into
+          * DEVICE_LOST, so ONE refused submit blacks out every later frame in the process. */
+         const uint32_t bpp_ = vk_format_get_blocksize(img->vk.format);
+         IGPU_TRACE("SUBMIT_FORWARDED failed: errno=%d payload=%uB %ux%u gem=%u fmt=%d bpp=%u "
+                    "(target needs %llu B; KMD checks for %llu B)",
+                    ret, n, width, height, img->mem->gem_handle, (int)img->vk.format, bpp_,
+                    (unsigned long long)((uint64_t)width * height * bpp_),
+                    (unsigned long long)((uint64_t)width * height * 4u));
+         return IGPU_REFUSE(dev, VK_ERROR_DEVICE_LOST, "SUBMIT_FORWARDED failed (%d)", ret);
       }
       return VK_SUCCESS;
    }
@@ -547,7 +559,7 @@ infinigpu_forward_to_image(struct infinigpu_device *dev, struct infinigpu_image 
    uint32_t sh = 0;
    uint64_t ssz = 0;
    if (infinigpu_dumb_alloc(drm_fd, fb_bytes, &sh, &ssz) != 0)
-      return vk_errorf(dev, VK_ERROR_OUT_OF_DEVICE_MEMORY, "scratch render BO alloc failed");
+      return IGPU_REFUSE(dev, VK_ERROR_OUT_OF_DEVICE_MEMORY, "scratch render BO alloc failed");
    void *smap = infinigpu_dumb_map(drm_fd, sh, ssz);
 
    /* SEED THE SCRATCH when the payload LOADs. The host reads its preload from the BO it is told to
@@ -596,25 +608,10 @@ infinigpu_forward_to_image(struct infinigpu_device *dev, struct infinigpu_image 
    }
 
    if (ret != 0)
-      return vk_errorf(dev, VK_ERROR_DEVICE_LOST, "SUBMIT_FORWARDED failed (%d)", ret);
+      return IGPU_REFUSE(dev, VK_ERROR_DEVICE_LOST, "SUBMIT_FORWARDED failed (%d)", ret);
    return VK_SUCCESS;
 }
 
-/* Byte size of one vertex-attribute element for a wire vk_vformat — the gather uses it to repack each
- * attribute tightly. Unknown maps to the widest (16 B) to match the host's fail-safe format mapping. */
-static uint32_t
-infinigpu_vformat_size(uint32_t fmt)
-{
-   switch (fmt) {
-   case INFINIGPU_VFORMAT_R32_SFLOAT:          return 4;
-   case INFINIGPU_VFORMAT_R32G32_SFLOAT:       return 8;
-   case INFINIGPU_VFORMAT_R32G32B32_SFLOAT:    return 12;
-   case INFINIGPU_VFORMAT_R32G32B32A32_SFLOAT: return 16;
-   case INFINIGPU_VFORMAT_R8G8B8A8_UNORM:      return 4;
-   case INFINIGPU_VFORMAT_R32_UINT:            return 4;
-   default:                                    return 16;
-   }
-}
 
 /* How far into each stream the recorded draws actually reach — and, in the same pass, the
  * fail-closed refusal when that is further than the bound buffers can supply.
@@ -688,7 +685,7 @@ infinigpu_draw_stream_span(struct infinigpu_device *dev, const struct infinigpu_
        * as a washed-out smear that grew with the text while everything before the cut drew correctly,
        * with nothing anywhere reporting a fault. */
       if (vert_cap && need > vert_cap)
-         return vk_errorf(dev, VK_ERROR_UNKNOWN,
+         return IGPU_REFUSE(dev, VK_ERROR_UNKNOWN,
                           "cmdlist draw %u overruns the gathered vertex stream: needs %llu vertices, "
                           "the bound buffers supply %u (%s count=%u first=%u)",
                           i, (unsigned long long)need, vert_cap,
@@ -699,7 +696,7 @@ infinigpu_draw_stream_span(struct infinigpu_device *dev, const struct infinigpu_
       const uint32_t ic = d->instance_count ? d->instance_count : 1u;
       const uint64_t ineed = (uint64_t)d->first_instance + ic;
       if (inst_cap && ineed > inst_cap)
-         return vk_errorf(dev, VK_ERROR_UNKNOWN,
+         return IGPU_REFUSE(dev, VK_ERROR_UNKNOWN,
                           "cmdlist draw %u overruns the gathered instance stream: needs %llu "
                           "instances, the bound buffers supply %u (firstInstance=%u count=%u)",
                           i, (unsigned long long)ineed, inst_cap, d->first_instance,
@@ -753,7 +750,7 @@ infinigpu_has_gatherable_vertex_input(const struct infinigpu_cmd_buffer *cmd,
       if (!bb || !bb->map)
          continue;
       const uint64_t first_byte = (uint64_t)cmd->vbuf_offsets[b] + p->attrs[a].offset;
-      if (first_byte + infinigpu_vformat_size(p->attrs[a].format) > bb->total_size)
+      if (first_byte + p->attrs[a].size > bb->total_size)
          continue;   /* not even one element fits — the gather zero-fills it, it bounds nothing */
       return true;
    }
@@ -1011,7 +1008,7 @@ infinigpu_batch_flush(struct infinigpu_device *dev, struct infinigpu_batch *b)
    if (infinigpu_encode_batch_header(b->buf, b->cap, width, height,
                                      infinigpu_render_target_format(img->vk.format),
                                      b->seg_lens, seg_count) == 0)
-      return vk_errorf(dev, VK_ERROR_UNKNOWN, "batch header did not fit (%u segments)", seg_count);
+      return IGPU_REFUSE(dev, VK_ERROR_UNKNOWN, "batch header did not fit (%u segments)", seg_count);
 
    IGPU_TRACE("batch: %u segments, %zuB -> one ioctl gem=%u %ux%u", seg_count, body_len,
               img->mem->gem_handle, width, height);
@@ -1227,7 +1224,7 @@ infinigpu_replay_cmdlist(struct infinigpu_device *dev, struct infinigpu_cmd_buff
    if (any_indexed) {
       struct infinigpu_buffer *ib = cmd->ibuf;
       if (!ib || !ib->map || cmd->ibuf_offset >= ib->total_size) {
-         return vk_errorf(dev, VK_ERROR_UNKNOWN, "indexed draw without a valid index buffer");
+         return IGPU_REFUSE(dev, VK_ERROR_UNKNOWN, "indexed draw without a valid index buffer");
       }
       const uint8_t *ibase = (const uint8_t *)ib->map + cmd->ibuf_offset;
       const uint64_t iavail = ib->total_size - cmd->ibuf_offset;
@@ -1296,7 +1293,7 @@ infinigpu_replay_cmdlist(struct infinigpu_device *dev, struct infinigpu_cmd_buff
          /* The pipeline's captured VkVertexInputBindingDescription::inputRate — the fact this driver
           * used to read nowhere at all. */
          per_inst[a] = p->binding_instance_rate[p->attrs[a].binding];
-         asize[a] = infinigpu_vformat_size(p->attrs[a].format);
+         asize[a] = p->attrs[a].size;
          if (per_inst[a]) {
             packed_off[a] = inst_stride;
             inst_stride += (asize[a] + 3u) & ~3u;   /* keep each attribute 4-aligned */
@@ -1340,6 +1337,16 @@ infinigpu_replay_cmdlist(struct infinigpu_device *dev, struct infinigpu_cmd_buff
          if (bstride == 0)
             continue;   /* constant attribute: supplies every element, bounds none */
          uint32_t vc = (uint32_t)((bb->total_size - first_byte - asize[a]) / bstride) + 1u;
+         /* The inputs to the capacity, not just the result. When a draw is refused for overrunning a
+          * stream, the only question that matters is whether the bound buffer is genuinely too small
+          * or whether we mis-recorded its extent — and that is decided by these five numbers, which
+          * are otherwise nowhere in the log. Traced for every attribute so the limiting one (the min
+          * below) can be identified by inspection. */
+         IGPU_TRACE("cap attr%u bind=%u rate=%s: buf_size=%llu vbuf_off=%llu attr_off=%u asize=%u "
+                    "stride=%u -> supplies %u", a, b, s ? "instance" : "vertex",
+                    (unsigned long long)bb->total_size,
+                    (unsigned long long)cmd->vbuf_offsets[b], p->attrs[a].offset,
+                    asize[a], bstride, vc);
          if (vc < stream_max[s])
             stream_max[s] = vc;
       }
@@ -1417,7 +1424,7 @@ infinigpu_replay_cmdlist(struct infinigpu_device *dev, struct infinigpu_cmd_buff
       if (max_inst && draw_inst_need < max_inst)
          max_inst = (uint32_t)draw_inst_need;
       if (!any_valid || (vert_attr_count && max_vert == 0) || (inst_attr_count && max_inst == 0))
-         return vk_errorf(dev, VK_ERROR_UNKNOWN, "cmdlist draw without a valid vertex buffer");
+         return IGPU_REFUSE(dev, VK_ERROR_UNKNOWN, "cmdlist draw without a valid vertex buffer");
 
       const size_t total = (size_t)max_vert * packed_stride;
       const size_t itotal = (size_t)max_inst * inst_stride;
@@ -2004,7 +2011,24 @@ infinigpu_replay_cmdlist(struct infinigpu_device *dev, struct infinigpu_cmd_buff
    free(packed_inst);
    if (n == 0) {
       free(owned);
-      return vk_errorf(dev, VK_ERROR_UNKNOWN, "cmdlist payload did not fit");
+      /* "Did not fit" was only ever one of the encoder's two refusals, and not the common one. It also
+       * returns 0 for a MALFORMED stream pairing — a non-zero stride with a zero-length stream, or the
+       * reverse — which is a bug in this file's gather, not a capacity problem. Reporting it as a size
+       * failure sends the reader to look at buffer limits that are fine. Print both streams and the
+       * capacity so the message names which of the two actually happened. */
+      const bool vert_mixed = (packed_stride == 0u) != (vlen == 0u);
+      const bool inst_mixed = (inst_stride == 0u) != (instlen == 0u);
+      IGPU_TRACE("cmdlist encode refused: %s (vert stride=%u len=%u, inst stride=%u len=%u, "
+                 "draws=%u, cap=%zuB)",
+                 (vert_mixed || inst_mixed) ? "MALFORMED stream pairing" : "payload did not fit",
+                 packed_stride, vlen, inst_stride, instlen, cmd->draw_count, cap);
+      return IGPU_REFUSE(dev, VK_ERROR_UNKNOWN,
+                       "cmdlist encode refused: %s (vert stride=%u len=%u, inst stride=%u len=%u, "
+                       "draws=%u, cap=%zuB)",
+                       (vert_mixed || inst_mixed) ? "MALFORMED vertex stream — a stride without data "
+                                                    "or data without a stride"
+                                                  : "payload did not fit",
+                       packed_stride, vlen, inst_stride, instlen, cmd->draw_count, cap);
    }
    /* No clear to own ⇒ draw ON TOP of whatever the target already holds, don't wipe it. That covers the
     * later draw segments of a render pass (its clear belongs to the first segment) and any pass the app
@@ -2079,12 +2103,12 @@ infinigpu_forward_current_pass(struct infinigpu_device *dev,
       IGPU_TRACE("draw branch: vs=%p fs=%p stages=%u vertex_stride=%u vbuf=%p",
                  (void *)vs, (void *)fs, p->stage_count, p->vertex_stride, (void *)cmd->vbuf);
       if (!vs || !fs)
-         return vk_errorf(dev, VK_ERROR_UNKNOWN,
+         return IGPU_REFUSE(dev, VK_ERROR_UNKNOWN,
                           "forwarded draw needs a vertex + fragment stage");
 
       struct infinigpu_image *img = cmd->color_att->image;
       if (!img || !img->mem)
-         return vk_errorf(dev, VK_ERROR_UNKNOWN,
+         return IGPU_REFUSE(dev, VK_ERROR_UNKNOWN,
                           "color attachment has no bound memory");
 
       /* The command-list path carries the full draw state (vertex buffer, UBO/SSBO, textures, dynamic
@@ -2130,7 +2154,7 @@ infinigpu_forward_current_pass(struct infinigpu_device *dev,
           * uniform block". That was false: zink omits the push UBO for any program whose only uniforms
           * are opaque samplers, which is exactly u_blitter. */
          if (cmd->desc_snap.texture_count > 0 || cmd->desc_snap.ubo_count > 0)
-            return vk_errorf(dev, VK_ERROR_UNKNOWN,
+            return IGPU_REFUSE(dev, VK_ERROR_UNKNOWN,
                              "bufferless forwarded path reached with %u texture(s) and %u UBO(s) "
                              "bound — it can carry neither, so the draw would render as a flat clear",
                              cmd->desc_snap.texture_count, cmd->desc_snap.ubo_count);
@@ -2143,7 +2167,7 @@ infinigpu_forward_current_pass(struct infinigpu_device *dev,
              cmd->clear_rect.extent.height != 0 &&
              (cmd->clear_rect.offset.x > 0 || cmd->clear_rect.offset.y > 0 ||
               cmd->clear_rect.extent.width < width || cmd->clear_rect.extent.height < height))
-            return vk_errorf(dev, VK_ERROR_UNKNOWN,
+            return IGPU_REFUSE(dev, VK_ERROR_UNKNOWN,
                              "rect clear (%d,%d %ux%u) on the bufferless forwarded path, which can "
                              "only clear the whole %ux%u target",
                              cmd->clear_rect.offset.x, cmd->clear_rect.offset.y,
@@ -2172,7 +2196,7 @@ infinigpu_forward_current_pass(struct infinigpu_device *dev,
             vs->entrypoint, fs->entrypoint);
          if (n == 0) {
             free(payload);
-            return vk_errorf(dev, VK_ERROR_UNKNOWN, "forwarded payload did not fit");
+            return IGPU_REFUSE(dev, VK_ERROR_UNKNOWN, "forwarded payload did not fit");
          }
          /* Deliberately NOT stamped with the pass-residency flags: this bufferless op has no LOAD
           * variant, so it always clears the target and always has to write its result back. Leaving
@@ -2428,7 +2452,7 @@ infinigpu_queue_submit(struct vk_queue *vk_queue, struct vk_queue_submit *submit
    VkResult result = vk_sync_wait_many(&dev->vk, submit->wait_count, submit->waits,
                                        VK_SYNC_WAIT_COMPLETE, UINT64_MAX);
    if (result != VK_SUCCESS)
-      return result;
+      return IGPU_SUBMIT_FAILED("wait", result);
 
    /* 2. Forward each command buffer's draw (blocking ioctl) + deferred copies. */
    for (uint32_t i = 0; i < submit->command_buffer_count; i++) {
@@ -2436,7 +2460,7 @@ infinigpu_queue_submit(struct vk_queue *vk_queue, struct vk_queue_submit *submit
          container_of(submit->command_buffers[i], struct infinigpu_cmd_buffer, vk);
       result = infinigpu_replay_cmd_buffer(dev, cmd);
       if (result != VK_SUCCESS)
-         return result;
+         return IGPU_SUBMIT_FAILED("replay", result);
    }
 
    /* 3. Work is complete — signal all signal syncs (fences/semaphores). */
@@ -2444,7 +2468,7 @@ infinigpu_queue_submit(struct vk_queue *vk_queue, struct vk_queue_submit *submit
       result = vk_sync_signal(&dev->vk, submit->signals[i].sync,
                               submit->signals[i].signal_value);
       if (result != VK_SUCCESS)
-         return result;
+         return IGPU_SUBMIT_FAILED("signal", result);
    }
 
    if (igpu_perf_on) {

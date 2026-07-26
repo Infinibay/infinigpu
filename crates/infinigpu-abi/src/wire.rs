@@ -488,6 +488,47 @@ pub mod vk_vformat {
     pub const R8G8B8A8_UNORM: u32 = 4;
     /// One 32-bit unsigned integer (e.g. a packed colour / index id read as `uint`).
     pub const R32_UINT: u32 = 5;
+
+    // ABI 0.26 — the integer and 16-bit families.
+    //
+    // Added because an attribute format missing from this list does not degrade gracefully: the guest
+    // forwards it as RGBA32F, and a 4-byte attribute described as 16 bytes makes a bound buffer look
+    // a whole element short, which the guest's fail-closed stream check then refuses — losing the
+    // device and blanking the process. Firefox's WebRender uses `R32_SINT` instance attributes, so
+    // WebGL was black on a driver that renders it correctly. These are all plain byte copies on the
+    // wire; only the host's `VkFormat` differs, so the cost of covering the family is a table row.
+    /// One 32-bit signed integer.
+    pub const R32_SINT: u32 = 6;
+    /// `uvec2` / `ivec2` — two 32-bit integers.
+    pub const R32G32_UINT: u32 = 7;
+    pub const R32G32_SINT: u32 = 8;
+    /// `uvec3` / `ivec3`.
+    pub const R32G32B32_UINT: u32 = 9;
+    pub const R32G32B32_SINT: u32 = 10;
+    /// `uvec4` / `ivec4`.
+    pub const R32G32B32A32_UINT: u32 = 11;
+    pub const R32G32B32A32_SINT: u32 = 12;
+    /// Half-float pairs and quads (`GL_HALF_FLOAT` vertex arrays).
+    pub const R16G16_SFLOAT: u32 = 13;
+    pub const R16G16B16A16_SFLOAT: u32 = 14;
+    /// 16-bit integer pairs and quads (`GL_SHORT` / `GL_UNSIGNED_SHORT`, unnormalized).
+    pub const R16G16_SINT: u32 = 15;
+    pub const R16G16B16A16_SINT: u32 = 16;
+    pub const R16G16_UINT: u32 = 17;
+    pub const R16G16B16A16_UINT: u32 = 18;
+    /// 16-bit normalized pairs and quads (`GL_SHORT` / `GL_UNSIGNED_SHORT`, normalized).
+    pub const R16G16_UNORM: u32 = 19;
+    pub const R16G16B16A16_UNORM: u32 = 20;
+    pub const R16G16_SNORM: u32 = 21;
+    pub const R16G16B16A16_SNORM: u32 = 22;
+    /// 8-bit quads beyond the UNORM one above (`GL_BYTE` / `GL_UNSIGNED_BYTE`).
+    pub const R8G8B8A8_SNORM: u32 = 23;
+    pub const R8G8B8A8_UINT: u32 = 24;
+    pub const R8G8B8A8_SINT: u32 = 25;
+    /// BGRA order (`GL_BGRA` vertex colours, which GL permits for 4-component attributes).
+    pub const B8G8R8A8_UNORM: u32 = 26;
+    /// The packed 10/10/10/2 normal-and-colour format (`GL_INT_2_10_10_10_REV`).
+    pub const A2B10G10R10_UNORM_PACK32: u32 = 27;
 }
 
 /// Index-buffer element width ([`ForwardedCmdListTail::index_type`]).

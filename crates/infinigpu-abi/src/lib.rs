@@ -172,7 +172,7 @@ mod tests {
             abi_version(),
             (u32::from(ABI_MAJOR) << 16) | u32::from(ABI_MINOR)
         );
-        assert_eq!(abi_version(), 0x0000_0019); // 0.25
+        assert_eq!(abi_version(), 0x0000_001a); // 0.26
     }
 
     /// ABI 0.25. A block-compressed tag has NO bytes-per-pixel, and the danger is that every existing

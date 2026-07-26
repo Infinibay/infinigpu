@@ -256,7 +256,7 @@ pub const ABI_MAJOR: u16 = 0;
 /// `ARB_timer_query` — the last of which needs real host timestamp query pools, since
 /// `timestampValidBits` is deliberately 0 here. Those are separate, honest pieces of work; none is
 /// faked to reach a bigger number.
-pub const ABI_MINOR: u16 = 25;
+pub const ABI_MINOR: u16 = 26;
 
 /// Packed `ABI_VERSION` register value (`major << 16 | minor`).
 pub const fn abi_version() -> u32 {
