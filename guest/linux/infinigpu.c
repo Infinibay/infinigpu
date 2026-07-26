@@ -131,7 +131,12 @@ struct igpu_submit_cmd {
 /* Mirrors wire::VulkanWorkload (40B) — the VULKAN_VENUSLIKE SUBMIT_CMD body. `bg` is 4×f32 bits
  * (u32 here so the kernel never touches the FPU; the host reinterprets them as f32). */
 struct igpu_vulkan_workload {
-	u32 op, width, height, _pad;
+	u32 op, width, height;
+	/* Render-target colour format, a wire tex_format tag (ABI 0.16 took over the old _pad slot).
+	 * 0 = RGBA8_UNORM, which is what every pre-0.16 guest left here. The host DMA-writes
+	 * width*height*bytes_per_pixel(color_format) back to scanout_addr, so this field — not a fixed
+	 * 4 — is what the target-size check has to be computed from. See igpu_fwd_target_bpp(). */
+	u32 color_format;
 	u32 bg[4];
 	u64 scanout_addr;
 };
@@ -535,6 +540,9 @@ static int igpu_ioctl_submit3d(struct drm_device *dev, void *data, struct drm_fi
 	    args->width > 16384 || args->height > 16384)
 		return -EINVAL;
 
+	/* Fixed 4 here, unlike the forwarded path: this ioctl only carries the built-in CLEAR/TRIANGLE
+	 * workloads, which the host always renders as RGBA8 — there is no format field for the guest to
+	 * choose with. Don't copy this line into a path that has one. */
 	need = (u64)args->width * args->height * 4;
 
 	obj = drm_gem_object_lookup(file, args->bo_handle);
@@ -606,6 +614,37 @@ static int igpu_submit_forwarded(struct igpu_device *idev, dma_addr_t staging_dm
  * bigger contiguous alloc. Still bounds a hostile allocation. */
 #define IGPU_FWD_MAX_PAYLOAD (4u << 20)
 
+/* Bytes the host writes back per pixel for a forwarded render target in wire tag `tag`
+ * (infinigpu_abi::wire::tex_format — guest/icd/infinigpu_forwarded.h has the authoritative list;
+ * this is the hand-kept kernel mirror, like the workload structs above). 0 means "reject": either a
+ * tag this kernel does not know, or one that can never be a colour target.
+ *
+ * The size check below used to assume 4. That was wrong in both directions. Too STRICT below 4 bpp:
+ * Firefox's WebRender renders its glyph atlas into a 2048x2048 R8 target, whose BO is correctly 4 MiB,
+ * and the check demanded 16 MiB — so a perfectly valid submit came back -EINVAL, the ICD turned that
+ * into VK_ERROR_DEVICE_LOST, and since a lost device stays lost the browser rendered black from then
+ * on. Too LAX above 4 bpp: an fp16 (8 B) or fp32 (16 B) target passed a check for a quarter of the
+ * bytes the host then DMA-wrote into the BO, which is the overflow the surrounding code believes it
+ * has already excluded. Both disappear once the check uses the format the host will actually use.
+ *
+ * Block-compressed tags (BC4/BC5, 21-24) are deliberately absent: they are legal TEXTURES but never
+ * legal colour targets — nothing rasterizes into compressed blocks — so they reject here rather than
+ * being given a plausible-looking byte count. */
+static u32 igpu_fwd_target_bpp(u32 tag)
+{
+	switch (tag) {
+	case 1:                       return 1;  /* R8_UNORM */
+	case 2: case 3: case 16:      return 2;  /* R8G8_UNORM, R16_SFLOAT, R16_UNORM */
+	case 0: case 4: case 6:                  /* RGBA8_UNORM, R16G16_SFLOAT, R32_SFLOAT */
+	case 9: case 10: case 11:                /* R8G8B8A8_SRGB, B10G11R11, A2B10G10R10 */
+	case 12: case 13: case 14:               /* E5B9G9R9, R8G8B8A8_SNORM, B8G8R8A8_UNORM */
+	case 15: case 17:             return 4;  /* B8G8R8A8_SRGB, R16G16_UNORM */
+	case 5: case 7: case 18:      return 8;  /* R16G16B16A16_SFLOAT, R32G32_SFLOAT, R16G16B16A16_UNORM */
+	case 8: case 19: case 20:     return 16; /* R32G32B32A32 SFLOAT/UINT/SINT */
+	default:                      return 0;  /* unknown or non-renderable — fail closed */
+	}
+}
+
 /* DRM_IOCTL_INFINIGPU_SUBMIT_FORWARDED: the thin Mesa ICD's submit entrypoint. The caller hands us a
  * pre-serialized forwarded-draw body (VulkanWorkload + ForwardedDrawTail + the app's SPIR-V); we wrap
  * it as a SUBMIT_CMD{VULKAN_VENUSLIKE}, patch the workload's geometry + scanout target to the named
@@ -621,7 +660,7 @@ static int igpu_ioctl_submit_forwarded(struct drm_device *dev, void *data, struc
 	struct igpu_vulkan_workload *wl;
 	dma_addr_t staging_dma;
 	void *staging;
-	u32 total_len;
+	u32 total_len, bpp;
 	u64 need;
 	int ret;
 
@@ -635,16 +674,13 @@ static int igpu_ioctl_submit_forwarded(struct drm_device *dev, void *data, struc
 	    args->payload_len > IGPU_FWD_MAX_PAYLOAD)
 		return -EINVAL;
 
-	need = (u64)args->width * args->height * 4;
-
 	obj = drm_gem_object_lookup(file, args->bo_handle);
 	if (!obj)
 		return -ENOENT;
-	if (obj->size < need) {
-		drm_gem_object_put(obj);
-		return -EINVAL;   /* result buffer too small for the requested geometry */
-	}
 	dma_obj = to_drm_gem_dma_obj(obj);
+	/* The target-size check needs the render-target FORMAT, which lives in the payload — so it can
+	 * only run once the payload is in kernel memory, below. Checking it here against the userspace
+	 * copy would validate bytes the guest is still free to change before we copy them. */
 
 	total_len = sizeof(struct igpu_submit_cmd) + args->payload_len;
 	staging = dma_alloc_coherent(idev->drm.dev, total_len, &staging_dma, GFP_KERNEL);
@@ -655,8 +691,8 @@ static int igpu_ioctl_submit_forwarded(struct drm_device *dev, void *data, struc
 
 	/* [submit_cmd header][forwarded body]. Copy the body from userspace first, then stamp the
 	 * header and the fields the host trusts for its DMA writeback (width/height/scanout_addr) — we
-	 * OVERWRITE whatever the ICD encoded so the host's write size can't exceed the buffer we sized-
-	 * checked above. A hostile/buggy userspace can't make the host DMA past the target BO. */
+	 * OVERWRITE whatever the ICD encoded so the host's write size can't exceed the buffer we
+	 * size-check below. A hostile/buggy userspace can't make the host DMA past the target BO. */
 	if (copy_from_user(staging + sizeof(struct igpu_submit_cmd),
 			   u64_to_user_ptr(args->payload_ptr), args->payload_len)) {
 		ret = -EFAULT;
@@ -672,6 +708,23 @@ static int igpu_ioctl_submit_forwarded(struct drm_device *dev, void *data, struc
 	wl = staging + sizeof(struct igpu_submit_cmd);
 	wl->width = args->width;
 	wl->height = args->height;
+
+	/* How many bytes the host will write back = width * height * bytes_per_pixel(color_format).
+	 * Read the format from the KERNEL copy, so the value validated here is byte-for-byte the value
+	 * the host will act on; the guest cannot change it after the fact. width/height were just
+	 * stamped from the ioctl args, so all three inputs to `need` are ones we control or have read
+	 * exactly once. An unknown or non-renderable tag has no defensible size, so it is refused. */
+	bpp = igpu_fwd_target_bpp(wl->color_format);
+	if (bpp == 0) {
+		ret = -EINVAL;
+		goto out;
+	}
+	need = (u64)args->width * args->height * bpp;
+	if (obj->size < need) {
+		ret = -EINVAL;   /* result buffer too small for the requested geometry */
+		goto out;
+	}
+
 	wl->scanout_addr = dma_obj->dma_addr;   /* host DMA-writes the render here (validated size) */
 
 	ret = igpu_submit_forwarded(idev, staging_dma, total_len);
