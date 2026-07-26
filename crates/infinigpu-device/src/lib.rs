@@ -1516,6 +1516,11 @@ pub struct InfinigpuBackend {
     /// beyond the `[..len]` the current segment just filled, so stale bytes from a bigger predecessor
     /// can never leak into a smaller frame.
     preload_buf: Vec<u8>,
+    /// The 2D present's full-frame guest-RAM read buffer. Same role and same reason as
+    /// [`Self::preload_buf`]: the full-damage present is the live path, so allocating it per frame
+    /// was an 8.3 MB calloc/free on the guest's critical path whose every byte the DMA read
+    /// immediately overwrites. Grown to its high-water length and never shrunk.
+    present_read_buf: Vec<u8>,
     /// Compute the streamer's "did this frame change?" answer while swizzling the damaged rows
     /// (see [`swizzle_row_tracking`]) instead of letting the streamer re-derive it by hashing the
     /// whole surface. Default **on**; `INFINIGPU_PRESENT_HINT=0` restores the hashing path for an
@@ -1674,6 +1679,7 @@ impl InfinigpuBackend {
             frames_elided: 0,
             cursor_updates: 0,
             preload_buf: Vec::new(),
+            present_read_buf: Vec::new(),
             present_hint: std::env::var("INFINIGPU_PRESENT_HINT")
                 .map(|v| v != "0" && !v.eq_ignore_ascii_case("false"))
                 .unwrap_or(true),
@@ -3252,8 +3258,21 @@ impl InfinigpuBackend {
 
         if need_full {
             let t_read = std::time::Instant::now();
-            let mut buf = vec![0u8; fb_bytes];
-            let ok = self.dma.read(sp.scanout_addr, &mut buf);
+            // Persistent, exactly as `preload_buf` — and for the same reason. This is the LIVE path
+            // (the guest KMD reports full-rect damage every frame), so a `vec![0u8; fb_bytes]` here
+            // was an 8.3 MB calloc-and-free per present on the vfio-user callback thread with the
+            // guest vCPU parked: the kernel zeroes pages the very next line overwrites in full, and
+            // the map/fault/unmap churn lands in the tail. Kept at its high-water length and only
+            // grown, so the steady state is a DMA read into warm, already-faulted pages.
+            //
+            // It was also being MISATTRIBUTED: the allocation sits inside the `t_read` window, so its
+            // cost was reported as `p_read` (guest-RAM DMA) rather than as allocation — which is why
+            // it survived a perf audit that was reading the profile.
+            let buf = &mut self.present_read_buf;
+            if buf.len() < fb_bytes {
+                buf.resize(fb_bytes, 0);
+            }
+            let ok = self.dma.read(sp.scanout_addr, &mut buf[..fb_bytes]);
             read_us = t_read.elapsed().as_micros() as u64;
             if !ok {
                 log::error!("present(dmg): framebuffer {:#x} not mapped", sp.scanout_addr);
