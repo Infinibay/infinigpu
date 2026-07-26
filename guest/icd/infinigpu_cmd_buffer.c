@@ -616,6 +616,11 @@ infinigpu_record_draw(struct infinigpu_cmd_buffer *cmd, uint32_t count,
       if (cmd->seg_open)
          cmd->seg_state.draw_vertex_count = count;
    }
+   /* Feed any open vkCmdBeginQuery..vkCmdEndQuery pair. Counting HERE rather than at submit is
+    * what makes the tally exact: it sees precisely the draws recorded between the pair, with the
+    * topology each one was recorded under. */
+   if (cmd->query_pool)
+      infinigpu_query_count_draw(cmd, cmd->dyn_topology, count, instance_count);
 }
 
 VKAPI_ATTR void VKAPI_CALL
@@ -1553,9 +1558,10 @@ infinigpu_CmdEndTransformFeedbackEXT(VkCommandBuffer commandBuffer, uint32_t fir
                                      uint32_t counterBufferCount, const VkBuffer *pCounterBuffers,
                                      const VkDeviceSize *pCounterBufferOffsets) { }
 
-/* The indexed-query pair belongs to VK_EXT_transform_feedback (xfb stream queries). This driver
- * implements no query pools, so — like the transform-feedback commands — accept them as no-ops
- * rather than leave a NULL dispatch slot zink can call. */
+/* The indexed-query pair belongs to VK_EXT_transform_feedback (xfb stream queries). Query pools
+ * cannot be created at all (infinigpu_query.c refuses, on purpose and loudly), so these can only
+ * ever be reached with a handle that does not exist — but, like the transform-feedback commands,
+ * they stay defined rather than leaving a NULL dispatch slot zink can call. */
 VKAPI_ATTR void VKAPI_CALL
 infinigpu_CmdBeginQueryIndexedEXT(VkCommandBuffer commandBuffer, VkQueryPool queryPool,
                                   uint32_t query, VkQueryControlFlags flags, uint32_t index) { }

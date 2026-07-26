@@ -432,6 +432,25 @@ struct infinigpu_pending_image_copy {
 /* One recorded draw (CmdDraw / CmdDrawIndexed) with the dynamic viewport + scissor in effect. Both are
  * PER-DRAW state (a clip rect changes between draws of one pass), so they are captured here rather than
  * in the segment snapshot — they must never split a segment. */
+/* ---- VkQueryPool ----
+ * Results are derived from the recorded command stream rather than measured on the host; see
+ * infinigpu_query.c for exactly which query types that is EXACT for and which are approximated.
+ * `words` is the number of uint64 counters one query occupies, which for pipeline statistics is
+ * the popcount of the requested statistic mask (Vulkan writes them in ascending bit order). */
+struct infinigpu_query_pool {
+   struct vk_object_base base;
+   VkQueryType type;
+   VkQueryPipelineStatisticFlags stats;
+   uint32_t words;
+   uint32_t count;
+   uint64_t *values;          /* count * words, allocated with the pool */
+   bool *available;           /* count entries: has this query been ended since its reset? */
+};
+
+struct infinigpu_cmd_buffer;
+void infinigpu_query_count_draw(struct infinigpu_cmd_buffer *cmd, VkPrimitiveTopology topo,
+                                uint32_t vertices, uint32_t instances);
+
 struct infinigpu_draw {
    uint32_t count;            /* vertexCount (non-indexed) or indexCount (indexed) */
    uint32_t instance_count;
@@ -618,6 +637,11 @@ struct infinigpu_cmd_buffer {
    VkCompareOp dyn_depth_compare;               /* vkCmdSetDepthCompareOp */
    VkPrimitiveTopology dyn_topology;            /* vkCmdSetPrimitiveTopology */
    float dyn_blend_constants[4];                /* vkCmdSetBlendConstants (ABI 0.21) */
+   /* Active query (vkCmdBeginQuery..vkCmdEndQuery). NULL when none is open. The primitive tally
+    * accumulates in infinigpu_record_draw, so it counts exactly the draws inside the pair. */
+   struct infinigpu_query_pool *query_pool;
+   uint32_t query_index;
+   uint64_t query_prims;
 
    struct infinigpu_draw draws[INFINIGPU_MAX_DRAWS];
    uint32_t push_const_len;                      /* highest push-constant byte written */
@@ -709,6 +733,8 @@ VK_DEFINE_NONDISP_HANDLE_CASTS(infinigpu_pipeline_cache, base, VkPipelineCache,
                                VK_OBJECT_TYPE_PIPELINE_CACHE)
 VK_DEFINE_NONDISP_HANDLE_CASTS(infinigpu_sampler, vk.base, VkSampler,
                                VK_OBJECT_TYPE_SAMPLER)
+VK_DEFINE_NONDISP_HANDLE_CASTS(infinigpu_query_pool, base, VkQueryPool,
+                               VK_OBJECT_TYPE_QUERY_POOL)
 VK_DEFINE_NONDISP_HANDLE_CASTS(infinigpu_descriptor_pool, base, VkDescriptorPool,
                                VK_OBJECT_TYPE_DESCRIPTOR_POOL)
 VK_DEFINE_NONDISP_HANDLE_CASTS(infinigpu_descriptor_set, base, VkDescriptorSet,

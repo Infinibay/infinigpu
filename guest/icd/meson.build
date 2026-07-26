@@ -62,6 +62,7 @@ libinfinigpu_files = files(
   'infinigpu_perf.c',
   'infinigpu_physical_device.c',
   'infinigpu_pipeline.c',
+  'infinigpu_query.c',
   'infinigpu_sync.c',
   'infinigpu_wsi.c',
 )

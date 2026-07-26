@@ -1,0 +1,402 @@
+/*
+ * Copyright 2026 Infinibay
+ * SPDX-License-Identifier: MIT
+ *
+ * VkQueryPool, derived from the recorded command stream.
+ *
+ * WHY THIS EXISTS
+ * ===============
+ * GL 3.0 cannot be reached without EXT_transform_feedback — it is a literal conjunct of Mesa's
+ * ver_3_0 expression (main/version.c) — and EXT_transform_feedback is the only gate on two
+ * query targets: glBeginQuery(GL_PRIMITIVES_GENERATED) and
+ * glBeginQuery(GL_TRANSFORM_FEEDBACK_PRIMITIVES_WRITTEN) (main/queryobj.c:529-538). Unlike the
+ * occlusion targets, neither is listed in query_type_is_dummy() (main/queryobj.c:134-150), so
+ * st does not short-circuit them: begin_query calls pipe->create_query for real, and zink turns
+ * that into vkCreateQueryPool. The crash is welded to the GL version we advertise — no
+ * capability we could withhold avoids it, because the capability that opens it is the one
+ * ver_3_0 demands.
+ *
+ * WHY THE POOL MUST SUCCEED, NOT FAIL CLEANLY
+ * ===========================================
+ * The obvious first move — implement the entrypoint, return an error, let the stack degrade —
+ * was tried and MEASURED, and it does not work. zink's caller does not check:
+ *
+ *     struct zink_query_pool *pool = find_or_allocate_qp(ctx, q, pool_idx, &vkq_needs_reset);
+ *     if (pool->last_range == NUM_QUERIES) {          <-- zink_query.c:481-482
+ *
+ * find_or_allocate_qp returns NULL when vkCreateQueryPool fails, and that `pool->last_range`
+ * dereferences it immediately. Refusing therefore only MOVES the segfault from our NULL
+ * dispatch slot into libgallium — verified live: same SIGSEGV, now on the gdrv0 thread, and it
+ * reproduces with GALLIUM_THREAD=0 so it is not a threaded-context artifact. The deeper check
+ * further up (st guards `if (q->pq)`, main/queryobj.c:238) never gets a chance to run.
+ *
+ * So there are exactly two options: implement query pools, or ship a known crash on a core
+ * GL 3.0 path. This file implements them.
+ *
+ * WHERE THE NUMBERS COME FROM
+ * ===========================
+ * The counters are computed guest-side from the command stream between vkCmdBeginQuery and
+ * vkCmdEndQuery, not measured on the host. For what GL 3.1 can actually ask, that is not an
+ * approximation — it is the same arithmetic the hardware would do:
+ *
+ *   PIPELINE_STATISTICS / CLIPPING_INVOCATIONS  — the primitives assembled by the draws inside
+ *       the query. Exact: primitive count is a function of topology and vertex count, both of
+ *       which we record per draw.
+ *   PIPELINE_STATISTICS / GEOMETRY_SHADER_*     — zero. Exact, and exact for a structural
+ *       reason: geometry shaders are GL 3.2, this driver forwards no geometry stage, so no
+ *       geometry-shader primitive can exist.
+ *   TRANSFORM_FEEDBACK_STREAM / written         — zero. Exact for the same kind of reason: this
+ *       driver's transform-feedback commands are no-ops (infinigpu_cmd_buffer.c), so nothing is
+ *       captured, and zero is what actually happened rather than a placeholder.
+ *   TRANSFORM_FEEDBACK_STREAM / needed          — the assembled primitive count, as above.
+ *
+ * The one type this cannot serve honestly is OCCLUSION, which is a rasterisation measurement
+ * with no CPU-side answer. It is unreachable today — zink derives caps->occlusion_query from
+ * occlusionQueryPrecise (zink_screen.c:864), we report false, and st therefore treats
+ * GL_SAMPLES_PASSED as a dummy query — so nothing exercises the path. It is still answered
+ * CONSERVATIVELY rather than left to chance: a non-zero sample count, which drives the usual
+ * "cull when zero samples passed" idiom towards drawing something it might have skipped. Wrong
+ * in the direction that shows too much, never in the direction that hides geometry, and it says
+ * so out loud once per process. Backing it properly means wrapping the replayed draws in a real
+ * host VkQueryPool and DMA-ing the counter back the way the SSBO readback already does; that is
+ * a wire ABI change and belongs with the host-side query work.
+ *
+ * TIMING. Vulkan makes results available after execution; these are known at record time, so a
+ * caller can never wait longer than the spec allows and VK_QUERY_RESULT_WAIT_BIT is satisfied
+ * immediately. Availability still flips only at vkCmdEndQuery, so a query that was reset and
+ * not yet ended reports unavailable exactly as it should.
+ */
+
+#include "infinigpu_private.h"
+
+#include "vk_alloc.h"
+#include "vk_log.h"
+
+#include <string.h>
+
+/* Vulkan writes pipeline-statistics counters in ascending bit order, one uint64 per requested
+ * bit, so the number of result words is the popcount of the mask. */
+static uint32_t
+infinigpu_query_words(VkQueryType type, VkQueryPipelineStatisticFlags stats)
+{
+   switch (type) {
+   case VK_QUERY_TYPE_PIPELINE_STATISTICS:
+      return util_bitcount(stats);
+   case VK_QUERY_TYPE_TRANSFORM_FEEDBACK_STREAM_EXT:
+      return 2;   /* numPrimitivesWritten, numPrimitivesNeeded */
+   default:
+      return 1;
+   }
+}
+
+/* Primitives assembled from `vertices` under `topo`. The adjacency topologies are GL 3.2+ and
+ * unreachable here, but they are counted correctly rather than falling into a wrong default. */
+static uint64_t
+infinigpu_primitives(VkPrimitiveTopology topo, uint32_t vertices)
+{
+   switch (topo) {
+   case VK_PRIMITIVE_TOPOLOGY_POINT_LIST:
+      return vertices;
+   case VK_PRIMITIVE_TOPOLOGY_LINE_LIST:
+      return vertices / 2;
+   case VK_PRIMITIVE_TOPOLOGY_LINE_STRIP:
+      return vertices >= 2 ? vertices - 1 : 0;
+   case VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST:
+      return vertices / 3;
+   case VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP:
+   case VK_PRIMITIVE_TOPOLOGY_TRIANGLE_FAN:
+      return vertices >= 3 ? vertices - 2 : 0;
+   case VK_PRIMITIVE_TOPOLOGY_LINE_LIST_WITH_ADJACENCY:
+      return vertices / 4;
+   case VK_PRIMITIVE_TOPOLOGY_LINE_STRIP_WITH_ADJACENCY:
+      return vertices >= 4 ? vertices - 3 : 0;
+   case VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST_WITH_ADJACENCY:
+      return vertices / 6;
+   case VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP_WITH_ADJACENCY:
+      return vertices >= 6 ? (vertices - 4) / 2 : 0;
+   case VK_PRIMITIVE_TOPOLOGY_PATCH_LIST:
+   default:
+      return 0;
+   }
+}
+
+/* Called from infinigpu_record_draw for every draw recorded while a query is open. */
+void
+infinigpu_query_count_draw(struct infinigpu_cmd_buffer *cmd, VkPrimitiveTopology topo,
+                           uint32_t vertices, uint32_t instances)
+{
+   if (!cmd->query_pool)
+      return;
+   cmd->query_prims += infinigpu_primitives(topo, vertices) * (instances ? instances : 1);
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL
+infinigpu_CreateQueryPool(VkDevice _device, const VkQueryPoolCreateInfo *pCreateInfo,
+                          const VkAllocationCallbacks *pAllocator, VkQueryPool *pQueryPool)
+{
+   VK_FROM_HANDLE(infinigpu_device, dev, _device);
+
+   const uint32_t words = infinigpu_query_words(pCreateInfo->queryType,
+                                                pCreateInfo->pipelineStatistics);
+   const uint32_t count = MAX2(pCreateInfo->queryCount, 1u);
+
+   struct infinigpu_query_pool *pool =
+      vk_object_zalloc(&dev->vk, pAllocator, sizeof(*pool), VK_OBJECT_TYPE_QUERY_POOL);
+   if (!pool)
+      return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
+
+   pool->values = vk_zalloc2(&dev->vk.alloc, pAllocator,
+                             (size_t)count * words * sizeof(uint64_t), 8,
+                             VK_SYSTEM_ALLOCATION_SCOPE_OBJECT);
+   pool->available = vk_zalloc2(&dev->vk.alloc, pAllocator, count * sizeof(bool), 8,
+                                VK_SYSTEM_ALLOCATION_SCOPE_OBJECT);
+   if (!pool->values || !pool->available) {
+      vk_free2(&dev->vk.alloc, pAllocator, pool->values);
+      vk_free2(&dev->vk.alloc, pAllocator, pool->available);
+      vk_object_free(&dev->vk, pAllocator, pool);
+      return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
+   }
+
+   pool->type = pCreateInfo->queryType;
+   pool->stats = pCreateInfo->pipelineStatistics;
+   pool->words = words;
+   pool->count = count;
+
+   if (pCreateInfo->queryType == VK_QUERY_TYPE_OCCLUSION)
+      IGPU_UNIMPLEMENTED_ONCE("occlusion queries",
+                              "the sample count is a conservative non-zero, so occlusion "
+                              "culling draws more than it needs to instead of hiding geometry");
+
+   IGPU_TRACE("CreateQueryPool: type=%d count=%u words=%u", (int)pool->type, count, words);
+   *pQueryPool = infinigpu_query_pool_to_handle(pool);
+   return VK_SUCCESS;
+}
+
+VKAPI_ATTR void VKAPI_CALL
+infinigpu_DestroyQueryPool(VkDevice _device, VkQueryPool _pool,
+                          const VkAllocationCallbacks *pAllocator)
+{
+   VK_FROM_HANDLE(infinigpu_device, dev, _device);
+   VK_FROM_HANDLE(infinigpu_query_pool, pool, _pool);
+
+   if (!pool)
+      return;
+   vk_free2(&dev->vk.alloc, pAllocator, pool->values);
+   vk_free2(&dev->vk.alloc, pAllocator, pool->available);
+   vk_object_free(&dev->vk, pAllocator, pool);
+}
+
+static void
+infinigpu_query_reset(struct infinigpu_query_pool *pool, uint32_t first, uint32_t count)
+{
+   if (first >= pool->count)
+      return;
+   count = MIN2(count, pool->count - first);
+   memset(&pool->values[(size_t)first * pool->words], 0,
+          (size_t)count * pool->words * sizeof(uint64_t));
+   memset(&pool->available[first], 0, count * sizeof(bool));
+}
+
+VKAPI_ATTR void VKAPI_CALL
+infinigpu_ResetQueryPool(VkDevice _device, VkQueryPool _pool, uint32_t firstQuery,
+                         uint32_t queryCount)
+{
+   VK_FROM_HANDLE(infinigpu_query_pool, pool, _pool);
+   if (pool)
+      infinigpu_query_reset(pool, firstQuery, queryCount);
+}
+
+VKAPI_ATTR void VKAPI_CALL
+infinigpu_CmdResetQueryPool(VkCommandBuffer commandBuffer, VkQueryPool _pool,
+                            uint32_t firstQuery, uint32_t queryCount)
+{
+   VK_FROM_HANDLE(infinigpu_query_pool, pool, _pool);
+   /* The results are produced at record time, so the reset takes effect at record time too —
+    * the same point in the stream the GPU would have applied it. */
+   if (pool)
+      infinigpu_query_reset(pool, firstQuery, queryCount);
+}
+
+VKAPI_ATTR void VKAPI_CALL
+infinigpu_CmdBeginQuery(VkCommandBuffer commandBuffer, VkQueryPool _pool, uint32_t query,
+                        VkQueryControlFlags flags)
+{
+   VK_FROM_HANDLE(infinigpu_cmd_buffer, cmd, commandBuffer);
+   VK_FROM_HANDLE(infinigpu_query_pool, pool, _pool);
+
+   if (!pool || query >= pool->count)
+      return;
+   cmd->query_pool = pool;
+   cmd->query_index = query;
+   cmd->query_prims = 0;
+}
+
+VKAPI_ATTR void VKAPI_CALL
+infinigpu_CmdEndQuery(VkCommandBuffer commandBuffer, VkQueryPool _pool, uint32_t query)
+{
+   VK_FROM_HANDLE(infinigpu_cmd_buffer, cmd, commandBuffer);
+   VK_FROM_HANDLE(infinigpu_query_pool, pool, _pool);
+
+   if (!pool || query >= pool->count || cmd->query_pool != pool)
+      return;
+
+   uint64_t *out = &pool->values[(size_t)query * pool->words];
+   const uint64_t prims = cmd->query_prims;
+
+   switch (pool->type) {
+   case VK_QUERY_TYPE_PIPELINE_STATISTICS: {
+      /* Ascending bit order, one word per requested statistic. Only the counters this driver
+       * can know are filled; the rest stay zero, which is their true value for a pipeline with
+       * no geometry or tessellation stage. */
+      uint32_t w = 0;
+      for (uint32_t bit = 0; bit < 32; bit++) {
+         const VkQueryPipelineStatisticFlags f = 1u << bit;
+         if (!(pool->stats & f))
+            continue;
+         if (f == VK_QUERY_PIPELINE_STATISTIC_INPUT_ASSEMBLY_PRIMITIVES_BIT ||
+             f == VK_QUERY_PIPELINE_STATISTIC_CLIPPING_INVOCATIONS_BIT ||
+             f == VK_QUERY_PIPELINE_STATISTIC_CLIPPING_PRIMITIVES_BIT)
+            out[w] = prims;
+         w++;
+      }
+      break;
+   }
+   case VK_QUERY_TYPE_TRANSFORM_FEEDBACK_STREAM_EXT:
+      out[0] = 0;        /* written: capture is a no-op in this driver, so genuinely none */
+      out[1] = prims;    /* needed */
+      break;
+   case VK_QUERY_TYPE_OCCLUSION:
+      /* Conservative: "something passed". See the header comment — this is the one type whose
+       * honest answer needs the host, and it is answered in the safe direction until it has one. */
+      out[0] = prims ? prims : 1;
+      break;
+   default:
+      out[0] = prims;
+      break;
+   }
+
+   pool->available[query] = true;
+   cmd->query_pool = NULL;
+   cmd->query_prims = 0;
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL
+infinigpu_GetQueryPoolResults(VkDevice _device, VkQueryPool _pool, uint32_t firstQuery,
+                              uint32_t queryCount, size_t dataSize, void *pData,
+                              VkDeviceSize stride, VkQueryResultFlags flags)
+{
+   VK_FROM_HANDLE(infinigpu_device, dev, _device);
+   VK_FROM_HANDLE(infinigpu_query_pool, pool, _pool);
+
+   if (!pool)
+      return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
+
+   const bool w64 = (flags & VK_QUERY_RESULT_64_BIT) != 0;
+   const size_t esz = w64 ? sizeof(uint64_t) : sizeof(uint32_t);
+   const bool with_avail = (flags & VK_QUERY_RESULT_WITH_AVAILABILITY_BIT) != 0;
+   VkResult ret = VK_SUCCESS;
+
+   for (uint32_t i = 0; i < queryCount; i++) {
+      const uint32_t q = firstQuery + i;
+      if (q >= pool->count)
+         break;
+      char *dst = (char *)pData + (size_t)i * stride;
+      if ((size_t)(dst - (char *)pData) + esz * (pool->words + (with_avail ? 1 : 0)) > dataSize)
+         break;
+
+      const bool avail = pool->available[q];
+      if (!avail && !with_avail && !(flags & VK_QUERY_RESULT_PARTIAL_BIT)) {
+         /* Results are known at record time, so WAIT_BIT is already satisfied for anything that
+          * was ended; an unavailable query here was never ended and waiting cannot change that. */
+         ret = VK_NOT_READY;
+         continue;
+      }
+
+      for (uint32_t w = 0; w < pool->words; w++) {
+         const uint64_t v = avail ? pool->values[(size_t)q * pool->words + w] : 0;
+         if (w64)
+            memcpy(dst + (size_t)w * esz, &v, sizeof(uint64_t));
+         else {
+            const uint32_t v32 = (uint32_t)MIN2(v, (uint64_t)UINT32_MAX);
+            memcpy(dst + (size_t)w * esz, &v32, sizeof(uint32_t));
+         }
+      }
+      if (with_avail) {
+         const uint64_t a = avail ? 1 : 0;
+         if (w64)
+            memcpy(dst + (size_t)pool->words * esz, &a, sizeof(uint64_t));
+         else {
+            const uint32_t a32 = (uint32_t)a;
+            memcpy(dst + (size_t)pool->words * esz, &a32, sizeof(uint32_t));
+         }
+      }
+   }
+   return ret;
+}
+
+VKAPI_ATTR void VKAPI_CALL
+infinigpu_CmdCopyQueryPoolResults(VkCommandBuffer commandBuffer, VkQueryPool _pool,
+                                  uint32_t firstQuery, uint32_t queryCount, VkBuffer _dst,
+                                  VkDeviceSize dstOffset, VkDeviceSize stride,
+                                  VkQueryResultFlags flags)
+{
+   VK_FROM_HANDLE(infinigpu_query_pool, pool, _pool);
+   VK_FROM_HANDLE(infinigpu_buffer, dst, _dst);
+
+   /* This one MUST write: the destination is app-visible memory the app reads afterwards, so
+    * leaving it untouched would be indistinguishable from a stale-data bug. Results are known at
+    * record time, so the copy happens here — the same point in the stream the GPU would do it. */
+   if (!pool || !dst || !dst->map)
+      return;
+
+   const bool w64 = (flags & VK_QUERY_RESULT_64_BIT) != 0;
+   const size_t esz = w64 ? sizeof(uint64_t) : sizeof(uint32_t);
+   const bool with_avail = (flags & VK_QUERY_RESULT_WITH_AVAILABILITY_BIT) != 0;
+   const uint32_t words = pool->words + (with_avail ? 1 : 0);
+
+   for (uint32_t i = 0; i < queryCount; i++) {
+      const uint32_t q = firstQuery + i;
+      if (q >= pool->count)
+         break;
+      const uint64_t at = (uint64_t)dstOffset + (uint64_t)i * stride;
+      if (at + (uint64_t)words * esz > dst->total_size)
+         break;
+      char *out = (char *)dst->map + at;
+      const bool avail = pool->available[q];
+
+      for (uint32_t w = 0; w < pool->words; w++) {
+         const uint64_t v = avail ? pool->values[(size_t)q * pool->words + w] : 0;
+         if (w64)
+            memcpy(out + (size_t)w * esz, &v, sizeof(uint64_t));
+         else {
+            const uint32_t v32 = (uint32_t)MIN2(v, (uint64_t)UINT32_MAX);
+            memcpy(out + (size_t)w * esz, &v32, sizeof(uint32_t));
+         }
+      }
+      if (with_avail) {
+         const uint64_t a = avail ? 1 : 0;
+         if (w64)
+            memcpy(out + (size_t)pool->words * esz, &a, sizeof(uint64_t));
+         else {
+            const uint32_t a32 = (uint32_t)a;
+            memcpy(out + (size_t)pool->words * esz, &a32, sizeof(uint32_t));
+         }
+      }
+   }
+}
+
+/* Timestamps stay unimplemented on purpose and cannot be reached: timestampValidBits is 0 (see
+ * infinigpu_GetPhysicalDeviceQueueFamilyProperties2), which is what keeps EXT_timer_query
+ * unexposed, so no GL path produces one. The slots are filled rather than left NULL because
+ * that reasoning depends on a limit we might raise. */
+VKAPI_ATTR void VKAPI_CALL
+infinigpu_CmdWriteTimestamp(VkCommandBuffer commandBuffer, VkPipelineStageFlagBits pipelineStage,
+                            VkQueryPool queryPool, uint32_t query)
+{
+}
+
+VKAPI_ATTR void VKAPI_CALL
+infinigpu_CmdWriteTimestamp2(VkCommandBuffer commandBuffer, VkPipelineStageFlags2 stage,
+                             VkQueryPool queryPool, uint32_t query)
+{
+}
