@@ -196,14 +196,47 @@ __GLX_VENDOR_LIBRARY_NAME=mesa
 VK_ICD_FILENAMES=$ICDDIR/infinigpu_icd.x86_64.json
 VK_DRIVER_FILES=$ICDDIR/infinigpu_icd.x86_64.json
 ENVCONF
+
+  # 5c. PIN THE COMPOSITOR'S Cogl BACKEND TO GLES2. This is LOAD-BEARING, not a preference — without
+  #     it the GNOME desktop composites BLACK the moment desktop GL reaches 3.1.
+  #
+  #     Cogl does not ask which backend is best; it walks an ORDERED list and takes the first that
+  #     initializes (mutter-50.1 cogl/cogl/cogl-renderer.c:57-65,
+  #     `_cogl_drivers[] = { GL3, GLES2, NOP }`, walked by foreach_driver_description), and
+  #     cogl-driver-gl3.c check_gl_version() requires desktop GL >= 3.1. So the GL VERSION WE ADVERTISE
+  #     SILENTLY CHOOSES MUTTER'S RENDERER:
+  #       * desktop GL 2.1 -> the gl3 probe fails -> Cogl falls back to GLES2 (our good path)
+  #       * desktop GL 3.1 -> the gl3 probe passes -> gnome-shell migrates onto the gl3 driver
+  #     Our gl3 path is not compositor-ready (Cogl conformance 39/92 vs 43/92 on the llvmpipe control),
+  #     and the observable result of that migration was a black desktop: whole-frame mean 16.8 with
+  #     199 distinct colours — dark chrome and empty dock outlines, no wallpaper, no icons, no window
+  #     content. Proven by bisect with the ICD held constant at 4x and only this variable moved:
+  #     COGL_DRIVER=gles2 -> correct (mean 71.8 / 17161 colours); COGL_DRIVER=gl3 -> black (16.8 / 199).
+  #
+  #     Pinning costs nothing. mutter was ALREADY on gles2 while desktop GL was 2.1, so this preserves
+  #     the compositor's status quo exactly while leaving GL 3.1 + GL_MAX_SAMPLES=4 available to
+  #     ordinary applications — COGL_DRIVER is read only by Cogl/Clutter, never by Firefox, GTK4, games
+  #     or anything else that wanted the higher GL version in the first place.
+  #
+  #     REMOVE THIS ONLY when the gl3 Cogl path reaches parity with the control, and re-measure the
+  #     desktop by LOOKING at a captured frame when you do — the failure is a rendering result, not a
+  #     crash, so every log stays clean and every submit-level statistic looks healthy while it happens.
+  cat > "$ENVD/95-infinigpu-cogl-driver.conf" <<COGLCONF
+# infinigpu: keep mutter/gnome-shell on Cogl's GLES2 backend. Cogl auto-selects gl3 whenever desktop
+# GL >= 3.1, and our gl3 path is not compositor-ready — that migration renders the desktop BLACK.
+# See install.sh section 5c. Does not affect non-Cogl apps, which keep full GL 3.1.
+COGL_DRIVER=gles2
+COGLCONF
   cat > /etc/profile.d/90-infinigpu-zink.sh <<PROFCONF
 # infinigpu: route OpenGL through zink→infinigpu (the A5000) for login-shell GL apps.
 export MESA_LOADER_DRIVER_OVERRIDE=zink GALLIUM_DRIVER=zink __GLX_VENDOR_LIBRARY_NAME=mesa
 export VK_ICD_FILENAMES=$ICDDIR/infinigpu_icd.x86_64.json
 export VK_DRIVER_FILES=$ICDDIR/infinigpu_icd.x86_64.json
 PROFCONF
-  chmod 0644 "$ENVD/90-infinigpu-zink.conf" /etc/profile.d/90-infinigpu-zink.sh
+  chmod 0644 "$ENVD/90-infinigpu-zink.conf" /etc/profile.d/90-infinigpu-zink.sh \
+        "$ENVD/95-infinigpu-cogl-driver.conf"
   log "[OK] OpenGL default → zink→infinigpu (A5000); llvmpipe is no longer the default GL path"
+  log "[OK] Cogl backend pinned to gles2 (mutter must not auto-migrate to gl3 at GL >= 3.1)"
 
   # Ship + best-effort build the end-to-end validation app (run it after the GPU attaches).
   if [ -f "$SRC_DIR/infinigpu_tri_test.c" ]; then
