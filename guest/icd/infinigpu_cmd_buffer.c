@@ -637,6 +637,119 @@ infinigpu_CmdDrawIndexed(VkCommandBuffer commandBuffer, uint32_t indexCount,
    infinigpu_record_draw(cmd, indexCount, instanceCount, firstIndex, firstInstance, vertexOffset, true);
 }
 
+/* ---------------------------------------------------------------- dispatch (compute)
+ *
+ * No compute pipeline can be created (infinigpu_CreateComputePipelines refuses), and a dispatch
+ * is only legal with one bound, so none of these can legally execute. They are defined anyway
+ * because CmdDispatchBase is the target of a SECOND-ORDER null jump, which is the failure mode a
+ * dispatch-slot audit misses: vkCmdDispatch has no infinigpu_ implementation, so the runtime
+ * backfills it with vk_common_CmdDispatch — and that function's whole body is
+ * `disp->CmdDispatchBase(commandBuffer, 0, 0, 0, x, y, z)` (vk_command_buffer.c:188). The slot
+ * looks covered by the common runtime and is in fact a jump to address 0 one hop later.
+ *
+ * Recording nothing is the correct body: with no compute on the wire there is no work to
+ * forward, and a dispatch that reached here would have been rejected upstream. */
+VKAPI_ATTR void VKAPI_CALL
+infinigpu_CmdDispatchBase(VkCommandBuffer commandBuffer, uint32_t baseGroupX, uint32_t baseGroupY,
+                          uint32_t baseGroupZ, uint32_t groupCountX, uint32_t groupCountY,
+                          uint32_t groupCountZ)
+{
+}
+
+VKAPI_ATTR void VKAPI_CALL
+infinigpu_CmdDispatchIndirect(VkCommandBuffer commandBuffer, VkBuffer buffer, VkDeviceSize offset)
+{
+}
+
+/* ---------------------------------------------------------------- indirect draws
+ *
+ * These had to be implemented rather than left NULL, and they are the sharpest instance of
+ * the problem: zink sets caps->draw_indirect = true unconditionally (zink_screen.c:778 — a
+ * hardcoded `true`, not derived from anything we report), so st exposes ARB_draw_indirect on
+ * this driver at every GL version, and glDrawArraysIndirect / glDrawElementsIndirect reach
+ * VKCTX(CmdDrawIndirect) / VKCTX(CmdDrawIndexedIndirect) (zink_draw.cpp:907,942) with no
+ * capability check at the call site. Both return void. There is no VkResult for zink to
+ * inspect and no way to decline, so an empty dispatch slot here is not a degraded feature —
+ * it is an unconditional jump to address 0 with no diagnostic anywhere.
+ *
+ * WHY READING THE BUFFER ON THE CPU IS CORRECT, not a shortcut. The parameters are read here,
+ * at RECORD time, which snapshots them at the point in the command stream where the draw
+ * sits. That is precisely the value a barrier-ordered GPU read would observe at execution
+ * time: an app that rewrites the indirect buffer between two draws gets the old parameters
+ * for the first and the new ones for the second, exactly as Vulkan specifies. (A submit-time
+ * read would be the wrong one — it would give both draws the LAST value written.)
+ *
+ * The one case this cannot serve is a producer that writes the indirect buffer from the GPU
+ * inside the same command buffer, because then no correct value exists on the CPU yet. At GL
+ * 3.1 there is no such producer: the buffer can only be filled by glBufferData /
+ * glBufferSubData / a mapping — all CPU — since compute shaders are GL 4.3 and this driver's
+ * transform feedback is a no-op. When either of those becomes real, the read must move to the
+ * host and be fed from the replayed buffer rather than from guest memory.
+ *
+ * maxDrawIndirectCount is 1 and multiDrawIndirect is not advertised, so drawCount is 0 or 1 by
+ * spec and st splits multi-draws for us. The loop below still honours drawCount/stride: it
+ * costs four lines and turns a spec violation into correct output instead of lost geometry. */
+static void
+infinigpu_record_indirect(struct infinigpu_cmd_buffer *cmd, VkBuffer _buffer,
+                          VkDeviceSize offset, uint32_t drawCount, uint32_t stride,
+                          bool indexed)
+{
+   VK_FROM_HANDLE(infinigpu_buffer, buf, _buffer);
+
+   /* Unmapped or unbound memory: fail the command buffer rather than record a draw built from
+    * whatever happened to be at address zero. The submit then fails closed. */
+   if (!buf || !buf->map) {
+      IGPU_TRACE("CmdDraw%sIndirect: indirect buffer has no host mapping — failing the submit",
+                 indexed ? "Indexed" : "");
+      vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
+      return;
+   }
+
+   const size_t elem = indexed ? sizeof(VkDrawIndexedIndirectCommand)
+                               : sizeof(VkDrawIndirectCommand);
+   /* A zero stride is legal when drawCount is 1; the spec only constrains it beyond that. */
+   const size_t step = (drawCount > 1) ? stride : elem;
+
+   for (uint32_t i = 0; i < drawCount; i++) {
+      const uint64_t at = (uint64_t)offset + (uint64_t)i * step;
+      if (at + elem > buf->total_size) {
+         IGPU_TRACE("CmdDraw%sIndirect: draw %u at +%llu overruns the %llu-byte buffer — dropped",
+                    indexed ? "Indexed" : "", i, (unsigned long long)at,
+                    (unsigned long long)buf->total_size);
+         vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
+         return;
+      }
+      const void *src = (const char *)buf->map + at;
+      if (indexed) {
+         VkDrawIndexedIndirectCommand c;
+         memcpy(&c, src, sizeof(c));   /* the buffer carries no alignment guarantee */
+         infinigpu_record_draw(cmd, c.indexCount, c.instanceCount, c.firstIndex,
+                               c.firstInstance, c.vertexOffset, true);
+      } else {
+         VkDrawIndirectCommand c;
+         memcpy(&c, src, sizeof(c));
+         infinigpu_record_draw(cmd, c.vertexCount, c.instanceCount, c.firstVertex,
+                               c.firstInstance, 0, false);
+      }
+   }
+}
+
+VKAPI_ATTR void VKAPI_CALL
+infinigpu_CmdDrawIndirect(VkCommandBuffer commandBuffer, VkBuffer buffer, VkDeviceSize offset,
+                          uint32_t drawCount, uint32_t stride)
+{
+   VK_FROM_HANDLE(infinigpu_cmd_buffer, cmd, commandBuffer);
+   infinigpu_record_indirect(cmd, buffer, offset, drawCount, stride, false);
+}
+
+VKAPI_ATTR void VKAPI_CALL
+infinigpu_CmdDrawIndexedIndirect(VkCommandBuffer commandBuffer, VkBuffer buffer,
+                                 VkDeviceSize offset, uint32_t drawCount, uint32_t stride)
+{
+   VK_FROM_HANDLE(infinigpu_cmd_buffer, cmd, commandBuffer);
+   infinigpu_record_indirect(cmd, buffer, offset, drawCount, stride, true);
+}
+
 VKAPI_ATTR void VKAPI_CALL
 infinigpu_CmdBindVertexBuffers2(VkCommandBuffer commandBuffer, uint32_t firstBinding,
                                 uint32_t bindingCount, const VkBuffer *pBuffers,
