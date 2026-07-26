@@ -26,6 +26,19 @@
       fprintf(stderr, "[infinigpu] " __VA_ARGS__); fputc('\n', stderr); \
    } } while (0)
 
+/* A STAGED GAP: an entrypoint that exists — so its dispatch slot is never NULL and calling
+ * it can never be a jump to address 0 — but has no backing yet, and therefore refuses
+ * instead of inventing a result. Reports once per process, and unconditionally rather than
+ * behind INFINIGPU_DEBUG: the app is about to silently lose a feature, and the one person
+ * who can act on that is whoever is looking at the screen when it happens. `what` names the
+ * feature, `consequence` says what the app will observe — not what we failed to build. */
+#define IGPU_UNIMPLEMENTED_ONCE(what, consequence) do { \
+   static bool _igpu_reported = false; \
+   if (!_igpu_reported) { \
+      _igpu_reported = true; \
+      fprintf(stderr, "[infinigpu] %s: not implemented yet — %s\n", (what), (consequence)); \
+   } } while (0)
+
 #include "c11/threads.h"
 #include "util/list.h"
 

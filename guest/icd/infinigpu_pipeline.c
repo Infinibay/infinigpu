@@ -368,6 +368,39 @@ infinigpu_CreateGraphicsPipelines(VkDevice _device, VkPipelineCache pipelineCach
    return result;
 }
 
+/* Compute pipelines. The wire forwards a graphics pipeline's shaders and draw state; it carries
+ * nothing for a dispatch, so there is no compute path to route this to. Refusing here is what
+ * makes the rest of the compute surface unreachable: vkCmdDispatch* is only legal with a compute
+ * pipeline bound, so if none can ever be created, none of the dispatch commands can legally run.
+ *
+ * That is the same containment used for query pools, and it is load-bearing rather than tidy:
+ * zink calls VKSCR(CreateComputePipelines) (zink_pipeline.c:498) and checks the result, so this
+ * refusal is handled — but the CALL itself is the crash when the slot is NULL, which is why the
+ * entrypoint has to exist even though the feature does not.
+ *
+ * GL cannot reach it today for an independent reason (ARB_compute_shader additionally needs
+ * ARB_shader_image_load_store and ARB_shader_atomic_counters, st_extensions.c:1706-1709, neither
+ * of which this driver exposes), but that is a gate we do not own and could lift by accident the
+ * next time the shader-resource surface grows. */
+VKAPI_ATTR VkResult VKAPI_CALL
+infinigpu_CreateComputePipelines(VkDevice _device, VkPipelineCache pipelineCache,
+                                 uint32_t createInfoCount,
+                                 const VkComputePipelineCreateInfo *pCreateInfos,
+                                 const VkAllocationCallbacks *pAllocator,
+                                 VkPipeline *pPipelines)
+{
+   VK_FROM_HANDLE(infinigpu_device, dev, _device);
+
+   IGPU_TRACE("CreateComputePipelines: count=%u — refusing (no compute path on the wire)",
+              createInfoCount);
+   IGPU_UNIMPLEMENTED_ONCE("compute pipelines",
+                           "compute shaders are unavailable; graphics is unaffected");
+
+   for (uint32_t i = 0; i < createInfoCount; i++)
+      pPipelines[i] = VK_NULL_HANDLE;
+   return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
+}
+
 VKAPI_ATTR void VKAPI_CALL
 infinigpu_DestroyPipeline(VkDevice _device, VkPipeline _pipeline,
                           const VkAllocationCallbacks *pAllocator)

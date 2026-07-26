@@ -324,6 +324,62 @@ infinigpu_DestroyBuffer(VkDevice _device, VkBuffer _buffer,
    vk_buffer_destroy(&device->vk, pAllocator, &buffer->vk);
 }
 
+/* ------------------------------------------------------------ VkBufferView (texel buffers)
+ *
+ * The second dispatch slot that GL 3.1 reaches and this driver had left NULL. zink sets
+ * caps->texture_buffer_objects = true unconditionally — a hardcoded `true`, not derived from
+ * anything we report (zink_screen.c:976) — so st exposes ARB_texture_buffer_object no matter
+ * what our features say. glTexBuffer then walks
+ * st_get_buffer_sampler_view_from_stobj -> zink_create_sampler_view (zink_context.c:1316)
+ * -> get_buffer_view -> VKSCR(CreateBufferView) (zink_context.c:1022), and with no
+ * entrypoint that last call is a jump to address 0. Texture buffer objects are core GL 3.1,
+ * so this is on the direct path of the version we are advertising, and no capability we
+ * could withhold closes it.
+ *
+ * WHY THIS REFUSES RATHER THAN SUCCEEDS. A VkBufferView is cheap to represent — it is just
+ * (buffer, format, offset, range) — and creating one here would compile and "work". It would
+ * also be a lie: infinigpu_UpdateDescriptorSets has no case for
+ * VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER or _STORAGE_TEXEL_BUFFER, so the write lands in its
+ * `default: break` (infinigpu_descriptor.c:464) and the view is bound to nothing. The shader's
+ * texelFetch would then sample whatever occupied that slot last — a wrong pixel, produced
+ * silently, with no error raised anywhere in the stack. Handing back an object we will not
+ * honour is the exact failure mode this driver keeps paying for; refusing is the honest answer
+ * until the descriptor path can carry a texel buffer.
+ *
+ * The refusal is handled: get_buffer_view returns NULL, zink_create_sampler_view turns that
+ * into `err` and returns NULL (zink_context.c:1317-1321), and st already treats a NULL sampler
+ * view as a legal out-of-memory outcome (st_sampler_view.c:76-77). The texture samples as
+ * incomplete instead of as garbage.
+ *
+ * REAL SUPPORT means a wire descriptor kind for texel buffers: forward (addr, offset, range,
+ * format) with the command list, have the device server build a real VkBufferView over its own
+ * copy of the buffer, and bind it by descriptor type. The host replays real SPIR-V on real
+ * hardware, so once the binding arrives, samplerBuffer works with no shader-side translation.
+ * That is a descriptor-path change, and it belongs with the rest of the shader-resource work.
+ */
+VKAPI_ATTR VkResult VKAPI_CALL
+infinigpu_CreateBufferView(VkDevice _device, const VkBufferViewCreateInfo *pCreateInfo,
+                           const VkAllocationCallbacks *pAllocator, VkBufferView *pView)
+{
+   VK_FROM_HANDLE(infinigpu_device, device, _device);
+
+   IGPU_TRACE("CreateBufferView: format=%d offset=%llu range=%llu — refusing (texel buffers "
+              "are not carried by the descriptor wire)", (int)pCreateInfo->format,
+              (unsigned long long)pCreateInfo->offset, (unsigned long long)pCreateInfo->range);
+   IGPU_UNIMPLEMENTED_ONCE("texel buffers (glTexBuffer / samplerBuffer)",
+                           "the texture will sample as incomplete rather than as garbage");
+
+   /* Leaves *pView untouched; zink does not read it on failure (zink_context.c:1022). */
+   return vk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
+}
+
+VKAPI_ATTR void VKAPI_CALL
+infinigpu_DestroyBufferView(VkDevice _device, VkBufferView bufferView,
+                            const VkAllocationCallbacks *pAllocator)
+{
+   /* Only ever called with VK_NULL_HANDLE, which the spec requires us to ignore. */
+}
+
 VKAPI_ATTR VkResult VKAPI_CALL
 infinigpu_BindBufferMemory2(VkDevice _device, uint32_t bindInfoCount,
                             const VkBindBufferMemoryInfo *pBindInfos)
