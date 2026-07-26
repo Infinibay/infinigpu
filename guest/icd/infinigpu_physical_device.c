@@ -1468,6 +1468,49 @@ infinigpu_GetPhysicalDeviceImageFormatProperties2(
    return VK_SUCCESS;
 }
 
+/* The BUFFER half of the query above, and it was a NULL dispatch slot — core Vulkan 1.1, so any app
+ * may call it, and we advertise KHR_external_memory / KHR_external_memory_fd /
+ * EXT_external_memory_dma_buf, which makes calling it the CORRECT thing for an app to do before it
+ * imports or exports a dma-buf. `vulkaninfo --json` does exactly that and died with RIP=0 (while
+ * --summary, which never asks, was fine).
+ *
+ * zink never calls it, which is why it survived a dispatch-slot audit triaged against zink: zink is
+ * our main consumer, not our only one. Anything Vulkan running in the guest can reach this.
+ *
+ * The answer mirrors the image path above deliberately — same two handle types, same feature bits —
+ * because it is backed by the same mechanism: PRIME on the drm_gem_dma BO, via
+ * infinigpu_GetMemoryFdKHR for export and the ImportMemoryFdInfoKHR branch of AllocateMemory for
+ * import (infinigpu_memory.c:74,228). Both types are in truth interchangeable here (each is a PRIME
+ * fd through the same code), but compatibleHandleTypes reports only the queried one, matching the
+ * image side; an app then simply will not mix them, which costs nothing and cannot mislead.
+ *
+ * Anything else — OPAQUE_WIN32, HOST_ALLOCATION, and the rest — gets all-zero, which is the spec's
+ * way of saying "not supported" and is the honest answer rather than a silent success. */
+VKAPI_ATTR void VKAPI_CALL
+infinigpu_GetPhysicalDeviceExternalBufferProperties(
+   VkPhysicalDevice physicalDevice,
+   const VkPhysicalDeviceExternalBufferInfo *pExternalBufferInfo,
+   VkExternalBufferProperties *pExternalBufferProperties)
+{
+   const VkExternalMemoryHandleTypeFlagBits ht = pExternalBufferInfo->handleType;
+   VkExternalMemoryFeatureFlags feats = 0;
+   VkExternalMemoryHandleTypeFlags handles = 0;
+
+   if (ht == VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT ||
+       ht == VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT) {
+      feats = VK_EXTERNAL_MEMORY_FEATURE_EXPORTABLE_BIT |
+              VK_EXTERNAL_MEMORY_FEATURE_IMPORTABLE_BIT;
+      handles = ht;
+   }
+
+   IGPU_TRACE("GetExternalBufferProperties: handleType=0x%x -> features=0x%x", ht, feats);
+   pExternalBufferProperties->externalMemoryProperties = (VkExternalMemoryProperties){
+      .externalMemoryFeatures        = feats,
+      .exportFromImportedHandleTypes = handles,
+      .compatibleHandleTypes         = handles,
+   };
+}
+
 VKAPI_ATTR void VKAPI_CALL
 infinigpu_GetPhysicalDeviceSparseImageFormatProperties2(
    VkPhysicalDevice physicalDevice,
