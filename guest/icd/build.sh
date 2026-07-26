@@ -115,6 +115,21 @@ else
   echo "!!          libxcb1-dev libx11-dev libxcb-{dri3,present,sync,shm0,xfixes0,randr0}-dev" >&2
   echo "!!          libxshmfence-dev." >&2
 fi
+# Portability of the RESULT, not of this build machine. The ICD is dlopened INSIDE other runtimes —
+# snaps, flatpaks — whose bundled libwayland is older than the one we compile against. Mesa's Wayland
+# WSI calls wl_display_create_queue_with_name and wl_display_dispatch_queue_timeout (wayland 1.23+),
+# and ships portable fallbacks for both in src/loader/loader_wayland_helper.c — but it only compiles
+# them when meson's has_function() check FAILS at configure time. Build on a 1.24 host and the check
+# succeeds, so the .so carries a hard undefined reference to a 1.23+ symbol. Firefox's snap runtime
+# (mesa-2404) ships libwayland 1.22, so loading the ICD there dies with
+#   symbol lookup error: libvulkan_infinigpu.so: undefined symbol: wl_display_create_queue_with_name
+# the GPU process exits, and the browser silently falls back to llvmpipe — WebGL "works", on the CPU.
+# Undefining the two HAVE_ macros forces Mesa's own fallbacks in. That costs nothing: the fallback for
+# the queue name is literally wl_display_create_queue(), i.e. we give up a debug label. -D options are
+# emitted before the user's c_args, so the -U here wins; the post-build check below is what makes that
+# a guarantee rather than an assumption.
+WL_COMPAT_ARGS='-UHAVE_WL_CREATE_QUEUE_WITH_NAME -UHAVE_WL_DISPATCH_QUEUE_TIMEOUT'
+
 BUILD="$MESA_SRC/build-infinigpu"
 # The platform set is derived above from what pkg-config can see, so it CHANGES the moment deps are
 # installed or provisioned — and an ICD configured without x11 has a NULL vkCreateXcbSurfaceKHR,
@@ -122,13 +137,19 @@ BUILD="$MESA_SRC/build-infinigpu"
 # with no diagnostic, which is exactly how this went unnoticed. `meson configure` cannot rescue it
 # either: meson snapshots the environment at SETUP time, so a PKG_CONFIG_PATH that only now points at
 # the X11 prefix is invisible to a reconfigure. A changed platform set means a clean setup.
+#
+# Everything else that can only be chosen at setup time belongs in this signature for the same reason
+# — silently reusing a build dir configured differently is how the NULL vkCreateXcbSurfaceKHR shipped.
+CONFIGSIG="platforms=[${PLATFORMS:-none}] c_args=[$WL_COMPAT_ARGS]"
 PLATSTAMP="$BUILD/.infinigpu-platforms"
-if [ -d "$BUILD" ] && [ "$(cat "$PLATSTAMP" 2>/dev/null)" != "$PLATFORMS" ]; then
-  echo ">> platforms changed ([$(cat "$PLATSTAMP" 2>/dev/null)] -> [${PLATFORMS:-none}]) — reconfiguring from scratch"
+if [ -d "$BUILD" ] && [ "$(cat "$PLATSTAMP" 2>/dev/null)" != "$CONFIGSIG" ]; then
+  echo ">> configure signature changed — reconfiguring from scratch"
+  echo "     was: $(cat "$PLATSTAMP" 2>/dev/null)"
+  echo "     now: $CONFIGSIG"
   rm -rf "$BUILD"
 fi
 if [ ! -d "$BUILD" ]; then
-  echo ">> meson setup (minimal, vulkan-only; platforms=[${PLATFORMS:-none}])"
+  echo ">> meson setup (minimal, vulkan-only; $CONFIGSIG)"
   meson setup "$BUILD" "$MESA_SRC" \
     -Dvulkan-drivers=infinigpu \
     -Dgallium-drivers= \
@@ -138,17 +159,42 @@ if [ ! -d "$BUILD" ]; then
     -Dllvm=disabled \
     -Dvulkan-layers= \
     -Dvideo-codecs= \
+    -Dc_args="$WL_COMPAT_ARGS" \
     -Dbuildtype=debugoptimized
 else
-  echo ">> reusing $BUILD (platforms=[${PLATFORMS:-none}])"
+  echo ">> reusing $BUILD ($CONFIGSIG)"
 fi
-printf '%s' "$PLATFORMS" > "$PLATSTAMP"
+printf '%s' "$CONFIGSIG" > "$PLATSTAMP"
 
 echo ">> ninja (driver .so + ICD manifests)"
 ninja -C "$BUILD" \
   src/infinigpu/vulkan/libvulkan_infinigpu.so \
   "src/infinigpu/vulkan/infinigpu_devenv_icd.$(uname -m).json" \
   "src/infinigpu/vulkan/infinigpu_icd.$(uname -m).json"
+
+# --- portability gate --------------------------------------------------------------------
+# The failure this catches does not look like a build failure: the ICD loads fine on this machine and
+# fine in the guest's own session, and only dies when something with an older bundled libwayland
+# dlopens it — at which point the app quietly renders on llvmpipe and reports itself accelerated.
+# So assert the property directly on the artefact instead of trusting the -U flags above to have
+# landed. Each symbol here is one Mesa ships a fallback for, so an undefined reference to it means
+# the fallback was compiled OUT, never that we genuinely need a newer wayland.
+SO="$BUILD/src/infinigpu/vulkan/libvulkan_infinigpu.so"
+if [ -f "$SO" ] && command -v nm >/dev/null 2>&1; then
+  bad=""
+  for sym in wl_display_create_queue_with_name wl_display_dispatch_queue_timeout; do
+    nm -D --undefined-only "$SO" 2>/dev/null | grep -q "[[:space:]]$sym\$" && bad="$bad $sym"
+  done
+  if [ -n "$bad" ]; then
+    die "built ICD needs libwayland >= 1.23 symbols:$bad
+    Mesa has portable fallbacks for these; they were compiled out because meson's has_function()
+    check found them on THIS machine. The -Dc_args=-U... above is meant to prevent that — check it
+    reached the configure step (a stale $BUILD, or meson reordering user c_args). Shipping this .so
+    breaks every snap/flatpak whose runtime predates wayland 1.23 (Firefox's mesa-2404 is 1.22):
+    the ICD fails to load and the app silently falls back to software rendering."
+  fi
+  echo ">> portability gate: no wayland >= 1.23 symbol dependencies (loadable in old snap runtimes)"
+fi
 
 echo
 echo ">> built:"

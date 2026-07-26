@@ -157,6 +157,21 @@ DROPIN
   log "[OK] display-manager ordered after infinigpu-load (no black GPU console on boot)"
 fi
 
+# Replace a shared library that may be MAPPED BY RUNNING PROCESSES right now.
+#
+# `install`/`cp` open the destination and write through it, so the new bytes land in the very page
+# cache pages live processes are executing from — the old code and the new disagree mid-function and
+# the process dies with a garbage instruction pointer. This is not theoretical: re-running the
+# installer on a live desktop killed gnome-shell twice, and it looked exactly like a driver crash.
+# rename(2) is atomic and swaps the directory entry only: whoever already mapped the old inode keeps
+# a coherent copy of it until they exit, and only processes started afterwards get the new one.
+install_so_atomic() {
+  local src="$1" dst="$2"
+  cp "$src" "$dst.incoming"
+  chmod 0644 "$dst.incoming"
+  mv -f "$dst.incoming" "$dst"   # atomic; readers keep the old inode
+}
+
 # 5. Vulkan ICD (userspace driver): unlike the DKMS kernel module, the ICD is a
 #    compiled Mesa-tree artifact shipped PREBUILT in this bundle. Install the .so where
 #    the manifest's library_path points and drop the manifest in the loader search path.
@@ -164,7 +179,7 @@ if [ -f "$SRC_DIR/libvulkan_infinigpu.so" ] && [ -f "$SRC_DIR/infinigpu_icd.json
   LIBDIR="/usr/local/lib/x86_64-linux-gnu"   # == the manifest library_path
   ICDDIR="/usr/share/vulkan/icd.d"
   mkdir -p "$LIBDIR" "$ICDDIR"
-  install -m0644 "$SRC_DIR/libvulkan_infinigpu.so" "$LIBDIR/libvulkan_infinigpu.so"
+  install_so_atomic "$SRC_DIR/libvulkan_infinigpu.so" "$LIBDIR/libvulkan_infinigpu.so"
   install -m0644 "$SRC_DIR/infinigpu_icd.json" "$ICDDIR/infinigpu_icd.x86_64.json"
   ldconfig 2>/dev/null || true
 
@@ -183,11 +198,19 @@ if [ -f "$SRC_DIR/libvulkan_infinigpu.so" ] && [ -f "$SRC_DIR/infinigpu_icd.json
   #
   #     A copy rather than a symlink, because a symlink into /usr/local would point at a path the
   #     sandbox cannot follow — the exact thing being worked around.
+  #
+  #     Being VISIBLE inside confinement is only half of it: the snap also brings its own, older
+  #     runtime libraries (mesa-2404 ships libwayland 1.22 while the guest system is on 1.24), and
+  #     they come FIRST on the snap's LD_LIBRARY_PATH. An ICD built against the newer one therefore
+  #     fails to load here — "undefined symbol: wl_display_create_queue_with_name" — the GPU process
+  #     exits and the app silently renders on llvmpipe while still reporting itself accelerated.
+  #     guest/icd/build.sh forces Mesa's portable wayland fallbacks in and asserts on the built
+  #     artefact so that can't ship; see the portability gate there before changing the build flags.
   if [ -d /var/lib/snapd ]; then
     SNAPGL="/var/lib/snapd/lib/gl"
     SNAPVK="/var/lib/snapd/lib/vulkan/icd.d"
     mkdir -p "$SNAPGL" "$SNAPVK"
-    install -m0644 "$SRC_DIR/libvulkan_infinigpu.so" "$SNAPGL/libvulkan_infinigpu.so"
+    install_so_atomic "$SRC_DIR/libvulkan_infinigpu.so" "$SNAPGL/libvulkan_infinigpu.so"
     cat > "$SNAPVK/infinigpu_icd.x86_64.json" <<'SNAPICD'
 {
     "ICD": {
