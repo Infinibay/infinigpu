@@ -12,8 +12,10 @@
 #include "infinigpu_kmd.h"
 
 #include "vk_log.h"
+#include "vk_util.h"
 
 #include <stdlib.h>
+#include <unistd.h>
 
 VKAPI_ATTR VkResult VKAPI_CALL
 infinigpu_AllocateMemory(VkDevice _device,
@@ -40,6 +42,73 @@ infinigpu_AllocateMemory(VkDevice _device,
    mem = vk_device_memory_create(&dev->vk, pAllocateInfo, pAllocator, sizeof(*mem));
    if (!mem)
       return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
+
+   /* ---- VkImportMemoryFdInfoKHR: adopt an EXISTING buffer instead of making a new one.
+    *
+    * THIS IS WHAT MAKES A CLIENT WINDOW VISIBLE. mutter does not upload a Wayland client's
+    * surface — it IMPORTS the client's dma-buf (zwp_linux_dmabuf → EGLImage → zink
+    * zink_create_resource_from_handle → vkAllocateMemory with this struct) and samples it
+    * straight from the producer's pages. Until now this whole struct was ignored: the branch
+    * below ran unconditionally and handed back a FRESH, EMPTY dumb BO. Nothing failed, and
+    * that was the trap — the import "succeeded", the image was tightly packed, it registered
+    * as a host blob and forwarded as a real mode-2 texture-by-reference, and the compositor
+    * dutifully sampled it. It was full of zeros. Zero in a BGRA8 texture is transparent, so
+    * the window drew NOTHING and the desktop looked untouched: no error, no white placeholder,
+    * no black rectangle, just no window. Every surface mutter renders ITSELF (wallpaper, dock,
+    * top bar, its own offscreens) was unaffected, because those go through our own upload path
+    * — which is exactly why the greeter and the shell always looked correct and only real
+    * application windows were missing.
+    *
+    * The import is a PRIME fd→handle on our own DRM node. Both sides of this compositor are
+    * the same device, so drm_gem_prime_import returns the ORIGINAL GEM object: the handle
+    * names the producer's pages, the KMD resolves the same dma_addr for a blob registration,
+    * and the host samples the very memory the client rendered into. No copy, and no second
+    * mapping of the same buffer to keep coherent.
+    *
+    * Fail LOUDLY (VK_ERROR_INVALID_EXTERNAL_HANDLE) rather than falling through to a fresh
+    * allocation: a silent empty buffer is precisely the failure that cost this investigation,
+    * and a caller that gets an error can fall back, while one that gets zeros cannot tell. */
+   const VkImportMemoryFdInfoKHR *imp =
+      vk_find_struct_const(pAllocateInfo->pNext, IMPORT_MEMORY_FD_INFO_KHR);
+   if (imp && imp->handleType != 0) {
+      if (imp->handleType != VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT &&
+          imp->handleType != VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT) {
+         vk_device_memory_destroy(&dev->vk, pAllocator, &mem->vk);
+         return vk_errorf(dev, VK_ERROR_INVALID_EXTERNAL_HANDLE,
+                          "infinigpu: unsupported external memory handle type 0x%x",
+                          imp->handleType);
+      }
+      if (drm_fd < 0 || imp->fd < 0) {
+         vk_device_memory_destroy(&dev->vk, pAllocator, &mem->vk);
+         return vk_errorf(dev, VK_ERROR_INVALID_EXTERNAL_HANDLE,
+                          "infinigpu: cannot import fd %d without a DRM node", imp->fd);
+      }
+      if (infinigpu_prime_fd_to_handle(drm_fd, imp->fd, &mem->gem_handle) != 0) {
+         vk_device_memory_destroy(&dev->vk, pAllocator, &mem->vk);
+         return vk_errorf(dev, VK_ERROR_INVALID_EXTERNAL_HANDLE,
+                          "infinigpu: PRIME import of fd %d failed", imp->fd);
+      }
+      mem->map_size = pAllocateInfo->allocationSize;
+      /* Same-device import gives back a dumb-mappable object, so the normal path works; an
+       * object that is not dumb-mappable is mmapped through the dma-buf itself. */
+      mem->map = infinigpu_dumb_map(drm_fd, mem->gem_handle, mem->map_size);
+      if (!mem->map)
+         mem->map = infinigpu_dmabuf_map(imp->fd, mem->map_size);
+      if (!mem->map) {
+         infinigpu_gem_close(drm_fd, mem->gem_handle);
+         vk_device_memory_destroy(&dev->vk, pAllocator, &mem->vk);
+         return vk_errorf(dev, VK_ERROR_INVALID_EXTERNAL_HANDLE,
+                          "infinigpu: imported dma-buf fd %d is not mappable", imp->fd);
+      }
+      IGPU_TRACE("AllocateMemory: IMPORTED fd=%d -> gem=%u size=%llu map=%p",
+                 imp->fd, mem->gem_handle, (unsigned long long)mem->map_size, mem->map);
+      /* Vulkan transfers fd ownership to the implementation on a SUCCESSFUL import (and only
+       * then — every error path above leaves it to the caller). The mapping and the GEM handle
+       * each hold their own reference, so closing here does not drop the buffer. */
+      close(imp->fd);
+      *pMemory = infinigpu_device_memory_to_handle(mem);
+      return VK_SUCCESS;
+   }
 
    if (drm_fd < 0) {
       /* Smoke/dev host without a real infinigpu DRM node (drm_fd < 0 only ever

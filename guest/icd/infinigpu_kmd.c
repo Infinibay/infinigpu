@@ -87,6 +87,24 @@ infinigpu_prime_handle_to_fd(int fd, uint32_t handle, int *out_fd)
 }
 
 int
+infinigpu_prime_fd_to_handle(int fd, int dmabuf_fd, uint32_t *out_handle)
+{
+   uint32_t handle = 0;
+   int ret = drmPrimeFDToHandle(fd, dmabuf_fd, &handle);
+   if (ret != 0)
+      return ret < 0 ? ret : -errno;
+   *out_handle = handle;
+   return 0;
+}
+
+void *
+infinigpu_dmabuf_map(int dmabuf_fd, uint64_t size)
+{
+   void *ptr = mmap(NULL, (size_t)size, PROT_READ | PROT_WRITE, MAP_SHARED, dmabuf_fd, 0);
+   return ptr == MAP_FAILED ? NULL : ptr;
+}
+
+int
 infinigpu_submit_forwarded(int fd, uint32_t bo_handle, uint32_t width, uint32_t height,
                            const void *payload, uint32_t payload_len)
 {

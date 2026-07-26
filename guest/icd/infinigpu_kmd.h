@@ -44,6 +44,18 @@ void infinigpu_gem_close(int fd, uint32_t handle);
  * DRM/display present path uses to page-flip a swapchain image onto the scanout. */
 int infinigpu_prime_handle_to_fd(int fd, uint32_t handle, int *out_fd);
 
+/* PRIME-IMPORT a dma-buf fd back to a GEM handle on `fd` — the reverse of the
+ * above, and what backs VkImportMemoryFdInfoKHR. When the fd came from this same
+ * device (the compositor importing a client's window buffer is exactly that case)
+ * drm_gem_prime_import hands back the ORIGINAL GEM object, so the handle refers to
+ * the very pages the producer renders into — no copy, no aliasing. Returns 0 and
+ * fills *out_handle, or a negative errno. Does NOT consume `dmabuf_fd`. */
+int infinigpu_prime_fd_to_handle(int fd, int dmabuf_fd, uint32_t *out_handle);
+
+/* mmap an imported dma-buf directly, for when the GEM handle is not dumb-mappable
+ * (a foreign exporter). Returns NULL on failure; `dmabuf_fd` stays the caller's. */
+void *infinigpu_dmabuf_map(int dmabuf_fd, uint64_t size);
+
 /* Issue DRM_IOCTL_INFINIGPU_SUBMIT_FORWARDED: replay `payload` (a forwarded-draw
  * body from infinigpu_encode_forwarded — VulkanWorkload + ForwardedDrawTail +
  * SPIR-V) on the host GPU, DMA-writing the width*height R8G8B8A8 result into
