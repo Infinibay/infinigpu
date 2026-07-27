@@ -1002,6 +1002,9 @@ pub struct HostGpu {
     /// host-visible staging buffer first (see [`Self::import_texture_src`]).
     /// `INFINIGPU_TEX_IMPORT=0` restores the staging copy for an A/B.
     tex_import_enabled: bool,
+    /// Restrict a LOAD segment's `renderArea` to the union of its scissors instead of the whole
+    /// target (see [`segment_render_area`]). `INFINIGPU_DAMAGE_AREA=0` restores the full-frame area.
+    damage_area_enabled: bool,
     /// Guest texture pages imported as `TRANSFER_SRC` buffers, keyed by the PAGE RANGE they cover
     /// (`(base, span)`) rather than by any one texture — several textures packed into one guest
     /// allocation then share a single import. Dropped wholesale by
@@ -1848,6 +1851,69 @@ fn clamp_scissor(scissor: [i32; 4], width: u32, height: u32) -> Option<vk::Rect2
         offset: vk::Offset2D { x: x as i32, y: y as i32 },
         extent: vk::Extent2D { width: w, height: h },
     })
+}
+
+/// The part of the render target a LOAD segment actually touches: the union of its draws' scissors
+/// (and of its rect clear, which Vulkan requires to lie inside the render area). Full-frame whenever
+/// that cannot be established.
+///
+/// **Why this is worth computing.** `VkRenderPassBeginInfo::renderArea` is what the load and store
+/// operations are *restricted to* — a 1920x1080 `LOAD_OP_LOAD`/`STORE_OP_STORE` pass reads and writes
+/// 16.6 MB of attachment whether the segment drew one quad or covered the screen, and the live
+/// desktop runs ~8.6 such passes per batch while its own damage rectangle is routinely a few hundred
+/// pixels square (`present(dmg): damage 602x602`). Everything outside the render area keeps the
+/// pixels the image already holds, which under LOAD is exactly the content the pass would have
+/// re-loaded and re-stored unchanged.
+///
+/// Only sound for a LOAD pass, and the caller enforces that. Under `LOAD_OP_CLEAR` the clear is
+/// restricted the same way, so narrowing the area would leave everything outside it *uncleared* —
+/// a full-frame clear that silently only clears part of the frame.
+///
+/// Returns the full frame, never a guess, when any draw carries no scissor (`scissor[2] == 0`, a draw
+/// recorded before any `vkCmdSetScissor` — it may touch anything), when there are no draws to bound,
+/// or when the geometry is absent.
+fn segment_render_area(draw: &ForwardedDraw, width: u32, height: u32) -> vk::Rect2D {
+    let full =
+        vk::Rect2D { offset: vk::Offset2D { x: 0, y: 0 }, extent: vk::Extent2D { width, height } };
+    let Some(g) = draw.geometry.as_ref() else { return full };
+    if g.draws.is_empty() {
+        return full;
+    }
+    let (mut x0, mut y0, mut x1, mut y1) = (u32::MAX, u32::MAX, 0u32, 0u32);
+    let mut fold = |r: vk::Rect2D| {
+        if r.extent.width == 0 || r.extent.height == 0 {
+            return; // clipped to nothing: draws nothing, bounds nothing
+        }
+        x0 = x0.min(r.offset.x as u32);
+        y0 = y0.min(r.offset.y as u32);
+        x1 = x1.max(r.offset.x as u32 + r.extent.width);
+        y1 = y1.max(r.offset.y as u32 + r.extent.height);
+    };
+    for d in g.draws {
+        match clamp_scissor(d.scissor, width, height) {
+            Some(r) => fold(r),
+            None => return full,
+        }
+    }
+    if let Some(c) = g.clear_rect {
+        match clamp_scissor(c, width, height) {
+            Some(r) => fold(r),
+            // A clear with no rect covers everything it is allowed to — that is the whole area.
+            None => return full,
+        }
+    }
+    if x0 > x1 || y0 > y1 {
+        // Every draw clipped away. The pass still has to begin, and Vulkan wants a non-empty area, so
+        // give it the smallest legal one rather than the largest.
+        return vk::Rect2D {
+            offset: vk::Offset2D { x: 0, y: 0 },
+            extent: vk::Extent2D { width: 1.min(width), height: 1.min(height) },
+        };
+    }
+    vk::Rect2D {
+        offset: vk::Offset2D { x: x0 as i32, y: y0 as i32 },
+        extent: vk::Extent2D { width: x1 - x0, height: y1 - y0 },
+    }
 }
 
 /// Byte size of a draw's push-constant block (Phase-2c); `0` when there are none. The pipeline layout
@@ -3019,6 +3085,11 @@ struct Breakdown {
     /// Bytes [`content_hash`] actually walked, and re-walks the submit-scoped [`HashMemo`] avoided.
     /// The control counters for the memo: a falling `resources` with an unchanged `hash_bytes` did
     /// not come from here.
+    /// Attachment pixels a segment's render pass actually loads/stores, and what it would have been
+    /// at full frame. The ratio is the whole claim of [`segment_render_area`]: a narrowing that never
+    /// narrows costs a union computation and buys nothing, and looks identical in every other number.
+    area_px: AtomicU64,
+    full_px: AtomicU64,
     hash_bytes: AtomicU64,
     /// Time spent walking those bytes — see [`HashMemo::walked_ns`].
     hash_ns: AtomicU64,
@@ -3043,7 +3114,7 @@ impl Breakdown {
         eprintln!(
             "breakdown (avg/{n}): setup={}ns (preload={}ns) record={}ns (resources={}ns \
              res_all={}ns [geom={}ns tex={}ns desc={}ns] cmdrec={}ns) gpu={}ns (submit={}ns \
-             fence_wait={}ns) copy={}ns (memcpy={}ns invalidate={}ns) hash={}B/seg ({}ns) memo_hits={}",
+             fence_wait={}ns) copy={}ns (memcpy={}ns invalidate={}ns) hash={}B/seg ({}ns) memo_hits={} area={}%",
             g(&self.setup_ns),
             g(&self.preload_ns),
             g(&self.record_ns),
@@ -3066,6 +3137,11 @@ impl Breakdown {
             g(&self.hash_bytes),
             g(&self.hash_ns),
             self.hash_memo_hits.load(Ordering::Relaxed),
+            {
+                let (a, f) =
+                    (self.area_px.load(Ordering::Relaxed), self.full_px.load(Ordering::Relaxed));
+                if f > 0 { a * 100 / f } else { 100 }
+            },
         );
     }
 }
@@ -3392,6 +3468,15 @@ impl HostGpu {
             tex_import_enabled: std::env::var("INFINIGPU_TEX_IMPORT")
                 .map(|v| v != "0" && !v.eq_ignore_ascii_case("false"))
                 .unwrap_or(true),
+            // Default OFF: **not yet validated on a live desktop**. This one changes what the GPU is
+            // asked to PRESERVE, not merely how fast it is asked to work, and no test in this file
+            // exercises it — every test draws without a scissor, so `segment_render_area` returns the
+            // full frame and the narrow path never runs. Set `INFINIGPU_DAMAGE_AREA=1` to try it; the
+            // symptom to watch for is stale pixels outside the damaged region, which reads as the
+            // compositor flickering. Flip this default the moment a live session says it is clean.
+            damage_area_enabled: std::env::var("INFINIGPU_DAMAGE_AREA")
+                .map(|v| v != "0" && !v.eq_ignore_ascii_case("false"))
+                .unwrap_or(false),
             tex_imports: Mutex::new(HashMap::new()),
             upload_retire: Mutex::new(Vec::new()),
             // The geometry cache's entry cap, overridable so the batching regression test can force
@@ -9213,15 +9298,31 @@ impl HostGpu {
                 (false, true) => &clears_depth,
                 (false, false) => &clears_color,
             };
+            // Restrict the pass's load/store to what this segment actually touches — but ONLY under
+            // LOAD, where everything outside keeps the pixels the image already holds. A CLEAR pass
+            // must keep the full area or the clear would silently cover part of the frame.
+            // See `segment_render_area`.
+            let area = if self.damage_area_enabled && load != PassLoad::Clear {
+                segment_render_area(draw, width, height)
+            } else {
+                vk::Rect2D {
+                    offset: vk::Offset2D { x: 0, y: 0 },
+                    extent: vk::Extent2D { width, height },
+                }
+            };
+            if let Some(bd) = self.breakdown.as_ref() {
+                bd.area_px.fetch_add(
+                    u64::from(area.extent.width) * u64::from(area.extent.height),
+                    Ordering::Relaxed,
+                );
+                bd.full_px.fetch_add(u64::from(width) * u64::from(height), Ordering::Relaxed);
+            }
             dev.cmd_begin_render_pass(
                 ss.cmd,
                 &vk::RenderPassBeginInfo::default()
                     .render_pass(render_pass)
                     .framebuffer(framebuffer)
-                    .render_area(vk::Rect2D {
-                        offset: vk::Offset2D { x: 0, y: 0 },
-                        extent: vk::Extent2D { width, height },
-                    })
+                    .render_area(area)
                     .clear_values(clears),
                 vk::SubpassContents::INLINE,
             );
