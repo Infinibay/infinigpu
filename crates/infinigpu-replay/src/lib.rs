@@ -12,7 +12,7 @@
 //! real silicon without QEMU. Real command-stream replay layers on top of this.
 
 use ash::vk;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::error::Error;
 use std::ffi::{c_char, c_void, CStr};
 use std::os::fd::{FromRawFd, OwnedFd};
@@ -2637,6 +2637,20 @@ struct TexCache {
     /// desktop, and `misses` should fall to the number of textures that genuinely appeared for the
     /// first time.
     refreshes: u64,
+    /// Keys whose `(view, sampler)` has already been written into a descriptor set during the batch
+    /// being recorded right now. Cleared at frame start by [`HostGpu::trim_tex_cache`].
+    ///
+    /// **This is what makes an in-place refresh safe.** The upload submit runs BEFORE the frame
+    /// command buffer it was recorded alongside, so overwriting an image that an EARLIER segment of
+    /// that same command buffer already bound would hand that segment's draw the wrong pixels — a
+    /// one-frame-wrong window, which is exactly the kind of defect that reads as "the compositor
+    /// flickers" and is impossible to reproduce on demand.
+    ///
+    /// Within one submit the guest vCPU is blocked in its doorbell ioctl, so the SAME buffer cannot
+    /// legitimately present two different contents. A key that wants two is therefore a key
+    /// COLLISION between two distinct guest buffers, and this set is what turns that from silent
+    /// corruption into a second, unreachable cache entry.
+    bound_this_frame: HashSet<u64>,
 }
 
 impl TexCache {
@@ -7225,6 +7239,10 @@ impl HostGpu {
     /// set, and evicting mid-fetch could destroy an image already bound this frame.
     fn trim_tex_cache(&self) {
         let mut c = self.tex_cache.lock().unwrap_or_else(|e| e.into_inner());
+        // Frame start is also where "which images has this command buffer already bound" resets —
+        // both call sites of this function are the once-per-batch hook, and the answer is only
+        // meaningful for the batch currently being recorded. See [`TexCache::bound_this_frame`].
+        c.bound_this_frame.clear();
         if c.map.len() >= MAX_CACHED_TEX || c.bytes >= MAX_CACHED_TEX_BYTES {
             unsafe {
                 let _ = self.device.device_wait_idle();
@@ -7323,10 +7341,17 @@ impl HostGpu {
             if let Some(p) = pending.iter().find(|p| p.key == key) {
                 let (view, sampler) = (p.view, p.sampler);
                 c.hits += 1;
+                c.bound_this_frame.insert(key);
                 self.write_texture_descriptor(slot, view, sampler);
                 continue;
             }
-            if let Some(r) = c.map.get_mut(&key) {
+            // Refusing to OVERWRITE an image an earlier segment of this same command buffer already
+            // bound — see [`TexCache::bound_this_frame`]. Read before the lookup so the miss path
+            // below picks it up: `alloc_resident_texture` is handed the key it will be filed under,
+            // and this one must not be reachable by a future lookup (it is a colliding twin, not
+            // this buffer's texture).
+            let would_clobber = ident.is_some() && c.bound_this_frame.contains(&key);
+            if let Some(r) = c.map.get_mut(&key).filter(|r| !would_clobber || r.content == Some(h)) {
                 let (view, sampler) = (r.view, r.sampler);
                 // A content-keyed entry is fresh by definition (its key IS its content). An
                 // identity-keyed one is fresh iff the image already holds these bytes — or iff a
@@ -7336,6 +7361,7 @@ impl HostGpu {
                     || refresh.iter().any(|x| x.key == key)
                 {
                     c.hits += 1;
+                    c.bound_this_frame.insert(key);
                     self.write_texture_descriptor(slot, view, sampler);
                     continue;
                 }
@@ -7372,6 +7398,7 @@ impl HostGpu {
                     row_texels,
                     content,
                 });
+                c.bound_this_frame.insert(key);
                 self.write_texture_descriptor(slot, view, sampler);
                 continue;
             }
@@ -7394,6 +7421,14 @@ impl HostGpu {
                             c.volatile += 1;
                             None
                         };
+                        // A colliding twin of a key already bound this frame: it needs an image of
+                        // its own for THIS draw, but it must not take over the map slot that belongs
+                        // to the other buffer — the next lookup on that key would then be handed
+                        // these pixels. Same escape hatch the volatile case uses.
+                        if would_clobber {
+                            c.volatile += 1;
+                            p.key = c.unreachable_key(key);
+                        }
                     } else if tex_key(tex) != key {
                         p.key = c.unreachable_key(key);
                     }
@@ -7434,6 +7469,7 @@ impl HostGpu {
             c.bytes += bytes;
             c.misses += 1;
             c.map.insert(key, r);
+            c.bound_this_frame.insert(key);
             self.write_texture_descriptor(slot, view, sampler);
         }
         // Stamp the refreshed entries only NOW: the stamp is a claim about what the image HOLDS, and

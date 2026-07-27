@@ -659,12 +659,21 @@ impl OwnedForwardedDraw {
                     // length closes the pair. INLINE pixels get `None` — they live in a Vec that
                     // exists only for this submit, so they have no identity beyond their bytes and
                     // must stay content-addressed.
+                    // MIXED, not XOR-folded. The three fields overlap in the bit lanes an XOR would
+                    // put them in (a 48-bit address, a length rotated into bits 32-55, a small
+                    // res_id into 48-63), so a fold makes two DIFFERENT buffers collide far more
+                    // easily than 2⁻⁶⁴ — and a collision here is not a lost cache hit, it is two
+                    // buffers sharing one image. Each field is mixed in through a
+                    // multiply-and-xorshift round instead, which spreads every input bit across all
+                    // 64 before the next one arrives.
                     ident: match (t.res_id, t.guest_pixels) {
-                        (Some(res_id), Some((addr, len))) => Some(
-                            (addr as u64)
-                                ^ (len as u64).rotate_left(32)
-                                ^ (res_id as u64).rotate_left(48),
-                        ),
+                        (Some(res_id), Some((addr, len))) => {
+                            let mix = |h: u64, v: u64| {
+                                let x = (h ^ v).wrapping_mul(0xff51_afd7_ed55_8ccd);
+                                x ^ (x >> 33)
+                            };
+                            Some(mix(mix(mix(0x9E37_79B9_7F4A_7C15, addr as u64), len as u64), res_id as u64))
+                        }
                         _ => None,
                     },
                 })
