@@ -368,6 +368,9 @@ struct infinigpu_pipeline {
     * single-sample target — the mechanism behind GL_MAX_SAMPLES = 4, and hence behind desktop GL
     * leaving 2.1 (Mesa gates ver_3_0 on MaxSamples >= 4, src/mesa/main/version.c:272). */
    uint32_t raster_samples;
+   /* VkPolygonMode for this pipeline (ABI 0.28), forwarded as ForwardedCmdListTail::polygon_mode.
+    * FILL(0) unless the app asked for wireframe/points, which `fillModeNonSolid` now permits. */
+   uint32_t polygon_mode;
 };
 
 /* A dummy pipeline cache (we never cache — SPIR-V is forwarded, not compiled). */

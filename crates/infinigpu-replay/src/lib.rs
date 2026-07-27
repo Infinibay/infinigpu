@@ -295,6 +295,10 @@ pub struct Geometry<'a> {
     /// at a distinct binding. Never written back (a shader write is discarded — read-only scope).
     pub storage: Option<StorageBlock<'a>>,
     /// Static fixed-function rasterization + blend state (Phase-2d-A5) as an
+    /// `VkPolygonMode` for this mesh (ABI 0.28) — `0` FILL / `1` LINE / `2` POINT, the enum values
+    /// verbatim. `0` is what every pre-0.28 payload meant, so an older or bufferless draw rasterizes
+    /// filled exactly as before. Baked into the pipeline, so it is part of the [`PipelineKey`].
+    pub polygon_mode: u32,
     /// [`infinigpu_abi::wire::raster_flags`] bitfield: cull mode, front-face winding, alpha-blend
     /// enable. `0` ⇒ cull NONE / front-face CCW / blend off — the state `build_pipeline` hardcoded
     /// before this field, so a bufferless or older draw is unchanged. Baked into the pipeline (keyed
@@ -1430,6 +1434,10 @@ struct PipelineKey {
     /// as an [`infinigpu_abi::wire::raster_flags`] bitfield. `0` ⇒ cull NONE / CCW / blend off, so the
     /// pre-A5 paths key exactly as before. Distinct states ⇒ distinct cached pipelines.
     raster_flags: u32,
+    /// `VkPolygonMode` (ABI 0.28). Baked into the pipeline, so a wireframe draw and a filled draw with
+    /// identical shaders must not collide on one cached pipeline — the same reason `raster_flags` is
+    /// here. Stored as the wire value; `0` (FILL) is what every pre-0.28 key hashed to implicitly.
+    polygon_mode: u32,
     /// Colour write mask (ABI 0.17) baked into the pipeline, as `VkColorComponentFlags` bits. `RGBA`
     /// for every pre-0.17 / bufferless path, so their key is unchanged. It cannot ride in
     /// `raster_flags` (that word is out of bits), so it is keyed separately — two draws that differ
@@ -1719,6 +1727,22 @@ fn depth_key_of(draw: &ForwardedDraw) -> (bool, u32) {
 /// the [`PipelineKey`].
 fn raster_flags_of(draw: &ForwardedDraw) -> u32 {
     draw.geometry.as_ref().map(|g| g.raster_flags).unwrap_or(0)
+}
+
+/// `VkPolygonMode` of a draw (ABI 0.28); FILL for a bufferless draw or any value neither side names.
+/// Baked into the pipeline, so it is part of the [`PipelineKey`] — a wireframe pass and a filled pass
+/// with identical shaders must not share a cached pipeline.
+///
+/// An unknown mode maps to FILL rather than failing the submit: the decoder already rejects anything
+/// above `polygon_mode::MAX` at the trust boundary, so reaching this arm means an in-process caller
+/// built a mode this ash version has no name for, and dropping the frame over it would be worse than
+/// rasterizing it solid.
+fn polygon_mode_of(draw: &ForwardedDraw) -> vk::PolygonMode {
+    match draw.geometry.as_ref().map(|g| g.polygon_mode).unwrap_or(0) {
+        infinigpu_abi::wire::polygon_mode::LINE => vk::PolygonMode::LINE,
+        infinigpu_abi::wire::polygon_mode::POINT => vk::PolygonMode::POINT,
+        _ => vk::PolygonMode::FILL,
+    }
 }
 
 /// Colour write mask of a draw (ABI 0.17) as `VkColorComponentFlags` bits; `RGBA` for a bufferless
@@ -3604,7 +3628,10 @@ impl HostGpu {
         // and clamped. Requires the core `depthClamp` feature, which the host enables (full A5000 set).
         let depth_clamp = rf & infinigpu_abi::wire::raster_flags::DEPTH_CLAMP != 0;
         let raster = vk::PipelineRasterizationStateCreateInfo::default()
-            .polygon_mode(vk::PolygonMode::FILL)
+            // ABI 0.28. FILL unless the guest asked otherwise, which is every pre-0.28 payload and
+            // the overwhelming majority of draws; LINE/POINT are what make the ICD's advertised
+            // `fillModeNonSolid` true rather than a claim.
+            .polygon_mode(polygon_mode_of(draw))
             .depth_clamp_enable(depth_clamp)
             .cull_mode(map_cull_mode(rf))
             .front_face(if rf & infinigpu_abi::wire::raster_flags::FRONT_FACE_CW != 0 {
@@ -3780,6 +3807,7 @@ impl HostGpu {
             pc_size: push_const_size_of(draw),
             desc_hash: sig.map(|s| s.hash),
             raster_flags: raster_flags_of(draw),
+            polygon_mode: draw.geometry.as_ref().map(|g| g.polygon_mode).unwrap_or(0),
             color_write_mask: color_write_mask_of(draw),
         };
         let mut cache = self.obj_cache.lock().unwrap_or_else(|e| e.into_inner());
@@ -10358,6 +10386,7 @@ mod tests {
                 uniforms: vec![],
                 storage: None,
                 raster_flags: 0,
+                polygon_mode: 0,
                 color_write_mask: 0xf,
                 clear_rect: None,
                 blend_constants: [0.0; 4],
@@ -10656,6 +10685,7 @@ fn main(@location(0) c: vec3<f32>) -> @location(0) vec4<f32> {
                 uniforms: vec![],
                 storage: None,
                 raster_flags: 0,
+                polygon_mode: 0,
                 color_write_mask: 0xf,
                 clear_rect: None,
                 blend_constants: [0.0; 4],
@@ -10780,6 +10810,7 @@ fn main(@location(0) c: vec3<f32>) -> @location(0) vec4<f32> {
                 uniforms: vec![],
                 storage: None,
                 raster_flags: 0,
+                polygon_mode: 0,
                 color_write_mask: 0xf,
                 clear_rect: None,
                 blend_constants: [0.0; 4],
@@ -10876,6 +10907,7 @@ fn main(@location(0) c: vec3<f32>) -> @location(0) vec4<f32> {
                     uniforms: vec![],
                     storage: None,
                     raster_flags: 0,
+                    polygon_mode: 0,
                     color_write_mask: 0xf,
                     clear_rect: None,
                     blend_constants: [0.0; 4],
@@ -10999,6 +11031,7 @@ fn main(@location(0) c: vec3<f32>) -> @location(0) vec4<f32> {
                     uniforms: vec![],
                     storage: None,
                     raster_flags: 0,
+                    polygon_mode: 0,
                     color_write_mask: 0xf,
                     clear_rect: None,
                     blend_constants: [0.0; 4],
@@ -11114,6 +11147,7 @@ fn main(@location(0) c: vec3<f32>) -> @location(0) vec4<f32> {
                 uniforms: vec![],
                 storage: None,
                 raster_flags: 0,
+                polygon_mode: 0,
                 color_write_mask: 0xf,
                 clear_rect: None,
                 blend_constants: [0.0; 4],
@@ -11235,6 +11269,7 @@ fn main(@location(0) c: vec3<f32>) -> @location(0) vec4<f32> {
                     uniforms: vec![],
                     storage: None,
                     raster_flags: 0,
+                    polygon_mode: 0,
                     color_write_mask: 0xf,
                     clear_rect: None,
                     blend_constants: [0.0; 4],
@@ -11347,6 +11382,7 @@ fn main(@location(0) c: vec3<f32>) -> @location(0) vec4<f32> {
                     uniforms: vec![],
                     storage: None,
                     raster_flags: 0,
+                    polygon_mode: 0,
                     color_write_mask: 0xf,
                     clear_rect,
                     blend_constants: [0.0; 4],
@@ -11460,6 +11496,7 @@ fn main(@location(0) c: vec3<f32>) -> @location(0) vec4<f32> {
                     uniforms: vec![],
                     storage: None,
                     raster_flags: rf,
+                    polygon_mode: 0,
                     color_write_mask: 0xf,
                     clear_rect: None,
                     blend_constants: constants,
@@ -11603,6 +11640,7 @@ fn main(@location(0) c: vec3<f32>) -> @location(0) vec4<f32> {
                     uniforms: vec![],
                     storage: None,
                     raster_flags: 0,
+                    polygon_mode: 0,
                     color_write_mask: 0xf,
                     clear_rect: None,
                     blend_constants: [0.0; 4],
@@ -11724,6 +11762,7 @@ fn main(@location(0) c: vec3<f32>) -> @location(0) vec4<f32> {
                     uniforms: vec![],
                     storage: None,
                     raster_flags: 0,
+                    polygon_mode: 0,
                     color_write_mask: 0xf,
                     clear_rect: None,
                     blend_constants: [0.0; 4],
@@ -11837,6 +11876,7 @@ fn main(@location(0) c: vec3<f32>) -> @location(0) vec4<f32> {
                     uniforms: vec![],
                     storage: None,
                     raster_flags: 0,
+                    polygon_mode: 0,
                     color_write_mask: 0xf,
                     clear_rect: None,
                     blend_constants: [0.0; 4],
@@ -11976,6 +12016,7 @@ fn main(@location(0) c: vec3<f32>) -> @location(0) vec4<f32> {
                     uniforms: vec![],
                     storage: None,
                     raster_flags: 0,
+                    polygon_mode: 0,
                     color_write_mask: 0xf,
                     clear_rect: None,
                     blend_constants: [0.0; 4],
@@ -12118,6 +12159,7 @@ fn main(@location(0) c: vec3<f32>) -> @location(0) vec4<f32> {
                     uniforms: vec![],
                     storage: None,
                     raster_flags: 0,
+                    polygon_mode: 0,
                     color_write_mask: 0xf,
                     clear_rect: None,
                     blend_constants: [0.0; 4],
@@ -12252,6 +12294,7 @@ fn main(@location(0) c: vec3<f32>) -> @location(0) vec4<f32> {
                     uniforms: vec![],
                     storage: None,
                     raster_flags: 0,
+                    polygon_mode: 0,
                     color_write_mask: 0xf,
                     clear_rect: None,
                     blend_constants: [0.0; 4],
@@ -12346,6 +12389,7 @@ fn main(@location(0) c: vec3<f32>) -> @location(0) vec4<f32> {
             uniforms: vec![],
             storage: None,
             raster_flags: 0,
+            polygon_mode: 0,
             color_write_mask: 0xf,
             clear_rect: None,
             blend_constants: [0.0; 4],
@@ -12444,6 +12488,7 @@ fn main(@location(0) c: vec3<f32>) -> @location(0) vec4<f32> {
                     uniforms: vec![],
                     storage: None,
                     raster_flags: 0,
+                    polygon_mode: 0,
                     color_write_mask: 0xf,
                     clear_rect: None,
                     blend_constants: [0.0; 4],
@@ -12548,6 +12593,7 @@ fn main(@location(0) c: vec3<f32>) -> @location(0) vec4<f32> {
                     uniforms: vec![UniformBlock { binding: 0, bytes: &ubo }],
                     storage: None,
                     raster_flags: 0,
+                    polygon_mode: 0,
                     color_write_mask: 0xf,
                     clear_rect: None,
                     blend_constants: [0.0; 4],
@@ -12639,6 +12685,7 @@ fn main(@location(0) c: vec3<f32>) -> @location(0) vec4<f32> {
                     uniforms: vec![],
                     storage: Some(StorageBlock { binding: 0, bytes: &ssbo }),
                     raster_flags: 0,
+                    polygon_mode: 0,
                     color_write_mask: 0xf,
                     clear_rect: None,
                     blend_constants: [0.0; 4],
@@ -12733,6 +12780,7 @@ fn main(@location(0) c: vec3<f32>) -> @location(0) vec4<f32> {
                     uniforms: vec![UniformBlock { binding: 0, bytes: &ubo }],
                     storage: Some(StorageBlock { binding: 1, bytes: &ssbo }),
                     raster_flags: 0,
+                    polygon_mode: 0,
                     color_write_mask: 0xf,
                     clear_rect: None,
                     blend_constants: [0.0; 4],
@@ -12849,6 +12897,7 @@ fn main(@location(0) c: vec3<f32>) -> @location(0) vec4<f32> {
                     uniforms: vec![UniformBlock { binding: 0, bytes: &ubo }],
                     storage: None,
                     raster_flags: 0,
+                    polygon_mode: 0,
                     color_write_mask: 0xf,
                     clear_rect: None,
                     blend_constants: [0.0; 4],
@@ -12954,6 +13003,7 @@ fn main(@location(0) c: vec3<f32>) -> @location(0) vec4<f32> {
                     uniforms: vec![],
                     storage: None,
                     raster_flags: rf,
+                    polygon_mode: 0,
                     color_write_mask: 0xf,
                     clear_rect: None,
                     blend_constants: [0.0; 4],
@@ -13033,6 +13083,7 @@ fn main(@location(0) c: vec3<f32>) -> @location(0) vec4<f32> {
                     uniforms: vec![],
                     storage: None,
                     raster_flags: rf,
+                    polygon_mode: 0,
                     color_write_mask: 0xf,
                     clear_rect: None,
                     blend_constants: [0.0; 4],
@@ -13124,6 +13175,7 @@ fn main(@location(0) c: vec3<f32>) -> @location(0) vec4<f32> {
                 uniforms: vec![],
                 storage: None,
                 raster_flags: additive,
+                polygon_mode: 0,
                 color_write_mask: 0xf,
                 clear_rect: None,
                 blend_constants: [0.0; 4],
@@ -13198,6 +13250,7 @@ fn main(@location(0) c: vec3<f32>) -> @location(0) vec4<f32> {
                     uniforms: vec![],
                     storage: None,
                     raster_flags: rf,
+                    polygon_mode: 0,
                     color_write_mask: 0xf,
                     clear_rect: None,
                     blend_constants: [0.0; 4],
@@ -13293,6 +13346,7 @@ fn main(@location(0) c: vec3<f32>) -> @location(0) vec4<f32> {
                     uniforms: vec![],
                     storage: None,
                     raster_flags: 0,
+                    polygon_mode: 0,
                     color_write_mask: 0xf,
                     clear_rect: None,
                     blend_constants: [0.0; 4],
@@ -13413,6 +13467,7 @@ fn main(@location(0) c: vec3<f32>) -> @location(0) vec4<f32> {
                 uniforms: vec![],
                 storage: None,
                 raster_flags: 0,
+                polygon_mode: 0,
                 color_write_mask: 0xf,
                 clear_rect: None,
                 blend_constants: [0.0; 4],
@@ -13524,6 +13579,7 @@ fn main(@location(0) c: vec3<f32>) -> @location(0) vec4<f32> {
                 uniforms: vec![],
                 storage: None,
                 raster_flags: 0,
+                polygon_mode: 0,
                 color_write_mask: 0xf,
                 clear_rect: None,
                 blend_constants: [0.0; 4],
@@ -13712,6 +13768,7 @@ fn main(@location(0) c: vec3<f32>) -> @location(0) vec4<f32> {
                     uniforms: vec![],
                     storage: None,
                     raster_flags: 0,
+                    polygon_mode: 0,
                     color_write_mask: 0xf,
                     clear_rect: None,
                     blend_constants: [0.0; 4],
@@ -13873,6 +13930,7 @@ fn main(@location(0) c: vec3<f32>) -> @location(0) vec4<f32> {
                             uniforms: vec![UniformBlock { binding: 0, bytes: ubo }],
                             storage: None,
                             raster_flags: 0,
+                            polygon_mode: 0,
                             color_write_mask: 0xf,
                             clear_rect: None,
                             blend_constants: [0.0; 4],
@@ -14050,6 +14108,7 @@ fn main(@location(0) c: vec3<f32>) -> @location(0) vec4<f32> {
                             uniforms: vec![UniformBlock { binding: 0, bytes: ubo }],
                             storage: None,
                             raster_flags: 0,
+                            polygon_mode: 0,
                             color_write_mask: 0xf,
                             clear_rect: None,
                             blend_constants: [0.0; 4],
@@ -14189,6 +14248,7 @@ fn main(@location(0) c: vec3<f32>) -> @location(0) vec4<f32> {
                     uniforms: vec![UniformBlock { binding: 0, bytes: ubo }],
                     storage: None,
                     raster_flags: 0,
+                    polygon_mode: 0,
                     color_write_mask: 0xf,
                     clear_rect: None,
                     blend_constants: [0.0; 4],
@@ -14359,6 +14419,7 @@ fn main(@location(0) c: vec3<f32>) -> @location(0) vec4<f32> {
                     uniforms: vec![],
                     storage: None,
                     raster_flags: 0,
+                    polygon_mode: 0,
                     color_write_mask: 0xf,
                     clear_rect: None,
                     blend_constants: [0.0; 4],

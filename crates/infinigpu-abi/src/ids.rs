@@ -269,7 +269,19 @@ pub const ABI_MAJOR: u16 = 0;
 /// placeholder — so every accelerated client window composited as a blank white rectangle inside a
 /// perfectly correct frame. `VkBufferImageCopy::bufferRowLength` takes the stride natively, so the
 /// host strides its read and nothing is copied or repacked.
-pub const ABI_MINOR: u16 = 27;
+///
+/// v28 closes the last item on zink's BASE-requirement list: [`crate::wire::ForwardedCmdListTail`]
+/// grows one word (132 → 136 B, `polygon_mode` appended) so `VK_POLYGON_MODE_LINE`/`POINT` reach the
+/// host's rasterizer and the ICD can advertise `fillModeNonSolid` truthfully. `0` is `FILL`, which is
+/// what every earlier payload meant, so a zero-filled tail rasterizes identically — but the struct
+/// SIZE changed, so gate on `negotiated_minor >= 28`.
+///
+/// The live guest printed "WARNING: Some incorrect rendering might occur because the selected Vulkan
+/// device (infinigpu (A5000 remote)) doesn't support base Zink requirements: fillModeNonSolid", and
+/// it was the ONLY entry on that list — every other base feature was already satisfied. Advertising
+/// it without this word would have been the exact failure mode the 0.25 note records for
+/// `raster_samples`: an unhonoured advertisement is not a no-op, it is a path change.
+pub const ABI_MINOR: u16 = 28;
 
 /// Packed `ABI_VERSION` register value (`major << 16 | minor`).
 pub const fn abi_version() -> u32 {

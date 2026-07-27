@@ -70,11 +70,14 @@ _Static_assert(offsetof(struct ForwardedBatchTail, data_offset) == 4, "Forwarded
  * blend_constants[4], and to 128 B in 0.23 with the per-instance vertex stream instance_stride +
  * instance_data_len). The encoder in infinigpu_forwarded.c depends on these exact sizes so the
  * trailing sections land where the host decoder reads them. */
-_Static_assert(sizeof(struct ForwardedCmdListTail) == 132, "ForwardedCmdListTail size");
+_Static_assert(sizeof(struct ForwardedCmdListTail) == 136, "ForwardedCmdListTail size");
 /* ABI 0.25 appended raster_samples — the MSAA count behind desktop GL 3.1 (Mesa gates ver_3_0 on
  * MaxSamples >= 4, src/mesa/main/version.c:272). Appended after the last 0.23 field, so every offset
  * above is unmoved and an older prefix still parses identically. */
 _Static_assert(offsetof(struct ForwardedCmdListTail, raster_samples) == 128, "ForwardedCmdListTail.raster_samples offset");
+/* ABI 0.28 appended polygon_mode — VkPolygonMode verbatim, so `fillModeNonSolid` can be advertised
+ * truthfully (zink lists it among its BASE requirements). */
+_Static_assert(offsetof(struct ForwardedCmdListTail, polygon_mode) == 132, "ForwardedCmdListTail.polygon_mode offset");
 _Static_assert(offsetof(struct ForwardedCmdListTail, vertex_stride) == 16, "ForwardedCmdListTail.vertex_stride offset");
 _Static_assert(offsetof(struct ForwardedCmdListTail, draw_count) == 36, "ForwardedCmdListTail.draw_count offset");
 _Static_assert(offsetof(struct ForwardedCmdListTail, push_const_len) == 48, "ForwardedCmdListTail.push_const_len offset");

@@ -133,6 +133,9 @@ unsafe extern "C" {
         // attr count, a stride) the fixture would silently become a multisample payload and the
         // byte-for-byte batch fixtures would stop being reproducible across build profiles.
         raster_samples: u32,
+        // ABI 0.28 POLYGON MODE, declared for the same reason raster_samples is: the C definition
+        // requires it, and an argument the Rust side omits is read off an uninitialised stack slot.
+        polygon_mode: u32,
     ) -> usize;
 
     // The EDS1 static-vs-dynamic state resolver the ICD's driver_submit uses to fold the app's
@@ -334,6 +337,9 @@ pub fn encode_forwarded_cmdlist(
             // through this wrapper and its 15 call sites; until that lands, the multisample wire field
             // is proven only by the host-side GPU test, not by the C-vs-Rust byte comparison.
             1,
+            // ABI 0.28 `polygon_mode`: FILL, which is what every payload before 0.28 meant, so the
+            // byte-for-byte fixtures are unchanged.
+            infinigpu_abi::wire::polygon_mode::FILL,
         )
     };
     assert!(n > 0, "C cmdlist encoder returned 0 (degenerate geometry or did not fit)");

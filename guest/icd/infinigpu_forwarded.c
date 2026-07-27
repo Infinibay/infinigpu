@@ -25,7 +25,7 @@ _Static_assert(offsetof(struct VulkanWorkload, scanout_addr) == 32, "scanout_add
  * depth range + its draw_flags marker) and 64 B in 0.23 (first_instance); VertexAttrWire to 16 B in 0.23
  * (the flags word naming the attribute's stream) — both arrays are memcpy'd wholesale, so their STRIDE
  * has to agree with the host or every trailing section shifts. */
-_Static_assert(sizeof(struct ForwardedCmdListTail) == 132, "ForwardedCmdListTail is 132 bytes");
+_Static_assert(sizeof(struct ForwardedCmdListTail) == 136, "ForwardedCmdListTail is 136 bytes");
 _Static_assert(sizeof(struct VertexAttrWire) == 16, "VertexAttrWire is 16 bytes");
 _Static_assert(sizeof(struct DrawCmdWire) == 64, "DrawCmdWire is 64 bytes");
 /* TextureDescWire grew to 20 B in 0.16 (format), 28 B in 0.19 (the guest-side (set, binding) the host
@@ -120,7 +120,11 @@ size_t infinigpu_encode_forwarded_cmdlist(
     const float blend_constants[4],
     /* ABI 0.25 MULTISAMPLE. Plain sample count: 0/1 ⇒ single-sample (the pre-0.25 payload byte for
      * byte), otherwise 2 or 4. See ForwardedCmdListTail::raster_samples for what the host does with it. */
-    uint32_t raster_samples)
+    uint32_t raster_samples,
+    /* ABI 0.28 POLYGON MODE. VkPolygonMode verbatim: 0 FILL / 1 LINE / 2 POINT. 0 is the pre-0.28
+     * payload byte for byte; anything above POINT is clamped to FILL here so the wire only ever
+     * carries a value the host agreed to, and the host still rejects out-of-range fail-closed. */
+    uint32_t polygon_mode)
 {
 	const size_t vbytes = (size_t)vspirv_words * 4u;
 	const size_t fbytes = (size_t)fspirv_words * 4u;
@@ -188,6 +192,8 @@ size_t infinigpu_encode_forwarded_cmdlist(
 	/* Normalise 0 to 1 so the host sees one spelling of "single sample"; both mean the same on the
 	 * wire, and a pre-0.25 guest leaves the word zero. */
 	tail.raster_samples = (raster_samples == 0u) ? 1u : raster_samples;
+	tail.polygon_mode = (polygon_mode <= INFINIGPU_POLYGON_MODE_MAX) ? polygon_mode
+	                                                                : INFINIGPU_POLYGON_MODE_FILL;
 	tail.index_data_len = index_data_len;
 	tail.index_type = index_type;
 	tail.draw_count = draw_count;

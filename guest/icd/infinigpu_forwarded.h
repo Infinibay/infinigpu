@@ -122,6 +122,14 @@
 #define INFINIGPU_VFORMAT_B8G8R8A8_UNORM 26u
 #define INFINIGPU_VFORMAT_A2B10G10R10_UNORM_PACK32 27u
 
+/* Mirror of infinigpu_abi::wire::polygon_mode (ABI 0.28 — ForwardedCmdListTail.polygon_mode). The
+ * VkPolygonMode values verbatim, so the capture site can forward VkPipelineRasterizationStateCreateInfo
+ * ::polygonMode without a translation table that could drift. */
+#define INFINIGPU_POLYGON_MODE_FILL  0u
+#define INFINIGPU_POLYGON_MODE_LINE  1u
+#define INFINIGPU_POLYGON_MODE_POINT 2u
+#define INFINIGPU_POLYGON_MODE_MAX   INFINIGPU_POLYGON_MODE_POINT
+
 /* Mirror of infinigpu_abi::wire::tex_format (ABI 0.16 — TextureDescWire.format). Sampled-texture pixel
  * formats; 0 = RGBA8_UNORM (the pre-0.16 default, so a zero field is byte-compatible). data_len =
  * width*height*bytes_per_pixel. Keep in sync with the Rust `tex_format` module + `map_tex_format`. */
@@ -493,7 +501,10 @@ size_t infinigpu_encode_forwarded_cmdlist(
     const float blend_constants[4],
     /* ABI 0.25 MULTISAMPLE. Plain sample count: 0/1 ⇒ single-sample (the pre-0.25 payload byte for
      * byte), otherwise 2 or 4. See ForwardedCmdListTail::raster_samples for what the host does with it. */
-    uint32_t raster_samples);
+    uint32_t raster_samples,
+    /* ABI 0.28 POLYGON MODE. VkPolygonMode verbatim (0 FILL / 1 LINE / 2 POINT) — the channel that
+     * lets the ICD advertise `fillModeNonSolid` truthfully instead of rasterizing wireframe filled. */
+    uint32_t polygon_mode);
 
 /* ---- ABI 0.24 SEGMENT BATCHING -------------------------------------------------------------- */
 

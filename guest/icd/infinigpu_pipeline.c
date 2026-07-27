@@ -251,6 +251,19 @@ infinigpu_graphics_pipeline_init(struct infinigpu_device *dev,
          p->raster_samples = s;
    }
 
+   /* ABI 0.28: the polygon mode, forwarded verbatim (the wire values ARE VkPolygonMode). Only FILL
+    * existed on the wire before, so a pipeline that never asks for anything else encodes exactly what
+    * it always did. The other two are honoured because the ICD advertises `fillModeNonSolid` — which
+    * zink lists among its BASE requirements, and which it warned about on this device until this
+    * field existed. A mode outside the trio (an extension's) degrades to FILL rather than travelling
+    * as a number the host would have to reject and lose the frame over. */
+   p->polygon_mode = INFINIGPU_POLYGON_MODE_FILL;
+   if (ci->pRasterizationState) {
+      const uint32_t pm = (uint32_t)ci->pRasterizationState->polygonMode;
+      if (pm <= INFINIGPU_POLYGON_MODE_MAX)
+         p->polygon_mode = pm;
+   }
+
    /* Phase-2d-A5: pack the static rasterization + blend state into a ForwardedCmdListTail.raster_flags
     * bitfield the host applies in build_pipeline (which otherwise hardcodes cull NONE / CCW / blend off).
     * VkCullModeFlagBits NONE/FRONT/BACK/FRONT_AND_BACK are 0/1/2/3 — identical to INFINIGPU_CULL_*; the

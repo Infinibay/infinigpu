@@ -2148,7 +2148,7 @@ infinigpu_replay_cmdlist(struct infinigpu_device *dev, struct infinigpu_cmd_buff
        * already correct without a new comparison: two different sample counts cannot share one render
        * pass, and they also cannot share one VkPipeline, so `bound_pipeline != p->bound_pipeline` —
        * the FIRST test in infinigpu_state_differs — has already split the segment. */
-      p->raster_samples);
+      p->raster_samples, p->polygon_mode);
    if (igpu_perf_on) {
       perf_ser_ns = os_time_get_nano() - t_ser;
       igpu_perf_record(IGPU_PERF_SERIALIZE, perf_ser_ns);

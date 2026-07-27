@@ -664,6 +664,23 @@ infinigpu_get_features(struct vk_features *f)
       .shaderCullDistance  = true,
       .scalarBlockLayout   = true,
 
+      /* fillModeNonSolid — the LAST entry on zink's base-requirement list for this device, and it
+       * stayed false until the wire could carry the mode. The live guest printed exactly:
+       *   "WARNING: Some incorrect rendering might occur because the selected Vulkan device
+       *    (infinigpu (A5000 remote)) doesn't support base Zink requirements: fillModeNonSolid"
+       * with nothing else listed, so this single bit is the whole gap.
+       *
+       * Honoured end to end since ABI 0.28: infinigpu_pipeline.c captures
+       * VkPipelineRasterizationStateCreateInfo::polygonMode, it rides as
+       * ForwardedCmdListTail::polygon_mode (the VkPolygonMode values verbatim), and the host sets it
+       * on the pipeline it builds. Without that channel the bit would have been the 0.25
+       * raster_samples mistake again — zink would have started emitting LINE/POINT pipelines and the
+       * host would have rasterized every one of them filled, which is silent wrongness, not a no-op.
+       *
+       * Line WIDTH is NOT promised: wideLines stays false, so the only legal width is 1.0 and no
+       * channel is needed for it. */
+      .fillModeNonSolid    = true,
+
       /* independentBlend: THE single cap that lifts zink→infinigpu off GL 1.5. zink maps it to the
        * gallium `blend_equation_separate` cap (zink_screen.c: caps->blend_equation_separate =
        * feats.features.independentBlend), which st/mesa turns into GL_EXT_blend_equation_separate — and

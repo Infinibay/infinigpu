@@ -1116,6 +1116,42 @@ pub struct ForwardedCmdListTail {
     /// and a depth-tested MSAA pass is the common case (it is what an app asking for a multisampled
     /// FBO with depth gets). The depth buffer is transient too and is never resolved or read back.
     pub raster_samples: u32,
+    /// `VkPolygonMode` for this segment (ABI 0.28): `0` FILL, `1` LINE, `2` POINT — the enum values
+    /// verbatim. `0` is what every payload before 0.28 implicitly meant, so a zero-filled tail
+    /// rasterizes exactly as it always did; the host rejects anything above `2` fail-closed rather
+    /// than guessing. (The tail SIZE changed 132 → 136 B, so a pre-0.28 guest must not talk to a 0.28
+    /// host at all: gate on `negotiated_minor >= 28`.)
+    ///
+    /// **Why it needs its own word.** [`raster_flags`](Self::raster_flags) is out of bits — 0–2 cull
+    /// and winding, 3 blend, 4–29 the blend equation, 30 `BLEND_CUSTOM` — the same reason
+    /// `raster_samples` got a word of its own in 0.25.
+    ///
+    /// **Why it exists at all.** zink checks `fillModeNonSolid` in its BASE requirements
+    /// (`zink_screen.c` `check_base_requirements`) and prints "Some incorrect rendering might occur
+    /// because the selected Vulkan device doesn't support base Zink requirements: fillModeNonSolid"
+    /// when it is missing — which is what the live guest printed. Without the feature the ICD cannot
+    /// honour `glPolygonMode(GL_LINE)`: wireframe silently renders filled, the exact quiet wrongness
+    /// this project's advertise-means-implement rule exists to stop. With this word the guest can
+    /// advertise the feature truthfully, because the mode now reaches the host's
+    /// `VkPipelineRasterizationStateCreateInfo::polygonMode`.
+    ///
+    /// Line WIDTH is deliberately not carried: `wideLines` stays off, so the only legal width is
+    /// 1.0, which is the pipeline's default and needs no channel.
+    pub polygon_mode: u32,
+}
+
+/// [`ForwardedCmdListTail::polygon_mode`] values — `VkPolygonMode` verbatim (ABI 0.28).
+pub mod polygon_mode {
+    /// `VK_POLYGON_MODE_FILL` — the default, and what a zero-filled tail means.
+    pub const FILL: u32 = 0;
+    /// `VK_POLYGON_MODE_LINE` — wireframe; needs the `fillModeNonSolid` device feature.
+    pub const LINE: u32 = 1;
+    /// `VK_POLYGON_MODE_POINT` — points; needs `fillModeNonSolid` too.
+    pub const POINT: u32 = 2;
+    /// Largest value the wire may carry. A host MUST reject anything above this rather than clamp:
+    /// a mode neither side agrees on is a disagreement about the encoding, and rasterizing filled
+    /// "just in case" is the silent-wrongness outcome the field exists to prevent.
+    pub const MAX: u32 = POINT;
 }
 
 /// One sampled texture in a [`ForwardedCmdListTail`] (in the fixed-array region after the draws).

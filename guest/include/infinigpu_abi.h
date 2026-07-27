@@ -731,6 +731,30 @@ struct ForwardedCmdListTail {
    * FBO with depth gets). The depth buffer is transient too and is never resolved or read back.
    */
   uint32_t raster_samples;
+  /**
+   * `VkPolygonMode` for this segment (ABI 0.28): `0` FILL, `1` LINE, `2` POINT — the enum values
+   * verbatim. `0` is what every payload before 0.28 implicitly meant, so a zero-filled tail
+   * rasterizes exactly as it always did; the host rejects anything above `2` fail-closed rather
+   * than guessing. (The tail SIZE changed 132 → 136 B, so a pre-0.28 guest must not talk to a 0.28
+   * host at all: gate on `negotiated_minor >= 28`.)
+   *
+   * **Why it needs its own word.** [`raster_flags`](Self::raster_flags) is out of bits — 0–2 cull
+   * and winding, 3 blend, 4–29 the blend equation, 30 `BLEND_CUSTOM` — the same reason
+   * `raster_samples` got a word of its own in 0.25.
+   *
+   * **Why it exists at all.** zink checks `fillModeNonSolid` in its BASE requirements
+   * (`zink_screen.c` `check_base_requirements`) and prints "Some incorrect rendering might occur
+   * because the selected Vulkan device doesn't support base Zink requirements: fillModeNonSolid"
+   * when it is missing — which is what the live guest printed. Without the feature the ICD cannot
+   * honour `glPolygonMode(GL_LINE)`: wireframe silently renders filled, the exact quiet wrongness
+   * this project's advertise-means-implement rule exists to stop. With this word the guest can
+   * advertise the feature truthfully, because the mode now reaches the host's
+   * `VkPipelineRasterizationStateCreateInfo::polygonMode`.
+   *
+   * Line WIDTH is deliberately not carried: `wideLines` stays off, so the only legal width is
+   * 1.0, which is the pipeline's default and needs no channel.
+   */
+  uint32_t polygon_mode;
 };
 
 /**

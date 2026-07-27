@@ -506,6 +506,11 @@ pub struct OwnedGeometry {
     /// Phase-2d-A5 static rasterization+blend state (`ForwardedCmdListTail::raster_flags`); `0` ⇒
     /// cull NONE / front-face CCW / blend off (the pre-0.12 default).
     pub raster_flags: u32,
+    /// `VkPolygonMode` for this mesh (ABI 0.28), range-checked at decode: `0` FILL / `1` LINE /
+    /// `2` POINT. `0` is the pre-0.28 meaning, so an older payload rasterizes filled exactly as it
+    /// did — and a value above POINT fails the submit rather than being clamped, because a mode the
+    /// two sides do not agree on is a disagreement about the encoding, not a rounding error.
+    pub polygon_mode: u32,
     /// Per-channel colour write enable (ABI 0.17), already unpacked from
     /// `ForwardedCmdListTail::color_write_mask` into plain `VkColorComponentFlags` bits — so a
     /// pre-0.17 payload (field `0`, `SET` clear) arrives here as `RGBA`, the value the host used to
@@ -683,6 +688,7 @@ impl OwnedForwardedDraw {
                     bytes: &s.bytes,
                 }),
                 raster_flags: g.raster_flags,
+                polygon_mode: g.polygon_mode,
                 color_write_mask: g.color_write_mask,
                 clear_rect: g.clear_rect,
                 blend_constants: g.blend_constants,
@@ -1242,6 +1248,12 @@ pub fn decode_forwarded_cmdlist(payload: &[u8], max_bytes: usize) -> Option<Owne
         None
     };
 
+    // ABI 0.28: a polygon mode neither side names is a disagreement about this field's encoding, not
+    // a value to round off. Reject the whole submit rather than rasterize filled and call it success —
+    // the same fail-closed rule the swizzle and the row pitch follow.
+    if tail.polygon_mode > infinigpu_abi::wire::polygon_mode::MAX {
+        return None;
+    }
     Some(OwnedForwardedDraw {
         vertex_spirv,
         fragment_spirv,
@@ -1275,6 +1287,11 @@ pub fn decode_forwarded_cmdlist(payload: &[u8], max_bytes: usize) -> Option<Owne
             uniforms,
             storage,
             raster_flags: tail.raster_flags,
+            // ABI 0.28. Range-checked here, at the trust boundary, so the replayer can map it without
+            // re-validating: a mode above POINT means the two sides disagree about this field's
+            // encoding, and rasterizing "filled just in case" is the silent wrongness the field
+            // exists to prevent. `0` (FILL) is any pre-0.28 zero-filled tail.
+            polygon_mode: tail.polygon_mode,
             // ABI 0.17: unpack once here so everything downstream sees plain VkColorComponentFlags.
             // `SET` clear (a pre-0.17 guest, or any zero-filled tail) ⇒ RGBA — the mask the host's
             // build_pipeline hardcoded, so an older payload renders identically.
@@ -4996,6 +5013,8 @@ mod tests {
             // ABI 0.25: this synthetic payload is single-sample, which is also what a zero-filled
             // (pre-0.25) tail means — so the builder stays byte-identical to what it produced before.
             raster_samples: 1,
+            // ABI 0.28: FILL, the mode every pre-0.28 payload implied.
+            polygon_mode: 0,
             vertex_spirv_len: vspv.len() as u32,
             fragment_spirv_len: fspv.len() as u32,
             vertex_entry_len: ve.len() as u32,
@@ -5423,6 +5442,50 @@ mod tests {
         let mut bad = payload.clone();
         bad[tex0 + 28..tex0 + 32].copy_from_slice(&(tex_swizzle::MAX + 1).to_le_bytes());
         assert!(decode_forwarded_cmdlist(&bad, CAP).is_none(), "an unknown swizzle code is rejected");
+    }
+
+    /// ABI 0.28: the polygon mode reaches the host, and a mode neither side names fails the submit.
+    ///
+    /// This is the channel behind advertising `fillModeNonSolid`. zink lists that feature among its
+    /// BASE requirements and warned about it on this device ("Some incorrect rendering might occur
+    /// ... doesn't support base Zink requirements: fillModeNonSolid"). Advertising it without a wire
+    /// field would repeat the ABI 0.25 lesson exactly: zink would start building LINE/POINT pipelines
+    /// and the host would rasterize every one of them filled — an unhonoured advertisement is a path
+    /// change, not a no-op.
+    #[test]
+    fn forwarded_cmdlist_decodes_the_polygon_mode() {
+        use infinigpu_abi::wire::{polygon_mode, vk_vformat, DrawCmdWire, VertexAttrWire};
+        const CAP: usize = 64 * 1024 * 1024;
+        const MAGIC: u32 = 0x0723_0203;
+        let vspirv: [u32; 2] = [MAGIC, 0x11];
+        let fspirv: [u32; 2] = [MAGIC, 0x22];
+        let attrs = [VertexAttrWire { location: 0, format: vk_vformat::R32G32_SFLOAT, offset: 0, flags: 0 }];
+        let vdata = vec![0u8; 24];
+        let draws = [DrawCmdWire { count: 3, instance_count: 1, first: 0, vertex_offset: 0, vp_x: 0.0, vp_y: 0.0, vp_w: 0.0, vp_h: 0.0, sc_x: 0, sc_y: 0, sc_w: 0, sc_h: 0, vp_min_depth: 0.0, vp_max_depth: 0.0, draw_flags: 0, first_instance: 0 }];
+        let payload = encode_forwarded_cmdlist(
+            8, 8, [0.0; 4], 0, &vspirv, &fspirv, c"m", c"m", 8, &attrs, &vdata, &[], false, 0, 0, &[],
+            &draws, &[], &[], &[], 0, 0, 0, &[], 0,
+        );
+        // The builder emits FILL, which is also what every pre-0.28 payload meant.
+        let g = decode_forwarded_cmdlist(&payload, CAP).expect("decodes").geometry.expect("geometry");
+        assert_eq!(g.polygon_mode, polygon_mode::FILL, "a zero word is FILL, the historical mode");
+
+        // `polygon_mode` is the LAST word of the 136-byte tail, i.e. at tail offset 132. The tail
+        // follows the 40-byte VulkanWorkload header, as in the swizzle test above.
+        let pm_off = 40 + std::mem::size_of::<infinigpu_abi::wire::ForwardedCmdListTail>() - 4;
+        for mode in [polygon_mode::LINE, polygon_mode::POINT] {
+            let mut p = payload.clone();
+            p[pm_off..pm_off + 4].copy_from_slice(&mode.to_le_bytes());
+            let g = decode_forwarded_cmdlist(&p, CAP).expect("decodes").geometry.expect("geometry");
+            assert_eq!(g.polygon_mode, mode, "the mode reaches the host verbatim");
+        }
+        let mut bad = payload.clone();
+        bad[pm_off..pm_off + 4].copy_from_slice(&(polygon_mode::MAX + 1).to_le_bytes());
+        assert!(
+            decode_forwarded_cmdlist(&bad, CAP).is_none(),
+            "an unknown polygon mode is a disagreement about the encoding — fail the submit, do not \
+             rasterize filled and call it success"
+        );
     }
 
     /// ABI 0.27: a texture whose rows carry PADDING decodes at its declared pitch, and an
