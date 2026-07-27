@@ -135,6 +135,11 @@ pub struct Counters {
     /// hold nearly all of what `tex_miss` used to carry, and `tex_miss` should settle at the number of
     /// textures that genuinely appeared for the first time.
     pub tex_refresh: u64,
+    /// Texture uploads (new or refreshed) whose pixels the GPU read straight out of the guest's own
+    /// imported pages — no staging buffer and no host memcpy. Read it against `tex_miss + tex_refresh`:
+    /// the importer degrades by falling back to the staged copy, so a number well short of that sum
+    /// means most uploads are still paying the ~1.3 ms/8.3 MB copy this path exists to remove.
+    pub tex_zerocopy: u64,
     /// Resident-texture uploads whose source bytes changed mid-staging and were therefore filed under
     /// an unreachable key rather than cached (see `HostGpu::resolve_frame_textures`). Must stay 0;
     /// non-zero means a guest is mutating a texture it is concurrently sampling.
@@ -344,7 +349,7 @@ impl SubmitProfiler {
         let c = &self.counters;
         info!(
             "profile vm={}   counters: submits={} first={} last={} elided={} zerocopy={} preloads={} \
-             payload={:.1}MiB tex={:.1}MiB tex_resid={:.1}MiB pipeline={}h/{}m tex_cache={}h/{}m/{}r/{}vol \
+             payload={:.1}MiB tex={:.1}MiB tex_resid={:.1}MiB pipeline={}h/{}m tex_cache={}h/{}m/{}r/{}zc/{}vol \
              presents={} (full={}) present_read={:.1}MiB batches={} (segs={}, {:.2}/batch)",
             self.vm_id,
             c.submits,
@@ -361,6 +366,7 @@ impl SubmitProfiler {
             c.tex_hit,
             c.tex_miss,
             c.tex_refresh,
+            c.tex_zerocopy,
             c.tex_volatile,
             c.presents,
             c.present_full,

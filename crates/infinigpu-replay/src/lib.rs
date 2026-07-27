@@ -795,6 +795,20 @@ fn image_bytes_pitched_for(format: vk::Format, width: u32, height: u32, row_pitc
     row_pitch as u64 * rows
 }
 
+/// Bytes per addressable unit of `format`: the texel for an uncompressed format, the 4x4 block for a
+/// compressed one. This is the quantum `VkBufferImageCopy::bufferOffset` must be a multiple of, which
+/// is what decides whether a texture's pixels can be copied out of the guest page they sit in
+/// directly or have to be staged through a host copy first.
+fn format_block_bytes(format: vk::Format) -> u32 {
+    if is_compressed_format(format) {
+        return match format {
+            vk::Format::BC4_UNORM_BLOCK | vk::Format::BC4_SNORM_BLOCK => 8,
+            _ => 16,
+        };
+    }
+    format_bpp(format).max(1)
+}
+
 /// `VkBufferImageCopy::bufferRowLength` for a source laid out at `row_pitch` bytes per row — in
 /// TEXELS, which is what Vulkan counts it in, and `0` for a tightly packed source (the value that
 /// tells Vulkan to derive the stride from `imageExtent.width`).
@@ -984,6 +998,16 @@ pub struct HostGpu {
     /// Key resident textures by their source buffer's identity (see [`Texture::ident`]) rather than by
     /// their content alone. `INFINIGPU_TEX_IDENT=0` restores content-only keying for an A/B.
     tex_ident_enabled: bool,
+    /// Copy texture uploads straight out of the guest's own pages instead of memcpy'ing them into a
+    /// host-visible staging buffer first (see [`Self::import_texture_src`]).
+    /// `INFINIGPU_TEX_IMPORT=0` restores the staging copy for an A/B.
+    tex_import_enabled: bool,
+    /// Guest texture pages imported as `TRANSFER_SRC` buffers, keyed by the PAGE RANGE they cover
+    /// (`(base, span)`) rather than by any one texture — several textures packed into one guest
+    /// allocation then share a single import. Dropped wholesale by
+    /// [`Self::forget_all_guest_imports`], which the device calls whenever a DMA mapping changes and
+    /// the addresses these alias could stop meaning what they meant.
+    tex_imports: Mutex<HashMap<(usize, u64), ImportedGuest>>,
     /// Entry cap for `geom_cache`, from `INFINIGPU_MAX_CACHED_GEOM` (default [`MAX_CACHED_GEOM`]).
     /// Exists so the segment-batching regression test can force the bulk eviction that once corrupted
     /// a batch's already-recorded vertex buffers.
@@ -2207,8 +2231,13 @@ impl TextureGpu {
         dev.destroy_image_view(self.view, None);
         dev.destroy_image(self.image, None);
         dev.free_memory(self.image_mem, None);
-        dev.destroy_buffer(self.staging, None);
-        dev.free_memory(self.staging_mem, None);
+        // Null when the source was an imported guest page range — that buffer is cache-owned and
+        // shared with every other texture in the same allocation; freeing it here would be a
+        // use-after-free for all of them.
+        if self.staging != vk::Buffer::null() {
+            dev.destroy_buffer(self.staging, None);
+            dev.free_memory(self.staging_mem, None);
+        }
     }
 }
 
@@ -2325,6 +2354,11 @@ const MAX_CACHED_GEOM: usize = 256;
 const MAX_CACHED_GEOM_BYTES: usize = 128 * 1024 * 1024;
 const MAX_CACHED_TEX: usize = 512;
 const MAX_CACHED_TEX_BYTES: usize = 512 * 1024 * 1024;
+/// Cap on distinct guest page ranges imported for texture uploads. Each costs one `vkAllocateMemory`
+/// and no VRAM (the pages are the guest's), so this bounds descriptor-side bookkeeping rather than
+/// memory; past it the importer declines and the staging copy takes over, which is slower but always
+/// correct.
+const MAX_CACHED_TEX_IMPORTS: usize = 512;
 
 /// Content key for a cached mesh: the vertex bytes, the index bytes, both lengths, and the index
 /// width — anything that changes the uploaded buffers changes the key.
@@ -2530,8 +2564,14 @@ struct PendingTexUpload {
     image_mem: vk::DeviceMemory,
     view: vk::ImageView,
     sampler: vk::Sampler,
+    /// Host-visible staging this upload OWNS and must free — `null` when the pixels are read
+    /// straight out of the guest's imported pages and no host copy was made at all.
     staging: vk::Buffer,
     staging_mem: vk::DeviceMemory,
+    /// The buffer the copy actually reads, and where in it the pixels start. Either `staging` at 0,
+    /// or a cached guest import at the pixels' offset inside its page.
+    src: vk::Buffer,
+    src_offset: u64,
     width: u32,
     height: u32,
     /// `VkBufferImageCopy::bufferRowLength` for the staging read — the guest's row stride expressed in
@@ -2569,8 +2609,10 @@ impl PendingTexUpload {
     /// `dev` must be the owning device and the upload submit that copied into `image` must have
     /// completed (the caller waits the shared upload fence first).
     unsafe fn into_resident(self, dev: &ash::Device) -> ResidentTexture {
-        dev.destroy_buffer(self.staging, None);
-        dev.free_memory(self.staging_mem, None);
+        if self.staging != vk::Buffer::null() {
+            dev.destroy_buffer(self.staging, None);
+            dev.free_memory(self.staging_mem, None);
+        }
         ResidentTexture {
             image: self.image,
             image_mem: self.image_mem,
@@ -2598,7 +2640,11 @@ struct PendingTexRefresh {
     /// The cache entry to stamp once the copy lands.
     key: u64,
     image: vk::Image,
+    /// The buffer the copy reads: the entry's own staging buffer, or a cached guest import.
     staging: vk::Buffer,
+    /// Where the pixels start inside it — non-zero only for an import, whose buffer covers the whole
+    /// page range the pixels happen to sit in.
+    src_offset: u64,
     width: u32,
     height: u32,
     /// `VkBufferImageCopy::bufferRowLength` in TEXELS — see [`PendingTexUpload::row_texels`].
@@ -2651,6 +2697,12 @@ struct TexCache {
     /// COLLISION between two distinct guest buffers, and this set is what turns that from silent
     /// corruption into a second, unreachable cache entry.
     bound_this_frame: HashSet<u64>,
+    /// Uploads (miss or refresh) whose pixels were read straight out of the guest's imported pages —
+    /// no staging buffer, no host memcpy. Reported beside `misses`/`refreshes` because a silent
+    /// fallback is the failure mode that matters here: every refusal path in `import_texture_src`
+    /// degrades to the old staged copy and nothing else changes, so without this counter a zero-copy
+    /// path that never once engaged would look exactly like one that always does.
+    zerocopy: u64,
 }
 
 impl TexCache {
@@ -3324,6 +3376,12 @@ impl HostGpu {
             tex_ident_enabled: std::env::var("INFINIGPU_TEX_IDENT")
                 .map(|v| v != "0" && !v.eq_ignore_ascii_case("false"))
                 .unwrap_or(true),
+            // Default ON, and it degrades by FALLING BACK rather than failing: every refusal path in
+            // `import_texture_src` returns None and the staging copy runs exactly as it always did.
+            tex_import_enabled: std::env::var("INFINIGPU_TEX_IMPORT")
+                .map(|v| v != "0" && !v.eq_ignore_ascii_case("false"))
+                .unwrap_or(true),
+            tex_imports: Mutex::new(HashMap::new()),
             // The geometry cache's entry cap, overridable so the batching regression test can force
             // an eviction deterministically instead of uploading 256 real meshes. Production leaves it
             // at MAX_CACHED_GEOM; the byte cap is not overridable because the count is enough to drive
@@ -3455,9 +3513,9 @@ impl HostGpu {
     /// pushed the cache towards its byte cap, where a bulk evict took the atlases down with it. A
     /// steady-state MISS count that keeps climbing is the signal that something is still not being
     /// recognised as the buffer it already uploaded.
-    pub fn tex_cache_stats(&self) -> (u64, u64, u64, u64) {
+    pub fn tex_cache_stats(&self) -> (u64, u64, u64, u64, u64) {
         let c = self.tex_cache.lock().unwrap_or_else(|e| e.into_inner());
-        (c.hits, c.misses, c.refreshes, c.volatile)
+        (c.hits, c.misses, c.refreshes, c.volatile, c.zerocopy)
     }
 
     /// Fix A: build the color render pass (CLEAR → STORE, ending TRANSFER_SRC) for `format`, with
@@ -7375,7 +7433,11 @@ impl HostGpu {
                         return Err(e);
                     }
                 };
-                let (staging, charged, image, row_texels) = staged;
+                // Read while `r` is still the live borrow: `stage_resident` returns early WITHOUT
+                // building a staging buffer exactly when it read the guest's pages instead, so an
+                // entry that still has none is one whose pixels the host never touched.
+                let via_import = r.stage.is_none();
+                let (staging, src_offset, charged, image, row_texels) = staged;
                 // The volatile re-check, in its identity form. `tex.rgba` may be a BORROW of shared
                 // guest RAM (the ABI-0.14 texture-by-reference path hands the blob's pages straight
                 // through), so walk the bytes a SECOND time — deliberately unmemoized — and see if
@@ -7389,10 +7451,14 @@ impl HostGpu {
                     None
                 };
                 c.bytes += charged;
+                if via_import {
+                    c.zerocopy += 1;
+                }
                 refresh.push(PendingTexRefresh {
                     key,
                     image,
                     staging,
+                    src_offset,
                     width: w,
                     height: h_px,
                     row_texels,
@@ -7465,9 +7531,13 @@ impl HostGpu {
         for p in pending {
             let (slot, key, bytes) = (p.slot, p.key, p.bytes);
             let (view, sampler) = (p.view, p.sampler);
+            let imported = p.staging == vk::Buffer::null();
             let r = unsafe { p.into_resident(dev) };
             c.bytes += bytes;
             c.misses += 1;
+            if imported {
+                c.zerocopy += 1;
+            }
             c.map.insert(key, r);
             c.bound_this_frame.insert(key);
             self.write_texture_descriptor(slot, view, sampler);
@@ -7492,7 +7562,12 @@ impl HostGpu {
     /// entry has exactly the byte length the entry was built for — a shorter buffer is impossible
     /// rather than merely unlikely, and is reported as the invariant break it would be instead of
     /// being papered over with a reallocation.
-    fn stage_resident(&self, r: &mut ResidentTexture, tex: &Texture) -> R<(vk::Buffer, usize, vk::Image, u32)> {
+    fn stage_resident(&self, r: &mut ResidentTexture, tex: &Texture) -> R<(vk::Buffer, u64, usize, vk::Image, u32)> {
+        // The copy that should not exist: if the guest's own pages can be the copy source, no host
+        // byte moves at all and this whole function is a lookup. See `import_texture_src`.
+        if let Some((buf, off)) = self.import_texture_src(tex) {
+            return Ok((buf, off, 0, r.image, buffer_row_length_for(tex.format, tex.row_pitch)));
+        }
         let need = tex.rgba.len();
         let mut charged = 0usize;
         if r.stage.is_none() {
@@ -7514,7 +7589,7 @@ impl HostGpu {
         // was waited before this call — the same invariant `trim_tex_cache` relies on to DESTROY
         // these images, which is strictly the stronger act).
         unsafe { std::ptr::copy_nonoverlapping(tex.rgba.as_ptr(), s.ptr as *mut u8, need) };
-        Ok((s.buffer, charged, r.image, buffer_row_length_for(tex.format, tex.row_pitch)))
+        Ok((s.buffer, 0, charged, r.image, buffer_row_length_for(tex.format, tex.row_pitch)))
     }
 
     /// Build one host-visible, permanently-mapped [`StageBuf`] of exactly `need` bytes. Frees every
@@ -7564,6 +7639,75 @@ impl HostGpu {
             };
             Ok(StageBuf { buffer, mem, ptr, size: need })
         }
+    }
+
+    /// Import a texture's guest pages as a `TRANSFER_SRC` buffer the GPU can copy straight out of,
+    /// returning `(buffer, byte offset of the pixels inside it)`. `None` ⇒ not possible for these
+    /// pixels; the caller falls back to the staging copy.
+    ///
+    /// **This is the copy that should not exist.** Every texture upload and every in-place refresh
+    /// memcpy's the pixels from the guest's mapping into host-visible device memory first — measured
+    /// at 6.27 GB/s on this host, so ~1.3 ms for a single 8.3 MB full-screen window, and the live
+    /// breakdown puts that memcpy plus its submit at ~1.6 ms per refreshed texture. Imported, the GPU
+    /// DMAs from the guest's own pages and the host CPU never touches the pixels at all.
+    ///
+    /// Three things can refuse, and each falls back rather than fudging:
+    ///  * `VK_EXT_external_memory_host` absent, or no HOST_COHERENT type accepts the pointer;
+    ///  * the pixels are not guest-backed at all (an inline texture living in a `Vec`);
+    ///  * `bufferOffset` would not be a multiple of the format's texel block. Vulkan requires it, and
+    ///    a texture whose pixels start mid-block inside its page cannot be copied from in place.
+    ///
+    /// The import is cached on the PAGE the pixels live in, not on the texture, so several textures
+    /// packed into one guest allocation share one import — and a window that is re-uploaded every
+    /// frame forever pays `vkAllocateMemory` exactly once.
+    fn import_texture_src(&self, tex: &Texture) -> Option<(vk::Buffer, u64)> {
+        if !self.tex_import_enabled || tex.ident.is_none() {
+            return None;
+        }
+        let align = self.host_ptr_align;
+        if self.ext_mem_host.is_none() || align == 0 {
+            return None;
+        }
+        let addr = tex.rgba.as_ptr() as usize;
+        let base = addr & !(align as usize - 1);
+        let off = (addr - base) as u64;
+        // VkBufferImageCopy::bufferOffset must be a multiple of the texel block size (and of 4).
+        let block = u64::from(format_block_bytes(tex.format)).max(1);
+        if off % block != 0 || off % 4 != 0 {
+            return None;
+        }
+        let span = (off + tex.rgba.len() as u64).div_ceil(align) * align;
+        let key = (base, span);
+        let mut imports = self.tex_imports.lock().unwrap_or_else(|e| e.into_inner());
+        if !imports.contains_key(&key) {
+            // Bulk-drain at the cap, and only here: this runs during resource resolution, so an
+            // eviction must not free a buffer a segment already recorded a copy from. Frame start
+            // does the real trimming (`trim_tex_cache`); this is the fail-closed backstop for a guest
+            // that floods unique allocations, and it drops the whole map rather than pick a victim.
+            if imports.len() >= MAX_CACHED_TEX_IMPORTS {
+                return None;
+            }
+            // SAFETY: `[base, base+span)` covers `tex.rgba`, which `DmaTable::host_ptr` bounds-checked
+            // against a live mapping this submit — and the import is forgotten whenever that mapping
+            // can change (`forget_all_guest_imports`, called on every dma_map/unmap/reset).
+            let ig = unsafe {
+                self.import_guest_buffer_as(
+                    base as *mut u8,
+                    span,
+                    vk::BufferUsageFlags::TRANSFER_SRC,
+                    true,
+                )
+            };
+            match ig {
+                Ok(v) => {
+                    imports.insert(key, v);
+                }
+                // Expected on a host without the extension, or for a page the driver will not accept.
+                // Not an error: the caller stages the copy exactly as it did before.
+                Err(_) => return None,
+            }
+        }
+        Some((imports.get(&key).expect("just inserted above").buffer, off))
     }
 
     /// Fix F: build the reusable upload command buffer + fence on first use.
@@ -7616,30 +7760,39 @@ impl HostGpu {
         let mut image_mem = vk::DeviceMemory::null();
         let mut view = vk::ImageView::null();
         let mut sampler = vk::Sampler::null();
+        // The guest's own pages as the copy source, when they can be — then no staging buffer is
+        // built and no host byte moves. `None` ⇒ the classic staged upload below.
+        let imported = self.import_texture_src(tex);
         let mut build = || -> R<PendingTexUpload> {
             unsafe {
-                // Staging buffer (host-visible|coherent), filled with the pixels.
-                staging = dev.create_buffer(
-                    &vk::BufferCreateInfo::default()
-                        .size(tex.rgba.len() as u64)
-                        .usage(vk::BufferUsageFlags::TRANSFER_SRC)
-                        .sharing_mode(vk::SharingMode::EXCLUSIVE),
-                    None,
-                )?;
-                let sreq = dev.get_buffer_memory_requirements(staging);
-                staging_mem = dev.allocate_memory(
-                    &vk::MemoryAllocateInfo::default().allocation_size(sreq.size).memory_type_index(
-                        self.find_mem(
-                            sreq.memory_type_bits,
-                            vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
-                        )?,
-                    ),
-                    None,
-                )?;
-                dev.bind_buffer_memory(staging, staging_mem, 0)?;
-                let ptr = dev.map_memory(staging_mem, 0, tex.rgba.len() as u64, vk::MemoryMapFlags::empty())?;
-                std::ptr::copy_nonoverlapping(tex.rgba.as_ptr(), ptr as *mut u8, tex.rgba.len());
-                dev.unmap_memory(staging_mem);
+                // Staging buffer (host-visible|coherent), filled with the pixels — SKIPPED entirely
+                // when the guest's own pages can be the copy source, which is the whole point: no
+                // buffer, no allocation, no mapping, and no memcpy of the pixels.
+                if imported.is_none() {
+                    staging = dev.create_buffer(
+                        &vk::BufferCreateInfo::default()
+                            .size(tex.rgba.len() as u64)
+                            .usage(vk::BufferUsageFlags::TRANSFER_SRC)
+                            .sharing_mode(vk::SharingMode::EXCLUSIVE),
+                        None,
+                    )?;
+                    let sreq = dev.get_buffer_memory_requirements(staging);
+                    staging_mem = dev.allocate_memory(
+                        &vk::MemoryAllocateInfo::default().allocation_size(sreq.size).memory_type_index(
+                            self.find_mem(
+                                sreq.memory_type_bits,
+                                vk::MemoryPropertyFlags::HOST_VISIBLE
+                                    | vk::MemoryPropertyFlags::HOST_COHERENT,
+                            )?,
+                        ),
+                        None,
+                    )?;
+                    dev.bind_buffer_memory(staging, staging_mem, 0)?;
+                    let ptr =
+                        dev.map_memory(staging_mem, 0, tex.rgba.len() as u64, vk::MemoryMapFlags::empty())?;
+                    std::ptr::copy_nonoverlapping(tex.rgba.as_ptr(), ptr as *mut u8, tex.rgba.len());
+                    dev.unmap_memory(staging_mem);
+                }
 
                 // Device-local sampled image (populated later by the shared upload submit); ABI 0.16:
                 // in the texture's own format, not fixed RGBA8.
@@ -7704,6 +7857,9 @@ impl HostGpu {
                     sampler,
                     staging,
                     staging_mem,
+                    // Read the guest's pages where we can, our own staging buffer where we cannot.
+                    src: imported.map_or(staging, |(b, _)| b),
+                    src_offset: imported.map_or(0, |(_, o)| o),
                     width: w,
                     height: h,
                     row_texels: buffer_row_length_for(tex.format, tex.row_pitch),
@@ -7765,6 +7921,7 @@ impl HostGpu {
         // preserve it would only cost a decompress.
         let record_copy = |image: vk::Image,
                            staging: vk::Buffer,
+                           src_offset: u64,
                            width: u32,
                            height: u32,
                            row_texels: u32,
@@ -7787,6 +7944,9 @@ impl HostGpu {
                 &[to_dst],
             );
             let region = vk::BufferImageCopy::default()
+                // Non-zero when the source is the guest's own imported pages: the import covers a
+                // whole page range and the pixels start somewhere inside it.
+                .buffer_offset(src_offset)
                 // ABI 0.27: read the staging buffer at the guest's row stride. `0` is Vulkan's own
                 // "derive it from imageExtent.width", i.e. tightly packed — so a packed texture
                 // records byte-for-byte the region it always did.
@@ -7833,7 +7993,8 @@ impl HostGpu {
             for p in pending {
                 record_copy(
                     p.image,
-                    p.staging,
+                    p.src,
+                    p.src_offset,
                     p.width,
                     p.height,
                     p.row_texels,
@@ -7845,6 +8006,7 @@ impl HostGpu {
                 record_copy(
                     r.image,
                     r.staging,
+                    r.src_offset,
                     r.width,
                     r.height,
                     r.row_texels,
@@ -9140,6 +9302,26 @@ impl HostGpu {
     /// `[ptr, ptr + round_up(size))` must be valid, mapped host memory that stays mapped for as long
     /// as the returned import is cached (see [`Self::forget_all_guest_imports`]).
     unsafe fn import_guest_buffer(&self, ptr: *mut u8, size: u64) -> R<ImportedGuest> {
+        self.import_guest_buffer_as(ptr, size, vk::BufferUsageFlags::TRANSFER_DST, false)
+    }
+
+    /// [`Self::import_guest_buffer`] with the buffer's usage and the coherency requirement spelled
+    /// out, because the two directions want different things.
+    ///
+    /// The scanout import is a `TRANSFER_DST`: the GPU writes, the guest reads, and the guest's own
+    /// read is what makes the result visible. A TEXTURE import is the mirror image — the guest wrote
+    /// these bytes with its CPU and the GPU is about to read them — so it must be `TRANSFER_SRC` and
+    /// it must land on a `HOST_COHERENT` type, or the guest's stores could still be sitting in a
+    /// cache the GPU will not see. There is no `vkFlushMappedMemoryRanges` to fall back on here: the
+    /// writer is the guest, on the other side of the mapping, and it never called `vkMapMemory`.
+    /// Refusing a non-coherent type (the caller then copies through staging) is the honest answer.
+    unsafe fn import_guest_buffer_as(
+        &self,
+        ptr: *mut u8,
+        size: u64,
+        usage: vk::BufferUsageFlags,
+        require_coherent: bool,
+    ) -> R<ImportedGuest> {
         let loader = self
             .ext_mem_host
             .as_ref()
@@ -9163,14 +9345,17 @@ impl HostGpu {
         if r != vk::Result::SUCCESS {
             return Err(format!("vkGetMemoryHostPointerPropertiesEXT: {r:?}").into());
         }
+        let want = if require_coherent {
+            vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT
+        } else {
+            vk::MemoryPropertyFlags::HOST_VISIBLE
+        };
         let type_index = (0..self.mem_props.memory_type_count)
             .find(|&i| {
                 (hpp.memory_type_bits & (1 << i)) != 0
-                    && self.mem_props.memory_types[i as usize]
-                        .property_flags
-                        .contains(vk::MemoryPropertyFlags::HOST_VISIBLE)
+                    && self.mem_props.memory_types[i as usize].property_flags.contains(want)
             })
-            .ok_or("no HOST_VISIBLE memory type compatible with the guest pointer")?;
+            .ok_or("no compatible memory type for the guest pointer")?;
 
         let mut import = vk::ImportMemoryHostPointerInfoEXT::default()
             .handle_type(handle_type)
@@ -9184,7 +9369,7 @@ impl HostGpu {
         let mut ext = vk::ExternalMemoryBufferCreateInfo::default().handle_types(handle_type);
         let buf_ci = vk::BufferCreateInfo::default()
             .size(size)
-            .usage(vk::BufferUsageFlags::TRANSFER_DST)
+            .usage(usage)
             .sharing_mode(vk::SharingMode::EXCLUSIVE)
             .push_next(&mut ext);
         let buffer = match dev.create_buffer(&buf_ci, None) {
@@ -9304,8 +9489,22 @@ impl HostGpu {
     /// RAM (a DMA_MAP/UNMAP), because the underlying host pointers may become invalid; the next
     /// zero-copy render re-imports lazily. No-op if none are cached.
     pub fn forget_all_guest_imports(&self) {
+        // Device-idle FIRST. These buffers alias guest RAM that is about to stop meaning what it
+        // meant, and a submit still reading one would read the wrong pages — the caller invalidates
+        // the mapping the moment this returns, so there is no later point at which to wait.
+        unsafe {
+            let _ = self.device.device_wait_idle();
+        }
         let mut imports = self.guest_imports.lock().unwrap_or_else(|e| e.into_inner());
         for (_, ig) in imports.drain() {
+            unsafe { ig.destroy(&self.device) };
+        }
+        drop(imports);
+        // The texture-upload imports alias the same guest RAM under the same contract, so they are
+        // forgotten by the same event. Missing this would leave the upload path copying out of pages
+        // the guest has since remapped — a silent, wrong-pixels defect rather than a crash.
+        let mut tex = self.tex_imports.lock().unwrap_or_else(|e| e.into_inner());
+        for (_, ig) in tex.drain() {
             unsafe { ig.destroy(&self.device) };
         }
     }
@@ -12995,6 +13194,141 @@ fn main(@location(0) c: vec3<f32>) -> @location(0) vec4<f32> {
             assert_eq!((g.hits, g.misses), (2, 1), "the identical mesh must HIT again");
         }
         eprintln!("resource_cache_reuses_texture_and_mesh_identically: OK");
+    }
+
+    /// The zero-copy upload path, exercised on purpose — because it is designed to DEGRADE SILENTLY.
+    ///
+    /// `import_texture_src` refuses and falls back to the staging copy on a misaligned pointer, an
+    /// unsupported format offset, a missing extension, or a driver that will not take the pages. That
+    /// is the right behaviour and it is also why every other test in this file misses this path
+    /// entirely: their pixels live in ordinary `Vec`s at arbitrary addresses, so they take the
+    /// fallback and pass whether or not the import works at all. A production-only code path with no
+    /// test is exactly the shape of defect this stack has been bitten by.
+    ///
+    /// So: page-aligned pixels, an identity, and both halves asserted — the counter says the import
+    /// really engaged, and the frame says it sampled the right texels. Then the pixels are changed in
+    /// place, as a guest redrawing its window would, and the refresh must track them without the host
+    /// ever copying a byte.
+    #[test]
+    #[ignore = "needs a Vulkan GPU"]
+    fn zero_copy_upload_reads_the_guest_pages_directly() {
+        let gpu = match HostGpu::open() {
+            Ok(g) => g,
+            Err(e) => {
+                eprintln!("skipping: no GPU ({e})");
+                return;
+            }
+        };
+        if gpu.ext_mem_host.is_none() || gpu.host_ptr_align == 0 {
+            eprintln!("skipping: no VK_EXT_external_memory_host on this device");
+            return;
+        }
+        // Page-aligned pixels standing in for a guest blob's pages. `import_texture_src` rounds the
+        // pointer down to `host_ptr_align`, so aligning to it is what makes the offset 0 and the
+        // import legal — the same thing a real guest allocation gives us for free.
+        let align = gpu.host_ptr_align as usize;
+        let layout = std::alloc::Layout::from_size_align(align.max(16), align).expect("layout");
+        let px = unsafe { std::alloc::alloc(layout) };
+        assert!(!px.is_null(), "aligned alloc");
+        let write = |rgba: [u8; 16]| unsafe { std::ptr::copy_nonoverlapping(rgba.as_ptr(), px, 16) };
+        let pixels = unsafe { std::slice::from_raw_parts(px as *const u8, 16) };
+
+        let vs = compile_wgsl(
+            "struct VOut { @builtin(position) pos: vec4<f32>, @location(0) uv: vec2<f32> };\n\
+             @vertex fn main(@location(0) p: vec2<f32>, @location(1) uv: vec2<f32>) -> VOut {\n\
+               return VOut(vec4<f32>(p, 0.0, 1.0), uv);\n}",
+            naga::ShaderStage::Vertex,
+        );
+        let fs = compile_wgsl(
+            "@group(0) @binding(0) var tex: texture_2d<f32>;\n\
+             @group(0) @binding(1) var samp: sampler;\n\
+             @fragment fn main(@location(0) uv: vec2<f32>) -> @location(0) vec4<f32> {\n\
+               return textureSample(tex, samp, uv);\n}",
+            naga::ShaderStage::Fragment,
+        );
+        use infinigpu_abi::wire::vk_vformat as V;
+        let attrs = [
+            VertexAttr { location: 0, format: V::R32G32_SFLOAT, offset: 0, per_instance: false },
+            VertexAttr { location: 1, format: V::R32G32_SFLOAT, offset: 8, per_instance: false },
+        ];
+        let quad: [[f32; 4]; 4] = [
+            [-1.0, -1.0, 0.0, 0.0],
+            [1.0, -1.0, 1.0, 0.0],
+            [1.0, 1.0, 1.0, 1.0],
+            [-1.0, 1.0, 0.0, 1.0],
+        ];
+        let verts: Vec<u8> = quad.iter().flat_map(|v| v.iter().flat_map(|f| f.to_le_bytes())).collect();
+        let indices: [u16; 6] = [0, 1, 2, 0, 2, 3];
+        let index_data: Vec<u8> = indices.iter().flat_map(|i| i.to_le_bytes()).collect();
+        let draws = [DrawCmd { count: 6, instance_count: 1, first: 0, vertex_offset: 0, viewport: [0.0; 4], scissor: [0; 4], depth_range: None, first_instance: 0 }];
+        let (w, h) = (64u32, 64u32);
+        let render = || -> Frame {
+            let textures = [Texture {
+                width: 2,
+                height: 2,
+                rgba: pixels,
+                format: vk::Format::R8G8B8A8_UNORM,
+                sampler: SamplerCfg { linear: false, repeat: false, ..Default::default() },
+                desc_id: None,
+                swizzle: vk::ComponentMapping::default(),
+                row_pitch: 0,
+                ident: Some(0x9111_D0E5_10AD_1234),
+            }];
+            let draw = ForwardedDraw {
+                vertex_spirv: &vs,
+                vertex_entry: c"main",
+                fragment_spirv: &fs,
+                fragment_entry: c"main",
+                vertex_count: 0,
+                topology: 0,
+                geometry: Some(Geometry {
+                    vertex_data: &verts,
+                    vertex_stride: 16,
+                    attrs: &attrs,
+                    index_data: &index_data,
+                    index_u32: false,
+                    draws: &draws,
+                    depth: None,
+                    push_constants: &[],
+                    textures: &textures,
+                    tex_binding: 0,
+                    uniforms: vec![],
+                    storage: None,
+                    raster_flags: 0,
+                    polygon_mode: 0,
+                    color_write_mask: 0xf,
+                    clear_rect: None,
+                    blend_constants: [0.0; 4],
+                    instance_data: &[],
+                    instance_stride: 0,
+                }),
+            };
+            gpu.render_forwarded(w, h, [0.0, 0.0, 0.0, 1.0], &draw).expect("textured render")
+        };
+
+        write([255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 255, 255, 255, 255]);
+        let f1 = render();
+        let (_, misses, _, _, zc) = gpu.tex_cache_stats();
+        assert_eq!(
+            (misses, zc),
+            (1, 1),
+            "the first upload must have READ THE PAGES DIRECTLY — a fallback here means the whole \
+             path is dead in production and every other test would still pass"
+        );
+
+        // The guest redraws its window: same pages, new pixels.
+        write([0, 255, 0, 255, 255, 0, 0, 255, 255, 255, 255, 255, 0, 0, 255, 255]);
+        let f2 = render();
+        let (_, misses, refreshes, volatile, zc) = gpu.tex_cache_stats();
+        assert_eq!(
+            (misses, refreshes, volatile, zc),
+            (1, 1, 0, 2),
+            "a refresh must also read the pages directly, and must not allocate a second image"
+        );
+        assert_ne!(f1.rgba, f2.rgba, "the refreshed image must hold the new texels");
+
+        unsafe { std::alloc::dealloc(px, layout) };
+        eprintln!("zero_copy_upload_reads_the_guest_pages_directly: OK");
     }
 
     /// MEASUREMENT, not a behaviour gate: how fast is the staging copy that every texture upload

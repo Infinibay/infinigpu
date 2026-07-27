@@ -378,7 +378,7 @@ impl SharedGpu {
 
     /// Instrumentation passthrough: resident-texture cache `(hits, misses, refreshes, volatile)`.
     /// `None` before the GPU is lazily opened.
-    pub fn tex_cache_stats(&self) -> Option<(u64, u64, u64, u64)> {
+    pub fn tex_cache_stats(&self) -> Option<(u64, u64, u64, u64, u64)> {
         let g = self.gpu.lock().unwrap_or_else(|e| e.into_inner());
         g.as_ref().map(|x| x.tex_cache_stats())
     }
@@ -3142,12 +3142,13 @@ impl InfinigpuBackend {
                 c.pipeline_hit = hits as u64;
                 c.pipeline_miss = misses as u64;
             }
-            if let Some((th, tm, tref, tvol)) = self.shared_gpu.tex_cache_stats() {
+            if let Some((th, tm, tref, tvol, tzc)) = self.shared_gpu.tex_cache_stats() {
                 let c = p.counters();
                 c.tex_hit = th;
                 c.tex_miss = tm;
                 c.tex_refresh = tref;
                 c.tex_volatile = tvol;
+                c.tex_zerocopy = tzc;
             }
             p.record(profile::HopSample {
                 decode_us,
