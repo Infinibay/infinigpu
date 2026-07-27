@@ -1008,6 +1008,12 @@ pub struct HostGpu {
     /// [`Self::forget_all_guest_imports`], which the device calls whenever a DMA mapping changes and
     /// the addresses these alias could stop meaning what they meant.
     tex_imports: Mutex<HashMap<(usize, u64), ImportedGuest>>,
+    /// Staging buffers whose copy has been RECORDED but not yet executed. The texture uploads no
+    /// longer get their own submit-and-wait — they ride the frame's command buffer and the frame's
+    /// fence — so a staging buffer freed at commit time would be freed while the GPU is still going
+    /// to read it. Drained after the frame fence, by both render paths. Normally empty: the guest's
+    /// pages are imported instead of staged, so nothing lands here unless an import was refused.
+    upload_retire: Mutex<Vec<(vk::Buffer, vk::DeviceMemory)>>,
     /// Entry cap for `geom_cache`, from `INFINIGPU_MAX_CACHED_GEOM` (default [`MAX_CACHED_GEOM`]).
     /// Exists so the segment-batching regression test can force the bulk eviction that once corrupted
     /// a batch's already-recorded vertex buffers.
@@ -2724,7 +2730,12 @@ impl TexCache {
 struct UploadCtx {
     pool: vk::CommandPool,
     cmd: vk::CommandBuffer,
+    /// Kept for the fallback: still used when uploads cannot ride the frame submit.
     fence: vk::Fence,
+    /// `cmd` has been reset and `vkBeginCommandBuffer`'d for the batch being recorded now.
+    open: bool,
+    /// Something was recorded into it, so it must be ended and submitted with the frame.
+    dirty: bool,
 }
 
 impl UploadCtx {
@@ -3382,6 +3393,7 @@ impl HostGpu {
                 .map(|v| v != "0" && !v.eq_ignore_ascii_case("false"))
                 .unwrap_or(true),
             tex_imports: Mutex::new(HashMap::new()),
+            upload_retire: Mutex::new(Vec::new()),
             // The geometry cache's entry cap, overridable so the batching regression test can force
             // an eviction deterministically instead of uploading 256 real meshes. Production leaves it
             // at MAX_CACHED_GEOM; the byte cap is not overridable because the count is enough to drive
@@ -6394,12 +6406,17 @@ impl HostGpu {
             t_record = bd.map(|_| Instant::now());
             unsafe {
                 dev.reset_fences(&[ss.fence])?;
-                let cmds = [ss.cmd];
+                // The batch's texture uploads ride the SAME submission, ahead of the frame — one
+                // round trip for the whole batch instead of one per segment that touched a texture.
+                let up = self.take_upload_cmd();
+                let cmds: Vec<vk::CommandBuffer> =
+                    up.into_iter().chain(std::iter::once(ss.cmd)).collect();
                 let submit = [vk::SubmitInfo::default().command_buffers(&cmds)];
                 dev.queue_submit(self.queue, &submit, ss.fence)?;
             }
             t_submit = bd.map(|_| Instant::now());
             self.wait_fence(ss.fence)?;
+            self.retire_upload_staging();
             Ok(())
         })();
         // Whether the submit succeeded or failed, the fence is no longer pending on our objects (on
@@ -6411,6 +6428,11 @@ impl HostGpu {
         }
         if let Some(d) = descs {
             unsafe { d.destroy(dev) };
+        }
+        if submit_result.is_err() {
+            // See `poison_all_tex_stamps`: the stamps describe copies this submit was going to run.
+            self.poison_all_tex_stamps();
+            self.retire_upload_staging();
         }
         submit_result?;
         // The pass completed: the colour image holds this segment's result in TRANSFER_SRC_OPTIMAL
@@ -6792,12 +6814,17 @@ impl HostGpu {
             t_record = bd.map(|_| Instant::now());
             unsafe {
                 dev.reset_fences(&[ss.fence])?;
-                let cmds = [ss.cmd];
+                // The batch's texture uploads ride the SAME submission, ahead of the frame — one
+                // round trip for the whole batch instead of one per segment that touched a texture.
+                let up = self.take_upload_cmd();
+                let cmds: Vec<vk::CommandBuffer> =
+                    up.into_iter().chain(std::iter::once(ss.cmd)).collect();
                 let submit = [vk::SubmitInfo::default().command_buffers(&cmds)];
                 dev.queue_submit(self.queue, &submit, ss.fence)?;
             }
             t_submit = bd.map(|_| Instant::now());
             self.wait_fence(ss.fence)?;
+            self.retire_upload_staging();
             Ok(())
         })();
         // The fence is no longer pending on any of these (on success it is signaled; on failure the
@@ -6809,6 +6836,11 @@ impl HostGpu {
         }
         for d in descs.into_iter().flatten() {
             unsafe { d.destroy(dev) };
+        }
+        if build_and_submit.is_err() {
+            // See `poison_all_tex_stamps`: the stamps describe copies this submit was going to run.
+            self.poison_all_tex_stamps();
+            self.retire_upload_staging();
         }
         build_and_submit?;
 
@@ -7297,6 +7329,15 @@ impl HostGpu {
     /// set, and evicting mid-fetch could destroy an image already bound this frame.
     fn trim_tex_cache(&self) {
         let mut c = self.tex_cache.lock().unwrap_or_else(|e| e.into_inner());
+        // Frame start also discards any upload recording an EARLIER, FAILED frame left open. Its
+        // copies name images that frame's cleanup has already destroyed, so appending to it and
+        // submitting the result would be a use-after-free. Clearing the flags is enough: the lazy
+        // reopen resets the pool, which returns the command buffer to its initial state and drops
+        // whatever was in it.
+        if let Some(u) = self.upload_ctx.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+            u.open = false;
+            u.dirty = false;
+        }
         // Frame start is also where "which images has this command buffer already bound" resets —
         // both call sites of this function are the once-per-batch hook, and the answer is only
         // meaningful for the batch currently being recorded. See [`TexCache::bound_this_frame`].
@@ -7532,6 +7573,16 @@ impl HostGpu {
             let (slot, key, bytes) = (p.slot, p.key, p.bytes);
             let (view, sampler) = (p.view, p.sampler);
             let imported = p.staging == vk::Buffer::null();
+            if !imported {
+                // The copy is only RECORDED at this point; the GPU reads this buffer when the frame
+                // submit runs. Freeing it here would be a use-after-free.
+                self.upload_retire
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .push((p.staging, p.staging_mem));
+            }
+            let mut p = p;
+            p.staging = vk::Buffer::null();
             let r = unsafe { p.into_resident(dev) };
             c.bytes += bytes;
             c.misses += 1;
@@ -7740,7 +7791,7 @@ impl HostGpu {
                     return Err(e.into());
                 }
             };
-            *slot = Some(UploadCtx { pool, cmd, fence });
+            *slot = Some(UploadCtx { pool, cmd, fence, open: false, dirty: false });
         }
         Ok(())
     }
@@ -7912,8 +7963,31 @@ impl HostGpu {
     ) -> R<()> {
         self.ensure_upload_ctx()?;
         let dev = &self.device;
-        let ctx = self.upload_ctx.lock().unwrap_or_else(|e| e.into_inner());
-        let ctx = ctx.as_ref().expect("ensure_upload_ctx built it");
+        let mut ctx_guard = self.upload_ctx.lock().unwrap_or_else(|e| e.into_inner());
+        let ctx = ctx_guard.as_mut().expect("ensure_upload_ctx built it");
+        // Open the batch's upload command buffer on first use. It is NOT submitted here: it is handed
+        // to the frame's own `vkQueueSubmit` alongside the frame command buffer, so a batch that
+        // touches K textures across its segments costs zero extra round trips instead of up to one
+        // per segment. Ordering is Vulkan's own: command buffers in one submission execute in
+        // submission order, and the TRANSFER->FRAGMENT_SHADER barrier each copy ends with reaches
+        // forward into the frame buffer that follows it in the same batch.
+        if !ctx.open {
+            unsafe {
+                dev.reset_command_pool(ctx.pool, vk::CommandPoolResetFlags::empty())?;
+                dev.begin_command_buffer(
+                    ctx.cmd,
+                    &vk::CommandBufferBeginInfo::default()
+                        .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
+                )?;
+            }
+            ctx.open = true;
+        }
+        // Both flags settled BEFORE the recording closure exists, and the command-buffer handle taken
+        // by value: the closure then borrows nothing from the guard, so the guard can stay held for
+        // the whole function instead of being re-locked at the end — which is what a first cut here
+        // did, and it deadlocked on the very mutex it was still holding.
+        ctx.dirty = true;
+        let cmd = ctx.cmd;
         // One copy, recorded identically for a brand-new image and for a re-uploaded one. `src_stage`
         // /`src_access` are the only difference: a fresh image has no prior reader, a resident one was
         // sampled by the previous frame. The old layout is `UNDEFINED` either way — the copy covers
@@ -7935,7 +8009,7 @@ impl HostGpu {
                 .image(image)
                 .subresource_range(color_range());
             dev.cmd_pipeline_barrier(
-                ctx.cmd,
+                cmd,
                 src_stage,
                 vk::PipelineStageFlags::TRANSFER,
                 vk::DependencyFlags::empty(),
@@ -7960,7 +8034,7 @@ impl HostGpu {
                 )
                 .image_extent(vk::Extent3D { width, height, depth: 1 });
             dev.cmd_copy_buffer_to_image(
-                ctx.cmd,
+                cmd,
                 staging,
                 image,
                 vk::ImageLayout::TRANSFER_DST_OPTIMAL,
@@ -7974,7 +8048,7 @@ impl HostGpu {
                 .image(image)
                 .subresource_range(color_range());
             dev.cmd_pipeline_barrier(
-                ctx.cmd,
+                cmd,
                 vk::PipelineStageFlags::TRANSFER,
                 vk::PipelineStageFlags::FRAGMENT_SHADER,
                 vk::DependencyFlags::empty(),
@@ -7983,13 +8057,7 @@ impl HostGpu {
                 &[to_read],
             );
         };
-        unsafe {
-            dev.reset_command_pool(ctx.pool, vk::CommandPoolResetFlags::empty())?;
-            dev.begin_command_buffer(
-                ctx.cmd,
-                &vk::CommandBufferBeginInfo::default()
-                    .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
-            )?;
+        {
             for p in pending {
                 record_copy(
                     p.image,
@@ -8014,14 +8082,53 @@ impl HostGpu {
                     vk::AccessFlags::SHADER_READ,
                 );
             }
-            dev.end_command_buffer(ctx.cmd)?;
-            dev.reset_fences(&[ctx.fence])?;
-            let cmds = [ctx.cmd];
-            let submit = [vk::SubmitInfo::default().command_buffers(&cmds)];
-            dev.queue_submit(self.queue, &submit, ctx.fence)?;
-            self.wait_fence(ctx.fence)?;
         }
         Ok(())
+    }
+
+    /// End the batch's upload command buffer, if anything was recorded into it, so the caller can
+    /// submit it in the SAME `vkQueueSubmit` as the frame. `None` ⇒ nothing to upload this batch.
+    fn take_upload_cmd(&self) -> Option<vk::CommandBuffer> {
+        let mut g = self.upload_ctx.lock().unwrap_or_else(|e| e.into_inner());
+        let ctx = g.as_mut()?;
+        if !ctx.dirty {
+            return None;
+        }
+        // A failure here leaves the buffer unusable, so drop it from this frame rather than submit a
+        // half-recorded one; the next frame reopens it and re-records what it needs.
+        let ok = unsafe { self.device.end_command_buffer(ctx.cmd) }.is_ok();
+        ctx.open = false;
+        ctx.dirty = false;
+        ok.then_some(ctx.cmd)
+    }
+
+    /// Mark every resident texture's freshness stamp UNKNOWN, forcing a re-upload on next sight.
+    ///
+    /// Uploads now ride the frame's own submission, so a stamp is written when the copy is RECORDED,
+    /// not when it has run. That is fine for a frame that reaches its fence and worthless for one
+    /// that does not: the images then hold the previous frame while their entries claim this one, and
+    /// the next lookup that legitimately hashes to the old content would take it as a hit and sample
+    /// pixels that never arrived. A failed frame submit is rare and already serious, so the blunt
+    /// answer — distrust every stamp — is the right trade against carrying a per-frame list purely
+    /// for this case.
+    fn poison_all_tex_stamps(&self) {
+        let mut c = self.tex_cache.lock().unwrap_or_else(|e| e.into_inner());
+        for r in c.map.values_mut() {
+            r.content = None;
+        }
+    }
+
+    /// Free every staging buffer whose copy the frame fence has now covered. See
+    /// [`Self::upload_retire`]; normally a no-op, because the guest's pages are imported.
+    fn retire_upload_staging(&self) {
+        let taken: Vec<_> =
+            std::mem::take(&mut *self.upload_retire.lock().unwrap_or_else(|e| e.into_inner()));
+        for (b, m) in taken {
+            unsafe {
+                self.device.destroy_buffer(b, None);
+                self.device.free_memory(m, None);
+            }
+        }
     }
 
     /// Write one texture's `(view, sampler)` into the slot the SHADER declared — the single place both
