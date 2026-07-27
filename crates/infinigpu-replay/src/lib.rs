@@ -2785,14 +2785,30 @@ impl HostGpu {
             return Err("no Vulkan physical devices found".into());
         }
 
-        // Score devices: NVIDIA proprietary wins, then any discrete GPU, then anything.
-        let mut best: Option<(i32, vk::PhysicalDevice, String, String, vk::DriverId)> = None;
-        for &pd in &physicals {
+        // Which GPU. Scoring alone (NVIDIA proprietary, then discrete, then anything) cannot express
+        // a choice BETWEEN equals: with two identical cards every device scores the same, `>` keeps
+        // the first, and there was no way to ask for the other one. That matters on a host where one
+        // card is suspect — this box has two RTX A5000s and the one at 3b:00.0 has twice dropped off
+        // the PCIe bus (AER Surprise Down) and panicked the kernel, while af:00.0 has not.
+        //
+        // INFINIGPU_GPU picks explicitly and accepts whichever identifier the operator has to hand:
+        //   an index into the enumeration ("1"), a PCI address ("af:00.0" or "0000:af:00.0", needs
+        //   VK_EXT_pci_bus_info, which every driver that matters implements), or a case-insensitive
+        //   substring of the device name ("A5000"). Unset keeps the previous behaviour exactly.
+        //
+        // An identifier that matches nothing is an ERROR, not a silent fall back to scoring: the
+        // whole point of setting it is usually to stay OFF a particular card, and quietly landing on
+        // that card is the one outcome the operator was trying to prevent.
+        let want = std::env::var("INFINIGPU_GPU").ok().filter(|v| !v.trim().is_empty());
+
+        let describe = |pd: vk::PhysicalDevice| -> (String, String, vk::DriverId, i32, Option<String>) {
             let props = unsafe { instance.get_physical_device_properties(pd) };
             let mut driver = vk::PhysicalDeviceDriverProperties::default();
-            let mut props2 = vk::PhysicalDeviceProperties2::default().push_next(&mut driver);
+            let mut pci = vk::PhysicalDevicePCIBusInfoPropertiesEXT::default();
+            let mut props2 = vk::PhysicalDeviceProperties2::default()
+                .push_next(&mut driver)
+                .push_next(&mut pci);
             unsafe { instance.get_physical_device_properties2(pd, &mut props2) };
-
             let name = cstr_to_string(&props.device_name);
             let driver_name = cstr_to_string(&driver.driver_name);
             let mut score = 0;
@@ -2802,11 +2818,66 @@ impl HostGpu {
             if props.device_type == vk::PhysicalDeviceType::DISCRETE_GPU {
                 score += 10;
             }
-            if best.as_ref().map(|b| score > b.0).unwrap_or(true) {
-                best = Some((score, pd, name, driver_name, driver.driver_id));
+            // All-zero means the driver did not fill it in (extension absent) — no address to match.
+            let addr = if pci.pci_domain == 0 && pci.pci_bus == 0 && pci.pci_device == 0 {
+                None
+            } else {
+                Some(format!(
+                    "{:04x}:{:02x}:{:02x}.{}",
+                    pci.pci_domain, pci.pci_bus, pci.pci_device, pci.pci_function
+                ))
+            };
+            (name, driver_name, driver.driver_id, score, addr)
+        };
+
+        let chosen = if let Some(want) = want.as_deref() {
+            let w = want.trim().to_ascii_lowercase();
+            let mut found = None;
+            for (i, &pd) in physicals.iter().enumerate() {
+                let (name, _, _, _, addr) = describe(pd);
+                let by_index = w.parse::<usize>().map(|n| n == i).unwrap_or(false);
+                let by_pci = addr.as_deref().is_some_and(|a| {
+                    // Accept both "0000:af:00.0" and the shorter "af:00.0" people read off lspci.
+                    a == w || a.strip_prefix("0000:").is_some_and(|short| short == w)
+                });
+                let by_name = name.to_ascii_lowercase().contains(&w);
+                if by_index || by_pci || by_name {
+                    found = Some(pd);
+                    break;
+                }
             }
-        }
-        let (_, physical, device_name, driver_name, driver_id) = best.ok_or("no suitable GPU")?;
+            let pd = found.ok_or_else(|| {
+                let have: Vec<String> = physicals
+                    .iter()
+                    .enumerate()
+                    .map(|(i, &pd)| {
+                        let (name, _, _, _, addr) = describe(pd);
+                        format!("[{i}] {name} @ {}", addr.as_deref().unwrap_or("unknown pci"))
+                    })
+                    .collect();
+                format!("INFINIGPU_GPU={want} matched no device; present: {}", have.join(", "))
+            })?;
+            pd
+        } else {
+            let mut best: Option<(i32, vk::PhysicalDevice)> = None;
+            for &pd in &physicals {
+                let (_, _, _, score, _) = describe(pd);
+                if best.as_ref().map(|b| score > b.0).unwrap_or(true) {
+                    best = Some((score, pd));
+                }
+            }
+            best.ok_or("no suitable GPU")?.1
+        };
+        let physical = chosen;
+        let (device_name, driver_name, driver_id, _, pci_addr) = describe(physical);
+        log::info!(
+            "infinigpu: using GPU {device_name} @ {} ({})",
+            pci_addr.as_deref().unwrap_or("unknown pci"),
+            match want.as_deref() {
+                Some(w) => format!("INFINIGPU_GPU={w}"),
+                None => "auto-selected".to_string(),
+            }
+        );
 
         // A graphics-capable queue family (graphics implies transfer).
         let qfams = unsafe { instance.get_physical_device_queue_family_properties(physical) };
