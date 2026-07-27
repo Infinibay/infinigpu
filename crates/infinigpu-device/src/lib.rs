@@ -573,6 +573,11 @@ pub struct OwnedTexture {
     /// behaviour — no flag bit is needed to spell absence here (contrast `desc_id`, where `0` is a
     /// legal value). Validated at decode: an out-of-range channel code fails the submit closed.
     pub swizzle: u32,
+    /// Byte distance between consecutive rows of `rgba` / `guest_pixels` (ABI 0.27); `0` ⇒ tightly
+    /// packed, which is the only layout that existed before. Validated at decode
+    /// (`tex_format::row_pitch_is_valid`), so the host may hand it to `bufferRowLength` after
+    /// dividing by the texel size without re-checking.
+    pub row_pitch: u32,
 }
 
 /// Owning form of a decoded Phase-2c uniform buffer: the descriptor-set-0 binding + the raw bytes.
@@ -635,6 +640,12 @@ impl OwnedForwardedDraw {
                     // ABI 0.20: map the wire swizzle word → VkComponentMapping host-side (infinigpu-
                     // replay owns the ash types), the same split map_tex_format uses for the format.
                     swizzle: infinigpu_replay::map_tex_swizzle(t.swizzle),
+                    // ABI 0.27: the guest's row stride. It has to come from the texture — hardcoding
+                    // the packed layout here makes the replayer size `rgba` at `w*h*bpp` while the
+                    // decoder carved it at `pitch*rows`, and the length check then rejects the whole
+                    // submit ("bad texture 300x300 ... 384000 bytes"). Every accelerated client window
+                    // is padded, so that is not an edge case — it is every window.
+                    row_pitch: t.row_pitch,
                 })
                 .collect(),
             None => Vec::new(),
@@ -1111,9 +1122,13 @@ pub fn decode_forwarded_cmdlist(payload: &[u8], max_bytes: usize) -> Option<Owne
                 return None;
             }
             // ABI 0.16: the texel size follows the wire `format` (RGBA8=4 when the field is 0). An
-            // unknown format tag has bpp 0 ⇒ fail-closed (a hostile/newer guest can't mis-size the copy).
-            let bpp = tex_format::bytes_per_pixel(td.format) as usize;
-            if bpp == 0 {
+            // unknown tag sizes to nothing ⇒ fail-closed (a hostile/newer guest can't mis-size the
+            // copy). The test is the PACKED ROW PITCH rather than bytes-per-pixel, because since ABI
+            // 0.25 there are legal tags with no bytes-per-pixel at all: `bytes_per_pixel` returns 0
+            // for the BC4/BC5 family on purpose, so testing it here rejected every RGTC texture as if
+            // it were an unknown format — while we advertise `ARB_texture_compression_rgtc` as one of
+            // the three conjuncts that unlock desktop GL 3.1. Advertise means implement.
+            if tex_format::packed_row_pitch(td.format, td.width) == 0 {
                 return None;
             }
             // ABI 0.20: every channel of the swizzle word must be a real VkComponentSwizzle code
@@ -1124,6 +1139,14 @@ pub fn decode_forwarded_cmdlist(payload: &[u8], max_bytes: usize) -> Option<Owne
             if !infinigpu_abi::wire::tex_swizzle::is_valid(td.swizzle) {
                 return None;
             }
+            // ABI 0.27: a padded row stride. `0` is "tightly packed" — the only layout the wire could
+            // describe before — and a non-zero one must be a whole multiple of the format's block byte
+            // size and no smaller than the packed row, because `bufferRowLength` is counted in TEXELS
+            // and a fractional-texel pitch is unrepresentable. Fail closed rather than stride the
+            // upload wrong and produce a sheared image.
+            if !tex_format::row_pitch_is_valid(td.format, td.width, td.row_pitch) {
+                return None;
+            }
             // ABI 0.14 texture-by-reference: when PIXELS_BY_RESID is set, `data_len` is a res_id (not a
             // pixel length) and NOTHING is carved from the trailing region — the caller fills `rgba` from
             // the referenced blob's guest pages later (resolve_resid_textures). We still validate w/h/bpp
@@ -1131,7 +1154,15 @@ pub fn decode_forwarded_cmdlist(payload: &[u8], max_bytes: usize) -> Option<Owne
             let (rgba, res_id) = if td.sampler_flags & SF::PIXELS_BY_RESID != 0 {
                 (Vec::new(), Some(td.data_len))
             } else {
-                let expect = w.checked_mul(h)?.checked_mul(bpp)?;
+                // ABI 0.27: size the inline region at the DECLARED pitch. `image_bytes_pitched`
+                // collapses to the historical `w*h*bpp` when the pitch is 0, so an older payload is
+                // sized exactly as before; a padded one carries its padding inline and would otherwise
+                // be rejected here as the wrong length.
+                let expect = usize::try_from(tex_format::image_bytes_pitched(
+                    td.format, td.width, td.height, td.row_pitch,
+                ))
+                .ok()
+                .filter(|n| *n != 0)?;
                 if data_len != expect || data_len > max_bytes || data_len > pix.len() {
                     return None;
                 }
@@ -1170,6 +1201,8 @@ pub fn decode_forwarded_cmdlist(payload: &[u8], max_bytes: usize) -> Option<Owne
                 // as the raw wire word — the ash mapping happens in `textures_view`, where the replay
                 // crate's types are in scope.
                 swizzle: td.swizzle,
+                // ABI 0.27: the padded row stride, already validated above.
+                row_pitch: td.row_pitch,
             });
         }
         out
@@ -2345,10 +2378,20 @@ impl InfinigpuBackend {
         let Some(g) = fwd.geometry.as_mut() else { return 0 };
         for t in g.textures.iter_mut() {
             let Some(res_id) = t.res_id else { continue };
-            let bpp = tex_format::bytes_per_pixel(t.format) as usize;
-            let len = (t.width as usize)
-                .checked_mul(t.height as usize)
-                .and_then(|n| n.checked_mul(bpp));
+            // ABI 0.27: the region to map is the PITCHED size — a padded texture occupies
+            // `row_pitch * rows`, strictly more than the packed `w*h*bpp`. Mapping the packed size
+            // would come up short by the padding of every row but the last, and the shortfall grows
+            // with height: a 300x300 window at a 1280-byte pitch needs 384 000 B, not 360 000.
+            // `image_bytes_pitched` also covers the block-compressed tags, whose bytes-per-pixel is
+            // deliberately 0 — the old arithmetic sized every RGTC texture to nothing and dropped it
+            // into the placeholder path below.
+            let len = usize::try_from(tex_format::image_bytes_pitched(
+                t.format,
+                t.width,
+                t.height,
+                t.row_pitch,
+            ))
+            .ok();
             let ok = match len {
                 Some(len) if len != 0 => match self.map_resource_pixels(res_id, len) {
                     Some(addr) => {
@@ -2370,6 +2413,9 @@ impl InfinigpuBackend {
                 t.height = 1;
                 t.format = tex_format::RGBA8_UNORM;
                 t.rgba = vec![255u8; 4];
+                // The placeholder is 1x1 and tightly packed; leaving a stale pitch here would make the
+                // host stride a 4-byte upload by hundreds of bytes.
+                t.row_pitch = 0;
                 // Belt and braces: a half-resolved texture must not keep a stale borrow that would
                 // out-size the 1×1 placeholder above.
                 t.guest_pixels = None;
@@ -5061,6 +5107,7 @@ mod tests {
             set: 0,
             binding: 1,
             swizzle: 0,
+            row_pitch: 0,
         }];
         // A 64-byte UBO at binding 0 composing with the texture at image@1 / sampler@2 (tex_binding=1).
         let ubo: Vec<u8> = (0u8..64).collect();
@@ -5221,6 +5268,7 @@ mod tests {
             set: 0,
             binding: 1,
             swizzle: 0,
+            row_pitch: 0,
         };
         let build = |texs: &[TextureDescWire]| {
             let payload = encode_forwarded_cmdlist(
@@ -5295,8 +5343,8 @@ mod tests {
         // decoder must report `None` for it rather than reading (set 0, binding 0) out of the zero
         // words. That distinction is the whole reason absence is a FLAG and not a zero pair.
         let texs = [
-            TextureDescWire { width: 1, height: 1, data_len: 4, sampler_flags: sampler_flags::LINEAR | sampler_flags::DESC_IDENTITY, format: tex_format::RGBA8_UNORM, set: 2, binding: 129, swizzle: 0 },
-            TextureDescWire { width: 2, height: 1, data_len: 8, sampler_flags: 0, format: tex_format::RGBA8_UNORM, set: 0, binding: 0, swizzle: 0 },
+            TextureDescWire { width: 1, height: 1, data_len: 4, sampler_flags: sampler_flags::LINEAR | sampler_flags::DESC_IDENTITY, format: tex_format::RGBA8_UNORM, set: 2, binding: 129, swizzle: 0, row_pitch: 0 },
+            TextureDescWire { width: 2, height: 1, data_len: 8, sampler_flags: 0, format: tex_format::RGBA8_UNORM, set: 0, binding: 0, swizzle: 0, row_pitch: 0 },
         ];
         let payload = encode_forwarded_cmdlist(
             8, 8, [0.0; 4], 0, &vspirv, &fspirv, c"m", c"m", 8, &attrs, &vdata, &[], false, 0, 0, &[],
@@ -5352,7 +5400,7 @@ mod tests {
         let mk = |swizzle| TextureDescWire {
             width: 1, height: 1, data_len: 4,
             sampler_flags: sampler_flags::DESC_IDENTITY,
-            format: tex_format::RGBA8_UNORM, set: 2, binding: 128, swizzle,
+            format: tex_format::RGBA8_UNORM, set: 2, binding: 128, swizzle, row_pitch: 0,
         };
         let texs = [mk(void_alpha), mk(tex_swizzle::IDENTITY)];
         let payload = encode_forwarded_cmdlist(
@@ -5375,6 +5423,79 @@ mod tests {
         let mut bad = payload.clone();
         bad[tex0 + 28..tex0 + 32].copy_from_slice(&(tex_swizzle::MAX + 1).to_le_bytes());
         assert!(decode_forwarded_cmdlist(&bad, CAP).is_none(), "an unknown swizzle code is rejected");
+    }
+
+    /// ABI 0.27: a texture whose rows carry PADDING decodes at its declared pitch, and an
+    /// unrepresentable pitch fails the submit closed.
+    ///
+    /// This is the wire half of the fix for blank accelerated client windows. An imported window
+    /// buffer is somebody else's DRM allocation and its rows are aligned — 1280 B for a 300-texel RGBA
+    /// row that packs into 1200 — so before this field the guest could only refuse the texture and
+    /// send a 1x1 white placeholder in its place. The size the decoder expects therefore has to be
+    /// `pitch * height`, not `w * h * bpp`; sizing it packed rejects every padded texture as the wrong
+    /// length, which is indistinguishable from the old behaviour.
+    #[test]
+    fn forwarded_cmdlist_decodes_a_padded_row_pitch() {
+        use infinigpu_abi::wire::{
+            sampler_flags, tex_format, vk_vformat, DrawCmdWire, TextureDescWire, VertexAttrWire,
+        };
+        const CAP: usize = 64 * 1024 * 1024;
+        const MAGIC: u32 = 0x0723_0203;
+        let vspirv: [u32; 2] = [MAGIC, 0x11];
+        let fspirv: [u32; 2] = [MAGIC, 0x22];
+        let attrs = [VertexAttrWire { location: 0, format: vk_vformat::R32G32_SFLOAT, offset: 0, flags: 0 }];
+        let vdata = vec![0u8; 24];
+        let draws = [DrawCmdWire { count: 3, instance_count: 1, first: 0, vertex_offset: 0, vp_x: 0.0, vp_y: 0.0, vp_w: 0.0, vp_h: 0.0, sc_x: 0, sc_y: 0, sc_w: 0, sc_h: 0, vp_min_depth: 0.0, vp_max_depth: 0.0, draw_flags: 0, first_instance: 0 }];
+        // 2x2 RGBA8 at a 12-byte pitch: 8 bytes of pixels per row plus 4 bytes of padding.
+        const PITCH: u32 = 12;
+        let texpix: Vec<u8> = vec![1u8; (PITCH * 2) as usize];
+        let texs = [TextureDescWire {
+            width: 2,
+            height: 2,
+            data_len: PITCH * 2,
+            sampler_flags: sampler_flags::DESC_IDENTITY,
+            format: tex_format::RGBA8_UNORM,
+            set: 2,
+            binding: 128,
+            swizzle: 0,
+            row_pitch: PITCH,
+        }];
+        let payload = encode_forwarded_cmdlist(
+            8, 8, [0.0; 4], 0, &vspirv, &fspirv, c"m", c"m", 8, &attrs, &vdata, &[], false, 0, 0, &[],
+            &draws, &texs, &texpix, &[], 0, /*tex_binding*/ 0, 0, /*ssbo*/ &[], 0,
+        );
+        let decoded = decode_forwarded_cmdlist(&payload, CAP).expect("decodes");
+        // The view the REPLAYER actually sees. Checking only the decoded `OwnedTexture` leaves a gap
+        // exactly one hop wide: with the pitch dropped here the replayer sizes `rgba` as `w*h*bpp`,
+        // disagrees with the length the decoder carved, and rejects the whole submit — the draw never
+        // runs and the window keeps whatever its last clear left, which reads as "the app drew
+        // nothing" rather than as a wire bug.
+        let view = decoded.textures_view();
+        assert_eq!(view[0].row_pitch, PITCH, "the pitch survives the hop into the replayer's Texture");
+        let g = decoded.geometry.as_ref().expect("geometry");
+        assert_eq!(g.textures[0].row_pitch, PITCH, "the pitch reaches the host verbatim");
+        assert_eq!(
+            g.textures[0].rgba.len(),
+            (PITCH * 2) as usize,
+            "the padded region is carried whole — packed sizing would drop the last row's padding"
+        );
+
+        // `bufferRowLength` is counted in TEXELS, so a pitch that is not a whole number of texels
+        // cannot be expressed at all; and a pitch SHORTER than the packed row would overlap rows.
+        // Both must fail the submit rather than stride the upload wrong. `row_pitch` is the last word
+        // of the 36-byte texdesc, i.e. at texdesc offset 32.
+        let tex0 = 40
+            + std::mem::size_of::<infinigpu_abi::wire::ForwardedCmdListTail>()
+            + std::mem::size_of_val(&attrs)
+            + std::mem::size_of_val(&draws);
+        for bad_pitch in [10u32, 4u32] {
+            let mut bad = payload.clone();
+            bad[tex0 + 32..tex0 + 36].copy_from_slice(&bad_pitch.to_le_bytes());
+            assert!(
+                decode_forwarded_cmdlist(&bad, CAP).is_none(),
+                "pitch {bad_pitch} is not a representable layout and must be rejected"
+            );
+        }
     }
 
     /// The by-resid path **on real silicon, end to end**: a `FORWARDED_CMDLIST` whose texture carries
@@ -5436,6 +5557,7 @@ mod tests {
             set: 0,
             binding: 0,
             swizzle: 0,
+            row_pitch: 0,
         }];
 
         const GUEST_BASE: u64 = 0xD000_0000;

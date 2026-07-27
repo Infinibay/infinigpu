@@ -438,6 +438,15 @@ pub struct Texture<'a> {
     /// swizzles are different textures, and a cache keyed on content alone would hand the second one
     /// the first one's view.
     pub swizzle: vk::ComponentMapping,
+    /// Byte distance between consecutive rows of [`rgba`](Self::rgba) (ABI 0.27); `0` ⇒ tightly
+    /// packed, which is what every caller before 0.27 meant and what an in-process caller that lays
+    /// its own pixels out should keep passing.
+    ///
+    /// A non-zero pitch means the rows carry PADDING, and `rgba` is then `row_pitch * rows` bytes, not
+    /// `width * height * bpp`. The upload hands it to `VkBufferImageCopy::bufferRowLength` (converted
+    /// to texels), so nothing is repacked on either side. This is how a GL client's window buffer —
+    /// somebody else's DRM allocation, row-aligned to 256 B — reaches the sampler at all.
+    pub row_pitch: u32,
 }
 
 /// Map a wire [`tex_swizzle`](infinigpu_abi::wire::tex_swizzle) word (ABI 0.20) → `VkComponentMapping`
@@ -749,6 +758,47 @@ fn image_bytes_for(format: vk::Format, width: u32, height: u32) -> u64 {
         (width as u64).div_ceil(4) * (height as u64).div_ceil(4) * block
     } else {
         (width as u64) * (height as u64) * format_bpp(format) as u64
+    }
+}
+
+/// Byte size of an image whose rows are `row_pitch` bytes apart; `0` ⇒ tightly packed, i.e. exactly
+/// [`image_bytes_for`]. A padded image is strictly LARGER than the packed one, so sizing a padded
+/// texture with the packed helper under-reads by the padding of every row but the last.
+fn image_bytes_pitched_for(format: vk::Format, width: u32, height: u32, row_pitch: u32) -> u64 {
+    if row_pitch == 0 {
+        return image_bytes_for(format, width, height);
+    }
+    let rows = if is_compressed_format(format) { (height as u64).div_ceil(4) } else { height as u64 };
+    row_pitch as u64 * rows
+}
+
+/// `VkBufferImageCopy::bufferRowLength` for a source laid out at `row_pitch` bytes per row — in
+/// TEXELS, which is what Vulkan counts it in, and `0` for a tightly packed source (the value that
+/// tells Vulkan to derive the stride from `imageExtent.width`).
+///
+/// For a block-compressed format a "row" is a row of 4x4 blocks, so the texel count is
+/// `row_pitch / block_bytes * 4`. Returns `0` if the pitch is not a whole number of texels — the
+/// decoder rejects that case up front, so reaching it here would mean an in-process caller built an
+/// unrepresentable layout, and falling back to packed is the conservative read.
+fn buffer_row_length_for(format: vk::Format, row_pitch: u32) -> u32 {
+    if row_pitch == 0 {
+        return 0;
+    }
+    if is_compressed_format(format) {
+        let block = match format {
+            vk::Format::BC4_UNORM_BLOCK | vk::Format::BC4_SNORM_BLOCK => 8u32,
+            _ => 16u32,
+        };
+        if row_pitch % block != 0 {
+            return 0;
+        }
+        (row_pitch / block) * 4
+    } else {
+        let bpp = format_bpp(format);
+        if bpp == 0 || row_pitch % bpp != 0 {
+            return 0;
+        }
+        row_pitch / bpp
     }
 }
 
@@ -2298,6 +2348,11 @@ fn tex_key_from(content: u64, t: &Texture) -> u64 {
     h ^= (t.swizzle.g.as_raw() as u64) << 48;
     h ^= (t.swizzle.b.as_raw() as u64) << 52;
     h ^= (t.swizzle.a.as_raw() as u64) << 56;
+    // Fold the row pitch (ABI 0.27). The cache entry owns an uploaded VkImage, and the pitch decides
+    // how `rgba` was WALKED to produce it — the same bytes read at two different strides are two
+    // different images. Rotated into the high lanes so it cannot cancel the dimensions it sits
+    // beside; the common packed texture folds a 0 and keys exactly as it did before.
+    h ^= (t.row_pitch as u64).rotate_left(24);
     h
 }
 
@@ -2359,6 +2414,11 @@ struct PendingTexUpload {
     staging_mem: vk::DeviceMemory,
     width: u32,
     height: u32,
+    /// `VkBufferImageCopy::bufferRowLength` for the staging read — the guest's row stride expressed in
+    /// TEXELS (ABI 0.27), or `0` for a tightly packed source. Resolved at allocation time, where the
+    /// format is still in scope, because the copy region is recorded in a later pass that only has
+    /// this struct.
+    row_texels: u32,
     bytes: usize,
 }
 
@@ -6997,7 +7057,11 @@ impl HostGpu {
             // because the BC4/BC5 family has no bytes-per-pixel at all — its size is
             // ceil(w/4)*ceil(h/4)*block, and `format_bpp` deliberately returns 0 for it so a stale
             // `w*h*bpp` call site can only ever under-size and be rejected here, never over-read.
-            let expected = usize::try_from(image_bytes_for(tex.format, w, h)).ok().filter(|n| *n != 0);
+            // ABI 0.27: at the DECLARED pitch. Collapses to the packed size when `row_pitch` is 0, so
+            // every pre-0.27 caller is validated exactly as before.
+            let expected = usize::try_from(image_bytes_pitched_for(tex.format, w, h, tex.row_pitch))
+                .ok()
+                .filter(|n| *n != 0);
             if w == 0 || h == 0 || w > 16384 || h > 16384 || expected != Some(tex.rgba.len()) {
                 free_pending(&pending);
                 return Err(format!("bad texture {w}x{h} fmt {:?} ({} bytes)", tex.format, tex.rgba.len()).into());
@@ -7205,6 +7269,7 @@ impl HostGpu {
                     staging_mem,
                     width: w,
                     height: h,
+                    row_texels: buffer_row_length_for(tex.format, tex.row_pitch),
                     bytes,
                 })
             }
@@ -7269,6 +7334,10 @@ impl HostGpu {
                     &[to_dst],
                 );
                 let region = vk::BufferImageCopy::default()
+                    // ABI 0.27: read the staging buffer at the guest's row stride. `0` is Vulkan's own
+                    // "derive it from imageExtent.width", i.e. tightly packed — so a packed texture
+                    // records byte-for-byte the region it always did.
+                    .buffer_row_length(p.row_texels)
                     .image_subresource(
                         vk::ImageSubresourceLayers::default()
                             .aspect_mask(vk::ImageAspectFlags::COLOR)
@@ -8005,6 +8074,7 @@ impl HostGpu {
                             // An unclaimed slot's placeholder samples one opaque-white texel; no
                             // swizzle can improve on that, and identity keeps it a single cache entry.
                             swizzle: vk::ComponentMapping::default(),
+                            row_pitch: 0,
                         });
                         tex_slots.push(resolved[s]);
                     }
@@ -9663,6 +9733,7 @@ mod tests {
             sampler: SamplerCfg::default(),
             desc_id: None,
             swizzle: map_tex_swizzle(swz),
+            row_pitch: 0,
         };
         let plain = tex_key(&tex(TS::IDENTITY));
         // mutter's alpha-less RGB background image: same bytes, A forced to 1.
@@ -10281,6 +10352,7 @@ mod tests {
                     sampler: SamplerCfg { linear: false, repeat: false, ..Default::default() },
                     desc_id: None,
                     swizzle: vk::ComponentMapping::default(),
+                    row_pitch: 0,
                 }],
                 tex_binding: 0,
                 uniforms: vec![],
@@ -11036,6 +11108,7 @@ fn main(@location(0) c: vec3<f32>) -> @location(0) vec4<f32> {
                     sampler: SamplerCfg { linear: false, repeat: false, ..Default::default() },
                     desc_id: None,
                     swizzle: vk::ComponentMapping::default(),
+                    row_pitch: 0,
                 }],
                 tex_binding: 0,
                 uniforms: vec![],
@@ -11139,6 +11212,7 @@ fn main(@location(0) c: vec3<f32>) -> @location(0) vec4<f32> {
                 sampler: SamplerCfg { linear: false, repeat: false, ..Default::default() },
                 desc_id: None,
                 swizzle: map_tex_swizzle(swz),
+                row_pitch: 0,
             }];
             let draw = ForwardedDraw {
                 vertex_spirv: &vs,
@@ -11506,6 +11580,7 @@ fn main(@location(0) c: vec3<f32>) -> @location(0) vec4<f32> {
                 },
                 desc_id: None,
                 swizzle: vk::ComponentMapping::default(),
+                row_pitch: 0,
             }];
             let draw = ForwardedDraw {
                 vertex_spirv: &vs,
@@ -11626,6 +11701,7 @@ fn main(@location(0) c: vec3<f32>) -> @location(0) vec4<f32> {
                 sampler: SamplerCfg { linear: false, repeat: false, ..Default::default() },
                 desc_id: None,
                 swizzle: vk::ComponentMapping::default(),
+                row_pitch: 0,
             }];
             let draw = ForwardedDraw {
                 vertex_spirv: &vs,
@@ -12252,6 +12328,7 @@ fn main(@location(0) c: vec3<f32>) -> @location(0) vec4<f32> {
             sampler: SamplerCfg { linear: true, repeat: true, ..SamplerCfg::default() },
             desc_id: Some((2, 128)),
             swizzle: vk::ComponentMapping::default(),
+            row_pitch: 0,
         };
         let mut m2 = HashMemo::default();
         assert_eq!(tex_key_from(m2.hash(t.rgba), &t), tex_key(&t), "memoized tex_key must be identical");
@@ -12344,6 +12421,7 @@ fn main(@location(0) c: vec3<f32>) -> @location(0) vec4<f32> {
                 sampler: SamplerCfg { linear: false, repeat: false, ..Default::default() },
                 desc_id: None,
                 swizzle: vk::ComponentMapping::default(),
+                row_pitch: 0,
             }];
             let draw = ForwardedDraw {
                 vertex_spirv: &vs,
@@ -12765,6 +12843,7 @@ fn main(@location(0) c: vec3<f32>) -> @location(0) vec4<f32> {
                         sampler: SamplerCfg { linear: false, repeat: false, ..Default::default() },
                         desc_id: None,
                         swizzle: vk::ComponentMapping::default(),
+                        row_pitch: 0,
                     }],
                     tex_binding: 1, // image@1, sampler@2 — composes with the UBO@0
                     uniforms: vec![UniformBlock { binding: 0, bytes: &ubo }],
@@ -13209,7 +13288,7 @@ fn main(@location(0) c: vec3<f32>) -> @location(0) vec4<f32> {
                     draws: &draws,
                     depth: None,
                     push_constants: &[],
-                    textures: &[Texture { width: 1, height: 1, rgba: &red_px, format: vk::Format::R8G8B8A8_UNORM, sampler: cfg, desc_id: None, swizzle: vk::ComponentMapping::default() }],
+                    textures: &[Texture { width: 1, height: 1, rgba: &red_px, format: vk::Format::R8G8B8A8_UNORM, sampler: cfg, desc_id: None, swizzle: vk::ComponentMapping::default(), row_pitch: 0 }],
                     tex_binding: 0,
                     uniforms: vec![],
                     storage: None,
@@ -13310,8 +13389,8 @@ fn main(@location(0) c: vec3<f32>) -> @location(0) vec4<f32> {
         let bg = [0.0, 0.0, 0.0, 1.0];
         let nearest = SamplerCfg { linear: false, repeat: false, ..Default::default() };
         let textures = [
-            Texture { width: 1, height: 1, rgba: &red, format: vk::Format::R8G8B8A8_UNORM, sampler: nearest, desc_id: None, swizzle: vk::ComponentMapping::default() },
-            Texture { width: 1, height: 1, rgba: &blue, format: vk::Format::R8G8B8A8_UNORM, sampler: nearest, desc_id: None, swizzle: vk::ComponentMapping::default() },
+            Texture { width: 1, height: 1, rgba: &red, format: vk::Format::R8G8B8A8_UNORM, sampler: nearest, desc_id: None, swizzle: vk::ComponentMapping::default(), row_pitch: 0 },
+            Texture { width: 1, height: 1, rgba: &blue, format: vk::Format::R8G8B8A8_UNORM, sampler: nearest, desc_id: None, swizzle: vk::ComponentMapping::default(), row_pitch: 0 },
         ];
         let draw = ForwardedDraw {
             vertex_spirv: &vs,
@@ -13941,6 +14020,7 @@ fn main(@location(0) c: vec3<f32>) -> @location(0) vec4<f32> {
                         sampler: nearest,
                         desc_id: Some((0, 1)),
                         swizzle: vk::ComponentMapping::default(),
+                        row_pitch: 0,
                     }]
                 })
                 .collect();

@@ -1206,6 +1206,27 @@ pub struct TextureDescWire {
     ///     that: with the swizzle dropped the wallpaper samples the image's junk alpha byte instead of
     ///     a constant 1.0 and composites at an arbitrary opacity.
     pub swizzle: u32,
+    /// Distance in BYTES between the start of one row of pixels and the next, in the guest memory
+    /// this texture's [`data_len`](Self::data_len) region describes (ABI 0.27). `0` ⇒ the rows are
+    /// tightly packed — `width * bytes_per_pixel(format)`, which is what every payload before 0.27
+    /// implicitly meant, so a zero-filled texdesc decodes exactly as it always did.
+    ///
+    /// A non-zero value must be a whole multiple of the format's block byte size and at least the
+    /// packed pitch; the host rejects anything else rather than mis-striding the upload. For an
+    /// uncompressed format it is the familiar `width * bpp` rounded up to whatever the allocator
+    /// wanted; for BC4/BC5 it is the pitch of one row of 4x4 BLOCKS.
+    ///
+    /// **Why the wire needs this at all.** A texture the guest hands over by reference is not a
+    /// buffer the guest laid out — it is somebody else's allocation, and DRM allocators align the
+    /// row. A GL client's 300x300 window buffer comes back with a 1280-byte pitch, not 1200: the
+    /// last 80 bytes of every row are padding. Before 0.27 the guest had no way to say so, so its
+    /// only honest option was to refuse the texture and substitute a 1x1 white placeholder — which
+    /// is precisely what it did, and why EVERY accelerated X11/Wayland client window composited as
+    /// a blank white rectangle while its frame, its decorations and its geometry were all correct.
+    /// Vulkan's own upload path takes a stride natively (`VkBufferImageCopy::bufferRowLength`), so
+    /// carrying it costs one `u32` and no copies: the host strides the read instead of the guest
+    /// repacking megabytes per frame.
+    pub row_pitch: u32,
 }
 
 /// Component swizzle for a sampled texture ([`TextureDescWire::swizzle`], ABI 0.20) — the guest's
@@ -1396,6 +1417,60 @@ pub mod tex_format {
             bw * bh * block_bytes(tag) as u64
         } else {
             (width as u64) * (height as u64) * bytes_per_pixel(tag) as u64
+        }
+    }
+
+    /// The pitch of ONE tightly-packed row in BYTES — `width * bytes_per_pixel` for an uncompressed
+    /// tag, `ceil(width/4) * block_bytes` for a compressed one; `0` ⇒ unknown tag. This is what a
+    /// [`TextureDescWire::row_pitch`](super::TextureDescWire::row_pitch) of `0` means. ABI 0.27.
+    pub const fn packed_row_pitch(tag: u32, width: u32) -> u32 {
+        if is_block_compressed(tag) {
+            width.div_ceil(4) * block_bytes(tag)
+        } else {
+            width * bytes_per_pixel(tag)
+        }
+    }
+
+    /// How many ROWS of storage a `height`-texel image occupies: `height` uncompressed,
+    /// `ceil(height/4)` rows of blocks compressed. ABI 0.27.
+    pub const fn row_count(tag: u32, height: u32) -> u32 {
+        if is_block_compressed(tag) {
+            height.div_ceil(4)
+        } else {
+            height
+        }
+    }
+
+    /// `true` if `row_pitch` is a pitch this format can actually be read at: either `0` (tightly
+    /// packed, the pre-0.27 meaning) or at least the packed pitch AND a whole multiple of the format's
+    /// block byte size. ABI 0.27.
+    ///
+    /// The multiple-of-block rule is not pedantry — `VkBufferImageCopy::bufferRowLength` is expressed
+    /// in TEXELS, so a pitch that is not a whole number of texels simply cannot be handed to Vulkan.
+    /// Rejecting it is the only honest option; guessing would stride the upload wrong and produce a
+    /// sheared image that looks like a driver bug anywhere but here.
+    pub const fn row_pitch_is_valid(tag: u32, width: u32, row_pitch: u32) -> bool {
+        if row_pitch == 0 {
+            return true;
+        }
+        let unit = if is_block_compressed(tag) { block_bytes(tag) } else { bytes_per_pixel(tag) };
+        unit != 0 && row_pitch % unit == 0 && row_pitch >= packed_row_pitch(tag, width)
+    }
+
+    /// **The one correct size for an image stored at an explicit `row_pitch`** — `0` ⇒ tightly packed,
+    /// i.e. exactly [`image_bytes`]. ABI 0.27.
+    ///
+    /// A padded image occupies `row_pitch * row_count`, which is strictly MORE than [`image_bytes`];
+    /// sizing a padded texture with the packed helper under-reads by the padding of every row but the
+    /// last, so the two must never be mixed. Callers that size a region to read from guest memory want
+    /// this one.
+    pub const fn image_bytes_pitched(tag: u32, width: u32, height: u32, row_pitch: u32) -> u64 {
+        if row_pitch == 0 {
+            image_bytes(tag, width, height)
+        } else if packed_row_pitch(tag, width) == 0 {
+            0 // unknown tag — fail closed, exactly as `image_bytes` does
+        } else {
+            row_pitch as u64 * row_count(tag, height) as u64
         }
     }
 

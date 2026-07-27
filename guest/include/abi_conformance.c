@@ -117,14 +117,15 @@ _Static_assert(offsetof(struct DrawCmdWire, vp_max_depth) == 52, "DrawCmdWire.vp
 _Static_assert(offsetof(struct DrawCmdWire, draw_flags) == 56, "DrawCmdWire.draw_flags offset");
 _Static_assert(offsetof(struct DrawCmdWire, first_instance) == 60, "DrawCmdWire.first_instance offset");
 /* 0.16: + format (16→20 B); 0.19: + the guest-side (set, binding) the host routes the texture by
- * (20→28 B); 0.20: + the sampled view's component swizzle (28→32 B). The older prefix keeps every
- * offset, so only the stride of the texdesc array moved. */
-_Static_assert(sizeof(struct TextureDescWire) == 32, "TextureDescWire size");
+ * (20→28 B); 0.20: + the sampled view's component swizzle (28→32 B); 0.27: + the padded row stride
+ * (32→36 B). The older prefix keeps every offset, so only the stride of the texdesc array moved. */
+_Static_assert(sizeof(struct TextureDescWire) == 36, "TextureDescWire size");
 _Static_assert(offsetof(struct TextureDescWire, data_len) == 8, "TextureDescWire.data_len offset");
 _Static_assert(offsetof(struct TextureDescWire, sampler_flags) == 12, "TextureDescWire.sampler_flags offset");
 _Static_assert(offsetof(struct TextureDescWire, format) == 16, "TextureDescWire.format offset");
 _Static_assert(offsetof(struct TextureDescWire, set) == 20, "TextureDescWire.set offset");
 _Static_assert(offsetof(struct TextureDescWire, binding) == 24, "TextureDescWire.binding offset");
 _Static_assert(offsetof(struct TextureDescWire, swizzle) == 28, "TextureDescWire.swizzle offset");
+_Static_assert(offsetof(struct TextureDescWire, row_pitch) == 32, "TextureDescWire.row_pitch offset");
 
 int main(void) { return 0; }

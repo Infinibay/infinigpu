@@ -256,7 +256,20 @@ pub const ABI_MAJOR: u16 = 0;
 /// `ARB_timer_query` — the last of which needs real host timestamp query pools, since
 /// `timestampValidBits` is deliberately 0 here. Those are separate, honest pieces of work; none is
 /// faked to reach a bigger number.
-pub const ABI_MINOR: u16 = 26;
+///
+/// v27 is the **CLIENT WINDOW CONTENT** ABI: [`crate::wire::TextureDescWire`] grows one word
+/// (32 → 36 B, `row_pitch` appended) so a sampled texture can declare a PADDED row stride. Zero keeps
+/// the historical tightly-packed meaning, so a zero-filled texdesc is byte-for-byte the 0.26
+/// behaviour — but the struct SIZE changed, so gate on `negotiated_minor >= 27` before sending one.
+///
+/// It is a one-word change that unblocked the whole accelerated-client story. A texture forwarded by
+/// reference is somebody else's allocation and DRM allocators align rows: a GL client's 300x300
+/// window buffer arrives with a 1280-byte pitch against a 1200-byte packed row. With no way to say
+/// so, the guest's only truthful move was to refuse the texture and substitute a 1x1 white
+/// placeholder — so every accelerated client window composited as a blank white rectangle inside a
+/// perfectly correct frame. `VkBufferImageCopy::bufferRowLength` takes the stride natively, so the
+/// host strides its read and nothing is copied or repacked.
+pub const ABI_MINOR: u16 = 27;
 
 /// Packed `ABI_VERSION` register value (`major << 16 | minor`).
 pub const fn abi_version() -> u32 {

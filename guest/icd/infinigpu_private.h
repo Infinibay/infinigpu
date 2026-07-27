@@ -39,6 +39,18 @@
       fprintf(stderr, "[infinigpu] " __VA_ARGS__); fputc('\n', stderr); \
    } } while (0)
 
+/* The same one-shot env read IGPU_TRACE performs, exposed as a predicate for the rare trace whose
+ * ARGUMENTS are themselves costly to produce — walking a texture's bytes, for instance. IGPU_TRACE
+ * already skips evaluating its arguments when tracing is off, so this is only needed to guard work
+ * done in preceding statements. */
+static inline bool igpu_trace_enabled(void)
+{
+   static int on = -1;
+   if (on < 0)
+      on = getenv("INFINIGPU_DEBUG") != NULL;
+   return on != 0;
+}
+
 /* A STAGED GAP: an entrypoint that exists — so its dispatch slot is never NULL and calling
  * it can never be a jump to address 0 — but has no backing yet, and therefore refuses
  * instead of inventing a result. Reports once per process, and unconditionally rather than

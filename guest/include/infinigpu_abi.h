@@ -1014,4 +1014,27 @@ struct TextureDescWire {
    *     a constant 1.0 and composites at an arbitrary opacity.
    */
   uint32_t swizzle;
+  /**
+   * Distance in BYTES between the start of one row of pixels and the next, in the guest memory
+   * this texture's [`data_len`](Self::data_len) region describes (ABI 0.27). `0` ⇒ the rows are
+   * tightly packed — `width * bytes_per_pixel(format)`, which is what every payload before 0.27
+   * implicitly meant, so a zero-filled texdesc decodes exactly as it always did.
+   *
+   * A non-zero value must be a whole multiple of the format's block byte size and at least the
+   * packed pitch; the host rejects anything else rather than mis-striding the upload. For an
+   * uncompressed format it is the familiar `width * bpp` rounded up to whatever the allocator
+   * wanted; for BC4/BC5 it is the pitch of one row of 4x4 BLOCKS.
+   *
+   * **Why the wire needs this at all.** A texture the guest hands over by reference is not a
+   * buffer the guest laid out — it is somebody else's allocation, and DRM allocators align the
+   * row. A GL client's 300x300 window buffer comes back with a 1280-byte pitch, not 1200: the
+   * last 80 bytes of every row are padding. Before 0.27 the guest had no way to say so, so its
+   * only honest option was to refuse the texture and substitute a 1x1 white placeholder — which
+   * is precisely what it did, and why EVERY accelerated X11/Wayland client window composited as
+   * a blank white rectangle while its frame, its decorations and its geometry were all correct.
+   * Vulkan's own upload path takes a stride natively (`VkBufferImageCopy::bufferRowLength`), so
+   * carrying it costs one `u32` and no copies: the host strides the read instead of the guest
+   * repacking megabytes per frame.
+   */
+  uint32_t row_pitch;
 };

@@ -267,6 +267,8 @@ const struct vk_sync_type infinigpu_sync_type = {
 
 /* ------------------------------------------------------------ queue submit */
 
+static void infinigpu_region_digest(const uint8_t *base, size_t bytes, char *out, size_t outlen);
+
 /* Execute one deferred image->buffer copy now that the host has DMA-written the
  * image's dumb buffer. Both memories are host-mapped, so this is a CPU blit. */
 static void
@@ -300,6 +302,20 @@ infinigpu_run_copy(const struct infinigpu_pending_copy *pc)
    for (uint32_t y = 0; y < block_rows; y++)
       memcpy(dst + (uint64_t)y * dst_row_bytes, src + (uint64_t)y * img->row_pitch,
              (size_t)row_bytes);
+
+   /* This copy is the LAST hop of a windowed present: Mesa's WSI renders into its own image and blits
+    * into the buffer bound to the DRI3 dma-buf the compositor imports. Tracing what it moved — and
+    * what the source actually held — is the only way to tell "the app drew nothing" apart from "the
+    * copy ran too early / at the wrong stride". */
+   if (igpu_trace_enabled()) {
+      char dig[96];
+      infinigpu_region_digest((const uint8_t *)src, (size_t)block_rows * img->row_pitch, dig,
+                              sizeof dig);
+      IGPU_TRACE("run_copy: img gem=%u %ux%u src_pitch=%u -> buf gem=%u off=%llu dst_pitch=%u %s",
+                 img->mem->gem_handle, w, pc->image_extent.height, img->row_pitch,
+                 buf->mem->gem_handle, (unsigned long long)(buf->offset + pc->buffer_offset),
+                 dst_row_bytes, dig);
+   }
 }
 
 /* Execute one deferred buffer->image copy (texture upload) — the mirror of infinigpu_run_copy. Both
@@ -761,6 +777,41 @@ infinigpu_has_gatherable_vertex_input(const struct infinigpu_cmd_buffer *cmd,
    return false;
 }
 
+/* DEBUG ONLY — summarise what a mapped guest region actually CONTAINS, so a trace can distinguish
+ * "we forwarded the right buffer and it was blank" from "we forwarded the wrong buffer". Reading a
+ * multi-megabyte texture in full on every draw would distort the very timings these traces explain,
+ * so it walks a bounded, evenly spread sample (≤1024 words) and reports the first word, how many of
+ * the sampled words are non-zero, and an order-sensitive xor. All-zero or a single repeated colour
+ * are the two signatures worth telling apart, and both are visible in these three numbers.
+ * Callers must gate on igpu_trace_enabled(); `base` may be NULL. */
+static void
+infinigpu_region_digest(const uint8_t *base, size_t bytes, char *out, size_t outlen)
+{
+   if (base == NULL || bytes < 4) {
+      snprintf(out, outlen, "content=unmapped");
+      return;
+   }
+   const size_t words = bytes / 4;
+   const size_t step = words > 1024 ? words / 1024 : 1;
+   uint32_t first = 0, nonzero = 0, sampled = 0, varied = 0, x = 0;
+   memcpy(&first, base, sizeof first);
+   for (size_t i = 0; i < words; i += step) {
+      uint32_t w;
+      memcpy(&w, base + i * 4, sizeof w);
+      if (w != 0)
+         nonzero++;
+      /* `varied` is the one that separates "a solid fill" from "a rendered image". `nz` cannot: an
+       * opaque buffer has a non-zero alpha byte in every pixel, so a window cleared to black and a
+       * window full of gears both report nz = all. */
+      if (w != first)
+         varied++;
+      x ^= w + (uint32_t)i;
+      sampled++;
+   }
+   snprintf(out, outlen, "content=0x%08x nz=%u varied=%u/%u xor=0x%08x", first, nonzero, varied,
+            sampled, x);
+}
+
 /* Map a guest texture's VkFormat → wire tex_format tag (ABI 0.16). Returns INFINIGPU_TEX_FORMAT_
  * UNSUPPORTED for a format the wire can't carry yet, so the caller forwards a placeholder rather than
  * mis-tagging the pixels. Mirrors infinigpu-replay's map_tex_format + the Rust tex_format module. */
@@ -864,6 +915,30 @@ infinigpu_tex_format_image_bytes(uint32_t tag, uint32_t width, uint32_t height)
    default: return 0;
    }
    return (uint64_t)width * (uint64_t)height * bpp;
+}
+
+/* Bytes occupied by a `width` x `height` texture in wire-tag `tag` whose rows are `row_pitch` bytes
+ * apart (ABI 0.27); `row_pitch == 0` ⇒ tightly packed, i.e. exactly infinigpu_tex_format_image_bytes.
+ * `0` for an unknown tag (fail closed).
+ *
+ * The pitched size is what the guest must MEASURE — a padded texture occupies `pitch * rows`, which is
+ * strictly more than the packed size, and registering the packed length as the host blob would leave
+ * the host reading the last rows out of whatever follows the buffer. Mirrors
+ * infinigpu_abi::wire::tex_format::image_bytes_pitched byte for byte. */
+static uint64_t
+infinigpu_tex_format_image_bytes_pitched(uint32_t tag, uint32_t width, uint32_t height,
+                                         uint32_t row_pitch)
+{
+   if (row_pitch == 0)
+      return infinigpu_tex_format_image_bytes(tag, width, height);
+   /* An unknown tag has no size at all — keep failing closed rather than trusting a pitch for a
+    * format neither side can name. */
+   if (infinigpu_tex_format_image_bytes(tag, 1, 1) == 0)
+      return 0;
+   const uint64_t rows = infinigpu_tex_format_is_block_compressed(tag)
+                            ? ((uint64_t)height + 3) / 4
+                            : (uint64_t)height;
+   return (uint64_t)row_pitch * rows;
 }
 
 /* Render-target format tag for a forwarded submit's VulkanWorkload.color_format (ABI 0.16). Like the
@@ -1479,6 +1554,20 @@ infinigpu_replay_cmdlist(struct infinigpu_device *dev, struct infinigpu_cmd_buff
                continue;   /* clamp: never read past the source buffer */
             memcpy(dst + (size_t)e * dstride + packed_off[a], src, asize[a]);
          }
+         /* What the four corners of a composite quad ACTUALLY are, read back out of the packed
+          * stream. A shader that derives its texture coordinates from the vertex position turns a
+          * degenerate quad into a single-texel sample, which on screen is a flat rectangle — the same
+          * picture a missing texture produces, and the only way to tell them apart is to look. */
+         if (igpu_trace_enabled() && asize[a] == 8 && nelem <= 8) {
+            char v[128];
+            int off = 0;
+            for (uint32_t e = 0; e < nelem && off < (int)sizeof v - 24; e++) {
+               float xy[2] = { 0 };
+               memcpy(xy, dst + (size_t)e * dstride + packed_off[a], sizeof xy);
+               off += snprintf(v + off, sizeof v - off, "(%.1f,%.1f)", xy[0], xy[1]);
+            }
+            IGPU_TRACE("attr%u verts %s", a, v);
+         }
       }
       vdata = packed;
       vlen = (uint32_t)total;
@@ -1622,6 +1711,7 @@ infinigpu_replay_cmdlist(struct infinigpu_device *dev, struct infinigpu_cmd_buff
          uint32_t tfmt[INFINIGPU_MAX_SET_TEXTURES];                  /* wire tex_format tag */
          uint8_t mode[INFINIGPU_MAX_SET_TEXTURES];   /* 0 placeholder (4 B), 1 inline (w*h*bpp), 2 by-resid (0 B) */
          uint32_t rid[INFINIGPU_MAX_SET_TEXTURES];
+         uint32_t pitch[INFINIGPU_MAX_SET_TEXTURES];   /* wire row_pitch (ABI 0.27); 0 = packed */
          for (uint32_t i = 0; i < n; i++) {
             /* A slot with no image is legal — the set was half-written while zink rebuilt it when the
              * segment was captured. It degrades to the placeholder rather than dereferencing NULL. */
@@ -1645,21 +1735,42 @@ infinigpu_replay_cmdlist(struct infinigpu_device *dev, struct infinigpu_cmd_buff
                                  MAX2(vk_format_get_blockwidth(ti->vk.format), 1u)) *
                        bpp
                   : 0u;
+            /* ABI 0.27 — a PADDED row is now forwardable, and that is what unblocked accelerated
+             * client windows. Requiring `row_pitch == packed_pitch` was never a property of the
+             * texture, only of the wire: an image the guest imported is somebody else's DRM
+             * allocation and allocators align the row, so a client's 300x300 window buffer arrives at
+             * a 1280-byte pitch against a 1200-byte packed row. Every such texture fell to the 1x1
+             * white placeholder below — which is exactly why every accelerated X11/Wayland client
+             * composited as a blank white rectangle inside a correct frame.
+             *
+             * What still has to hold is that the pitch is EXPRESSIBLE: at least the packed row (a
+             * shorter one would overlap rows) and a whole multiple of the block byte size, since the
+             * host converts it to `VkBufferImageCopy::bufferRowLength`, which Vulkan counts in
+             * TEXELS. Anything else degrades to the placeholder as before — visibly wrong beats
+             * silently sheared. */
+            bool pitch_ok = ti && bpp != 0u && ti->row_pitch >= packed_pitch &&
+                            ti->row_pitch % bpp == 0u;
             bool fwd = ti && ti->mem && ti->mem->map && tag != INFINIGPU_TEX_FORMAT_UNSUPPORTED &&
-                       bpp != 0u && ti->row_pitch == packed_pitch;
+                       pitch_ok;
+            /* 0 on the wire means "tightly packed" — keep sending it for the common case so a payload
+             * that could always be described stays byte-identical to its pre-0.27 self. */
+            const uint32_t wire_pitch =
+               (fwd && ti->row_pitch != packed_pitch) ? ti->row_pitch : 0u;
+            pitch[i] = wire_pitch;
             timg[i] = ti;
             tfmt[i] = tag;
             mode[i] = fwd ? 1 : 0;
             rid[i] = 0;
             /* Register the texture's backing sub-region as a host blob (once), unless it's SMOKE
              * malloc memory (gem_handle 0) or an out-of-u32 bind offset. The length comes from
-             * `infinigpu_tex_format_image_bytes`, which is block-aware — for BC4/BC5 that is
-             * ceil(w/4)*ceil(h/4)*block_bytes, NOT w*h*bpp. */
+             * `infinigpu_tex_format_image_bytes_pitched`, which is block-aware — for BC4/BC5 that is
+             * ceil(w/4)*ceil(h/4)*block_bytes, NOT w*h*bpp — and, since ABI 0.27, pitch-aware: a
+             * padded texture spans `pitch * rows`, and registering only the packed length would leave
+             * the host reading the tail rows out of whatever follows the buffer. */
             if (fwd && drm_fd >= 0 && ti->mem->gem_handle != 0 && ti->mem_offset <= 0xffffffffull) {
                if (ti->res_id == 0) {
-                  uint32_t bytes =
-                     (uint32_t)infinigpu_tex_format_image_bytes(tag, ti->vk.extent.width,
-                                                                ti->vk.extent.height);
+                  uint32_t bytes = (uint32_t)infinigpu_tex_format_image_bytes_pitched(
+                     tag, ti->vk.extent.width, ti->vk.extent.height, wire_pitch);
                   uint32_t got = 0;
                   IGPU_PERF_COUNT(IGPU_CNT_BLOB_REG, 1);
                   if (infinigpu_register_blob(drm_fd, ti->mem->gem_handle,
@@ -1677,8 +1788,8 @@ infinigpu_replay_cmdlist(struct infinigpu_device *dev, struct infinigpu_cmd_buff
          size_t total = 0;
          for (uint32_t i = 0; i < n; i++) {
             if (mode[i] == 1) {
-               total += (size_t)infinigpu_tex_format_image_bytes(
-                  tfmt[i], timg[i]->vk.extent.width, timg[i]->vk.extent.height);
+               total += (size_t)infinigpu_tex_format_image_bytes_pitched(
+                  tfmt[i], timg[i]->vk.extent.width, timg[i]->vk.extent.height, pitch[i]);
             } else if (mode[i] == 0) {
                total += 4u;   /* the 1×1 RGBA8 placeholder */
             }
@@ -1696,12 +1807,14 @@ infinigpu_replay_cmdlist(struct infinigpu_device *dev, struct infinigpu_cmd_buff
                   texs[i].data_len = rid[i];
                   texs[i].format = tag;
                   texs[i].sampler_flags = INFINIGPU_SAMPLER_PIXELS_BY_RESID;
+                  texs[i].row_pitch = pitch[i];
                } else if (mode[i] == 1) {
                   uint32_t tw = ti->vk.extent.width;
                   uint32_t th = ti->vk.extent.height;
                   /* Block-aware since ABI 0.25 — MUST match the size loop above and the host's read of
                    * this region byte for byte, or every later texture in the concatenation is skewed. */
-                  uint32_t bytes = (uint32_t)infinigpu_tex_format_image_bytes(tag, tw, th);
+                  uint32_t bytes =
+                     (uint32_t)infinigpu_tex_format_image_bytes_pitched(tag, tw, th, pitch[i]);
                   memcpy(texpix + off, (const uint8_t *)ti->mem->map + ti->mem_offset, bytes);
                   off += bytes;
                   texs[i].width = tw;
@@ -1709,6 +1822,7 @@ infinigpu_replay_cmdlist(struct infinigpu_device *dev, struct infinigpu_cmd_buff
                   texs[i].data_len = bytes;
                   texs[i].format = tag;
                   texs[i].sampler_flags = 0;
+                  texs[i].row_pitch = pitch[i];
                } else {
                   /* 1×1 opaque-white RGBA8 placeholder — keeps this binding present in the host layout so
                    * an unsupported/non-tightly-packed map degrades to a default rather than mis-binding a
@@ -1720,6 +1834,8 @@ infinigpu_replay_cmdlist(struct infinigpu_device *dev, struct infinigpu_cmd_buff
                   texs[i].data_len = 4;
                   texs[i].format = INFINIGPU_TEX_FORMAT_RGBA8_UNORM;
                   texs[i].sampler_flags = 0;
+                  /* The placeholder is 1x1 and packed whatever the refused texture's layout was. */
+                  texs[i].row_pitch = 0;
                }
                /* ABI 0.19 — the texture's IDENTITY, set for ALL THREE modes (placeholder / inline /
                 * by-resid) because the host routes by it, not by this array index. A placeholder that
@@ -1766,9 +1882,26 @@ infinigpu_replay_cmdlist(struct infinigpu_device *dev, struct infinigpu_cmd_buff
                /* The (set, binding) now ON THE WIRE — the host binds the texture there, so it has to be
                 * readable from the journal to tell "the guest bound the wrong texture" apart from "the
                 * host routed the right texture to the wrong sampler". */
-               IGPU_TRACE("tex%u set=%u bind=%u mode=%u %ux%u fmt=%u flags=0x%x swz=0x%x", i, bt[i].set,
-                          bt[i].binding, mode[i], texs[i].width, texs[i].height, texs[i].format,
-                          texs[i].sampler_flags, texs[i].swizzle);
+               /* The digest covers modes 1 and 2 — both read the SAME guest bytes (inline copies
+                * them, by-resid hands the host the pages), so a blank texture looks identical from
+                * here either way, which is the point: it separates "the producer never wrote this
+                * buffer" from "we sampled it wrong". */
+               char dig[96] = "";
+               if (igpu_trace_enabled() && mode[i] != 0)
+                  infinigpu_region_digest((const uint8_t *)ti->mem->map + ti->mem_offset,
+                                          infinigpu_tex_format_image_bytes_pitched(
+                                             tag, texs[i].width, texs[i].height, pitch[i]),
+                                          dig, sizeof dig);
+               /* The backing GEM handle is what makes this trace comparable with the target side's
+                * `forward gem=` — same number, same object, so "the producer wrote gem 5 and the
+                * consumer sampled gem 9" is legible instead of inferred. */
+               IGPU_TRACE("tex%u set=%u bind=%u mode=%u %ux%u fmt=%u flags=0x%x swz=0x%x gem=%u "
+                          "off=%llu pitch=%u %s",
+                          i, bt[i].set, bt[i].binding, mode[i], texs[i].width, texs[i].height,
+                          texs[i].format, texs[i].sampler_flags, texs[i].swizzle,
+                          (ti && ti->mem) ? ti->mem->gem_handle : 0u,
+                          ti ? (unsigned long long)ti->mem_offset : 0ull, ti ? ti->row_pitch : 0u,
+                          dig);
             }
             texpix_len = (uint32_t)total;
             tex_count = n;
@@ -1828,6 +1961,17 @@ infinigpu_replay_cmdlist(struct infinigpu_device *dev, struct infinigpu_cmd_buff
       ubos[ubo_count].data = (const uint8_t *)du->buffer->map + du->offset;
       ubos[ubo_count].len = (uint32_t)range;
       ubos[ubo_count].binding = du->binding;
+      /* A draw whose shader DERIVES its texture coordinates (glamor's composite computes them from
+       * the vertex position and a uniform transform, so the pipeline declares a single vec2
+       * attribute) lives or dies by this block: a uniform that arrives zeroed collapses every
+       * fragment onto one texel and the whole quad renders in a single flat colour. The first four
+       * floats are enough to tell a plausible transform from a block of zeros. */
+      if (igpu_trace_enabled()) {
+         float f[4] = { 0 };
+         memcpy(f, ubos[ubo_count].data, MIN2((size_t)range, sizeof f));
+         IGPU_TRACE("ubo%u bind=%u len=%u f=[%.4f %.4f %.4f %.4f]", ubo_count, du->binding,
+                    (unsigned)range, f[0], f[1], f[2], f[3]);
+      }
       ubo_count++;
       ubo_total_bytes += 8u + (size_t)range;  /* wire record = [binding u32][len u32] + bytes */
    }
@@ -2046,8 +2190,17 @@ infinigpu_replay_cmdlist(struct infinigpu_device *dev, struct infinigpu_cmd_buff
     * bits); (true,true) writes nothing, so a single-segment pass is byte-identical to before. */
    infinigpu_forwarded_set_pass_flags(payload, n, cmd->first_in_pass, cmd->last_in_pass);
 
-   IGPU_TRACE("cmdlist: encoded payload=%zuB vlen=%u ilen=%u -> forward gem=%u off=%llu %ux%u",
-              n, vlen, ilen, img->mem->gem_handle, (unsigned long long)img->mem_offset, width, height);
+   /* The target's CURRENT bytes, i.e. what the PREVIOUS submit's write-back left there. Sampling it
+    * here (rather than after the ioctl, which is asynchronous) is what makes it a statement about
+    * write-back at all: if the host renders and DMAs a result back, this is non-blank one frame
+    * later; if it stays blank forever, nothing the host draws is reaching guest RAM. */
+   char tdig[96] = "";
+   if (igpu_trace_enabled())
+      infinigpu_region_digest(img->mem->map ? (const uint8_t *)img->mem->map + img->mem_offset : NULL,
+                              (size_t)img->row_pitch * height, tdig, sizeof tdig);
+   IGPU_TRACE("cmdlist: encoded payload=%zuB vlen=%u ilen=%u -> forward gem=%u off=%llu %ux%u prev-%s",
+              n, vlen, ilen, img->mem->gem_handle, (unsigned long long)img->mem_offset, width, height,
+              tdig);
    IGPU_PERF_T0(t_fwd);
    VkResult fr;
    if (owned == NULL) {

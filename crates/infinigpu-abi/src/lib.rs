@@ -111,12 +111,13 @@ mod layout_asserts {
     // TextureDescWire: 20 B through ABI 0.18, 28 B in 0.19 (the guest-side (set, binding) the host
     // routes the texture by), 32 B since 0.20 (the sampled-view component swizzle) — each appended
     // after the previous last field so the older prefix keeps every offset.
-    const _: () = assert!(size_of::<TextureDescWire>() == 32); // 0.16 format; 0.19 set/binding; 0.20 swizzle
+    const _: () = assert!(size_of::<TextureDescWire>() == 36); // 0.16 format; 0.19 set/binding; 0.20 swizzle; 0.27 row_pitch
     const _: () = assert!(align_of::<TextureDescWire>() == 4);
     const _: () = assert!(offset_of!(TextureDescWire, format) == 16);
     const _: () = assert!(offset_of!(TextureDescWire, set) == 20); // 0.19
     const _: () = assert!(offset_of!(TextureDescWire, binding) == 24); // 0.19
     const _: () = assert!(offset_of!(TextureDescWire, swizzle) == 28); // 0.20
+    const _: () = assert!(offset_of!(TextureDescWire, row_pitch) == 32); // 0.27
     // VertexAttrWire: 12 B through ABI 0.22, 16 B since 0.23 (the `flags` word that says which
     // vertex-input STREAM the attribute reads — per-vertex binding 0 or per-instance binding 1).
     const _: () = assert!(size_of::<VertexAttrWire>() == 16);
@@ -172,7 +173,7 @@ mod tests {
             abi_version(),
             (u32::from(ABI_MAJOR) << 16) | u32::from(ABI_MINOR)
         );
-        assert_eq!(abi_version(), 0x0000_001a); // 0.26
+        assert_eq!(abi_version(), 0x0000_001b); // 0.27
     }
 
     /// ABI 0.25. A block-compressed tag has NO bytes-per-pixel, and the danger is that every existing
@@ -436,8 +437,12 @@ mod tests {
             set: 0,
             binding: 0,
             swizzle: wire::tex_swizzle::IDENTITY,
+            row_pitch: 0,
         };
         assert_eq!(zero.sampler_flags & SF::DESC_IDENTITY, 0, "absent field ⇒ positional routing");
+        // ABI 0.27. Unlike the identity pair above, a zero pitch IS the historical meaning ("rows are
+        // tightly packed"), so it needs no marker bit — the 0.20-swizzle rule, not the 0.19 one.
+        assert_eq!(zero.row_pitch, 0, "absent pitch ⇒ tightly packed, the pre-0.27 layout");
         // The bit is disjoint from every other sampler_flags field (LINEAR/REPEAT/CLAMP_TO_BORDER,
         // the 2-bit border preset at 3–4, PIXELS_BY_RESID at 5) — it must not disturb a texture that
         // is also forwarded by res_id, which is exactly what the compositor's window textures are.

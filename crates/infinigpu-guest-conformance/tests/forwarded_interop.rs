@@ -134,6 +134,7 @@ fn c_cmdlist_encoder_decodes_through_the_host_decoder() {
         set: 0,
         binding: 1,
         swizzle: 0,
+        row_pitch: 0,
     }];
     // A UBO at binding 0 composing with the texture at image@1 / sampler@2 (tex_binding=1) — exercises
     // the Phase-2c UBO byte blob (after push-const, before texpix) + the binding-composition fields.
@@ -311,6 +312,7 @@ fn c_cmdlist_encoder_carries_the_abi_021_fields() {
         set: 0,
         binding: 3,
         swizzle: 0,
+        row_pitch: 0,
     }];
     // GAP 4: depth test + write + LOAD — the pass opened with a depth loadOp that is not CLEAR, so the
     // host must preserve whatever depth it already holds for this target.
@@ -351,6 +353,7 @@ fn c_cmdlist_encoder_carries_the_abi_021_fields() {
         set: 0,
         binding: 0,
         swizzle: 0,
+        row_pitch: 0,
     }];
     let texpix_old = vec![1u8; 8];
     let payload = guest::encode_forwarded_cmdlist(
@@ -391,8 +394,8 @@ fn c_cmdlist_encoder_two_textures_decode() {
     // decode from texture 0's tail bytes — the exact class of slip that put a 48x48 icon on the GNOME
     // wallpaper quad, only now it would be caught here instead of on screen.
     let texs = [
-        TextureDescWire { width: 1, height: 1, data_len: 4, sampler_flags: sampler_flags::DESC_IDENTITY, format: tex_format::RGBA8_UNORM, set: 2, binding: 128, swizzle: 0 },
-        TextureDescWire { width: 2, height: 1, data_len: 8, sampler_flags: sampler_flags::LINEAR | sampler_flags::DESC_IDENTITY, format: tex_format::RGBA8_UNORM, set: 2, binding: 129, swizzle: 0 },
+        TextureDescWire { width: 1, height: 1, data_len: 4, sampler_flags: sampler_flags::DESC_IDENTITY, format: tex_format::RGBA8_UNORM, set: 2, binding: 128, swizzle: 0, row_pitch: 0 },
+        TextureDescWire { width: 2, height: 1, data_len: 8, sampler_flags: sampler_flags::LINEAR | sampler_flags::DESC_IDENTITY, format: tex_format::RGBA8_UNORM, set: 2, binding: 129, swizzle: 0, row_pitch: 0 },
     ];
     let payload = guest::encode_forwarded_cmdlist(
         64, 64, [0.0; 4], 0, 0, &vspirv, &fspirv, c"m", c"m", 8, &attrs, &vertex_data, /*instance*/ 0, &[], &[], false, 0, 0,
@@ -449,8 +452,9 @@ fn c_cmdlist_encoder_pixels_by_resid_decode() {
             set: 1,
             binding: 7,
             swizzle: 0,
+            row_pitch: 0,
         },
-        TextureDescWire { width: 2, height: 1, data_len: 8, sampler_flags: sampler_flags::REPEAT, format: tex_format::RGBA8_UNORM, set: 0, binding: 0, swizzle: 0 },
+        TextureDescWire { width: 2, height: 1, data_len: 8, sampler_flags: sampler_flags::REPEAT, format: tex_format::RGBA8_UNORM, set: 0, binding: 0, swizzle: 0, row_pitch: 0 },
     ];
     let payload = guest::encode_forwarded_cmdlist(
         64, 64, [0.0; 4], 0, 0, &vspirv, &fspirv, c"m", c"m", 8, &attrs, &vertex_data, /*instance*/ 0, &[], &[], false, 0, 0,

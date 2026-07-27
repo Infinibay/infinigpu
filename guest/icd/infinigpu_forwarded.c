@@ -29,10 +29,11 @@ _Static_assert(sizeof(struct ForwardedCmdListTail) == 132, "ForwardedCmdListTail
 _Static_assert(sizeof(struct VertexAttrWire) == 16, "VertexAttrWire is 16 bytes");
 _Static_assert(sizeof(struct DrawCmdWire) == 64, "DrawCmdWire is 64 bytes");
 /* TextureDescWire grew to 20 B in 0.16 (format), 28 B in 0.19 (the guest-side (set, binding) the host
- * routes the texture by) and 32 B in 0.20 (the sampled view's component swizzle), each appended after
+ * routes the texture by), 32 B in 0.20 (the sampled view's component swizzle) and 36 B in 0.27 (the
+ * padded row stride that lets an imported client window buffer be sampled at all), each appended after
  * the previous last field. The array is memcpy'd wholesale below, so the stride is the only thing that
  * has to agree with the host — assert it. */
-_Static_assert(sizeof(struct TextureDescWire) == 32, "TextureDescWire is 32 bytes");
+_Static_assert(sizeof(struct TextureDescWire) == 36, "TextureDescWire is 36 bytes");
 /* ABI 0.24 batch header — the one struct added by segment batching. */
 _Static_assert(sizeof(struct ForwardedBatchTail) == 16, "ForwardedBatchTail is 16 bytes");
 _Static_assert(offsetof(struct ForwardedBatchTail, data_offset) == 4, "batch data_offset@4");
