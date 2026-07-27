@@ -20,9 +20,22 @@
 #include <stdlib.h>
 
 /* Set INFINIGPU_DEBUG=1 to trace ICD bring-up (host smoke + real guest VM boot).
- * Off by default; never fires in production. Shared by every TU. */
+ * Off by default; never fires in production. Shared by every TU.
+ *
+ * The env lookup is cached PER CALL SITE, because "off by default" was not the same as free. These
+ * traces sit in the hot path — one per draw, one per vertex attribute, several per segment — and
+ * getenv() is a linear scan of environ on every one of them, paid by every frame of every app even
+ * with tracing off. The cache is a function-local static: two threads racing to fill it write the
+ * same value, so no synchronisation is needed. -1 means "not looked up yet".
+ *
+ * When it IS on, the cost is the fprintf, and under a compositor that is not small: a 1080p GNOME
+ * frame is ~20 passes of several draws each, and every line goes to the session journal. Leaving
+ * INFINIGPU_DEBUG set in a desktop session is a measurable frame-rate tax, not just noise. */
 #define IGPU_TRACE(...) do { \
-   if (getenv("INFINIGPU_DEBUG")) { \
+   static int _igpu_trace_on = -1; \
+   if (_igpu_trace_on < 0) \
+      _igpu_trace_on = getenv("INFINIGPU_DEBUG") != NULL; \
+   if (_igpu_trace_on) { \
       fprintf(stderr, "[infinigpu] " __VA_ARGS__); fputc('\n', stderr); \
    } } while (0)
 

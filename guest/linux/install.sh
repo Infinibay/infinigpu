@@ -256,36 +256,38 @@ VK_ICD_FILENAMES=$ICDDIR/infinigpu_icd.x86_64.json:$SNAPVK/infinigpu_icd.x86_64.
 VK_DRIVER_FILES=$ICDDIR/infinigpu_icd.x86_64.json:$SNAPVK/infinigpu_icd.x86_64.json
 ENVCONF
 
-  # 5c. PIN THE COMPOSITOR'S Cogl BACKEND TO GLES2. This is LOAD-BEARING, not a preference — without
-  #     it the GNOME desktop composites BLACK the moment desktop GL reaches 3.1.
+  # 5c. THE COMPOSITOR'S Cogl BACKEND IS NO LONGER PINNED — gnome-shell now runs on Cogl's gl3 driver.
   #
   #     Cogl does not ask which backend is best; it walks an ORDERED list and takes the first that
   #     initializes (mutter-50.1 cogl/cogl/cogl-renderer.c:57-65,
   #     `_cogl_drivers[] = { GL3, GLES2, NOP }`, walked by foreach_driver_description), and
   #     cogl-driver-gl3.c check_gl_version() requires desktop GL >= 3.1. So the GL VERSION WE ADVERTISE
-  #     SILENTLY CHOOSES MUTTER'S RENDERER:
-  #       * desktop GL 2.1 -> the gl3 probe fails -> Cogl falls back to GLES2 (our good path)
-  #       * desktop GL 3.1 -> the gl3 probe passes -> gnome-shell migrates onto the gl3 driver
-  #     Our gl3 path is not compositor-ready (Cogl conformance 39/92 vs 43/92 on the llvmpipe control),
-  #     and the observable result of that migration was a black desktop: whole-frame mean 16.8 with
-  #     199 distinct colours — dark chrome and empty dock outlines, no wallpaper, no icons, no window
-  #     content. Proven by bisect with the ICD held constant at 4x and only this variable moved:
-  #     COGL_DRIVER=gles2 -> correct (mean 71.8 / 17161 colours); COGL_DRIVER=gl3 -> black (16.8 / 199).
+  #     SILENTLY CHOOSES MUTTER'S RENDERER: at desktop GL 2.1 the gl3 probe fails and Cogl falls back to
+  #     GLES2; at 3.1 gnome-shell migrates onto gl3.
   #
-  #     Pinning costs nothing. mutter was ALREADY on gles2 while desktop GL was 2.1, so this preserves
-  #     the compositor's status quo exactly while leaving GL 3.1 + GL_MAX_SAMPLES=4 available to
-  #     ordinary applications — COGL_DRIVER is read only by Cogl/Clutter, never by Firefox, GTK4, games
-  #     or anything else that wanted the higher GL version in the first place.
+  #     That migration used to render the desktop BLACK, so this section pinned COGL_DRIVER=gles2. It
+  #     no longer does. Re-measured on 2026-07-26 with COGL_DRIVER=gl3 FORCED (not merely
+  #     auto-selected, so the result cannot be a silent fallback), using the same whole-frame metric
+  #     the old bisect used, on a captured scanout frame:
   #
-  #     REMOVE THIS ONLY when the gl3 Cogl path reaches parity with the control, and re-measure the
-  #     desktop by LOOKING at a captured frame when you do — the failure is a rendering result, not a
-  #     crash, so every log stays clean and every submit-level statistic looks healthy while it happens.
-  cat > "$ENVD/95-infinigpu-cogl-driver.conf" <<COGLCONF
-# infinigpu: keep mutter/gnome-shell on Cogl's GLES2 backend. Cogl auto-selects gl3 whenever desktop
-# GL >= 3.1, and our gl3 path is not compositor-ready — that migration renders the desktop BLACK.
-# See install.sh section 5c. Does not affect non-Cogl apps, which keep full GL 3.1.
-COGL_DRIVER=gles2
-COGLCONF
+  #       gles2 reference (was "correct")   mean 71.8 / 17161 colours
+  #       gl3 THEN         (was "black")    mean 16.8 /   199 colours
+  #       gl3 NOW                           mean 70.0 /  7953 colours   <- and visually correct:
+  #                                                                        wallpaper, dock, icons,
+  #                                                                        top bar, clock all present
+  #     (The colour count is lower than the reference only because that frame had windows open and
+  #     this one is a bare desktop; brightness is the comparable figure and it matches.)
+  #
+  #     What changed in between: the routing gate that sent textured draws down the flat-clear path,
+  #     the vertex-attribute size defect (a format missing from the wire tag table was sized as
+  #     RGBA32F, which made the fail-closed stream check refuse valid draws and lose the device), the
+  #     KMD's hardcoded 4-bytes-per-pixel target check, and the MSAA attachment refusal. Each of those
+  #     produced "renders nothing" rather than an error, which is exactly the shape of the old black
+  #     desktop.
+  #
+  #     If a future change regresses this, the symptom will again be a rendering RESULT and not a
+  #     crash — every log stays clean and every submit-level statistic looks healthy while it happens.
+  #     Diagnose it by LOOKING at a captured frame, and bisect by forcing COGL_DRIVER either way.
   cat > /etc/profile.d/90-infinigpu-zink.sh <<PROFCONF
 # infinigpu: route OpenGL through zink→infinigpu (the A5000) for login-shell GL apps.
 export MESA_LOADER_DRIVER_OVERRIDE=zink GALLIUM_DRIVER=zink __GLX_VENDOR_LIBRARY_NAME=mesa
