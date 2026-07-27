@@ -17,6 +17,52 @@
 #include <stdlib.h>
 #include <unistd.h>
 
+/* --- GEM handle references (see infinigpu_physical_device::gem_ref) --------------------------- */
+
+void
+infinigpu_gem_ref(struct infinigpu_physical_device *pdev, uint32_t handle)
+{
+   if (handle == 0 || pdev->drm_fd < 0)
+      return;
+   mtx_lock(&pdev->gem_ref_lock);
+   if (handle >= pdev->gem_ref_cap) {
+      /* Grow to just past the handle. Handles are dense and small, so this settles almost at once
+       * and the table never becomes a meaningful allocation. A failed grow is not fatal: the
+       * handle simply goes untracked, which restores the previous close-on-first-free behaviour
+       * for that one buffer rather than losing the allocation. */
+      uint32_t want = handle + 64u;
+      uint32_t *grown = realloc(pdev->gem_ref, want * sizeof(*grown));
+      if (grown == NULL) {
+         mtx_unlock(&pdev->gem_ref_lock);
+         IGPU_TRACE("gem_ref: out of memory tracking handle %u — it will be closed on first free",
+                    handle);
+         return;
+      }
+      memset(grown + pdev->gem_ref_cap, 0, (want - pdev->gem_ref_cap) * sizeof(*grown));
+      pdev->gem_ref = grown;
+      pdev->gem_ref_cap = want;
+   }
+   pdev->gem_ref[handle]++;
+   mtx_unlock(&pdev->gem_ref_lock);
+}
+
+void
+infinigpu_gem_unref(struct infinigpu_physical_device *pdev, uint32_t handle)
+{
+   if (handle == 0 || pdev->drm_fd < 0)
+      return;
+   bool close_it = true;
+   mtx_lock(&pdev->gem_ref_lock);
+   if (handle < pdev->gem_ref_cap && pdev->gem_ref[handle] > 0)
+      close_it = (--pdev->gem_ref[handle] == 0);
+   mtx_unlock(&pdev->gem_ref_lock);
+   /* Untracked handles (the realloc-failed case above) close immediately, as they did before. */
+   if (close_it)
+      infinigpu_gem_close(pdev->drm_fd, handle);
+   else
+      IGPU_TRACE("FreeMemory: gem=%u still named by another VkDeviceMemory — not closing", handle);
+}
+
 VKAPI_ATTR VkResult VKAPI_CALL
 infinigpu_AllocateMemory(VkDevice _device,
                          const VkMemoryAllocateInfo *pAllocateInfo,
@@ -95,11 +141,18 @@ infinigpu_AllocateMemory(VkDevice _device,
       if (!mem->map)
          mem->map = infinigpu_dmabuf_map(imp->fd, mem->map_size);
       if (!mem->map) {
-         infinigpu_gem_close(drm_fd, mem->gem_handle);
+         /* Not referenced yet, but the handle may still be another object's — drop it the same
+          * way rather than closing a name we do not exclusively own. */
+         infinigpu_gem_ref(dev->physical_device, mem->gem_handle);
+         infinigpu_gem_unref(dev->physical_device, mem->gem_handle);
          vk_device_memory_destroy(&dev->vk, pAllocator, &mem->vk);
          return vk_errorf(dev, VK_ERROR_INVALID_EXTERNAL_HANDLE,
                           "infinigpu: imported dma-buf fd %d is not mappable", imp->fd);
       }
+      /* The import may well have returned a handle another VkDeviceMemory already owns — that is
+       * the same-device case this whole branch exists for. Reference it so whichever object is
+       * freed first does not close the buffer out from under the other. */
+      infinigpu_gem_ref(dev->physical_device, mem->gem_handle);
       IGPU_TRACE("AllocateMemory: IMPORTED fd=%d -> gem=%u size=%llu map=%p",
                  imp->fd, mem->gem_handle, (unsigned long long)mem->map_size, mem->map);
       /* Vulkan transfers fd ownership to the implementation on a SUCCESSFUL import (and only
@@ -135,13 +188,21 @@ infinigpu_AllocateMemory(VkDevice _device,
       return vk_error(dev, VK_ERROR_OUT_OF_DEVICE_MEMORY);
    }
 
+   infinigpu_gem_ref(dev->physical_device, mem->gem_handle);
+
    mem->map = infinigpu_dumb_map(drm_fd, mem->gem_handle, mem->map_size);
    if (!mem->map) {
-      infinigpu_gem_close(drm_fd, mem->gem_handle);
+      infinigpu_gem_unref(dev->physical_device, mem->gem_handle);
       vk_device_memory_destroy(&dev->vk, pAllocator, &mem->vk);
       return vk_error(dev, VK_ERROR_MEMORY_MAP_FAILED);
    }
 
+   /* The GEM handle's whole life is traced (here, on import above, and in FreeMemory) because the
+    * only thing the KMD can say when a submit names a handle it cannot find is -ENOENT, which is
+    * indistinguishable between "never existed on this fd", "already closed" and "belongs to another
+    * drm_file". Pairing this line with the close below answers that from one log. */
+   IGPU_TRACE("AllocateMemory: gem=%u fd=%d size=%llu map=%p", mem->gem_handle, drm_fd,
+              (unsigned long long)mem->map_size, mem->map);
    *pMemory = infinigpu_device_memory_to_handle(mem);
    return VK_SUCCESS;
 }
@@ -162,7 +223,8 @@ infinigpu_FreeMemory(VkDevice _device, VkDeviceMemory _mem,
    } else {
       if (mem->map)
          infinigpu_dumb_unmap(mem->map, mem->map_size);
-      infinigpu_gem_close(dev->physical_device->drm_fd, mem->gem_handle);
+      IGPU_TRACE("FreeMemory: gem=%u fd=%d", mem->gem_handle, dev->physical_device->drm_fd);
+      infinigpu_gem_unref(dev->physical_device, mem->gem_handle);
    }
    vk_device_memory_destroy(&dev->vk, pAllocator, &mem->vk);
 }

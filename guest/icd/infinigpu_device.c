@@ -107,7 +107,7 @@ infinigpu_DestroyDevice(VkDevice _device,
    if (device->signalled_fence_dmabuf_fd >= 0)
       close(device->signalled_fence_dmabuf_fd);
    if (device->signalled_fence_bo)
-      infinigpu_gem_close(device->physical_device->drm_fd, device->signalled_fence_bo);
+      infinigpu_gem_unref(device->physical_device, device->signalled_fence_bo);
    mtx_destroy(&device->signalled_fence_mtx);
 
    vk_queue_finish(&device->queue.vk);

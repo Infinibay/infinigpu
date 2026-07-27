@@ -750,6 +750,16 @@ infinigpu_physical_device_init(struct infinigpu_physical_device *pdev,
    if (result != VK_SUCCESS)
       return result;
 
+   /* GEM handle reference table (infinigpu_physical_device::gem_ref). Starts empty and grows on
+    * first use; the lock is what makes AllocateMemory/FreeMemory safe to call concurrently. */
+   pdev->gem_ref = NULL;
+   pdev->gem_ref_cap = 0;
+   if (mtx_init(&pdev->gem_ref_lock, mtx_plain) != thrd_success) {
+      vk_physical_device_finish(&pdev->vk);
+      return vk_errorf(&instance->vk, VK_ERROR_INITIALIZATION_FAILED,
+                       "infinigpu: could not create the GEM reference lock");
+   }
+
    /* Register the driver's binary CPU sync PLUS an emulated timeline built on top of
     * it (vk_sync_timeline over the binary type — the same construction lavapipe uses).
     * OpenGL/Zink hard-requires a working timeline VkSemaphore; emulating it guest-side
@@ -787,8 +797,10 @@ infinigpu_physical_device_destroy(struct vk_physical_device *vk_pdev)
    /* Tear down WSI before closing drm_fd — wsi_device holds it as display_fd
     * (referenced, never owned) and must stop using it before we close it. */
    infinigpu_finish_wsi(pdev);
+   mtx_destroy(&pdev->gem_ref_lock);
+   free(pdev->gem_ref);
    if (pdev->drm_fd >= 0)
-      close(pdev->drm_fd);
+      close(pdev->drm_fd);   /* closing the fd releases every handle it still names */
    vk_physical_device_finish(&pdev->vk);
    vk_free(&pdev->vk.instance->alloc, pdev);
 }

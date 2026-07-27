@@ -159,6 +159,10 @@ infinigpu_signalled_fence_source(struct infinigpu_device *dev)
       if (infinigpu_dumb_alloc(dev->physical_device->drm_fd, 4096, &handle, &actual) == 0) {
          int dmabuf = -1;
          if (infinigpu_prime_handle_to_fd(dev->physical_device->drm_fd, handle, &dmabuf) == 0) {
+            /* Referenced like any other handle. This one is private, but its dma-buf is handed
+             * out just above — and an import of that fd would resolve to THIS handle, so leaving
+             * it untracked would let the importer's FreeMemory close the device's fence BO. */
+            infinigpu_gem_ref(dev->physical_device, handle);
             dev->signalled_fence_bo = handle;
             dev->signalled_fence_dmabuf_fd = dmabuf;
          } else {

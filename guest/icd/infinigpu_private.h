@@ -175,7 +175,37 @@ struct infinigpu_physical_device {
     * device's supported sync types — see infinigpu_sync.c. */
    const struct vk_sync_type *sync_types[3];
    struct vk_sync_timeline_type sync_timeline_type;
+
+   /* HOW MANY VkDeviceMemory OBJECTS NAME EACH GEM HANDLE, indexed by handle.
+    *
+    * A GEM handle is not owned by one allocation. It is a per-drm_file name for a buffer object,
+    * and drmPrimeFDToHandle hands back the EXISTING name when this fd already knows the object —
+    * which is the normal case here, because both sides of a compositor import are the same device.
+    * So an app that allocates a buffer, exports it and imports it back (zink and Xwayland's glamor
+    * both do, once per window buffer) ends up with TWO VkDeviceMemory objects carrying the SAME
+    * gem_handle, and closing the handle when either one is freed destroys it for the other.
+    *
+    * That is not a leak-shaped bug, it is a use-after-free: the kernel recycles handle NUMBERS
+    * immediately, so the close lands on whatever was allocated next. Observed verbatim in the
+    * guest journal — a 300x300 window's imported handle (gem=4, 360448 B) was freed, and the very
+    * next allocation got gem=4 back as a 4 KiB buffer. A submit naming it then gets -ENOENT from
+    * drm_gem_object_lookup, the ICD turns that into VK_ERROR_DEVICE_LOST, and the process renders
+    * nothing from then on. That is what killed Xwayland every time an X11 GL client started,
+    * taking every X11 application with it — with no crash, no core and nothing in any log.
+    *
+    * Handles are small, dense and reused, so a flat array indexed by handle is both the simplest
+    * and the fastest structure. Guarded by its own lock because AllocateMemory/FreeMemory carry no
+    * external synchronisation requirement in Vulkan. */
+   mtx_t gem_ref_lock;
+   uint32_t *gem_ref;      /* gem_ref[h] = live VkDeviceMemory objects naming handle h */
+   uint32_t gem_ref_cap;   /* allocated entries */
 };
+
+/* Take/drop a reference on a GEM handle. `ref` after any call that produced a handle (a fresh dumb
+ * allocation or a PRIME import, which may return one already held); `unref` instead of closing it
+ * directly — the close happens when the last owner drops it. Both are no-ops for handle 0. */
+void infinigpu_gem_ref(struct infinigpu_physical_device *pdev, uint32_t handle);
+void infinigpu_gem_unref(struct infinigpu_physical_device *pdev, uint32_t handle);
 
 /* WSI bring-up/teardown (infinigpu_wsi.c). Called from physical-device
  * init/destroy. init_wsi advertises nothing itself — the surface/swapchain
@@ -201,6 +231,7 @@ struct infinigpu_device {
    mtx_t signalled_fence_mtx;
    uint32_t signalled_fence_bo;     /* GEM handle; 0 = not created */
    int signalled_fence_dmabuf_fd;   /* dma-buf fd; -1 = not created */
+
 };
 
 /* ---- VkDeviceMemory: a DRM dumb buffer + its persistent host mmap ---- */
