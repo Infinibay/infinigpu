@@ -129,6 +129,12 @@ pub struct Counters {
     pub pipeline_miss: u64,
     pub tex_hit: u64,
     pub tex_miss: u64,
+    /// Identity-keyed textures whose pixels changed and were re-uploaded into the image the cache
+    /// already held — the same window, one frame later. Every one of these was a full MISS before
+    /// resident textures were keyed by their source buffer, so on a moving desktop this counter should
+    /// hold nearly all of what `tex_miss` used to carry, and `tex_miss` should settle at the number of
+    /// textures that genuinely appeared for the first time.
+    pub tex_refresh: u64,
     /// Resident-texture uploads whose source bytes changed mid-staging and were therefore filed under
     /// an unreachable key rather than cached (see `HostGpu::resolve_frame_textures`). Must stay 0;
     /// non-zero means a guest is mutating a texture it is concurrently sampling.
@@ -338,7 +344,7 @@ impl SubmitProfiler {
         let c = &self.counters;
         info!(
             "profile vm={}   counters: submits={} first={} last={} elided={} zerocopy={} preloads={} \
-             payload={:.1}MiB tex={:.1}MiB tex_resid={:.1}MiB pipeline={}h/{}m tex_cache={}h/{}m/{}vol \
+             payload={:.1}MiB tex={:.1}MiB tex_resid={:.1}MiB pipeline={}h/{}m tex_cache={}h/{}m/{}r/{}vol \
              presents={} (full={}) present_read={:.1}MiB batches={} (segs={}, {:.2}/batch)",
             self.vm_id,
             c.submits,
@@ -354,6 +360,7 @@ impl SubmitProfiler {
             c.pipeline_miss,
             c.tex_hit,
             c.tex_miss,
+            c.tex_refresh,
             c.tex_volatile,
             c.presents,
             c.present_full,

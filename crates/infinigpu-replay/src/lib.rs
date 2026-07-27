@@ -451,6 +451,25 @@ pub struct Texture<'a> {
     /// to texels), so nothing is repacked on either side. This is how a GL client's window buffer —
     /// somebody else's DRM allocation, row-aligned to 256 B — reaches the sampler at all.
     pub row_pitch: u32,
+    /// A stable name for the SOURCE BUFFER these pixels live in, when one exists: the guest blob the
+    /// texture is referenced from, which keeps its identity across frames while its CONTENT changes
+    /// every frame. `None` ⇒ the pixels are inline / owned by the caller and have no identity beyond
+    /// themselves.
+    ///
+    /// **This is what makes the resident-texture cache work for a compositor at all.** Keyed on
+    /// content alone the cache misses BY CONSTRUCTION whenever the screen moves — live, 7940 misses
+    /// against 23023 hits, each one a fresh `VkImage` + device-local allocation + view + sampler +
+    /// staging buffer for ~9 MiB of window, and each one growing the cache until
+    /// [`MAX_CACHED_TEX_BYTES`] bulk-evicts it (about every 57 misses) and takes the genuinely static
+    /// glyph atlases down with it, so the miss stream never ends. With an identity the same window
+    /// keeps ONE image across frames and a changed frame is a copy into it, not a new one.
+    ///
+    /// Identity does **not** weaken the "never serve stale pixels" contract: the entry still carries
+    /// the content hash of what is actually in the image, and a mismatch re-uploads. The identity
+    /// decides *which image to reuse*; the hash still decides *whether its pixels are current*.
+    /// A guest that frees a blob and puts a different one at the same address is therefore safe too —
+    /// the content differs, so it re-uploads.
+    pub ident: Option<u64>,
 }
 
 /// Map a wire [`tex_swizzle`](infinigpu_abi::wire::tex_swizzle) word (ABI 0.20) → `VkComponentMapping`
@@ -962,6 +981,9 @@ pub struct HostGpu {
     /// uploads ONCE (env `INFINIGPU_RESOURCE_CACHE`, default **on**; `=0` restores the per-frame-upload
     /// path for an A/B). Gated behind `cache_enabled` (shares its lifetime discipline).
     resource_cache_enabled: bool,
+    /// Key resident textures by their source buffer's identity (see [`Texture::ident`]) rather than by
+    /// their content alone. `INFINIGPU_TEX_IDENT=0` restores content-only keying for an A/B.
+    tex_ident_enabled: bool,
     /// Entry cap for `geom_cache`, from `INFINIGPU_MAX_CACHED_GEOM` (default [`MAX_CACHED_GEOM`]).
     /// Exists so the segment-batching regression test can force the bulk eviction that once corrupted
     /// a batch's already-recorded vertex buffers.
@@ -2265,6 +2287,11 @@ struct HashMemo {
     /// anything, so a win here cannot be claimed from a changed workload.
     hits: u64,
     walked_bytes: u64,
+    /// Nanoseconds spent inside [`content_hash`], beside the bytes it walked. Bytes alone cannot
+    /// answer the question that matters here: these bytes live in the guest's shared `memfd` mapping,
+    /// not in this process's heap, so the rate they can be read at is an open question and not one a
+    /// bandwidth figure taken over a local `Vec` can settle.
+    walked_ns: u64,
 }
 
 impl HashMemo {
@@ -2278,7 +2305,9 @@ impl HashMemo {
             self.hits += 1;
             return h;
         }
+        let t = Instant::now();
         let h = content_hash(data);
+        self.walked_ns += t.elapsed().as_nanos() as u64;
         self.walked_bytes += data.len() as u64;
         // A pathological batch cannot grow this without bound; dropping it only costs re-walks.
         if self.map.len() >= 4096 {
@@ -2380,6 +2409,26 @@ fn tex_key_from(content: u64, t: &Texture) -> u64 {
     h
 }
 
+/// Domain separator for identity keys, so an identity-keyed entry and a content-keyed one can never
+/// name the same slot of the one shared map. A collision would need a content hash to land exactly on
+/// `ident ^ this`, i.e. the same 2⁻⁶⁴ the content-addressed cache already accepts everywhere else.
+const TEX_IDENT_DOMAIN: u64 = 0xC0FF_EE01_5EED_1DEA;
+
+/// [`tex_key_from`] for a texture that has an [`ident`](Texture::ident): the same folding of
+/// everything the entry's `VkImage`/view/sampler bake in, but over the SOURCE BUFFER's identity
+/// instead of over its bytes.
+///
+/// Sharing the folding with `tex_key_from` rather than re-listing the fields is deliberate: every
+/// field in that list is there because the entry owns an object built from it, and a second copy of
+/// the list is a place for the two to drift the next time a field is added.
+///
+/// The content is *deliberately absent* — that is the whole point. What the image currently holds is
+/// tracked on the entry ([`ResidentTexture::content`]), where a change is a re-upload into the same
+/// image rather than a new cache line.
+fn tex_ident_key(ident: u64, t: &Texture) -> u64 {
+    tex_key_from(ident.rotate_left(7) ^ TEX_IDENT_DOMAIN, t)
+}
+
 /// Fix F: a mesh uploaded ONCE and reused across frames, keyed by [`geom_key`]. Cache-owned
 /// (persistent for the VM/process lifetime; bulk-evicted at the cap or on drop) — never destroyed
 /// per frame, unlike a per-submit [`GeometryGpu`].
@@ -2408,6 +2457,25 @@ struct ResidentTexture {
     /// intent / a future per-entry LRU).
     #[allow(dead_code)]
     bytes: usize,
+    /// Which pixels the image currently HOLDS, for an identity-keyed entry ([`Texture::ident`]):
+    /// [`content_hash`] of the bytes the last upload copied in. A lookup whose hash matches is a true
+    /// hit and uploads nothing; a mismatch re-uploads into this same image.
+    ///
+    /// `None` is the **poisoned** state and always re-uploads. It is how the volatile case — the guest
+    /// mutating a texture it is concurrently sampling, so the bytes staged are not the bytes hashed —
+    /// is made safe without hiding the entry: the frame still renders (nothing is dropped) but no
+    /// later frame may trust this stamp. Content-keyed entries leave it `None` for the same reason
+    /// they always have: for them the KEY is the content, so the stamp has no work to do.
+    content: Option<u64>,
+    /// Staging buffer kept alive and permanently mapped across frames, created the first time this
+    /// texture proves DYNAMIC (i.e. on its first in-place refresh).
+    ///
+    /// Lazy on purpose. A glyph atlas or a wallpaper is uploaded once and never touched again, and
+    /// giving every such entry a second host-visible copy of itself would double the cache's memory
+    /// to buy nothing. A compositor window, which is re-uploaded every frame forever, gets the buffer
+    /// on its second appearance and then never pays `vkCreateBuffer` + `vkAllocateMemory` +
+    /// `vkMapMemory` + `vkUnmapMemory` for ~9 MiB again.
+    stage: Option<StageBuf>,
 }
 
 impl ResidentTexture {
@@ -2419,6 +2487,34 @@ impl ResidentTexture {
         dev.destroy_image_view(self.view, None);
         dev.destroy_image(self.image, None);
         dev.free_memory(self.image_mem, None);
+        if let Some(s) = &self.stage {
+            s.destroy(dev);
+        }
+    }
+}
+
+/// A host-visible, permanently-mapped staging buffer owned by a [`ResidentTexture`] across frames —
+/// the buffer an in-place refresh copies the guest's new pixels into before the GPU copies them on
+/// into the image.
+///
+/// Permanently mapped because the alternative is a `vkMapMemory`/`vkUnmapMemory` pair per frame per
+/// dynamic texture, which is a page-table edit for a mapping that will be wanted again in 16 ms.
+/// Vulkan places no bound on how long a memory object may stay mapped.
+struct StageBuf {
+    buffer: vk::Buffer,
+    mem: vk::DeviceMemory,
+    /// The persistent mapping of `mem`, valid for `size` bytes for the buffer's whole life.
+    ptr: usize,
+    size: usize,
+}
+
+impl StageBuf {
+    /// # Safety
+    /// `dev` must be the owning device and no submit reading this buffer may still be in flight.
+    unsafe fn destroy(&self, dev: &ash::Device) {
+        dev.unmap_memory(self.mem);
+        dev.destroy_buffer(self.buffer, None);
+        dev.free_memory(self.mem, None);
     }
 }
 
@@ -2444,6 +2540,10 @@ struct PendingTexUpload {
     /// this struct.
     row_texels: u32,
     bytes: usize,
+    /// The freshness stamp the committed [`ResidentTexture`] will carry — `Some(hash)` for an
+    /// identity-keyed entry, `None` for a content-keyed one (whose key already IS the content) and
+    /// for a miss whose bytes moved while it was being staged.
+    content: Option<u64>,
 }
 
 impl PendingTexUpload {
@@ -2479,8 +2579,32 @@ impl PendingTexUpload {
             width: self.width,
             height: self.height,
             bytes: self.bytes,
+            content: self.content,
+            // A first upload never keeps its staging buffer: most textures are uploaded once and never
+            // again, and only the SECOND appearance of one proves it is worth a permanent copy.
+            stage: None,
         }
     }
+}
+
+/// An identity-keyed [`ResidentTexture`] whose pixels changed: the bytes are already staged in the
+/// entry's own [`StageBuf`], and all that is left is to record the staging→image copy into the same
+/// shared upload submit the misses use, then stamp the entry.
+///
+/// This is the shape of the win. A miss builds six Vulkan objects and grows the cache; a refresh
+/// builds none and grows nothing — the image, view and sampler the descriptor already points at are
+/// exactly the ones the new pixels belong in.
+struct PendingTexRefresh {
+    /// The cache entry to stamp once the copy lands.
+    key: u64,
+    image: vk::Image,
+    staging: vk::Buffer,
+    width: u32,
+    height: u32,
+    /// `VkBufferImageCopy::bufferRowLength` in TEXELS — see [`PendingTexUpload::row_texels`].
+    row_texels: u32,
+    /// The stamp to write on success: `Some(hash)`, or `None` if the bytes moved while being staged.
+    content: Option<u64>,
 }
 
 /// Fix F: content-addressed cache of resident geometry, with a running byte total (for the VRAM cap)
@@ -2507,6 +2631,12 @@ struct TexCache {
     volatile: u64,
     /// Sequence for minting those unreachable keys.
     volatile_seq: u64,
+    /// Identity-keyed lookups that found their image but had to re-upload its pixels — the same
+    /// window, one frame later. Every one of these was a full MISS before identity keying, so this
+    /// counter is the fix's own scoreboard: it should absorb almost the whole miss count of a moving
+    /// desktop, and `misses` should fall to the number of textures that genuinely appeared for the
+    /// first time.
+    refreshes: u64,
 }
 
 impl TexCache {
@@ -2796,10 +2926,25 @@ struct Breakdown {
     /// segment 0. `resources` is kept as it was so the historical figure still compares; `res_all`
     /// is the honest per-segment resource cost once ABI 0.24 puts ~8 segments in one submit.
     res_all_ns: AtomicU64,
+    /// Sub-split of [`Self::res_all_ns`]: the mesh half — `get_or_upload_geometry` (hash, cache
+    /// lookup, and on a miss the vertex/index/instance upload).
+    res_geom_ns: AtomicU64,
+    /// Sub-split of [`Self::res_all_ns`]: the texture half — `resolve_frame_textures` alone (hash,
+    /// cache lookup, and on a miss/refresh the staging copy and its upload submit).
+    res_tex_ns: AtomicU64,
+    /// Sub-split of [`Self::res_all_ns`]: everything else in `build_frame_descriptors` — allocating
+    /// this segment's descriptor sets, staging its UBO/SSBO bytes, and `vkUpdateDescriptorSets`.
+    ///
+    /// These three exist because `res_all` was measured at 3.35 ms per 1080p batch — the largest CPU
+    /// item in the hop — with no way to say WHICH of the three it was, and "the textures, probably"
+    /// is exactly the kind of guess this file is not supposed to act on.
+    res_desc_ns: AtomicU64,
     /// Bytes [`content_hash`] actually walked, and re-walks the submit-scoped [`HashMemo`] avoided.
     /// The control counters for the memo: a falling `resources` with an unchanged `hash_bytes` did
     /// not come from here.
     hash_bytes: AtomicU64,
+    /// Time spent walking those bytes — see [`HashMemo::walked_ns`].
+    hash_ns: AtomicU64,
     hash_memo_hits: AtomicU64,
     count: AtomicU64,
 }
@@ -2820,13 +2965,20 @@ impl Breakdown {
         let g = |a: &AtomicU64| a.load(Ordering::Relaxed) / n;
         eprintln!(
             "breakdown (avg/{n}): setup={}ns (preload={}ns) record={}ns (resources={}ns \
-             res_all={}ns cmdrec={}ns) gpu={}ns (submit={}ns fence_wait={}ns) copy={}ns \
-             (memcpy={}ns invalidate={}ns) hash={}B/seg memo_hits={}",
+             res_all={}ns [geom={}ns tex={}ns desc={}ns] cmdrec={}ns) gpu={}ns (submit={}ns \
+             fence_wait={}ns) copy={}ns (memcpy={}ns invalidate={}ns) hash={}B/seg ({}ns) memo_hits={}",
             g(&self.setup_ns),
             g(&self.preload_ns),
             g(&self.record_ns),
             g(&self.resources_ns),
             g(&self.res_all_ns),
+            g(&self.res_geom_ns),
+            g(&self.res_tex_ns),
+            // `res_desc_ns` accumulates the WHOLE descriptor phase, which contains the texture
+            // resolution — so the reported `desc` is what is left once the texture half is taken out.
+            // Kept as a subtraction at print time rather than as a third timer in the hot path: the
+            // three then sum to `res_all` by construction and cannot drift apart.
+            g(&self.res_desc_ns).saturating_sub(g(&self.res_tex_ns)),
             g(&self.record_ns).saturating_sub(g(&self.res_all_ns)),
             g(&self.gpu_ns),
             g(&self.submit_ns),
@@ -2835,6 +2987,7 @@ impl Breakdown {
             g(&self.present_ns),
             g(&self.copy_ns).saturating_sub(g(&self.present_ns)),
             g(&self.hash_bytes),
+            g(&self.hash_ns),
             self.hash_memo_hits.load(Ordering::Relaxed),
         );
     }
@@ -3150,6 +3303,13 @@ impl HostGpu {
                 && std::env::var("INFINIGPU_RESOURCE_CACHE")
                     .map(|v| v != "0" && !v.eq_ignore_ascii_case("false"))
                     .unwrap_or(true),
+            // Default ON. `INFINIGPU_TEX_IDENT=0` keys resident textures by CONTENT alone, the
+            // pre-identity behaviour, so the win can be A/B'd on ONE binary against ONE workload
+            // instead of against a remembered number from a different session — which is the only
+            // honest way to attribute a change on a desktop whose workload is never twice the same.
+            tex_ident_enabled: std::env::var("INFINIGPU_TEX_IDENT")
+                .map(|v| v != "0" && !v.eq_ignore_ascii_case("false"))
+                .unwrap_or(true),
             // The geometry cache's entry cap, overridable so the batching regression test can force
             // an eviction deterministically instead of uploading 256 real meshes. Production leaves it
             // at MAX_CACHED_GEOM; the byte cap is not overridable because the count is enough to drive
@@ -3270,13 +3430,20 @@ impl HostGpu {
         (c.hits, c.misses, c.pipelines.len())
     }
 
-    /// Resident-texture cache `(hits, misses)`. A MISS is a full guest→host texture upload
-    /// (staging buffer + image + view + sampler) inside the frame; a HIT reuses the resident image.
-    /// The compositor re-binds the same glyph/icon atlases every frame, so a hit rate short of ~100%
-    /// in steady state means real per-frame upload bandwidth that should not be there.
-    pub fn tex_cache_stats(&self) -> (u64, u64, u64) {
+    /// Resident-texture cache `(hits, misses, refreshes, volatile)`. A MISS is a full guest→host
+    /// texture upload AND six new Vulkan objects (staging buffer + image + view + sampler + two
+    /// allocations) inside the frame; a REFRESH is the upload alone, into an image the cache already
+    /// holds; a HIT is neither.
+    ///
+    /// Read them as a triangle, not as a hit rate. The compositor re-binds the same glyph/icon atlases
+    /// every frame — those must be HITS. It also re-sends window contents that genuinely changed —
+    /// those must be REFRESHES, and before identity keying every one of them was a miss that also
+    /// pushed the cache towards its byte cap, where a bulk evict took the atlases down with it. A
+    /// steady-state MISS count that keeps climbing is the signal that something is still not being
+    /// recognised as the buffer it already uploaded.
+    pub fn tex_cache_stats(&self) -> (u64, u64, u64, u64) {
         let c = self.tex_cache.lock().unwrap_or_else(|e| e.into_inner());
-        (c.hits, c.misses, c.volatile)
+        (c.hits, c.misses, c.refreshes, c.volatile)
     }
 
     /// Fix A: build the color render pass (CLEAR → STORE, ending TRANSFER_SRC) for `format`, with
@@ -6203,6 +6370,7 @@ impl HostGpu {
                 bd.submit_ns.fetch_add(d(t_record, t_submit), Ordering::Relaxed);
                 bd.fence_ns.fetch_add(d(t_submit, t_gpu), Ordering::Relaxed);
                 bd.hash_bytes.fetch_add(memo.walked_bytes, Ordering::Relaxed);
+                bd.hash_ns.fetch_add(memo.walked_ns, Ordering::Relaxed);
                 bd.hash_memo_hits.fetch_add(memo.hits, Ordering::Relaxed);
                 bd.report(bd.count.fetch_add(1, Ordering::Relaxed), 1);
             }
@@ -6246,6 +6414,7 @@ impl HostGpu {
             bd.present_ns
                 .fetch_add(present_dur.as_nanos() as u64, Ordering::Relaxed);
             bd.hash_bytes.fetch_add(memo.walked_bytes, Ordering::Relaxed);
+            bd.hash_ns.fetch_add(memo.walked_ns, Ordering::Relaxed);
             bd.hash_memo_hits.fetch_add(memo.hits, Ordering::Relaxed);
             bd.report(bd.count.fetch_add(1, Ordering::Relaxed), 1);
         }
@@ -6493,6 +6662,7 @@ impl HostGpu {
                     _ => None,
                 };
                 geoms.push(g_gpu);
+                let t_geom = bd.map(|_| Instant::now());
                 let d = match sigs[i].as_ref() {
                     Some(sig) => {
                         let g = s.draw.geometry.as_ref().expect("desc_sig_of ⇒ geometry present");
@@ -6509,6 +6679,16 @@ impl HostGpu {
                     None => None,
                 };
                 descs.push(d);
+                // Split `res_all` into its mesh half and its descriptor half. The texture half is
+                // timed inside `resolve_frame_textures` (it is nested in the descriptor phase) and
+                // subtracted back out at report time.
+                if let (Some(bd), Some(t0), Some(t1)) = (bd, t_seg, t_geom) {
+                    bd.res_geom_ns.fetch_add(
+                        t1.duration_since(t0).as_nanos() as u64,
+                        Ordering::Relaxed,
+                    );
+                    bd.res_desc_ns.fetch_add(t1.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                }
                 if i == 0 {
                     t_res = bd.map(|_| Instant::now());
                 }
@@ -6595,6 +6775,7 @@ impl HostGpu {
                 bd.copy_ns.fetch_add(d(t_gpu, copy_end), Ordering::Relaxed);
                 bd.present_ns.fetch_add(present_ns, Ordering::Relaxed);
                 bd.hash_bytes.fetch_add(memo.walked_bytes, Ordering::Relaxed);
+                bd.hash_ns.fetch_add(memo.walked_ns, Ordering::Relaxed);
                 bd.hash_memo_hits.fetch_add(memo.hits, Ordering::Relaxed);
                 bd.report(bd.count.fetch_add(n, Ordering::Relaxed), n);
             }
@@ -7070,16 +7251,37 @@ impl HostGpu {
         slots: &[Option<TexSlot>],
         memo: &mut HashMemo,
     ) -> R<()> {
+        let t_tex = self.breakdown.as_ref().map(|_| Instant::now());
+        let r = self.resolve_frame_textures_inner(textures, slots, memo);
+        if let (Some(bd), Some(t)) = (self.breakdown.as_ref(), t_tex) {
+            bd.res_tex_ns.fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        }
+        r
+    }
+
+    /// [`Self::resolve_frame_textures`] proper — split out only so the timer above wraps every exit
+    /// path, including the error ones, without an `Instant` read on the untimed build.
+    fn resolve_frame_textures_inner(
+        &self,
+        textures: &[Texture],
+        slots: &[Option<TexSlot>],
+        memo: &mut HashMemo,
+    ) -> R<()> {
         let dev = &self.device;
         let mut c = self.tex_cache.lock().unwrap_or_else(|e| e.into_inner());
         let mut pending: Vec<PendingTexUpload> = Vec::new();
+        // Identity-keyed entries whose pixels changed. Kept beside `pending` rather than folded into
+        // it because the two are opposites: a `pending` is six new Vulkan objects that must be freed
+        // if the frame fails, a `refresh` owns nothing at all — it names an image the cache already
+        // holds and a staging buffer the cache already owns.
+        let mut refresh: Vec<PendingTexRefresh> = Vec::new();
         let free_pending = |p: &[PendingTexUpload]| unsafe {
             for x in p {
                 x.destroy(dev);
             }
         };
         for (i, tex) in textures.iter().enumerate() {
-            let (w, h) = (tex.width, tex.height);
+            let (w, h_px) = (tex.width, tex.height);
             // ABI 0.16: texel size follows tex.format (RGBA8 ⇒ 4) — the cached resource path mirrors the
             // per-frame upload's size check. ABI 0.25: `image_bytes_for` replaces the bare `w*h*bpp`
             // because the BC4/BC5 family has no bytes-per-pixel at all — its size is
@@ -7087,12 +7289,14 @@ impl HostGpu {
             // `w*h*bpp` call site can only ever under-size and be rejected here, never over-read.
             // ABI 0.27: at the DECLARED pitch. Collapses to the packed size when `row_pitch` is 0, so
             // every pre-0.27 caller is validated exactly as before.
-            let expected = usize::try_from(image_bytes_pitched_for(tex.format, w, h, tex.row_pitch))
+            let expected = usize::try_from(image_bytes_pitched_for(tex.format, w, h_px, tex.row_pitch))
                 .ok()
                 .filter(|n| *n != 0);
-            if w == 0 || h == 0 || w > 16384 || h > 16384 || expected != Some(tex.rgba.len()) {
+            if w == 0 || h_px == 0 || w > 16384 || h_px > 16384 || expected != Some(tex.rgba.len()) {
                 free_pending(&pending);
-                return Err(format!("bad texture {w}x{h} fmt {:?} ({} bytes)", tex.format, tex.rgba.len()).into());
+                return Err(
+                    format!("bad texture {w}x{h_px} fmt {:?} ({} bytes)", tex.format, tex.rgba.len()).into()
+                );
             }
             // No reflected home ⇒ nothing to write, so don't upload it either (fail-closed).
             let Some(slot) = slots.get(i).copied().flatten() else {
@@ -7102,10 +7306,72 @@ impl HostGpu {
             // every segment of a batch (live: 1.93 MiB/segment), and walking those bytes once per
             // segment to reach a 96 %-hit lookup is pure waste. See [`HashMemo`] for why the memo
             // may not outlive the submit.
-            let key = tex_key_from(memo.hash(tex.rgba), tex);
-            if let Some(r) = c.map.get(&key) {
-                let (view, sampler) = (r.view, r.sampler);
+            let h = memo.hash(tex.rgba);
+            // Two key spaces, one map (domain-separated by `tex_ident_key`). A texture that names its
+            // SOURCE BUFFER gets one cache line per buffer and keeps it as the pixels change; one that
+            // doesn't keeps the historical content-addressed line, where a change IS a different
+            // texture. See [`Texture::ident`] for why the first exists.
+            let ident = tex.ident.filter(|_| self.tex_ident_enabled);
+            let key = match ident {
+                Some(id) => tex_ident_key(id, tex),
+                None => tex_key_from(h, tex),
+            };
+            // Already resolved earlier in THIS call — the same atlas bound at two bindings, or the
+            // same window sampled twice. Reuse what we just built instead of building a second copy
+            // of it; without this the duplicate miss also `insert`ed over its twin and leaked the
+            // twin's image, since a replaced `ResidentTexture` is dropped without `destroy`.
+            if let Some(p) = pending.iter().find(|p| p.key == key) {
+                let (view, sampler) = (p.view, p.sampler);
                 c.hits += 1;
+                self.write_texture_descriptor(slot, view, sampler);
+                continue;
+            }
+            if let Some(r) = c.map.get_mut(&key) {
+                let (view, sampler) = (r.view, r.sampler);
+                // A content-keyed entry is fresh by definition (its key IS its content). An
+                // identity-keyed one is fresh iff the image already holds these bytes — or iff a
+                // refresh queued earlier in this call is about to put them there.
+                if ident.is_none()
+                    || r.content == Some(h)
+                    || refresh.iter().any(|x| x.key == key)
+                {
+                    c.hits += 1;
+                    self.write_texture_descriptor(slot, view, sampler);
+                    continue;
+                }
+                // Same buffer, new pixels. Copy them into the entry's own staging buffer and queue
+                // the staging→image copy for the shared submit below: no image, no view, no sampler,
+                // no descriptor-visible change, and nothing added to the cache.
+                let staged = match self.stage_resident(r, tex) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        free_pending(&pending);
+                        return Err(e);
+                    }
+                };
+                let (staging, charged, image, row_texels) = staged;
+                // The volatile re-check, in its identity form. `tex.rgba` may be a BORROW of shared
+                // guest RAM (the ABI-0.14 texture-by-reference path hands the blob's pages straight
+                // through), so walk the bytes a SECOND time — deliberately unmemoized — and see if
+                // they moved while we were copying them. If they did, the image is about to hold
+                // something that is not `h`; render it (nothing is dropped) but POISON the stamp so
+                // the next frame re-uploads instead of trusting it.
+                let content = if content_hash(tex.rgba) == h {
+                    Some(h)
+                } else {
+                    c.volatile += 1;
+                    None
+                };
+                c.bytes += charged;
+                refresh.push(PendingTexRefresh {
+                    key,
+                    image,
+                    staging,
+                    width: w,
+                    height: h_px,
+                    row_texels,
+                    content,
+                });
                 self.write_texture_descriptor(slot, view, sampler);
                 continue;
             }
@@ -7113,17 +7379,22 @@ impl HostGpu {
             // past the soft cap (bounded to +MAX_TEXTURES until the next frame-start trim).
             match self.alloc_resident_texture(tex, slot, key) {
                 Ok(mut p) => {
-                    // `tex.rgba` may be a BORROW of shared guest RAM (the device's ABI-0.14
-                    // texture-by-reference path hands the blob's pages straight through instead of
-                    // snapshotting them). The cache's whole contract is "key describes content", and
-                    // `key` was read before the staging copy — so re-read it now, after. If it moved,
-                    // the guest mutated a texture it is concurrently sampling and the bytes we staged
-                    // are NOT the bytes `key` names; caching them under it would serve wrong pixels to
-                    // every later frame that legitimately hashes to `key`. Use the texture for THIS
-                    // frame (it renders, nothing is dropped) but file it where no lookup can reach it.
-                    // Costs one extra hash pass, and only on a miss — the hit path, which is 97% of
-                    // the live compositor's textures, pays nothing.
-                    if tex_key(tex) != key {
+                    // The volatile re-check for a first upload. For a CONTENT-keyed entry the danger
+                    // is the sharpest: `key` was read before the staging copy, so if the bytes moved,
+                    // the ones we staged are NOT the ones `key` names, and caching them under it would
+                    // serve wrong pixels to every later frame that legitimately hashes to `key` — so
+                    // file it where no lookup can reach it. An IDENTITY-keyed entry has no such
+                    // hazard (its key names the buffer, not the bytes) and only needs its stamp
+                    // poisoned. Costs one extra hash pass, and only on a miss — the hit path, which
+                    // is 97 % of the live compositor's textures, pays nothing.
+                    if ident.is_some() {
+                        p.content = if content_hash(tex.rgba) == h {
+                            Some(h)
+                        } else {
+                            c.volatile += 1;
+                            None
+                        };
+                    } else if tex_key(tex) != key {
                         p.key = c.unreachable_key(key);
                     }
                     pending.push(p)
@@ -7134,12 +7405,23 @@ impl HostGpu {
                 }
             }
         }
-        if pending.is_empty() {
+        if pending.is_empty() && refresh.is_empty() {
             return Ok(());
         }
-        // One GPU round-trip for EVERY miss this frame (not one per texture).
-        if let Err(e) = self.record_and_submit_uploads(&pending) {
+        // One GPU round-trip for EVERY new and every changed texture this frame (not one per texture).
+        if let Err(e) = self.record_and_submit_uploads(&pending, &refresh) {
             free_pending(&pending);
+            // A failed submit may have executed some, none, or all of the copies it recorded, so every
+            // refreshed image is now of UNKNOWN content while its entry still claims the previous
+            // frame's. Leaving that claim standing is the one way this design could serve wrong
+            // pixels: the very next frame that legitimately hashes to the old content would take it as
+            // a hit and sample an image holding something else. Poison them — the cost is one forced
+            // re-upload each, which is what a frame that failed was going to pay anyway.
+            for r in &refresh {
+                if let Some(e) = c.map.get_mut(&r.key) {
+                    e.content = None;
+                }
+            }
             return Err(e);
         }
         // Commit: free each staging buffer, insert the resident texture, write its descriptor. The
@@ -7154,7 +7436,98 @@ impl HostGpu {
             c.map.insert(key, r);
             self.write_texture_descriptor(slot, view, sampler);
         }
+        // Stamp the refreshed entries only NOW: the stamp is a claim about what the image HOLDS, and
+        // until this submit completed it held the previous frame. Stamping before the copy landed
+        // would let a failed upload leave an entry claiming pixels it never received.
+        for r in refresh {
+            if let Some(e) = c.map.get_mut(&r.key) {
+                e.content = r.content;
+            }
+            c.refreshes += 1;
+        }
         Ok(())
+    }
+
+    /// Copy `tex`'s pixels into `r`'s own persistent staging buffer, building that buffer the first
+    /// time (which is the first time this texture proves DYNAMIC — see [`ResidentTexture::stage`]).
+    /// Returns `(staging buffer, bytes newly charged to the cache, image, bufferRowLength in texels)`.
+    ///
+    /// The cache key folds width, height, format and row pitch, so every texture that reaches a given
+    /// entry has exactly the byte length the entry was built for — a shorter buffer is impossible
+    /// rather than merely unlikely, and is reported as the invariant break it would be instead of
+    /// being papered over with a reallocation.
+    fn stage_resident(&self, r: &mut ResidentTexture, tex: &Texture) -> R<(vk::Buffer, usize, vk::Image, u32)> {
+        let need = tex.rgba.len();
+        let mut charged = 0usize;
+        if r.stage.is_none() {
+            let s = self.new_stage_buf(need)?;
+            charged = s.size;
+            r.stage = Some(s);
+        }
+        let s = r.stage.as_ref().expect("built just above when absent");
+        if s.size < need {
+            return Err(format!(
+                "resident texture staging buffer is {} B but {}x{} needs {need} B — the cache key \
+                 should have made this unreachable",
+                s.size, tex.width, tex.height
+            )
+            .into());
+        }
+        // SAFETY: `s.ptr` is the persistent mapping of `s.mem`, valid for `s.size >= need` bytes for
+        // the buffer's whole life, and no submit reading it is in flight (the previous frame's fence
+        // was waited before this call — the same invariant `trim_tex_cache` relies on to DESTROY
+        // these images, which is strictly the stronger act).
+        unsafe { std::ptr::copy_nonoverlapping(tex.rgba.as_ptr(), s.ptr as *mut u8, need) };
+        Ok((s.buffer, charged, r.image, buffer_row_length_for(tex.format, tex.row_pitch)))
+    }
+
+    /// Build one host-visible, permanently-mapped [`StageBuf`] of exactly `need` bytes. Frees every
+    /// partial on any error, so a failure here leaks nothing on the long-lived shared device.
+    fn new_stage_buf(&self, need: usize) -> R<StageBuf> {
+        let dev = &self.device;
+        unsafe {
+            let buffer = dev.create_buffer(
+                &vk::BufferCreateInfo::default()
+                    .size(need as u64)
+                    .usage(vk::BufferUsageFlags::TRANSFER_SRC)
+                    .sharing_mode(vk::SharingMode::EXCLUSIVE),
+                None,
+            )?;
+            let req = dev.get_buffer_memory_requirements(buffer);
+            let mem = match self
+                .find_mem(
+                    req.memory_type_bits,
+                    vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
+                )
+                .and_then(|ty| {
+                    Ok(dev.allocate_memory(
+                        &vk::MemoryAllocateInfo::default().allocation_size(req.size).memory_type_index(ty),
+                        None,
+                    )?)
+                }) {
+                Ok(m) => m,
+                Err(e) => {
+                    dev.destroy_buffer(buffer, None);
+                    return Err(e);
+                }
+            };
+            let free_both = || {
+                dev.free_memory(mem, None);
+                dev.destroy_buffer(buffer, None);
+            };
+            if let Err(e) = dev.bind_buffer_memory(buffer, mem, 0) {
+                free_both();
+                return Err(e.into());
+            }
+            let ptr = match dev.map_memory(mem, 0, need as u64, vk::MemoryMapFlags::empty()) {
+                Ok(p) => p as usize,
+                Err(e) => {
+                    free_both();
+                    return Err(e.into());
+                }
+            };
+            Ok(StageBuf { buffer, mem, ptr, size: need })
+        }
     }
 
     /// Fix F: build the reusable upload command buffer + fence on first use.
@@ -7299,6 +7672,9 @@ impl HostGpu {
                     height: h,
                     row_texels: buffer_row_length_for(tex.format, tex.row_pitch),
                     bytes,
+                    // Overwritten by the caller for an identity-keyed miss; a content-keyed entry
+                    // wants no stamp, because for it the key already is the content.
+                    content: None,
                 })
             }
         };
@@ -7332,11 +7708,85 @@ impl HostGpu {
     /// and sampleable by the frame submit that follows), so a frame that introduces K new textures
     /// pays one GPU round-trip instead of K blocking ones. The caller frees the staging buffers and
     /// commits the resident images after this returns.
-    fn record_and_submit_uploads(&self, pending: &[PendingTexUpload]) -> R<()> {
+    ///
+    /// `refresh` rides the SAME command buffer and the same single submit: an identity-keyed texture
+    /// whose pixels changed needs exactly the copy a miss needs, just into an image that already
+    /// exists. Sharing the submit is what keeps a moving desktop at one GPU round-trip per frame no
+    /// matter how many of its windows redrew.
+    fn record_and_submit_uploads(
+        &self,
+        pending: &[PendingTexUpload],
+        refresh: &[PendingTexRefresh],
+    ) -> R<()> {
         self.ensure_upload_ctx()?;
         let dev = &self.device;
         let ctx = self.upload_ctx.lock().unwrap_or_else(|e| e.into_inner());
         let ctx = ctx.as_ref().expect("ensure_upload_ctx built it");
+        // One copy, recorded identically for a brand-new image and for a re-uploaded one. `src_stage`
+        // /`src_access` are the only difference: a fresh image has no prior reader, a resident one was
+        // sampled by the previous frame. The old layout is `UNDEFINED` either way — the copy covers
+        // the whole image, so there is nothing in it worth preserving, and asking the driver to
+        // preserve it would only cost a decompress.
+        let record_copy = |image: vk::Image,
+                           staging: vk::Buffer,
+                           width: u32,
+                           height: u32,
+                           row_texels: u32,
+                           src_stage: vk::PipelineStageFlags,
+                           src_access: vk::AccessFlags| unsafe {
+            let to_dst = vk::ImageMemoryBarrier::default()
+                .old_layout(vk::ImageLayout::UNDEFINED)
+                .new_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
+                .src_access_mask(src_access)
+                .dst_access_mask(vk::AccessFlags::TRANSFER_WRITE)
+                .image(image)
+                .subresource_range(color_range());
+            dev.cmd_pipeline_barrier(
+                ctx.cmd,
+                src_stage,
+                vk::PipelineStageFlags::TRANSFER,
+                vk::DependencyFlags::empty(),
+                &[],
+                &[],
+                &[to_dst],
+            );
+            let region = vk::BufferImageCopy::default()
+                // ABI 0.27: read the staging buffer at the guest's row stride. `0` is Vulkan's own
+                // "derive it from imageExtent.width", i.e. tightly packed — so a packed texture
+                // records byte-for-byte the region it always did.
+                .buffer_row_length(row_texels)
+                .image_subresource(
+                    vk::ImageSubresourceLayers::default()
+                        .aspect_mask(vk::ImageAspectFlags::COLOR)
+                        .mip_level(0)
+                        .base_array_layer(0)
+                        .layer_count(1),
+                )
+                .image_extent(vk::Extent3D { width, height, depth: 1 });
+            dev.cmd_copy_buffer_to_image(
+                ctx.cmd,
+                staging,
+                image,
+                vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                &[region],
+            );
+            let to_read = vk::ImageMemoryBarrier::default()
+                .old_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
+                .new_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
+                .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
+                .dst_access_mask(vk::AccessFlags::SHADER_READ)
+                .image(image)
+                .subresource_range(color_range());
+            dev.cmd_pipeline_barrier(
+                ctx.cmd,
+                vk::PipelineStageFlags::TRANSFER,
+                vk::PipelineStageFlags::FRAGMENT_SHADER,
+                vk::DependencyFlags::empty(),
+                &[],
+                &[],
+                &[to_read],
+            );
+        };
         unsafe {
             dev.reset_command_pool(ctx.pool, vk::CommandPoolResetFlags::empty())?;
             dev.begin_command_buffer(
@@ -7345,57 +7795,25 @@ impl HostGpu {
                     .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
             )?;
             for p in pending {
-                let to_dst = vk::ImageMemoryBarrier::default()
-                    .old_layout(vk::ImageLayout::UNDEFINED)
-                    .new_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
-                    .src_access_mask(vk::AccessFlags::empty())
-                    .dst_access_mask(vk::AccessFlags::TRANSFER_WRITE)
-                    .image(p.image)
-                    .subresource_range(color_range());
-                dev.cmd_pipeline_barrier(
-                    ctx.cmd,
-                    vk::PipelineStageFlags::TOP_OF_PIPE,
-                    vk::PipelineStageFlags::TRANSFER,
-                    vk::DependencyFlags::empty(),
-                    &[],
-                    &[],
-                    &[to_dst],
-                );
-                let region = vk::BufferImageCopy::default()
-                    // ABI 0.27: read the staging buffer at the guest's row stride. `0` is Vulkan's own
-                    // "derive it from imageExtent.width", i.e. tightly packed — so a packed texture
-                    // records byte-for-byte the region it always did.
-                    .buffer_row_length(p.row_texels)
-                    .image_subresource(
-                        vk::ImageSubresourceLayers::default()
-                            .aspect_mask(vk::ImageAspectFlags::COLOR)
-                            .mip_level(0)
-                            .base_array_layer(0)
-                            .layer_count(1),
-                    )
-                    .image_extent(vk::Extent3D { width: p.width, height: p.height, depth: 1 });
-                dev.cmd_copy_buffer_to_image(
-                    ctx.cmd,
-                    p.staging,
+                record_copy(
                     p.image,
-                    vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-                    &[region],
+                    p.staging,
+                    p.width,
+                    p.height,
+                    p.row_texels,
+                    vk::PipelineStageFlags::TOP_OF_PIPE,
+                    vk::AccessFlags::empty(),
                 );
-                let to_read = vk::ImageMemoryBarrier::default()
-                    .old_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
-                    .new_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
-                    .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
-                    .dst_access_mask(vk::AccessFlags::SHADER_READ)
-                    .image(p.image)
-                    .subresource_range(color_range());
-                dev.cmd_pipeline_barrier(
-                    ctx.cmd,
-                    vk::PipelineStageFlags::TRANSFER,
+            }
+            for r in refresh {
+                record_copy(
+                    r.image,
+                    r.staging,
+                    r.width,
+                    r.height,
+                    r.row_texels,
                     vk::PipelineStageFlags::FRAGMENT_SHADER,
-                    vk::DependencyFlags::empty(),
-                    &[],
-                    &[],
-                    &[to_read],
+                    vk::AccessFlags::SHADER_READ,
                 );
             }
             dev.end_command_buffer(ctx.cmd)?;
@@ -8103,6 +8521,10 @@ impl HostGpu {
                             // swizzle can improve on that, and identity keeps it a single cache entry.
                             swizzle: vk::ComponentMapping::default(),
                             row_pitch: 0,
+                            // No identity, and none wanted: these four bytes never change, so content
+                            // addressing already gives every placeholder in the process one shared
+                            // cache entry that is a hit forever. An identity could only split it.
+                            ident: None,
                         });
                         tex_slots.push(resolved[s]);
                     }
@@ -9762,6 +10184,7 @@ mod tests {
             desc_id: None,
             swizzle: map_tex_swizzle(swz),
             row_pitch: 0,
+            ident: None,
         };
         let plain = tex_key(&tex(TS::IDENTITY));
         // mutter's alpha-less RGB background image: same bytes, A forced to 1.
@@ -10381,6 +10804,7 @@ mod tests {
                     desc_id: None,
                     swizzle: vk::ComponentMapping::default(),
                     row_pitch: 0,
+                    ident: None,
                 }],
                 tex_binding: 0,
                 uniforms: vec![],
@@ -11142,6 +11566,7 @@ fn main(@location(0) c: vec3<f32>) -> @location(0) vec4<f32> {
                     desc_id: None,
                     swizzle: vk::ComponentMapping::default(),
                     row_pitch: 0,
+                    ident: None,
                 }],
                 tex_binding: 0,
                 uniforms: vec![],
@@ -11247,6 +11672,7 @@ fn main(@location(0) c: vec3<f32>) -> @location(0) vec4<f32> {
                 desc_id: None,
                 swizzle: map_tex_swizzle(swz),
                 row_pitch: 0,
+                ident: None,
             }];
             let draw = ForwardedDraw {
                 vertex_spirv: &vs,
@@ -11618,6 +12044,7 @@ fn main(@location(0) c: vec3<f32>) -> @location(0) vec4<f32> {
                 desc_id: None,
                 swizzle: vk::ComponentMapping::default(),
                 row_pitch: 0,
+                ident: None,
             }];
             let draw = ForwardedDraw {
                 vertex_spirv: &vs,
@@ -11740,6 +12167,7 @@ fn main(@location(0) c: vec3<f32>) -> @location(0) vec4<f32> {
                 desc_id: None,
                 swizzle: vk::ComponentMapping::default(),
                 row_pitch: 0,
+                ident: None,
             }];
             let draw = ForwardedDraw {
                 vertex_spirv: &vs,
@@ -12372,6 +12800,7 @@ fn main(@location(0) c: vec3<f32>) -> @location(0) vec4<f32> {
             desc_id: Some((2, 128)),
             swizzle: vk::ComponentMapping::default(),
             row_pitch: 0,
+            ident: None,
         };
         let mut m2 = HashMemo::default();
         assert_eq!(tex_key_from(m2.hash(t.rgba), &t), tex_key(&t), "memoized tex_key must be identical");
@@ -12466,6 +12895,7 @@ fn main(@location(0) c: vec3<f32>) -> @location(0) vec4<f32> {
                 desc_id: None,
                 swizzle: vk::ComponentMapping::default(),
                 row_pitch: 0,
+                ident: None,
             }];
             let draw = ForwardedDraw {
                 vertex_spirv: &vs,
@@ -12529,6 +12959,200 @@ fn main(@location(0) c: vec3<f32>) -> @location(0) vec4<f32> {
             assert_eq!((g.hits, g.misses), (2, 1), "the identical mesh must HIT again");
         }
         eprintln!("resource_cache_reuses_texture_and_mesh_identically: OK");
+    }
+
+    /// MEASUREMENT, not a behaviour gate: how fast is the staging copy that every texture upload
+    /// and every in-place refresh pays?
+    ///
+    /// It copies guest pixels into `HOST_VISIBLE | HOST_COHERENT` device memory, which on a discrete
+    /// card is usually WRITE-COMBINED memory behind the PCIe BAR — a store rate that can be an order
+    /// of magnitude below plain RAM. The live breakdown puts `resolve_frame_textures` at 434 us per
+    /// segment, 90 % of all CPU resource cost, and this is the one term in it big enough to explain
+    /// that; the alternative explanations (hashing, the upload round trip) are bounded well below it
+    /// by their own counters. Prints both rates so the ratio is on the record rather than assumed.
+    #[test]
+    #[ignore = "needs a Vulkan GPU"]
+    fn measure_staging_copy_bandwidth() {
+        let gpu = match HostGpu::open() {
+            Ok(g) => g,
+            Err(e) => {
+                eprintln!("skipping: no GPU ({e})");
+                return;
+            }
+        };
+        const N: usize = 8 * 1024 * 1024; // one 1080p RGBA frame, near enough
+        let src = vec![0xA5u8; N];
+        let stage = gpu.new_stage_buf(N).expect("staging buffer");
+        let dst = vec![0u8; N].into_boxed_slice();
+        let dst_ptr = Box::into_raw(dst) as *mut u8;
+        // Warm both destinations so neither is measured cold.
+        unsafe { std::ptr::copy_nonoverlapping(src.as_ptr(), stage.ptr as *mut u8, N) };
+        unsafe { std::ptr::copy_nonoverlapping(src.as_ptr(), dst_ptr, N) };
+        let bw = |f: &dyn Fn()| {
+            let t = Instant::now();
+            for _ in 0..8 {
+                f();
+            }
+            let s = t.elapsed().as_secs_f64();
+            (N as f64 * 8.0 / s / 1e9, s / 8.0 * 1e6)
+        };
+        let (gpu_gbs, gpu_us) =
+            bw(&|| unsafe { std::ptr::copy_nonoverlapping(src.as_ptr(), stage.ptr as *mut u8, N) });
+        let (ram_gbs, ram_us) =
+            bw(&|| unsafe { std::ptr::copy_nonoverlapping(src.as_ptr(), dst_ptr, N) });
+        unsafe { drop(Box::from_raw(std::slice::from_raw_parts_mut(dst_ptr, N))) };
+        unsafe { stage.destroy(&gpu.device) };
+        eprintln!(
+            "staging copy {N} B: -> device host-visible {gpu_gbs:.2} GB/s ({gpu_us:.0} us/frame) | \
+             -> plain RAM {ram_gbs:.2} GB/s ({ram_us:.0} us/frame) | ratio {:.1}x",
+            ram_gbs / gpu_gbs
+        );
+    }
+
+    /// Identity keying: a texture that names its SOURCE BUFFER keeps ONE resident image as its pixels
+    /// change, and the image really does change with them.
+    ///
+    /// This is the counterpart to `resource_cache_reuses_texture_and_mesh_identically`, which pins the
+    /// content-addressed behaviour: there, new texels are a MISS — a second image, a second view, a
+    /// second sampler, a second entry. That is right for a texture whose bytes ARE its name, and
+    /// catastrophic for a compositor window, whose bytes change every frame forever: live, 7940 misses
+    /// against 23023 hits, each one ~9 MiB of fresh allocation, and the cache walking into its byte cap
+    /// every ~57 of them where a bulk evict takes the genuinely static glyph atlases down with it.
+    ///
+    /// Four frames, one identity. The two that matter are the last two:
+    ///  * frame 3 changes the pixels — the entry count must NOT grow (no new image), `misses` must NOT
+    ///    grow (it was not a new texture), `refreshes` must, and **the frame must actually change**.
+    ///    That last assert is the whole correctness question: a cache that reused the image but forgot
+    ///    to re-upload would still be "fast", and would silently render last frame's desktop forever.
+    ///  * frame 4 goes BACK to the original pixels and must reproduce frame 1 byte-for-byte, which is
+    ///    what proves the freshness stamp tracks in both directions rather than latching.
+    #[test]
+    #[ignore = "needs a Vulkan GPU"]
+    fn identity_keyed_texture_refreshes_in_place() {
+        let gpu = match HostGpu::open() {
+            Ok(g) => g,
+            Err(e) => {
+                eprintln!("skipping: no GPU ({e})");
+                return;
+            }
+        };
+        assert!(gpu.resource_cache_enabled, "cache must default on for this test");
+        let vs = compile_wgsl(
+            "struct VOut { @builtin(position) pos: vec4<f32>, @location(0) uv: vec2<f32> };\n\
+             @vertex fn main(@location(0) p: vec2<f32>, @location(1) uv: vec2<f32>) -> VOut {\n\
+               return VOut(vec4<f32>(p, 0.0, 1.0), uv);\n}",
+            naga::ShaderStage::Vertex,
+        );
+        let fs = compile_wgsl(
+            "@group(0) @binding(0) var tex: texture_2d<f32>;\n\
+             @group(0) @binding(1) var samp: sampler;\n\
+             @fragment fn main(@location(0) uv: vec2<f32>) -> @location(0) vec4<f32> {\n\
+               return textureSample(tex, samp, uv);\n}",
+            naga::ShaderStage::Fragment,
+        );
+        use infinigpu_abi::wire::vk_vformat as V;
+        let attrs = [
+            VertexAttr { location: 0, format: V::R32G32_SFLOAT, offset: 0, per_instance: false },
+            VertexAttr { location: 1, format: V::R32G32_SFLOAT, offset: 8, per_instance: false },
+        ];
+        let quad: [[f32; 4]; 4] = [
+            [-1.0, -1.0, 0.0, 0.0],
+            [1.0, -1.0, 1.0, 0.0],
+            [1.0, 1.0, 1.0, 1.0],
+            [-1.0, 1.0, 0.0, 1.0],
+        ];
+        let verts: Vec<u8> = quad.iter().flat_map(|v| v.iter().flat_map(|f| f.to_le_bytes())).collect();
+        let indices: [u16; 6] = [0, 1, 2, 0, 2, 3];
+        let index_data: Vec<u8> = indices.iter().flat_map(|i| i.to_le_bytes()).collect();
+        let draws = [DrawCmd { count: 6, instance_count: 1, first: 0, vertex_offset: 0, viewport: [0.0; 4], scissor: [0; 4], depth_range: None, first_instance: 0 }];
+        let (w, h) = (128u32, 128u32);
+        let bg = [0.0, 0.0, 0.0, 1.0];
+        // ONE identity for every frame below, exactly as a compositor window keeps one guest blob while
+        // its contents are redrawn. The device derives this from the blob's res_id + resolved address +
+        // length; the test only needs it to be the same value each time and different from nothing else.
+        const WINDOW: u64 = 0x5741_4C4C_5041_5045;
+        let render = |px: &[u8]| -> Frame {
+            let textures = [Texture {
+                width: 2,
+                height: 2,
+                rgba: px,
+                format: vk::Format::R8G8B8A8_UNORM,
+                sampler: SamplerCfg { linear: false, repeat: false, ..Default::default() },
+                desc_id: None,
+                swizzle: vk::ComponentMapping::default(),
+                row_pitch: 0,
+                ident: Some(WINDOW),
+            }];
+            let draw = ForwardedDraw {
+                vertex_spirv: &vs,
+                vertex_entry: c"main",
+                fragment_spirv: &fs,
+                fragment_entry: c"main",
+                vertex_count: 0,
+                topology: 0,
+                geometry: Some(Geometry {
+                    vertex_data: &verts,
+                    vertex_stride: 16,
+                    attrs: &attrs,
+                    index_data: &index_data,
+                    index_u32: false,
+                    draws: &draws,
+                    depth: None,
+                    push_constants: &[],
+                    textures: &textures,
+                    tex_binding: 0,
+                    uniforms: vec![],
+                    storage: None,
+                    raster_flags: 0,
+                    polygon_mode: 0,
+                    color_write_mask: 0xf,
+                    clear_rect: None,
+                    blend_constants: [0.0; 4],
+                    instance_data: &[],
+                    instance_stride: 0,
+                }),
+            };
+            gpu.render_forwarded(w, h, bg, &draw).expect("textured render")
+        };
+        let stats = || {
+            let t = gpu.tex_cache.lock().unwrap();
+            (t.hits, t.misses, t.refreshes, t.volatile, t.map.len())
+        };
+        let px_a: [u8; 16] = [
+            255, 0, 0, 255, 0, 255, 0, 255, // red, green
+            0, 0, 255, 255, 255, 255, 255, 255, // blue, white
+        ];
+        let px_b: [u8; 16] = [
+            0, 255, 0, 255, 255, 0, 0, 255, // green, red
+            255, 255, 255, 255, 0, 0, 255, 255, // white, blue
+        ];
+
+        let f1 = render(&px_a);
+        assert_eq!(stats(), (0, 1, 0, 0, 1), "the first sight of a texture is a MISS and one entry");
+
+        let f2 = render(&px_a);
+        assert_eq!(f1.rgba, f2.rgba, "unchanged pixels must render identically");
+        assert_eq!(stats(), (1, 1, 0, 0, 1), "unchanged pixels must HIT — no upload at all");
+
+        let f3 = render(&px_b);
+        assert_eq!(
+            stats(),
+            (1, 1, 1, 0, 1),
+            "changed pixels must REFRESH the one entry: no new miss, no second image"
+        );
+        assert_ne!(
+            f1.rgba, f3.rgba,
+            "the refreshed image must actually hold the new pixels — reusing the image without \
+             re-uploading it would render the previous frame forever, and would look like a win"
+        );
+
+        let f4 = render(&px_a);
+        assert_eq!(stats(), (1, 1, 2, 0, 1), "returning to the old pixels is another REFRESH");
+        assert_eq!(
+            f1.rgba, f4.rgba,
+            "the stamp must track content in both directions, not latch on the newest bytes"
+        );
+        eprintln!("identity_keyed_texture_refreshes_in_place: OK");
     }
 
     /// Phase-2c UBO: a `var<uniform>` block reaches the VERTEX stage — the shader offsets each vertex
@@ -12892,6 +13516,7 @@ fn main(@location(0) c: vec3<f32>) -> @location(0) vec4<f32> {
                         desc_id: None,
                         swizzle: vk::ComponentMapping::default(),
                         row_pitch: 0,
+                        ident: None,
                     }],
                     tex_binding: 1, // image@1, sampler@2 — composes with the UBO@0
                     uniforms: vec![UniformBlock { binding: 0, bytes: &ubo }],
@@ -13341,7 +13966,7 @@ fn main(@location(0) c: vec3<f32>) -> @location(0) vec4<f32> {
                     draws: &draws,
                     depth: None,
                     push_constants: &[],
-                    textures: &[Texture { width: 1, height: 1, rgba: &red_px, format: vk::Format::R8G8B8A8_UNORM, sampler: cfg, desc_id: None, swizzle: vk::ComponentMapping::default(), row_pitch: 0 }],
+                    textures: &[Texture { width: 1, height: 1, rgba: &red_px, format: vk::Format::R8G8B8A8_UNORM, sampler: cfg, desc_id: None, swizzle: vk::ComponentMapping::default(), row_pitch: 0, ident: None }],
                     tex_binding: 0,
                     uniforms: vec![],
                     storage: None,
@@ -13443,8 +14068,8 @@ fn main(@location(0) c: vec3<f32>) -> @location(0) vec4<f32> {
         let bg = [0.0, 0.0, 0.0, 1.0];
         let nearest = SamplerCfg { linear: false, repeat: false, ..Default::default() };
         let textures = [
-            Texture { width: 1, height: 1, rgba: &red, format: vk::Format::R8G8B8A8_UNORM, sampler: nearest, desc_id: None, swizzle: vk::ComponentMapping::default(), row_pitch: 0 },
-            Texture { width: 1, height: 1, rgba: &blue, format: vk::Format::R8G8B8A8_UNORM, sampler: nearest, desc_id: None, swizzle: vk::ComponentMapping::default(), row_pitch: 0 },
+            Texture { width: 1, height: 1, rgba: &red, format: vk::Format::R8G8B8A8_UNORM, sampler: nearest, desc_id: None, swizzle: vk::ComponentMapping::default(), row_pitch: 0, ident: None },
+            Texture { width: 1, height: 1, rgba: &blue, format: vk::Format::R8G8B8A8_UNORM, sampler: nearest, desc_id: None, swizzle: vk::ComponentMapping::default(), row_pitch: 0, ident: None },
         ];
         let draw = ForwardedDraw {
             vertex_spirv: &vs,
@@ -14079,6 +14704,7 @@ fn main(@location(0) c: vec3<f32>) -> @location(0) vec4<f32> {
                         desc_id: Some((0, 1)),
                         swizzle: vk::ComponentMapping::default(),
                         row_pitch: 0,
+                        ident: None,
                     }]
                 })
                 .collect();

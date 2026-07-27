@@ -376,9 +376,9 @@ impl SharedGpu {
         g.as_ref().map(|x| x.cache_stats())
     }
 
-    /// Instrumentation passthrough: resident-texture cache `(hits, misses)`. `None` before the GPU
-    /// is lazily opened.
-    pub fn tex_cache_stats(&self) -> Option<(u64, u64, u64)> {
+    /// Instrumentation passthrough: resident-texture cache `(hits, misses, refreshes, volatile)`.
+    /// `None` before the GPU is lazily opened.
+    pub fn tex_cache_stats(&self) -> Option<(u64, u64, u64, u64)> {
         let g = self.gpu.lock().unwrap_or_else(|e| e.into_inner());
         g.as_ref().map(|x| x.tex_cache_stats())
     }
@@ -651,6 +651,22 @@ impl OwnedForwardedDraw {
                     // submit ("bad texture 300x300 ... 384000 bytes"). Every accelerated client window
                     // is padded, so that is not an edge case — it is every window.
                     row_pitch: t.row_pitch,
+                    // The stable name of the BUFFER these pixels live in, which is what lets the
+                    // host keep one resident image per window instead of one per frame of it.
+                    // Present exactly when the pixels are borrowed by reference: the blob's
+                    // `res_id` names WHICH guest resource, the resolved address names WHERE inside
+                    // it (several textures commonly share one blob at different offsets), and the
+                    // length closes the pair. INLINE pixels get `None` — they live in a Vec that
+                    // exists only for this submit, so they have no identity beyond their bytes and
+                    // must stay content-addressed.
+                    ident: match (t.res_id, t.guest_pixels) {
+                        (Some(res_id), Some((addr, len))) => Some(
+                            (addr as u64)
+                                ^ (len as u64).rotate_left(32)
+                                ^ (res_id as u64).rotate_left(48),
+                        ),
+                        _ => None,
+                    },
                 })
                 .collect(),
             None => Vec::new(),
@@ -3117,10 +3133,11 @@ impl InfinigpuBackend {
                 c.pipeline_hit = hits as u64;
                 c.pipeline_miss = misses as u64;
             }
-            if let Some((th, tm, tvol)) = self.shared_gpu.tex_cache_stats() {
+            if let Some((th, tm, tref, tvol)) = self.shared_gpu.tex_cache_stats() {
                 let c = p.counters();
                 c.tex_hit = th;
                 c.tex_miss = tm;
+                c.tex_refresh = tref;
                 c.tex_volatile = tvol;
             }
             p.record(profile::HopSample {
