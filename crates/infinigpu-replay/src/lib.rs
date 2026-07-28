@@ -3427,6 +3427,21 @@ impl HostGpu {
         // GPU. Query the chain, then reuse the just-filled structs verbatim as the enable chain (what is
         // supported IS what we enable).
         let core_features = unsafe { instance.get_physical_device_features(physical) };
+        // **robustBufferAccess IS A SAFETY DEPENDENCY HERE, so it is checked rather than inherited.**
+        // Forwarded draw parameters — `count`, `first`, `vertex_offset`, `first_instance` — come
+        // straight off the wire and are handed to `cmd_draw`/`cmd_draw_indexed` unvalidated, on the
+        // stated grounds that an out-of-range value is caught downstream. What actually catches it is
+        // this feature: without it, a draw reading past its vertex or index buffer is undefined
+        // behaviour on the GPU, from a value an untrusted guest chose, in a process serving other VMs.
+        // It came along for free because the whole supported feature set is enabled verbatim, which
+        // means nothing would have noticed had it stopped being reported. Every Vulkan 1.0
+        // implementation is required to support it, so a device that does not is broken and refusing
+        // it loudly is the only honest option.
+        if core_features.robust_buffer_access != vk::TRUE {
+            return Err("physical device does not report robustBufferAccess, which the forwarded \
+                        draw path relies on to bound guest-supplied draw parameters"
+                .into());
+        }
         // OpenGL/Zink also needs scalarBlockLayout (core Vulkan 1.2); the A5000 supports it and the
         // forwarded SPIR-V carries the scalar-layout decorations, so enabling it here is honest.
         let mut vk12 = vk::PhysicalDeviceVulkan12Features::default().scalar_block_layout(true);
@@ -8545,6 +8560,22 @@ impl HostGpu {
         if self.ext_mem_host.is_none() || align == 0 {
             return None;
         }
+        // **THE ROUNDING BELOW LEAVES THE RANGE THE CALLER VALIDATED**, and this is the guard that
+        // keeps it inside guest memory anyway. `vkImportMemoryHostPointerInfoEXT` demands a
+        // page-aligned pointer and a page-multiple size, so `base` moves DOWN and `span` moves UP —
+        // while the caller bounds-checked the EXACT `tex.rgba` range through `DmaTable::host_ptr`.
+        // The guest's own mappings are page-granular, so at an alignment of one page the rounded span
+        // cannot leave them; at a larger alignment it can, and the GPU then DMA-reads unmapped host
+        // memory, which is not a wrong texel but a device loss that blanks every later frame for
+        // every tenant on this shared VkDevice.
+        //
+        // NVIDIA reports 4096 today. AMD and Intel are the direction this project commits to, and
+        // neither is required to, so this refuses rather than assumes — the same ceiling
+        // `supports_zerocopy_scanout` documents for the scanout importer. Refusing costs one staged
+        // copy; assuming costs the device.
+        if align > 4096 {
+            return None;
+        }
         let addr = tex.rgba.as_ptr() as usize;
         let base = addr & !(align as usize - 1);
         let off = (addr - base) as u64;
@@ -8565,8 +8596,10 @@ impl HostGpu {
                 return None;
             }
             // SAFETY: `[base, base+span)` covers `tex.rgba`, which `DmaTable::host_ptr` bounds-checked
-            // against a live mapping this submit — and the import is forgotten whenever that mapping
-            // can change (`forget_all_guest_imports`, called on every dma_map/unmap/reset).
+            // against a live mapping this submit; the rounding stays inside that mapping because the
+            // alignment is at most one page (guarded above) and guest mappings are page-granular. The
+            // import is forgotten whenever that mapping can change (`forget_all_guest_imports`, called
+            // on every dma_map/unmap/reset).
             let ig = unsafe {
                 self.import_guest_buffer_as(
                     base as *mut u8,

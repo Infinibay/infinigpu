@@ -32,9 +32,43 @@ impl DmaTable {
     }
 
     /// Map `[iova, iova+size)` to `mmap(fd, offset, size)`.
+    ///
+    /// **The non-overlap invariant this type's doc claims is enforced HERE, because nothing else
+    /// can.** `Mapping` has no `Drop` — only `unmap`/`clear` call `munmap` — so replacing an entry in
+    /// the map silently leaked its mmap for the life of the process. Worse than the leak: `resolve`
+    /// finds a mapping with `range(..=addr).next_back()`, so a stale interval left behind by an
+    /// overlapping re-map can be selected, pass its own bounds check, and hand out a pointer into
+    /// pages the guest no longer owns. Every present would then read, and every write-back would
+    /// write, dead memory — with no error anywhere in the stack.
+    ///
+    /// QEMU re-registering guest RAM (a guest reboot, a memory hotplug) is the ordinary way this
+    /// happens, so it is a live path, not a hostile one. An existing entry at the same base is
+    /// unmapped and replaced; an entry that OVERLAPS at a different base is refused, because the two
+    /// intervals cannot both be true and guessing which one the guest meant is how the stale pointer
+    /// gets handed out.
     pub fn map(&mut self, iova: u64, offset: u64, size: u64, fd: File) -> io::Result<()> {
         if size == 0 {
             return Ok(());
+        }
+        let end = iova.checked_add(size).ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidInput, "dma map: iova+size overflows")
+        })?;
+        // Exact re-map of a live interval: release the old mmap before taking its place.
+        self.unmap(iova);
+        if let Some((base, m)) = self
+            .maps
+            .range(..end)
+            .next_back()
+            .filter(|(b, m)| **b + m.size as u64 > iova)
+            .map(|(b, m)| (*b, m.size))
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                format!(
+                    "dma map [{iova:#x}, {end:#x}) overlaps the live mapping [{base:#x}, {:#x}) —                      refused, because resolving an address inside both could hand out a pointer into                      pages the guest no longer owns",
+                    base + m as u64
+                ),
+            ));
         }
         // SAFETY: standard shared mmap of a file descriptor; MAP_FAILED is checked.
         let host = unsafe {
@@ -149,5 +183,56 @@ impl DmaTable {
 impl Drop for DmaTable {
     fn drop(&mut self) {
         self.clear();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::fd::FromRawFd;
+
+    /// A page-sized anonymous file to map. `memfd_create` rather than a temp file so the test touches
+    /// no filesystem and cannot leave anything behind.
+    fn memfd(size: u64) -> File {
+        // SAFETY: standard memfd_create + ftruncate; both results are checked before the fd is owned.
+        unsafe {
+            let fd = libc::memfd_create(c"dma-test".as_ptr(), 0);
+            assert!(fd >= 0, "memfd_create: {}", io::Error::last_os_error());
+            assert_eq!(libc::ftruncate(fd, size as libc::off_t), 0, "ftruncate");
+            File::from_raw_fd(fd)
+        }
+    }
+
+    /// **An overlapping map is refused and an exact re-map replaces cleanly.**
+    ///
+    /// `Mapping` has no `Drop`, so an entry replaced in the map used to leak its mmap — and, far
+    /// worse, `resolve` picks a mapping with `range(..=addr).next_back()`, so a stale overlapping
+    /// interval can be selected, pass its own bounds check, and yield a pointer into pages the guest
+    /// no longer owns. Nothing downstream reports that: presents read dead memory and write-backs
+    /// write it. QEMU re-registering guest RAM across a guest reboot is the ordinary way it happens.
+    #[test]
+    fn map_refuses_an_overlap_and_replaces_an_exact_remap() {
+        const PAGE: u64 = 4096;
+        let mut t = DmaTable::new();
+        t.map(0x1000, 0, PAGE * 2, memfd(PAGE * 2)).expect("first map");
+        assert_eq!(t.len(), 1);
+
+        // Overlapping at a different base: refused, and the live mapping is untouched.
+        let e = t.map(0x2000, 0, PAGE * 2, memfd(PAGE * 2)).expect_err("overlap accepted");
+        assert_eq!(e.kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(t.len(), 1, "a refused map still altered the table");
+        assert!(t.resolve(0x1000, PAGE as usize).is_some(), "the live mapping was disturbed");
+
+        // Exact re-map: replaces in place, one entry, and the range still resolves.
+        t.map(0x1000, 0, PAGE * 2, memfd(PAGE * 2)).expect("exact remap");
+        assert_eq!(t.len(), 1, "an exact re-map left a duplicate entry");
+        assert!(t.resolve(0x1000, (PAGE * 2) as usize).is_some());
+
+        // Adjacent but not overlapping is fine — the guard must not reject legitimate neighbours.
+        t.map(0x3000, 0, PAGE, memfd(PAGE)).expect("adjacent map");
+        assert_eq!(t.len(), 2);
+        assert!(t.map(u64::MAX, 0, PAGE, memfd(PAGE)).is_err(), "iova+size overflow accepted");
+        t.clear();
+        assert_eq!(t.len(), 0);
     }
 }

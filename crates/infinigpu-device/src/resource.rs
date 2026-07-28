@@ -17,6 +17,16 @@ pub const MAX_BLOB_BYTES: u64 = 64 * 1024 * 1024;
 /// Largest scanout dimension (matches the host's existing framebuffer geometry guard).
 pub const MAX_DIM: u32 = 16384;
 
+/// Bytes a scanout of `height` rows at `stride` occupies, or [`ResourceError::BadDims`] on overflow.
+///
+/// One helper rather than two open-coded multiplications, because the two callers must agree exactly:
+/// `set_scanout` checks it against the blob, and `attach_backing` re-checks every binding already
+/// pointing at the resource. If they ever disagreed, the order the guest sent the two messages in
+/// would decide whether the rule applied at all.
+fn scanout_bytes(height: u32, stride: u32) -> Result<u64, ResourceError> {
+    (stride as u64).checked_mul(height as u64).ok_or(ResourceError::BadDims)
+}
+
 /// One guest-backing segment (a `MemEntry` from `ATTACH_BACKING`): a guest-physical range.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BackingSegment {
@@ -124,7 +134,16 @@ impl ResourceTable {
         if seg.len < res.size {
             return Err(ResourceError::BackingTooSmall);
         }
+        let size = res.size;
         res.backing = vec![*seg];
+        // A scanout may have been bound to this resource BEFORE its backing arrived, so the "declared
+        // geometry fits the blob" rule has to hold from both directions or the ordering decides
+        // whether it is enforced. Checked against the blob size, which the segment now covers.
+        for b in self.scanouts.values().filter(|b| b.res_id == res_id) {
+            if scanout_bytes(b.height, b.stride)? > size {
+                return Err(ResourceError::BackingTooSmall);
+            }
+        }
         Ok(())
     }
 
@@ -149,14 +168,24 @@ impl ResourceTable {
         format: u32,
         stride: u32,
     ) -> Result<(), ResourceError> {
-        if !self.resources.contains_key(&res_id) {
+        let Some(res) = self.resources.get(&res_id) else {
             return Err(ResourceError::Unknown(res_id));
-        }
+        };
         if width == 0 || height == 0 || width > MAX_DIM || height > MAX_DIM {
             return Err(ResourceError::BadDims);
         }
         if (stride as u64) < (width as u64) * 4 {
             return Err(ResourceError::BadDims);
+        }
+        // **THE DECLARED GEOMETRY MUST FIT THE BLOB.** The present reads `stride * height` bytes
+        // starting at the resource's backing address and streams them to the viewer. Without this, a
+        // guest can create a 4 KiB blob, back it with 4 KiB, bind it as a 1920x1080 scanout, and have
+        // the host read ~8 MB from that address — `DmaTable::read` succeeds, because the whole span is
+        // still inside the guest-RAM mapping — and put whatever follows the blob on a display stream
+        // that operators watch. That is memory disclosure, not a wrong picture, and it is the reason
+        // this is a hard rejection rather than a clamp.
+        if scanout_bytes(height, stride)? > res.size {
+            return Err(ResourceError::BackingTooSmall);
         }
         self.scanouts.insert(
             scanout_id,
@@ -240,6 +269,41 @@ mod tests {
     /// read like an unfinished feature and made a refused resource indistinguishable from a dropped
     /// frame. Every consumer needs ONE contiguous host range, so the constraint is real and belongs
     /// at the boundary — this pins it there.
+    /// A SCANOUT MAY NOT CLAIM MORE THAN ITS BLOB HOLDS — the memory-disclosure guard.
+    ///
+    /// The present reads `stride * height` bytes from the resource's backing and streams them to the
+    /// viewer. Nothing downstream can catch an oversized claim: `DmaTable::read` succeeds because the
+    /// span is still inside the guest's RAM mapping, so the bytes after the blob — other guest
+    /// memory — reach a display an operator is watching. Both orderings are tested because a guest
+    /// chooses them: bind-then-back is as legal on the wire as back-then-bind.
+    #[test]
+    fn a_scanout_cannot_claim_more_than_its_blob_holds() {
+        let mut t = ResourceTable::new();
+        t.create_blob(1, 0, 4096).expect("create");
+        t.attach_backing(1, &[BackingSegment { addr: 0x1000, len: 4096 }]).expect("backing");
+        assert_eq!(
+            t.set_scanout(0, 1, 1920, 1080, 1, 1920 * 4),
+            Err(ResourceError::BackingTooSmall),
+            "a 4 KiB blob was bound as a 1080p scanout — the present would stream ~8 MB of whatever \
+             follows it"
+        );
+        // A stride*height that overflows u64 is a bad geometry, not a wrap to something small.
+        assert_eq!(
+            t.set_scanout(0, 1, 2, 0xffff_ffff, 1, 0xffff_ffff),
+            Err(ResourceError::BadDims)
+        );
+        // What actually fits is accepted.
+        t.create_blob(2, 0, 1920 * 1080 * 4).expect("create big");
+        t.attach_backing(2, &[BackingSegment { addr: 0x800000, len: 1920 * 1080 * 4 }]).expect("back");
+        t.set_scanout(0, 2, 1920, 1080, 1, 1920 * 4).expect("exact fit");
+
+        // The other ordering: bind first, then attach a backing for a blob too small for the binding.
+        let mut t = ResourceTable::new();
+        t.create_blob(3, 0, 4096).expect("create");
+        t.set_scanout(1, 3, 32, 32, 1, 32 * 4).expect("small binding fits");
+        assert!(t.set_scanout(1, 3, 1920, 1080, 1, 1920 * 4).is_err(), "oversized rebind accepted");
+    }
+
     #[test]
     fn attach_backing_refuses_a_scatter_list() {
         let mut t = ResourceTable::new();

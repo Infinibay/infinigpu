@@ -1128,10 +1128,12 @@ pub fn decode_forwarded_cmdlist(payload: &[u8], max_bytes: usize) -> Option<Owne
                 [fix(d.vp_min_depth), fix(d.vp_max_depth)]
             }),
             // ABI 0.23 `firstInstance`, passed through verbatim. It needs no marker word and no range
-            // check: `0` is both a zero-filled draw and the literal zero this host passed to
-            // `cmd_draw` before the field existed, and a value that reaches past the forwarded
-            // instance stream is caught by the vertex-input bound check below (`inst_count`), not by
-            // guessing here.
+            // check here: `0` is both a zero-filled draw and the literal zero this host passed to
+            // `cmd_draw` before the field existed. A value that reaches past the forwarded instance
+            // stream is bounded by `robustBufferAccess`, which `HostGpu::open` now REQUIRES and fails
+            // loudly without — the same guarantee covers `count`, `first` and `vertex_offset`. That
+            // used to be an unwritten dependency on a feature enabled only because the whole supported
+            // set was enabled verbatim, so nothing would have noticed it going away.
             first_instance: d.first_instance,
         });
     }

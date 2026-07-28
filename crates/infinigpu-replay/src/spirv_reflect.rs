@@ -79,6 +79,16 @@ const MAX_ARRAY_NESTING: usize = 8;
 /// driver emits (zink's highest is set 2) and still bounds the allocation to nothing.
 const MAX_DESCRIPTOR_SET: u32 = 32;
 
+/// Fail-closed ceiling on a declared descriptor ARRAY length, for exactly the reason above one level
+/// down. The folded array count reaches `VkDescriptorSetLayoutBinding::descriptor_count` and the
+/// fallback pool's `VkDescriptorPoolSize::descriptor_count`, so it SIZES DRIVER ALLOCATIONS from a
+/// guest literal: a module declaring `uniform sampler2D s[1 << 20]` would have the shared device
+/// process call `vkCreateDescriptorPool` with a million combined image samplers, once per segment,
+/// per frame, while it is serving other VMs. Vulkan only guarantees
+/// `maxPerStageDescriptorSampledImages >= 16`; 4096 is orders of magnitude above anything zink or
+/// DXVK emits and still bounds the allocation to nothing.
+const MAX_DESCRIPTOR_COUNT: u32 = 4096;
+
 /// The few type forms a descriptor's pointee can take.
 #[derive(Clone, Copy)]
 enum TypeKind {
@@ -244,6 +254,12 @@ fn walk(words: &[u32], stage: vk::ShaderStageFlags) -> Option<Vec<ReflectedRes>>
                 Some(TypeKind::Array(elem, len_id)) => match consts.get(&len_id) {
                     Some(&n) => {
                         count = count.saturating_mul(n);
+                        // Abandon the walk exactly as an over-range `DescriptorSet` does: the caller
+                        // then falls back to the legacy set-0 synthesis instead of sizing a driver
+                        // allocation from a hostile literal.
+                        if count > MAX_DESCRIPTOR_COUNT {
+                            return None;
+                        }
                         ty_id = elem;
                     }
                     // A spec-constant / runtime length is not a descriptor count we can honour.
