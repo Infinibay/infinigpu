@@ -1672,6 +1672,11 @@ pub struct InfinigpuBackend {
     present_verify_skipped: u64,
     /// Presents whose pixels came from the resident VkImage instead of guest RAM.
     present_from_resident: u64,
+    /// `INFINIGPU_PRESENT_VRAM=0` puts the present back on the guest-RAM read. Exists so the two can
+    /// be measured on the SAME workload: the fallback presents on a live boot are the fbcon console
+    /// at full frame and the resident ones are the desktop at small damage, so comparing their means
+    /// across one run compares two different workloads and would flatter whichever is cheaper.
+    present_vram: bool,
     /// Presents that fell back to guest RAM — see the [PRESENT-VRAM] miss log.
     present_resident_miss: u64,
     /// The write sequence of the surface the last resident-sourced present delivered, so the next one
@@ -1846,6 +1851,7 @@ impl InfinigpuBackend {
             present_verify_n: 0,
             present_verify_skipped: 0,
             present_from_resident: 0,
+            present_vram: std::env::var("INFINIGPU_PRESENT_VRAM").as_deref() != Ok("0"),
             present_resident_miss: 0,
             last_present_seq: None,
             present_verify_hit: 0,
@@ -3540,7 +3546,7 @@ impl InfinigpuBackend {
         // only accepts a BGRA8 image, and the fallback below reads the same buffer as `sp.format`. If
         // the present says R8G8B8A8 while the resident surface is BGRA8, the two disagree about what
         // is in that memory and one of them is wrong — take the historical path rather than pick.
-        if resident_before && bgra_is_copy {
+        if self.present_vram && resident_before && bgra_is_copy {
             // A refusal must leave `self.last_scanout` EXACTLY as it was, because the fallback paths
             // read it: branch B patches it in place and relies on it being `Some` with matching dims,
             // and branch A's `changed = true` for a new surface depends on it NOT already being one.
