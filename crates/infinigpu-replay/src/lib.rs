@@ -6487,61 +6487,81 @@ impl HostGpu {
     ///
     /// Costs one full-frame `memcmp` (~600 us at 1080p), so the caller audits a sampled subset of
     /// frames. Off unless `INFINIGPU_PRESENT_VERIFY=1`.
-    /// **THE PRESENT, SOURCED FROM VRAM.** Copy the resident colour surface for `target` into `dst`
-    /// (tightly packed BGRA, `width*height*4`) and return its write sequence. `None` ⇒ there is
-    /// nothing usable and the caller must fall back to reading guest RAM.
+    /// **THE PRESENT, SOURCED FROM VRAM.** Copy `rect` of the resident colour surface for `target`
+    /// into `dst` (the full tightly-packed BGRA surface, `width*height*4`) and return its write
+    /// sequence. `None` ⇒ nothing usable; the caller must read guest RAM.
     ///
-    /// The returned sequence is [`SizedScratch::image_write_seq`]: compare it against the one from the
-    /// last present and you know whether the frame changed, without touching a pixel.
+    /// This is the change the whole redesign is for. The present used to DMA the scanout out of guest
+    /// RAM and swizzle it on the CPU — measured at 644 µs + 2717 µs for a full frame at 1080p, both on
+    /// the vfio-user callback thread with the guest vCPU parked. Those bytes were already in VRAM: the
+    /// frame was rendered there and the same submit wrote it out to guest RAM. Reading them back is a
+    /// round trip the design does not need.
     ///
-    /// This is the change the whole redesign is for. The present used to DMA the entire scanout out
-    /// of guest RAM and then swizzle it row by row on the CPU — measured at 644 µs + 2717 µs at 1080p,
-    /// both of them on the vfio-user callback thread with the guest vCPU parked. Those bytes were
-    /// already in VRAM: the frame was rendered there and written out to guest RAM by the very submit
-    /// that produced it. Reading them back out of guest RAM is a round trip the design does not need.
+    /// **`rect` is not a detail — copying the whole frame regardless would be a REGRESSION.** Most
+    /// presents on a live desktop carry a small damage rect (a cursor, a clock digit), and the path
+    /// this replaces only touches those rows. A full-frame VRAM copy for an 8x16 rect loses to a
+    /// 512-byte guest read, and the counters would still say the fast path fired. So the copy scales
+    /// with the damage, exactly like the path it replaces.
     ///
     /// Refuses rather than guesses, on three counts:
-    ///   * no resident surface for this target and geometry, or one that claims to hold nothing;
+    ///   * no resident surface for this target and geometry;
     ///   * a colour format that is not BGRA8 — the encoder ingests BGRA, and taking an RGBA image
     ///     would reintroduce exactly the per-pixel swizzle this exists to remove;
     ///   * a failed capture. Every refusal degrades to the historical path, never to a wrong frame.
     ///
     /// ALPHA is deliberately not forced to 255 the way `swizzle_row_to_bgra` does. That fill exists
     /// for fbcon's XRGB8888, whose X byte is undefined; a rendered surface has real alpha, and the
-    /// encoder converts BGRA→YUV420 and drops the channel either way.
+    /// encoder converts BGRA->YUV420 and drops the channel either way (verified: the same ramp encoded
+    /// at alpha 0 and alpha 255 produces byte-identical h264).
+    ///
+    /// The returned sequence is [`SizedScratch::image_write_seq`]: compare it against the one from the
+    /// last present and you know whether the frame changed, without touching a pixel.
     ///
     /// The caller must have sampled residency BEFORE invalidating it (see [`Self::scanout_resident`]).
-    pub fn capture_scanout_bgra(
+    pub fn capture_scanout_rect(
         &self,
         target: u64,
         width: u32,
         height: u32,
+        rect: (u32, u32, u32, u32),
         dst: &mut [u8],
     ) -> Option<u64> {
-        let bytes = (width as usize) * (height as usize) * 4;
-        if !self.scratch_enabled || target == 0 || dst.len() < bytes {
+        let (rx, ry, rw, rh) = rect;
+        let surface_bytes = (width as usize) * (height as usize) * 4;
+        if !self.scratch_enabled
+            || target == 0
+            || dst.len() < surface_bytes
+            || rw == 0
+            || rh == 0
+            || rx.checked_add(rw)? > width
+            || ry.checked_add(rh)? > height
+        {
             return None;
         }
         let cache = self.scratch_cache.lock().unwrap_or_else(|e| e.into_inner());
         // NOTE the absence of a `color_valid` check, and it is deliberate. The present opens with
         // `invalidate_elision`, which clears that flag on every scratch, so by the time this runs it is
-        // false no matter what was true — the same trap that made the audit report a structural zero.
+        // false no matter what was true - the same trap that made the audit report a structural zero.
         // The caller's `scanout_resident` snapshot, taken before that invalidation, is the gate.
-        let Some((_, ss)) = cache.iter().find(|(k, ss)| {
+        let (_, ss) = cache.iter().find(|(k, ss)| {
             k.0 == target
                 && k.1 == width
                 && k.2 == height
                 && ss.samples == 1
                 && matches!(k.3, f if f == vk::Format::B8G8R8A8_UNORM.as_raw()
                     || f == vk::Format::B8G8R8A8_SRGB.as_raw())
-        }) else {
-            return None;
-        };
+        })?;
         let seq = ss.image_write_seq;
-        let src = self.audit_capture(ss, width, height, bytes as u64)?;
-        // SAFETY: the capture buffer is sized for `bytes`, was just filled by a fence-waited copy and
-        // invalidated if not coherent; `dst` was length-checked above.
-        dst[..bytes].copy_from_slice(unsafe { std::slice::from_raw_parts(src as *const u8, bytes) });
+        let row = (rw as usize) * 4;
+        let src = self.image_capture(ss, rect, (row * rh as usize) as u64)?;
+        for r in 0..rh as usize {
+            let d = ((ry as usize + r) * width as usize + rx as usize) * 4;
+            // SAFETY: the capture buffer holds `rh` tightly-packed rows of `row` bytes, filled by a
+            // fence-waited copy and invalidated if not coherent; `dst` covers the whole surface and
+            // the rect was bounds-checked against it above.
+            dst[d..d + row]
+                .copy_from_slice(unsafe { std::slice::from_raw_parts((src + r * row) as *const u8, row) });
+        }
         Some(seq)
     }
 
@@ -6561,7 +6581,12 @@ impl HostGpu {
     /// transition; issuing one would be a write to an image another submit may be reading.
     ///
     /// Costs a full-frame device→host copy, so it is only ever reached on a sampled audit.
-    fn audit_capture(&self, ss: &SizedScratch, width: u32, height: u32, bytes: u64) -> Option<usize> {
+    fn image_capture(
+        &self,
+        ss: &SizedScratch,
+        rect: (u32, u32, u32, u32),
+        bytes: u64,
+    ) -> Option<usize> {
         let dev = &self.device;
         let mut kit = self.audit_kit.lock().unwrap_or_else(|e| e.into_inner());
         // Drop a kit that is too small for this surface; the next block rebuilds it at the new size.
@@ -6583,6 +6608,7 @@ impl HostGpu {
                     .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
             )
             .ok()?;
+            let (rx, ry, rw, rh) = rect;
             let region = vk::BufferImageCopy::default()
                 .image_subresource(
                     vk::ImageSubresourceLayers::default()
@@ -6591,7 +6617,8 @@ impl HostGpu {
                         .base_array_layer(0)
                         .layer_count(1),
                 )
-                .image_extent(vk::Extent3D { width, height, depth: 1 });
+                .image_offset(vk::Offset3D { x: rx as i32, y: ry as i32, z: 0 })
+                .image_extent(vk::Extent3D { width: rw, height: rh, depth: 1 });
             dev.cmd_copy_image_to_buffer(
                 k.cmd,
                 ss.image,
@@ -6788,7 +6815,7 @@ impl HostGpu {
             ss.rb_ptr
         } else {
             r.readback_bypassed = true;
-            match self.audit_capture(ss, width, height, bytes as u64) {
+            match self.image_capture(ss, (0, 0, width, height), bytes as u64) {
                 Some(p) => {
                     r.image_read = true;
                     p
@@ -12286,7 +12313,7 @@ mod tests {
         let mut got = vec![0u8; size];
 
         render([0.05, 0.10, 0.20, 1.0], TARGET);
-        let seq1 = gpu.capture_scanout_bgra(TARGET, w, h, &mut got).expect("capture after render 1");
+        let seq1 = gpu.capture_scanout_rect(TARGET, w, h, (0, 0, w, h), &mut got).expect("capture after render 1");
         // SAFETY: `guest` is valid and fully written for `size` bytes.
         let pages = unsafe { std::slice::from_raw_parts(guest as *const u8, size) };
         assert_eq!(
@@ -12297,12 +12324,12 @@ mod tests {
         );
 
         let frame1 = got.clone();
-        let seq2 = gpu.capture_scanout_bgra(TARGET, w, h, &mut got).expect("capture with no render");
+        let seq2 = gpu.capture_scanout_rect(TARGET, w, h, (0, 0, w, h), &mut got).expect("capture with no render");
         assert_eq!(seq1, seq2, "the write sequence MOVED without a render — an idle desktop would be re-encoded forever");
         assert_eq!(got, frame1, "the same surface captured twice gave different pixels");
 
         render([0.90, 0.20, 0.05, 1.0], TARGET);
-        let seq3 = gpu.capture_scanout_bgra(TARGET, w, h, &mut got).expect("capture after render 2");
+        let seq3 = gpu.capture_scanout_rect(TARGET, w, h, (0, 0, w, h), &mut got).expect("capture after render 2");
         assert_ne!(seq2, seq3, "the write sequence did NOT move across a render — the stream would freeze");
         assert_ne!(got, frame1, "a visibly different render produced identical pixels");
         // SAFETY: as above.
@@ -12310,9 +12337,43 @@ mod tests {
         assert_eq!(got.as_slice(), pages, "the second frame diverged from the guest pages");
 
         assert!(
-            gpu.capture_scanout_bgra(TARGET + 0x1000, w, h, &mut got).is_none(),
+            gpu.capture_scanout_rect(TARGET + 0x1000, w, h, (0, 0, w, h), &mut got).is_none(),
             "captured a surface for a target that was never rendered — the present would stream a \
              foreign frame"
+        );
+
+        // A RECT capture must touch ONLY that rect. This is what keeps a small damage present from
+        // paying a full-frame VRAM copy, and getting it wrong is invisible in the pixels of a
+        // full-frame test: the surface would still end up correct, just at the wrong price — and on a
+        // desktop where most damage is a cursor, at a price WORSE than the guest read it replaces.
+        let mut patched = vec![0xcdu8; size];
+        let (rx, ry, rw, rh) = (16u32, 24u32, 32u32, 8u32);
+        gpu.capture_scanout_rect(TARGET, w, h, (rx, ry, rw, rh), &mut patched)
+            .expect("rect capture");
+        for y in 0..h as usize {
+            for x in 0..w as usize {
+                let i = (y * w as usize + x) * 4;
+                let inside = (rx as usize..rx as usize + rw as usize).contains(&x)
+                    && (ry as usize..ry as usize + rh as usize).contains(&y);
+                if inside {
+                    assert_eq!(
+                        &patched[i..i + 4],
+                        &got[i..i + 4],
+                        "pixel ({x},{y}) is inside the rect and was not captured"
+                    );
+                } else {
+                    assert_eq!(
+                        &patched[i..i + 4],
+                        &[0xcd; 4],
+                        "pixel ({x},{y}) is OUTSIDE the rect and was overwritten — the copy is not \
+                         scaling with the damage"
+                    );
+                }
+            }
+        }
+        assert!(
+            gpu.capture_scanout_rect(TARGET, w, h, (w - 4, 0, 8, 8), &mut patched).is_none(),
+            "a rect running off the edge of the surface was accepted"
         );
         unsafe { dealloc(guest, layout) };
     }

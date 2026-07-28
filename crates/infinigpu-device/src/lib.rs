@@ -330,16 +330,17 @@ impl SharedGpu {
     }
 
     /// The present's pixels, straight out of VRAM — see
-    /// [`infinigpu_replay::HostGpu::capture_scanout_bgra`]. `None` ⇒ the caller must read guest RAM.
-    pub fn capture_scanout_bgra(
+    /// [`infinigpu_replay::HostGpu::capture_scanout_rect`]. `None` ⇒ the caller must read guest RAM.
+    pub fn capture_scanout_rect(
         &self,
         target: u64,
         width: u32,
         height: u32,
+        rect: (u32, u32, u32, u32),
         dst: &mut [u8],
     ) -> Option<u64> {
         let g = self.gpu.lock().unwrap_or_else(|e| e.into_inner());
-        g.as_ref()?.capture_scanout_bgra(target, width, height, dst)
+        g.as_ref()?.capture_scanout_rect(target, width, height, rect, dst)
     }
 
     /// Diagnostic — see [`infinigpu_replay::HostGpu::resident_scanout_keys`].
@@ -3550,10 +3551,19 @@ impl InfinigpuBackend {
                 .take()
                 .filter(|b| b.w == w && b.h == h)
                 .unwrap_or_else(|| ScanoutBuffer { w, h, bgra: vec![0u8; w * h * 4] });
-            match self.shared_gpu.capture_scanout_bgra(
+            // The rect the GPU copy will cover: the whole surface when it is new or the guest
+            // reported full damage, otherwise only what changed — the copy has to scale with the
+            // damage or it loses to the incremental guest read it is replacing.
+            let rect = if need_full || !reused {
+                (0, 0, w as u32, h as u32)
+            } else {
+                (dx as u32, dy as u32, dw as u32, dh as u32)
+            };
+            match self.shared_gpu.capture_scanout_rect(
                 sp.scanout_addr,
                 w as u32,
                 h as u32,
+                rect,
                 &mut surface.bgra,
             ) {
                 Some(seq) => {
