@@ -2617,6 +2617,12 @@ impl InfinigpuBackend {
             self.ring_retired[ctx] = sc.seqno;
             return;
         }
+        // Bytes the HOST writes per pixel of the render target. Anything sizing a GUEST-side buffer
+        // for that target — the preload it reads, the buffer the write-back copies into — must use
+        // this and never a hard-coded 4: end_frame_cmd copies the image in its REAL format, so an
+        // fp16 FBO (8 bpp, what vkcube renders into) overflows a w*h*4 import by 2× and faults the
+        // device server inside the vendor driver. Non-zero by the check just above.
+        let target_bpp = cfmt_bpp as usize;
         // Validate guest-controlled geometry BEFORE the GPU sees it (fail-closed; same guard as
         // render_clear_present — bound each dim and reject an overflowing width*height*bpp).
         let bytes = (wl.width as u64)
@@ -2830,7 +2836,7 @@ impl InfinigpuBackend {
             let mut guest_pages: Option<(usize, usize)> = None;
             if seg0_loads && !resident && scanout_addr != 0 {
                 let t_pre = std::time::Instant::now();
-                let n = (w as usize) * (h as usize) * 4;
+                let n = (w as usize) * (h as usize) * target_bpp;
                 // Hand the replayer the guest's OWN PAGES when they resolve to one live mapping: the GPU
                 // then DMAs the frame straight out of guest RAM and neither of the two full-frame passes
                 // below happens at all. `host_ptr` is what bounds-checks the range, so a `Some` here is the
@@ -2874,7 +2880,7 @@ impl InfinigpuBackend {
             // SAFETY: bounds-checked against a single live mapping by `host_ptr`; every import is
             // dropped on any DMA remap, so it cannot dangle across this submit.
             let guest_dst = if seg_last && scanout_addr != 0 {
-                let n = (w as usize) * (h as usize) * 4;
+                let n = (w as usize) * (h as usize) * target_bpp;
                 unsafe { self.import_range(scanout_addr, n) }.map(|(p, _)| (p, n))
             } else {
                 None
@@ -3105,7 +3111,7 @@ impl InfinigpuBackend {
                     let mut guest_pages: Option<(usize, usize)> = None;
                     if is_load && !resident && scanout_addr != 0 {
                         let t_pre = std::time::Instant::now();
-                        let n = (w as usize) * (h as usize) * 4;
+                        let n = (w as usize) * (h as usize) * target_bpp;
                         // Hand the replayer the guest's OWN PAGES when they resolve to one live mapping: the GPU
                         // then DMAs the frame straight out of guest RAM and neither of the two full-frame passes
                         // below happens at all. `host_ptr` is what bounds-checks the range, so a `Some` here is the
@@ -3153,7 +3159,7 @@ impl InfinigpuBackend {
                     // SAFETY: bounds-checked against a single live mapping by `host_ptr`; every import
                     // is dropped on any DMA remap, so it cannot dangle across this submit.
                     let guest_dst = if last_in_pass && scanout_addr != 0 {
-                        let n = (w as usize) * (h as usize) * 4;
+                        let n = (w as usize) * (h as usize) * target_bpp;
                         unsafe { self.import_range(scanout_addr, n) }.map(|(p, _)| (p, n))
                     } else {
                         None

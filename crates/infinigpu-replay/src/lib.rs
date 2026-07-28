@@ -6675,7 +6675,12 @@ impl HostGpu {
 
         let mut cache = self.scratch_cache.lock().unwrap_or_else(|e| e.into_inner());
         if !cache.contains_key(&sk) {
-            self.make_room_for_scratch(&mut cache, width as u64 * height as u64 * 4);
+            // In the ATTACHMENT's format — the eviction budget is a VRAM figure, and an fp16 target
+            // costs twice what the same extent costs in RGBA8. Charged at 4 it under-counts, and the
+            // LRU then keeps roughly twice the budget resident.
+            // (A format with no texel size charges 0 here and then fails to build on the next line.)
+            let cost = width as u64 * height as u64 * format_bpp(color_format) as u64;
+            self.make_room_for_scratch(&mut cache, cost);
             let ss = self.build_sized_scratch(width, height, color_format, samples)?;
             cache.insert(sk, ss);
         }
@@ -6806,7 +6811,10 @@ impl HostGpu {
         // before recording because it decides what `record_forwarded_frame` writes to, and only when
         // this submit actually closes the pass — a mid-pass segment writes nothing back at all.
         let wb = (write_back)
-            .then(|| guest_dst.and_then(|(a, l)| self.import_scanout(a, l)))
+            .then(|| {
+                let need = (width as u64) * (height as u64) * format_bpp(ss.format) as u64;
+                guest_dst.and_then(|(a, l)| self.import_scanout(a, l, ss.format, need))
+            })
             .flatten();
 
         // Single submit thread per device process + fence-wait before return ⇒ no frame N+1 vs. N
@@ -7107,7 +7115,12 @@ impl HostGpu {
         let tick = self.scratch_tick.fetch_add(1, Ordering::Relaxed);
         let mut cache = self.scratch_cache.lock().unwrap_or_else(|e| e.into_inner());
         if !cache.contains_key(&sk) {
-            self.make_room_for_scratch(&mut cache, width as u64 * height as u64 * 4);
+            // In the ATTACHMENT's format — the eviction budget is a VRAM figure, and an fp16 target
+            // costs twice what the same extent costs in RGBA8. Charged at 4 it under-counts, and the
+            // LRU then keeps roughly twice the budget resident.
+            // (A format with no texel size charges 0 here and then fails to build on the next line.)
+            let cost = width as u64 * height as u64 * format_bpp(color_format) as u64;
+            self.make_room_for_scratch(&mut cache, cost);
             let ss = self.build_sized_scratch(width, height, color_format, samples)?;
             cache.insert(sk, ss);
         }
@@ -7191,7 +7204,10 @@ impl HostGpu {
         // batch closes the pass exactly when its last segment does, and there is one write-back to
         // route into the guest's own pages.
         let wb = (write_back)
-            .then(|| guest_dst.and_then(|(a, l)| self.import_scanout(a, l)))
+            .then(|| {
+                let need = (width as u64) * (height as u64) * format_bpp(ss.format) as u64;
+                guest_dst.and_then(|(a, l)| self.import_scanout(a, l, ss.format, need))
+            })
             .flatten();
 
         // One fallible block so a single cleanup arm covers every exit — a `?` here would leak the
@@ -8254,7 +8270,23 @@ impl HostGpu {
     /// read and the write-back: the two halves of a frame's transport address the same page range,
     /// and importing it twice would double the `vkAllocateMemory` count and the cache pressure for no
     /// gain.
-    fn import_scanout(&self, addr: usize, len: usize) -> Option<(vk::Buffer, u64)> {
+    ///
+    /// `fmt` is the RENDER TARGET's format and `need` the bytes the copy will touch starting at
+    /// `addr` — both are what make this safe for a target that is not 4 bytes per pixel. The wire
+    /// carries fp16 and fp32 colour targets (a GLES3 FBO; `vkcube` renders into an fp16 one), and for
+    /// those the caller's `len` and this function's alignment rule both scale with the texel:
+    /// `vkCmdCopyImageToBuffer` requires `bufferOffset` to be a multiple of the texel size, and the
+    /// copy writes `w * h * texel` bytes — so a range sized or aligned for 4 bpp is half or a quarter
+    /// of what the GPU actually DMAs. Short by that much, the write-back runs off the end of the
+    /// guest's mapping and the device server dies inside the vendor driver rather than returning an
+    /// error. Refusing here costs one copy through the staging path; guessing costs the process.
+    fn import_scanout(
+        &self,
+        addr: usize,
+        len: usize,
+        fmt: vk::Format,
+        need: u64,
+    ) -> Option<(vk::Buffer, u64)> {
         if !self.tex_import_enabled || len == 0 {
             return None;
         }
@@ -8262,10 +8294,22 @@ impl HostGpu {
         if self.ext_mem_host.is_none() || align == 0 {
             return None;
         }
+        // Block-compressed formats never rasterize, so a render target always has a plain texel size.
+        let texel = match format_bpp(fmt) {
+            0 => return None,
+            n => n as u64,
+        };
+        if (len as u64) < need {
+            log::error!(
+                "scanout import refused: {len} bytes for a {fmt:?} target that copies {need} — \
+                 falling back to the staged path (the caller sized the guest range for the wrong format)"
+            );
+            return None;
+        }
         let base = addr & !(align as usize - 1);
         let off = (addr - base) as u64;
-        // The frame is RGBA8 and `bufferOffset` must be a multiple of the texel size.
-        if off % 4 != 0 {
+        // `bufferOffset` must be a multiple of the texel size — 4 for RGBA8, 8 for fp16, 16 for fp32.
+        if !off.is_multiple_of(texel) {
             return None;
         }
         let span = (off + len as u64).div_ceil(align) * align;
@@ -9652,7 +9696,12 @@ impl HostGpu {
             // so the fallback is byte-for-byte the historical path and never a dropped frame.
             let seed_src: Option<(vk::Buffer, u64)> = match load {
                 PassLoad::Preload(_) => Some((ss.readback, 0)),
-                PassLoad::GuestPages { addr, len } => match self.import_scanout(addr, len) {
+                PassLoad::GuestPages { addr, len } => match self.import_scanout(
+                    addr,
+                    len,
+                    ss.format,
+                    (width as u64) * (height as u64) * format_bpp(ss.format) as u64,
+                ) {
                     Some(v) => Some(v),
                     None => {
                         // SAFETY: the caller's contract is that [addr, addr+len) is live mapped guest
@@ -10235,11 +10284,22 @@ impl HostGpu {
         format: vk::Format,
         samples: u32,
     ) -> R<SizedScratch> {
-        // The colour attachment is built in the GUEST's own 4-byte channel order (RGBA8 or BGRA8), so
-        // the readback bytes drop into the guest scanout as-is. Rendering a BGRA8 target as RGBA8
+        // The colour attachment is built in the GUEST's own channel order (RGBA8 or BGRA8 at 4 bytes),
+        // so the readback bytes drop into the guest scanout as-is. Rendering a BGRA8 target as RGBA8
         // would swap R and B on every pixel — Ubuntu orange (#e95420) came out blue (#2054e9).
         let dev = &self.device;
-        let size = width as u64 * height as u64 * 4;
+        // **The staging buffer is sized in the ATTACHMENT's format, never in 4 bytes.** `end_frame_cmd`
+        // points `vkCmdCopyImageToBuffer` at `readback` and the copy writes `w * h * texel`, so a
+        // buffer sized 4 bpp under an fp16 attachment (8 bpp — a GLES3 FBO, what `vkcube` renders
+        // into) is overrun 2× by the GPU. That does not come back as a wrong pixel or an error: it is
+        // ERROR_DEVICE_LOST here and a SIGSEGV inside the vendor driver in the device server, taking
+        // every client in the process with it. Block-compressed formats never rasterize, so a colour
+        // attachment always has a plain texel size; a tag that has none is refused rather than guessed.
+        let bpp = match format_bpp(format) {
+            0 => return Err(format!("render target format {format:?} has no texel size").into()),
+            n => n as u64,
+        };
+        let size = width as u64 * height as u64 * bpp;
         let mut sc = RenderScratch::new(dev);
 
         // EXPORTABLE when the driver allows it, because exportability is decided HERE and cannot be
@@ -11834,6 +11894,120 @@ mod tests {
             dealloc(a, layout);
             dealloc(b, layout);
         }
+    }
+
+    /// ZERO-COPY WRITE-BACK ON A NON-4-BYTE TARGET — **the detector for a range sized in the wrong
+    /// format.**
+    ///
+    /// This test exists because of a crash. The device sized the guest range it hands down as
+    /// `w * h * 4` while `end_frame_cmd` copies the image in its REAL format, so an fp16 colour target
+    /// (8 bpp — what `vkcube` renders into) had the GPU DMA twice the imported bytes. The overrun runs
+    /// off the end of the guest's mapping, and it does not surface as a wrong pixel or an error: the
+    /// device server took a SIGSEGV inside the vendor driver and every client in that process lost its
+    /// device. Nothing in the RGBA8 tests could see it — at 4 bpp the wrong formula is the right
+    /// answer, which is exactly why the bug shipped.
+    ///
+    /// Two halves, and the second is the one that would have caught it:
+    ///
+    /// 1. **Correctly sized** ⇒ the in-place write-back runs (no present callback), the guest pages
+    ///    hold the same frame the copied path delivers, and the guard bytes PAST `w * h * 8` are
+    ///    untouched — an overrun is visible as a clobbered guard rather than as a crash.
+    /// 2. **Sized for 4 bpp** — the historical bug, passed in deliberately ⇒ the import is REFUSED,
+    ///    the frame comes back through the callback, and the guest range is left exactly as it was.
+    ///    Falling back costs one copy; not falling back cost the process.
+    #[test]
+    #[ignore = "needs a real GPU"]
+    fn a_guest_dst_sized_for_the_wrong_format_is_refused_not_overrun() {
+        use std::alloc::{alloc, dealloc, Layout};
+        std::env::set_var("INFINIGPU_SCRATCH_CACHE", "1");
+        let gpu = match HostGpu::open() {
+            Ok(g) => g,
+            Err(e) => {
+                eprintln!("skipping: no GPU ({e})");
+                return;
+            }
+        };
+        if !gpu.supports_zerocopy_scanout() {
+            eprintln!("skipping: no VK_EXT_external_memory_host on {}", gpu.device_name());
+            return;
+        }
+        const FP16: u32 = infinigpu_abi::wire::tex_format::R16G16B16A16_SFLOAT;
+        let texel = infinigpu_abi::wire::tex_format::bytes_per_pixel(FP16) as usize;
+        assert_eq!(texel, 8, "this test is about a target that is NOT 4 bytes per pixel");
+
+        let (w, h) = (128u32, 128u32);
+        let frame = (w as usize) * (h as usize) * texel;
+        // A page of slack past the frame, filled with a guard so an overrun is an assertion, not a
+        // SIGSEGV in whatever happens to follow the allocation.
+        const GUARD: u8 = 0xa5;
+        let align = 4096usize;
+        let total = (frame + align).div_ceil(align) * align;
+        let layout = Layout::from_size_align(total, align).expect("layout");
+        // SAFETY: nonzero layout; written before any read and freed with the same layout.
+        let buf = unsafe { alloc(layout) };
+        assert!(!buf.is_null(), "alloc");
+        // SAFETY: `buf` is valid for `total` bytes.
+        let all = unsafe { std::slice::from_raw_parts_mut(buf, total) };
+        all.fill(GUARD);
+
+        let bg = [0.02f32, 0.02, 0.03, 1.0];
+        let render = |target: u64, dst: Option<(usize, usize)>, out: &mut Vec<u8>| -> bool {
+            let mut called = false;
+            gpu.render_forwarded_present_into(
+                w,
+                h,
+                bg,
+                PassLoad::Clear,
+                FP16,
+                1,
+                target,
+                true,
+                dst,
+                &ForwardedDraw::builtin_triangle(),
+                |px| {
+                    called = true;
+                    out.clear();
+                    out.extend_from_slice(px);
+                    true
+                },
+            )
+            .expect("fp16 render");
+            called
+        };
+
+        // Reference: no guest destination at all, so the frame comes back through the callback.
+        let mut reference = Vec::new();
+        assert!(render(0x6_0000_0000, None, &mut reference), "reference must deliver by callback");
+        assert_eq!(reference.len(), frame, "an fp16 frame is w * h * 8 bytes");
+
+        // 1. Correctly sized: written in place, nothing delivered, nothing past the frame touched.
+        let mut sink = Vec::new();
+        let called = render(0x6_0000_0001, Some((buf as usize, frame)), &mut sink);
+        assert!(!called, "the present callback ran — the fp16 write-back was copied, not in place");
+        // SAFETY: `buf` is valid for `total` bytes and fully initialised.
+        let got = unsafe { std::slice::from_raw_parts(buf as *const u8, total) };
+        assert_eq!(&got[..frame], reference.as_slice(), "in-place fp16 frame must match the copied one");
+        assert!(
+            got[frame..].iter().all(|&b| b == GUARD),
+            "the write-back ran PAST w * h * 8 — {} guard bytes were clobbered",
+            got[frame..].iter().filter(|&&b| b != GUARD).count()
+        );
+
+        // 2. Sized for 4 bpp — the bug. The import must be refused and the range left alone.
+        all.fill(GUARD);
+        let mut sink = Vec::new();
+        let called = render(0x6_0000_0002, Some((buf as usize, frame / 2)), &mut sink);
+        assert!(called, "an undersized guest_dst must fall back to the copied present, not be used");
+        assert_eq!(sink, reference, "the fallback must deliver the same frame");
+        // SAFETY: as above.
+        let got = unsafe { std::slice::from_raw_parts(buf as *const u8, total) };
+        assert!(
+            got.iter().all(|&b| b == GUARD),
+            "a refused import still wrote {} bytes into the guest range",
+            got.iter().filter(|&&b| b != GUARD).count()
+        );
+
+        unsafe { dealloc(buf, layout) };
     }
 
     /// ABI 0.25 MULTISAMPLE — **the detector for a decoded-but-never-honoured field.**
