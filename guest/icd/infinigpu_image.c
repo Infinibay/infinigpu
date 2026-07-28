@@ -28,6 +28,28 @@ infinigpu_image_create(VkDevice _device, const VkImageCreateInfo *pCreateInfo,
                        const VkAllocationCallbacks *pAllocator, VkImage *pImage)
 {
    VK_FROM_HANDLE(infinigpu_device, device, _device);
+
+   /* HONOUR OUR OWN ANSWER. GetPhysicalDeviceImageFormatProperties2 already refuses every
+    * `imageType` but 2D, and this driver is 2D throughout: the size below is a single Z slice, the
+    * host renders and samples 2D only, and every sampled view is VK_IMAGE_VIEW_TYPE_2D. Creating a 3D
+    * image anyway returned VK_SUCCESS and a mapping `width*height*bpp` long for a `width*height*depth`
+    * image, so the first upload or CPU copy wrote past the end of it. An app is entitled to skip the
+    * query — GTK4 talks Vulkan straight to this ICD — so the refusal has to live here too, where it is
+    * the answer the query already promised rather than a new restriction. */
+   if (pCreateInfo->imageType != VK_IMAGE_TYPE_2D)
+      return IGPU_REFUSE(device, VK_ERROR_FORMAT_NOT_SUPPORTED,
+                         "imageType %d is not supported (this driver is 2D only)",
+                         (int)pCreateInfo->imageType);
+   /* Level 0 is the only level this driver backs: the size below covers it alone, and every consumer
+    * already drops a write to a higher level (CmdBeginRendering, CmdCopyBufferToImage2). Creating the
+    * chain is allowed — refusing it would fail every ordinary mipmapped texture zink builds — but the
+    * app should know the chain will not be populated, because "no mipmaps" is a picture that is
+    * quietly softer than it asked for rather than a failure. */
+   if (pCreateInfo->mipLevels > 1)
+      IGPU_UNIMPLEMENTED_ONCE("mipmap levels above the base level",
+                              "only level 0 is stored and sampled; minified textures do not filter "
+                              "between levels");
+
    struct infinigpu_image *image =
       vk_image_create(&device->vk, pCreateInfo, pAllocator, sizeof(*image));
    if (!image)
@@ -65,7 +87,12 @@ infinigpu_image_create(VkDevice _device, const VkImageCreateInfo *pCreateInfo,
       image->row_pitch = modx->pPlaneLayouts[0].rowPitch;
 
    image->alignment = INFINIGPU_MEM_ALIGN;
-   image->size = align64((uint64_t)image->row_pitch * block_rows * pCreateInfo->arrayLayers,
+   /* `extent.depth` is 1 for the 2D images this driver accepts (enforced above), so it changes nothing
+    * today — it is in the formula so the allocation stays correct BY CONSTRUCTION rather than by the
+    * refusal remembering to be there. Sizing an image without the dimension it has is how the 3D case
+    * came to hand out a mapping one Z slice long in the first place. */
+   image->size = align64((uint64_t)image->row_pitch * block_rows * pCreateInfo->extent.depth *
+                            pCreateInfo->arrayLayers,
                          INFINIGPU_MEM_ALIGN);
 
    IGPU_TRACE("CreateImage: format=%d %ux%u usage=0x%x tiling=%d -> size=%llu",

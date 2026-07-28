@@ -21,12 +21,12 @@ code, stale docs, naming.
 independent passes that converged). They are kept separate and closed together, because each states a
 consequence the others do not.
 
-**Progress: 14/104 closed.**
+**Progress: 17/104 closed.**
 
 
 | Component | Total | Closed | Open | 🔴 open |
 |---|---:|---:|---:|---:|
-| Guest ICD (the Vulkan driver inside the VM) | 28 | 9 | 19 | 8 |
+| Guest ICD (the Vulkan driver inside the VM) | 28 | 12 | 16 | 5 |
 | Guest KMD (the DRM kernel module) | 13 | 0 | 13 | 8 |
 | Wire ABI and ring | 6 | 2 | 4 | 3 |
 | Host device server (vfio-user PCI model) | 17 | 2 | 15 | 2 |
@@ -201,13 +201,15 @@ infinigpu_UpdateDescriptorSets applies exactly one descriptor per VkWriteDescrip
 
 **Closed — descriptor wave — same**
 
-### [ ] A081 — `guest/icd/infinigpu_image.c:68` — 🔴 risk · effort small
+### [x] A081 — `guest/icd/infinigpu_image.c:68` — 🔴 risk · effort small
 
 infinigpu_image_create sizes every image as `row_pitch * block_rows * arrayLayers` — extent.depth is not in the formula — and vkCreateImage never inspects pCreateInfo->imageType, so a VK_IMAGE_TYPE_3D image is backed by a BO holding a single Z slice.
 
 **Why it is not final.** The nearby comment at :36-48 walks through the block-size arithmetic in detail and never mentions depth; the mip-level omission is caught and mitigated everywhere downstream (CmdBeginRendering:264, CmdCopyBufferToImage2:1273 both drop level > 0) but there is no equivalent guard for depth. The only place 3D is rejected is GetPhysicalDeviceImageFormatProperties2:1423, which is a *query* — an app that creates the image without querying (GTK4 talks Vulkan directly to this ICD, per the extension-table note at infinigpu_physical_device.c:264) gets VK_SUCCESS and a mapping w*h*bpp bytes long for a w*h*d image. Every subsequent upload or CPU copy then writes past the mmap.
 
 **Final code would be.** Reject non-2D images at creation: `if (pCreateInfo->imageType != VK_IMAGE_TYPE_2D) return IGPU_REFUSE(device, VK_ERROR_FORMAT_NOT_SUPPORTED, "...")`, matching what GetPhysicalDeviceImageFormatProperties2 already promises, and multiply by extent.depth in the size formula so the invariant holds even if 3D is later accepted. Same treatment for mipLevels > 1: either size the full chain or refuse, rather than relying on every consumer remembering to drop level > 0.
+
+**Closed — vkCreateImage now honours the answer GetPhysicalDeviceImageFormatProperties2 already gives — non-2D imageTypes are refused instead of returning SUCCESS with a one-Z-slice mapping — and extent.depth is in the size formula so the allocation is correct by construction rather than by the refusal remembering to be there; mipLevels > 1 is reported (level 0 is the only level backed)**
 
 ### [ ] A082 — `guest/icd/infinigpu_physical_device.c:206` — 🟡 provisional · effort medium
 
@@ -257,13 +259,15 @@ Every VkCommandBuffer carries fixed-size arrays inline: draws[4096], passes[512]
 
 **Final code would be.** The poll result is checked: `r > 0 && (revents & POLLIN)` signals; a timeout or error signals only after logging (rate-limited) and returns VK_ERROR_UNKNOWN where the vk_sync contract permits it, so a stuck producer is reported rather than papered over.
 
-### [ ] A088 — `guest/icd/infinigpu_sync.c:324` — 🔴 risk · effort small
+### [x] A088 — `guest/icd/infinigpu_sync.c:324` — 🔴 risk · effort small
 
 infinigpu_run_upload (and its mirror infinigpu_run_copy at :275) memcpy `block_rows` rows of `row_bytes` between a buffer map and an image map using only the app-supplied imageExtent/imageOffset/bufferOffset/bufferRowLength — with no check against buf->total_size, img->size, or mem->map_size.
 
 **Why it is not final.** The guard list at :329 checks only that the pointers are non-NULL. `map_size` is recorded in infinigpu_device_memory but `grep -n map_size guest/icd/*.c` shows it is used nowhere outside infinigpu_memory.c — it is never a bound. The sibling entrypoint infinigpu_CmdCopyBuffer2 (infinigpu_cmd_buffer.c:1311) *does* check ("Skip an out-of-bounds region rather than corrupt host memory"), and CmdUpdateBuffer/CmdFillBuffer check too, so the omission is a gap, not a policy. The comment at :337-340 even names the consequence — "a ~16x over-read past the end of the guest's mapping, which faults the client or silently copies unrelated guest memory into the texture" — and fixes only the block-size instance of it.
 
 **Final code would be.** Compute the exact source and destination spans once (`buffer_offset + (block_rows-1)*row_stride + row_bytes` and `mem_offset + (image_offset.y/bh)*row_pitch + (block_rows-1)*row_pitch + row_bytes`) and skip the region — with an IGPU_TRACE — unless both fit inside buf->total_size / img->mem->map_size respectively, exactly as CmdCopyBuffer2 does. Same clamp in infinigpu_run_copy and infinigpu_run_image_copy.
+
+**Closed — run_copy/run_upload/run_image_copy bound BOTH ends of every strided walk against the recorded map_size with a saturating end-offset helper, and skip the region with a trace instead of reading or writing unrelated guest memory — the same rule CmdCopyBuffer2 already applied; the run_copy trace digest is bounded to the walk too**
 
 ### [ ] A089 — `guest/icd/infinigpu_sync.c:536` — 🔵 polish · effort large
 
@@ -273,7 +277,7 @@ Every forwarded submit against a sub-allocated image pays a full DRM dumb-BO all
 
 **Final code would be.** Add the `bo_offset` field to the SUBMIT_FORWARDED uAPI, have the KMD patch `scanout_addr = dma_addr + bo_offset`, and delete the whole scratch branch (lines 571-630) so both cases take the direct, zero-copy ioctl. Until then, at minimum cache one scratch BO per (device, w, h, format) instead of allocating and closing a GEM object on every segment — at ~8.7 segments per compositor pass that is ~8.7 alloc/mmap/munmap/close round trips plus two full-frame memcpys per frame.
 
-### [ ] A090 — `guest/icd/infinigpu_sync.c:578` — 🔴 risk · effort medium
+### [x] A090 — `guest/icd/infinigpu_sync.c:578` — 🔴 risk · effort medium
 
 The sub-allocated-image path of `infinigpu_forward_to_image` allocates its scratch render BO as `width * height * 4` and blits back `width * 4` bytes per row (lines 578, 616-620), regardless of the render target's actual format — while the very same function's other branch, the batch encoder (`infinigpu_render_target_format`, line 1088) and the KMD (`igpu_fwd_target_bpp`, guest/linux/infinigpu.c:633) are all fully format-aware since ABI 0.16.
 
@@ -283,6 +287,8 @@ The sub-allocated-image path of `infinigpu_forward_to_image` allocates its scrat
 
 
 ## Guest KMD (the DRM kernel module)
+
+**Closed — the sub-allocated scratch path derives bytes-per-pixel from the target format instead of assuming 4 — matching the KMD, the batch encoder and infinigpu_render_target_format — and the row_pitch guard now covers the WRITE-BACK loop as well as the seed; a non-renderable or block-compressed target is refused rather than given a plausible byte count**
 
 ### [ ] A091 — `guest/linux/infinigpu.c:208` — 🟡 provisional · effort small
 

@@ -269,6 +269,35 @@ const struct vk_sync_type infinigpu_sync_type = {
 
 static void infinigpu_region_digest(const uint8_t *base, size_t bytes, char *out, size_t outlen);
 
+/* The last byte a strided row walk touches, as an EXCLUSIVE end offset from the start of the mapping:
+ * `base` + (rows-1) full strides + one row's bytes. Saturating, so no product can wrap a bound into
+ * looking satisfiable. `rows == 0` is a no-op walk and ends where it began. */
+static uint64_t
+infinigpu_row_walk_end(uint64_t base, uint64_t rows, uint64_t stride, uint64_t row_bytes)
+{
+   if (rows == 0)
+      return base;
+   const uint64_t span = (stride && (rows - 1) > (UINT64_MAX - row_bytes) / stride)
+                            ? UINT64_MAX
+                            : (rows - 1) * stride + row_bytes;
+   return (base > UINT64_MAX - span) ? UINT64_MAX : base + span;
+}
+
+/* Does a walk ending at `end` fit inside a mapping of `map_size` bytes?
+ *
+ * These three transfer helpers run on app-supplied `imageExtent`/`imageOffset`/`bufferOffset`/
+ * `bufferRowLength` and used to check only that the pointers were non-null — no bound against the
+ * mapping at either end, even though `map_size` is recorded for exactly this and the sibling
+ * entrypoints (CmdCopyBuffer2, CmdUpdateBuffer, CmdFillBuffer) all check. A single out-of-range
+ * region therefore read or wrote unrelated guest memory: past the end it faults the client, and
+ * inside another sub-allocation of the same VkDeviceMemory it silently corrupts a neighbour. Skipping
+ * the region loses one copy; not skipping it loses the process, or worse, loses nothing visibly. */
+static bool
+infinigpu_walk_fits(uint64_t end, uint64_t map_size)
+{
+   return end <= map_size;
+}
+
 /* Execute one deferred image->buffer copy now that the host has DMA-written the
  * image's dumb buffer. Both memories are host-mapped, so this is a CPU blit. */
 static void
@@ -294,10 +323,23 @@ infinigpu_run_copy(const struct infinigpu_pending_copy *pc)
    const uint32_t dst_row_texels = pc->buffer_row_length ? pc->buffer_row_length : w;
    const uint32_t dst_row_bytes = DIV_ROUND_UP(dst_row_texels, bw) * bpb;
 
-   const char *src = (const char *)img->mem->map + img->mem_offset +
-                     (uint64_t)(pc->image_offset.y / bh) * img->row_pitch +
-                     (uint64_t)(pc->image_offset.x / bw) * bpb;
-   char *dst = (char *)buf->mem->map + buf->offset + pc->buffer_offset;
+   const uint64_t src_base = img->mem_offset +
+                             (uint64_t)(pc->image_offset.y / bh) * img->row_pitch +
+                             (uint64_t)(pc->image_offset.x / bw) * bpb;
+   const uint64_t dst_base = buf->offset + pc->buffer_offset;
+   if (!infinigpu_walk_fits(
+          infinigpu_row_walk_end(src_base, block_rows, img->row_pitch, row_bytes),
+          img->mem->map_size) ||
+       !infinigpu_walk_fits(
+          infinigpu_row_walk_end(dst_base, block_rows, dst_row_bytes, row_bytes),
+          buf->mem->map_size)) {
+      IGPU_TRACE("run_copy: region %ux%u at (%d,%d) does not fit its mapping — skipped",
+                 w, pc->image_extent.height, pc->image_offset.x, pc->image_offset.y);
+      return;
+   }
+
+   const char *src = (const char *)img->mem->map + src_base;
+   char *dst = (char *)buf->mem->map + dst_base;
 
    for (uint32_t y = 0; y < block_rows; y++)
       memcpy(dst + (uint64_t)y * dst_row_bytes, src + (uint64_t)y * img->row_pitch,
@@ -309,8 +351,13 @@ infinigpu_run_copy(const struct infinigpu_pending_copy *pc)
     * copy ran too early / at the wrong stride". */
    if (igpu_trace_enabled()) {
       char dig[96];
-      infinigpu_region_digest((const uint8_t *)src, (size_t)block_rows * img->row_pitch, dig,
-                              sizeof dig);
+      /* Digest exactly the bytes the walk above covers. `block_rows * row_pitch` would include the
+       * padding past the LAST row, which is one row's stride beyond what was bounds-checked — a
+       * debug aid must not be the thing that reads out of range. */
+      infinigpu_region_digest((const uint8_t *)src,
+                              (size_t)(infinigpu_row_walk_end(0, block_rows, img->row_pitch,
+                                                              row_bytes)),
+                              dig, sizeof dig);
       IGPU_TRACE("run_copy: img gem=%u %ux%u src_pitch=%u -> buf gem=%u off=%llu dst_pitch=%u %s",
                  img->mem->gem_handle, w, pc->image_extent.height, img->row_pitch,
                  buf->mem->gem_handle, (unsigned long long)(buf->offset + pc->buffer_offset),
@@ -349,10 +396,23 @@ infinigpu_run_upload(const struct infinigpu_pending_upload *pu)
    const uint32_t src_row_texels = pu->buffer_row_length ? pu->buffer_row_length : w;
    const uint32_t src_row_bytes = DIV_ROUND_UP(src_row_texels, bw) * bpb;
 
-   const char *src = (const char *)buf->mem->map + buf->offset + pu->buffer_offset;
-   char *dst = (char *)img->mem->map + img->mem_offset +
-               (uint64_t)(pu->image_offset.y / bh) * img->row_pitch +
-               (uint64_t)(pu->image_offset.x / bw) * bpb;
+   const uint64_t src_base = buf->offset + pu->buffer_offset;
+   const uint64_t dst_base = img->mem_offset +
+                             (uint64_t)(pu->image_offset.y / bh) * img->row_pitch +
+                             (uint64_t)(pu->image_offset.x / bw) * bpb;
+   if (!infinigpu_walk_fits(
+          infinigpu_row_walk_end(src_base, block_rows, src_row_bytes, row_bytes),
+          buf->mem->map_size) ||
+       !infinigpu_walk_fits(
+          infinigpu_row_walk_end(dst_base, block_rows, img->row_pitch, row_bytes),
+          img->mem->map_size)) {
+      IGPU_TRACE("run_upload: region %ux%u at (%d,%d) does not fit its mapping — skipped",
+                 w, pu->image_extent.height, pu->image_offset.x, pu->image_offset.y);
+      return;
+   }
+
+   const char *src = (const char *)buf->mem->map + src_base;
+   char *dst = (char *)img->mem->map + dst_base;
 
    for (uint32_t y = 0; y < block_rows; y++)
       memcpy(dst + (uint64_t)y * img->row_pitch, src + (uint64_t)y * src_row_bytes,
@@ -392,10 +452,22 @@ infinigpu_run_image_copy(const struct infinigpu_pending_image_copy *pc)
    const uint32_t sh = pc->src_extent.height;
    if (w == 0u || rows == 0u || sw == 0u || sh == 0u)
       return;
-   const char *s = (const char *)src->mem->map + src->mem_offset +
-                   (uint64_t)pc->src_offset.y * src->row_pitch + (uint64_t)pc->src_offset.x * sbpp;
-   char *d = (char *)dst->mem->map + dst->mem_offset +
-             (uint64_t)pc->dst_offset.y * dst->row_pitch + (uint64_t)pc->dst_offset.x * dbpp;
+   const uint64_t s_base = src->mem_offset + (uint64_t)pc->src_offset.y * src->row_pitch +
+                           (uint64_t)pc->src_offset.x * sbpp;
+   const uint64_t d_base = dst->mem_offset + (uint64_t)pc->dst_offset.y * dst->row_pitch +
+                           (uint64_t)pc->dst_offset.x * dbpp;
+   /* Bound BOTH rectangles. The scaling branch below reads row `sh-1` and column `sw-1` of the source
+    * at most, and writes `rows` x `w` of the destination, so those are the walks to check — the
+    * 1:1 branch is the same check with sw/sh equal to w/rows. */
+   if (!infinigpu_walk_fits(infinigpu_row_walk_end(s_base, sh, src->row_pitch, (uint64_t)sw * sbpp),
+                            src->mem->map_size) ||
+       !infinigpu_walk_fits(infinigpu_row_walk_end(d_base, rows, dst->row_pitch, (uint64_t)w * dbpp),
+                            dst->mem->map_size)) {
+      IGPU_TRACE("run_image_copy: %ux%u -> %ux%u does not fit its mapping — skipped", sw, sh, w, rows);
+      return;
+   }
+   const char *s = (const char *)src->mem->map + s_base;
+   char *d = (char *)dst->mem->map + d_base;
 
    if (sw == w && sh == rows) {
       for (uint32_t y = 0; y < rows; y++)
@@ -559,10 +631,9 @@ infinigpu_forward_to_image(struct infinigpu_device *dev, struct infinigpu_image 
           * DEVICE_LOST, so ONE refused submit blacks out every later frame in the process. */
          const uint32_t bpp_ = vk_format_get_blocksize(img->vk.format);
          IGPU_TRACE("SUBMIT_FORWARDED failed: errno=%d payload=%uB %ux%u gem=%u fmt=%d bpp=%u "
-                    "(target needs %llu B; KMD checks for %llu B)",
+                    "(target needs %llu B)",
                     ret, n, width, height, img->mem->gem_handle, (int)img->vk.format, bpp_,
-                    (unsigned long long)((uint64_t)width * height * bpp_),
-                    (unsigned long long)((uint64_t)width * height * 4u));
+                    (unsigned long long)((uint64_t)width * height * bpp_));
          return IGPU_REFUSE(dev, VK_ERROR_DEVICE_LOST, "SUBMIT_FORWARDED failed (%d)", ret);
       }
       return VK_SUCCESS;
@@ -575,7 +646,27 @@ infinigpu_forward_to_image(struct infinigpu_device *dev, struct infinigpu_image 
    IGPU_PERF_T0(t_scratch);
    uint64_t igpu_perf_scratch_ns = 0;
 
-   const uint64_t fb_bytes = (uint64_t)width * height * 4u;
+   /* SIZE THE SCRATCH BY THE TARGET'S FORMAT, not by an assumed 4 bytes/pixel. Everything else on this
+    * path has been format-aware since ABI 0.16 — the batch encoder, `infinigpu_render_target_format`,
+    * and the KMD's `igpu_fwd_target_bpp`, whose comment records that assuming 4 "was wrong in both
+    * directions". This scratch was the last place still assuming it, and it was wrong in both
+    * directions here too: an fp16 FBO (8 bpp) got a half-sized scratch that the KMD then refused,
+    * turning into a DEVICE_LOST that blacks out every later frame in the process; an R8 glyph atlas
+    * (1 bpp — the exact WebRender case the KMD fix was written for) passed the KMD check and then had
+    * `width*4` bytes memcpy'd into rows spaced `row_pitch ≈ width` apart on the way back, running past
+    * the image into the neighbouring sub-allocations of the shared VkDeviceMemory.
+    *
+    * A zero blocksize (or a compressed format, whose blocksize counts a BLOCK rather than a pixel)
+    * cannot be rasterized into and is refused rather than given a plausible byte count — the same
+    * fail-closed rule `igpu_fwd_target_bpp` applies to the BC tags. */
+   const uint32_t tgt_bpp = vk_format_get_blocksize(img->vk.format);
+   if (tgt_bpp == 0 || vk_format_get_blockwidth(img->vk.format) != 1 ||
+       vk_format_get_blockheight(img->vk.format) != 1)
+      return IGPU_REFUSE(dev, VK_ERROR_FORMAT_NOT_SUPPORTED,
+                         "cannot render into format %d (not an uncompressed colour target)",
+                         (int)img->vk.format);
+   const size_t rb = (size_t)width * tgt_bpp;          /* packed bytes per row, both directions */
+   const uint64_t fb_bytes = (uint64_t)height * rb;
    uint32_t sh = 0;
    uint64_t ssz = 0;
    if (infinigpu_dumb_alloc(drm_fd, fb_bytes, &sh, &ssz) != 0)
@@ -594,12 +685,11 @@ infinigpu_forward_to_image(struct infinigpu_device *dev, struct infinigpu_image 
       memcpy(&op_word, payload, sizeof op_word);
    const bool loads = (op_word & ~(uint32_t)INFINIGPU_PASS_FLAG_MASK) ==
                       INFINIGPU_VK_OP_FORWARDED_CMDLIST_LOAD;
-   /* The scratch is 4 bytes/pixel by construction (`fb_bytes` above), so only seed from an image whose
-    * rows are at least that wide — otherwise the per-row copy would read past the image's backing. */
-   if (loads && smap && img->mem->map && (uint64_t)img->row_pitch >= (uint64_t)width * 4u) {
+   /* The scratch is `rb` bytes per row by construction, so only seed from an image whose rows are at
+    * least that wide — otherwise the per-row copy would read past the image's backing. */
+   if (loads && smap && img->mem->map && (uint64_t)img->row_pitch >= (uint64_t)rb) {
       const char *src = (const char *)img->mem->map + img->mem_offset;
       char *dst = (char *)smap;
-      const size_t rb = (size_t)width * 4u;
       for (uint32_t y = 0; y < height; y++)
          memcpy(dst + (uint64_t)y * rb, src + (uint64_t)y * img->row_pitch, rb);
    }
@@ -612,10 +702,13 @@ infinigpu_forward_to_image(struct infinigpu_device *dev, struct infinigpu_image 
    const int ret = infinigpu_submit_forwarded(drm_fd, sh, width, height, payload, n);
    IGPU_PERF_ADD(IGPU_PERF_IOCTL, t_ioctl2);
    IGPU_PERF_T0(t_scratch2);
-   if (ret == 0 && smap) {
-      const char *src = (const char *)smap;                 /* tightly packed: width*4 per row */
+   /* Same `row_pitch >= rb` guard as the seed loop above. It was missing here, and this is the
+    * direction that WRITES: a target whose rows are narrower than the packed scratch had the extra
+    * bytes spilled into whatever followed each row — the neighbouring sub-allocations of the shared
+    * VkDeviceMemory this very branch exists to serve. */
+   if (ret == 0 && smap && img->mem->map && (uint64_t)img->row_pitch >= (uint64_t)rb) {
+      const char *src = (const char *)smap;                 /* tightly packed: `rb` per row */
       char *dst = (char *)img->mem->map + img->mem_offset;  /* image: row_pitch per row */
-      const size_t rb = (size_t)width * 4u;
       for (uint32_t y = 0; y < height; y++)
          memcpy(dst + (uint64_t)y * img->row_pitch, src + (uint64_t)y * rb, rb);
    }
