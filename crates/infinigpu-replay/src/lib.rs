@@ -2143,6 +2143,10 @@ pub struct VerifyReport {
 #[derive(Debug)]
 pub struct ExportedSurface {
     pub fd: i32,
+    /// WHAT the fd is — `DMA_BUF_EXT` or `OPAQUE_FD`. The consumer differs by vendor and cannot
+    /// infer this: a dma-buf goes to VA-API (AMD/Intel), an opaque fd to CUDA/NVENC (NVIDIA), and
+    /// handing one to the other's importer fails in ways that look like a corrupt frame.
+    pub handle_type: vk::ExternalMemoryHandleTypeFlags,
     /// The whole allocation, which is what an importer must map — NOT `width*height*4`. A tiled
     /// image's allocation is larger than its pixels, and importing the pixel count would fail or,
     /// worse, succeed against a truncated view.
@@ -2272,6 +2276,11 @@ struct SizedScratch {
     /// Whether `rb_mem` is HOST_COHERENT; if not it is HOST_CACHED and must be invalidated before
     /// each CPU read so the GPU's writes are visible.
     rb_coherent: bool,
+    /// The external handle type this surface's memory was allocated for, or `empty()` when it was not
+    /// allocated exportable. Recorded rather than re-derived because the choice is the driver's and
+    /// was made at build time: exporting with a handle type the allocation did not ask for is invalid
+    /// usage, and on a host that may be NVIDIA (opaque_fd) or Mesa (dma_buf) the answer differs.
+    export_handle: vk::ExternalMemoryHandleTypeFlags,
     /// Whether `readback` actually mirrors the last frame written to `image`. False once a frame has
     /// been delivered straight into the guest's imported pages, which skips the readback entirely —
     /// the buffer then holds an OLDER frame, and anything that reads it (only
@@ -3678,13 +3687,17 @@ impl HostGpu {
         if !ss.color_valid {
             return None;
         }
+        if ss.export_handle.is_empty() {
+            return None;
+        }
         let info = vk::MemoryGetFdInfoKHR::default()
             .memory(ss.img_mem)
-            .handle_type(vk::ExternalMemoryHandleTypeFlags::OPAQUE_FD);
+            .handle_type(ss.export_handle);
         // SAFETY: `img_mem` is live for as long as the cache entry, and the guard is still held.
         let fd = unsafe { ext.get_memory_fd(&info) }.ok()?;
         Some(ExportedSurface {
             fd,
+            handle_type: ss.export_handle,
             size: unsafe { self.device.get_image_memory_requirements(ss.image) }.size,
             width,
             height,
@@ -10164,14 +10177,20 @@ impl HostGpu {
         // cost the resident-encode path exists to remove — so the decision is taken for every colour
         // surface, once, at build time, rather than discovered to be impossible later.
         //
-        // `exportable_scanout_handles` was measured on this A5000 to return `opaque_fd` and NOT
-        // `dma_buf` for exactly these creation parameters, so opaque fd is what is asked for.
-        let exportable = self.ext_mem_fd.is_some()
-            && self
-                .exportable_scanout_handles(format)
-                .contains(&vk::ExternalMemoryHandleTypeFlags::OPAQUE_FD);
-        let mut ext_img = vk::ExternalMemoryImageCreateInfo::default()
-            .handle_types(vk::ExternalMemoryHandleTypeFlags::OPAQUE_FD);
+        // WHICH handle type is asked for is the driver's answer, not a constant. This host runs on
+        // NVIDIA today and will have to run on AMD and Intel, and the two do not agree: NVIDIA's
+        // proprietary driver exports `opaque_fd` and refuses `dma_buf` for an OPTIMAL-tiled colour
+        // attachment, while Mesa exports `dma_buf` — which is also the handle VA-API consumes, so it
+        // is the one to prefer where it exists. Hardcoding either would work on one vendor's machine
+        // and silently disable the whole path on the other's.
+        let handle = self
+            .ext_mem_fd
+            .is_some()
+            .then(|| self.exportable_scanout_handles(format).first().copied())
+            .flatten();
+        let exportable = handle.is_some();
+        let handle = handle.unwrap_or(vk::ExternalMemoryHandleTypeFlags::OPAQUE_FD);
+        let mut ext_img = vk::ExternalMemoryImageCreateInfo::default().handle_types(handle);
         let mut img_info = vk::ImageCreateInfo::default()
             .image_type(vk::ImageType::TYPE_2D)
             .format(format)
@@ -10195,15 +10214,20 @@ impl HostGpu {
         let image = unsafe { dev.create_image(&img_info, None)? };
         sc.image = image;
         let img_req = unsafe { dev.get_image_memory_requirements(image) };
-        let mut export_info = vk::ExportMemoryAllocateInfo::default()
-            .handle_types(vk::ExternalMemoryHandleTypeFlags::OPAQUE_FD);
+        let mut export_info = vk::ExportMemoryAllocateInfo::default().handle_types(handle);
+        // DEDICATED: this allocation backs exactly one image and nothing else. Required by the
+        // importer, not by us — CUDA will only map external memory as an image (a mipmapped array,
+        // which is what an encoder reads) when the allocation is dedicated to that image, because
+        // otherwise it has no way to know which part of a suballocated block the image occupies.
+        // Costs nothing here: the allocation was already one-image-sized.
+        let mut dedicated = vk::MemoryDedicatedAllocateInfo::default().image(image);
         let mut alloc_info = vk::MemoryAllocateInfo::default()
             .allocation_size(img_req.size)
             .memory_type_index(
                 self.find_mem(img_req.memory_type_bits, vk::MemoryPropertyFlags::DEVICE_LOCAL)?,
             );
         if exportable {
-            alloc_info = alloc_info.push_next(&mut export_info);
+            alloc_info = alloc_info.push_next(&mut export_info).push_next(&mut dedicated);
         }
         let img_mem = unsafe {
             dev.allocate_memory(
@@ -10341,6 +10365,7 @@ impl HostGpu {
             rb_mem,
             rb_ptr,
             rb_coherent,
+            export_handle: if exportable { handle } else { vk::ExternalMemoryHandleTypeFlags::empty() },
             // Nothing has been read back into it yet, and nothing has bypassed it either.
             rb_fresh: false,
             pool,
@@ -11379,6 +11404,231 @@ mod tests {
             gpu.export_scanout_fd(0xDEAD_0000, w, h).is_none(),
             "exporting an unknown target must fail rather than hand back some other frame"
         );
+    }
+
+    /// **The other end of the interop: CUDA must actually accept the fd we export.**
+    ///
+    /// Everything else so far is one side of a handshake. `vkGetMemoryFdKHR` succeeding proves the
+    /// Vulkan driver will hand out a descriptor; it proves nothing about whether the CUDA driver —
+    /// the one an NVENC encoder runs on — will take it. Those are different drivers with different
+    /// opinions about tiling, dedicated allocations and size, and the failure is not hypothetical:
+    /// `cuImportExternalMemory` rejects a size that is not the whole allocation, and
+    /// `cuExternalMemoryGetMappedMipmappedArray` rejects a tiled image whose layout it cannot
+    /// describe. Either would sink the resident-encode design after it was built, so it is settled
+    /// here, before anything is built on it.
+    ///
+    /// libcuda is opened with `dlopen` rather than linked, so this crate keeps building and running
+    /// on a machine with no NVIDIA driver — where the test reports "no libcuda" and passes, which is
+    /// the honest outcome rather than a failure of the code under test.
+    #[test]
+    #[ignore = "needs a Vulkan GPU"]
+    fn cuda_imports_the_exported_surface() {
+        use std::ffi::{c_int, c_uint, c_void, CString};
+        use std::os::fd::{FromRawFd, OwnedFd};
+
+        // The five CUDA driver-API entry points this needs, and the two structs. Transcribed from
+        // cuda.h; the layouts are ABI and must match exactly.
+        const CU_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD: c_uint = 1;
+        /// `CUDA_EXTERNAL_MEMORY_HANDLE_DESC_v1`. The union after `type` holds `{void*, const void*}`
+        /// for the Win32 case, so it is 16 bytes at offset 8 and `size` lands at 24 — getting that
+        /// padding wrong is indistinguishable from the driver rejecting the memory, since both come
+        /// back as `CUDA_ERROR_INVALID_VALUE`. The static assertion below is what tells them apart.
+        #[repr(C)]
+        struct CudaExtMemHandleDesc {
+            type_: c_uint,
+            _pad0: c_uint,
+            fd: c_int,
+            _pad_union: [u8; 12],
+            size: u64,
+            flags: c_uint,
+            reserved: [c_uint; 16],
+        }
+        const _: () = assert!(std::mem::offset_of!(CudaExtMemHandleDesc, size) == 24);
+        const _: () = assert!(std::mem::offset_of!(CudaExtMemHandleDesc, flags) == 32);
+
+        /// `CUDA_EXTERNAL_MEMORY_MIPMAPPED_ARRAY_DESC_v1` with `CUDA_ARRAY3D_DESCRIPTOR_v2` inline.
+        /// Mapping the memory AS AN IMAGE is the step that matters: importing the allocation only
+        /// says CUDA will take the descriptor, while this says it can describe the tiled layout the
+        /// A5000 rendered into — which is what an encoder has to read.
+        #[repr(C)]
+        struct CudaExtMemMipmappedArrayDesc {
+            offset: u64,
+            width: usize,
+            height: usize,
+            depth: usize,
+            format: c_uint,
+            num_channels: c_uint,
+            flags: c_uint,
+            /// `CUDA_ARRAY3D_DESCRIPTOR` contains three `size_t` and so has 8-byte alignment: its
+            /// three trailing `unsigned int` are padded out to 40 bytes, putting `numLevels` at 48
+            /// rather than 44. Rust's `repr(C)` does NOT insert this, because here the same fields
+            /// are flattened into one struct and only the outer alignment applies — so it has to be
+            /// written explicitly. Getting it wrong is not a silent mismatch: the driver writes its
+            /// `reserved` array 4 bytes short of where this struct ends and corrupts the heap.
+            _pad_array_desc: c_uint,
+            num_levels: c_uint,
+            reserved: [c_uint; 16],
+        }
+        const _: () = assert!(std::mem::offset_of!(CudaExtMemMipmappedArrayDesc, num_levels) == 48);
+        const _: () = assert!(std::mem::size_of::<CudaExtMemMipmappedArrayDesc>() == 120);
+        const CU_AD_FORMAT_UNSIGNED_INT8: c_uint = 0x01;
+        /// `CUDA_ARRAY3D_COLOR_ATTACHMENT` — required for an array backed by memory a graphics API
+        /// rendered into as a colour attachment, which is exactly what this surface is.
+        const CUDA_ARRAY3D_COLOR_ATTACHMENT: c_uint = 0x20;
+
+        let lib = unsafe {
+            let name = CString::new("libcuda.so.1").unwrap();
+            libc::dlopen(name.as_ptr(), libc::RTLD_NOW)
+        };
+        if lib.is_null() {
+            eprintln!("skipping: no libcuda.so.1 — cannot verify the import side here");
+            return;
+        }
+        let sym = |n: &str| -> *mut c_void {
+            let c = CString::new(n).unwrap();
+            unsafe { libc::dlsym(lib, c.as_ptr()) }
+        };
+        let (p_init, p_dev_get, p_ctx, p_import, p_destroy, p_ctx_destroy) = (
+            sym("cuInit"),
+            sym("cuDeviceGet"),
+            sym("cuCtxCreate_v2"),
+            sym("cuImportExternalMemory"),
+            sym("cuDestroyExternalMemory"),
+            sym("cuCtxDestroy_v2"),
+        );
+        if [p_init, p_dev_get, p_ctx, p_import, p_destroy, p_ctx_destroy].iter().any(|p| p.is_null())
+        {
+            eprintln!("skipping: libcuda is missing one of the driver-API entry points");
+            return;
+        }
+        // SAFETY: signatures transcribed from cuda.h; every pointer below outlives its call.
+        let cu_init: extern "C" fn(c_uint) -> c_int = unsafe { std::mem::transmute(p_init) };
+        let cu_device_get: extern "C" fn(*mut c_int, c_int) -> c_int =
+            unsafe { std::mem::transmute(p_dev_get) };
+        let cu_ctx_create: extern "C" fn(*mut *mut c_void, c_uint, c_int) -> c_int =
+            unsafe { std::mem::transmute(p_ctx) };
+        let cu_import: extern "C" fn(*mut *mut c_void, *const CudaExtMemHandleDesc) -> c_int =
+            unsafe { std::mem::transmute(p_import) };
+        let cu_destroy: extern "C" fn(*mut c_void) -> c_int = unsafe { std::mem::transmute(p_destroy) };
+        let cu_ctx_destroy: extern "C" fn(*mut c_void) -> c_int =
+            unsafe { std::mem::transmute(p_ctx_destroy) };
+
+        if cu_init(0) != 0 {
+            eprintln!("skipping: cuInit failed (no usable CUDA device)");
+            return;
+        }
+        let mut dev: c_int = 0;
+        assert_eq!(cu_device_get(&mut dev, 0), 0, "cuDeviceGet");
+        let mut ctx: *mut c_void = std::ptr::null_mut();
+        assert_eq!(cu_ctx_create(&mut ctx, 0, dev), 0, "cuCtxCreate");
+
+        std::env::set_var("INFINIGPU_SCRATCH_CACHE", "1");
+        let gpu = match HostGpu::open() {
+            Ok(g) => g,
+            Err(e) => {
+                eprintln!("skipping: no GPU ({e})");
+                cu_ctx_destroy(ctx);
+                return;
+            }
+        };
+        let (w, h) = (256u32, 256u32);
+        const TARGET: u64 = 0x7_0000_0000;
+        gpu.render_forwarded_present(
+            w, h, [0.02, 0.02, 0.03, 1.0], PassLoad::Clear, 0, 1, TARGET, true,
+            &ForwardedDraw::builtin_triangle(), |_| true,
+        )
+        .expect("render");
+        let Some(ex) = gpu.export_scanout_fd(TARGET, w, h) else {
+            eprintln!("skipping: this device exports no colour surface");
+            cu_ctx_destroy(ctx);
+            return;
+        };
+        // CUDA takes an OPAQUE fd. On a Mesa host the surface exports as a dma-buf instead — which is
+        // correct there, and goes to VA-API rather than to NVENC — so this test has nothing to say
+        // and must not fail. A machine with an AMD GPU and libcuda installed for something else is
+        // not a hypothetical, and a red test there would be reporting the wrong thing.
+        if ex.handle_type != vk::ExternalMemoryHandleTypeFlags::OPAQUE_FD {
+            eprintln!(
+                "skipping: surface exports as {:?}, not opaque_fd — that is the VA-API route, not \
+                 CUDA's",
+                ex.handle_type
+            );
+            drop(unsafe { OwnedFd::from_raw_fd(ex.fd) });
+            cu_ctx_destroy(ctx);
+            return;
+        }
+
+        // CUDA takes ownership of the fd ON SUCCESS and closes it itself; on failure it does not, so
+        // the descriptor has to be reclaimed here or the failure path leaks it.
+        let desc = CudaExtMemHandleDesc {
+            type_: CU_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD,
+            _pad0: 0,
+            fd: ex.fd,
+            _pad_union: [0; 12],
+            size: ex.size,
+            // DEDICATED is required for memory backing a single image, which is what this is.
+            flags: 1,
+            reserved: [0; 16],
+        };
+        let mut ext: *mut c_void = std::ptr::null_mut();
+        let rc = cu_import(&mut ext, &desc);
+        if rc != 0 {
+            drop(unsafe { OwnedFd::from_raw_fd(ex.fd) });
+            cu_ctx_destroy(ctx);
+            panic!(
+                "cuImportExternalMemory rejected the exported surface (CUresult {rc}) — the CUDA \
+                 driver will not take what the Vulkan driver hands out, so an in-process NVENC \
+                 cannot read the frame where it lives and the design needs a different route"
+            );
+        }
+        eprintln!("cuda import: OK — {} bytes of the A5000's own memory, no copy", ex.size);
+        assert!(!ext.is_null(), "a successful import must yield a handle");
+
+        // AS AN IMAGE. This is what an encoder actually needs, and the step a tiled layout can fail:
+        // CUDA has to describe the same pixel arrangement the A5000 rendered into. Reported rather
+        // than asserted, because a failure here does not sink the design — it means the encoder takes
+        // a linear device pointer instead and a GPU-side copy converts the tiling, which still never
+        // leaves VRAM. The distinction decides how step 1 is built, so it is measured either way.
+        let p_map = sym("cuExternalMemoryGetMappedMipmappedArray");
+        let p_free = sym("cuMipmappedArrayDestroy");
+        if !p_map.is_null() && !p_free.is_null() {
+            let cu_map: extern "C" fn(
+                *mut *mut c_void,
+                *mut c_void,
+                *const CudaExtMemMipmappedArrayDesc,
+            ) -> c_int = unsafe { std::mem::transmute(p_map) };
+            let cu_free: extern "C" fn(*mut c_void) -> c_int = unsafe { std::mem::transmute(p_free) };
+            let arr_desc = CudaExtMemMipmappedArrayDesc {
+                offset: 0,
+                width: w as usize,
+                height: h as usize,
+                depth: 0, // 2D
+                format: CU_AD_FORMAT_UNSIGNED_INT8,
+                num_channels: 4,
+                flags: CUDA_ARRAY3D_COLOR_ATTACHMENT,
+                _pad_array_desc: 0,
+                num_levels: 1,
+                reserved: [0; 16],
+            };
+            let mut arr: *mut c_void = std::ptr::null_mut();
+            let rc = cu_map(&mut arr, ext, &arr_desc);
+            if rc == 0 {
+                eprintln!(
+                    "cuda map-as-image: OK — NVENC can take this surface as a CUarray directly"
+                );
+                assert_eq!(cu_free(arr), 0, "cuMipmappedArrayDestroy");
+            } else {
+                eprintln!(
+                    "cuda map-as-image: CUresult {rc} — the tiled layout cannot be described to \
+                     CUDA, so an encoder needs a linear device pointer and a GPU-side copy to \
+                     convert. Still never leaves VRAM."
+                );
+            }
+        }
+
+        assert_eq!(cu_destroy(ext), 0, "cuDestroyExternalMemory");
+        cu_ctx_destroy(ctx);
+        let _ = unsafe { libc::dlclose(lib) };
     }
 
     /// The WRITE half: delivering into the guest's imported pages must land the same bytes the
