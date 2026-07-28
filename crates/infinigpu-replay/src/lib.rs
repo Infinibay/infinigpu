@@ -2154,6 +2154,9 @@ struct AuditKit {
     /// Persistent mapping, as `usize` so the kit stays `Send` (same reason `SizedScratch::rb_ptr` is).
     ptr: usize,
     size: u64,
+    /// Whether `mem` is HOST_COHERENT; if not it is HOST_CACHED and must be invalidated before each
+    /// CPU read.
+    coherent: bool,
 }
 
 /// A resident colour surface handed to a consumer outside this device — see
@@ -6536,8 +6539,8 @@ impl HostGpu {
         };
         let seq = ss.image_write_seq;
         let src = self.audit_capture(ss, width, height, bytes as u64)?;
-        // SAFETY: the capture buffer is HOST_COHERENT, sized for `bytes`, and was just filled by a
-        // fence-waited copy; `dst` was length-checked above.
+        // SAFETY: the capture buffer is sized for `bytes`, was just filled by a fence-waited copy and
+        // invalidated if not coherent; `dst` was length-checked above.
         dst[..bytes].copy_from_slice(unsafe { std::slice::from_raw_parts(src as *const u8, bytes) });
         Some(seq)
     }
@@ -6601,6 +6604,14 @@ impl HostGpu {
             let submit = vk::SubmitInfo::default().command_buffers(&cmds);
             dev.queue_submit(self.queue, &[submit], k.fence).ok()?;
             dev.wait_for_fences(&[k.fence], true, 1_000_000_000).ok()?;
+            // HOST_CACHED without HOST_COHERENT: the GPU's writes are not in this CPU's cache yet.
+            if !k.coherent {
+                let range = [vk::MappedMemoryRange::default()
+                    .memory(k.mem)
+                    .offset(0)
+                    .size(vk::WHOLE_SIZE)];
+                dev.invalidate_mapped_memory_ranges(&range).ok()?;
+            }
         }
         Some(k.ptr)
     }
@@ -6657,27 +6668,26 @@ impl HostGpu {
                 return fail("cannot create the audit buffer");
             };
             let req = dev.get_buffer_memory_requirements(buf);
-            // HOST_COHERENT so the comparison needs no invalidate — one less way for the probe to
-            // report a divergence that is its own artefact.
-            let mem = self
-                .find_mem(
-                    req.memory_type_bits,
-                    vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
+            // **HOST_CACHED, via the same picker the scratch readback uses.** A plain
+            // HOST_VISIBLE|HOST_COHERENT mapping is write-combined on this driver: the GPU writes it
+            // fine and the CPU READS it about ten times slower, which for a full 1080p frame is the
+            // difference between ~1 ms and the 63 ms this capture actually cost per present when it
+            // asked for coherent. The whole point is to be cheaper than the guest-RAM read it
+            // replaces, so the memory type is not a detail.
+            let picked = self.find_readback_mem(req.memory_type_bits).ok().and_then(|(t, coh)| {
+                dev.allocate_memory(
+                    &vk::MemoryAllocateInfo::default()
+                        .allocation_size(req.size)
+                        .memory_type_index(t),
+                    None,
                 )
                 .ok()
-                .and_then(|t| {
-                    dev.allocate_memory(
-                        &vk::MemoryAllocateInfo::default()
-                            .allocation_size(req.size)
-                            .memory_type_index(t),
-                        None,
-                    )
-                    .ok()
-                });
-            let Some(mem) = mem else {
+                .map(|m| (m, coh))
+            });
+            let Some((mem, coherent)) = picked else {
                 dev.destroy_buffer(buf, None);
                 dev.destroy_fence(fence, None);
-                return fail("no host-visible coherent memory for the audit buffer");
+                return fail("no host-visible memory for the capture buffer");
             };
             let ptr = dev
                 .bind_buffer_memory(buf, mem, 0)
@@ -6689,7 +6699,7 @@ impl HostGpu {
                 dev.destroy_fence(fence, None);
                 return fail("cannot map the audit buffer");
             };
-            Some(AuditKit { pool, cmd: cmds[0], fence, buf, mem, ptr: ptr as usize, size: bytes })
+            Some(AuditKit { pool, cmd: cmds[0], fence, buf, mem, ptr: ptr as usize, size: bytes, coherent })
         }
     }
 
