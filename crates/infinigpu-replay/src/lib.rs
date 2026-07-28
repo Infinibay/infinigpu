@@ -1015,9 +1015,14 @@ pub struct HostGpu {
     /// Key resident textures by their source buffer's identity (see [`Texture::ident`]) rather than by
     /// their content alone. `INFINIGPU_TEX_IDENT=0` restores content-only keying for an A/B.
     tex_ident_enabled: bool,
-    /// Copy texture uploads straight out of the guest's own pages instead of memcpy'ing them into a
-    /// host-visible staging buffer first (see [`Self::import_texture_src`]).
-    /// `INFINIGPU_TEX_IMPORT=0` restores the staging copy for an A/B.
+    /// Move bytes between guest RAM and the GPU by IMPORTING the guest's pages
+    /// (`VK_EXT_external_memory_host`) instead of copying them through a host-visible staging buffer.
+    /// Governs all three importers — texture uploads ([`Self::import_texture_src`]), the LOAD seed
+    /// and the frame write-back (both [`Self::import_scanout`]) — because they are the same trick on
+    /// the same contract, and A/B-ing them separately was never the question anyone asked.
+    ///
+    /// `INFINIGPU_TEX_IMPORT=0` restores the copy path everywhere. That is a ~2x slowdown of a 1080p
+    /// batch (1530 → 3173 us, `bench_compositor`), not a correctness switch.
     tex_import_enabled: bool,
     /// Restrict a LOAD segment's `renderArea` to the union of its scissors instead of the whole
     /// target (see [`segment_render_area`]). `INFINIGPU_DAMAGE_AREA=0` restores the full-frame area.
