@@ -37,11 +37,42 @@ infinigpu_CreateDescriptorSetLayout(VkDevice _device,
    VK_FROM_HANDLE(infinigpu_device, dev, _device);
    IGPU_TRACE("CreateDescriptorSetLayout: bindings=%u flags=0x%x",
               pCreateInfo->bindingCount, pCreateInfo->flags);
-   /* Ref-counted runtime object; no driver state to fill (types come from the writes). */
+   /* Ref-counted runtime object. Resource TYPES still come from the writes — the one thing that cannot
+    * is the DYNAMIC binding order, because `pDynamicOffsets` is consumed per the layout's declaration
+    * (ascending binding, then array element) whether or not those bindings were ever written. */
    struct infinigpu_descriptor_set_layout *l =
       vk_descriptor_set_layout_zalloc(&dev->vk, sizeof(*l));
    if (!l)
       return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
+
+   /* Record the dynamic bindings, insertion-sorted ascending — `pBindings` is NOT required to be
+    * ordered, and the offset-consumption order is defined in terms of the binding NUMBER. */
+   for (uint32_t i = 0; i < pCreateInfo->bindingCount; i++) {
+      const VkDescriptorSetLayoutBinding *b = &pCreateInfo->pBindings[i];
+      const bool ssbo = b->descriptorType == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC;
+      if (!ssbo && b->descriptorType != VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC)
+         continue;
+      if (b->descriptorCount == 0)
+         continue;
+      if (l->dynamic_count >= INFINIGPU_MAX_SET_DYNAMIC) {
+         /* Past our own advertised maxDescriptorSet*BuffersDynamic. Dropping the tail silently would
+          * misalign every offset after it, so this is the one thing worth saying out loud. */
+         IGPU_UNIMPLEMENTED_ONCE("more dynamic bindings in one set than the device advertises",
+                                 "the extra bindings read at offset 0");
+         break;
+      }
+      uint32_t at = l->dynamic_count;
+      while (at > 0 && l->dynamic[at - 1].binding > b->binding) {
+         l->dynamic[at] = l->dynamic[at - 1];
+         at--;
+      }
+      l->dynamic[at] = (struct infinigpu_layout_dynamic){
+         .binding = b->binding,
+         .count = b->descriptorCount,
+         .ssbo = ssbo,
+      };
+      l->dynamic_count++;
+   }
 
    *pSetLayout = vk_descriptor_set_layout_to_handle(&l->vk);
    return VK_SUCCESS;
@@ -265,6 +296,8 @@ static void
 infinigpu_free_set(struct infinigpu_device *dev, struct infinigpu_descriptor_set *set)
 {
    list_del(&set->link);
+   if (set->layout)
+      vk_descriptor_set_layout_unref(&dev->vk, &set->layout->vk);
    vk_object_free(&dev->vk, NULL, set);
 }
 
@@ -342,6 +375,13 @@ infinigpu_AllocateDescriptorSets(VkDevice _device,
       set->ssbo_offset = 0;
       set->ssbo_range = 0;
       set->ssbo_binding = 0;
+      set->ssbo_dynamic = false;
+      /* Hold the layout for the set's lifetime — CmdBindDescriptorSets reads its dynamic-binding order
+       * to place `pDynamicOffsets`, and an app is free to destroy the layout handle before then (the
+       * runtime object is ref-counted precisely so drivers can do this). */
+      set->layout = infinigpu_descriptor_set_layout_from_handle(pAllocateInfo->pSetLayouts[i]);
+      if (set->layout)
+         vk_descriptor_set_layout_ref(&set->layout->vk);
       list_addtail(&set->link, &pool->sets);
       pDescriptorSets[i] = infinigpu_descriptor_set_to_handle(set);
    }
@@ -397,6 +437,7 @@ infinigpu_ubo_slot(struct infinigpu_descriptor_set *set, uint32_t binding)
    u->offset = 0;
    u->range = 0;
    u->binding = binding;
+   u->dynamic = false;
    return u;
 }
 
@@ -491,22 +532,26 @@ infinigpu_apply_descriptor(struct infinigpu_descriptor_set *set, VkDescriptorTyp
       break;
    }
    case VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER:
+   case VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC:
       /* A UBO (per-frame matrices, a material/colour block, etc.). Keyed by binding so a set with
-       * several (zink binds an MVP@0 for the VS + a colour@4 for the FS) keeps them all. Non-dynamic
-       * only — dynamic offsets from CmdBindDescriptorSets are unsupported this iteration. */
+       * several (zink binds an MVP@0 for the VS + a colour@4 for the FS) keeps them all. The DYNAMIC
+       * form differs only in where the final offset comes from: this write supplies the base, and
+       * CmdBindDescriptorSets adds the per-bind offset on top (see infinigpu_desc_ubo::dynamic). */
       if (buf && buf->buffer) {
          struct infinigpu_desc_ubo *u = infinigpu_ubo_slot(set, dstBinding);
          if (u) {
             u->buffer = infinigpu_buffer_from_handle(buf->buffer);
             u->offset = buf->offset;
             u->range = buf->range;
+            u->dynamic = type == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC;
          }
       }
       break;
    case VK_DESCRIPTOR_TYPE_STORAGE_BUFFER:
+   case VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC:
       /* A read-only SSBO (a DXVK structured/raw SRV, a skinning palette, per-instance data).
-       * Non-dynamic only (STORAGE_BUFFER_DYNAMIC is reported below). Forwarded as bytes, never
-       * written back.
+       * Forwarded as bytes, never written back. The DYNAMIC form, as for the UBO above, takes its
+       * final offset from this write's base plus the per-bind offset CmdBindDescriptorSets supplies.
        *
        * The wire carries exactly ONE storage buffer, so unlike the UBOs there is no slot table to key
        * by binding. FIRST WRITE WINS, which is the same rule the record-time gather already applies
@@ -524,12 +569,13 @@ infinigpu_apply_descriptor(struct infinigpu_descriptor_set *set, VkDescriptorTyp
          set->ssbo_offset = buf->offset;
          set->ssbo_range = buf->range;
          set->ssbo_binding = dstBinding;
+         set->ssbo_dynamic = type == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC;
       }
       break;
    default:
-      /* Types the forwarded wire has no record for: the dynamic buffers (their offsets arrive at
-       * CmdBindDescriptorSets, not here), STORAGE_IMAGE, the texel buffers, INPUT_ATTACHMENT. The
-       * shader will read whatever the binding held before — announce it rather than let it pass. */
+      /* Types the forwarded wire has no record for: STORAGE_IMAGE, the texel buffers,
+       * INPUT_ATTACHMENT. The shader will read whatever the binding held before — announce it rather
+       * than let it pass. */
       infinigpu_report_unsupported_descriptor(type);
       break;
    }

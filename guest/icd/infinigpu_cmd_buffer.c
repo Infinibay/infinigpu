@@ -341,9 +341,16 @@ infinigpu_capture_bindings(const struct infinigpu_cmd_buffer *cmd,
       for (uint32_t i = 0; i < ds->ubo_count && snap->ubo_count < INFINIGPU_MAX_SET_UBOS; i++) {
          struct infinigpu_desc_ubo *u = &snap->ubos[snap->ubo_count++];
          u->buffer = ds->ubos[i].buffer;
-         u->offset = ds->ubos[i].offset;
+         /* A DYNAMIC uniform buffer reads at the write's base PLUS the offset its bind supplied —
+          * that is the whole point of the type, and it is resolved here because the offset belongs to
+          * the bind while the base belongs to the set. Zero for a static binding, so this is the
+          * identity for every layout that has no dynamic descriptors. The submit-time gather already
+          * drops an offset past the buffer's end, so a bogus one degrades exactly as an OOB write
+          * offset always has. */
+         u->offset = ds->ubos[i].offset + cmd->bound_dyn_ubo_off[s][i];
          u->range = ds->ubos[i].range;
          u->binding = ds->ubos[i].binding;
+         u->dynamic = ds->ubos[i].dynamic;
       }
    }
 
@@ -355,7 +362,8 @@ infinigpu_capture_bindings(const struct infinigpu_cmd_buffer *cmd,
       if (!ds || !ds->ssbo_buffer)
          continue;
       snap->ssbo_buffer = ds->ssbo_buffer;
-      snap->ssbo_offset = ds->ssbo_offset;
+      /* Same per-bind dynamic offset the UBOs get above. */
+      snap->ssbo_offset = ds->ssbo_offset + cmd->bound_dyn_ssbo_off[s];
       snap->ssbo_range = ds->ssbo_range;
       snap->ssbo_binding = ds->ssbo_binding;
       break;
@@ -1010,15 +1018,53 @@ infinigpu_CmdBindDescriptorSets(VkCommandBuffer commandBuffer,
     * it can no longer displace another set's resources, and binding an empty set must be able to UNBIND
     * what that slot held. Sets past the advertised maxBoundDescriptorSets are dropped (fail-closed:
     * the sum is computed in 64 bits so a bogus firstSet cannot wrap into a valid slot). */
+   /* `pDynamicOffsets` is ONE flat run across every set in this call, consumed in set order and then
+    * ascending binding number (then array element). The order comes from each set's LAYOUT, not from
+    * what was written into it — a declared-but-unwritten dynamic binding still eats its offsets — so
+    * the cursor advances over the layout even for sets this driver drops. Getting that wrong does not
+    * lose an offset, it shifts every later one onto the wrong buffer. */
+   uint32_t dyn_used = 0;
    for (uint32_t i = 0; i < descriptorSetCount; i++) {
       const uint64_t s = (uint64_t)firstSet + i;
-      if (s >= INFINIGPU_MAX_BOUND_SETS)
-         continue;
       struct infinigpu_descriptor_set *set =
          infinigpu_descriptor_set_from_handle(pDescriptorSets[i]);
-      cmd->bound_desc_sets[s] = set;
-      IGPU_TRACE("bindsets first=%u i=%u set=%p ntex=%u nubo=%u", firstSet, i, (void *)set,
-                 set ? set->texture_count : 0u, set ? set->ubo_count : 0u);
+      const bool in_range = s < INFINIGPU_MAX_BOUND_SETS;
+
+      if (in_range) {
+         cmd->bound_desc_sets[s] = set;
+         memset(cmd->bound_dyn_ubo_off[s], 0, sizeof cmd->bound_dyn_ubo_off[s]);
+         cmd->bound_dyn_ssbo_off[s] = 0;
+      }
+
+      const struct infinigpu_descriptor_set_layout *lay = set ? set->layout : NULL;
+      for (uint32_t d = 0; lay && d < lay->dynamic_count; d++) {
+         const struct infinigpu_layout_dynamic *dyn = &lay->dynamic[d];
+         /* Element 0's offset is the one that can land: the wire holds one record per binding, so a
+          * dynamic ARRAY has nowhere to put elements 1..n — already reported by the descriptor-array
+          * path in infinigpu_descriptor.c. The cursor still steps over all of them. */
+         const uint32_t off =
+            (dyn_used < dynamicOffsetCount) ? pDynamicOffsets[dyn_used] : 0u;
+         /* Saturating: a layout declaring an absurd descriptorCount must not wrap the cursor back
+          * into range, which would silently start re-reading offsets from the front of the array. */
+         dyn_used = (dyn->count > UINT32_MAX - dyn_used) ? UINT32_MAX : dyn_used + dyn->count;
+         if (!in_range)
+            continue;
+         if (dyn->ssbo) {
+            if (set->ssbo_buffer && set->ssbo_dynamic && set->ssbo_binding == dyn->binding)
+               cmd->bound_dyn_ssbo_off[s] = off;
+         } else {
+            for (uint32_t k = 0; k < set->ubo_count; k++) {
+               if (set->ubos[k].dynamic && set->ubos[k].binding == dyn->binding) {
+                  cmd->bound_dyn_ubo_off[s][k] = off;
+                  break;
+               }
+            }
+         }
+      }
+
+      IGPU_TRACE("bindsets first=%u i=%u set=%p ntex=%u nubo=%u ndyn=%u", firstSet, i, (void *)set,
+                 set ? set->texture_count : 0u, set ? set->ubo_count : 0u,
+                 lay ? lay->dynamic_count : 0u);
    }
 }
 

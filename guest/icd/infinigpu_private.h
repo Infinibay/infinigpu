@@ -405,8 +405,28 @@ struct infinigpu_sampler {
    uint32_t border;        /* INFINIGPU_SAMPLER_BORDER_* preset (ABI 0.15); one per sampler, not per axis */
 };
 
+/* The most DYNAMIC bindings one set can hold, per what the device advertises:
+ * maxDescriptorSetUniformBuffersDynamic (8) + maxDescriptorSetStorageBuffersDynamic (8). A layout
+ * declaring more than this is out of spec against our own limits; the tail is dropped and reported. */
+#define INFINIGPU_MAX_SET_DYNAMIC 16
+
+/* One DYNAMIC binding a layout declares. `vkCmdBindDescriptorSets` consumes `pDynamicOffsets` in a
+ * fixed order — set order, then ASCENDING BINDING NUMBER, then array element — and that order is a
+ * property of the LAYOUT, not of what happens to have been written into a set. A set that never had
+ * its dynamic binding written still consumes its offsets, so resolving the order from the written
+ * slots alone would shift every later offset onto the wrong buffer. Hence the layout records it. */
+struct infinigpu_layout_dynamic {
+   uint32_t binding;
+   uint32_t count;   /* descriptorCount — each array element consumes one offset */
+   bool ssbo;        /* STORAGE_BUFFER_DYNAMIC; else UNIFORM_BUFFER_DYNAMIC */
+};
+
 struct infinigpu_descriptor_set_layout {
    struct vk_descriptor_set_layout vk;  /* MUST be first (runtime base, ref-counted) */
+   /* The layout's dynamic bindings, SORTED ASCENDING by binding number — the exact order
+    * `pDynamicOffsets` is consumed in. Empty for the overwhelmingly common all-static layout. */
+   struct infinigpu_layout_dynamic dynamic[INFINIGPU_MAX_SET_DYNAMIC];
+   uint32_t dynamic_count;
 };
 
 struct infinigpu_descriptor_pool {
@@ -423,6 +443,9 @@ struct infinigpu_desc_ubo {
    uint64_t offset;
    uint64_t range;
    uint32_t binding;
+   /* UNIFORM_BUFFER_DYNAMIC: `offset` is the write's base and the per-bind offset from
+    * CmdBindDescriptorSets is added on top at capture time. False for the plain UNIFORM_BUFFER. */
+   bool dynamic;
 };
 
 /* One sampled texture bound in a descriptor set: its image + sampler + the dstBinding the sampled image
@@ -454,6 +477,11 @@ struct infinigpu_descriptor_set {
    uint64_t ssbo_offset;
    uint64_t ssbo_range;
    uint32_t ssbo_binding;                 /* dstBinding the SSBO was written at */
+   bool ssbo_dynamic;                     /* STORAGE_BUFFER_DYNAMIC — see infinigpu_desc_ubo::dynamic */
+   /* The layout this set was allocated with, referenced for the set's lifetime. Read at bind time for
+    * its dynamic-binding order (see infinigpu_layout_dynamic); NULL only if allocation was handed no
+    * layout, which the spec does not allow but which costs nothing to tolerate. */
+   struct infinigpu_descriptor_set_layout *layout;
 };
 
 /* ---- What a draw segment's bound sets RESOLVED to (item-6 gate 6, texture aliasing) ----
@@ -767,6 +795,15 @@ struct infinigpu_cmd_buffer {
     * occupied slot — see INFINIGPU_MAX_BOUND_SETS. */
    struct infinigpu_descriptor_set *bound_desc_sets[INFINIGPU_MAX_BOUND_SETS];
 
+   /* The DYNAMIC offsets those binds carried, resolved onto the sets' own slots. Indexed
+    * [set number][the set's ubos[] slot] and [set number] for the single SSBO, so the capture in
+    * infinigpu_snapshot_descriptors can add them without re-deriving the consumption order. Zeroed for
+    * every static binding, which is what an all-static layout leaves them as. They belong to the BIND,
+    * not to the set: the same set bound twice with different offsets is two different reads, which is
+    * the whole point of a dynamic descriptor. */
+   uint32_t bound_dyn_ubo_off[INFINIGPU_MAX_BOUND_SETS][INFINIGPU_MAX_SET_UBOS];
+   uint32_t bound_dyn_ssbo_off[INFINIGPU_MAX_BOUND_SETS];
+
    /* The resolved bindings the submit-time gather reads (infinigpu_sync.c). Loaded from the pass being
     * forwarded by infinigpu_load_pass; the no-render-pass fallback resolves the live sets into it. */
    struct infinigpu_desc_snapshot desc_snap;
@@ -854,6 +891,8 @@ VK_DEFINE_NONDISP_HANDLE_CASTS(infinigpu_descriptor_pool, base, VkDescriptorPool
                                VK_OBJECT_TYPE_DESCRIPTOR_POOL)
 VK_DEFINE_NONDISP_HANDLE_CASTS(infinigpu_descriptor_set, base, VkDescriptorSet,
                                VK_OBJECT_TYPE_DESCRIPTOR_SET)
+VK_DEFINE_NONDISP_HANDLE_CASTS(infinigpu_descriptor_set_layout, vk.base, VkDescriptorSetLayout,
+                               VK_OBJECT_TYPE_DESCRIPTOR_SET_LAYOUT)
 
 static inline struct infinigpu_sync *
 infinigpu_sync_as(struct vk_sync *sync)

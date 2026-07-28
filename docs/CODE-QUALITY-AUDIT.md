@@ -21,12 +21,12 @@ code, stale docs, naming.
 independent passes that converged). They are kept separate and closed together, because each states a
 consequence the others do not.
 
-**Progress: 13/104 closed.**
+**Progress: 14/104 closed.**
 
 
 | Component | Total | Closed | Open | 🔴 open |
 |---|---:|---:|---:|---:|
-| Guest ICD (the Vulkan driver inside the VM) | 28 | 8 | 20 | 9 |
+| Guest ICD (the Vulkan driver inside the VM) | 28 | 9 | 19 | 8 |
 | Guest KMD (the DRM kernel module) | 13 | 0 | 13 | 8 |
 | Wire ABI and ring | 6 | 2 | 4 | 3 |
 | Host device server (vfio-user PCI model) | 17 | 2 | 15 | 2 |
@@ -141,13 +141,15 @@ A descriptor set stores exactly ONE storage buffer — `set->ssbo_buffer/_offset
 
 **Closed — descriptor wave — the wire carries one SSBO, and the limit is now announced**
 
-### [ ] A075 — `guest/icd/infinigpu_descriptor.c:464` — 🔴 risk · effort medium
+### [x] A075 — `guest/icd/infinigpu_descriptor.c:464` — 🔴 risk · effort medium
 
 VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC and VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC fall into `default: break` in infinigpu_apply_descriptor, and CmdBindDescriptorSets' dynamicOffsetCount/pDynamicOffsets (infinigpu_cmd_buffer.c:1000) are never read — a dynamic UBO/SSBO binds nothing at all.
 
 **Why it is not final.** The comments say it: "dynamic offsets from CmdBindDescriptorSets are unsupported this iteration" (:443) and "dynamic offsets are a follow-up" (:455). Meanwhile the device advertises maxDescriptorSetUniformBuffersDynamic = 8 and maxDescriptorSetStorageBuffersDynamic = 8 (infinigpu_physical_device.c:436/438), and infinigpu_GetDescriptorSetLayoutSupport (:87) reports supported = VK_TRUE for any layout including one built entirely from dynamic bindings. An app taking that at its word gets a shader reading an unbound uniform block with no error anywhere.
 
 **Final code would be.** Handle both dynamic types in infinigpu_apply_descriptor exactly like their static siblings, record the per-set dynamic offsets from CmdBindDescriptorSets in the command buffer, and add them to the UBO/SSBO offset in the submit-time gather. If that is deferred, report maxDescriptorSet{Uniform,Storage}BuffersDynamic = 0 and maxPerStageDescriptor*Dynamic = 0 so a layout using them is rejected by GetDescriptorSetLayoutSupport rather than accepted and ignored.
+
+**Closed — dynamic UBO/SSBO descriptors are implemented end to end: the layout records its dynamic bindings in ascending order (the order pDynamicOffsets is consumed in, which is a property of the layout, not of what was written), the set holds a ref to it, CmdBindDescriptorSets places each offset on the matching slot, and the capture adds it to the buffer offset — so a rebind at a different offset also splits the draw segment**
 
 ### [x] A076 — `guest/icd/infinigpu_descriptor.c:464` — 🔴 risk · effort medium
 
