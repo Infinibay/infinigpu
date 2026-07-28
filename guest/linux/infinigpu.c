@@ -105,7 +105,19 @@
  * MINOR must be at least what our mirrors assume; a NEWER minor is fine by construction, because
  * every step of this ABI is additive and a field we do not know is one we do not read. */
 #define IGPU_ABI_MAJOR       0u
-#define IGPU_ABI_MINOR_MIN   16u   /* VulkanWorkload::color_format — written by every forwarded submit */
+/* The floor is set by the ICD that ships with this module, not by the module's own mirrors.
+ *
+ * The mirrors here would be satisfied by 0.16 (`VulkanWorkload::color_format`, which every forwarded
+ * submit stamps). But this driver's job is to carry the ICD's payloads to the host, and the ICD emits
+ * the CURRENT wire unconditionally — every ABI note says "gate on negotiated_minor >= N" and no such
+ * gate exists anywhere in the guest (audit A002). Against an older host the tail is parsed at the
+ * wrong size, the submit is refused, the ICD turns that into VK_ERROR_DEVICE_LOST, and the user sees
+ * a permanently black window with no explanation. Refusing to BIND says the same thing once, in
+ * dmesg, with both version numbers in it.
+ *
+ * Raise this in lockstep with infinigpu_abi::ids::ABI_MINOR whenever the wire grows a field the ICD
+ * writes unconditionally — which, until the gate exists, is every field. */
+#define IGPU_ABI_MINOR_MIN   30u   /* ForwardedCmdListTail::input_flags (ABI 0.30) */
 #define GLOBAL_CTRL_ENABLE   0x1u
 
 /* wire enums (infinigpu-abi wire) */
@@ -1737,8 +1749,8 @@ static int igpu_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 	}
 	if ((abi & 0xffff) < IGPU_ABI_MINOR_MIN) {
 		dev_err(&pdev->dev,
-			"host wire ABI %u.%u is older than the %u.%u this driver's mirrored structs "
-			"assume — refusing to bind rather than exchange messages at the wrong offsets\n",
+			"host wire ABI %u.%u is older than the %u.%u this driver stack speaks — refusing "
+			"to bind rather than let every submit fail as a lost device\n",
 			abi >> 16, abi & 0xffff, IGPU_ABI_MAJOR, IGPU_ABI_MINOR_MIN);
 		return -ENODEV;
 	}
