@@ -48,6 +48,10 @@ libc = "0.2"
 [profile.release]
 lto = true
 codegen-units = 1
+# Line tables only — enough for the crash handler in `bin/device.rs` to name OUR frames when the
+# vendor driver faults, without the size or build cost of full debug info. A release device server
+# that reports `??` for its own stack is a crash report nobody can act on.
+debug = "line-tables-only"
 
 # Vendored, patched vfio_user 0.1.3. Upstream's server loop desyncs the vfio-user socket when
 # QEMU sends an opcode it doesn't support (it errors without draining the request body); the
