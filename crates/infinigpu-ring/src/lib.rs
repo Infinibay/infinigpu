@@ -226,8 +226,16 @@ impl<'a, T: Copy> Ring<'a, T> {
         // the consumer, which cannot reach it until we publish `tail` below.
         slot.0.with_mut(|p| unsafe { p.write(item) });
 
-        // seqno is 1-based and monotonic with the producer index.
-        let seqno = tail.wrapping_add(1) as u64;
+        // 1-based and monotonic over the FULL 64-bit space, taken from the producer-owned
+        // `seqno_submit` rather than widened from the 32-bit ring index. `tail + 1 as u64` agrees
+        // with this only until the index wraps, after 2^32 submissions; past that it restarts near
+        // zero while `seqno_retired` — a u64 the consumer keeps climbing — does not, so every fence
+        // comparison inverts and the guest sees work as complete the moment it is queued. The wire
+        // struct already reserves 64 bits for exactly this; nothing was using them.
+        //
+        // Relaxed is correct on both halves: this field is producer-owned, and the happens-before the
+        // consumer needs is carried by the Release store of `tail` below.
+        let seqno = self.idx.seqno_submit.load(Ordering::Relaxed).wrapping_add(1);
         self.idx.seqno_submit.store(seqno, Ordering::Relaxed);
 
         // Release: everything above (slot write) happens-before the consumer's
@@ -280,7 +288,11 @@ impl<'a, T: Copy> Ring<'a, T> {
     /// (wrap-safe over the 64-bit space).
     #[inline]
     pub fn is_fence_signaled(&self, seqno: u64) -> bool {
-        self.retired().wrapping_sub(seqno) < (1u64 << 63) && self.retired() >= seqno
+        // ONE load. Two calls to `retired()` could observe different values — the consumer retires
+        // concurrently — so the pair could disagree, and the `>=` half is not wrap-safe anyway: it is
+        // the thing the first half exists to replace. The subtraction alone is the wrap-safe form,
+        // and with a single observation it is also self-consistent.
+        self.retired().wrapping_sub(seqno) < (1u64 << 63)
     }
 
     /// Consumer sets per-ring status/error bits (`Release`).
@@ -321,6 +333,36 @@ mod tests {
             Ring::from_parts(&slots, &idx).err(),
             Some(RingError::BadGeometry)
         );
+    }
+
+
+    /// **The completion seqno must outlive the 32-bit ring index.**
+    ///
+    /// It used to be `tail.wrapping_add(1) as u64`, which agrees with a real 64-bit counter only
+    /// until the index wraps after 2^32 submissions. Past that it restarts near zero while
+    /// `seqno_retired` — a u64 the consumer keeps climbing — does not, so `is_fence_signaled` reports
+    /// every new submission as already complete and the guest reuses buffers the host is still
+    /// reading. Hours of uptime, then silent corruption; nothing in a short test would ever see it.
+    #[test]
+    fn the_submit_seqno_does_not_restart_when_the_ring_index_wraps() {
+        let (slots, idx) = make(4);
+        // Walk the producer index to the 32-bit boundary without touching seqno_submit, which is
+        // where a long-lived ring ends up.
+        idx.tail.store(u32::MAX, Ordering::Relaxed);
+        idx.head.store(u32::MAX, Ordering::Relaxed);
+        idx.seqno_submit.store(u32::MAX as u64, Ordering::Relaxed);
+        let r = Ring::from_parts(&slots, &idx).unwrap();
+
+        let last = r.push(1u64).expect("push at the boundary");
+        assert_eq!(last, 1u64 << 32, "the seqno wrapped with the index instead of carrying");
+        let next = r.push(2u64).expect("push past the boundary");
+        assert!(next > last, "the seqno went backwards across the index wrap ({last} -> {next})");
+
+        // A fence for work that has NOT retired must not read as signalled.
+        assert!(!r.is_fence_signaled(next), "unretired work reported complete");
+        r.retire(next);
+        assert!(r.is_fence_signaled(next), "retired work reported incomplete");
+        assert!(r.is_fence_signaled(last), "an earlier seqno regressed to incomplete");
     }
 
     #[test]

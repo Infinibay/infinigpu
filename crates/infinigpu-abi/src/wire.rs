@@ -1459,11 +1459,16 @@ pub mod tex_format {
     /// The pitch of ONE tightly-packed row in BYTES — `width * bytes_per_pixel` for an uncompressed
     /// tag, `ceil(width/4) * block_bytes` for a compressed one; `0` ⇒ unknown tag. This is what a
     /// [`TextureDescWire::row_pitch`](super::TextureDescWire::row_pitch) of `0` means. ABI 0.27.
-    pub const fn packed_row_pitch(tag: u32, width: u32) -> u32 {
+    /// Returned as `u64` because `width` is fully guest-controlled and this feeds the validation that
+    /// decides whether an upload is in bounds. In `u32` the multiply wraps — a 16-bpp format at
+    /// `width = 0x1000_0000` yields `0`, which makes `row_pitch_is_valid` accept ANY declared pitch,
+    /// including one far smaller than a real row. Sizes derived from a guest extent are computed in
+    /// `u64` throughout, the way [`image_bytes`] already does; the caller rejects what does not fit.
+    pub const fn packed_row_pitch(tag: u32, width: u32) -> u64 {
         if is_block_compressed(tag) {
-            width.div_ceil(4) * block_bytes(tag)
+            (width.div_ceil(4) as u64) * (block_bytes(tag) as u64)
         } else {
-            width * bytes_per_pixel(tag)
+            (width as u64) * (bytes_per_pixel(tag) as u64)
         }
     }
 
@@ -1490,7 +1495,9 @@ pub mod tex_format {
             return true;
         }
         let unit = if is_block_compressed(tag) { block_bytes(tag) } else { bytes_per_pixel(tag) };
-        unit != 0 && row_pitch % unit == 0 && row_pitch >= packed_row_pitch(tag, width)
+        // Compared in u64: the packed pitch is computed there because a guest extent can overflow a
+        // u32, and a wrapped comparison would pass a pitch that cannot hold one row.
+        unit != 0 && row_pitch % unit == 0 && (row_pitch as u64) >= packed_row_pitch(tag, width)
     }
 
     /// **The one correct size for an image stored at an explicit `row_pitch`** — `0` ⇒ tightly packed,

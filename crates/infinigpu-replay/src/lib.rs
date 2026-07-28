@@ -6803,6 +6803,15 @@ impl HostGpu {
         r.hit = true;
         r.format = sk.3;
         r.samples = ss.samples;
+        // The surface is matched format-agnostically on purpose — that is what keeps the probe from
+        // reporting a structural zero when the present's `wire::format` and the scratch's
+        // `tex_format` disagree. But `bytes` is the caller's `w*h*4` guest buffer, and the readback
+        // this is about to dereference is sized in the SURFACE's format. For a non-4-byte surface
+        // those differ, and reading `bytes` from a buffer holding fewer is out of bounds. Report the
+        // mismatch instead of comparing: an audit that faults is worse than one that abstains.
+        if format_bpp(vk::Format::from_raw(sk.3)) != 4 {
+            return r;
+        }
         if ss.rb_ptr == 0 || !(ss.color_valid || resident_before) {
             return r;
         }
@@ -9753,7 +9762,12 @@ impl HostGpu {
                     .enumerate()
                     .filter(|(s, c)| c.is_none() && resolved[*s].is_some())
                     .map(|(s, _)| s)
-                    .take(MAX_TEXTURES)
+                    // NOT truncated: every DECLARED slot must get a descriptor write. A shader declaring
+            // more sampler slots than the wire's per-draw texture cap left the surplus with no write
+            // at all, which is an unwritten descriptor the draw then samples — the exact undefined
+            // read this padding exists to prevent. Nothing downstream caps the list: the pool sizes
+            // are tallied from the reflected signature, so they already cover every declared slot,
+            // and the placeholders are all the one shared 1x1 white image.
                     .collect();
                 let mut tex_slots: Vec<Option<TexSlot>> =
                     Vec::with_capacity(textures.len() + unclaimed.len());
@@ -9971,6 +9985,30 @@ impl HostGpu {
                     dst,
                     &[region],
                 );
+                // MAKE THE COPY VISIBLE TO THE HOST BY RULE, not by hardware manners. The fence says
+                // the copy has EXECUTED; it does not by itself make those writes available to a host
+                // read, and `vkInvalidateMappedMemoryRanges` only handles the cache side of
+                // non-coherent memory. On x86 the snooping happens to cover it; the spec does not
+                // promise it, and this same buffer is the guest's own imported pages on the zero-copy
+                // path, where a torn frame is a visible artefact and not an error anyone would trace
+                // back to a missing barrier.
+                let vis = vk::BufferMemoryBarrier::default()
+                    .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
+                    .dst_access_mask(vk::AccessFlags::HOST_READ)
+                    .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                    .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                    .buffer(dst)
+                    .offset(dst_offset)
+                    .size(vk::WHOLE_SIZE);
+                dev.cmd_pipeline_barrier(
+                    ss.cmd,
+                    vk::PipelineStageFlags::TRANSFER,
+                    vk::PipelineStageFlags::HOST,
+                    vk::DependencyFlags::empty(),
+                    &[],
+                    &[vis],
+                    &[],
+                );
             }
             dev.end_command_buffer(ss.cmd)?;
         }
@@ -10075,8 +10113,21 @@ impl HostGpu {
                         // SAFETY: the caller's contract is that [addr, addr+len) is live mapped guest
                         // RAM; `rb_ptr` is the persistent mapping of `rb_mem`, valid for `ss.size`
                         // bytes, and the previous frame's fence was waited ⇒ nothing is in flight.
+                        // The guest range may be SHORTER than the surface. Copying only what it
+                        // covers and seeding the whole image from the buffer would fill the tail with
+                        // whatever the readback held from an earlier frame — a stale band spliced
+                        // into a live frame, which reads as a rendering bug and traces back to
+                        // nothing. Zero the remainder so a short range is a black tail: wrong in a
+                        // way that is obviously wrong, not in a way that looks like content.
                         let n = len.min(ss.size as usize);
                         std::ptr::copy_nonoverlapping(addr as *const u8, ss.rb_ptr as *mut u8, n);
+                        if n < ss.size as usize {
+                            std::ptr::write_bytes(
+                                (ss.rb_ptr as *mut u8).add(n),
+                                0,
+                                ss.size as usize - n,
+                            );
+                        }
                         if !ss.rb_coherent {
                             dev.flush_mapped_memory_ranges(&[vk::MappedMemoryRange::default()
                                 .memory(ss.rb_mem)
@@ -11445,6 +11496,17 @@ impl Drop for HostGpu {
                 }
                 p.destroy(&self.device);
                 a.destroy(&self.device);
+            }
+            // EVERY child object before the device. These caches own images, memory, framebuffers,
+            // command pools, fences, pipelines, layouts, shader modules and render passes; destroying
+            // the device with them still live is invalid usage, and in a long-lived process that
+            // opens a device per VM it is also where the VRAM goes.
+            for (_, ss) in self.scratch_cache.get_mut().unwrap_or_else(|e| e.into_inner()).drain() {
+                ss.destroy(&self.device);
+            }
+            self.obj_cache.get_mut().unwrap_or_else(|e| e.into_inner()).clear(&self.device);
+            if self.pipeline_cache != vk::PipelineCache::null() {
+                self.device.destroy_pipeline_cache(self.pipeline_cache, None);
             }
             self.device.destroy_device(None);
             self.instance.destroy_instance(None);
