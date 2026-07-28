@@ -58,6 +58,9 @@ pub enum ResourceError {
     BadDims,
     /// Backing segments don't cover the blob, or a length sum overflowed.
     BackingTooSmall,
+    /// More than one backing segment. See [`ResourceTable::attach_backing`] — the host requires ONE
+    /// contiguous segment, and this is the single place that contract is enforced.
+    BackingNotContiguous { segments: usize },
 }
 
 /// Per-VM resource table. Constructed empty; reset on device reset.
@@ -95,17 +98,43 @@ impl ResourceTable {
     /// `RESOURCE_ATTACH_BACKING`: record the guest-physical segments backing a blob. The segment
     /// lengths must sum to at least the blob size (overflow-safe), or it is rejected — so a later
     /// backing-relative access can never read past what the guest actually provided.
+    ///
+    /// **EXACTLY ONE SEGMENT.** The wire carries a count, so a payload may name several, but every
+    /// host consumer of a blob needs one contiguous host range for the whole resource: the scanout
+    /// present hands the address to the damage-present machinery, and a forwarded texture is mapped
+    /// as a single slice. Neither can be expressed over a scatter list without gathering into a copy,
+    /// which is the one thing the data plane is built to avoid.
+    ///
+    /// This is a real constraint on the protocol, not an unfinished feature, so it is enforced HERE —
+    /// once, at the boundary, with a named error — rather than rediscovered at each use site. It used
+    /// to be two separate `_ => skip` arms deep inside the present and texture paths, which read like
+    /// a half-finished implementation and made a rejected resource look like a dropped frame with no
+    /// explanation. The guest KMD allocates blob backing with a single `dma_alloc_coherent` and its
+    /// two emit sites both send `num_entries = IGPU_BACKING_SEGMENTS` (1), so a conforming guest never
+    /// trips this; a payload that does is malformed and is refused, not partially honoured.
     pub fn attach_backing(&mut self, res_id: u32, segments: &[BackingSegment]) -> Result<(), ResourceError> {
         let res = self.resources.get_mut(&res_id).ok_or(ResourceError::Unknown(res_id))?;
-        let mut total: u64 = 0;
-        for s in segments {
-            total = total.checked_add(s.len).ok_or(ResourceError::BackingTooSmall)?;
-        }
-        if total < res.size {
+        let [seg] = segments else {
+            return Err(ResourceError::BackingNotContiguous { segments: segments.len() });
+        };
+        // One segment, so the coverage check is a single comparison — no sum, and no overflow to
+        // guard against. The summing loop that used to be here could not overflow either once the
+        // count was fixed at one, and an unreachable guard is worse than none: it implies a case that
+        // cannot happen.
+        if seg.len < res.size {
             return Err(ResourceError::BackingTooSmall);
         }
-        res.backing = segments.to_vec();
+        res.backing = vec![*seg];
         Ok(())
+    }
+
+    /// The single contiguous host-visible guest range backing `res_id`, or `None` when the resource
+    /// is unknown or has no backing yet.
+    ///
+    /// The one accessor for a blob's backing address. `attach_backing` guarantees exactly one
+    /// segment, so this cannot fail for a segment-count reason and callers do not re-check it.
+    pub fn backing_range(&self, res_id: u32) -> Option<BackingSegment> {
+        self.resources.get(&res_id)?.backing.first().copied()
     }
 
     /// `SET_SCANOUT_BLOB`: bind a scanout head to a resource. Fail-closed on unknown resource,
@@ -204,6 +233,42 @@ mod tests {
         assert_eq!(t.create_blob(9999, 1, 64), Err(ResourceError::TableFull));
     }
 
+    /// A scatter list is REFUSED, not partially honoured.
+    ///
+    /// The wire carries a segment count, so a payload can name several, and the host used to accept
+    /// them and then bail deep inside the present and texture paths with a `_ => skip` arm each. That
+    /// read like an unfinished feature and made a refused resource indistinguishable from a dropped
+    /// frame. Every consumer needs ONE contiguous host range, so the constraint is real and belongs
+    /// at the boundary — this pins it there.
+    #[test]
+    fn attach_backing_refuses_a_scatter_list() {
+        let mut t = ResourceTable::new();
+        t.create_blob(1, 0, 8192).expect("create");
+        assert_eq!(
+            t.attach_backing(
+                1,
+                &[
+                    BackingSegment { addr: 0x1000, len: 4096 },
+                    BackingSegment { addr: 0x9000, len: 4096 },
+                ],
+            ),
+            Err(ResourceError::BackingNotContiguous { segments: 2 }),
+            "a two-segment backing was accepted — a consumer would later see only the first"
+        );
+        assert_eq!(
+            t.attach_backing(1, &[]),
+            Err(ResourceError::BackingNotContiguous { segments: 0 }),
+            "an empty backing was accepted"
+        );
+        assert!(t.backing_range(1).is_none(), "a refused backing was still recorded");
+        t.attach_backing(1, &[BackingSegment { addr: 0x1000, len: 8192 }]).expect("one segment");
+        assert_eq!(
+            t.backing_range(1),
+            Some(BackingSegment { addr: 0x1000, len: 8192 }),
+            "the accepted segment is not what backing_range reports"
+        );
+    }
+
     #[test]
     fn attach_backing_must_cover_the_blob() {
         let mut t = ResourceTable::new();
@@ -213,34 +278,18 @@ mod tests {
             t.attach_backing(2, &[BackingSegment { addr: 0x1000, len: 8192 }]),
             Err(ResourceError::Unknown(2))
         );
-        // Segments that don't cover the size are rejected.
+        // A segment that doesn't cover the size is rejected, so no backing-relative access can ever
+        // read past what the guest actually provided.
         assert_eq!(
             t.attach_backing(1, &[BackingSegment { addr: 0x1000, len: 4096 }]),
             Err(ResourceError::BackingTooSmall)
         );
-        // Enough coverage (possibly split) is accepted.
-        assert!(t
-            .attach_backing(
-                1,
-                &[
-                    BackingSegment { addr: 0x1000, len: 4096 },
-                    BackingSegment { addr: 0x9000, len: 4096 },
-                ],
-            )
-            .is_ok());
-        assert_eq!(t.get(1).unwrap().backing.len(), 2);
-        // A hostile length sum that overflows u64 is rejected, not wrapped.
-        assert_eq!(
-            t.attach_backing(
-                1,
-                &[
-                    BackingSegment { addr: 0, len: u64::MAX },
-                    BackingSegment { addr: 0, len: 8192 },
-                ],
-            ),
-            Err(ResourceError::BackingTooSmall)
-        );
+        // Exact coverage, and more than the blob needs, are both fine.
+        assert!(t.attach_backing(1, &[BackingSegment { addr: 0x1000, len: 8192 }]).is_ok());
+        assert!(t.attach_backing(1, &[BackingSegment { addr: 0x1000, len: 16384 }]).is_ok());
+        assert_eq!(t.get(1).unwrap().backing.len(), 1);
     }
+
 
     #[test]
     fn set_scanout_validates_dims_and_stride() {

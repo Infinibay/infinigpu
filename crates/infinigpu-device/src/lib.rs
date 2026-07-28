@@ -1679,9 +1679,14 @@ pub struct InfinigpuBackend {
     present_vram: bool,
     /// Presents that fell back to guest RAM — see the [PRESENT-VRAM] miss log.
     present_resident_miss: u64,
-    /// The write sequence of the surface the last resident-sourced present delivered, so the next one
-    /// can tell whether the frame moved without touching a pixel.
-    last_present_seq: Option<u64>,
+    /// `(scanout address, write sequence)` of the last present, so the next one can tell whether the
+    /// frame moved without touching a pixel — and whether it is even looking at the same buffer.
+    ///
+    /// **The address is half the answer, not bookkeeping.** A compositor rotates several framebuffers
+    /// (this one cycles through eight or more), and the sequences are per-surface counters: comparing
+    /// buffer B's against buffer A's compares unrelated numbers. The address is also what makes the
+    /// incremental damage patch legal — see `need_full`.
+    last_present: Option<(u64, u64)>,
     /// Compute the streamer's "did this frame change?" answer while swizzling the damaged rows
     /// (see [`swizzle_row_tracking`]) instead of letting the streamer re-derive it by hashing the
     /// whole surface. Default **on**; `INFINIGPU_PRESENT_HINT=0` restores the hashing path for an
@@ -1853,7 +1858,7 @@ impl InfinigpuBackend {
             present_from_resident: 0,
             present_vram: std::env::var("INFINIGPU_PRESENT_VRAM").as_deref() != Ok("0"),
             present_resident_miss: 0,
-            last_present_seq: None,
+            last_present: None,
             present_verify_hit: 0,
             present_verify_exact: 0,
             present_hint: std::env::var("INFINIGPU_PRESENT_HINT")
@@ -2428,17 +2433,13 @@ impl InfinigpuBackend {
                 return;
             };
             let (width, height, pitch, format) = (b.width, b.height, b.stride, b.format);
-            let Some(r) = self.resources.get(res_id) else { return };
-            // Phase-1 shortcut: a single contiguous backing segment (dma_alloc_coherent). Multi-
-            // segment scatter-gather is a later rung.
-            let backing_addr = match r.backing.as_slice() {
-                [seg] => seg.addr,
-                _ => {
-                    log::warn!("flush ctx={ctx}: res {res_id} backing not single-segment — skipped");
-                    return;
-                }
+            // `attach_backing` refused anything but one contiguous segment, so this is `None` only
+            // for a resource that never got backing at all.
+            let Some(seg) = self.resources.backing_range(res_id) else {
+                log::warn!("flush ctx={ctx}: res {res_id} has no backing attached — skipped");
+                return;
             };
-            (width, height, pitch, format, backing_addr)
+            (width, height, pitch, format, seg.addr)
         };
 
         // RESIDENCY SNAPSHOT then invalidate — in that order, and here rather than at the top of
@@ -2549,13 +2550,10 @@ impl InfinigpuBackend {
     /// single `unsafe` that turns it back into a slice lives in
     /// [`OwnedForwardedDraw::textures_view`], where the safety argument is written down.
     fn map_resource_pixels(&self, res_id: u32, len: usize) -> Option<usize> {
-        let r = self.resources.get(res_id)?;
-        // Single contiguous backing only (CMA GEM), covering the whole texture — same shortcut as
-        // present_resource_flush; multi-segment scatter is a later rung.
-        let addr = match r.backing.as_slice() {
-            [seg] if (seg.len as usize) >= len => seg.addr,
-            _ => return None,
-        };
+        // One contiguous segment is guaranteed by `attach_backing`; the length check is the real one,
+        // and it is what stops a texture view from running past the backing the guest provided.
+        let seg = self.resources.backing_range(res_id).filter(|s| (s.len as usize) >= len)?;
+        let addr = seg.addr;
         // SAFETY: nothing is dereferenced here; the pointer is range-validated and handed on as an
         // address, and every deref site documents its own liveness argument.
         unsafe { self.dma.host_ptr(addr, len) }.map(|p| p as usize)
@@ -3510,7 +3508,16 @@ impl InfinigpuBackend {
         // copy it again (strictly more work than the full path). Detect that and take the full path,
         // reading straight into the persistent surface.
         let full_damage = dx == 0 && dy == 0 && dw == w && dh == h;
-        let need_full = full_damage || !matches!(&self.last_scanout, Some(b) if b.w == w && b.h == h);
+        // **A DIFFERENT SCANOUT BUFFER FORCES A FULL REBUILD.** The persistent surface is one buffer;
+        // the guest presents from several in rotation, and its damage rect is relative to the buffer
+        // it is presenting — everything OUTSIDE that rect is whatever that buffer held when the
+        // compositor last drew into it, which is one or two frames behind what our merged surface
+        // holds. Patching B's damage over A's content is the buffer-age bug, and it shows on screen
+        // as the desktop flickering between two or three nearly-identical frames.
+        let same_buffer = matches!(self.last_present, Some((addr, _)) if addr == sp.scanout_addr);
+        let need_full = full_damage
+            || !same_buffer
+            || !matches!(&self.last_scanout, Some(b) if b.w == w && b.h == h);
 
         // Per-hop present timing (opt-in, env INFINIGPU_PROFILE). Every hop below runs INLINE on the
         // vfio-user callback thread with the guest vCPU parked, so it is frame latency the guest pays,
@@ -3542,6 +3549,10 @@ impl InfinigpuBackend {
         let t_resident = std::time::Instant::now();
         let mut from_resident = false;
         let mut resident_us = 0u64;
+        // The write sequence this present delivered. Zero on the guest-RAM path, which has none —
+        // and that is the right value, because it makes the next resident present of this buffer
+        // compare against something it can never match and correctly report a change.
+        let mut present_seq = 0u64;
         // `bgra_is_copy` is also a FORMAT AGREEMENT check, not just an optimisation flag. The capture
         // only accepts a BGRA8 image, and the fallback below reads the same buffer as `sp.format`. If
         // the present says R8G8B8A8 while the resident surface is BGRA8, the two disagree about what
@@ -3574,9 +3585,11 @@ impl InfinigpuBackend {
             ) {
                 Some(seq) => {
                     // A surface we just invented holds nothing to compare against, so it changed by
-                    // construction — same rule branch A applies on a first frame or a resize.
-                    changed = !reused || self.last_present_seq != Some(seq);
-                    self.last_present_seq = Some(seq);
+                    // construction — same rule branch A applies on a first frame or a resize. A
+                    // different buffer is a change too: its sequence is its own counter, so comparing
+                    // it against the last buffer's would compare unrelated numbers.
+                    changed = !reused || self.last_present != Some((sp.scanout_addr, seq));
+                    present_seq = seq;
                     self.bytes_read_last = 0; // nothing was read out of guest RAM
                     self.last_scanout = Some(surface);
                     from_resident = true;
@@ -3695,6 +3708,11 @@ impl InfinigpuBackend {
             // (so a freshly-connected viewer still gets a frame) without reading guest RAM.
             self.bytes_read_last = 0;
         }
+
+        // Recorded for BOTH paths, in one place. `need_full` above reads the address to decide
+        // whether an incremental patch is even legal, so a present that took the guest-RAM path and
+        // did not record it would let the next one patch across a buffer switch.
+        self.last_present = Some((sp.scanout_addr, present_seq));
 
         self.present_count += 1;
         if self.present_count.is_multiple_of(120) {
