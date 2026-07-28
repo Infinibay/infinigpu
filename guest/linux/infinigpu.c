@@ -32,6 +32,11 @@
 #include <linux/io.h>
 #include <linux/mutex.h>
 #include <linux/uaccess.h>   /* copy_from_user, u64_to_user_ptr (forwarded-submit ioctl) */
+#include <linux/ktime.h>     /* the retire wait's deadline (igpu_wait_retire) */
+#include <linux/list.h>      /* the staging quarantine (igpu_device::fwd_quarantine) */
+#include <linux/slab.h>
+#include <linux/spinlock.h>
+#include <linux/sched/signal.h>   /* fatal_signal_pending — a killed task must leave the retire wait */
 
 #include <drm/drm_drv.h>
 #include <drm/drm_device.h>
@@ -85,6 +90,22 @@
 #define REG_DOORBELL_CMD0    0x3004
 
 #define DEV_MAGIC            0x49475055u  /* "IGPU" */
+
+/* REG_ABI_VERSION is `major << 16 | minor` (infinigpu_abi::ids::abi_version).
+ *
+ * This driver hand-mirrors the host's wire structs — the descriptor, the submit_cmd header, the
+ * VulkanWorkload, the blob messages, and the tex_format tag table in igpu_fwd_target_bpp — so those
+ * mirrors are only correct against a host that speaks a version it was written for. The probe used to
+ * read this register, PRINT it, and compare nothing: only DEV_MAGIC was validated before the driver
+ * started exchanging those structs. A host older than the fields we write (`VulkanWorkload::
+ * color_format` arrived in 0.16, and every forwarded submit stamps it) would parse our messages at
+ * the wrong offsets, which is a wrong render at best and a DMA to a misread address at worst.
+ *
+ * MAJOR must match exactly: it is what changes when the ring or descriptor layout itself changes.
+ * MINOR must be at least what our mirrors assume; a NEWER minor is fine by construction, because
+ * every step of this ABI is additive and a field we do not know is one we do not read. */
+#define IGPU_ABI_MAJOR       0u
+#define IGPU_ABI_MINOR_MIN   16u   /* VulkanWorkload::color_format — written by every forwarded submit */
 #define GLOBAL_CTRL_ENABLE   0x1u
 
 /* wire enums (infinigpu-abi wire) */
@@ -242,6 +263,27 @@ struct igpu_device {
 	void *ring2;                           /* [descriptors][payloads] (CMD_RING_BASE) */
 	dma_addr_t ring2_dma;
 	u32 next_res_id;
+	/* STAGING BUFFERS THE HOST MAY STILL READ. A forwarded submit publishes its coherent staging
+	 * buffer's guest-physical address in a ring descriptor and waits for the host to retire it. When
+	 * that wait FAILS — a timeout, or the task being killed — the descriptor is still live in the
+	 * ring with `payload_addr` pointing at those pages, so freeing them hands the host a window in
+	 * which it DMA-reads recycled memory, parses whatever is there as a workload, and DMA-WRITES
+	 * width*height*bpp bytes of rendered pixels to whatever scanout address it finds. A render-node
+	 * client can force the timeout just by flooding the 16-slot ring, which makes it an arbitrary
+	 * guest-physical write reachable from an unprivileged process.
+	 *
+	 * So a buffer whose submit did not retire is not freed: it moves here and is released only once
+	 * seqno_retired has passed the descriptor's seqno, i.e. once the host is provably done with it.
+	 * Drained opportunistically on later submits and at device teardown. */
+	struct list_head fwd_quarantine;
+	/* Staging buffers ready for reuse. Every forwarded submit used to dma_alloc_coherent() up to
+	 * 4 MiB of PHYSICALLY CONTIGUOUS memory and free it again — an order-10 allocation on the
+	 * per-frame hot path, which is both slow and the kind of request that fails first when memory
+	 * fragments, turning a transient allocator state into a lost device. They are pooled instead:
+	 * a submit takes one that is big enough, and returns it when the host is done. */
+	struct list_head fwd_free;
+	u32 fwd_free_count;
+	spinlock_t fwd_quarantine_lock;   /* guards both lists and fwd_free_count */
 	/* res_id currently bound to scanout head 0. The compositor triple-buffers (a distinct
 	 * blob res per FB), so the head must follow the flipped buffer: SET_SCANOUT_BLOB is
 	 * re-issued whenever the flushed res differs from this, else the host head keeps pointing
@@ -333,8 +375,8 @@ static u32 igpu_submit_scanout_damaged(struct igpu_device *idev, dma_addr_t fb,
 
 /* Forward decl: the ring-drainer producer is defined below, but the cursor submit (Phase-0 by
  * default) delegates to it in ring_drainer mode. */
-static u32 igpu_ring2_push(struct igpu_device *idev, u32 msg_type,
-			   const void *payload, u32 payload_len);
+static bool igpu_ring2_push(struct igpu_device *idev, u32 msg_type,
+			    const void *payload, u32 payload_len);
 
 /* Emit a CURSOR_UPDATE (msg_type 0x0042, no SUBMIT_CMD wrapper): the body sits directly after
  * the descriptor at data_offset = sizeof(descriptor). The host forwards it to a client-side
@@ -344,7 +386,6 @@ static u32 igpu_submit_cursor(struct igpu_device *idev, const struct igpu_cursor
 {
 	struct igpu_descriptor *d = idev->ring;
 	void *p = idev->ring + sizeof(*d);
-	u32 retired;
 	u64 seq;
 
 	mutex_lock(&idev->ring_lock);
@@ -357,8 +398,15 @@ static u32 igpu_submit_cursor(struct igpu_device *idev, const struct igpu_cursor
 	 * unadvanced ring2 tail and pops nothing). The 48-byte body fits a ring2 payload slot
 	 * (IGPU_RING2_PSTRIDE). */
 	if (idev->ring_drainer) {
-		retired = igpu_ring2_push(idev, MSG_CURSOR_UPDATE, cu, sizeof(*cu));
+		const bool pushed = igpu_ring2_push(idev, MSG_CURSOR_UPDATE, cu, sizeof(*cu));
+		const u32 retired = (u32)smp_load_acquire(&idev->ring2_idx->seqno_retired);
+
 		mutex_unlock(&idev->ring_lock);
+		/* Both callers discard this; a dropped cursor update is a stale sprite for one frame,
+		 * which the next motion event corrects. Traced rather than silent so a cursor that
+		 * sticks under load has an explanation in the log. */
+		if (!pushed)
+			drm_dbg(&idev->drm, "cursor update dropped: command ring full\n");
 		return retired;
 	}
 
@@ -378,9 +426,12 @@ static u32 igpu_submit_cursor(struct igpu_device *idev, const struct igpu_cursor
 	iowrite32(upper_32_bits(idev->ring_dma), idev->bar0 + REG_CMD_RING_BASE_HI);
 	iowrite32(1, idev->bar0 + REG_DOORBELL_CMD0);
 
-	retired = ioread32(idev->bar0 + REG_RETIRED_LO);
-	mutex_unlock(&idev->ring_lock);
-	return retired;
+	{
+		const u32 retired = ioread32(idev->bar0 + REG_RETIRED_LO);
+
+		mutex_unlock(&idev->ring_lock);
+		return retired;
+	}
 }
 
 /* ---- PR4 real ring-drainer producer (mirrors the interop-verified C reference in
@@ -390,9 +441,16 @@ static u32 igpu_submit_cursor(struct igpu_device *idev, const struct igpu_cursor
 /* SPSC push one message onto the real ring: stage the payload in this slot's payload region, fill
  * the descriptor, publish seqno_submit + tail (release), ring the doorbell (the host drains
  * synchronously in the non-posted write), and return the host-retired seqno. Caller holds
- * ring_lock. Returns 0 (and drops the message) if the ring is full — caller degrades to full-frame. */
-static u32 igpu_ring2_push(struct igpu_device *idev, u32 msg_type,
-			   const void *payload, u32 payload_len)
+ * ring_lock.
+ *
+ * Returns WHETHER THE MESSAGE WAS PUSHED. It used to return the host's retired seqno, which callers
+ * then tested as a success flag — and that cannot work in either direction: a successful push
+ * legitimately returns 0 while the host is still early (so a real registration was thrown away as a
+ * failure), and a full ring returns 0 too (so a dropped message was indistinguishable from a
+ * retired one). igpu_submit_3d already had to work around it by watching the seqno_submit delta
+ * instead. A caller that wants the retired seqno can read seqno_retired; nobody currently does. */
+static bool igpu_ring2_push(struct igpu_device *idev, u32 msg_type,
+			    const void *payload, u32 payload_len)
 {
 	struct igpu_ring_indices *idx = idev->ring2_idx;
 	u8 *descs = idev->ring2;
@@ -404,13 +462,18 @@ static u32 igpu_ring2_push(struct igpu_device *idev, u32 msg_type,
 	u64 seq;
 
 	if ((u32)(tail - head) >= IGPU_RING2_CAP)
-		return 0;
+		return false;
 	if (payload_len > IGPU_RING2_PSTRIDE)
-		return 0;
+		return false;
 
 	slot = tail & (IGPU_RING2_CAP - 1);
 	d = (struct igpu_descriptor *)(descs + slot * sizeof(*d));
-	seq = (u64)tail + 1;
+	/* MONOTONIC, not derived from the 32-bit ring index. `(u64)tail + 1` restarts at 1 every 2^32
+	 * pushes while seqno_submit/seqno_retired are u64 and every wait compares them as u64 — so after
+	 * the wrap `retired >= want` is false forever and every submit times out. Advancing seqno_submit
+	 * itself is the same fix the Rust producer took (infinigpu-ring: "the submit seqno does not
+	 * restart when the ring index wraps"), and it keeps the two producers describing one numbering. */
+	seq = idx->seqno_submit + 1;
 
 	memcpy(payloads + slot * IGPU_RING2_PSTRIDE, payload, payload_len);
 	d->msg_type = msg_type;
@@ -424,7 +487,53 @@ static u32 igpu_ring2_push(struct igpu_device *idev, u32 msg_type,
 	smp_store_release(&idx->tail, tail + 1);    /* slot visible before tail */
 
 	iowrite32(1, idev->bar0 + REG_DOORBELL_CMD0);
-	return (u32)smp_load_acquire(&idx->seqno_retired);
+	return true;
+}
+
+/* Has the host retired `want`? Wrap-safe: the seqnos are u64 and monotonic now, but a plain `>=`
+ * would still be the wrong shape to copy forward, and the signed-delta form costs nothing. */
+static bool igpu_seqno_passed(u64 retired, u64 want)
+{
+	return (s64)(retired - want) >= 0;
+}
+
+/* How long a submit waits for the host to retire it. The FIRST submit host-wide pays a one-time
+ * Vulkan init, which is why this is seconds rather than milliseconds; steady state is microseconds. */
+#define IGPU_RETIRE_TIMEOUT_MS 2000
+/* Spin this many times (at ~10 us) before sleeping. Steady-state retire lands inside this window, so
+ * the common case never pays a scheduler round trip; anything slower is a stall worth sleeping through
+ * rather than burning a CPU on. */
+#define IGPU_RETIRE_SPINS 64
+
+/* Wait for the host to retire `want`, or fail.
+ *
+ * This used to be `for (i = 0; i < 20000; i++) { ...; udelay(100); }` — up to two seconds of HARD CPU
+ * spin inside an ioctl, with no signal check. On a guest with as many vCPUs as GPU clients that is a
+ * core pinned per stalled submit, and a process blocked here could not be killed: udelay() does not
+ * schedule, so SIGKILL sat unhandled for the full two seconds. Sleeping also lets the host's own
+ * worker actually run on a single-vCPU guest, which a spin can starve.
+ *
+ * Returns 0 retired, -ERESTARTSYS if the task is being killed, -ETIMEDOUT if the deadline passed.
+ */
+static int igpu_wait_retire(struct igpu_device *idev, u64 want)
+{
+	const ktime_t deadline = ktime_add_ms(ktime_get(), IGPU_RETIRE_TIMEOUT_MS);
+	int spins = IGPU_RETIRE_SPINS;
+
+	for (;;) {
+		if (igpu_seqno_passed(smp_load_acquire(&idev->ring2_idx->seqno_retired), want))
+			return 0;
+		if (spins > 0) {
+			spins--;
+			udelay(10);
+			continue;
+		}
+		if (fatal_signal_pending(current))
+			return -ERESTARTSYS;
+		if (ktime_after(ktime_get(), deadline))
+			return -ETIMEDOUT;
+		usleep_range(50, 200);
+	}
 }
 
 /* Like igpu_ring2_push, but the payload lives OUT-OF-LINE at the absolute guest-physical address
@@ -449,7 +558,7 @@ static u32 igpu_ring2_push_abs(struct igpu_device *idev, u32 msg_type,
 
 	slot = tail & (IGPU_RING2_CAP - 1);
 	d = (struct igpu_descriptor *)(descs + slot * sizeof(*d));
-	seq = (u64)tail + 1;
+	seq = idx->seqno_submit + 1;   /* monotonic — see igpu_ring2_push */
 
 	d->msg_type = msg_type;
 	d->flags = IGPU_DESC_F_PAYLOAD_ABS;
@@ -508,14 +617,7 @@ static int igpu_submit_3d(struct igpu_device *idev, const struct igpu_vulkan_wor
 	if (!want)
 		return -EBUSY;   /* ring stayed full — a real ICD would back-pressure further */
 
-	/* Wait for the host to retire our seqno. The first submit host-wide pays a one-time GPU
-	 * (Vulkan) init, so allow up to ~2s; steady-state completes in microseconds. */
-	for (i = 0; i < 20000; i++) {
-		if (smp_load_acquire(&idev->ring2_idx->seqno_retired) >= want)
-			return 0;
-		udelay(100);
-	}
-	return -ETIMEDOUT;
+	return igpu_wait_retire(idev, want);
 }
 
 /* DRM_IOCTL_INFINIGPU_SUBMIT3D: the render-node entrypoint. Replay one hand-rolled Vulkan workload
@@ -570,11 +672,13 @@ static int igpu_ioctl_submit3d(struct drm_device *dev, void *data, struct drm_fi
  * submit_cmd header + forwarded body) on the command ring via PAYLOAD_ABS and wait for the host to
  * retire it. Same push-detect-retire dance as igpu_submit_3d; the caller must keep the DMA buffer
  * alive until this returns (the host DMA-reads it during the synchronous doorbell). */
-static int igpu_submit_forwarded(struct igpu_device *idev, dma_addr_t staging_dma, u32 total_len)
+static int igpu_submit_forwarded(struct igpu_device *idev, dma_addr_t staging_dma, u32 total_len,
+				 u64 *out_seqno)
 {
 	u64 want = 0;
 	int i;
 
+	*out_seqno = 0;
 	for (i = 0; i < 64; i++) {
 		u64 before, after;
 
@@ -592,15 +696,12 @@ static int igpu_submit_forwarded(struct igpu_device *idev, dma_addr_t staging_dm
 		udelay(50);
 	}
 	if (!want)
-		return -EBUSY;
+		return -EBUSY;   /* nothing was published, so the caller's buffer is not referenced */
 
-	/* First submit host-wide pays a one-time GPU (Vulkan) init — allow ~2s; steady state is µs. */
-	for (i = 0; i < 20000; i++) {
-		if (smp_load_acquire(&idev->ring2_idx->seqno_retired) >= want)
-			return 0;
-		udelay(100);
-	}
-	return -ETIMEDOUT;
+	/* Reported even on failure: the descriptor IS live at this seqno, and the caller needs it to
+	 * decide whether its staging buffer can be freed or has to be quarantined. */
+	*out_seqno = want;
+	return igpu_wait_retire(idev, want);
 }
 
 /* Largest forwarded body we stage in one physically-contiguous coherent buffer. With sampled textures
@@ -613,6 +714,110 @@ static int igpu_submit_forwarded(struct igpu_device *idev, dma_addr_t staging_dm
  * A frame that outgrows this needs the vertex/SSBO data moved by-reference too (a follow-up), not a
  * bigger contiguous alloc. Still bounds a hostile allocation. */
 #define IGPU_FWD_MAX_PAYLOAD (4u << 20)
+
+/* One staging buffer the host may still be reading — see igpu_device::fwd_quarantine. */
+struct igpu_fwd_staging {
+	struct list_head link;
+	void *cpu;
+	dma_addr_t dma;
+	size_t len;
+	u64 seqno;      /* free once seqno_retired has passed this */
+};
+
+/* How many spare staging buffers to keep. A compositor frame is one submit at a time, so one buffer
+ * covers steady state; the rest absorb a burst of concurrent GL clients without the pool thrashing.
+ * Anything beyond this is freed on return rather than held — the buffers are large. */
+#define IGPU_FWD_POOL_MAX 4
+
+/* Return a staging buffer to the pool, or free it if the pool is full. May sleep. */
+static void igpu_fwd_staging_put(struct igpu_device *idev, struct igpu_fwd_staging *st)
+{
+	bool keep;
+
+	spin_lock(&idev->fwd_quarantine_lock);
+	keep = idev->fwd_free_count < IGPU_FWD_POOL_MAX;
+	if (keep) {
+		list_add(&st->link, &idev->fwd_free);
+		idev->fwd_free_count++;
+	}
+	spin_unlock(&idev->fwd_quarantine_lock);
+
+	if (!keep) {
+		dma_free_coherent(idev->drm.dev, st->len, st->cpu, st->dma);
+		kfree(st);
+	}
+}
+
+/* Move every quarantined buffer the host is provably done with back into the pool. Cheap and
+ * amortised: called at the top of each forwarded submit, so a transient stall self-heals on the next
+ * frame without needing a worker. */
+static void igpu_fwd_quarantine_drain(struct igpu_device *idev)
+{
+	u64 retired;
+	LIST_HEAD(reclaimed);
+	struct igpu_fwd_staging *st, *tmp;
+
+	if (list_empty(&idev->fwd_quarantine))
+		return;
+
+	retired = smp_load_acquire(&idev->ring2_idx->seqno_retired);
+	spin_lock(&idev->fwd_quarantine_lock);
+	list_for_each_entry_safe(st, tmp, &idev->fwd_quarantine, link)
+		if (igpu_seqno_passed(retired, st->seqno))
+			list_move(&st->link, &reclaimed);
+	spin_unlock(&idev->fwd_quarantine_lock);
+
+	/* Outside the lock: the put may free, and dma_free_coherent() can sleep. */
+	list_for_each_entry_safe(st, tmp, &reclaimed, link) {
+		list_del(&st->link);
+		igpu_fwd_staging_put(idev, st);
+	}
+}
+
+/* A staging buffer of at least `need` bytes: reused from the pool when one fits, else allocated.
+ *
+ * Allocations are rounded to a power of two so a stream of slightly-different payload sizes settles on
+ * a handful of reusable sizes instead of missing the pool every frame. Returns NULL on failure. */
+static struct igpu_fwd_staging *igpu_fwd_staging_get(struct igpu_device *idev, size_t need)
+{
+	struct igpu_fwd_staging *st, *tmp, *found = NULL;
+	size_t len;
+
+	spin_lock(&idev->fwd_quarantine_lock);
+	list_for_each_entry_safe(st, tmp, &idev->fwd_free, link) {
+		if (st->len < need)
+			continue;
+		list_del(&st->link);
+		idev->fwd_free_count--;
+		found = st;
+		break;
+	}
+	spin_unlock(&idev->fwd_quarantine_lock);
+	if (found)
+		return found;
+
+	len = roundup_pow_of_two(need);
+	found = kzalloc(sizeof(*found), GFP_KERNEL);
+	if (!found)
+		return NULL;
+	found->cpu = dma_alloc_coherent(idev->drm.dev, len, &found->dma, GFP_KERNEL);
+	if (!found->cpu) {
+		kfree(found);
+		return NULL;
+	}
+	found->len = len;
+	return found;
+}
+
+/* Park a staging buffer whose submit did not retire, so it goes back into circulation only once the
+ * host is provably done reading it. */
+static void igpu_fwd_quarantine_add(struct igpu_device *idev, struct igpu_fwd_staging *st, u64 seqno)
+{
+	st->seqno = seqno;
+	spin_lock(&idev->fwd_quarantine_lock);
+	list_add_tail(&st->link, &idev->fwd_quarantine);
+	spin_unlock(&idev->fwd_quarantine_lock);
+}
 
 /* Bytes the host writes back per pixel for a forwarded render target in wire tag `tag`
  * (infinigpu_abi::wire::tex_format — guest/icd/infinigpu_forwarded.h has the authoritative list;
@@ -658,10 +863,12 @@ static int igpu_ioctl_submit_forwarded(struct drm_device *dev, void *data, struc
 	struct drm_gem_dma_object *dma_obj;
 	struct igpu_submit_cmd *sc;
 	struct igpu_vulkan_workload *wl;
+	struct igpu_fwd_staging *stage;
 	dma_addr_t staging_dma;
 	void *staging;
 	u32 total_len, bpp;
 	u64 need;
+	u64 submitted_seqno = 0;
 	int ret;
 
 	if (!idev->ring_drainer)
@@ -669,6 +876,10 @@ static int igpu_ioctl_submit_forwarded(struct drm_device *dev, void *data, struc
 	if (args->width == 0 || args->height == 0 ||
 	    args->width > 16384 || args->height > 16384)
 		return -EINVAL;
+
+	/* Release anything an earlier stalled submit parked, now that the host has moved on. Doing it
+	 * here rather than from a worker keeps the recovery on the path that caused the stall. */
+	igpu_fwd_quarantine_drain(idev);
 	/* The body must at least contain the VulkanWorkload we patch; cap it to bound the DMA alloc. */
 	if (args->payload_len < sizeof(struct igpu_vulkan_workload) ||
 	    args->payload_len > IGPU_FWD_MAX_PAYLOAD)
@@ -683,11 +894,13 @@ static int igpu_ioctl_submit_forwarded(struct drm_device *dev, void *data, struc
 	 * copy would validate bytes the guest is still free to change before we copy them. */
 
 	total_len = sizeof(struct igpu_submit_cmd) + args->payload_len;
-	staging = dma_alloc_coherent(idev->drm.dev, total_len, &staging_dma, GFP_KERNEL);
-	if (!staging) {
+	stage = igpu_fwd_staging_get(idev, total_len);
+	if (!stage) {
 		drm_gem_object_put(obj);
 		return -ENOMEM;
 	}
+	staging = stage->cpu;
+	staging_dma = stage->dma;
 
 	/* [submit_cmd header][forwarded body]. Copy the body from userspace first, then stamp the
 	 * header and the fields the host trusts for its DMA writeback (width/height/scanout_addr) — we
@@ -727,10 +940,19 @@ static int igpu_ioctl_submit_forwarded(struct drm_device *dev, void *data, struc
 
 	wl->scanout_addr = dma_obj->dma_addr;   /* host DMA-writes the render here (validated size) */
 
-	ret = igpu_submit_forwarded(idev, staging_dma, total_len);
+	ret = igpu_submit_forwarded(idev, staging_dma, total_len, &submitted_seqno);
 
 out:
-	dma_free_coherent(idev->drm.dev, total_len, staging, staging_dma);
+	/* RECYCLE ONLY WHAT THE HOST IS DONE WITH. `submitted_seqno` is non-zero exactly when a
+	 * descriptor carrying this buffer's address was published, and `ret` says whether the host
+	 * retired it. An unretired descriptor still points here, so the buffer is quarantined instead —
+	 * see igpu_device::fwd_quarantine for what handing it back would give a hostile caller. Errors
+	 * BEFORE the push (copy_from_user, a bad format, a too-small target) never published anything, so
+	 * those return to the pool immediately, which is the common failure. */
+	if (submitted_seqno && ret)
+		igpu_fwd_quarantine_add(idev, stage, submitted_seqno);
+	else
+		igpu_fwd_staging_put(idev, stage);
 	drm_gem_object_put(obj);
 	return ret;
 }
@@ -751,8 +973,19 @@ static u32 igpu_blob_register(struct igpu_device *idev, dma_addr_t addr, u64 siz
 		return 0;
 	ab.h.res_id = res_id; ab.h.num_entries = 1;
 	ab.e.addr = addr; ab.e.length = size;
-	if (!igpu_ring2_push(idev, MSG_RESOURCE_ATTACH_BACKING, &ab, sizeof(ab)))
+	if (!igpu_ring2_push(idev, MSG_RESOURCE_ATTACH_BACKING, &ab, sizeof(ab))) {
+		/* THE CREATE LANDED AND THE BACKING DID NOT, so the host now holds a blob with no pages
+		 * that nothing will ever reference again. Returning 0 without this leaves it there for
+		 * the lifetime of the VM — and a ring full enough to drop the second message is exactly
+		 * the state a caller retries in, so the leak compounds under the load that caused it.
+		 * The DESTROY can itself be dropped (the ring is full, after all), which is why it is
+		 * attempted rather than assumed. */
+		if (!igpu_ring2_push(idev, MSG_RESOURCE_DESTROY, &res_id, sizeof(res_id)))
+			drm_dbg(&idev->drm,
+				"blob res %u created without backing and could not be destroyed: "
+				"the command ring is full\n", res_id);
 		return 0;
+	}
 	return res_id;
 }
 
@@ -760,6 +993,109 @@ static u32 igpu_blob_register(struct igpu_device *idev, dma_addr_t addr, u64 siz
  * length) as a host blob and hand the res_id back to userspace. The ICD uses it so a compositor's window
  * textures ride the host's guest-page mapping (zero contiguous-DMA payload) instead of being inlined in
  * the forwarded submit — an 8 MiB texture can't fit the 1 MiB IGPU_FWD_MAX_PAYLOAD cap. */
+/* ---- Per-client blob ownership ----
+ *
+ * A res_id is a host-wide name, and DRM_IOCTL_INFINIGPU_UNREGISTER_BLOB used to accept ANY of them
+ * from ANY DRM_RENDER_ALLOW client: an unprivileged process could destroy another VM client's
+ * textures — or the DISPLAY path's scanout blob, which the KMS code registers and the host then
+ * flushes into, by walking the small dense res_id space. There was also no .postclose, so every blob
+ * a client held when it crashed stayed alive host-side for the lifetime of the VM; a compositor
+ * restart loop leaks them steadily.
+ *
+ * So a blob now belongs to the drm_file that registered it. Only its owner can destroy it, and
+ * whatever an owner still holds at close is destroyed for it. Resources the DISPLAY path registers
+ * belong to no file and are therefore unreachable from this ioctl, which is exactly right. */
+struct igpu_file_blob {
+	struct list_head link;
+	u32 res_id;
+};
+
+struct igpu_file {
+	struct list_head blobs;
+	struct mutex lock;   /* one client may register from several threads */
+};
+
+static int igpu_drm_open(struct drm_device *dev, struct drm_file *file)
+{
+	struct igpu_file *ifile = kzalloc(sizeof(*ifile), GFP_KERNEL);
+
+	if (!ifile)
+		return -ENOMEM;
+	INIT_LIST_HEAD(&ifile->blobs);
+	mutex_init(&ifile->lock);
+	file->driver_priv = ifile;
+	return 0;
+}
+
+/* Record a blob this client now owns. On allocation failure the blob is destroyed rather than left
+ * untracked: an untracked blob is one nobody can free and nobody can name, which is the leak this
+ * bookkeeping exists to prevent. Caller does NOT hold ring_lock. */
+static int igpu_file_blob_add(struct igpu_device *idev, struct drm_file *file, u32 res_id)
+{
+	struct igpu_file *ifile = file->driver_priv;
+	struct igpu_file_blob *fb;
+
+	if (!ifile)
+		return -EINVAL;
+	fb = kzalloc(sizeof(*fb), GFP_KERNEL);
+	if (!fb) {
+		mutex_lock(&idev->ring_lock);
+		igpu_ring2_push(idev, MSG_RESOURCE_DESTROY, &res_id, sizeof(res_id));
+		mutex_unlock(&idev->ring_lock);
+		return -ENOMEM;
+	}
+	fb->res_id = res_id;
+	mutex_lock(&ifile->lock);
+	list_add_tail(&fb->link, &ifile->blobs);
+	mutex_unlock(&ifile->lock);
+	return 0;
+}
+
+/* Claim `res_id` for destruction iff this client registered it. Returns true when the caller may go
+ * on to push RESOURCE_DESTROY; the entry is removed either way, so a double-unregister is a clean
+ * -ENOENT rather than a second destroy of a res_id the host may already have reassigned. */
+static bool igpu_file_blob_take(struct drm_file *file, u32 res_id)
+{
+	struct igpu_file *ifile = file->driver_priv;
+	struct igpu_file_blob *fb, *tmp;
+	bool found = false;
+
+	if (!ifile)
+		return false;
+	mutex_lock(&ifile->lock);
+	list_for_each_entry_safe(fb, tmp, &ifile->blobs, link) {
+		if (fb->res_id != res_id)
+			continue;
+		list_del(&fb->link);
+		kfree(fb);
+		found = true;
+		break;
+	}
+	mutex_unlock(&ifile->lock);
+	return found;
+}
+
+static void igpu_drm_postclose(struct drm_device *dev, struct drm_file *file)
+{
+	struct igpu_device *idev = to_igpu(dev);
+	struct igpu_file *ifile = file->driver_priv;
+	struct igpu_file_blob *fb, *tmp;
+
+	if (!ifile)
+		return;
+	/* Whatever this client still holds — including everything a CRASHED one left. */
+	mutex_lock(&idev->ring_lock);
+	list_for_each_entry_safe(fb, tmp, &ifile->blobs, link) {
+		igpu_ring2_push(idev, MSG_RESOURCE_DESTROY, &fb->res_id, sizeof(fb->res_id));
+		list_del(&fb->link);
+		kfree(fb);
+	}
+	mutex_unlock(&idev->ring_lock);
+	mutex_destroy(&ifile->lock);
+	kfree(ifile);
+	file->driver_priv = NULL;
+}
+
 static int igpu_ioctl_register_blob(struct drm_device *dev, void *data, struct drm_file *file)
 {
 	struct igpu_device *idev = to_igpu(dev);
@@ -768,6 +1104,7 @@ static int igpu_ioctl_register_blob(struct drm_device *dev, void *data, struct d
 	struct drm_gem_dma_object *dma_obj;
 	u64 end;
 	u32 res_id;
+	int ret;
 
 	if (!idev->ring_drainer)
 		return -ENODEV;   /* blob messages only exist on the real command ring */
@@ -788,6 +1125,12 @@ static int igpu_ioctl_register_blob(struct drm_device *dev, void *data, struct d
 
 	if (!res_id)
 		return -EBUSY;   /* ring full — the ICD falls back to inlining this texture's pixels */
+
+	/* Record the ownership BEFORE handing the id back, so there is no window in which the client
+	 * knows a res_id the kernel does not attribute to it. */
+	ret = igpu_file_blob_add(idev, file, res_id);
+	if (ret)
+		return ret;   /* the blob was destroyed on the way out — see igpu_file_blob_add */
 	args->res_id = res_id;
 	return 0;
 }
@@ -803,6 +1146,13 @@ static int igpu_ioctl_unregister_blob(struct drm_device *dev, void *data, struct
 		return -ENODEV;
 	if (!args->res_id)
 		return -EINVAL;
+	/* ONLY THE OWNER. Without this any DRM_RENDER_ALLOW client could destroy any res_id — another
+	 * client's textures, or the display path's scanout blob, which the host flushes frames into —
+	 * by walking the small dense id space. The claim also removes the entry, so a double
+	 * unregister is a clean -ENOENT instead of a second destroy of an id the host may have
+	 * reassigned by then. */
+	if (!igpu_file_blob_take(file, args->res_id))
+		return -ENOENT;
 	mutex_lock(&idev->ring_lock);
 	igpu_ring2_push(idev, MSG_RESOURCE_DESTROY, &args->res_id, sizeof(args->res_id));
 	mutex_unlock(&idev->ring_lock);
@@ -837,8 +1187,12 @@ static u32 igpu_resource_register(struct igpu_device *idev, dma_addr_t addr,
 		return 0;
 	ab.h.res_id = res_id; ab.h.num_entries = 1;
 	ab.e.addr = addr; ab.e.length = size;
-	if (!igpu_ring2_push(idev, MSG_RESOURCE_ATTACH_BACKING, &ab, sizeof(ab)))
+	/* Same unwind as igpu_blob_register: a create that lands without its backing is a host-side
+	 * resource nothing will ever name again. */
+	if (!igpu_ring2_push(idev, MSG_RESOURCE_ATTACH_BACKING, &ab, sizeof(ab))) {
+		igpu_ring2_push(idev, MSG_RESOURCE_DESTROY, &res_id, sizeof(res_id));
 		return 0;
+	}
 	/* Bind the freshly-created blob to scanout head 0 right here, the moment the host knows
 	 * the res exists (CREATE_BLOB + ATTACH_BACKING). This is the PROVEN-working initial bind
 	 * (removing it black-screened the single-buffer/greeter case — the per-flip rebind alone
@@ -846,8 +1200,12 @@ static u32 igpu_resource_register(struct igpu_device *idev, dma_addr_t addr,
 	 * per-flip rebind fires only when the compositor actually flips to a DIFFERENT buffer. */
 	sb.scanout_id = 0; sb.res_id = res_id; sb.width = w; sb.height = h;
 	sb.format = WIRE_FMT_XRGB8888; sb.stride = pitch;
-	if (!igpu_ring2_push(idev, MSG_SET_SCANOUT_BLOB, &sb, sizeof(sb)))
+	/* The bind is the last of the three, and a blob created and backed but never bound is still a
+	 * resource the host holds and the guest has forgotten — unwind it too. */
+	if (!igpu_ring2_push(idev, MSG_SET_SCANOUT_BLOB, &sb, sizeof(sb))) {
+		igpu_ring2_push(idev, MSG_RESOURCE_DESTROY, &res_id, sizeof(res_id));
 		return 0;
+	}
 	idev->scanout_res_id = res_id;
 
 	i = idev->fbcache_next;
@@ -1266,6 +1624,8 @@ static const struct drm_ioctl_desc igpu_ioctls[] = {
 static const struct drm_driver igpu_drm_driver = {
 	.driver_features = DRIVER_MODESET | DRIVER_ATOMIC | DRIVER_GEM | DRIVER_RENDER,
 	.fops = &igpu_fops,
+	.open = igpu_drm_open,
+	.postclose = igpu_drm_postclose,
 	.ioctls = igpu_ioctls,
 	.num_ioctls = ARRAY_SIZE(igpu_ioctls),
 	DRM_GEM_DMA_DRIVER_OPS,
@@ -1368,7 +1728,22 @@ static int igpu_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 		dev_err(&pdev->dev, "bad magic %#x (not an infinigpu device)\n", magic);
 		return -ENODEV;
 	}
-	dev_info(&pdev->dev, "infinigpu magic=%#x abi=%#x caps=%#x\n", magic, abi, caps);
+	if ((abi >> 16) != IGPU_ABI_MAJOR) {
+		dev_err(&pdev->dev,
+			"host wire ABI %u.%u has a different MAJOR than this driver's %u.x — the ring "
+			"and descriptor layout may differ, so refusing to bind\n",
+			abi >> 16, abi & 0xffff, IGPU_ABI_MAJOR);
+		return -ENODEV;
+	}
+	if ((abi & 0xffff) < IGPU_ABI_MINOR_MIN) {
+		dev_err(&pdev->dev,
+			"host wire ABI %u.%u is older than the %u.%u this driver's mirrored structs "
+			"assume — refusing to bind rather than exchange messages at the wrong offsets\n",
+			abi >> 16, abi & 0xffff, IGPU_ABI_MAJOR, IGPU_ABI_MINOR_MIN);
+		return -ENODEV;
+	}
+	dev_info(&pdev->dev, "infinigpu magic=%#x abi=%u.%u caps=%#x\n",
+		 magic, abi >> 16, abi & 0xffff, caps);
 
 	idev = devm_drm_dev_alloc(&pdev->dev, &igpu_drm_driver, struct igpu_device, drm);
 	if (IS_ERR(idev))
@@ -1382,6 +1757,9 @@ static int igpu_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 	idev->accel_cursor = !!(caps & CAP_CURSOR_PLANE);
 #endif
 	mutex_init(&idev->ring_lock);
+	INIT_LIST_HEAD(&idev->fwd_quarantine);
+	INIT_LIST_HEAD(&idev->fwd_free);
+	spin_lock_init(&idev->fwd_quarantine_lock);
 	pci_set_drvdata(pdev, idev);
 
 	idev->ring = dmam_alloc_coherent(&pdev->dev, PAGE_SIZE, &idev->ring_dma, GFP_KERNEL);
@@ -1484,12 +1862,55 @@ static int igpu_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 	return 0;
 }
 
+/* Stop the device before its memory goes away.
+ *
+ * remove/shutdown used to unregister the DRM device and return: GLOBAL_CTRL still enabled,
+ * CMD_RING_BASE/CMD_RING_INDEX still pointing at the ring and the index page, bus mastering still on.
+ * Those pages are devres-managed, so they are freed moments later — and anything the host had queued
+ * would then DMA into memory the kernel had handed to someone else. On `rmmod` that is a rare race; on
+ * a kexec or a reboot, where the next kernel is loading into exactly those pages, it is not.
+ *
+ * Order matters: point the device away from the ring FIRST, then disable it, then drop bus mastering,
+ * so no step leaves a window where the device is live and its pointers are stale. */
+static void igpu_quiesce(struct igpu_device *idev)
+{
+	if (idev->bar0) {
+		iowrite32(0, idev->bar0 + REG_CMD_RING_INDEX_LO);
+		iowrite32(0, idev->bar0 + REG_CMD_RING_INDEX_HI);
+		iowrite32(0, idev->bar0 + REG_CMD_RING_BASE_LO);
+		iowrite32(0, idev->bar0 + REG_CMD_RING_BASE_HI);
+		iowrite32(0, idev->bar0 + REG_GLOBAL_CTRL);
+		/* Post the writes before the device can be torn down under us. */
+		(void)ioread32(idev->bar0 + REG_GLOBAL_CTRL);
+	}
+	pci_clear_master(to_pci_dev(idev->drm.dev));
+
+	/* The device is stopped and can no longer read any of it, so everything parked is releasable —
+	 * including entries whose seqno never retired, which is the whole reason they were parked. */
+	{
+		struct igpu_fwd_staging *st, *tmp;
+
+		list_for_each_entry_safe(st, tmp, &idev->fwd_quarantine, link) {
+			list_del(&st->link);
+			dma_free_coherent(idev->drm.dev, st->len, st->cpu, st->dma);
+			kfree(st);
+		}
+		list_for_each_entry_safe(st, tmp, &idev->fwd_free, link) {
+			list_del(&st->link);
+			dma_free_coherent(idev->drm.dev, st->len, st->cpu, st->dma);
+			kfree(st);
+		}
+		idev->fwd_free_count = 0;
+	}
+}
+
 static void igpu_remove(struct pci_dev *pdev)
 {
 	struct igpu_device *idev = pci_get_drvdata(pdev);
 
 	drm_dev_unregister(&idev->drm);
 	drm_atomic_helper_shutdown(&idev->drm);
+	igpu_quiesce(idev);
 }
 
 static void igpu_shutdown(struct pci_dev *pdev)
@@ -1497,6 +1918,8 @@ static void igpu_shutdown(struct pci_dev *pdev)
 	struct igpu_device *idev = pci_get_drvdata(pdev);
 
 	drm_atomic_helper_shutdown(&idev->drm);
+	/* The reason this matters most: on kexec the NEXT kernel loads into these very pages. */
+	igpu_quiesce(idev);
 }
 
 static const struct pci_device_id igpu_ids[] = {

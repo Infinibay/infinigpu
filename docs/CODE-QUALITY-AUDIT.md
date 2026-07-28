@@ -31,13 +31,13 @@ code, stale docs, naming.
 independent passes that converged). They are kept separate and closed together, because each states a
 consequence the others do not.
 
-**Progress: 21/104 closed.**
+**Progress: 29/104 closed.**
 
 
 | Component | Total | Closed | Open | 🔴 open |
 |---|---:|---:|---:|---:|
 | Guest ICD (the Vulkan driver inside the VM) | 28 | 16 | 12 | 1 |
-| Guest KMD (the DRM kernel module) | 13 | 0 | 13 | 8 |
+| Guest KMD (the DRM kernel module) | 13 | 8 | 5 | 0 |
 | Wire ABI and ring | 6 | 2 | 4 | 3 |
 | Host device server (vfio-user PCI model) | 17 | 2 | 15 | 2 |
 | Host replay (Vulkan execution on the real GPU) | 22 | 1 | 21 | 10 |
@@ -324,7 +324,7 @@ The ring2 producer synchronises with the host using smp_load_acquire/smp_store_r
 
 **Final code would be.** Use virt_store_release()/virt_load_acquire() (asm/barrier.h, as virtio_config.h does) for the tail publish and the head/seqno_retired observations, and WRITE_ONCE/READ_ONCE for idx->seqno_submit and idx->tail, so the ordering survives a UP build and the compiler cannot tear or hoist accesses to host-visible memory.
 
-### [ ] A093 — `guest/linux/infinigpu.c:413` — 🔴 risk · effort small
+### [x] A093 — `guest/linux/infinigpu.c:413` — 🔴 risk · effort small
 
 Ring seqnos are derived from the 32-bit tail (`seq = (u64)tail + 1` at lines 413 and 452) and then compared as u64 against seqno_retired with a plain `>=` at lines 514 and 599; igpu_ring2_push additionally truncates the retired seqno to u32 on return (line 427).
 
@@ -332,7 +332,9 @@ Ring seqnos are derived from the 32-bit tail (`seq = (u64)tail + 1` at lines 413
 
 **Final code would be.** Keep a genuine 64-bit monotonic submit counter in struct igpu_device, write it to idx->seqno_submit and the descriptor's seqno, and compare completion with wrap-safe signed arithmetic ((s64)(retired - want) >= 0). Drop the (u32) cast on the retired value returned from igpu_ring2_push/igpu_ring2_push_abs.
 
-### [ ] A094 — `guest/linux/infinigpu.c:513` — 🔴 risk · effort large
+**Closed — both ring producers derive the seqno from seqno_submit instead of the 32-bit tail, so it no longer restarts every 2^32 pushes and strands every u64 wait; comparisons go through the wrap-safe igpu_seqno_passed. Same fix the Rust producer took, so the two describe one numbering**
+
+### [x] A094 — `guest/linux/infinigpu.c:513` — 🔴 risk · effort large
 
 Both submit paths busy-wait for host retire with `for (i = 0; i < 20000; i++) { ...; udelay(100); }` — up to 2 s of hard CPU spin (plus 64 x udelay(50) in the ring-full retry at lines 492-507 and 578-593) inside an ioctl, with no signal check and no sleeping.
 
@@ -340,7 +342,9 @@ Both submit paths busy-wait for host retire with `for (i = 0; i < 20000; i++) { 
 
 **Final code would be.** Request the device's MSI-X completion vector, have the ISR/threaded handler wake a waitqueue, and replace both loops with wait_event_interruptible_timeout() on `seqno_retired >= want`. Until the interrupt exists, at minimum read_poll_timeout() with usleep_range(50, 200) plus a fatal_signal_pending() bail returning -ERESTARTSYS, so the guest can kill a stuck client and the vCPU is yielded.
 
-### [ ] A095 — `guest/linux/infinigpu.c:686` — 🔴 risk · effort medium
+**Closed — igpu_wait_retire spins ~64 x 10us (steady-state retire lands inside that) and then SLEEPS to a ktime deadline, checking fatal_signal_pending — replacing 20000 x udelay(100), which pinned a CPU for two seconds per stalled submit and left a killed task unkillable because udelay does not schedule**
+
+### [x] A095 — `guest/linux/infinigpu.c:686` — 🔴 risk · effort medium
 
 Every SUBMIT_FORWARDED ioctl does a dma_alloc_coherent() of up to 4 MiB of physically-contiguous memory and frees it again at line 733 — an order-10 allocation and free on the per-draw hot path, unbounded in aggregate across concurrent callers.
 
@@ -348,7 +352,9 @@ Every SUBMIT_FORWARDED ioctl does a dma_alloc_coherent() of up to 4 MiB of physi
 
 **Final code would be.** A per-drm_file staging buffer allocated once (lazily grown to the observed high-water mark, capped at IGPU_FWD_MAX_PAYLOAD) and reused across submits, so the steady-state per-frame cost is a copy_from_user and nothing else; plus a device-wide cap on outstanding staging bytes so one client cannot exhaust contiguous memory. Longer term, a scatter-gather payload descriptor removes the contiguity requirement entirely.
 
-### [ ] A096 — `guest/linux/infinigpu.c:733` — 🔴 risk · effort medium
+**Closed — staging buffers are pooled (power-of-two sized, up to 4 spare) instead of dma_alloc_coherent'd and freed per ioctl — an order-10 contiguous allocation on the per-frame hot path, which is both slow and the request that fails first under fragmentation, turning a transient allocator state into a lost device. The pool also makes the A096 quarantine free: a stalled buffer returns to circulation rather than being freed and re-allocated**
+
+### [x] A096 — `guest/linux/infinigpu.c:733` — 🔴 risk · effort medium
 
 igpu_ioctl_submit_forwarded unconditionally dma_free_coherent()s the staging payload buffer, including on the -ETIMEDOUT path from igpu_submit_forwarded (line 603), while the descriptor it published is still live in the ring with d->payload_addr == staging_dma.
 
@@ -356,7 +362,9 @@ igpu_ioctl_submit_forwarded unconditionally dma_free_coherent()s the staging pay
 
 **Final code would be.** Either the submit must be synchronous-or-cancelled (host acks consumption of the descriptor before the ioctl returns, e.g. a per-descriptor 'consumed' word in the index page), or the staging buffer must be owned by a per-file pool whose lifetime is the drm_file, freed only after seqno_retired has passed that descriptor's seqno. On -ETIMEDOUT: leak-and-quarantine the buffer on a device-level reclaim list drained when seqno_retired advances, and mark the device wedged — never hand the pages back to the allocator while a descriptor points at them.
 
-### [ ] A097 — `guest/linux/infinigpu.c:750` — 🔴 risk · effort medium
+**Closed — a staging buffer whose submit did not retire is quarantined on a device list and freed only once seqno_retired passes its descriptor, instead of being handed back to the allocator while the ring still points at it — which a render-node client could force by flooding the 16-slot ring and turn into an arbitrary guest-physical DMA write. Drained on later submits and at teardown; an untrackable buffer is deliberately leaked and logged rather than freed**
+
+### [x] A097 — `guest/linux/infinigpu.c:750` — 🔴 risk · effort medium
 
 igpu_blob_register and igpu_resource_register (lines 750, 754, 836, 840, 849) treat igpu_ring2_push()'s return value as a boolean success flag, but that function returns the host's *retired* seqno, and on partial failure they return 0 without undoing the RESOURCE_CREATE_BLOB they already pushed.
 
@@ -364,13 +372,17 @@ igpu_blob_register and igpu_resource_register (lines 750, 754, 836, 840, 849) tr
 
 **Final code would be.** igpu_ring2_push returns int (0 or -ENOSPC/-EMSGSIZE) and the retired seqno is read explicitly by the callers that need it. The two register helpers reserve ring space for the whole CREATE_BLOB+ATTACH_BACKING(+SET_SCANOUT_BLOB) sequence up front (tail-head >= 3) so it is all-or-nothing, and on any mid-sequence failure push RESOURCE_DESTROY(res_id) to roll back before returning 0.
 
-### [ ] A098 — `guest/linux/infinigpu.c:797` — 🔴 risk · effort large
+**Closed — igpu_ring2_push returns whether it PUSHED, not the retired seqno callers were testing as a success flag (0 is both a legitimate early retired seqno and a full ring); and every partial registration unwinds — a CREATE_BLOB that lands without its ATTACH_BACKING, or a blob backed but never bound, now destroys the resource instead of orphaning it host-side for the lifetime of the VM**
+
+### [x] A098 — `guest/linux/infinigpu.c:797` — 🔴 risk · effort large
 
 igpu_ioctl_unregister_blob takes any res_id from any DRM_RENDER_ALLOW client and pushes MSG_RESOURCE_DESTROY for it, with no check that the calling drm_file ever created that resource; and there is no .postclose, so blobs registered by a client that crashes are never destroyed.
 
 **Why it is not final.** res_ids come from one device-global counter (idev->next_res_id, line 747 and line 833) shared between the render-node blob path and the display fbcache. Nothing associates a res_id with a drm_file. An unprivileged process holding /dev/dri/renderD128 can call UNREGISTER_BLOB(res_id=1..N) in a loop and destroy the scanout blob and every other process's textures — the host drops the binding and the whole VM's display goes stale/black. The mirror-image gap: drm_driver has no .postclose (line 1266), so the ICD's unregister never runs for a killed client and the host ResourceTable — which the header comment at guest/include/infinigpu_drm.h:77 says must not leak — leaks for the life of the VM.
 
 **Final code would be.** A per-drm_file IDR/xarray of owned res_ids populated by igpu_ioctl_register_blob; unregister looks the id up in the *caller's* table and returns -ENOENT if absent; a .postclose (or drm_driver.postclose) walks the file's table and pushes RESOURCE_DESTROY for each. Display fbcache res_ids live in a separate namespace or are marked kernel-owned and rejected by the ioctl. Also reject non-zero drm_infinigpu_unregister_blob.pad, which the uAPI documents as "must be 0".
+
+**Closed — blobs belong to the drm_file that registered them: UNREGISTER_BLOB refuses a res_id this client does not own (it could previously destroy another client's textures, or the display path's scanout blob, by walking the dense id space), and a new .postclose destroys whatever a client — including a crashed one — still held**
 
 ### [ ] A099 — `guest/linux/infinigpu.c:860` — 🟡 provisional · effort small
 
@@ -380,13 +392,15 @@ The fbcache eviction guard `if (old == idev->scanout_res_id) idev->scanout_res_i
 
 **Final code would be.** Delete the guard and the comment, since the unconditional rebind at line 849-851 already guarantees the evicted resource is not the bound one. If the bind is ever made conditional, hoist the eviction above the bind so the check is genuinely reachable.
 
-### [ ] A100 — `guest/linux/infinigpu.c:1364` — 🔴 risk · effort small
+### [x] A100 — `guest/linux/infinigpu.c:1364` — 🔴 risk · effort small
 
 igpu_probe reads REG_ABI_VERSION into `abi`, prints it at line 1371, and never compares it against anything — only DEV_MAGIC is validated before the driver starts exchanging hand-mirrored wire structs with the host.
 
 **Why it is not final.** The file header (line 25) states "The register + wire layout mirrors crates/infinigpu-abi (kept in sync manually)", and the struct comments record live ABI churn — "ABI 0.16 took over the old _pad slot" (line 136), "ABI 0.14 res_id blobs" (line 608). A guest module built for one ABI loaded against a host serving another will not fail; it will mis-parse every descriptor and workload — the exact failure the BUILD_BUG_ONs at lines 1323-1348 are there to prevent at compile time, left unprotected at run time.
 
 **Final code would be.** A compiled-in IGPU_ABI_VERSION constant next to the wire structs, and a probe check that rejects the device (dev_err + -EPROTO) when the host's major differs, or when its minor is below the minimum this driver's messages require — with the ring_drainer/blob paths additionally gated on the minor that introduced them.
+
+**Closed — probe now refuses a host whose wire ABI major differs or whose minor is below what the driver's hand-mirrored structs assume, instead of reading the register, printing it, and exchanging messages at possibly-wrong offsets**
 
 ### [ ] A101 — `guest/linux/infinigpu.c:1474` — 🟡 provisional · effort small
 
@@ -396,13 +410,15 @@ igpu_probe calls igpu_kms_selftest() on every successful probe of the shipping (
 
 **Final code would be.** Remove it from probe. If a bring-up present is still wanted, expose it behind a debugfs entry or a default-off module parameter so it runs only when asked; and if it is meant to be a gate, make the FAIL branch return an error from probe rather than logging and continuing.
 
-### [ ] A102 — `guest/linux/infinigpu.c:1487` — 🔴 risk · effort medium
+### [x] A102 — `guest/linux/infinigpu.c:1487` — 🔴 risk · effort medium
 
 igpu_remove/igpu_shutdown only unregister the DRM device and run drm_atomic_helper_shutdown; they never quiesce the hardware — GLOBAL_CTRL is left enabled, CMD_RING_BASE/CMD_RING_INDEX still point at the ring and index page, bus mastering is left on, and no registered blob or scanout binding is torn down.
 
 **Why it is not final.** Immediately after igpu_remove returns, devres unwinds and dmam_alloc_coherent frees idev->ring, idev->ring2 and idev->ring2_idx (allocated at lines 1387, 1399, 1401) and pcim unmaps BAR0, while the host still holds those guest-physical addresses, still has scanout head 0 bound to a blob backed by now-freed framebuffer pages, and still has DEVICE_ENABLE set. The host's persistent scanout/encoder keeps DMA-reading (and the drainer keeps DMA-writing the index page) into memory the guest kernel has handed back to the page allocator. The same hole exists on every probe error path after line 1419. The ABI even exposes REG_DEVICE_RESET (0x0028) and GLOBAL_STATUS, neither of which this driver references.
 
 **Final code would be.** A shared igpu_quiesce(idev) called from remove(), shutdown() and every post-enable probe error path: destroy all fbcache/blob resources and unbind scanout head 0, write 0 to CMD_RING_INDEX_LO/HI and CMD_RING_BASE_LO/HI, write 0 to GLOBAL_CTRL (or kick DEVICE_RESET) and read back to flush the posted writes, then pci_clear_master(). Registered as a devm action so it runs before the managed DMA frees, not after.
+
+**Closed — igpu_quiesce points the device away from the ring (CMD_RING_INDEX/BASE zeroed), disables GLOBAL_CTRL and drops bus mastering on both remove and shutdown, so devres-freed coherent pages cannot still be DMA targets — which on kexec are the pages the next kernel is loading into**
 
 ### [ ] A103 — `guest/linux/install.sh:297` — 🟡 provisional · effort small
 

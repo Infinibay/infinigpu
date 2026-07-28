@@ -235,6 +235,22 @@ infinigpu_CmdBeginRendering(VkCommandBuffer commandBuffer,
                      pRenderingInfo->pDepthAttachment->imageView != VK_NULL_HANDLE &&
                      pRenderingInfo->pDepthAttachment->loadOp != VK_ATTACHMENT_LOAD_OP_CLEAR;
 
+   /* MULTIPLE RENDER TARGETS are not forwarded yet: the submit path is built around ONE target end to
+    * end — the ioctl carries a single `bo_handle`, the KMD patches a single `scanout_addr`, and the
+    * host holds and writes back a single resident colour image. Attachments 1..N-1 are therefore
+    * dropped, which used to happen with no trace at all: `glDrawBuffers` with two targets rendered
+    * target 0 and left the rest holding whatever they held, and deferred-shading output looked
+    * plausible rather than broken.
+    *
+    * The advertised maxColorAttachments stays at 8 and is NOT being lowered to match — GL 3.1+ is this
+    * stack's target and 8 is on its requirement list, so the gap closes by building MRT, not by
+    * under-advertising it. Until then the loss is announced. See docs/CODE-QUALITY-AUDIT.md A063 for
+    * the staged plan (extra attachments ride as REGISTER_BLOB res_ids in the tail, so the DRM uAPI does
+    * not change; the host builds an N-attachment pass and writes each back into its blob's pages). */
+   if (pRenderingInfo->colorAttachmentCount > 1)
+      IGPU_UNIMPLEMENTED_ONCE("more than one colour attachment (MRT / glDrawBuffers)",
+                              "only attachment 0 is rendered; the others keep their previous contents");
+
    if (pRenderingInfo->colorAttachmentCount >= 1) {
       const VkRenderingAttachmentInfo *att = &pRenderingInfo->pColorAttachments[0];
       struct infinigpu_image_view *iv = infinigpu_image_view_from_handle(att->imageView);
