@@ -18,8 +18,14 @@
 //!            in VRAM; it crosses PCIe again to get back there.
 //!
 //! This measures the first three (the fourth happens inside ffmpeg and is charged to it here).
-//! Together they are the number that decides whether encoding from the resident image is worth the
-//! work — and the arithmetic only closes if it is measured rather than assumed.
+//!
+//! **WHERE each stage runs matters as much as what it costs, and they do not all run in the same
+//! place.** READ and SWIZZLE happen inline on the vfio-user doorbell callback — the guest's vCPU is
+//! parked for both — plus one more full-frame `copy_from_slice` into the encoder mailbox
+//! (`EncoderSession::submit`, infinigpu-pixel) that this bench does not separate out. PIPE runs on
+//! the encoder's own feeder thread, so it does not freeze the guest; it caps throughput and adds
+//! latency and jitter instead. Read the total as the cost of the path, and READ+SWIZZLE as the part
+//! that is guest-visible stall.
 //!
 //! Env: BENCH_W/BENCH_H, BENCH_FRAMES, BENCH_WARMUP, BENCH_BGRA=1 (guest already hands over BGRA,
 //! i.e. the cheap `is_copy` swizzle), BENCH_PIPE=0 (skip the ffmpeg stage — useful where ffmpeg is
@@ -191,7 +197,13 @@ fn main() {
     }
 
     let total = t_read + t_sw + t_pipe;
+    let inline = t_read + t_sw;
     println!("\n  present = {total}us/frame  ({:.1}% de un frame de 60 Hz)", total as f64 / 16667.0 * 100.0);
+    println!(
+        "  de los cuales {inline}us ({:.1}% del frame) bloquean el hilo del doorbell — la vCPU del \
+         guest está parada; la tubería va en el hilo alimentador",
+        inline as f64 / 16667.0 * 100.0
+    );
     println!(
         "  a 60 Hz esto mueve {:.0} MB/s por CPU y tubería, para un frame que ya estaba en VRAM",
         mb * 60.0 * if t_pipe > 0 { 3.0 } else { 2.0 }
