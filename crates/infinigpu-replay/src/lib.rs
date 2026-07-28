@@ -6693,6 +6693,17 @@ impl HostGpu {
         }
     }
 
+    /// Every resident colour surface as `(target, width, height, vk::Format raw, samples)`.
+    ///
+    /// Exists to answer ONE question, and it is the question that decides whether sourcing the present
+    /// from VRAM is worth anything: when a present's scanout address matches no surface, is the host
+    /// holding nothing, or is it holding the frame under a DIFFERENT address? Those have opposite
+    /// fixes, and "the lookup missed" cannot tell them apart. Diagnostic only — rate-limit the caller.
+    pub fn resident_scanout_keys(&self) -> Vec<(u64, u32, u32, i32, u32)> {
+        let cache = self.scratch_cache.lock().unwrap_or_else(|e| e.into_inner());
+        cache.iter().map(|(k, ss)| (k.0, k.1, k.2, k.3, ss.samples)).collect()
+    }
+
     /// Is there a single-sample resident colour surface for `target` at this size RIGHT NOW?
     ///
     /// Exists so the present path can sample residency **before** it invalidates it. `present_scanout_`

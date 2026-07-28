@@ -342,6 +342,12 @@ impl SharedGpu {
         g.as_ref()?.capture_scanout_bgra(target, width, height, dst)
     }
 
+    /// Diagnostic — see [`infinigpu_replay::HostGpu::resident_scanout_keys`].
+    pub fn resident_scanout_keys(&self) -> Vec<(u64, u32, u32, i32, u32)> {
+        let g = self.gpu.lock().unwrap_or_else(|e| e.into_inner());
+        g.as_ref().map_or_else(Vec::new, |x| x.resident_scanout_keys())
+    }
+
     /// Residency probe for the present path — see [`infinigpu_replay::HostGpu::scanout_resident`].
     /// Must be called BEFORE the present invalidates residency, or it answers `false` every time.
     pub fn scanout_resident(&self, target: u64, width: u32, height: u32) -> bool {
@@ -1665,6 +1671,8 @@ pub struct InfinigpuBackend {
     present_verify_skipped: u64,
     /// Presents whose pixels came from the resident VkImage instead of guest RAM.
     present_from_resident: u64,
+    /// Presents that fell back to guest RAM — see the [PRESENT-VRAM] miss log.
+    present_resident_miss: u64,
     /// The write sequence of the surface the last resident-sourced present delivered, so the next one
     /// can tell whether the frame moved without touching a pixel.
     last_present_seq: Option<u64>,
@@ -1837,6 +1845,7 @@ impl InfinigpuBackend {
             present_verify_n: 0,
             present_verify_skipped: 0,
             present_from_resident: 0,
+            present_resident_miss: 0,
             last_present_seq: None,
             present_verify_hit: 0,
             present_verify_exact: 0,
@@ -3559,6 +3568,25 @@ impl InfinigpuBackend {
                     self.present_from_resident += 1;
                 }
                 None => self.last_scanout = reused.then_some(surface),
+            }
+        }
+        // WHY THE PRESENT FELL BACK. Silence here would be the same trap as a probe that returns a
+        // structural zero: `vram=0` in the counters says the fast path never fired and nothing says
+        // whether the host is holding NOTHING or holding this frame under a DIFFERENT address. Those
+        // have opposite fixes. Rate-limited, and only while the audit is on.
+        if !from_resident && self.present_verify != 0 {
+            self.present_resident_miss += 1;
+            if self.present_resident_miss.is_multiple_of(120) {
+                let keys = self.shared_gpu.resident_scanout_keys();
+                log::info!(
+                    "[PRESENT-VRAM] miss #{} — present wants {:#x} {w}x{h} (fmt {}, bgra_copy={}),                      res_before={resident_before}; host holds {} resident surface(s): {:?}",
+                    self.present_resident_miss,
+                    sp.scanout_addr,
+                    sp.format,
+                    bgra_is_copy,
+                    keys.len(),
+                    keys.iter().take(8).collect::<Vec<_>>()
+                );
             }
         }
 
