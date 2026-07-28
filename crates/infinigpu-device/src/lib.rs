@@ -323,9 +323,17 @@ impl SharedGpu {
         width: u32,
         height: u32,
         guest: *const u8,
+        resident_before: bool,
     ) -> Option<infinigpu_replay::VerifyReport> {
         let g = self.gpu.lock().unwrap_or_else(|e| e.into_inner());
-        g.as_ref().map(|x| x.verify_scanout(target, width, height, guest))
+        g.as_ref().map(|x| x.verify_scanout(target, width, height, guest, resident_before))
+    }
+
+    /// Residency probe for the present path — see [`infinigpu_replay::HostGpu::scanout_resident`].
+    /// Must be called BEFORE the present invalidates residency, or it answers `false` every time.
+    pub fn scanout_resident(&self, target: u64, width: u32, height: u32) -> bool {
+        let g = self.gpu.lock().unwrap_or_else(|e| e.into_inner());
+        g.as_ref().is_some_and(|x| x.scanout_resident(target, width, height))
     }
 
     /// PASS RESIDENCY eviction: drop every claim that a host-resident surface still mirrors its guest
@@ -3401,6 +3409,13 @@ impl InfinigpuBackend {
         seqno: u64,
         ctx: usize,
     ) {
+        // RESIDENCY SNAPSHOT — taken before the line below destroys it. `invalidate_elision` clears
+        // `color_valid` on every scratch, and the audit at the end of this function reads it, so
+        // without this the audit reports "not resident" on every frame regardless of the truth. That
+        // number is the gate on sourcing the present from the host image instead of guest RAM, so a
+        // structural zero is worse than no measurement: it looks like an answer.
+        let resident_before = self.present_verify != 0
+            && self.shared_gpu.scanout_resident(sp.scanout_addr, sp.width, sp.height);
         self.invalidate_elision(); // a damaged 2D present can overwrite a cached forwarded buffer
         use infinigpu_abi::wire::format;
 
@@ -3593,7 +3608,13 @@ impl InfinigpuBackend {
                 // returns None otherwise; the pointer is only read inside the call below.
                 if let Some(gp) = unsafe { self.dma.host_ptr(sp.scanout_addr, w * h * 4) } {
                     if let Some(r) = unsafe {
-                        self.shared_gpu.verify_scanout(sp.scanout_addr, w as u32, h as u32, gp)
+                        self.shared_gpu.verify_scanout(
+                            sp.scanout_addr,
+                            w as u32,
+                            h as u32,
+                            gp,
+                            resident_before,
+                        )
                     } {
                         if r.hit {
                             self.present_verify_hit += 1;
@@ -3604,7 +3625,8 @@ impl InfinigpuBackend {
                         let audits = self.present_verify_n / self.present_verify as u64;
                         log::info!(
                             "[PRESENT-VERIFY] audits={audits} hit={}/{audits} exact={}/{audits} \
-                             this: hit={} valid={} exact={} diff={}B first={:#x} fmt={} samples={} \
+                             this: hit={} valid={} res_before={resident_before} exact={} \
+                             diff={}B first={:#x} fmt={} samples={} \
                              inval_fail={} rb_bypassed={}",
                             self.present_verify_hit,
                             self.present_verify_exact,

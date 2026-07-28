@@ -6452,7 +6452,38 @@ impl HostGpu {
     ///
     /// Costs one full-frame `memcmp` (~600 us at 1080p), so the caller audits a sampled subset of
     /// frames. Off unless `INFINIGPU_PRESENT_VERIFY=1`.
-    pub fn verify_scanout(&self, target: u64, width: u32, height: u32, guest: *const u8) -> VerifyReport {
+    /// Is there a single-sample resident colour surface for `target` at this size RIGHT NOW?
+    ///
+    /// Exists so the present path can sample residency **before** it invalidates it. `present_scanout_`
+    /// `damaged` opens by calling `invalidate_elision` → [`Self::forget_resident_targets`], which clears
+    /// `color_valid` on every scratch; the audit runs after the frame is on its way, by which point the
+    /// answer is `false` on every frame no matter what was true. That is a structural zero, not a
+    /// measurement, and the whole GPU-direct plan is gated on this number being real.
+    ///
+    /// Looked up format-agnostically, like [`Self::verify_scanout`], and for the same reason: the
+    /// present carries a `wire::format` while the scratch is keyed on a `tex_format`-derived
+    /// `vk::Format`, and mapping one through the other is where a probe silently misses.
+    pub fn scanout_resident(&self, target: u64, width: u32, height: u32) -> bool {
+        if !self.scratch_enabled || target == 0 {
+            return false;
+        }
+        let cache = self.scratch_cache.lock().unwrap_or_else(|e| e.into_inner());
+        cache
+            .iter()
+            .any(|(k, ss)| k.0 == target && k.1 == width && k.2 == height && ss.samples == 1 && ss.color_valid)
+    }
+
+    /// `resident_before` is what [`Self::scanout_resident`] reported before this present invalidated
+    /// anything. The live `color_valid` is still consulted, so a caller that has not invalidated can
+    /// pass `false` and get the unchanged behaviour.
+    pub fn verify_scanout(
+        &self,
+        target: u64,
+        width: u32,
+        height: u32,
+        guest: *const u8,
+        resident_before: bool,
+    ) -> VerifyReport {
         let mut r = VerifyReport { hit: false, ..Default::default() };
         if target == 0 || guest.is_null() {
             return r;
@@ -6468,7 +6499,7 @@ impl HostGpu {
         r.hit = true;
         r.format = sk.3;
         r.samples = ss.samples;
-        if ss.rb_ptr == 0 || !ss.color_valid {
+        if ss.rb_ptr == 0 || !(ss.color_valid || resident_before) {
             return r;
         }
         r.color_valid = true;
