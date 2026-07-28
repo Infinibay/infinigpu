@@ -3546,6 +3546,63 @@ impl HostGpu {
         })
     }
 
+    /// Can a colour surface built by [`Self::build_sized_scratch`] be EXPORTED to another API — a
+    /// CUDA/NVENC encoder, an ffmpeg hwframe — instead of being copied out through host memory?
+    ///
+    /// This is the hard gate on encoding the frame where it already lives. Handing an encoder the
+    /// resident `VkImage` requires the driver to advertise the surface as exportable **for the exact
+    /// creation parameters it will have** — format, tiling and, critically, the usage flags. A driver
+    /// that exports a plain `TRANSFER_SRC` image may refuse one that is also a `COLOR_ATTACHMENT`,
+    /// and asking with the wrong parameters returns an answer about an image nobody is going to
+    /// create. So this asks about the real one.
+    ///
+    /// Returns the handle types that would work, in preference order, empty when none would. Callers
+    /// must treat empty as "copy the frame out", never as a reason to fake an export.
+    pub fn exportable_scanout_handles(
+        &self,
+        format: vk::Format,
+    ) -> Vec<vk::ExternalMemoryHandleTypeFlags> {
+        // Exactly what `build_sized_scratch` creates. Kept in sync by construction below.
+        const USAGE: vk::ImageUsageFlags = vk::ImageUsageFlags::from_raw(
+            vk::ImageUsageFlags::COLOR_ATTACHMENT.as_raw()
+                | vk::ImageUsageFlags::TRANSFER_SRC.as_raw()
+                | vk::ImageUsageFlags::TRANSFER_DST.as_raw(),
+        );
+        let mut out = Vec::new();
+        for handle in [
+            // dma-buf first: it is what ffmpeg's Vulkan/DRM hwframes and a Wayland consumer speak.
+            vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT,
+            // opaque fd is what cudaImportExternalMemory takes on Linux, i.e. the NVENC route.
+            vk::ExternalMemoryHandleTypeFlags::OPAQUE_FD,
+        ] {
+            let mut ext_info =
+                vk::PhysicalDeviceExternalImageFormatInfo::default().handle_type(handle);
+            let fmt_info = vk::PhysicalDeviceImageFormatInfo2::default()
+                .format(format)
+                .ty(vk::ImageType::TYPE_2D)
+                .tiling(vk::ImageTiling::OPTIMAL)
+                .usage(USAGE)
+                .push_next(&mut ext_info);
+            let mut ext_props = vk::ExternalImageFormatProperties::default();
+            let mut props = vk::ImageFormatProperties2::default().push_next(&mut ext_props);
+            // SAFETY: both structs outlive the call and are chained per the spec.
+            let ok = unsafe {
+                self.instance
+                    .get_physical_device_image_format_properties2(self.physical, &fmt_info, &mut props)
+            }
+            .is_ok();
+            if ok
+                && ext_props
+                    .external_memory_properties
+                    .external_memory_features
+                    .contains(vk::ExternalMemoryFeatureFlags::EXPORTABLE)
+            {
+                out.push(handle);
+            }
+        }
+        out
+    }
+
     /// Fix D: whether this device can DMA a rendered frame straight into an imported guest pointer
     /// (i.e. `VK_EXT_external_memory_host` is available). The device server checks this before
     /// attempting the zero-copy path and falls back to the one-copy present otherwise.
@@ -11056,6 +11113,46 @@ mod tests {
         );
         assert_eq!(via_pages, via_copy, "zero-copy LOAD must be byte-identical to the copied preload");
         unsafe { dealloc(raw, layout) };
+    }
+
+    /// **The gate on encoding the frame where it already lives.** Reports, rather than asserts, which
+    /// external handle types this driver would export a resident colour surface as.
+    ///
+    /// It asserts nothing because the answer is a property of the driver, not of this code, and the
+    /// design that depends on it has to be chosen with the real answer in hand: an empty list means
+    /// the encoder cannot be handed the image and the frame has to leave the GPU some other way. What
+    /// it does guarantee is that the question is asked about the image the host ACTUALLY builds —
+    /// same format, same tiling, same usage — because a driver's answer changes with all three, and
+    /// an export probe on a simplified image is a probe about an image nobody creates.
+    #[test]
+    #[ignore = "needs a Vulkan GPU"]
+    fn report_whether_the_resident_surface_can_be_exported() {
+        let gpu = match HostGpu::open() {
+            Ok(g) => g,
+            Err(e) => {
+                eprintln!("skipping: no GPU ({e})");
+                return;
+            }
+        };
+        for (tag, fmt) in [
+            ("RGBA8", vk::Format::R8G8B8A8_UNORM),
+            ("BGRA8", vk::Format::B8G8R8A8_UNORM),
+        ] {
+            let h = gpu.exportable_scanout_handles(fmt);
+            let names: Vec<&str> = h
+                .iter()
+                .map(|x| match *x {
+                    vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT => "dma_buf",
+                    vk::ExternalMemoryHandleTypeFlags::OPAQUE_FD => "opaque_fd",
+                    _ => "?",
+                })
+                .collect();
+            eprintln!(
+                "export probe [{}] {tag}: {}",
+                gpu.device_name(),
+                if names.is_empty() { "NONE — the encoder cannot take this image".into() } else { names.join(", ") }
+            );
+        }
     }
 
     /// The WRITE half: delivering into the guest's imported pages must land the same bytes the
