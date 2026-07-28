@@ -31,12 +31,12 @@ code, stale docs, naming.
 independent passes that converged). They are kept separate and closed together, because each states a
 consequence the others do not.
 
-**Progress: 19/104 closed.**
+**Progress: 21/104 closed.**
 
 
 | Component | Total | Closed | Open | 🔴 open |
 |---|---:|---:|---:|---:|
-| Guest ICD (the Vulkan driver inside the VM) | 28 | 14 | 14 | 3 |
+| Guest ICD (the Vulkan driver inside the VM) | 28 | 16 | 12 | 1 |
 | Guest KMD (the DRM kernel module) | 13 | 0 | 13 | 8 |
 | Wire ABI and ring | 6 | 2 | 4 | 3 |
 | Host device server (vfio-user PCI model) | 17 | 2 | 15 | 2 |
@@ -241,13 +241,15 @@ The limits block advertises `maxPerStageDescriptorSampledImages = 1024` and `max
 
 **Final code would be.** Report the limits the wire can actually honour (sampled images = INFINIGPU_MAX_SET_TEXTURES, storage buffers = 1) so the client is never told it may bind more, mirroring what was already done for `maxViewports = 1` (line 394) and `maxVertexInputAttributes = INFINIGPU_MAX_ATTRS`. If the tail must still be dropped, count it (IGPU_PERF) and trace it, so "the 9th texture sampled white" is diagnosable from a log instead of by bisection.
 
-### [ ] A084 — `guest/icd/infinigpu_pipeline.c:191` — 🔴 risk · effort medium
+### [x] A084 — `guest/icd/infinigpu_pipeline.c:191` — 🔴 risk · effort medium
 
 infinigpu_graphics_pipeline_init walks pVertexInputState's bindings and attributes but never looks for VkPipelineVertexInputDivisorStateCreateInfoEXT in vi->pNext — the per-binding attribute divisor is dropped on the floor, so every instanced binding is replayed as divisor 1.
 
 **Why it is not final.** The driver advertises .EXT_vertex_attribute_divisor = true (infinigpu_physical_device.c:232), .vertexAttributeInstanceRateDivisor = true (:721) and .maxVertexAttribDivisor = 0xFFFFFFFF (:583), while `grep -n 'VkPipelineVertexInputDivisor|pVertexBindingDivisors' guest/icd/*.c *.h` returns nothing. The physical-device note says out loud: "the per-binding instance DIVISOR state is a wire follow-up ... only a non-default attribute divisor falls back to the default meanwhile" (:225-227). This is the exact failure the ABI 0.23 note in infinigpu_sync.c:1236 says it fixed for input-rate — 'instanced arrays were advertised and silently corrupt' — left unfixed for the divisor half. glVertexAttribDivisor(loc, 2) draws twice as many distinct instances' worth of data, silently.
 
 **Final code would be.** Parse VkPipelineVertexInputDivisorStateCreateInfoEXT into a `uint32_t binding_divisor[INFINIGPU_MAX_VBINDINGS]` (default 1), carry it in VertexAttrWire alongside INFINIGPU_ATTR_PER_INSTANCE, and have the submit-time per-instance gather in infinigpu_sync.c emit element floor(instance/divisor) instead of element instance. Until that ships, drop .EXT_vertex_attribute_divisor / .vertexAttributeInstanceRateDivisor and report maxVertexAttribDivisor = 1 — under-advertising costs GL_ARB_instanced_arrays, silently wrong geometry costs correctness.
+
+**Closed — VkPipelineVertexInputDivisorStateCreateInfoEXT is parsed into a per-binding divisor (default 1) and honoured in BOTH places it matters: the stream-capacity check counts instances rather than elements, so a valid divisor-4 draw is no longer refused as a 4x overrun, and the instance repack reads source element floor(instance/divisor) — divisor 0 pins every instance to element 0. No wire change: the packed instance stream is one element per instance by construction, so the divisor resolves entirely on the read side**
 
 ### [ ] A085 — `guest/icd/infinigpu_private.h:157` — 🟡 provisional · effort medium
 
@@ -265,13 +267,15 @@ Every VkCommandBuffer carries fixed-size arrays inline: draws[4096], passes[512]
 
 **Final code would be.** Back draws/copies/uploads/image_copies/passes with growable arrays (util_dynarray or a simple realloc-doubling helper) sized from the recording, so a triangle test allocates hundreds of bytes and a 4K compositor frame grows to what it needs. That also removes the fixed ceiling, so a frame beyond 4096 draws stops failing closed. Coalescing adjacent damage boxes into one copy is the second half of the same TODO and directly reduces forwarded payload bytes per frame.
 
-### [ ] A087 — `guest/icd/infinigpu_sync.c:233` — 🔴 risk · effort small
+### [x] A087 — `guest/icd/infinigpu_sync.c:233` — 🔴 risk · effort small
 
 `infinigpu_sync_import_sync_file` polls the imported fence fd with a 1000 ms timeout and then unconditionally calls `infinigpu_sync_signal`, discarding `r` — timeout, POLLERR and poll failure are indistinguishable from a real signal.
 
 **Why it is not final.** The comment covers WHY the wait happens here ("best-effort, bounded poll") but not the failure branch: on timeout the driver tells Vulkan a foreign producer's work is complete when it demonstrably is not, so the guest samples a half-written imported dma-buf and gets torn or stale pixels with nothing logged — precisely the "fallback that hides a real failure" shape. It also blocks the calling thread for up to a full second on the compositor's acquire path.
 
 **Final code would be.** The poll result is checked: `r > 0 && (revents & POLLIN)` signals; a timeout or error signals only after logging (rate-limited) and returns VK_ERROR_UNKNOWN where the vk_sync contract permits it, so a stuck producer is reported rather than papered over.
+
+**Closed — the poll result decides: a timeout or POLLERR is reported once per process (IGPU_IMPORTED_FENCE_UNRESOLVED) instead of being indistinguishable from a real signal. It still signals afterwards — a CPU binary sync cannot defer a foreign fence, and not signalling would hang every later wait rather than degrade one frame — but the frame that may sample a half-written dma-buf now says so**
 
 ### [x] A088 — `guest/icd/infinigpu_sync.c:324` — 🔴 risk · effort small
 

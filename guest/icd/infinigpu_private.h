@@ -132,6 +132,30 @@ static inline bool igpu_trace_enabled(void)
    IGPU_TRACE("refused: " __VA_ARGS__); \
    vk_errorf((obj), (err), __VA_ARGS__); })
 
+/* How long an imported foreign fence is polled before this driver gives up on it and signals anyway
+ * (infinigpu_sync_import_sync_file). A whole second is a long time to hold the caller's thread — this
+ * is a compositor's acquire path — but the alternative to a bound is a wedge, and the producer here is
+ * another process's GPU work, not ours. */
+#define INFINIGPU_IMPORT_FENCE_TIMEOUT_MS 1000
+
+/* An imported fence this driver could not resolve, reported once per process and unconditionally.
+ *
+ * We signal regardless, because a CPU binary sync cannot defer a foreign fence and leaving it
+ * unsignalled would hang every later wait rather than degrade one frame. But "signal anyway" without
+ * a word is the shape this codebase treats as the expensive kind of bug: the app samples a dma-buf its
+ * producer has not finished writing and gets torn or stale pixels, with the driver's own knowledge of
+ * why thrown away. `what` says how the poll ended; `revents` is printed raw, since POLLERR/POLLHUP are
+ * the two that matter and both are legible as bits. */
+#define IGPU_IMPORTED_FENCE_UNRESOLVED(what, revents) do { \
+   static bool _igpu_fence_reported = false; \
+   if (!_igpu_fence_reported) { \
+      _igpu_fence_reported = true; \
+      fprintf(stderr, "[infinigpu] an imported fence %s after %d ms (revents 0x%x) — signalling it " \
+                      "anyway, so a buffer its producer has not finished writing may be sampled " \
+                      "this frame\n", \
+              (what), INFINIGPU_IMPORT_FENCE_TIMEOUT_MS, (unsigned)(revents)); \
+   } } while (0)
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -336,6 +360,14 @@ struct infinigpu_pipeline {
    uint32_t attr_count;
    struct infinigpu_vertex_attr attrs[INFINIGPU_MAX_ATTRS];
    uint32_t binding_stride[INFINIGPU_MAX_VBINDINGS];
+   /* VK_EXT_vertex_attribute_divisor's per-binding attribute divisor (default 1): with divisor D, an
+    * instance-rate binding advances one element every D instances, so instance `i` reads element
+    * `i / D`. The driver ADVERTISED the extension, .vertexAttributeInstanceRateDivisor, and
+    * maxVertexAttribDivisor = 0xFFFFFFFF while reading the divisor nowhere, so every instanced binding
+    * was replayed at divisor 1 — an app drawing 100 instances that share one per-4-instance colour got
+    * 100 different colours read from 4 elements' worth of buffer. Zero is legal too
+    * (vertexAttributeInstanceRateZeroDivisor): every instance reads element 0. */
+   uint32_t binding_divisor[INFINIGPU_MAX_VBINDINGS];
    /* VK_VERTEX_INPUT_RATE_INSTANCE per binding. Until GTK4 arrived nothing here ever set it: zink emits
     * per-vertex bindings only, so the gather's "one element per vertex" assumption held for every client
     * this driver had. GSK's whole draw model is the opposite — see the two-stream note in

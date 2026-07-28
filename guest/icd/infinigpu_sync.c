@@ -234,8 +234,25 @@ infinigpu_sync_import_sync_file(struct vk_device *vk_device,
       struct pollfd pfd = { .fd = sync_file, .events = POLLIN };
       int r;
       do {
-         r = poll(&pfd, 1, 1000 /* ms — bound so a stuck producer can't wedge us */);
+         r = poll(&pfd, 1, INFINIGPU_IMPORT_FENCE_TIMEOUT_MS);
       } while (r < 0 && errno == EINTR);
+
+      /* THE POLL RESULT IS THE ANSWER, so it is not discarded. This used to signal unconditionally,
+       * which meant a timeout, a POLLERR and a real signal were indistinguishable: on timeout the
+       * driver told Vulkan a foreign producer's work was complete when it demonstrably was not, and
+       * the guest then sampled a half-written imported dma-buf and got torn or stale pixels with
+       * nothing logged anywhere.
+       *
+       * It still signals afterwards, because it must: this is a CPU binary sync with no way to defer
+       * a foreign fence, and leaving it unsignalled would hang every later wait on it rather than
+       * degrade one frame. What changes is that the failure is now REPORTED instead of silently
+       * indistinguishable from success — the difference between a frame that tears once and an
+       * afternoon spent looking for the tear somewhere else. Once per process: a stuck producer
+       * repeats every frame, and a log line per frame is its own outage. */
+      if (r == 0 || (r > 0 && !(pfd.revents & POLLIN)))
+         IGPU_IMPORTED_FENCE_UNRESOLVED(r == 0 ? "timed out" : "reported an error", pfd.revents);
+      else if (r < 0)
+         IGPU_IMPORTED_FENCE_UNRESOLVED("could not be polled", 0);
    }
    return infinigpu_sync_signal(vk_device, vk_sync, 0);
 }
@@ -1536,6 +1553,20 @@ infinigpu_replay_cmdlist(struct infinigpu_device *dev, struct infinigpu_cmd_buff
          if (bstride == 0)
             continue;   /* constant attribute: supplies every element, bounds none */
          uint32_t vc = (uint32_t)((bb->total_size - first_byte - asize[a]) / bstride) + 1u;
+         /* ATTRIBUTE DIVISOR (VK_EXT_vertex_attribute_divisor): an instance-rate binding with divisor
+          * D advances one element every D instances, so E elements feed D*E INSTANCES — and this
+          * capacity is counted in instances, the unit `firstInstance + instanceCount` is in. Without
+          * the scale a perfectly valid divisor-4 draw looks like it overruns by 4x and is refused.
+          * Divisor 0 (vertexAttributeInstanceRateZeroDivisor) means every instance reads element 0,
+          * so one element feeds any number of them. Saturating: a large divisor must not wrap the
+          * capacity down into "too small". */
+         if (per_inst[a]) {
+            const uint32_t div = p->binding_divisor[b];
+            if (div == 0)
+               vc = UINT32_MAX;
+            else if (div > 1)
+               vc = (vc > UINT32_MAX / div) ? UINT32_MAX : vc * div;
+         }
          /* The inputs to the capacity, not just the result. When a draw is refused for overrunning a
           * stream, the only question that matters is whether the bound buffer is genuinely too small
           * or whether we mis-recorded its extent — and that is decided by these five numbers, which
@@ -1667,10 +1698,16 @@ infinigpu_replay_cmdlist(struct infinigpu_device *dev, struct infinigpu_cmd_buff
             continue;   /* attribute left zeroed */
          const uint8_t *base = (const uint8_t *)bb->map + cmd->vbuf_offsets[b];
          const uint8_t *bend = (const uint8_t *)bb->map + bb->total_size;
+         /* ATTRIBUTE DIVISOR: the packed instance stream always holds ONE element per instance (that
+          * is what the host binds it as), so the divisor is applied on the READ side — instance `e`
+          * fetches source element `e / D`, which is exactly the fetch the GPU would have done. D == 0
+          * pins every instance to element 0. Per-vertex attributes have no divisor and use `e`. */
+         const uint32_t adiv = per_inst[a] ? p->binding_divisor[b] : 1u;
          /* bstride == 0 ⇒ constant attribute: `e * 0` keeps `src` pinned at the one element, which
           * replicates it into every packed element — exactly the fetch the GPU would have done. */
          for (uint32_t e = 0; e < nelem; e++) {
-            const uint8_t *src = base + (uint64_t)e * bstride + p->attrs[a].offset;
+            const uint32_t se = (adiv == 0u) ? 0u : (adiv == 1u ? e : e / adiv);
+            const uint8_t *src = base + (uint64_t)se * bstride + p->attrs[a].offset;
             if (src + asize[a] > bend)
                continue;   /* clamp: never read past the source buffer */
             memcpy(dst + (size_t)e * dstride + packed_off[a], src, asize[a]);

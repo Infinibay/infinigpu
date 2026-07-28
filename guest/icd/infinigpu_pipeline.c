@@ -195,6 +195,22 @@ infinigpu_graphics_pipeline_init(struct infinigpu_device *dev,
     * FORWARDED path (SM-generated vertices, e.g. a fullscreen triangle). */
    const VkPipelineVertexInputStateCreateInfo *vi = ci->pVertexInputState;
    if (vi) {
+      /* Default divisor 1 for every binding — one element per instance, which is what the driver
+       * behaved as before it read the divisor at all, and what a binding without an explicit divisor
+       * means. Filled before the explicit ones below so a binding the divisor struct omits keeps it. */
+      for (uint32_t b = 0; b < INFINIGPU_MAX_VBINDINGS; b++)
+         p->binding_divisor[b] = 1;
+      /* VK_EXT_vertex_attribute_divisor: the per-binding divisors ride in a pNext of the vertex-input
+       * state, which this capture used to walk past. The extension and its feature are both advertised,
+       * so dropping the divisor was not a missing feature but a wrong answer: every instanced binding
+       * replayed at divisor 1. */
+      const VkPipelineVertexInputDivisorStateCreateInfoEXT *div =
+         vk_find_struct_const(vi->pNext, PIPELINE_VERTEX_INPUT_DIVISOR_STATE_CREATE_INFO_EXT);
+      for (uint32_t d = 0; div && d < div->vertexBindingDivisorCount; d++) {
+         const uint32_t bi = div->pVertexBindingDivisors[d].binding;
+         if (bi < INFINIGPU_MAX_VBINDINGS)
+            p->binding_divisor[bi] = div->pVertexBindingDivisors[d].divisor;
+      }
       for (uint32_t b = 0; b < vi->vertexBindingDescriptionCount; b++) {
          uint32_t bi = vi->pVertexBindingDescriptions[b].binding;
          if (bi == 0)
