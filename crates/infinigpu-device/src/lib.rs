@@ -405,6 +405,13 @@ impl SharedGpu {
             .unwrap_or(false)
     }
 
+    /// The alignment an imported guest range must satisfy, or 0 when importing is unavailable.
+    /// See [`InfinigpuBackend::import_range`], which is the only thing that should use it.
+    pub fn import_align(&self) -> u64 {
+        let g = self.gpu.lock().unwrap_or_else(|e| e.into_inner());
+        g.as_ref().map(|x| x.import_align()).unwrap_or(0)
+    }
+
     /// Fix D: render a forwarded draw and DMA the result **straight into the guest scanout** at
     /// `guest_ptr` — no host readback buffer, no CPU copy. Returns whether the render succeeded.
     ///
@@ -2526,6 +2533,39 @@ impl InfinigpuBackend {
         self.shared_gpu.forget_resident_targets();
     }
 
+    /// Resolve `[addr, addr+len)` into a host range the GPU may import — **rounded out to the
+    /// import alignment and bounds-checked at that rounded size**, which is the size the GPU will
+    /// actually touch.
+    ///
+    /// This exists because rounding and validating are easy to do in the wrong order, and the wrong
+    /// order is not a wrong pixel. `vkImportMemoryHostPointerInfoEXT` requires a page-aligned pointer
+    /// and a page-multiple size, so an import of an unaligned guest buffer covers a few bytes before
+    /// it and a few after. The write-back path aims `vkCmdCopyImageToBuffer` at that buffer, so if
+    /// those extra bytes fall outside the guest's mapping the GPU DMAs into unmapped host memory —
+    /// a device loss, after which every later frame in that guest process is blank.
+    ///
+    /// Validating the ROUNDED range through `DmaTable::host_ptr` is what makes the import sound, and
+    /// returning `None` when the rounded range does not resolve is what makes the failure a fallback
+    /// to the copy path instead of a fault.
+    ///
+    /// # Safety
+    /// The returned pointer is valid for `len` bytes until the next DMA remap, which drops every
+    /// import (`forget_all_guest_imports`).
+    unsafe fn import_range(&self, addr: u64, len: usize) -> Option<(usize, usize)> {
+        let align = self.shared_gpu.import_align() as usize;
+        if align == 0 || len == 0 || !align.is_power_of_two() {
+            return None;
+        }
+        // Round in GUEST address space. The DMA mapping is page-granular and contiguous, so an
+        // aligned guest range maps to an equally aligned host range — which is what lets the check
+        // below cover exactly the bytes the import will span.
+        let base = (addr as usize) & !(align - 1);
+        let off = addr as usize - base;
+        let span = (off + len).div_ceil(align) * align;
+        let ptr = self.dma.host_ptr(base as u64, span)?;
+        Some((ptr as usize, span))
+    }
+
     fn submit_vulkan(&mut self, sc: &infinigpu_abi::wire::SubmitCmd, payload: &[u8], ctx: usize) {
         use infinigpu_abi::wire::{pass_flags, vk_op, VulkanWorkload};
         use zerocopy::FromBytes;
@@ -2797,7 +2837,7 @@ impl InfinigpuBackend {
                 // same guarantee the zero-copy scanout present already relies on.
                 // SAFETY: bounds-checked against a single live mapping by `host_ptr`; every import is
                 // dropped on any DMA remap, so it cannot dangle across this submit.
-                let pages = unsafe { self.dma.host_ptr(scanout_addr, n) };
+                let pages = unsafe { self.import_range(scanout_addr, n) }.map(|(p, _)| p);
                 if let Some(ptr) = pages {
                     guest_pages = Some((ptr as usize, n));
                 } else {
@@ -2835,7 +2875,7 @@ impl InfinigpuBackend {
             // dropped on any DMA remap, so it cannot dangle across this submit.
             let guest_dst = if seg_last && scanout_addr != 0 {
                 let n = (w as usize) * (h as usize) * 4;
-                unsafe { self.dma.host_ptr(scanout_addr, n) }.map(|p| (p as usize, n))
+                unsafe { self.import_range(scanout_addr, n) }.map(|(p, _)| (p, n))
             } else {
                 None
             };
@@ -3072,7 +3112,7 @@ impl InfinigpuBackend {
                         // same guarantee the zero-copy scanout present already relies on.
                         // SAFETY: bounds-checked against a single live mapping by `host_ptr`; every import is
                         // dropped on any DMA remap, so it cannot dangle across this submit.
-                        let pages = unsafe { self.dma.host_ptr(scanout_addr, n) };
+                        let pages = unsafe { self.import_range(scanout_addr, n) }.map(|(p, _)| p);
                         if let Some(ptr) = pages {
                             guest_pages = Some((ptr as usize, n));
                         } else {
@@ -3114,7 +3154,7 @@ impl InfinigpuBackend {
                     // is dropped on any DMA remap, so it cannot dangle across this submit.
                     let guest_dst = if last_in_pass && scanout_addr != 0 {
                         let n = (w as usize) * (h as usize) * 4;
-                        unsafe { self.dma.host_ptr(scanout_addr, n) }.map(|p| (p as usize, n))
+                        unsafe { self.import_range(scanout_addr, n) }.map(|(p, _)| (p, n))
                     } else {
                         None
                     };

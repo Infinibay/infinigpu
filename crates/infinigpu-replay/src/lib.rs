@@ -3792,6 +3792,19 @@ impl HostGpu {
         self.device.destroy_semaphore(sem, None);
     }
 
+    /// The alignment an imported host pointer must satisfy, or 0 when importing is unavailable.
+    ///
+    /// Exposed so the caller can round its range BEFORE bounds-checking it, which is the only way the
+    /// import can be sound: the rounded range is what the GPU actually reads and writes, so it is the
+    /// range that has to be inside guest RAM — see [`Self::import_scanout`], which now refuses
+    /// anything not already aligned rather than silently widening it.
+    pub fn import_align(&self) -> u64 {
+        if self.ext_mem_host.is_none() {
+            return 0;
+        }
+        self.host_ptr_align
+    }
+
     /// Fix D: whether this device can DMA a rendered frame straight into an imported guest pointer
     /// (i.e. `VK_EXT_external_memory_host` is available). The device server checks this before
     /// attempting the zero-copy path and falls back to the one-copy present otherwise.
@@ -8256,6 +8269,20 @@ impl HostGpu {
             return None;
         }
         let span = (off + len as u64).div_ceil(align) * align;
+        // **The rounding leaves the range the caller had validated.** `vkImportMemoryHostPointerInfoEXT`
+        // demands a page-aligned pointer and a page-multiple size, so `base` moves DOWN and `span`
+        // moves UP — and the device bounds-checked `[addr, addr+len)`, not `[base, base+span)`. Those
+        // extra bytes at either end are, as far as anything here knows, not guest RAM at all.
+        //
+        // Reading them would be a fault. WRITING them is worse, and the write-back does exactly that:
+        // `end_frame_cmd` points `vkCmdCopyImageToBuffer` at this buffer, so a span that runs off the
+        // end of the guest's mapping has the GPU DMA into unmapped host memory — which is not a wrong
+        // pixel, it is a device loss and every later frame in that process is blank.
+        //
+        // So the caller's contract is not "`[addr, addr+len)` is mapped" but "the range ROUNDED to
+        // `import_align()` is mapped". `InfinigpuBackend::import_range` is what establishes that: it
+        // rounds first and bounds-checks the rounded span, then hands back the unaligned pointer.
+        // The rounding here reproduces that arithmetic exactly, so this lands inside what was checked.
         let key = (base, span);
         let mut imports = self.tex_imports.lock().unwrap_or_else(|e| e.into_inner());
         if !imports.contains_key(&key) {
