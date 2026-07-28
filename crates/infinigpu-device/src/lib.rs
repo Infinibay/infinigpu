@@ -2171,7 +2171,7 @@ impl InfinigpuBackend {
                     return;
                 }
                 let sp = ScanoutPresentDamaged::read_from_bytes(&pb).unwrap();
-                self.present_scanout_damaged(&sp, sc.seqno, ctx);
+                self.present_scanout_damaged(&sp, sc.seqno, ctx, None);
             }
             encoding::VULKAN_VENUSLIKE => {
                 // Read the workload header from guest RAM (bounded to what we understand; a fuller
@@ -2364,7 +2364,7 @@ impl InfinigpuBackend {
                 let n = want.min(enc_payload.len());
                 pb[..n].copy_from_slice(&enc_payload[..n]);
                 if let Ok(sp) = ScanoutPresentDamaged::read_from_bytes(&pb) {
-                    self.present_scanout_damaged(&sp, sc.seqno, ctx);
+                    self.present_scanout_damaged(&sp, sc.seqno, ctx, None);
                 }
             }
             encoding::VULKAN_VENUSLIKE => self.submit_vulkan(sc, enc_payload, ctx),
@@ -2379,7 +2379,6 @@ impl InfinigpuBackend {
     /// `ScanoutBuffer` and streamed. Fail-closed: an unbound resource, non-contiguous/short backing,
     /// or bad geometry degrades to a skip (the fence still retires in `drain_ctx`).
     fn present_resource_flush(&mut self, res_id: u32, rect: (u32, u32, u32, u32), seqno: u64, ctx: usize) {
-        self.invalidate_elision(); // presenting a resource can overwrite a cached forwarded buffer
         use infinigpu_abi::wire::ScanoutPresentDamaged;
 
         // Copy out the small facts we need so we don't hold a &self.resources borrow across the
@@ -2403,6 +2402,16 @@ impl InfinigpuBackend {
             (width, height, pitch, format, backing_addr)
         };
 
+        // RESIDENCY SNAPSHOT then invalidate — in that order, and here rather than at the top of
+        // this function, because the snapshot needs `backing_addr` to know which surface to ask
+        // about. This is the OUTERMOST invalidation of a resource-backed present: taking the
+        // snapshot inside `present_scanout_damaged` instead would read a flag this line had already
+        // cleared, which is how the audit came to report `res_before=false` on a live compositing
+        // desktop. Nothing between the facts block above and here touches residency.
+        let resident_before =
+            self.present_verify != 0 && self.shared_gpu.scanout_resident(backing_addr, width, height);
+        self.invalidate_elision(); // presenting a resource can overwrite a cached forwarded buffer
+
         let (dx, dy, dw, dh) = rect;
         // The blob backing is just another guest framebuffer address — hand it to the existing
         // damage-present machinery (geometry-guarded, channel-correct, persistent-surface patch).
@@ -2417,7 +2426,7 @@ impl InfinigpuBackend {
             dw,
             dh,
         };
-        self.present_scanout_damaged(&sp, seqno, ctx);
+        self.present_scanout_damaged(&sp, seqno, ctx, Some(resident_before));
     }
 
     /// ABI 0.14 texture-by-reference (Tier B): for every `PIXELS_BY_RESID` texture in a decoded
@@ -3403,19 +3412,26 @@ impl InfinigpuBackend {
     /// and a resize/first-frame/stale buffer forces a full rebuild (never partial-frame
     /// corruption). If any damaged row is unmapped we bail **without** retiring, so the guest
     /// can re-present rather than seeing a torn surface.
+    ///
+    /// `resident_before` is the residency snapshot for the audit, which must be taken before ANY
+    /// invalidation on this present. `None` ⇒ take it here, which is right for a caller that reaches
+    /// this directly; `present_resource_flush` invalidates one level up and so takes its own.
     fn present_scanout_damaged(
         &mut self,
         sp: &infinigpu_abi::wire::ScanoutPresentDamaged,
         seqno: u64,
         ctx: usize,
+        resident_before: Option<bool>,
     ) {
         // RESIDENCY SNAPSHOT — taken before the line below destroys it. `invalidate_elision` clears
         // `color_valid` on every scratch, and the audit at the end of this function reads it, so
         // without this the audit reports "not resident" on every frame regardless of the truth. That
         // number is the gate on sourcing the present from the host image instead of guest RAM, so a
         // structural zero is worse than no measurement: it looks like an answer.
-        let resident_before = self.present_verify != 0
-            && self.shared_gpu.scanout_resident(sp.scanout_addr, sp.width, sp.height);
+        let resident_before = resident_before.unwrap_or_else(|| {
+            self.present_verify != 0
+                && self.shared_gpu.scanout_resident(sp.scanout_addr, sp.width, sp.height)
+        });
         self.invalidate_elision(); // a damaged 2D present can overwrite a cached forwarded buffer
         use infinigpu_abi::wire::format;
 
