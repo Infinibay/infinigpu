@@ -165,14 +165,24 @@ mod tests {
             execute_resource(&desc(msg_type::RESOURCE_CREATE_BLOB), &create_blob_payload(7, sz), &mut t),
             Executed::CreatedBlob(7)
         );
-        // Backing that fully covers the blob (two segments).
-        assert_eq!(
+        // A scatter list is refused at the boundary — every host consumer of a blob needs one
+        // contiguous range, so accepting it here would only defer the failure to the present.
+        assert!(matches!(
             execute_resource(
                 &desc(msg_type::RESOURCE_ATTACH_BACKING),
                 &attach_payload(7, &[(0x1000, sz / 2), (0x900000, sz / 2)]),
                 &mut t
             ),
-            Executed::AttachedBacking { res_id: 7, segments: 2 }
+            Executed::Rejected(ResourceError::BackingNotContiguous { segments: 2 })
+        ));
+        // One segment covering the blob is what a conforming guest sends.
+        assert_eq!(
+            execute_resource(
+                &desc(msg_type::RESOURCE_ATTACH_BACKING),
+                &attach_payload(7, &[(0x1000, sz)]),
+                &mut t
+            ),
+            Executed::AttachedBacking { res_id: 7, segments: 1 }
         );
         assert_eq!(
             execute_resource(
