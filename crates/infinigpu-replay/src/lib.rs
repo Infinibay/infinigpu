@@ -3661,6 +3661,51 @@ impl HostGpu {
         out
     }
 
+    /// The same question as [`Self::exportable_scanout_handles`], asked about a linear BUFFER rather
+    /// than a tiled image.
+    ///
+    /// Worth asking separately, and it is a different call in the API for a reason: a driver can
+    /// export one and refuse the other, and the two are wanted for different jobs. An image export
+    /// hands an encoder the surface exactly as it was rendered; a buffer export is what a VRAM→VRAM
+    /// copy would land in when the consumer needs a linear, tightly-packed layout it can describe.
+    /// Nothing in this crate probed the buffer case, so any plan that reached for one was reaching
+    /// for an untested capability.
+    pub fn exportable_buffer_handles(
+        &self,
+        usage: vk::BufferUsageFlags,
+    ) -> Vec<vk::ExternalMemoryHandleTypeFlags> {
+        let mut out = Vec::new();
+        if self.ext_mem_fd.is_none() {
+            return out;
+        }
+        for handle in [
+            vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT,
+            vk::ExternalMemoryHandleTypeFlags::OPAQUE_FD,
+        ] {
+            let info = vk::PhysicalDeviceExternalBufferInfo::default()
+                .usage(usage)
+                .handle_type(handle);
+            let mut props = vk::ExternalBufferProperties::default();
+            // SAFETY: both structs outlive the call; this query cannot fail, it fills in zeroes for
+            // an unsupported handle type.
+            unsafe {
+                self.instance.get_physical_device_external_buffer_properties(
+                    self.physical,
+                    &info,
+                    &mut props,
+                )
+            };
+            if props
+                .external_memory_properties
+                .external_memory_features
+                .contains(vk::ExternalMemoryFeatureFlags::EXPORTABLE)
+            {
+                out.push(handle);
+            }
+        }
+        out
+    }
+
     /// Hand the resident colour surface for `target` to a consumer outside this device as an OS
     /// handle, so an encoder can read the frame where it already lives.
     ///
@@ -11310,6 +11355,28 @@ mod tests {
                 return;
             }
         };
+        // A BUFFER is the other shape a consumer might want — a VRAM→VRAM copy into a linear,
+        // tightly-packed layout, for an encoder that cannot describe the image's tiling. Probed here
+        // because nothing else in this crate ever asked, and a design that assumed it would have
+        // been assuming.
+        // Asked per usage, because the answer is allowed to differ by usage and the codebase already
+        // exports a TRANSFER_DST buffer as a dma-buf successfully (`convert_present_export_dmabuf`).
+        // If the probe were to disagree with a path that demonstrably works, the probe would be the
+        // thing that is wrong, and shipping it would disable a working route on a real driver.
+        for (tag, usage) in [
+            ("TRANSFER_DST", vk::BufferUsageFlags::TRANSFER_DST),
+            (
+                "TRANSFER_DST|SRC",
+                vk::BufferUsageFlags::TRANSFER_DST | vk::BufferUsageFlags::TRANSFER_SRC,
+            ),
+        ] {
+            let buf = gpu.exportable_buffer_handles(usage);
+            eprintln!(
+                "export probe [{}] BUFFER({tag}): {}",
+                gpu.device_name(),
+                if buf.is_empty() { "NONE".into() } else { format!("{buf:?}") }
+            );
+        }
         for (tag, fmt) in [
             ("RGBA8", vk::Format::R8G8B8A8_UNORM),
             ("BGRA8", vk::Format::B8G8R8A8_UNORM),
@@ -11943,6 +12010,16 @@ mod tests {
         // exported fd is real and big enough to hold the tight BGRA frame.
         assert!(export.raw_fd() >= 0);
         assert!(export.size() >= (w * h * 4) as u64, "export too small: {}", export.size());
+        // WHICH handle came back, reported rather than merely accepted. The assertion below allows
+        // either, so on its own it cannot tell whether this driver really exports a dma-buf or quietly
+        // fell back — and that distinction decides whether the frame can reach a VA-API encoder here
+        // or only a CUDA one. `exportable_buffer_handles` answers the same question ahead of time;
+        // printing the runtime result is what keeps the two honest about each other.
+        eprintln!(
+            "convert_present_export: handle_type={} (probe said {:?})",
+            export.handle_type(),
+            gpu.exportable_buffer_handles(vk::BufferUsageFlags::TRANSFER_DST)
+        );
         assert!(matches!(export.handle_type(), "dma-buf" | "opaque-fd"));
         // fd is a live, dup-able handle (proves it's a genuine OS resource, not a stale int).
         let dup = unsafe { libc::dup(export.raw_fd()) };
