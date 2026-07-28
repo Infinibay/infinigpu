@@ -2672,6 +2672,11 @@ impl InfinigpuBackend {
         // separately because it is the one hop that is neither GPU work nor the writeback, and at
         // 1080p it moves ~25 MB of memory per segment that pays it.
         let mut preload_us = 0u64;
+        // Did this submit move the frame WITHOUT the CPU, in each direction? Counted separately
+        // because they fail separately — the seed import needs a 4-byte-aligned guest address and the
+        // write-back needs the submit to close the pass — and because "the extension is present" is
+        // not evidence that either one actually engaged on the live desktop.
+        let (mut seed_zc, mut wb_zc) = (false, false);
         // ABI 0.14 by-resid texture bytes this segment referenced (counter only — they are borrowed
         // from guest RAM now, not copied).
         let mut resid_bytes = 0u64;
@@ -2834,6 +2839,8 @@ impl InfinigpuBackend {
             } else {
                 None
             };
+            seed_zc = guest_pages.is_some();
+            wb_zc = guest_dst.is_some();
 
             let tvs: Vec<Vec<infinigpu_replay::Texture<'_>>> =
                 fwds.iter().map(|f| f.textures_view()).collect();
@@ -3111,6 +3118,8 @@ impl InfinigpuBackend {
                     } else {
                         None
                     };
+                    seed_zc = guest_pages.is_some();
+                    wb_zc = guest_dst.is_some();
                     // ABI 0.25: hoisted out of the closure (which borrows `fwd` through `as_draw`).
                     let samples_p = fwd.raster_samples;
                     let outcome = self.ticket.as_ref().unwrap().run_timed(|| {
@@ -3200,6 +3209,12 @@ impl InfinigpuBackend {
                 }
                 if use_zerocopy {
                     c.zerocopy += 1;
+                }
+                if seed_zc {
+                    c.seed_zerocopy += 1;
+                }
+                if wb_zc {
+                    c.wb_zerocopy += 1;
                 }
                 c.tex_resid_bytes += resid_bytes;
             }

@@ -117,6 +117,11 @@ pub struct Counters {
     pub elided: u64,
     pub zerocopy: u64,
     pub preloads: u64,
+    /// Submits whose LOAD seed was read straight out of the guest's pages, and submits whose finished
+    /// frame was written straight back into them. Separate counters because the two engage under
+    /// different conditions and either can silently fall back to a copy.
+    pub seed_zerocopy: u64,
+    pub wb_zerocopy: u64,
     pub payload_bytes: u64,
     pub texture_bytes: u64,
     /// ABI 0.14 texture-by-reference pixels the segment referenced. These bytes used to be
@@ -349,6 +354,7 @@ impl SubmitProfiler {
         let c = &self.counters;
         info!(
             "profile vm={}   counters: submits={} first={} last={} elided={} zerocopy={} preloads={} \
+             seed_zc={} wb_zc={} \
              payload={:.1}MiB tex={:.1}MiB tex_resid={:.1}MiB pipeline={}h/{}m tex_cache={}h/{}m/{}r/{}zc/{}vol \
              presents={} (full={}) present_read={:.1}MiB batches={} (segs={}, {:.2}/batch)",
             self.vm_id,
@@ -358,6 +364,8 @@ impl SubmitProfiler {
             c.elided,
             c.zerocopy,
             c.preloads,
+            c.seed_zerocopy,
+            c.wb_zerocopy,
             c.payload_bytes as f64 / (1024.0 * 1024.0),
             c.texture_bytes as f64 / (1024.0 * 1024.0),
             c.tex_resid_bytes as f64 / (1024.0 * 1024.0),
