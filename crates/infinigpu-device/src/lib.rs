@@ -194,8 +194,16 @@ impl SharedGpu {
     /// no guest DMA read at all). `target` is the guest address identifying that surface, and
     /// `write_back` says whether this submit closes the pass; when it is false `present` never runs
     /// and the frame stays on the GPU for the next segment.
+    ///
+    /// `guest_dst` is the host mapping of that scanout, when there is one: the GPU then writes the
+    /// finished frame into the guest's pages itself and `present` is not called at all — the write
+    /// half of zero-copy, and the single largest CPU cost left in the hop.
+    ///
+    /// # Safety
+    /// `guest_dst` must come from a bounds-checked [`DmaTable::host_ptr`] and stay mapped until the
+    /// next `forget_all_guest_imports` — see [`infinigpu_replay::HostGpu::render_forwarded_present_into`].
     #[allow(clippy::too_many_arguments)]
-    pub fn render_forwarded_present<F: FnOnce(&[u8]) -> bool>(
+    pub fn render_forwarded_present_into<F: FnOnce(&[u8]) -> bool>(
         &self,
         width: u32,
         height: u32,
@@ -206,6 +214,7 @@ impl SharedGpu {
         samples: u32,
         target: u64,
         write_back: bool,
+        guest_dst: Option<(usize, usize)>,
         draw: &ForwardedDraw,
         present: F,
     ) -> Option<PresentStats> {
@@ -222,8 +231,9 @@ impl SharedGpu {
                 }
             }
         }
-        match g.as_ref().unwrap().render_forwarded_present(
-            width, height, bg, load, color_tag, samples, target, write_back, draw, present,
+        match g.as_ref().unwrap().render_forwarded_present_into(
+            width, height, bg, load, color_tag, samples, target, write_back, guest_dst, draw,
+            present,
         ) {
             Ok(st) => Some(st),
             Err(e) => {
@@ -238,11 +248,12 @@ impl SharedGpu {
     /// `vkQueueSubmit` and one fence wait, presenting once at the end. `segs` is in record order;
     /// `load` is the FIRST segment's starting point and `write_back` the LAST one's.
     ///
-    /// `None` on GPU-open/render failure (logged), exactly like [`Self::render_forwarded_present`] —
-    /// including the cases where batching does not apply (scratch cache off, a target the batch path
-    /// cannot serve), so a caller sees one uniform failure mode.
+    /// `None` on GPU-open/render failure (logged), exactly like
+    /// [`Self::render_forwarded_present_into`] — including the cases where batching does not apply
+    /// (scratch cache off, a target the batch path cannot serve), so a caller sees one uniform
+    /// failure mode. `guest_dst` carries the same meaning and the same safety contract as there.
     #[allow(clippy::too_many_arguments)]
-    pub fn render_forwarded_batch_present<F: FnOnce(&[u8]) -> bool>(
+    pub fn render_forwarded_batch_present_into<F: FnOnce(&[u8]) -> bool>(
         &self,
         width: u32,
         height: u32,
@@ -252,6 +263,7 @@ impl SharedGpu {
         samples: u32,
         target: u64,
         write_back: bool,
+        guest_dst: Option<(usize, usize)>,
         segs: &[infinigpu_replay::BatchSegment<'_>],
         present: F,
     ) -> Option<PresentStats> {
@@ -268,8 +280,8 @@ impl SharedGpu {
                 }
             }
         }
-        match g.as_ref().unwrap().render_forwarded_batch_present(
-            width, height, load, color_tag, samples, target, write_back, segs, present,
+        match g.as_ref().unwrap().render_forwarded_batch_present_into(
+            width, height, load, color_tag, samples, target, write_back, guest_dst, segs, present,
         ) {
             Ok(st) => Some(st),
             Err(e) => {
@@ -2769,31 +2781,58 @@ impl InfinigpuBackend {
                 && self.shared_gpu.pass_resident(scanout_addr, w, h, cfmt_tag, batch_samples);
             let mut prev = std::mem::take(&mut self.preload_buf);
             let mut cur: Option<usize> = None;
+            // `Some((addr, len))` ⇒ the seed comes from the guest's pages and no host byte moves.
+            let mut guest_pages: Option<(usize, usize)> = None;
             if seg0_loads && !resident && scanout_addr != 0 {
                 let t_pre = std::time::Instant::now();
                 let n = (w as usize) * (h as usize) * 4;
-                if prev.len() < n {
-                    prev.resize(n, 0);
-                }
-                let got = self.dma.read(scanout_addr, &mut prev[..n]);
-                preload_us = t_pre.elapsed().as_micros() as u64;
-                if got {
-                    cur = Some(n);
+                // Hand the replayer the guest's OWN PAGES when they resolve to one live mapping: the GPU
+                // then DMAs the frame straight out of guest RAM and neither of the two full-frame passes
+                // below happens at all. `host_ptr` is what bounds-checks the range, so a `Some` here is the
+                // same guarantee the zero-copy scanout present already relies on.
+                // SAFETY: bounds-checked against a single live mapping by `host_ptr`; every import is
+                // dropped on any DMA remap, so it cannot dangle across this submit.
+                let pages = unsafe { self.dma.host_ptr(scanout_addr, n) };
+                if let Some(ptr) = pages {
+                    guest_pages = Some((ptr as usize, n));
                 } else {
-                    use std::sync::atomic::{AtomicBool, Ordering};
-                    static WARNED: AtomicBool = AtomicBool::new(false);
-                    if !WARNED.swap(true, Ordering::Relaxed) {
-                        log::warn!(
-                            "vulkan submit ctx={ctx}: batch cannot read scanout {scanout_addr:#x} \
-                             — rendering its first segment over a clear"
-                        );
+                    if prev.len() < n {
+                        prev.resize(n, 0);
+                    }
+                    if self.dma.read(scanout_addr, &mut prev[..n]) {
+                        cur = Some(n);
+                    } else {
+                        use std::sync::atomic::{AtomicBool, Ordering};
+                        static WARNED: AtomicBool = AtomicBool::new(false);
+                        if !WARNED.swap(true, Ordering::Relaxed) {
+                            log::warn!(
+                                "vulkan submit ctx={ctx}: batch cannot read scanout {scanout_addr:#x} \
+                                 — rendering its first segment over a clear"
+                            );
+                        }
                     }
                 }
+                preload_us = t_pre.elapsed().as_micros() as u64;
             }
-            let load = match (resident, cur) {
-                (true, _) => PassLoad::Resident,
-                (false, Some(n)) => PassLoad::Preload(&prev[..n]),
-                (false, None) => PassLoad::Clear,
+            let load = match (resident, guest_pages, cur) {
+                (true, _, _) => PassLoad::Resident,
+                (false, Some((addr, len)), _) => PassLoad::GuestPages { addr, len },
+                (false, None, Some(n)) => PassLoad::Preload(&prev[..n]),
+                (false, None, None) => PassLoad::Clear,
+            };
+            // The WRITE-BACK half of zero-copy: hand the replayer the same pages so the GPU DMAs the
+            // finished frame into guest RAM itself and the present memcpy below never runs. Resolved
+            // independently of the seed — a batch that starts from a RESIDENT surface reads nothing
+            // and still writes a whole frame back, and the write is the more expensive half
+            // (measured: ~1.07 ms/batch at 1080p against ~0.99 ms for the seed).
+            //
+            // SAFETY: bounds-checked against a single live mapping by `host_ptr`; every import is
+            // dropped on any DMA remap, so it cannot dangle across this submit.
+            let guest_dst = if seg_last && scanout_addr != 0 {
+                let n = (w as usize) * (h as usize) * 4;
+                unsafe { self.dma.host_ptr(scanout_addr, n) }.map(|p| (p as usize, n))
+            } else {
+                None
             };
 
             let tvs: Vec<Vec<infinigpu_replay::Texture<'_>>> =
@@ -2811,7 +2850,7 @@ impl InfinigpuBackend {
             let gpu_b = Arc::clone(&self.shared_gpu);
             let dma = &self.dma;
             let outcome = self.ticket.as_ref().unwrap().run_timed(|| {
-                gpu_b.render_forwarded_batch_present(
+                gpu_b.render_forwarded_batch_present_into(
                     w,
                     h,
                     load,
@@ -2819,6 +2858,7 @@ impl InfinigpuBackend {
                     batch_samples,
                     scanout_addr,
                     seg_last,
+                    guest_dst,
                     &segs,
                     |px| {
                         if scanout_addr == 0 {
@@ -3014,36 +3054,62 @@ impl InfinigpuBackend {
                     // so a bigger predecessor's tail is never visible.
                     let mut prev = std::mem::take(&mut self.preload_buf);
                     let mut cur: Option<usize> = None;
+                    // `Some((addr, len))` ⇒ the seed comes from the guest's pages, no host copy.
+                    let mut guest_pages: Option<(usize, usize)> = None;
                     if is_load && !resident && scanout_addr != 0 {
                         let t_pre = std::time::Instant::now();
                         let n = (w as usize) * (h as usize) * 4;
-                        if prev.len() < n {
-                            prev.resize(n, 0);
-                        }
-                        let got = self.dma.read(scanout_addr, &mut prev[..n]);
-                        preload_us = t_pre.elapsed().as_micros() as u64;
-                        if got {
-                            cur = Some(n);
+                        // Hand the replayer the guest's OWN PAGES when they resolve to one live mapping: the GPU
+                        // then DMAs the frame straight out of guest RAM and neither of the two full-frame passes
+                        // below happens at all. `host_ptr` is what bounds-checks the range, so a `Some` here is the
+                        // same guarantee the zero-copy scanout present already relies on.
+                        // SAFETY: bounds-checked against a single live mapping by `host_ptr`; every import is
+                        // dropped on any DMA remap, so it cannot dangle across this submit.
+                        let pages = unsafe { self.dma.host_ptr(scanout_addr, n) };
+                        if let Some(ptr) = pages {
+                            guest_pages = Some((ptr as usize, n));
                         } else {
-                            // Unmapped/OOB target: degrade to a clear-and-draw segment rather than
-                            // dropping the frame. Warn ONCE — this would otherwise fire every frame.
-                            use std::sync::atomic::{AtomicBool, Ordering};
-                            static WARNED: AtomicBool = AtomicBool::new(false);
-                            if !WARNED.swap(true, Ordering::Relaxed) {
-                                log::warn!(
-                                    "vulkan submit ctx={ctx}: LOAD segment cannot read scanout \
-                                     {scanout_addr:#x} — rendering it over a clear (earlier segments \
-                                     of this pass will be lost)"
-                                );
+                            if prev.len() < n {
+                                prev.resize(n, 0);
+                            }
+                            if self.dma.read(scanout_addr, &mut prev[..n]) {
+                                cur = Some(n);
+                            } else {
+                                // Unmapped/OOB target: degrade to a clear-and-draw segment rather
+                                // than dropping the frame. Warn ONCE — this would otherwise fire
+                                // every frame.
+                                use std::sync::atomic::{AtomicBool, Ordering};
+                                static WARNED: AtomicBool = AtomicBool::new(false);
+                                if !WARNED.swap(true, Ordering::Relaxed) {
+                                    log::warn!(
+                                        "vulkan submit ctx={ctx}: LOAD segment cannot read scanout \
+                                         {scanout_addr:#x} — rendering it over a clear (earlier \
+                                         segments of this pass will be lost)"
+                                    );
+                                }
                             }
                         }
+                        preload_us = t_pre.elapsed().as_micros() as u64;
                     }
-                    let load = match (resident, cur) {
-                        (true, _) => PassLoad::Resident,
-                        (false, Some(n)) => PassLoad::Preload(&prev[..n]),
+                    let load = match (resident, guest_pages, cur) {
+                        (true, _, _) => PassLoad::Resident,
+                        (false, Some((addr, len)), _) => PassLoad::GuestPages { addr, len },
+                        (false, None, Some(n)) => PassLoad::Preload(&prev[..n]),
                         // Not a LOAD segment at all, or its preload read failed: clear and draw —
                         // byte-for-byte what this path did before residency existed.
-                        (false, None) => PassLoad::Clear,
+                        (false, None, None) => PassLoad::Clear,
+                    };
+                    // The WRITE-BACK half of zero-copy — see the batch path above. Resolved
+                    // independently of the seed: a RESIDENT segment reads nothing and still writes a
+                    // whole frame back, and the write is the more expensive half.
+                    //
+                    // SAFETY: bounds-checked against a single live mapping by `host_ptr`; every import
+                    // is dropped on any DMA remap, so it cannot dangle across this submit.
+                    let guest_dst = if last_in_pass && scanout_addr != 0 {
+                        let n = (w as usize) * (h as usize) * 4;
+                        unsafe { self.dma.host_ptr(scanout_addr, n) }.map(|p| (p as usize, n))
+                    } else {
+                        None
                     };
                     // ABI 0.25: hoisted out of the closure (which borrows `fwd` through `as_draw`).
                     let samples_p = fwd.raster_samples;
@@ -3051,7 +3117,7 @@ impl InfinigpuBackend {
                         // `last_in_pass` gates the write-back: only the segment that CLOSES the guest
                         // render pass reads the frame off the device and DMAs it into guest RAM. Unset
                         // flags mean "last", so a pre-0.18 guest writes back every submit as before.
-                        gpu_p.render_forwarded_present(w, h, bg, load, cfmt_tag, samples_p, scanout_addr, last_in_pass, &fwd.as_draw(&tv), |px| {
+                        gpu_p.render_forwarded_present_into(w, h, bg, load, cfmt_tag, samples_p, scanout_addr, last_in_pass, guest_dst, &fwd.as_draw(&tv), |px| {
                             if scanout_addr == 0 {
                                 return true;
                             }
@@ -3531,7 +3597,8 @@ impl InfinigpuBackend {
                         let audits = self.present_verify_n / self.present_verify as u64;
                         log::info!(
                             "[PRESENT-VERIFY] audits={audits} hit={}/{audits} exact={}/{audits} \
-                             this: hit={} valid={} exact={} diff={}B first={:#x} fmt={} samples={} inval_fail={}",
+                             this: hit={} valid={} exact={} diff={}B first={:#x} fmt={} samples={} \
+                             inval_fail={} rb_bypassed={}",
                             self.present_verify_hit,
                             self.present_verify_exact,
                             r.hit,
@@ -3541,7 +3608,11 @@ impl InfinigpuBackend {
                             r.first_off,
                             r.format,
                             r.samples,
-                            r.invalidate_failed
+                            r.invalidate_failed,
+                            // Zero-copy present: the GPU wrote the guest's pages itself, so there is
+                            // no host copy of this frame to compare them against. `exact=false` here
+                            // means "not measured", not "diverged" — say which.
+                            r.readback_bypassed
                         );
                     }
                 }

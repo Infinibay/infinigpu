@@ -62,6 +62,23 @@ pub enum PassLoad<'a> {
     /// is what unblocks stencil (a Cogl clip writes stencil in one batch and tests it in a later one).
     /// Requires the caller to have confirmed residency via [`HostGpu::pass_resident`].
     Resident,
+    /// `LOAD_OP_LOAD` seeded from the guest's OWN PAGES — the resolved host address of the render
+    /// target inside guest RAM, and its byte length. Semantically identical to
+    /// [`Preload`](Self::Preload); the difference is who moves the bytes.
+    ///
+    /// `Preload` costs two full passes over the frame before the GPU sees a pixel: the device DMA-
+    /// reads guest RAM into a `Vec`, then this crate memcpys that `Vec` into the readback mapping,
+    /// and only then does the GPU copy it into the image. At 1080p that is 8.3 MB read plus 8.3 MB
+    /// copied, per submit, on the thread the guest vCPU is blocked behind. Handed the pages instead,
+    /// the GPU DMAs straight out of them and the host CPU touches nothing.
+    ///
+    /// Falls back to the copy internally — it has the pointer, so it can — whenever the import is
+    /// refused (no `VK_EXT_external_memory_host`, no HOST_COHERENT type, a misaligned base).
+    ///
+    /// # Safety contract
+    /// `[addr, addr+len)` must be a live, mapped guest-RAM region for the whole call, which is what
+    /// `DmaTable::host_ptr` bounds-checks before handing the address over.
+    GuestPages { addr: usize, len: usize },
 }
 
 impl PassLoad<'_> {
@@ -2099,6 +2116,11 @@ pub struct VerifyReport {
     /// The comparison was abandoned because the non-coherent readback could not be invalidated; the
     /// other fields carry no information in that case.
     pub invalidate_failed: bool,
+    /// The frame was delivered by writing the guest's imported pages DIRECTLY, so the host readback
+    /// buffer this probe compares against was never filled for it. The other fields carry no
+    /// information in that case — reported rather than silently compared, because comparing a stale
+    /// readback against a fresh scanout produces a divergence that is an artefact of the probe.
+    pub readback_bypassed: bool,
 }
 
 /// Every sample count a scratch surface may exist at, in probe order. Single-sample first because it
@@ -2217,6 +2239,11 @@ struct SizedScratch {
     /// Whether `rb_mem` is HOST_COHERENT; if not it is HOST_CACHED and must be invalidated before
     /// each CPU read so the GPU's writes are visible.
     rb_coherent: bool,
+    /// Whether `readback` actually mirrors the last frame written to `image`. False once a frame has
+    /// been delivered straight into the guest's imported pages, which skips the readback entirely —
+    /// the buffer then holds an OLDER frame, and anything that reads it (only
+    /// [`HostGpu::verify_scanout`]) must say so instead of comparing stale bytes.
+    rb_fresh: bool,
     pool: vk::CommandPool,
     cmd: vk::CommandBuffer,
     fence: vk::Fence,
@@ -6021,9 +6048,49 @@ impl HostGpu {
         draw: &ForwardedDraw,
         present: F,
     ) -> R<PresentStats> {
+        self.render_forwarded_present_into(
+            width, height, bg, load, color_tag, samples, target, write_back, None, draw, present,
+        )
+    }
+
+    /// [`Self::render_forwarded_present`] with the option of delivering the frame **without a CPU
+    /// copy**: `guest_dst = Some((host_addr, len))` names the caller's mapping of the guest scanout,
+    /// and when it can be imported the GPU writes the finished image straight into those pages —
+    /// `present` is then never called, because there is nothing left to copy.
+    ///
+    /// This is the write half of what [`PassLoad::GuestPages`] is for the read half, and it is worth
+    /// more than the read half: measured with `bench_compositor` on nine 1080p passes, importing the
+    /// seed saves ~0.99 ms/batch while the present memcpy it removes here is ~1.07 ms/batch — 41 % of
+    /// what a zero-copy-seeded batch still costs.
+    ///
+    /// Falls back to the ordinary readback-and-`present` path whenever the import is unavailable
+    /// (extension missing, cache full, address not 4-byte aligned), so a `None` from the import is a
+    /// slowdown and never a wrong frame.
+    ///
+    /// # Safety
+    /// `[host_addr, host_addr + len)` must be valid, mapped guest RAM that stays mapped until
+    /// [`Self::forget_all_guest_imports`] is called; the device calls that on any DMA remap. This is
+    /// the same contract [`PassLoad::GuestPages`] carries, and the reason both are only ever handed a
+    /// pointer that came out of a bounds-checked `DmaTable::host_ptr`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn render_forwarded_present_into<F: FnOnce(&[u8]) -> bool>(
+        &self,
+        width: u32,
+        height: u32,
+        bg: [f32; 4],
+        load: PassLoad<'_>,
+        color_tag: u32,
+        samples: u32,
+        target: u64,
+        write_back: bool,
+        guest_dst: Option<(usize, usize)>,
+        draw: &ForwardedDraw,
+        present: F,
+    ) -> R<PresentStats> {
         if self.scratch_enabled {
             return self.render_forwarded_cached_present(
-                width, height, bg, load, color_tag, samples, target, write_back, draw, present,
+                width, height, bg, load, color_tag, samples, target, write_back, guest_dst, draw,
+                present,
             );
         }
         // The uncached fallback builds a throwaway image + framebuffer per frame, keeps nothing
@@ -6141,6 +6208,13 @@ impl HostGpu {
             return r;
         }
         r.color_valid = true;
+        // The readback buffer only describes the last frame if the last frame went THROUGH it. A
+        // zero-copy present writes the guest's pages directly and leaves an older frame here, so
+        // comparing would report a divergence that is an artefact of this probe.
+        if !ss.rb_fresh {
+            r.readback_bypassed = true;
+            return r;
+        }
         if !ss.rb_coherent {
             let range = [vk::MappedMemoryRange::default()
                 .memory(ss.rb_mem)
@@ -6265,6 +6339,8 @@ impl HostGpu {
         samples: u32,
         target: u64,
         write_back: bool,
+        // The caller's mapping of the guest scanout, when the frame may be written straight into it.
+        guest_dst: Option<(usize, usize)>,
         draw: &ForwardedDraw,
         present: F,
     ) -> R<PresentStats> {
@@ -6295,7 +6371,7 @@ impl HostGpu {
         // segment's payload still says N. Recomputing here keyed the continuation to a different
         // surface than the one holding the earlier segments' pixels. See `resident_samples`.
         let samples = {
-            let want = effective_samples(samples, matches!(load, PassLoad::Preload(_)));
+            let want = effective_samples(samples, matches!(load, PassLoad::Preload(_) | PassLoad::GuestPages { .. }));
             if load == PassLoad::Resident {
                 let cache = self.scratch_cache.lock().unwrap_or_else(|e| e.into_inner());
                 resident_samples(&cache, target, width, height, color_format).unwrap_or(want)
@@ -6461,6 +6537,14 @@ impl HostGpu {
 
         let t_res = bd.map(|_| Instant::now());
 
+        // ZERO-COPY PRESENT: if the guest's own scanout pages import, the image→buffer readback at the
+        // end of this command buffer lands IN THEM and the present memcpy below never runs. Resolved
+        // before recording because it decides what `record_forwarded_frame` writes to, and only when
+        // this submit actually closes the pass — a mid-pass segment writes nothing back at all.
+        let wb = (write_back)
+            .then(|| guest_dst.and_then(|(a, l)| self.import_scanout(a, l)))
+            .flatten();
+
         // Single submit thread per device process + fence-wait before return ⇒ no frame N+1 vs. N
         // hazard on the reused objects; reset the pool + fence and re-record for this frame. The
         // record/submit/wait steps are fallible (device-lost / OOM); on any failure the per-submit
@@ -6486,7 +6570,8 @@ impl HostGpu {
                 draw,
                 geom_gpu.as_ref(),
                 descs.as_ref(),
-                ss.readback,
+                wb.map_or(ss.readback, |(b, _)| b),
+                wb.map_or(0, |(_, o)| o),
             )?;
             t_record = bd.map(|_| Instant::now());
             unsafe {
@@ -6530,11 +6615,9 @@ impl HostGpu {
         // whatever an earlier depth segment of this pass left there is still intact.
         ss.depth_valid = with_depth || prev_depth_valid;
         let t_gpu = bd.map(|_| Instant::now());
-        // PASS RESIDENCY: a mid-pass segment stops here. Its pixels stay in the resident image for the
-        // next segment to draw on, so there is no image→buffer readback to invalidate and nothing to
-        // hand the guest yet — the whole second half of the hot path (a full-frame device readback +
-        // a full-frame DMA write into guest RAM, ~8.3 MB each at 1080p) is simply not paid.
-        if !write_back {
+        // One accounting tail for all three exits below (mid-pass, zero-copy present, copy present),
+        // so a new exit cannot quietly stop reporting. `copy_end` is `None` where there was no copy.
+        let fold = |present_ns: u64, copy_end: Option<Instant>| {
             if let Some(bd) = bd {
                 let d = |a: Option<Instant>, b: Option<Instant>| {
                     a.zip(b).map(|(x, y)| (y - x).as_nanos() as u64).unwrap_or(0)
@@ -6548,11 +6631,29 @@ impl HostGpu {
                 bd.gpu_ns.fetch_add(d(t_record, t_gpu), Ordering::Relaxed);
                 bd.submit_ns.fetch_add(d(t_record, t_submit), Ordering::Relaxed);
                 bd.fence_ns.fetch_add(d(t_submit, t_gpu), Ordering::Relaxed);
+                bd.copy_ns.fetch_add(d(t_gpu, copy_end), Ordering::Relaxed);
+                bd.present_ns.fetch_add(present_ns, Ordering::Relaxed);
                 bd.hash_bytes.fetch_add(memo.walked_bytes, Ordering::Relaxed);
                 bd.hash_ns.fetch_add(memo.walked_ns, Ordering::Relaxed);
                 bd.hash_memo_hits.fetch_add(memo.hits, Ordering::Relaxed);
                 bd.report(bd.count.fetch_add(1, Ordering::Relaxed), 1);
             }
+        };
+        // PASS RESIDENCY: a mid-pass segment stops here. Its pixels stay in the resident image for the
+        // next segment to draw on, so there is no image→buffer readback to invalidate and nothing to
+        // hand the guest yet — the whole second half of the hot path (a full-frame device readback +
+        // a full-frame DMA write into guest RAM, ~8.3 MB each at 1080p) is simply not paid.
+        if !write_back {
+            fold(0, None);
+            return Ok(PresentStats { present_us: 0, presented: true });
+        }
+        ss.rb_fresh = wb.is_none();
+        // ZERO-COPY PRESENT: the GPU already wrote the frame into the guest's pages over PCIe (snooped
+        // ⇒ cache-coherent on x86), so the guest CPU sees it now that the fence is signaled. Nothing
+        // to invalidate (the import is HOST_COHERENT) and nothing to copy — `present` exists only to
+        // move these bytes, so calling it would move them a second time, on top of themselves.
+        if wb.is_some() {
+            fold(0, None);
             return Ok(PresentStats { present_us: 0, presented: true });
         }
         // HOST_CACHED readback: invalidate so the GPU's writes are visible before the (cached, fast)
@@ -6576,27 +6677,7 @@ impl HostGpu {
         let presented = present(slice);
         let present_dur = tp.elapsed();
         let present_us = present_dur.as_micros() as u64;
-        if let Some(bd) = bd {
-            let t_copy = Instant::now();
-            let d = |a: Option<Instant>, b: Option<Instant>| {
-                a.zip(b).map(|(x, y)| (y - x).as_nanos() as u64).unwrap_or(0)
-            };
-            bd.setup_ns.fetch_add(d(t0, t_setup), Ordering::Relaxed);
-            bd.preload_ns.fetch_add(d(t_preload, t_setup), Ordering::Relaxed);
-            bd.record_ns.fetch_add(d(t_setup, t_record), Ordering::Relaxed);
-            bd.resources_ns.fetch_add(d(t_setup, t_res), Ordering::Relaxed);
-            bd.res_all_ns.fetch_add(d(t_setup, t_res), Ordering::Relaxed);
-            bd.gpu_ns.fetch_add(d(t_record, t_gpu), Ordering::Relaxed);
-            bd.submit_ns.fetch_add(d(t_record, t_submit), Ordering::Relaxed);
-            bd.fence_ns.fetch_add(d(t_submit, t_gpu), Ordering::Relaxed);
-            bd.copy_ns.fetch_add(d(t_gpu, Some(t_copy)), Ordering::Relaxed);
-            bd.present_ns
-                .fetch_add(present_dur.as_nanos() as u64, Ordering::Relaxed);
-            bd.hash_bytes.fetch_add(memo.walked_bytes, Ordering::Relaxed);
-            bd.hash_ns.fetch_add(memo.walked_ns, Ordering::Relaxed);
-            bd.hash_memo_hits.fetch_add(memo.hits, Ordering::Relaxed);
-            bd.report(bd.count.fetch_add(1, Ordering::Relaxed), 1);
-        }
+        fold(present_dur.as_nanos() as u64, Some(Instant::now()));
         Ok(PresentStats { present_us, presented })
     }
 
@@ -6638,15 +6719,37 @@ impl HostGpu {
         segs: &[BatchSegment<'_>],
         present: F,
     ) -> R<PresentStats> {
+        self.render_forwarded_batch_present_into(
+            width, height, load, color_tag, samples, target, write_back, None, segs, present,
+        )
+    }
+
+    /// [`Self::render_forwarded_batch_present`] with the zero-copy present of
+    /// [`Self::render_forwarded_present_into`] — see there for what `guest_dst` means, what it saves,
+    /// and the safety contract it carries.
+    #[allow(clippy::too_many_arguments)]
+    pub fn render_forwarded_batch_present_into<F: FnOnce(&[u8]) -> bool>(
+        &self,
+        width: u32,
+        height: u32,
+        load: PassLoad<'_>,
+        color_tag: u32,
+        samples: u32,
+        target: u64,
+        write_back: bool,
+        guest_dst: Option<(usize, usize)>,
+        segs: &[BatchSegment<'_>],
+        present: F,
+    ) -> R<PresentStats> {
         if segs.is_empty() {
             return Err("render_forwarded_batch_present: empty batch".into());
         }
         // One segment IS the single-segment path; take it verbatim rather than re-implementing it, so
         // the overwhelmingly common case cannot drift from the code that has been validated on screen.
         if segs.len() == 1 {
-            return self.render_forwarded_present(
-                width, height, segs[0].bg, load, color_tag, samples, target, write_back, &segs[0].draw,
-                present,
+            return self.render_forwarded_present_into(
+                width, height, segs[0].bg, load, color_tag, samples, target, write_back, guest_dst,
+                &segs[0].draw, present,
             );
         }
         if !self.scratch_enabled {
@@ -6664,7 +6767,7 @@ impl HostGpu {
         let t0 = bd.map(|_| Instant::now());
         // Same pass-inherits-its-count rule as the cached path above — see `resident_samples`.
         let samples = {
-            let want = effective_samples(samples, matches!(load, PassLoad::Preload(_)));
+            let want = effective_samples(samples, matches!(load, PassLoad::Preload(_) | PassLoad::GuestPages { .. }));
             if load == PassLoad::Resident {
                 let cache = self.scratch_cache.lock().unwrap_or_else(|e| e.into_inner());
                 resident_samples(&cache, target, width, height, color_format).unwrap_or(want)
@@ -6820,6 +6923,12 @@ impl HostGpu {
         let mut t_res = None;
         // Summed over ALL segments (see below) rather than sampled on segment 0 like `t_res`.
         let mut res_all = std::time::Duration::ZERO;
+        // ZERO-COPY PRESENT — see the single-segment path. A batch is one guest render pass, so the
+        // batch closes the pass exactly when its last segment does, and there is one write-back to
+        // route into the guest's own pages.
+        let wb = (write_back)
+            .then(|| guest_dst.and_then(|(a, l)| self.import_scanout(a, l)))
+            .flatten();
 
         // One fallible block so a single cleanup arm covers every exit — a `?` here would leak the
         // pools/buffers already built (they have no Drop impl).
@@ -6895,7 +7004,14 @@ impl HostGpu {
                     descs[i].as_ref(),
                 )?;
             }
-            self.end_frame_cmd(ss, width, height, write_back, ss.readback)?;
+            self.end_frame_cmd(
+                ss,
+                width,
+                height,
+                write_back,
+                wb.map_or(ss.readback, |(b, _)| b),
+                wb.map_or(0, |(_, o)| o),
+            )?;
             t_record = bd.map(|_| Instant::now());
             unsafe {
                 dev.reset_fences(&[ss.fence])?;
@@ -6973,6 +7089,13 @@ impl HostGpu {
             fold(0, t_gpu);
             return Ok(PresentStats { present_us: 0, presented: true });
         }
+        ss.rb_fresh = wb.is_none();
+        // ZERO-COPY PRESENT — the GPU wrote the batch's result into the guest's pages itself; see the
+        // single-segment path for why nothing is invalidated and `present` is not called.
+        if wb.is_some() {
+            fold(0, t_gpu);
+            return Ok(PresentStats { present_us: 0, presented: true });
+        }
         if !ss.rb_coherent {
             unsafe {
                 dev.invalidate_mapped_memory_ranges(&[vk::MappedMemoryRange::default()
@@ -7011,6 +7134,9 @@ impl HostGpu {
             1, // single-sample: this wrapper exists for tests/benches that want the pixels back
             0,
             true,
+            // The caller wants the pixels HERE, so the frame must come back through the readback
+            // buffer; there is no guest mapping to write into.
+            None,
             draw,
             |px| {
                 rgba = px.to_vec();
@@ -7840,6 +7966,66 @@ impl HostGpu {
                 }
                 // Expected on a host without the extension, or for a page the driver will not accept.
                 // Not an error: the caller stages the copy exactly as it did before.
+                Err(_) => return None,
+            }
+        }
+        Some((imports.get(&key).expect("just inserted above").buffer, off))
+    }
+
+    /// Import the guest's render target as a `TRANSFER_SRC` buffer the GPU can seed a LOAD pass out
+    /// of, returning `(buffer, byte offset of the frame inside it)`. `None` ⇒ the caller stages the
+    /// bytes through the readback mapping exactly as it always did.
+    ///
+    /// This is the same trick as [`Self::import_texture_src`] applied to the biggest single mover of
+    /// bytes in the whole hop. Measured on this A5000 with `bench_compositor`, a batch of nine
+    /// 1080p passes costs 147 us when the surface is already resident and 2675 us when it has to be
+    /// seeded from and written back to guest RAM — 95 % of a frame is transport, and the preload is
+    /// half of it: 8.3 MB DMA-read into a `Vec`, then 8.3 MB memcpy'd into the readback mapping,
+    /// before the GPU has seen a pixel. Imported, both passes disappear.
+    ///
+    /// Cached on the PAGE RANGE, so a compositor that renders to one scanout forever pays
+    /// `vkAllocateMemory` once. The cache is shared with the texture imports and dropped by the same
+    /// event ([`Self::forget_all_guest_imports`]), because both alias guest RAM under one contract.
+    /// Imported for BOTH directions (`TRANSFER_SRC | TRANSFER_DST`) so one allocation serves the seed
+    /// read and the write-back: the two halves of a frame's transport address the same page range,
+    /// and importing it twice would double the `vkAllocateMemory` count and the cache pressure for no
+    /// gain.
+    fn import_scanout(&self, addr: usize, len: usize) -> Option<(vk::Buffer, u64)> {
+        if !self.tex_import_enabled || len == 0 {
+            return None;
+        }
+        let align = self.host_ptr_align;
+        if self.ext_mem_host.is_none() || align == 0 {
+            return None;
+        }
+        let base = addr & !(align as usize - 1);
+        let off = (addr - base) as u64;
+        // The frame is RGBA8 and `bufferOffset` must be a multiple of the texel size.
+        if off % 4 != 0 {
+            return None;
+        }
+        let span = (off + len as u64).div_ceil(align) * align;
+        let key = (base, span);
+        let mut imports = self.tex_imports.lock().unwrap_or_else(|e| e.into_inner());
+        if !imports.contains_key(&key) {
+            if imports.len() >= MAX_CACHED_TEX_IMPORTS {
+                return None;
+            }
+            // SAFETY: the caller resolved `[addr, addr+len)` through `DmaTable::host_ptr`, which
+            // bounds-checks it against one live mapping, and every import is forgotten whenever a
+            // DMA remap could invalidate it.
+            let ig = unsafe {
+                self.import_guest_buffer_as(
+                    base as *mut u8,
+                    span,
+                    vk::BufferUsageFlags::TRANSFER_SRC | vk::BufferUsageFlags::TRANSFER_DST,
+                    true,
+                )
+            };
+            match ig {
+                Ok(v) => {
+                    imports.insert(key, v);
+                }
                 Err(_) => return None,
             }
         }
@@ -9027,13 +9213,14 @@ impl HostGpu {
         geom: Option<&GeometryGpu>,
         descs: Option<&FrameDescriptors>,
         dst: vk::Buffer,
+        dst_offset: u64,
     ) -> R<()> {
         self.begin_frame_cmd(ss)?;
         self.record_forwarded_segment(
             ss, render_pass, framebuffer, with_depth, pipeline, layout, width, height, bg, load,
             draw, geom, descs,
         )?;
-        self.end_frame_cmd(ss, width, height, write_back, dst)
+        self.end_frame_cmd(ss, width, height, write_back, dst, dst_offset)
     }
 
     /// Open `ss`'s (reset) command buffer. Split out of [`Self::record_forwarded_frame`] for ABI 0.24
@@ -9052,9 +9239,15 @@ impl HostGpu {
         Ok(())
     }
 
-    /// Close `ss`'s command buffer, optionally reading the finished colour image back into `dst`
-    /// first. In a BATCH only the last segment writes back — same rule as pass residency, one level
-    /// up: one guest render pass, one readback.
+    /// Close `ss`'s command buffer, optionally reading the finished colour image back into
+    /// `dst` at `dst_offset` first. In a BATCH only the last segment writes back — same rule as pass
+    /// residency, one level up: one guest render pass, one readback.
+    ///
+    /// `dst` is the host readback buffer for the ordinary present, or an IMPORT of the guest's own
+    /// scanout pages when the frame can be delivered without a CPU copy — the write-back half of what
+    /// [`PassLoad::GuestPages`] does for the seed. `dst_offset` is what makes the second case work at
+    /// all: an import is page-aligned DOWN from the guest address, so the frame starts partway into
+    /// the buffer.
     fn end_frame_cmd(
         &self,
         ss: &SizedScratch,
@@ -9062,6 +9255,7 @@ impl HostGpu {
         height: u32,
         write_back: bool,
         dst: vk::Buffer,
+        dst_offset: u64,
     ) -> R<()> {
         let dev = &self.device;
         unsafe {
@@ -9071,6 +9265,7 @@ impl HostGpu {
             // device→host copy — one of the four full-frame traversals every segment used to pay.
             if write_back {
                 let region = vk::BufferImageCopy::default()
+                    .buffer_offset(dst_offset)
                     .image_subresource(
                         vk::ImageSubresourceLayers::default()
                             .aspect_mask(vk::ImageAspectFlags::COLOR)
@@ -9172,7 +9367,33 @@ impl HostGpu {
             // pass can LOAD them and this segment's draws land on top. The pixels are already in
             // `ss.readback`'s persistent mapping (staged + flushed by the caller), so this is a plain
             // buffer→image copy, tightly packed (row length / image height 0 ⇒ they track the extent).
-            if matches!(load, PassLoad::Preload(_)) {
+            // The seed's SOURCE. `Preload` was already staged into the readback mapping by the
+            // caller; `GuestPages` skips that entirely when the guest's pages can be imported, so the
+            // GPU DMAs the frame out of guest RAM and the host CPU never touches it. A refused import
+            // stages the very same bytes into the readback mapping right here — it has the pointer —
+            // so the fallback is byte-for-byte the historical path and never a dropped frame.
+            let seed_src: Option<(vk::Buffer, u64)> = match load {
+                PassLoad::Preload(_) => Some((ss.readback, 0)),
+                PassLoad::GuestPages { addr, len } => match self.import_scanout(addr, len) {
+                    Some(v) => Some(v),
+                    None => {
+                        // SAFETY: the caller's contract is that [addr, addr+len) is live mapped guest
+                        // RAM; `rb_ptr` is the persistent mapping of `rb_mem`, valid for `ss.size`
+                        // bytes, and the previous frame's fence was waited ⇒ nothing is in flight.
+                        let n = len.min(ss.size as usize);
+                        std::ptr::copy_nonoverlapping(addr as *const u8, ss.rb_ptr as *mut u8, n);
+                        if !ss.rb_coherent {
+                            dev.flush_mapped_memory_ranges(&[vk::MappedMemoryRange::default()
+                                .memory(ss.rb_mem)
+                                .offset(0)
+                                .size(vk::WHOLE_SIZE)])?;
+                        }
+                        Some((ss.readback, 0))
+                    }
+                },
+                _ => None,
+            };
+            if let Some((seed_buf, seed_off)) = seed_src {
                 let to_dst = vk::ImageMemoryBarrier::default()
                     .old_layout(vk::ImageLayout::UNDEFINED)
                     .new_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
@@ -9190,7 +9411,7 @@ impl HostGpu {
                     &[to_dst],
                 );
                 let seed = vk::BufferImageCopy::default()
-                    .buffer_offset(0)
+                    .buffer_offset(seed_off)
                     .buffer_row_length(0)
                     .buffer_image_height(0)
                     .image_subresource(
@@ -9203,7 +9424,7 @@ impl HostGpu {
                     .image_extent(vk::Extent3D { width, height, depth: 1 });
                 dev.cmd_copy_buffer_to_image(
                     ss.cmd,
-                    ss.readback,
+                    seed_buf,
                     ss.image,
                     vk::ImageLayout::TRANSFER_DST_OPTIMAL,
                     &[seed],
@@ -9681,6 +9902,9 @@ impl HostGpu {
             None,
             None,
             dst,
+            // This path imports the guest pointer ITSELF (page-aligned by contract), so the frame
+            // starts at byte 0 of the import.
+            0,
         )?;
         self.device.reset_fences(&[ss.fence])?;
         let cmds = [ss.cmd];
@@ -9904,6 +10128,8 @@ impl HostGpu {
             rb_mem,
             rb_ptr,
             rb_coherent,
+            // Nothing has been read back into it yet, and nothing has bypassed it either.
+            rb_fresh: false,
             pool,
             cmd,
             fence,
@@ -10732,6 +10958,210 @@ mod tests {
             "zerocopy pixels must be identical to the copy path"
         );
         unsafe { dealloc(raw, layout) };
+    }
+
+    /// The LOAD half of zero-copy: seeding a pass from the guest's OWN pages must produce the same
+    /// pixels as copying those pages into a host staging buffer first.
+    ///
+    /// This is the read direction of what [`render_forwarded_zerocopy_matches_builtin`] pins for the
+    /// write direction, and it is worth its own test because the failure mode is silent. A
+    /// `bufferOffset` that is not a multiple of the texel size, an import whose span rounds the wrong
+    /// way, an alignment fixup that shifts the base without shifting the offset — every one of those
+    /// yields a *plausible* frame (right size, right format, pixels present) that is displaced or
+    /// stale. Only comparing against the copy path on a seed with STRUCTURE — a per-pixel gradient,
+    /// not a flat fill — makes a shift of even one pixel a failed assertion.
+    #[test]
+    #[ignore = "needs a Vulkan GPU"]
+    fn guest_pages_load_matches_the_copied_preload() {
+        use std::alloc::{alloc, dealloc, Layout};
+        std::env::set_var("INFINIGPU_SCRATCH_CACHE", "1");
+        let gpu = match HostGpu::open() {
+            Ok(g) => g,
+            Err(e) => {
+                eprintln!("skipping: no GPU ({e})");
+                return;
+            }
+        };
+        if !gpu.supports_zerocopy_scanout() {
+            eprintln!("skipping: no VK_EXT_external_memory_host on {}", gpu.device_name());
+            return;
+        }
+        let (w, h) = (256u32, 256u32);
+        let size = (w * h * 4) as usize;
+        let bg = [0.02f32, 0.02, 0.03, 1.0];
+
+        // A seed with per-pixel structure: a flat fill cannot tell a correct load from one that is
+        // offset, mirrored, or reading a neighbouring page.
+        let align = 4096usize;
+        let layout = Layout::from_size_align(size.div_ceil(align) * align, align).expect("layout");
+        // SAFETY: nonzero layout; every byte is written below; freed with the same layout.
+        let raw = unsafe { alloc(layout) };
+        assert!(!raw.is_null(), "alloc");
+        // SAFETY: `raw` is valid for `size` bytes and uninitialised — write, never read, first.
+        let seed = unsafe { std::slice::from_raw_parts_mut(raw, size) };
+        for y in 0..h as usize {
+            for x in 0..w as usize {
+                let p = (y * w as usize + x) * 4;
+                seed[p] = x as u8;
+                seed[p + 1] = y as u8;
+                seed[p + 2] = (x ^ y) as u8;
+                seed[p + 3] = 0xff;
+            }
+        }
+        let copied: Vec<u8> = seed.to_vec();
+
+        // Two renders that differ ONLY in where the host reads the seed from. Distinct targets so
+        // neither can be served out of the other's resident surface.
+        let render = |load: PassLoad<'_>, target: u64| -> Vec<u8> {
+            let mut out = vec![0u8; size];
+            gpu.render_forwarded_present(
+                w,
+                h,
+                bg,
+                load,
+                0,
+                1,
+                target,
+                true,
+                &ForwardedDraw::builtin_triangle(),
+                |px| {
+                    out[..px.len()].copy_from_slice(px);
+                    true
+                },
+            )
+            .expect("render");
+            out
+        };
+        let via_copy = render(PassLoad::Preload(&copied), 0x2_0000_0000);
+        let via_pages =
+            render(PassLoad::GuestPages { addr: raw as usize, len: size }, 0x3_0000_0000);
+
+        // The seed must actually have survived into the output, or both sides could agree on a frame
+        // that simply discarded it — which is the bug this is here to catch.
+        let kept = via_copy
+            .chunks_exact(4)
+            .zip(copied.chunks_exact(4))
+            .filter(|(o, s)| o[0] == s[0] && o[1] == s[1] && o[2] == s[2])
+            .count();
+        assert!(kept > (w * h) as usize / 4, "the LOAD kept only {kept} seed pixels — not a load");
+        let diff = via_pages.iter().zip(&via_copy).filter(|(a, b)| a != b).count();
+        eprintln!(
+            "guest_pages_load: seed pixels kept={kept}/{}, bytes differing from the copy path={diff}",
+            w * h
+        );
+        assert_eq!(via_pages, via_copy, "zero-copy LOAD must be byte-identical to the copied preload");
+        unsafe { dealloc(raw, layout) };
+    }
+
+    /// The WRITE half: delivering into the guest's imported pages must land the same bytes the
+    /// `present` callback would have copied there, **and** must not disturb the seed it read out of
+    /// the very same pages.
+    ///
+    /// The second half is the point. Once both directions import, one submit READS a page range at
+    /// the start of the command buffer and WRITES it at the end — a write-after-read hazard on
+    /// identical memory. Vulkan makes that sound only through an execution dependency chain, which
+    /// here runs through the render pass's own barriers; nothing in the API would complain if the
+    /// chain were broken, the GPU would simply overwrite the seed before sampling it and the frame
+    /// would come out built on its own output. Rendering a LOAD pass whose seed and destination are
+    /// literally the same buffer, and comparing against the same pass with a separate destination, is
+    /// what makes that hazard observable.
+    #[test]
+    #[ignore = "needs a Vulkan GPU"]
+    fn zero_copy_present_writes_the_guest_pages_and_keeps_the_seed() {
+        use std::alloc::{alloc, dealloc, Layout};
+        std::env::set_var("INFINIGPU_SCRATCH_CACHE", "1");
+        let gpu = match HostGpu::open() {
+            Ok(g) => g,
+            Err(e) => {
+                eprintln!("skipping: no GPU ({e})");
+                return;
+            }
+        };
+        if !gpu.supports_zerocopy_scanout() {
+            eprintln!("skipping: no VK_EXT_external_memory_host on {}", gpu.device_name());
+            return;
+        }
+        let (w, h) = (256u32, 256u32);
+        let size = (w * h * 4) as usize;
+        let bg = [0.02f32, 0.02, 0.03, 1.0];
+        let align = 4096usize;
+        let layout = Layout::from_size_align(size.div_ceil(align) * align, align).expect("layout");
+
+        // Two identical page-aligned buffers holding the same structured seed.
+        let fill = |p: *mut u8| {
+            // SAFETY: `p` is valid for `size` bytes and uninitialised — written, never read, here.
+            let s = unsafe { std::slice::from_raw_parts_mut(p, size) };
+            for y in 0..h as usize {
+                for x in 0..w as usize {
+                    let i = (y * w as usize + x) * 4;
+                    s[i] = (x * 3) as u8;
+                    s[i + 1] = (y * 5) as u8;
+                    s[i + 2] = (x + y) as u8;
+                    s[i + 3] = 0xff;
+                }
+            }
+        };
+        // SAFETY: nonzero layout; both are filled immediately and freed with the same layout.
+        let (a, b) = unsafe { (alloc(layout), alloc(layout)) };
+        assert!(!a.is_null() && !b.is_null(), "alloc");
+        fill(a);
+        fill(b);
+
+        // Reference: seed from `a`'s pages, deliver through the callback into an ordinary Vec.
+        let mut reference = vec![0u8; size];
+        gpu.render_forwarded_present_into(
+            w,
+            h,
+            bg,
+            PassLoad::GuestPages { addr: a as usize, len: size },
+            0,
+            1,
+            0x4_0000_0000,
+            true,
+            None,
+            &ForwardedDraw::builtin_triangle(),
+            |px| {
+                reference[..px.len()].copy_from_slice(px);
+                true
+            },
+        )
+        .expect("reference render");
+
+        // Under test: seed from `b`'s pages AND deliver into them. The callback must never run.
+        let mut called = false;
+        gpu.render_forwarded_present_into(
+            w,
+            h,
+            bg,
+            PassLoad::GuestPages { addr: b as usize, len: size },
+            0,
+            1,
+            0x5_0000_0000,
+            true,
+            Some((b as usize, size)),
+            &ForwardedDraw::builtin_triangle(),
+            |_| {
+                called = true;
+                true
+            },
+        )
+        .expect("zero-copy present render");
+        assert!(!called, "the present callback ran — the frame was copied, not written in place");
+
+        // SAFETY: `b` is valid and fully written for `size` bytes.
+        let got = unsafe { std::slice::from_raw_parts(b as *const u8, size) };
+        let diff = got.iter().zip(&reference).filter(|(x, y)| x != y).count();
+        eprintln!("zero_copy_present: bytes differing from the copied present={diff}");
+        assert_eq!(
+            got,
+            reference.as_slice(),
+            "in-place present must produce the same frame as the copied one — a difference here is \
+             the seed being overwritten before it was read (a missing write-after-read dependency)"
+        );
+        unsafe {
+            dealloc(a, layout);
+            dealloc(b, layout);
+        }
     }
 
     /// ABI 0.25 MULTISAMPLE — **the detector for a decoded-but-never-honoured field.**
