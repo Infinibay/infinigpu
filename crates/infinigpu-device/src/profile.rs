@@ -96,6 +96,9 @@ pub struct HopSample {
 /// parked, so it is frame latency, not background work.
 #[derive(Clone, Copy, Default)]
 pub struct PresentSample {
+    /// Time spent copying the frame out of the resident VkImage. Non-zero ⇒ this present did NOT read
+    /// guest RAM, so `read_us` and `swizzle_us` are zero by construction rather than by luck.
+    pub resident_us: u64,
     /// DMA-reading the damaged region (or the whole framebuffer) out of guest RAM.
     pub read_us: u64,
     /// Repacking those rows into the persistent BGRA surface the encoder consumes.
@@ -151,6 +154,9 @@ pub struct Counters {
     pub tex_volatile: u64,
     pub presents: u64,
     pub present_full: u64,
+    /// Presents whose pixels came out of the resident VkImage instead of guest RAM — the whole point
+    /// of the redesign. `present_resident / presents` is the hit rate to report.
+    pub present_resident: u64,
     pub present_bytes: u64,
     /// ABI 0.24 SEGMENT BATCHING — the control counters for the win. `batched_segments / batches` is
     /// the batching factor; report it beside any per-segment latency, because it is what distinguishes
@@ -205,6 +211,7 @@ pub struct SubmitProfiler {
     kinds: Vec<Kind>,
     other: Kind,
     // 2D present half.
+    p_resident: Histogram,
     p_read: Histogram,
     p_swizzle: Histogram,
     p_encode: Histogram,
@@ -245,6 +252,7 @@ impl SubmitProfiler {
             total: Histogram::new(),
             kinds: Vec::new(),
             other: Kind::new(0, 0),
+            p_resident: Histogram::new(),
             p_read: Histogram::new(),
             p_swizzle: Histogram::new(),
             p_encode: Histogram::new(),
@@ -286,6 +294,7 @@ impl SubmitProfiler {
     /// One presented frame (the 2D scanout half). Shares the flush cadence with the 3D submits so a
     /// report always covers the same interval on both halves.
     pub fn record_present(&mut self, s: PresentSample) {
+        self.p_resident.record(s.resident_us);
         self.p_read.record(s.read_us);
         self.p_swizzle.record(s.swizzle_us);
         self.p_encode.record(s.encode_us);
@@ -294,6 +303,9 @@ impl SubmitProfiler {
         self.counters.present_bytes += s.bytes_read;
         if s.full_frame {
             self.counters.present_full += 1;
+        }
+        if s.resident_us != 0 {
+            self.counters.present_resident += 1;
         }
     }
 
@@ -343,6 +355,7 @@ impl SubmitProfiler {
             info!("profile vm={}   --- present/encode (2D scanout half) ---", self.vm_id);
             for (name, h) in [
                 ("p_total  ", &self.p_total),
+                ("p_resdnt ", &self.p_resident),
                 ("p_read   ", &self.p_read),
                 ("p_swizzle", &self.p_swizzle),
                 ("p_encode ", &self.p_encode),
@@ -356,7 +369,7 @@ impl SubmitProfiler {
             "profile vm={}   counters: submits={} first={} last={} elided={} zerocopy={} preloads={} \
              seed_zc={} wb_zc={} \
              payload={:.1}MiB tex={:.1}MiB tex_resid={:.1}MiB pipeline={}h/{}m tex_cache={}h/{}m/{}r/{}zc/{}vol \
-             presents={} (full={}) present_read={:.1}MiB batches={} (segs={}, {:.2}/batch)",
+             presents={} (full={} vram={}) present_read={:.1}MiB batches={} (segs={}, {:.2}/batch)",
             self.vm_id,
             c.submits,
             c.segments_first,
@@ -378,6 +391,7 @@ impl SubmitProfiler {
             c.tex_volatile,
             c.presents,
             c.present_full,
+            c.present_resident,
             c.present_bytes as f64 / (1024.0 * 1024.0),
             c.batches,
             c.batched_segments,

@@ -2269,6 +2269,14 @@ struct SizedScratch {
     image: vk::Image,
     img_mem: vk::DeviceMemory,
     view: vk::ImageView,
+    /// Bumped every time a submit renders into `image`. **This is how the present knows whether the
+    /// frame changed without looking at a single pixel.** The encoder needs that answer, and the two
+    /// ways of getting it from the pixels — hashing the surface or memcmp-ing it against the last one
+    /// — are both a full-frame pass on the vfio-user callback thread with the guest vCPU parked,
+    /// which is the cost the resident source exists to remove. `color_valid` cannot stand in for it:
+    /// it is set after every submit including mid-pass ones, so it says the surface holds A frame, not
+    /// WHICH one.
+    image_write_seq: u64,
     /// The colour attachment's format — the same one [`ScratchKey`] is keyed on. Kept here so the
     /// record path can pick the correct `VkClearColorValue` arm without re-deriving it from the wire
     /// tag: for ABI 0.25's pure-integer targets the `float32` arm is undefined behaviour.
@@ -6476,6 +6484,64 @@ impl HostGpu {
     ///
     /// Costs one full-frame `memcmp` (~600 us at 1080p), so the caller audits a sampled subset of
     /// frames. Off unless `INFINIGPU_PRESENT_VERIFY=1`.
+    /// **THE PRESENT, SOURCED FROM VRAM.** Copy the resident colour surface for `target` into `dst`
+    /// (tightly packed BGRA, `width*height*4`) and return its write sequence. `None` ⇒ there is
+    /// nothing usable and the caller must fall back to reading guest RAM.
+    ///
+    /// The returned sequence is [`SizedScratch::image_write_seq`]: compare it against the one from the
+    /// last present and you know whether the frame changed, without touching a pixel.
+    ///
+    /// This is the change the whole redesign is for. The present used to DMA the entire scanout out
+    /// of guest RAM and then swizzle it row by row on the CPU — measured at 644 µs + 2717 µs at 1080p,
+    /// both of them on the vfio-user callback thread with the guest vCPU parked. Those bytes were
+    /// already in VRAM: the frame was rendered there and written out to guest RAM by the very submit
+    /// that produced it. Reading them back out of guest RAM is a round trip the design does not need.
+    ///
+    /// Refuses rather than guesses, on three counts:
+    ///   * no resident surface for this target and geometry, or one that claims to hold nothing;
+    ///   * a colour format that is not BGRA8 — the encoder ingests BGRA, and taking an RGBA image
+    ///     would reintroduce exactly the per-pixel swizzle this exists to remove;
+    ///   * a failed capture. Every refusal degrades to the historical path, never to a wrong frame.
+    ///
+    /// ALPHA is deliberately not forced to 255 the way `swizzle_row_to_bgra` does. That fill exists
+    /// for fbcon's XRGB8888, whose X byte is undefined; a rendered surface has real alpha, and the
+    /// encoder converts BGRA→YUV420 and drops the channel either way.
+    ///
+    /// The caller must have sampled residency BEFORE invalidating it (see [`Self::scanout_resident`]).
+    pub fn capture_scanout_bgra(
+        &self,
+        target: u64,
+        width: u32,
+        height: u32,
+        dst: &mut [u8],
+    ) -> Option<u64> {
+        let bytes = (width as usize) * (height as usize) * 4;
+        if !self.scratch_enabled || target == 0 || dst.len() < bytes {
+            return None;
+        }
+        let cache = self.scratch_cache.lock().unwrap_or_else(|e| e.into_inner());
+        // NOTE the absence of a `color_valid` check, and it is deliberate. The present opens with
+        // `invalidate_elision`, which clears that flag on every scratch, so by the time this runs it is
+        // false no matter what was true — the same trap that made the audit report a structural zero.
+        // The caller's `scanout_resident` snapshot, taken before that invalidation, is the gate.
+        let Some((_, ss)) = cache.iter().find(|(k, ss)| {
+            k.0 == target
+                && k.1 == width
+                && k.2 == height
+                && ss.samples == 1
+                && matches!(k.3, f if f == vk::Format::B8G8R8A8_UNORM.as_raw()
+                    || f == vk::Format::B8G8R8A8_SRGB.as_raw())
+        }) else {
+            return None;
+        };
+        let seq = ss.image_write_seq;
+        let src = self.audit_capture(ss, width, height, bytes as u64)?;
+        // SAFETY: the capture buffer is HOST_COHERENT, sized for `bytes`, and was just filled by a
+        // fence-waited copy; `dst` was length-checked above.
+        dst[..bytes].copy_from_slice(unsafe { std::slice::from_raw_parts(src as *const u8, bytes) });
+        Some(seq)
+    }
+
     /// Copy the resident colour IMAGE out into the audit buffer and return its mapped pointer, valid
     /// for `bytes` until the next call.
     ///
@@ -7102,6 +7168,7 @@ impl HostGpu {
         // `pass_resident` reports and what makes the whole optimization legal. Only addressable
         // targets can be found again, so an anonymous scratch never advertises residency.
         ss.color_valid = target != 0;
+        ss.image_write_seq = ss.image_write_seq.wrapping_add(1);
         // Depth: this pass wrote it if it had one; otherwise the image was not referenced at all and
         // whatever an earlier depth segment of this pass left there is still intact.
         ss.depth_valid = with_depth || prev_depth_valid;
@@ -7545,6 +7612,7 @@ impl HostGpu {
         build_and_submit?;
 
         ss.color_valid = target != 0;
+        ss.image_write_seq = ss.image_write_seq.wrapping_add(1);
         // Depth: the batch wrote it if ANY of its segments attached one; otherwise the image was not
         // referenced at all and whatever an earlier pass left there is still intact.
         ss.depth_valid = plans.iter().any(|p| p.with_depth) || prev_depth_valid;
@@ -10701,6 +10769,7 @@ impl HostGpu {
         // Success — transfer ownership out of the RAII guard so Drop won't free these objects.
         sc.disarm();
         Ok(SizedScratch {
+            image_write_seq: 0,
             image,
             img_mem,
             view,
@@ -12134,6 +12203,97 @@ mod tests {
             dealloc(a, layout);
             dealloc(b, layout);
         }
+    }
+
+    /// THE PRESENT, SOURCED FROM VRAM — pixels and change-detection, together.
+    ///
+    /// [`HostGpu::capture_scanout_bgra`] replaces the present's guest-RAM read and CPU swizzle, and it
+    /// has to get two things right or it is worse than what it replaces. The pixels, obviously. And the
+    /// write sequence, less obviously: the encoder is told whether the frame moved, and if that answer
+    /// is wrong in one direction the stream freezes on a changing desktop, in the other it re-encodes
+    /// an idle one forever. The old path derived it while swizzling, byte by byte; this one derives it
+    /// from a counter, so the counter is the thing under test.
+    ///
+    /// Three frames: render, capture twice with no render between, then render something visibly
+    /// different. The sequence must hold across the idle capture and move across the render, and the
+    /// pixels must track the guest's own pages — which the GPU wrote FROM this image, so a divergence
+    /// means the capture is reading something other than the presented surface.
+    #[test]
+    #[ignore = "needs a real GPU"]
+    fn the_resident_capture_tracks_both_the_pixels_and_whether_they_changed() {
+        use std::alloc::{alloc_zeroed, dealloc, Layout};
+        std::env::set_var("INFINIGPU_SCRATCH_CACHE", "1");
+        let gpu = match HostGpu::open() {
+            Ok(g) => g,
+            Err(e) => {
+                eprintln!("skipping: no GPU ({e})");
+                return;
+            }
+        };
+        if !gpu.supports_zerocopy_scanout() {
+            eprintln!("skipping: no VK_EXT_external_memory_host on {}", gpu.device_name());
+            return;
+        }
+        let (w, h) = (192u32, 192u32);
+        let size = (w * h * 4) as usize;
+        const TARGET: u64 = 0x8_0000_0000;
+        // BGRA8 — the only format the capture accepts, because the encoder ingests BGRA and taking an
+        // RGBA surface would reintroduce the per-pixel swizzle the whole change exists to remove.
+        const BGRA8: u32 = infinigpu_abi::wire::tex_format::B8G8R8A8_UNORM;
+        let align = 4096usize;
+        let layout = Layout::from_size_align(size.div_ceil(align) * align, align).expect("layout");
+        // SAFETY: nonzero layout; written by the GPU before it is read, freed with the same layout.
+        let guest = unsafe { alloc_zeroed(layout) };
+        assert!(!guest.is_null(), "alloc");
+
+        let render = |bg: [f32; 4], target: u64| {
+            gpu.render_forwarded_present_into(
+                w,
+                h,
+                bg,
+                PassLoad::Clear,
+                BGRA8,
+                1,
+                target,
+                true,
+                Some((guest as usize, size)),
+                &ForwardedDraw::builtin_triangle(),
+                |_| panic!("the present callback ran — this test needs the zero-copy write-back"),
+            )
+            .expect("render");
+        };
+        let mut got = vec![0u8; size];
+
+        render([0.05, 0.10, 0.20, 1.0], TARGET);
+        let seq1 = gpu.capture_scanout_bgra(TARGET, w, h, &mut got).expect("capture after render 1");
+        // SAFETY: `guest` is valid and fully written for `size` bytes.
+        let pages = unsafe { std::slice::from_raw_parts(guest as *const u8, size) };
+        assert_eq!(
+            got.as_slice(),
+            pages,
+            "the captured frame differs from the guest pages the GPU wrote FROM that image — the \
+             capture is reading something other than the presented surface"
+        );
+
+        let frame1 = got.clone();
+        let seq2 = gpu.capture_scanout_bgra(TARGET, w, h, &mut got).expect("capture with no render");
+        assert_eq!(seq1, seq2, "the write sequence MOVED without a render — an idle desktop would be re-encoded forever");
+        assert_eq!(got, frame1, "the same surface captured twice gave different pixels");
+
+        render([0.90, 0.20, 0.05, 1.0], TARGET);
+        let seq3 = gpu.capture_scanout_bgra(TARGET, w, h, &mut got).expect("capture after render 2");
+        assert_ne!(seq2, seq3, "the write sequence did NOT move across a render — the stream would freeze");
+        assert_ne!(got, frame1, "a visibly different render produced identical pixels");
+        // SAFETY: as above.
+        let pages = unsafe { std::slice::from_raw_parts(guest as *const u8, size) };
+        assert_eq!(got.as_slice(), pages, "the second frame diverged from the guest pages");
+
+        assert!(
+            gpu.capture_scanout_bgra(TARGET + 0x1000, w, h, &mut got).is_none(),
+            "captured a surface for a target that was never rendered — the present would stream a \
+             foreign frame"
+        );
+        unsafe { dealloc(guest, layout) };
     }
 
     /// THE PRESENT-AUDIT GATE, on the path that actually runs.

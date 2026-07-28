@@ -329,6 +329,19 @@ impl SharedGpu {
         g.as_ref().map(|x| x.verify_scanout(target, width, height, guest, resident_before))
     }
 
+    /// The present's pixels, straight out of VRAM — see
+    /// [`infinigpu_replay::HostGpu::capture_scanout_bgra`]. `None` ⇒ the caller must read guest RAM.
+    pub fn capture_scanout_bgra(
+        &self,
+        target: u64,
+        width: u32,
+        height: u32,
+        dst: &mut [u8],
+    ) -> Option<u64> {
+        let g = self.gpu.lock().unwrap_or_else(|e| e.into_inner());
+        g.as_ref()?.capture_scanout_bgra(target, width, height, dst)
+    }
+
     /// Residency probe for the present path — see [`infinigpu_replay::HostGpu::scanout_resident`].
     /// Must be called BEFORE the present invalidates residency, or it answers `false` every time.
     pub fn scanout_resident(&self, target: u64, width: u32, height: u32) -> bool {
@@ -1650,6 +1663,11 @@ pub struct InfinigpuBackend {
     present_verify_exact: u64,
     /// Sampled presents the audit could not run on — see the skip log in `present_scanout_damaged`.
     present_verify_skipped: u64,
+    /// Presents whose pixels came from the resident VkImage instead of guest RAM.
+    present_from_resident: u64,
+    /// The write sequence of the surface the last resident-sourced present delivered, so the next one
+    /// can tell whether the frame moved without touching a pixel.
+    last_present_seq: Option<u64>,
     /// Compute the streamer's "did this frame change?" answer while swizzling the damaged rows
     /// (see [`swizzle_row_tracking`]) instead of letting the streamer re-derive it by hashing the
     /// whole surface. Default **on**; `INFINIGPU_PRESENT_HINT=0` restores the hashing path for an
@@ -1818,6 +1836,8 @@ impl InfinigpuBackend {
                 .unwrap_or(0),
             present_verify_n: 0,
             present_verify_skipped: 0,
+            present_from_resident: 0,
+            last_present_seq: None,
             present_verify_hit: 0,
             present_verify_exact: 0,
             present_hint: std::env::var("INFINIGPU_PRESENT_HINT")
@@ -2411,8 +2431,7 @@ impl InfinigpuBackend {
         // snapshot inside `present_scanout_damaged` instead would read a flag this line had already
         // cleared, which is how the audit came to report `res_before=false` on a live compositing
         // desktop. Nothing between the facts block above and here touches residency.
-        let resident_before =
-            self.present_verify != 0 && self.shared_gpu.scanout_resident(backing_addr, width, height);
+        let resident_before = self.shared_gpu.scanout_resident(backing_addr, width, height);
         self.invalidate_elision(); // presenting a resource can overwrite a cached forwarded buffer
 
         let (dx, dy, dw, dh) = rect;
@@ -3431,10 +3450,10 @@ impl InfinigpuBackend {
         // without this the audit reports "not resident" on every frame regardless of the truth. That
         // number is the gate on sourcing the present from the host image instead of guest RAM, so a
         // structural zero is worse than no measurement: it looks like an answer.
-        let resident_before = resident_before.unwrap_or_else(|| {
-            self.present_verify != 0
-                && self.shared_gpu.scanout_resident(sp.scanout_addr, sp.width, sp.height)
-        });
+        // Computed unconditionally now: it is no longer only the audit's snapshot, it is what decides
+        // whether this present reads VRAM or guest RAM. One hash lookup.
+        let resident_before = resident_before
+            .unwrap_or_else(|| self.shared_gpu.scanout_resident(sp.scanout_addr, sp.width, sp.height));
         self.invalidate_elision(); // a damaged 2D present can overwrite a cached forwarded buffer
         use infinigpu_abi::wire::format;
 
@@ -3488,7 +3507,64 @@ impl InfinigpuBackend {
         // re-derive it by hashing the whole surface on the guest's critical path.
         let mut changed = false;
 
-        if need_full {
+        // ================== THE PRESENT, SOURCED FROM VRAM ==================
+        // Try the resident surface FIRST. Those pixels are already in VRAM — the frame was rendered
+        // there and the same submit wrote it out to guest RAM — so reading them back out of guest RAM
+        // and swizzling them row by row is a round trip this design does not need. Both hops below run
+        // on the vfio-user callback thread with the guest vCPU PARKED, measured at 644 µs + 2717 µs at
+        // 1080p, which is why removing them is worth a fallback path.
+        //
+        // Gated on `resident_before`, the snapshot taken before this present invalidated residency: it
+        // is what says the surface holds THIS scanout's frame rather than merely existing. The capture
+        // refuses on its own account too — wrong geometry, a non-BGRA format, a failed copy — and every
+        // refusal falls through to the historical path below, never to a wrong frame.
+        //
+        // `changed` comes from the surface's write sequence, not from the pixels. The encoder needs to
+        // know whether the frame moved, and both ways of asking the pixels — hashing (what `hint=None`
+        // does) and memcmp against the previous surface — are a full-frame pass on this same parked
+        // thread, i.e. they would hand back most of what was just saved.
+        let t_resident = std::time::Instant::now();
+        let mut from_resident = false;
+        let mut resident_us = 0u64;
+        // `bgra_is_copy` is also a FORMAT AGREEMENT check, not just an optimisation flag. The capture
+        // only accepts a BGRA8 image, and the fallback below reads the same buffer as `sp.format`. If
+        // the present says R8G8B8A8 while the resident surface is BGRA8, the two disagree about what
+        // is in that memory and one of them is wrong — take the historical path rather than pick.
+        if resident_before && bgra_is_copy {
+            // A refusal must leave `self.last_scanout` EXACTLY as it was, because the fallback paths
+            // read it: branch B patches it in place and relies on it being `Some` with matching dims,
+            // and branch A's `changed = true` for a new surface depends on it NOT already being one.
+            // So a surface invented here is put back only if the capture actually used it.
+            let reused = matches!(&self.last_scanout, Some(b) if b.w == w && b.h == h);
+            let mut surface = self
+                .last_scanout
+                .take()
+                .filter(|b| b.w == w && b.h == h)
+                .unwrap_or_else(|| ScanoutBuffer { w, h, bgra: vec![0u8; w * h * 4] });
+            match self.shared_gpu.capture_scanout_bgra(
+                sp.scanout_addr,
+                w as u32,
+                h as u32,
+                &mut surface.bgra,
+            ) {
+                Some(seq) => {
+                    // A surface we just invented holds nothing to compare against, so it changed by
+                    // construction — same rule branch A applies on a first frame or a resize.
+                    changed = !reused || self.last_present_seq != Some(seq);
+                    self.last_present_seq = Some(seq);
+                    self.bytes_read_last = 0; // nothing was read out of guest RAM
+                    self.last_scanout = Some(surface);
+                    from_resident = true;
+                    resident_us = t_resident.elapsed().as_micros() as u64;
+                    self.present_from_resident += 1;
+                }
+                None => self.last_scanout = reused.then_some(surface),
+            }
+        }
+
+        if from_resident {
+            // Nothing to read and nothing to swizzle.
+        } else if need_full {
             let t_read = std::time::Instant::now();
             // Persistent, exactly as `preload_buf` — and for the same reason. This is the LIVE path
             // (the guest KMD reports full-rect damage every frame), so a `vec![0u8; fb_bytes]` here
@@ -3695,6 +3771,7 @@ impl InfinigpuBackend {
                 total_us: t_present.elapsed().as_micros() as u64,
                 bytes_read: self.bytes_read_last as u64,
                 full_frame: need_full,
+                resident_us,
             });
         }
     }
