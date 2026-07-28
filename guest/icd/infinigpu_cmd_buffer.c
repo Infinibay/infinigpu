@@ -1290,7 +1290,8 @@ VKAPI_ATTR void VKAPI_CALL
 infinigpu_CmdCopyBuffer2(VkCommandBuffer commandBuffer,
                          const VkCopyBufferInfo2 *pInfo)
 {
-   VK_FROM_HANDLE(infinigpu_cmd_buffer, cmd, commandBuffer);
+   /* No command buffer needed: the copy below runs EAGERLY (see the note), so nothing is recorded. */
+   (void)commandBuffer;
    struct infinigpu_buffer *src = infinigpu_buffer_from_handle(pInfo->srcBuffer);
    struct infinigpu_buffer *dst = infinigpu_buffer_from_handle(pInfo->dstBuffer);
 

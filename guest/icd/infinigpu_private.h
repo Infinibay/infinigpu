@@ -387,6 +387,12 @@ struct infinigpu_pipeline_cache {
 struct infinigpu_sampler {
    struct vk_sampler vk;   /* MUST be first (runtime base) */
    bool linear;            /* magFilter == VK_FILTER_LINEAR */
+   /* PER-FILTER SPLIT (ABI 0.29). minFilter used to be read nowhere: `linear` alone drove both
+    * filters host-side, so the ordinary GL pairing (MIN=LINEAR, MAG=NEAREST) and its inverse were
+    * replayed with the wrong filter on the axis that matters — aliasing on every minified texture.
+    * mipmapMode is still deliberately not captured: every image this driver creates has
+    * mipLevels == 1, so no sampler here ever selects between levels. */
+   bool linear_min;        /* minFilter == VK_FILTER_LINEAR */
    /* PER-AXIS WRAP (ABI 0.21). This used to capture addressModeU ALONE and the wire carried one repeat
     * bit for the whole sampler, so a (REPEAT_s, CLAMP_TO_EDGE_t) sampler repeated T as well — Cogl's
     * wrap-modes conformance case. addressModeW is deliberately not captured: every infinigpu image is

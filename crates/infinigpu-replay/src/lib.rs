@@ -401,8 +401,18 @@ pub struct StorageBlock<'a> {
 /// `Default`'s `false, false` on V, i.e. clamp-to-edge; set both pairs to describe a wrapped texture.
 #[derive(Clone, Copy, Default)]
 pub struct SamplerCfg {
-    /// Linear min+mag filtering; `false` ⇒ nearest.
+    /// Linear **magnification** filtering; `false` ⇒ nearest. Before ABI 0.29 this drove both filters.
     pub linear: bool,
+    /// Linear **minification** filtering (ABI 0.29). `None` ⇒ mirror [`linear`](Self::linear), which is
+    /// what one shared bit meant before the filters were split, and what an in-process caller that has
+    /// no opinion about minification wants.
+    ///
+    /// An `Option` rather than the resolved-at-decode `bool` used for [`repeat_v`](Self::repeat_v),
+    /// because this struct derives `Default` and is built with `..Default::default()` all over the
+    /// crate: a plain `bool` would hand every such site `linear_min: false` next to `linear: true` and
+    /// quietly turn smooth minification into aliasing. Encoding "mirror" in the type makes the default
+    /// the correct answer instead of a trap. Read it through [`min_filter_linear`](Self::min_filter_linear).
+    pub linear_min: Option<bool>,
     /// Repeat/wrap addressing on **U (s)**; `false` ⇒ clamp-to-edge. Ignored when [`clamp_to_border`](Self::clamp_to_border).
     pub repeat: bool,
     /// Clamp-to-border addressing on **U (s)** (ABI 0.15) — overrides `repeat`. Samples outside `[0,1)`
@@ -418,6 +428,27 @@ pub struct SamplerCfg {
     pub repeat_v: bool,
     /// Clamp-to-border addressing on **V (t)** (ABI 0.21) — overrides `repeat_v`.
     pub clamp_to_border_v: bool,
+}
+
+impl SamplerCfg {
+    /// The minification filter to apply: its own setting when the guest expressed one, else the
+    /// magnification filter (the pre-ABI-0.29 one-filter-for-both behaviour).
+    pub const fn min_filter_linear(&self) -> bool {
+        match self.linear_min {
+            Some(l) => l,
+            None => self.linear,
+        }
+    }
+}
+
+/// The `(magFilter, minFilter)` pair a host `VkSampler` should carry. Split since ABI 0.29 — GL keeps
+/// `GL_TEXTURE_MAG_FILTER` and `GL_TEXTURE_MIN_FILTER` independent, and deriving both from `magFilter`
+/// aliased every minified texture. Both guest-driven sampler-creation sites share this.
+fn map_sampler_filters(s: &SamplerCfg) -> (vk::Filter, vk::Filter) {
+    const fn f(linear: bool) -> vk::Filter {
+        if linear { vk::Filter::LINEAR } else { vk::Filter::NEAREST }
+    }
+    (f(s.linear), f(s.min_filter_linear()))
 }
 
 /// A sampled texture forwarded from the guest: tightly-packed pixels (`width*height*format_bpp(format)`
@@ -2595,11 +2626,18 @@ fn tex_key_from(content: u64, t: &Texture) -> u64 {
     // Fold the V axis's own wrap (ABI 0.21). The cache hands back a whole VkSampler, so two textures
     // with identical pixels but different T addressing MUST NOT collide — that is precisely the
     // `(REPEAT_s, CLAMP_TO_EDGE_t)` vs `(CLAMP_TO_EDGE_s, REPEAT_t)` pair `wrap-modes` draws
-    // side-by-side. Distinct shifts from the U bits above so no swap of the two cancels out.
-    // side-by-side. Bits 60/61 are above every other lane here (width tops out at 16384 ⇒ bits 40–54,
-    // the swizzle codes end at bit 58), so neither can be cancelled by the fields around it.
+    // side-by-side. Distinct shifts from the U bits above so no swap of the two cancels out, and bits
+    // 60/61 sit above every other lane here (width tops out at 16384 ⇒ bits 40–54, the swizzle codes
+    // end at bit 58), so neither can be cancelled by the fields around it.
     h ^= (t.sampler.repeat_v as u64) << 60;
     h ^= (t.sampler.clamp_to_border_v as u64) << 61;
+    // Fold the MINIFICATION filter (ABI 0.29). Same argument as the V axis: the entry hands back a
+    // whole VkSampler, and `linear` at bit 2 now describes magnification ONLY, so two textures with
+    // identical pixels that differ only in min filter would otherwise collide and the second would
+    // silently sample through the first one's sampler. Resolved through `min_filter_linear` so a
+    // texdesc that never expressed a min filter keys identically to how it did before the split —
+    // an old payload must not invalidate a cache entry a new one would hit.
+    h ^= (t.sampler.min_filter_linear() as u64) << 62;
     // Fold the pixel format (ABI 0.16): same bytes reinterpreted in a different format are a distinct
     // texture, so they must not collide in the resident-texture cache.
     h ^= (t.format.as_raw() as u64) << 20;
@@ -8852,15 +8890,17 @@ impl HostGpu {
                         .subresource_range(color_range()),
                     None,
                 )?;
-                let filter = if tex.sampler.linear { vk::Filter::LINEAR } else { vk::Filter::NEAREST };
+                // ABI 0.29: magnification and minification are INDEPENDENT (GL's MIN/MAG filters
+                // are separate, and `(LINEAR min, NEAREST mag)` is the ordinary downscale pairing).
+                let (mag_filter, min_filter) = map_sampler_filters(&tex.sampler);
                 // ABI 0.21: U and V get their OWN modes (a `(REPEAT_s, CLAMP_TO_EDGE_t)` sampler is
                 // real content, not a corner case). W mirrors U — see `map_sampler_address`: these
                 // images are 2D-only, so no sampler here ever evaluates an R coordinate.
                 let (addr_u, addr_v, border_color) = map_sampler_address(&tex.sampler);
                 sampler = dev.create_sampler(
                     &vk::SamplerCreateInfo::default()
-                        .mag_filter(filter)
-                        .min_filter(filter)
+                        .mag_filter(mag_filter)
+                        .min_filter(min_filter)
                         .address_mode_u(addr_u)
                         .address_mode_v(addr_v)
                         .address_mode_w(addr_u)
@@ -9309,15 +9349,17 @@ impl HostGpu {
                         .subresource_range(color_range()),
                     None,
                 )?;
-                let filter = if tex.sampler.linear { vk::Filter::LINEAR } else { vk::Filter::NEAREST };
+                // ABI 0.29: magnification and minification are INDEPENDENT (GL's MIN/MAG filters
+                // are separate, and `(LINEAR min, NEAREST mag)` is the ordinary downscale pairing).
+                let (mag_filter, min_filter) = map_sampler_filters(&tex.sampler);
                 // ABI 0.21: U and V get their OWN modes (a `(REPEAT_s, CLAMP_TO_EDGE_t)` sampler is
                 // real content, not a corner case). W mirrors U — see `map_sampler_address`: these
                 // images are 2D-only, so no sampler here ever evaluates an R coordinate.
                 let (addr_u, addr_v, border_color) = map_sampler_address(&tex.sampler);
                 sampler = dev.create_sampler(
                     &vk::SamplerCreateInfo::default()
-                        .mag_filter(filter)
-                        .min_filter(filter)
+                        .mag_filter(mag_filter)
+                        .min_filter(min_filter)
                         .address_mode_u(addr_u)
                         .address_mode_v(addr_v)
                         .address_mode_w(addr_u)
@@ -11694,6 +11736,62 @@ mod tests {
             tex_key(&tex(TS::pack(TS::R, TS::G, TS::B, TS::A))),
             "identity spelled out is still identity — one cache entry, not two"
         );
+    }
+
+    /// **ABI 0.29 — magnification and minification are independent, and the cache must know it.**
+    /// The ICD used to derive the whole filter state from `magFilter`, so `(MIN=LINEAR, MAG=NEAREST)`
+    /// — what any downscaled image asks for — minified with the nearest filter and aliased. Two things
+    /// have to hold for the split to be real: an old payload (one that never mentioned minification)
+    /// must key and render exactly as it did before, and two samplers differing only in min filter must
+    /// not collide in a cache that hands back a whole `VkSampler`.
+    #[test]
+    fn the_min_filter_is_its_own_filter_and_its_own_cache_entry() {
+        use infinigpu_abi::wire::sampler_flags as SF;
+
+        // The wire's compatibility rule: without the marker, min mirrors mag — both spellings of it.
+        assert!(SF::linear_min(SF::LINEAR), "a pre-0.29 LINEAR texdesc filtered BOTH ways linearly");
+        assert!(!SF::linear_min(0), "and a pre-0.29 nearest texdesc filtered both ways nearest");
+        // With the marker, the value bit is authoritative — including when it says nearest, which is
+        // the case a bare value bit could not distinguish from an encoder that predates the split.
+        assert!(SF::linear_min(SF::LINEAR | SF::pack_filter_min(true)));
+        assert!(!SF::linear_min(SF::LINEAR | SF::pack_filter_min(false)));
+        assert!(SF::linear_min(SF::pack_filter_min(true)), "linear min under a nearest mag is legal");
+
+        let px = [1u8, 2, 3, 4];
+        let tex = |s: SamplerCfg| Texture {
+            width: 1,
+            height: 1,
+            rgba: &px,
+            format: vk::Format::R8G8B8A8_UNORM,
+            sampler: s,
+            desc_id: None,
+            swizzle: vk::ComponentMapping::default(),
+            row_pitch: 0,
+            ident: None,
+        };
+        let mag_linear = SamplerCfg { linear: true, ..SamplerCfg::default() };
+        // The GL pairing that was being replayed wrong: smooth minification, sharp magnification.
+        let min_linear_only = SamplerCfg { linear: false, linear_min: Some(true), ..SamplerCfg::default() };
+        let both_linear = SamplerCfg { linear: true, linear_min: Some(true), ..SamplerCfg::default() };
+        let mag_only = SamplerCfg { linear: true, linear_min: Some(false), ..SamplerCfg::default() };
+
+        assert_eq!(
+            tex_key(&tex(mag_linear)),
+            tex_key(&tex(both_linear)),
+            "a payload that never expressed a min filter meant 'mirror mag' — it must hit the same \
+             entry a 0.29 payload spelling that out does, or the split invalidates every old cache hit"
+        );
+        assert_ne!(
+            tex_key(&tex(mag_linear)),
+            tex_key(&tex(mag_only)),
+            "linear mag + NEAREST min is a different sampler and must not reuse the all-linear one"
+        );
+        assert_ne!(tex_key(&tex(mag_only)), tex_key(&tex(min_linear_only)));
+
+        // And the resolution the sampler-creation sites actually read.
+        assert!(mag_linear.min_filter_linear(), "no opinion ⇒ mirror mag");
+        assert!(min_linear_only.min_filter_linear());
+        assert!(!mag_only.min_filter_linear());
     }
 
     /// ABI 0.17 per-draw scissor: the wire rect → `VkRect2D` clamp. Pure arithmetic, so it is pinned
@@ -14424,6 +14522,7 @@ fn main(@location(0) c: vec3<f32>) -> @location(0) vec4<f32> {
                 // turn a crisp four-way discriminator into a mush.
                 sampler: SamplerCfg {
                     linear: false,
+                    linear_min: None,
                     repeat: repeat_u,
                     clamp_to_border: false,
                     border: 0,
@@ -16517,6 +16616,7 @@ fn main(@location(0) c: vec3<f32>) -> @location(0) vec4<f32> {
         // texel there and the test would be asserting the wrong thing.
         let border = SamplerCfg {
             linear: false,
+            linear_min: None,
             repeat: false,
             clamp_to_border: true,
             border: sampler_flags::BORDER_OPAQUE_WHITE as u8,

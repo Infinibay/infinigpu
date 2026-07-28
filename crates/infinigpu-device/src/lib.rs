@@ -601,7 +601,13 @@ pub struct OwnedTexture {
     pub res_id: Option<u32>,
     /// Wire pixel format tag ([`tex_format`], ABI 0.16); `0` = `RGBA8_UNORM`.
     pub format: u32,
+    /// Linear **magnification**; before ABI 0.29 this drove both filters.
     pub linear: bool,
+    /// Linear **minification** (ABI 0.29), or `None` when the texdesc carried no `FILTER_MIN` marker
+    /// and min therefore mirrors mag — the pre-0.29 meaning of a single `LINEAR` bit. Kept as an
+    /// `Option` rather than resolved here so "the guest said nearest" stays distinguishable from
+    /// "the guest never mentioned minification" all the way to the `VkSampler`.
+    pub linear_min: Option<bool>,
     pub repeat: bool,
     /// Clamp-to-border addressing (ABI 0.15); overrides `repeat`.
     pub clamp_to_border: bool,
@@ -677,6 +683,11 @@ impl OwnedForwardedDraw {
                     format: infinigpu_replay::map_tex_format(t.format),
                     sampler: SamplerCfg {
                         linear: t.linear,
+                        // ABI 0.29: the minification filter, when the guest expressed one. `None`
+                        // means "mirror mag", which is what one shared LINEAR bit meant before the
+                        // filters were split — the decoder keeps that distinction rather than
+                        // resolving it here, so an in-process caller with no opinion gets it too.
+                        linear_min: t.linear_min,
                         repeat: t.repeat,
                         clamp_to_border: t.clamp_to_border,
                         border: t.border,
@@ -1260,6 +1271,13 @@ pub fn decode_forwarded_cmdlist(payload: &[u8], max_bytes: usize) -> Option<Owne
                 res_id,
                 format: td.format,
                 linear: td.sampler_flags & SF::LINEAR != 0,
+                // ABI 0.29 per-filter split, same compatibility shape as `wrap_v` below: the marker
+                // bit — not the value bit — decides whether the guest expressed a minification
+                // filter, because "nearest min" and "this encoder predates the split" are both
+                // spelled with LINEAR_MIN clear. Without the marker, `None` records that min mirrors
+                // mag, which is what one shared bit always meant.
+                linear_min: (td.sampler_flags & SF::FILTER_MIN != 0)
+                    .then_some(td.sampler_flags & SF::LINEAR_MIN != 0),
                 repeat: td.sampler_flags & SF::REPEAT != 0,
                 clamp_to_border: td.sampler_flags & SF::CLAMP_TO_BORDER != 0,
                 border: SF::border(td.sampler_flags) as u8,

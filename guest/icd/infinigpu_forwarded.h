@@ -260,6 +260,23 @@
 #define INFINIGPU_SAMPLER_REPEAT_V 0x100u
 #define INFINIGPU_SAMPLER_CLAMP_TO_BORDER_V 0x200u
 
+/* PER-FILTER SPLIT (ABI 0.29). INFINIGPU_SAMPLER_LINEAR describes magFilter; with FILTER_MIN set,
+ * LINEAR_MIN describes minFilter independently. FILTER_MIN CLEAR ⇒ MIN MIRRORS MAG, which is exactly
+ * what the wire meant before: the ICD captured only magFilter and the host set both filters from it.
+ *
+ * The marker bit is load-bearing for the same reason WRAP_V's is. TextureDescWire did NOT change size
+ * in 0.29, so an older texdesc is byte-compatible and no struct-size gate catches it — and "no
+ * LINEAR_MIN bit" is itself a legal mode (nearest minification), so a bare value bit could not tell
+ * "min is nearest" apart from "this encoder never heard of a separate min filter".
+ *
+ * What it fixes: GL_TEXTURE_MIN_FILTER and GL_TEXTURE_MAG_FILTER are independent, and the ordinary
+ * downscale pairing (LINEAR min, NEAREST mag) — along with its inverse — was replayed with the mag
+ * filter on both, which aliases every minified texture. mipmapMode is deliberately NOT carried: this
+ * driver backs level 0 only (mipLevels == 1 on every image it creates), so no sampler here selects
+ * between levels. Bits 10–11. Keep in sync with the Rust `sampler_flags`. */
+#define INFINIGPU_SAMPLER_FILTER_MIN 0x400u
+#define INFINIGPU_SAMPLER_LINEAR_MIN 0x800u
+
 /* Mirror of infinigpu_abi::wire::raster_flags (Phase-2d-A5 — the ForwardedCmdListTail.raster_flags
  * bitfield: (cull << CULL_SHIFT) | FRONT_FACE_CW? | BLEND?). 0 = cull NONE / front-face CCW / blend
  * off — the pre-0.12 default. */

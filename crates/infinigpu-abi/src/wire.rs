@@ -1553,7 +1553,9 @@ pub mod tex_format {
 
 /// Sampler configuration bits ([`TextureDescWire::sampler_flags`]).
 pub mod sampler_flags {
-    /// Linear min+mag filtering; clear ⇒ nearest.
+    /// Linear **magnification** filtering; clear ⇒ nearest. Before ABI 0.29 this bit described BOTH
+    /// filters — the guest captured `magFilter` alone and the host set `minFilter` from it too. See
+    /// [`FILTER_MIN`].
     pub const LINEAR: u32 = 1 << 0;
     /// Repeat/wrap addressing **on the U (s) axis**; clear ⇒ clamp-to-edge. Before ABI 0.21 this bit
     /// (and [`CLAMP_TO_BORDER`]) described the WHOLE sampler — the guest captured only `addressModeU`
@@ -1647,6 +1649,42 @@ pub mod sampler_flags {
         } else {
             (flags & REPEAT != 0, flags & CLAMP_TO_BORDER != 0)
         }
+    }
+
+    /// **ABI 0.29 — minification has its own filter.** When set, [`LINEAR_MIN`] describes `minFilter`
+    /// independently of [`LINEAR`], which then describes only `magFilter`. Clear ⇒ MIN MIRRORS MAG,
+    /// which is what every pre-0.29 payload meant (the guest captured `magFilter` alone and the host
+    /// set both filters from it), so a texdesc without this bit renders byte-identically to before.
+    ///
+    /// The marker is load-bearing for the same reason [`WRAP_V`]'s is: `TextureDescWire` did not change
+    /// size in 0.29, so an older texdesc is byte-compatible and no struct-size gate catches it, and
+    /// "no [`LINEAR_MIN`] bit" is a legal value meaning nearest-minification. A bare [`LINEAR_MIN`]
+    /// could not tell "min is nearest" from "this encoder never heard of a separate min filter", and
+    /// reading a pre-0.29 `LINEAR` texdesc as (linear mag, nearest min) would silently make every
+    /// smoothly-minified texture alias.
+    ///
+    /// What it fixes: `GL_TEXTURE_MIN_FILTER` and `GL_TEXTURE_MAG_FILTER` are independent in GL, and
+    /// `(LINEAR min, NEAREST mag)` — the ordinary choice for a downscaled image — was replayed with the
+    /// mag filter on both axes. That is aliasing on every minified texture, which reads as a texture
+    /// that "looks slightly wrong" rather than as a failure. Bit 10 (bits 0–9 are
+    /// `LINEAR`/`REPEAT`/`CLAMP_TO_BORDER`/`BORDER` hi+lo/`PIXELS_BY_RESID`/`DESC_IDENTITY`/
+    /// `WRAP_V`/`REPEAT_V`/`CLAMP_TO_BORDER_V`).
+    ///
+    /// `mipmapMode` is deliberately NOT carried: this driver backs level 0 only (`mipLevels == 1` on
+    /// every image it creates), so no sampler here ever selects between levels.
+    pub const FILTER_MIN: u32 = 1 << 10;
+    /// Linear minification (ABI 0.29); clear ⇒ nearest. Meaningful only with [`FILTER_MIN`].
+    pub const LINEAR_MIN: u32 = 1 << 11;
+
+    /// Pack the min filter (always marks it [`FILTER_MIN`], so "min is nearest" survives the round trip
+    /// as itself rather than decaying to "min mirrors mag").
+    pub const fn pack_filter_min(linear: bool) -> u32 {
+        FILTER_MIN | if linear { LINEAR_MIN } else { 0 }
+    }
+    /// The minification filter a host should apply: its own bit when [`FILTER_MIN`], else [`LINEAR`]
+    /// (the pre-0.29 one-filter-for-both behaviour).
+    pub const fn linear_min(flags: u32) -> bool {
+        if flags & FILTER_MIN != 0 { flags & LINEAR_MIN != 0 } else { flags & LINEAR != 0 }
     }
 }
 

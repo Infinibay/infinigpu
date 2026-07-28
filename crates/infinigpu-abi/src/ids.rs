@@ -281,7 +281,19 @@ pub const ABI_MAJOR: u16 = 0;
 /// it was the ONLY entry on that list — every other base feature was already satisfied. Advertising
 /// it without this word would have been the exact failure mode the 0.25 note records for
 /// `raster_samples`: an unhonoured advertisement is not a no-op, it is a path change.
-pub const ABI_MINOR: u16 = 28;
+/// v29 splits the sampler's minification filter from its magnification filter:
+/// [`crate::wire::sampler_flags::FILTER_MIN`] marks that [`crate::wire::sampler_flags::LINEAR_MIN`]
+/// is authoritative, and without the marker min mirrors mag exactly as every earlier payload meant.
+/// `TextureDescWire` did NOT change size, so — like the per-axis wrap of 0.21 — the marker bit is the
+/// only thing distinguishing an old encoder from one that really means "nearest minification"; gate
+/// on `negotiated_minor >= 29` before setting it.
+///
+/// The ICD had been deriving the whole filter state from `magFilter` alone, so the ordinary GL pairing
+/// `(GL_TEXTURE_MIN_FILTER = LINEAR, GL_TEXTURE_MAG_FILTER = NEAREST)` — and its inverse — replayed
+/// with the wrong filter on the axis that matters. That is aliasing on every minified texture: not a
+/// failure, just a picture that is quietly worse than the app asked for, which is the kind of defect
+/// this codebase treats as the expensive one.
+pub const ABI_MINOR: u16 = 29;
 
 /// Packed `ABI_VERSION` register value (`major << 16 | minor`).
 pub const fn abi_version() -> u32 {

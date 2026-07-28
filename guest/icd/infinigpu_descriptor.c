@@ -113,6 +113,10 @@ infinigpu_CreateSampler(VkDevice _device, const VkSamplerCreateInfo *pCreateInfo
     * other type outright), so no sampler here evaluates an R coordinate and W addresses nothing. The
     * host mirrors U onto W to keep the VkSampler well-defined. */
    s->linear = (pCreateInfo->magFilter == VK_FILTER_LINEAR);
+   /* ABI 0.29: minFilter is its OWN filter. It used to be read nowhere — `linear` came from magFilter
+    * and the host applied it to both — so a (MIN=LINEAR, MAG=NEAREST) sampler, which is what any
+    * downscaled image asks for, minified with the nearest filter and aliased. */
+   s->linear_min = (pCreateInfo->minFilter == VK_FILTER_LINEAR);
    s->repeat = (pCreateInfo->addressModeU == VK_SAMPLER_ADDRESS_MODE_REPEAT);
    s->clamp_to_border =
       (pCreateInfo->addressModeU == VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER);
@@ -396,12 +400,61 @@ infinigpu_ubo_slot(struct infinigpu_descriptor_set *set, uint32_t binding)
    return u;
 }
 
+/* Name a descriptor type for the one-shot reports below. Only the types this ICD can be handed are
+ * spelled out; anything else prints its numeric value, which is enough to look up in vulkan_core.h. */
+static const char *
+infinigpu_descriptor_type_name(VkDescriptorType type)
+{
+   switch (type) {
+   case VK_DESCRIPTOR_TYPE_SAMPLER:                return "SAMPLER";
+   case VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER: return "COMBINED_IMAGE_SAMPLER";
+   case VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE:          return "SAMPLED_IMAGE";
+   case VK_DESCRIPTOR_TYPE_STORAGE_IMAGE:          return "STORAGE_IMAGE";
+   case VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER:   return "UNIFORM_TEXEL_BUFFER";
+   case VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER:   return "STORAGE_TEXEL_BUFFER";
+   case VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER:         return "UNIFORM_BUFFER";
+   case VK_DESCRIPTOR_TYPE_STORAGE_BUFFER:         return "STORAGE_BUFFER";
+   case VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC: return "UNIFORM_BUFFER_DYNAMIC";
+   case VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC: return "STORAGE_BUFFER_DYNAMIC";
+   case VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT:       return "INPUT_ATTACHMENT";
+   default:                                        return "descriptor type";
+   }
+}
+
+/* Report an unforwardable descriptor type once PER TYPE. IGPU_UNIMPLEMENTED_ONCE keeps one flag per
+ * expansion site, which is the wrong granularity for a `default:` arm: the first type to arrive would
+ * latch it and every other type would then pass in silence — exactly the failure this report exists to
+ * prevent. The bitmask is over the eleven core VkDescriptorType values; extension types (inline
+ * uniform block, acceleration structures) all share the last bit, which is enough to say "and
+ * something else came through too". Guest ICD calls are single-threaded per device from the app's
+ * point of view, and a duplicate line is harmless anyway, so no atomics. */
+static void
+infinigpu_report_unsupported_descriptor(VkDescriptorType type)
+{
+   static uint32_t reported;
+   const unsigned bit = (type <= VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT) ? (unsigned)type : 31u;
+   if (reported & (1u << bit))
+      return;
+   reported |= 1u << bit;
+   fprintf(stderr,
+           "[infinigpu] descriptor type %s: not forwarded — a shader reading that binding gets "
+           "undefined data\n",
+           infinigpu_descriptor_type_name(type));
+}
+
 /* Capture ONE descriptor's resource into the set, keyed by binding number so the host can build a
  * layout that places it where the shader declares it. Shared by the plain-write path
  * (vkUpdateDescriptorSets) and the template path (vkUpdateDescriptorSetWithTemplate): `img` and
  * `buf` point at the source VkDescriptorImageInfo / VkDescriptorBufferInfo — only the one matching
  * `type` is read. A separate SAMPLER at `b+1` pairs with the image at `b` (host layout image@b,
- * sampler@b+1). Single-resource capture; array elements collapse onto the binding (last wins). */
+ * sampler@b+1).
+ *
+ * ONE RESOURCE PER BINDING, by construction: the forwarded wire (`ForwardedCmdListTail`, ABI 0.13)
+ * describes each binding with a single record, so a descriptor ARRAY has nowhere to go — every
+ * element but the first is dropped. That is a wire limit, not an oversight, and raising it is an ABI
+ * change. What matters here is that every drop is ANNOUNCED: a descriptor silently pointing at the
+ * wrong resource renders plausible-looking wrong pixels, which is the most expensive kind of bug to
+ * chase in this stack. */
 static void
 infinigpu_apply_descriptor(struct infinigpu_descriptor_set *set, VkDescriptorType type,
                            uint32_t dstBinding, const VkDescriptorImageInfo *img,
@@ -452,9 +505,21 @@ infinigpu_apply_descriptor(struct infinigpu_descriptor_set *set, VkDescriptorTyp
       break;
    case VK_DESCRIPTOR_TYPE_STORAGE_BUFFER:
       /* A read-only SSBO (a DXVK structured/raw SRV, a skinning palette, per-instance data).
-       * Non-dynamic only (STORAGE_BUFFER_DYNAMIC stays in `default:` — dynamic offsets are a
-       * follow-up). Mirrors the UBO capture exactly; forwarded as bytes, never written back. */
+       * Non-dynamic only (STORAGE_BUFFER_DYNAMIC is reported below). Forwarded as bytes, never
+       * written back.
+       *
+       * The wire carries exactly ONE storage buffer, so unlike the UBOs there is no slot table to key
+       * by binding. FIRST WRITE WINS, which is the same rule the record-time gather already applies
+       * across sets (infinigpu_cmd_buffer.c: "the first bound set holding one wins"). Re-writing the
+       * SAME binding updates in place — that is an ordinary rebind, and zink does it every frame.
+       * A DIFFERENT binding is a second storage buffer the wire cannot carry: dropped, and said out
+       * loud, because last-wins would make which SSBO the shader sees depend on update order. */
       if (buf && buf->buffer) {
+         if (set->ssbo_buffer && set->ssbo_binding != dstBinding) {
+            IGPU_UNIMPLEMENTED_ONCE("more than one STORAGE_BUFFER in a descriptor set",
+                                    "the shader reads the first one bound; the rest are ignored");
+            break;
+         }
          set->ssbo_buffer = infinigpu_buffer_from_handle(buf->buffer);
          set->ssbo_offset = buf->offset;
          set->ssbo_range = buf->range;
@@ -462,7 +527,11 @@ infinigpu_apply_descriptor(struct infinigpu_descriptor_set *set, VkDescriptorTyp
       }
       break;
    default:
-      break; /* STORAGE_BUFFER_DYNAMIC/UNIFORM_BUFFER_DYNAMIC/etc. — not forwarded yet */
+      /* Types the forwarded wire has no record for: the dynamic buffers (their offsets arrive at
+       * CmdBindDescriptorSets, not here), STORAGE_IMAGE, the texel buffers, INPUT_ATTACHMENT. The
+       * shader will read whatever the binding held before — announce it rather than let it pass. */
+      infinigpu_report_unsupported_descriptor(type);
+      break;
    }
 }
 
@@ -477,6 +546,17 @@ infinigpu_UpdateDescriptorSets(VkDevice _device, uint32_t descriptorWriteCount,
       VK_FROM_HANDLE(infinigpu_descriptor_set, set, wr->dstSet);
       if (!set || wr->descriptorCount == 0)
          continue;
+      /* One record per binding on the wire, so only element 0 has a home. A write that covers more
+       * than one element is a descriptor array (or, per the spec, a run that spills into the
+       * following bindings — indistinguishable from here without the set layout's array sizes). The
+       * elements past the first are dropped; say so, because a texture array that quietly resolves to
+       * its first slice renders wrong pixels rather than failing. */
+      if (wr->descriptorCount > 1)
+         IGPU_UNIMPLEMENTED_ONCE("descriptor arrays (a write covering several elements)",
+                                 "only the first element of each write reaches the shader");
+      if (wr->dstArrayElement != 0)
+         IGPU_UNIMPLEMENTED_ONCE("a descriptor write starting past array element 0",
+                                 "it lands on the binding itself, displacing element 0");
       infinigpu_apply_descriptor(set, wr->descriptorType, wr->dstBinding,
                                  wr->pImageInfo, wr->pBufferInfo);
    }
@@ -504,11 +584,18 @@ infinigpu_UpdateDescriptorSetWithTemplate(VkDevice _device, VkDescriptorSet desc
 
    for (uint32_t e = 0; e < templ->entry_count; e++) {
       const struct vk_descriptor_template_entry *entry = &templ->entries[e];
-      for (uint32_t j = 0; j < entry->array_count; j++) {
-         const char *p = (const char *)pData + entry->offset + (size_t)j * entry->stride;
-         infinigpu_apply_descriptor(set, entry->type, entry->binding,
-                                    (const VkDescriptorImageInfo *)p,
-                                    (const VkDescriptorBufferInfo *)p);
-      }
+      if (entry->array_count == 0)
+         continue;
+      /* Element 0 only, matching vkUpdateDescriptorSets above: one record per binding on the wire.
+       * Walking every element instead would land them all on the same binding and leave the LAST one
+       * standing, so which slice a texture array resolved to would depend on the template's element
+       * order — same pixels-are-wrong-and-nobody-said-so failure, harder to spot. */
+      if (entry->array_count > 1)
+         IGPU_UNIMPLEMENTED_ONCE("descriptor arrays in an update template",
+                                 "only the first element of each entry reaches the shader");
+      const char *p = (const char *)pData + entry->offset;
+      infinigpu_apply_descriptor(set, entry->type, entry->binding,
+                                 (const VkDescriptorImageInfo *)p,
+                                 (const VkDescriptorBufferInfo *)p);
    }
 }

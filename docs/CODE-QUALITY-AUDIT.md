@@ -1,0 +1,922 @@
+# Code-quality audit — every provisional, risky or unfinished path in the tree
+
+Goal this serves, verbatim from the owner: *"analiza todo el codigo de infinigpu y relacionados en
+detalle y aplica las mejores practicas y micro optimizaciones para ser un producto de calidad. Revisa
+que no exista ninguna pieza de codigo con parches o codigo 'temporal' o 'esta hecho por ahora'. Que
+todo el codigo sea codigo final"* — and the clarification: *"no quiero nada temporal, chanchuyos,
+patches o cosas por el estilo"*.
+
+**What counts as done.** A finding closes when the code is final — either the behaviour is fully
+implemented, or the limit is genuine (a wire/ABI limit, a hardware limit) and the code *announces* it
+instead of silently doing the wrong thing. A silent wrong answer is the failure mode this audit exists
+to remove: in a GPU stack it renders plausible-looking wrong pixels, which costs far more to chase than
+a loud refusal. "Announced" is a legitimate end state; "quietly degraded" never is. Where a fix needs
+an ABI bump, that is written down as a feature with its wire change, not left as a TODO.
+
+**Severities.** 🔴 `risk` — a guest can reach it and get memory disclosure, corruption or a hang.
+🟡 `provisional` — works for what it was built for, documented as unfinished. 🔵 `polish` — dead
+code, stale docs, naming.
+
+**Duplicates.** Several findings describe the same defect from different angles (the audit ran as
+independent passes that converged). They are kept separate and closed together, because each states a
+consequence the others do not.
+
+**Progress: 13/104 closed.**
+
+
+| Component | Total | Closed | Open | 🔴 open |
+|---|---:|---:|---:|---:|
+| Guest ICD (the Vulkan driver inside the VM) | 28 | 8 | 20 | 9 |
+| Guest KMD (the DRM kernel module) | 13 | 0 | 13 | 8 |
+| Wire ABI and ring | 6 | 2 | 4 | 3 |
+| Host device server (vfio-user PCI model) | 17 | 2 | 15 | 2 |
+| Host replay (Vulkan execution on the real GPU) | 22 | 1 | 21 | 10 |
+| Encode and viewer | 9 | 0 | 9 | 5 |
+| Other crates | 5 | 0 | 5 | 3 |
+| Guest Windows IDD | 1 | 0 | 1 | 0 |
+| Deploy and packaging | 3 | 0 | 3 | 1 |
+
+
+## Guest ICD (the Vulkan driver inside the VM)
+
+### [ ] A063 — `guest/icd/infinigpu_cmd_buffer.c:238` — 🔴 risk · effort large
+
+infinigpu_CmdBeginRendering reads `pRenderingInfo->pColorAttachments[0]` and nothing else; colour attachments 1..N-1 are discarded with no trace, no error, and no fallback.
+
+**Why it is not final.** The condition is literally `if (pRenderingInfo->colorAttachmentCount >= 1)` and only index 0 is dereferenced, while the device advertises maxColorAttachments = 8 and maxFragmentOutputAttachments = 8 (infinigpu_physical_device.c:451/448). infinigpu_physical_device.c:422 concedes the mismatch in passing — "Deeper wire limits (one descriptor set, one UBO/SSBO, <=8 textures, one color target) are an M2 correctness matter". Every MRT path in GL 3.0 (glDrawBuffers with 2+ targets, deferred shading, GSK's offscreen pairs) therefore renders target 0 and leaves the rest holding whatever was there before, with the app told the write succeeded.
+
+**Final code would be.** Either forward all attachments (colour_att becomes an array, ForwardedCmdListTail grows an attachment count and the host builds an N-target render pass), or — as the interim that is still honest — refuse the pass: when colorAttachmentCount > 1, log through IGPU_REFUSE and set cmd->color_att = NULL so the segment is a no-op, and clamp maxColorAttachments/maxFragmentOutputAttachments to 1 so no app is told MRT works.
+
+### [ ] A064 — `guest/icd/infinigpu_cmd_buffer.c:238` — 🟡 provisional · effort large
+
+`infinigpu_CmdBeginRendering` reads `pRenderingInfo->pColorAttachments[0]` under `if (colorAttachmentCount >= 1)` and never looks at attachments 1..N-1; the whole recording/forwarding chain carries a single `color_att`.
+
+**Why it is not final.** Only one of several legal cases is handled, silently. The driver advertises `maxColorAttachments = 8` and `maxFragmentOutputAttachments = 8` (infinigpu_physical_device.c:448,451), so zink exposes GL_MAX_DRAW_BUFFERS = 8 and any MRT pass (core since GL 2.0 / ARB_draw_buffers) is legal. The block comment at 240-263 carefully argues the mip/layer drop case but says nothing about the extra attachments.
+
+**Final code would be.** Either extend the wire to carry N colour targets and forward each, or — the honest interim — clamp the advertised `maxColorAttachments`/`maxFragmentOutputAttachments` to 1 and IGPU_REFUSE a pass with `colorAttachmentCount > 1`, exactly as the driver's own doctrine ("advertise means implement", infinigpu_cmd_buffer.c:1214) requires. Today an MRT pass renders only into attachment 0 and the other targets keep whatever bytes they held, with no error anywhere.
+
+### [ ] A065 — `guest/icd/infinigpu_cmd_buffer.c:928` — 🟡 provisional · effort large
+
+Twelve core-1.3 dynamic-state setters — CmdSetStencilTestEnable/Op/CompareMask/WriteMask/Reference, CmdSetDepthBias/DepthBiasEnable, CmdSetDepthBounds/DepthBoundsTestEnable, CmdSetLineWidth, CmdSetRasterizerDiscardEnable, CmdSetPrimitiveRestartEnable — are empty bodies that accept and discard the state.
+
+**Why it is not final.** The comment at :919-927 admits it: "The rest are states this driver does not yet remote ... Accept them as no-ops ... Forwarding any of them faithfully (e.g. stencil) is follow-up work in the wire + replay." Two of these are not benign in the way the comment claims. Stencil is how Cogl, Skia and Firefox implement non-rectangular clipping, so a stencil-clipped draw paints outside its clip over the whole target. CmdSetRasterizerDiscardEnable(VK_TRUE) means 'produce no fragments at all' — ignoring it draws geometry the app explicitly asked to be discarded. Both are silent wrong pixels, not missing features. (CmdSetBlendConstants at :971 is the proof this class gets fixed properly once it bites.)
+
+**Final code would be.** At minimum, record rasterizerDiscardEnable and primitiveRestartEnable — both are single bits with room in ForwardedCmdListTail::raster_flags/depth_flags and the host already honours per-pipeline flags — and add a stencil block (test enable, op, compare/write mask, reference) to the tail so the host can build a real stencil attachment. Anything still not forwarded should call IGPU_UNIMPLEMENTED_ONCE on first use rather than returning silently.
+
+### [ ] A066 — `guest/icd/infinigpu_cmd_buffer.c:929` — 🟡 provisional · effort large
+
+Twelve core-1.3 dynamic-state setters are empty bodies: stencil test-enable/op/compare-mask/write-mask/reference, depth-bias (+enable), depth-bounds (+test-enable), line width, and rasterizer-discard-enable.
+
+**Why it is not final.** "The rest are states this driver does not yet remote... Accept them as no-ops: the host renders opaque geometry to the full target, so for content that doesn't depend on these they are benign... Forwarding any of them faithfully (e.g. stencil) is follow-up work in the wire + replay." The "benign" premise is contradicted three lines up in the same file: the scissor comment at 885-888 notes Cogl clips with the scissor "even when the region additionally needs stencil", so mutter's non-rectangular clips paint outside their clip with stencil dropped. `CmdSetRasterizerDiscardEnable(VK_TRUE)` being ignored is worse in kind — geometry the app asked to discard is rasterized into the target.
+
+**Final code would be.** At minimum rasterizer-discard and the stencil group ride the wire (stencil fits the existing `depth_flags`/`raster_flags` bitfield pattern and the host already builds a depth attachment it can widen to depth-stencil); anything still not remotable calls `IGPU_UNIMPLEMENTED_ONCE` with its consequence, the way occlusion queries and texel buffers already do.
+
+### [ ] A067 — `guest/icd/infinigpu_cmd_buffer.c:992` — 🔴 risk · effort medium
+
+`infinigpu_CmdSetPrimitiveRestartEnable` is an empty body, and primitive restart appears nowhere on the wire (`grep -rn primitive.restart crates/infinigpu-abi crates/infinigpu-replay` returns nothing), so the host always replays with restart disabled.
+
+**Why it is not final.** Listed in the block comment at line 919-927 as one of "the rest ... states this driver does not yet remote", with "Forwarding any of them faithfully ... is follow-up work in the wire + replay". It is not benign the way that comment claims: with restart enabled the index buffer contains the fixed sentinel (0xFFFF / 0xFFFFFFFF), and `infinigpu_draw_stream_span` (infinigpu_sync.c:684-696) treats every index as a real vertex index, so `need` becomes 65536 or 4294967296, blows the `vert_cap` check at sync.c:707 and the WHOLE SUBMIT is refused with VK_ERROR_UNKNOWN. GLES 3.0 — which this stack now advertises (item 9) — mandates primitive restart with a fixed index, so a conformant ES3 app that draws a restarted strip does not render slightly wrong, it hard-fails the queue submit.
+
+**Final code would be.** Capture the enable (dynamic here + the pipeline's static `pInputAssemblyState->primitiveRestartEnable` in infinigpu_pipeline.c), add one bit to `ForwardedCmdListTail` alongside `topology`, set `primitive_restart_enable` on the host's `PipelineInputAssemblyStateCreateInfo` in infinigpu-replay, and teach `infinigpu_draw_stream_span` to skip the sentinel index instead of counting it as a vertex reference.
+
+### [ ] A068 — `guest/icd/infinigpu_cmd_buffer.c:1537` — 🟡 provisional · effort large
+
+All six VK_EXT_transform_feedback command entrypoints are empty function bodies while the extension is advertised in infinigpu_physical_device.c to satisfy Mesa's ES 3.0 `ver_3_0` gate.
+
+**Why it is not final.** The comment states it outright: "They are safe no-ops for now … Actual xfb capture … is a wire+replay follow-up", and closes with "matching the driver's documented 'advertise the cap, forward the state later' pattern". An app that streams out vertices gets empty feedback buffers with no error — the exact advertise-without-honour failure the 0.25 `raster_samples` note (infinigpu_physical_device.c:508-520) records as "an unhonoured advertisement is not a no-op, it is a path change".
+
+**Final code would be.** Capture the bound counter/output buffers and the Begin/End bracket, forward them with the command list, and have infinigpu-replay wrap the draw in vkCmdBegin/EndTransformFeedbackEXT and DMA the varyings back the way the SSBO path already does — gated by a test that asserts the captured varyings DIFFER from the not-captured case, in the same shape as `forwarded_msaa_resolves_and_differs_from_single_sample_on_gpu`.
+
+### [ ] A069 — `guest/icd/infinigpu_cmd_buffer.c:1546` — 🟡 provisional · effort large
+
+All six VK_EXT_transform_feedback command entrypoints (CmdBindTransformFeedbackBuffersEXT, CmdBegin/EndTransformFeedbackEXT, CmdBegin/EndQueryIndexedEXT, CmdDrawIndirectByteCountEXT) have literally empty bodies `{ }`.
+
+**Why it is not final.** The block comment at :1537 states it: "They are safe no-ops for now ... Actual xfb capture ... is a wire+replay follow-up." The extension is advertised as supported at infinigpu_physical_device.c:233 with .transformFeedback = true (:723), which is the repo's own definition of the worst-class bug. Consequence is a silent wrong answer, not a clean failure: glTransformFeedback/glDrawTransformFeedback report success and hand back an empty buffer, and infinigpu_query.c:48-50 then reports 'primitives written = 0' as if it were a measurement.
+
+**Final code would be.** Record the bound counter/output buffers plus a begin/end marker in the command buffer, forward them in the command list, have the device server wrap the replayed draws in vkCmdBegin/EndTransformFeedbackEXT and DMA the varyings back over the same path the SSBO readback already uses. If that ships later, the correct interim is not an empty body — it is a body that raises vk_command_buffer_set_error(VK_ERROR_FEATURE_NOT_PRESENT) plus IGPU_UNIMPLEMENTED_ONCE, so the failure is visible instead of arriving as empty geometry.
+
+### [ ] A070 — `guest/icd/infinigpu_cmd_buffer.c:1547` — 🟡 provisional · effort large
+
+All six VK_EXT_transform_feedback command entrypoints (`CmdBindTransformFeedbackBuffersEXT`, `CmdBegin/EndTransformFeedbackEXT`, `CmdBegin/EndQueryIndexedEXT`, `CmdDrawIndirectByteCountEXT`) have empty bodies, while the extension is advertised in infinigpu_physical_device.c to satisfy Mesa's ver_3_0 gate.
+
+**Why it is not final.** "They are safe no-ops for now... Actual xfb capture (binding the counter/output buffers, wrapping the draw in vkCmdBegin/EndTransformFeedbackEXT host-side, DMA-ing the varyings back like the SSBO path already does) is a wire+replay follow-up." This is a direct violation of the project's own "advertise == implement" rule (recorded in guest/icd/infinigpu_cmd_buffer.c:964 and the ICD practice notes): an app that streams out vertices gets silently untouched feedback buffers and `CmdDrawIndirectByteCountEXT` draws nothing at all, with no VkResult and no log anywhere.
+
+**Final code would be.** Either the capture path is implemented end to end (counter/output buffers on the wire, host-side Begin/EndTransformFeedbackEXT around the replayed draws, varyings DMA'd back through the existing SSBO readback), or the entrypoints call `IGPU_UNIMPLEMENTED_ONCE("transform feedback", ...)` so the degradation is announced instead of invisible.
+
+### [ ] A071 — `guest/icd/infinigpu_cmd_buffer.c:1566` — 🔴 risk · effort small
+
+`infinigpu_CmdBeginQueryIndexedEXT` and `infinigpu_CmdEndQueryIndexedEXT` are empty bodies, justified by the comment "Query pools cannot be created at all (infinigpu_query.c refuses, on purpose and loudly)".
+
+**Why it is not final.** That justification is factually stale and the code it excuses is now live: infinigpu_query.c's own header says "there are exactly two options: implement query pools, or ship a known crash... This file implements them", and `infinigpu_CreateQueryPool` (query.c:134) returns VK_SUCCESS — including for VK_QUERY_TYPE_TRANSFORM_FEEDBACK_STREAM_EXT (query.c:85-86 sizes it at 2 words). The indexed entrypoints are exactly the ones zink uses for xfb-stream / primitives-generated queries, and only `infinigpu_CmdEndQuery` (query.c:278) ever sets `pool->available[query] = true`. A query begun through the indexed path therefore never becomes available, and `infinigpu_GetQueryPoolResults` (query.c:308-312) returns VK_NOT_READY forever — a caller that passed VK_QUERY_RESULT_WAIT_BIT spins with no way out, on a path the file's own header exists to keep from crashing.
+
+**Final code would be.** Both indexed entrypoints route to the same recorder as `infinigpu_CmdBeginQuery`/`CmdEndQuery` (carrying `index` so stream 0 is answered and non-zero streams report zero), so availability flips exactly as the non-indexed path does; and the stale comment at 1561-1564 is deleted.
+
+### [x] A072 — `guest/icd/infinigpu_descriptor.c:115` — 🔴 risk · effort small
+
+infinigpu_CreateSampler derives the entire filter state from one field: `s->linear = (pCreateInfo->magFilter == VK_FILTER_LINEAR)`. minFilter and mipmapMode are read nowhere in the ICD.
+
+**Why it is not final.** `grep -n 'minFilter|mipmapMode' guest/icd/*.c` matches nothing outside the tests; infinigpu_private.h:389 documents the field as "magFilter == VK_FILTER_LINEAR" and stops there. The long comment above it justifies dropping addressModeW in detail and never mentions minFilter, so this is an omission rather than a decision. The common GL_TEXTURE_MIN_FILTER=LINEAR / GL_TEXTURE_MAG_FILTER=NEAREST sampler (and its inverse) is therefore replayed with the wrong filter on the axis that matters, which is aliasing on every minified texture.
+
+**Final code would be.** Capture minFilter into its own `bool linear_min` and forward it as a second sampler_flags bit (INFINIGPU_SAMPLER_LINEAR_MIN) so the host sets magFilter/minFilter independently on its VkSampler — the same per-axis split ABI 0.21 already made for the U/V wrap modes. mipmapMode can stay unforwarded and documented as such, since the driver backs only level 0.
+
+**Closed — ABI 0.29 splits minFilter from magFilter (sampler_flags::FILTER_MIN + LINEAR_MIN, marker-gated like the 0.21 per-axis wrap); captured in the ICD, emitted on the wire, applied at both host sampler sites, and folded into tex_key so two min filters cannot share a VkSampler**
+
+### [x] A073 — `guest/icd/infinigpu_descriptor.c:453` — 🔴 risk · effort medium
+
+VK_DESCRIPTOR_TYPE_STORAGE_BUFFER writes are stored into a single per-set slot (set->ssbo_buffer/offset/range/binding), unconditionally overwriting whatever was there, so a set holding two or more SSBOs keeps only the last one written.
+
+**Why it is not final.** This is the one-of-several case the file already fixed for UBOs and did not fix here: infinigpu_ubo_slot (:384) keys UBOs by dstBinding into an 8-entry array precisely because "keeping only one collapses gl_Position" (infinigpu_private.h:411-413), while the SSBO arm four lines below writes bare scalars. maxPerStageDescriptorStorageBuffers and maxDescriptorSetStorageBuffers are both advertised as 1024 (infinigpu_physical_device.c:429/437). A shader with two SSBOs gets one of them bound — at whichever binding won the race — and reads the wrong data with no diagnostic.
+
+**Final code would be.** Mirror the UBO path exactly: `#define INFINIGPU_MAX_SET_SSBOS 8`, a `struct infinigpu_desc_ssbo ssbos[]` + `ssbo_count` on the set, an `infinigpu_ssbo_slot(set, binding)` lookup, and a self-describing multi-SSBO block on the wire built the same way infinigpu_encode_forwarded_cmdlist already builds the multi-UBO block (infinigpu_forwarded.c:139-141).
+
+**Closed — descriptor wave — first SSBO in a set wins; a second binding is dropped and reported**
+
+### [x] A074 — `guest/icd/infinigpu_descriptor.c:457` — 🟡 provisional · effort medium
+
+A descriptor set stores exactly ONE storage buffer — `set->ssbo_buffer/_offset/_range/_binding` are scalars, so a second STORAGE_BUFFER write at a different binding overwrites the first — and `infinigpu_snapshot_descriptors` (infinigpu_cmd_buffer.c:353-362) then keeps only the first bound set's.
+
+**Why it is not final.** "the wire carries exactly one, so the first bound set holding one wins" (cmd_buffer.c:350). The UBO and texture sides both got per-binding slot arrays (`infinigpu_ubo_slot`, `infinigpu_tex_slot`); the SSBO side was left as the easy single case even though `VkDescriptorSetLayout` allows any number and the comment at 454 names DXVK structured SRVs and skinning palettes as the intended consumers. A shader declaring two storage blocks gets one of them bound at the wrong binding and the other zero-sealed by the host, silently.
+
+**Final code would be.** `infinigpu_ssbo_slot(set, binding)` mirroring `infinigpu_ubo_slot`, an `INFINIGPU_MAX_SET_SSBOS` array in the snapshot, and a self-describing `[set][binding][len][bytes]` SSBO block on the wire (the same record shape the UBO block already uses).
+
+**Closed — descriptor wave — the wire carries one SSBO, and the limit is now announced**
+
+### [ ] A075 — `guest/icd/infinigpu_descriptor.c:464` — 🔴 risk · effort medium
+
+VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC and VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC fall into `default: break` in infinigpu_apply_descriptor, and CmdBindDescriptorSets' dynamicOffsetCount/pDynamicOffsets (infinigpu_cmd_buffer.c:1000) are never read — a dynamic UBO/SSBO binds nothing at all.
+
+**Why it is not final.** The comments say it: "dynamic offsets from CmdBindDescriptorSets are unsupported this iteration" (:443) and "dynamic offsets are a follow-up" (:455). Meanwhile the device advertises maxDescriptorSetUniformBuffersDynamic = 8 and maxDescriptorSetStorageBuffersDynamic = 8 (infinigpu_physical_device.c:436/438), and infinigpu_GetDescriptorSetLayoutSupport (:87) reports supported = VK_TRUE for any layout including one built entirely from dynamic bindings. An app taking that at its word gets a shader reading an unbound uniform block with no error anywhere.
+
+**Final code would be.** Handle both dynamic types in infinigpu_apply_descriptor exactly like their static siblings, record the per-set dynamic offsets from CmdBindDescriptorSets in the command buffer, and add them to the UBO/SSBO offset in the submit-time gather. If that is deferred, report maxDescriptorSet{Uniform,Storage}BuffersDynamic = 0 and maxPerStageDescriptor*Dynamic = 0 so a layout using them is rejected by GetDescriptorSetLayoutSupport rather than accepted and ignored.
+
+### [x] A076 — `guest/icd/infinigpu_descriptor.c:464` — 🔴 risk · effort medium
+
+`infinigpu_apply_descriptor`'s `default:` arm silently drops UNIFORM_BUFFER_DYNAMIC, STORAGE_BUFFER_DYNAMIC, STORAGE_IMAGE and texel-buffer descriptors, and `infinigpu_CmdBindDescriptorSets` (infinigpu_cmd_buffer.c:1000-1022) ignores `dynamicOffsetCount`/`pDynamicOffsets` completely — the parameters are never read.
+
+**Why it is not final.** Marked "not forwarded yet" at line 465 and "dynamic offsets ... are a follow-up" at line 455. The combination is a silent wrong answer for a very ordinary Vulkan guest: an engine that binds its per-object UBO as UNIFORM_BUFFER_DYNAMIC gets NOTHING captured at that binding, the host's zero-seal writes a zeroed descriptor, and the shader reads an all-zero MVP — geometry collapses to a point with no error on any layer. Unlike compute pipelines, texel buffers and occlusion queries, this path has no `IGPU_UNIMPLEMENTED_ONCE` to announce itself.
+
+**Final code would be.** The two dynamic buffer types are captured like their non-dynamic siblings, `CmdBindDescriptorSets` records `pDynamicOffsets` per set and the submit adds them to the captured buffer offset; anything still unsupported (STORAGE_IMAGE) calls `IGPU_UNIMPLEMENTED_ONCE` with its consequence instead of falling out of a bare `default:`.
+
+**Closed — descriptor wave — default: reports the dropped type, once per type**
+
+### [x] A077 — `guest/icd/infinigpu_descriptor.c:465` — 🟡 provisional · effort medium
+
+`infinigpu_apply_descriptor`'s `default: break;` silently discards writes of VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, STORAGE_BUFFER_DYNAMIC, STORAGE_IMAGE and INPUT_ATTACHMENT.
+
+**Why it is not final.** The comment on the arm is literally "not forwarded yet", and the UBO arm above says "dynamic offsets from CmdBindDescriptorSets are unsupported this iteration". Meanwhile the limits block advertises `maxDescriptorSetUniformBuffersDynamic = 8`, `maxDescriptorSetStorageBuffersDynamic = 8`, `maxPerStageDescriptorStorageImages = 1024` and `maxPerStageDescriptorInputAttachments = 1024` (infinigpu_physical_device.c:436-441).
+
+**Final code would be.** Report 0 for the dynamic/storage-image/input-attachment limits so no client can legally build such a set, and IGPU_REFUSE (or at minimum IGPU_TRACE + a perf counter) on a write whose type this arm cannot represent. A descriptor the app was told it could bind and that the driver then drops without a word is the same silent-wrong-pixel class the VkBufferView refusal in infinigpu_image.c:318-330 was written to avoid.
+
+**Closed — descriptor wave — same**
+
+### [x] A078 — `guest/icd/infinigpu_descriptor.c:475` — 🔴 risk · effort medium
+
+infinigpu_UpdateDescriptorSets applies exactly one descriptor per VkWriteDescriptorSet — it passes wr->pImageInfo/wr->pBufferInfo (element 0) and wr->dstBinding, ignoring wr->descriptorCount > 1 and wr->dstArrayElement entirely; descriptorCopyCount/pDescriptorCopies are discarded outright at :484-486.
+
+**Why it is not final.** The guard is `if (!set || wr->descriptorCount == 0) continue;` followed by a single unlooped call, so a write of `sampler2D tex[4]` in one call binds element 0 and leaves 1-3 unbound. The header comment at :404 describes the behaviour as "array elements collapse onto the binding (last wins)" — but on this path it is *first* wins, so even the documented approximation does not match the code. The copy path is dismissed with "unused by the apps we forward today", which is a statement about current callers, not about the ABI. maxDescriptorSetSampledImages is advertised as 1024.
+
+**Final code would be.** Loop `for (uint32_t e = 0; e < wr->descriptorCount; e++)` calling infinigpu_apply_descriptor with binding `wr->dstBinding` and array index `wr->dstArrayElement + e` (adding an array-element field to infinigpu_desc_texture/desc_ubo and to TextureDescWire's identity, which already carries set+binding). Implement pDescriptorCopies by re-reading the source set's slots, or refuse the call loudly via IGPU_UNIMPLEMENTED_ONCE instead of returning as if it happened.
+
+**Closed — descriptor wave — descriptorCount>1 / dstArrayElement!=0 are reported**
+
+### [x] A079 — `guest/icd/infinigpu_descriptor.c:480` — 🔴 risk · effort medium
+
+`vkUpdateDescriptorSets` calls `infinigpu_apply_descriptor` once per write with `wr->pImageInfo` — element 0 only — ignoring `wr->descriptorCount` and `wr->dstArrayElement` entirely; the template path (line 507-512) does iterate `array_count` but writes every element to the same `entry->binding`.
+
+**Why it is not final.** The function header admits it: "Single-resource capture; array elements collapse onto the binding (last wins)" (line 404). A descriptor ARRAY (`uniform sampler2D tex[4]`, legal in GLES 3.0 and universal in DXVK/vkd3d) therefore binds one image for the whole array — and the two update paths disagree about WHICH one (plain write keeps element 0, the template keeps the last). Every array element past the first samples a foreign texture with no error, no counter and no log; this is the same class of wrong-pixels bug the ABI 0.19 (set,binding) identity work was done to eliminate, left open one level down. `descriptorCopyCount` at line 484-486 is silently discarded for the same reason ("unused by the apps we forward today").
+
+**Final code would be.** `infinigpu_desc_texture`/`infinigpu_desc_ubo` are keyed by (binding, array_element); the plain-write loop iterates `wr->descriptorCount` from `wr->dstArrayElement`, the template loop adds `j` to the element index rather than reusing the binding, both forward the element index on the wire next to (set, binding), and `VkCopyDescriptorSet` is implemented (or refused with a real VkResult) instead of dropped.
+
+**Closed — descriptor wave — the template path now applies element 0 like the write path**
+
+### [x] A080 — `guest/icd/infinigpu_descriptor.c:480` — 🔴 risk · effort small
+
+`infinigpu_UpdateDescriptorSets` calls `infinigpu_apply_descriptor` exactly once per `VkWriteDescriptorSet`, passing only `wr->pImageInfo` / `wr->pBufferInfo` (i.e. element 0) and `wr->dstBinding`, after merely testing `wr->descriptorCount == 0`.
+
+**Why it is not final.** The sibling template path immediately below (lines 505-511) loops `for (j = 0; j < entry->array_count; j++)` over the same helper, and its own comment claims both paths "reuse the exact same per-descriptor capture" — they do not. A write with `descriptorCount = N` is core Vulkan 1.0, needs no feature bit, and this driver advertises `maxPerStageDescriptorSampledImages = 1024`.
+
+**Final code would be.** Loop `for (uint32_t e = 0; e < wr->descriptorCount; e++)` and apply `pImageInfo[e]` / `pBufferInfo[e]`, resolving the target binding from `dstBinding` + `dstArrayElement` + e against the layout (spilling into the next binding when the array is exhausted, as the spec requires). If arrayed descriptors are genuinely out of scope for the wire, the write must be refused via IGPU_REFUSE rather than partially applied — today elements 1..N-1 are dropped with no diagnostic and the shader samples the 1x1 white placeholder or a stale slot.
+
+**Closed — descriptor wave — same**
+
+### [ ] A081 — `guest/icd/infinigpu_image.c:68` — 🔴 risk · effort small
+
+infinigpu_image_create sizes every image as `row_pitch * block_rows * arrayLayers` — extent.depth is not in the formula — and vkCreateImage never inspects pCreateInfo->imageType, so a VK_IMAGE_TYPE_3D image is backed by a BO holding a single Z slice.
+
+**Why it is not final.** The nearby comment at :36-48 walks through the block-size arithmetic in detail and never mentions depth; the mip-level omission is caught and mitigated everywhere downstream (CmdBeginRendering:264, CmdCopyBufferToImage2:1273 both drop level > 0) but there is no equivalent guard for depth. The only place 3D is rejected is GetPhysicalDeviceImageFormatProperties2:1423, which is a *query* — an app that creates the image without querying (GTK4 talks Vulkan directly to this ICD, per the extension-table note at infinigpu_physical_device.c:264) gets VK_SUCCESS and a mapping w*h*bpp bytes long for a w*h*d image. Every subsequent upload or CPU copy then writes past the mmap.
+
+**Final code would be.** Reject non-2D images at creation: `if (pCreateInfo->imageType != VK_IMAGE_TYPE_2D) return IGPU_REFUSE(device, VK_ERROR_FORMAT_NOT_SUPPORTED, "...")`, matching what GetPhysicalDeviceImageFormatProperties2 already promises, and multiply by extent.depth in the size formula so the invariant holds even if 3D is later accepted. Same treatment for mipLevels > 1: either size the full chain or refuse, rather than relying on every consumer remembering to drop level > 0.
+
+### [ ] A082 — `guest/icd/infinigpu_physical_device.c:206` — 🟡 provisional · effort medium
+
+VK_EXT_custom_border_color, VK_EXT_line_rasterization and VK_EXT_depth_clip_enable are enumerated as supported with their features set true (.customBorderColors/.customBorderColorWithoutFormat/.rectangularLines/.bresenhamLines/.depthClipEnable at :705-716), but none of the state reaches the wire: infinigpu_CreateSampler never reads VkSamplerCustomBorderColorCreateInfoEXT (infinigpu_descriptor.c:134 folds every custom colour into opaque black) and no line-rasterization mode is captured anywhere.
+
+**Why it is not final.** The extension-table note says it plainly — "the border-colour / line-mode STATE is a wire-forwarding follow-up" (:207) — and the feature note repeats it: "an app that actually uses a CUSTOM border colour or a non-default line mode gets the default ... until that state is forwarded — a follow-up" (:704-710). These were turned on to stop zink's base-requirement warning, which is exactly the trade the fillModeNonSolid note at :677-681 identifies as the mistake to avoid: 'zink would have started emitting LINE/POINT pipelines and the host would have rasterized every one of them filled, which is silent wrongness, not a no-op.' The same reasoning applies unchanged here.
+
+**Final code would be.** Follow the fillModeNonSolid precedent that is already in this file: add the four border-colour floats to the sampler wire (they fit where the 3-value border preset sits today) and a 2-bit line mode to raster_flags, capture them in infinigpu_CreateSampler / infinigpu_graphics_pipeline_init, and only then leave these features true. depthClipEnable is already half-done — infinigpu_pipeline.c:283 parses VkPipelineRasterizationDepthClipStateCreateInfoEXT into INFINIGPU_RASTER_DEPTH_CLAMP — so that one should have its stale 'wire follow-up' comment corrected rather than the code changed.
+
+### [ ] A083 — `guest/icd/infinigpu_physical_device.c:423` — 🟡 provisional · effort large
+
+The limits block advertises `maxPerStageDescriptorSampledImages = 1024` and `maxDescriptorSetStorageBuffers = 1024` while the wire carries at most 8 textures (INFINIGPU_MAX_SET_TEXTURES) and exactly 1 SSBO; the excess is dropped without a diagnostic at infinigpu_cmd_buffer.c:303-307 (loop bounded by `n < INFINIGPU_MAX_SET_TEXTURES`) and at infinigpu_private.h:492 ("the first bound set holding one wins").
+
+**Why it is not final.** The comment itself defers it: "Deeper wire limits (one descriptor set, one UBO/SSBO, <=8 textures, one color target) are an M2 correctness matter, not a device-selection or sizing limit." It is also partly stale — `maxBoundDescriptorSets` is 8 now, not one.
+
+**Final code would be.** Report the limits the wire can actually honour (sampled images = INFINIGPU_MAX_SET_TEXTURES, storage buffers = 1) so the client is never told it may bind more, mirroring what was already done for `maxViewports = 1` (line 394) and `maxVertexInputAttributes = INFINIGPU_MAX_ATTRS`. If the tail must still be dropped, count it (IGPU_PERF) and trace it, so "the 9th texture sampled white" is diagnosable from a log instead of by bisection.
+
+### [ ] A084 — `guest/icd/infinigpu_pipeline.c:191` — 🔴 risk · effort medium
+
+infinigpu_graphics_pipeline_init walks pVertexInputState's bindings and attributes but never looks for VkPipelineVertexInputDivisorStateCreateInfoEXT in vi->pNext — the per-binding attribute divisor is dropped on the floor, so every instanced binding is replayed as divisor 1.
+
+**Why it is not final.** The driver advertises .EXT_vertex_attribute_divisor = true (infinigpu_physical_device.c:232), .vertexAttributeInstanceRateDivisor = true (:721) and .maxVertexAttribDivisor = 0xFFFFFFFF (:583), while `grep -n 'VkPipelineVertexInputDivisor|pVertexBindingDivisors' guest/icd/*.c *.h` returns nothing. The physical-device note says out loud: "the per-binding instance DIVISOR state is a wire follow-up ... only a non-default attribute divisor falls back to the default meanwhile" (:225-227). This is the exact failure the ABI 0.23 note in infinigpu_sync.c:1236 says it fixed for input-rate — 'instanced arrays were advertised and silently corrupt' — left unfixed for the divisor half. glVertexAttribDivisor(loc, 2) draws twice as many distinct instances' worth of data, silently.
+
+**Final code would be.** Parse VkPipelineVertexInputDivisorStateCreateInfoEXT into a `uint32_t binding_divisor[INFINIGPU_MAX_VBINDINGS]` (default 1), carry it in VertexAttrWire alongside INFINIGPU_ATTR_PER_INSTANCE, and have the submit-time per-instance gather in infinigpu_sync.c emit element floor(instance/divisor) instead of element instance. Until that ships, drop .EXT_vertex_attribute_divisor / .vertexAttributeInstanceRateDivisor and report maxVertexAttribDivisor = 1 — under-advertising costs GL_ARB_instanced_arrays, silently wrong geometry costs correctness.
+
+### [ ] A085 — `guest/icd/infinigpu_private.h:157` — 🟡 provisional · effort medium
+
+The per-command-buffer recording arrays are fixed ceilings (INFINIGPU_MAX_DRAWS 4096, MAX_COPIES 4096, MAX_UPLOADS 1024, MAX_IMAGE_COPIES 256, MAX_RENDER_PASSES 512) allocated inline in struct infinigpu_cmd_buffer; overflowing any of them makes vkEndCommandBuffer return VK_ERROR_OUT_OF_HOST_MEMORY and zink discard the whole frame.
+
+**Why it is not final.** Marked verbatim: "TODO(perf): make these grow dynamically + coalesce adjacent copy boxes, and cap present to ~60fps in the device server so the forwarded copy volume is bounded regardless of compositor repaint rate." The caps were already raised once after the previous values (DRAWS 512, COPIES 4, UPLOADS 8) produced a black screen on a real 4K compositor frame, which is direct evidence that the ceiling is workload-dependent rather than a structural bound — the next raise is a code change, not a config change. The arrays also make struct infinigpu_cmd_buffer several megabytes, allocated per command buffer.
+
+**Final code would be.** Replace each fixed array with a growable vector (vk_alloc + doubling, or a per-command-buffer arena the reset path rewinds), so recording capacity is bounded by host memory rather than by a constant, and coalesce adjacent damage boxes in CmdCopyImageToBuffer2/CmdCopyBufferToImage2 before they consume a slot. Keeping a fixed cap is defensible only if it is chosen from an advertised limit the app can query — which none of these are.
+
+### [ ] A086 — `guest/icd/infinigpu_private.h:157` — 🔵 polish · effort medium
+
+Every VkCommandBuffer carries fixed-size arrays inline: draws[4096], passes[512] (each ~1.3 KB with its own push_const[256] and desc_snapshot), copies[4096], uploads[1024], image_copies[256] and ops[5888] — well over a megabyte of guest RAM per command buffer, vk_alloc'd eagerly in `infinigpu_create_cmd_buffer`.
+
+**Why it is not final.** Labelled `TODO(perf): make these grow dynamically + coalesce adjacent copy boxes, and cap present to ~60fps in the device server so the forwarded copy volume is bounded regardless of compositor repaint rate." The caps were raised from (512, 4, 8) to (4096, 4096, 1024) purely to stop overflows, without changing the storage strategy.
+
+**Final code would be.** Back draws/copies/uploads/image_copies/passes with growable arrays (util_dynarray or a simple realloc-doubling helper) sized from the recording, so a triangle test allocates hundreds of bytes and a 4K compositor frame grows to what it needs. That also removes the fixed ceiling, so a frame beyond 4096 draws stops failing closed. Coalescing adjacent damage boxes into one copy is the second half of the same TODO and directly reduces forwarded payload bytes per frame.
+
+### [ ] A087 — `guest/icd/infinigpu_sync.c:233` — 🔴 risk · effort small
+
+`infinigpu_sync_import_sync_file` polls the imported fence fd with a 1000 ms timeout and then unconditionally calls `infinigpu_sync_signal`, discarding `r` — timeout, POLLERR and poll failure are indistinguishable from a real signal.
+
+**Why it is not final.** The comment covers WHY the wait happens here ("best-effort, bounded poll") but not the failure branch: on timeout the driver tells Vulkan a foreign producer's work is complete when it demonstrably is not, so the guest samples a half-written imported dma-buf and gets torn or stale pixels with nothing logged — precisely the "fallback that hides a real failure" shape. It also blocks the calling thread for up to a full second on the compositor's acquire path.
+
+**Final code would be.** The poll result is checked: `r > 0 && (revents & POLLIN)` signals; a timeout or error signals only after logging (rate-limited) and returns VK_ERROR_UNKNOWN where the vk_sync contract permits it, so a stuck producer is reported rather than papered over.
+
+### [ ] A088 — `guest/icd/infinigpu_sync.c:324` — 🔴 risk · effort small
+
+infinigpu_run_upload (and its mirror infinigpu_run_copy at :275) memcpy `block_rows` rows of `row_bytes` between a buffer map and an image map using only the app-supplied imageExtent/imageOffset/bufferOffset/bufferRowLength — with no check against buf->total_size, img->size, or mem->map_size.
+
+**Why it is not final.** The guard list at :329 checks only that the pointers are non-NULL. `map_size` is recorded in infinigpu_device_memory but `grep -n map_size guest/icd/*.c` shows it is used nowhere outside infinigpu_memory.c — it is never a bound. The sibling entrypoint infinigpu_CmdCopyBuffer2 (infinigpu_cmd_buffer.c:1311) *does* check ("Skip an out-of-bounds region rather than corrupt host memory"), and CmdUpdateBuffer/CmdFillBuffer check too, so the omission is a gap, not a policy. The comment at :337-340 even names the consequence — "a ~16x over-read past the end of the guest's mapping, which faults the client or silently copies unrelated guest memory into the texture" — and fixes only the block-size instance of it.
+
+**Final code would be.** Compute the exact source and destination spans once (`buffer_offset + (block_rows-1)*row_stride + row_bytes` and `mem_offset + (image_offset.y/bh)*row_pitch + (block_rows-1)*row_pitch + row_bytes`) and skip the region — with an IGPU_TRACE — unless both fit inside buf->total_size / img->mem->map_size respectively, exactly as CmdCopyBuffer2 does. Same clamp in infinigpu_run_copy and infinigpu_run_image_copy.
+
+### [ ] A089 — `guest/icd/infinigpu_sync.c:536` — 🔵 polish · effort large
+
+Every forwarded submit against a sub-allocated image pays a full DRM dumb-BO alloc + mmap + (optional) seed blit + ioctl + full-frame CPU blit back + munmap + gem_close, once per segment.
+
+**Why it is not final.** Labelled `TODO(perf): add a bo_offset field to drm_infinigpu_submit_forwarded so the KMD can patch scanout_addr = dma_addr + mem_offset and the host writes straight to base+mem_offset — dropping the scratch BO + per-draw blit." zink sub-allocates its colour images, so this is the common path, not the edge case — the code even instruments it separately (IGPU_CNT_SCRATCH_PATH / IGPU_PERF_SCRATCH) because the cost was known to be significant.
+
+**Final code would be.** Add the `bo_offset` field to the SUBMIT_FORWARDED uAPI, have the KMD patch `scanout_addr = dma_addr + bo_offset`, and delete the whole scratch branch (lines 571-630) so both cases take the direct, zero-copy ioctl. Until then, at minimum cache one scratch BO per (device, w, h, format) instead of allocating and closing a GEM object on every segment — at ~8.7 segments per compositor pass that is ~8.7 alloc/mmap/munmap/close round trips plus two full-frame memcpys per frame.
+
+### [ ] A090 — `guest/icd/infinigpu_sync.c:578` — 🔴 risk · effort medium
+
+The sub-allocated-image path of `infinigpu_forward_to_image` allocates its scratch render BO as `width * height * 4` and blits back `width * 4` bytes per row (lines 578, 616-620), regardless of the render target's actual format — while the very same function's other branch, the batch encoder (`infinigpu_render_target_format`, line 1088) and the KMD (`igpu_fwd_target_bpp`, guest/linux/infinigpu.c:633) are all fully format-aware since ABI 0.16.
+
+**Why it is not final.** The constant `4u` appears three times (578, 602, 618) with the comment "The scratch is 4 bytes/pixel by construction". The seed loop at 599 was given a guard (`row_pitch >= width*4`) but the write-back loop at 619-620 was not, and the KMD comment at infinigpu.c:622-627 explicitly records that assuming 4 bpp "was wrong in both directions" — that fix was applied to the kernel and to the batch header, but never to this scratch path.
+
+**Final code would be.** Derive `bpp` once from `vk_format_get_blocksize(img->vk.format)` (or `infinigpu_tex_format_image_bytes_pitched` on the tag `infinigpu_render_target_format` already computes), size `fb_bytes` as `width * height * bpp`, use `rb = width * bpp` for both the seed and the write-back loop, and keep the existing `row_pitch >= rb` guard on BOTH loops so a narrow-pitch image is refused rather than overrun. Today an fp16 FBO (8 bpp) gets a half-sized scratch, the KMD's `need = w*h*8` check refuses it with -EINVAL, the ICD turns that into VK_ERROR_DEVICE_LOST and — per the comment at line 556 — one refused submit blacks out every later frame in the process; an R8 glyph atlas (1 bpp, exactly the WebRender case the KMD fix was written for) passes the KMD check and then the write-back loop memcpy's `width*4` bytes into rows spaced `row_pitch ≈ width` apart, running ~3*width bytes past the image into the neighbouring sub-allocations of the shared VkDeviceMemory.
+
+
+## Guest KMD (the DRM kernel module)
+
+### [ ] A091 — `guest/linux/infinigpu.c:208` — 🟡 provisional · effort small
+
+The entire real-ring path — and with it all four render-node ioctls, which return -ENODEV without it (lines 535, 667, 772, 802) — is gated behind a module parameter that defaults to off, rather than on the DEV_CAPS bit the driver already reads.
+
+**Why it is not final.** The comment at lines 205-207 is an explicit bring-up gate: "PR4 real ring-drainer path is off by default (bring-up gate) ... Enable with infinigpu.ring_drainer=1 once a host advertising the drainer is running, so nothing regresses on today's stack." The capability negotiation this should use already exists and is already used twice in the same probe: caps is read at line 1366 and drives accel_2d (CAP_DISPLAY_ACCEL) and accel_cursor (CAP_CURSOR_PLANE), and infinigpu-abi defines caps::POLL_SUBMIT (1<<4) as exactly "host polls the shared index page for submissions". Shipping means a guest that boots without a hand-typed modprobe argument has no 3D at all.
+
+**Final code would be.** idev->ring_drainer = !!(caps & CAP_POLL_SUBMIT) (with CAP_POLL_SUBMIT (1u << 4) added to the caps block at lines 116-117), so the drainer turns on exactly when the host advertises it. Keep the module param only as an override that can force it off for debugging, documented as such — not as the enable.
+
+### [ ] A092 — `guest/linux/infinigpu.c:401` — 🔵 polish · effort small
+
+The ring2 producer synchronises with the host using smp_load_acquire/smp_store_release (lines 401, 424, 442, 462, 514, 599) and plain loads/stores for the other shared index-page fields (`u32 tail = idx->tail;` line 400, `idx->seqno_submit = seq;` line 423, and the before/after reads at lines 496-498).
+
+**Why it is not final.** The peer here is a host user-space process, not a CPU in this guest's coherency domain. On a kernel built with CONFIG_SMP=n — a single-vCPU VDI guest is a normal deployment — the smp_* family degrades to compiler barriers only, so the tail publish is no longer ordered against the descriptor and payload writes and the host can drain a half-written slot. This is the same hazard virtio solved with the virt_mb()/virt_store_release() family, and it is why virtio never uses smp_* for device-shared rings. The plain accesses to idx fields the host also touches are likewise missing READ_ONCE/WRITE_ONCE.
+
+**Final code would be.** Use virt_store_release()/virt_load_acquire() (asm/barrier.h, as virtio_config.h does) for the tail publish and the head/seqno_retired observations, and WRITE_ONCE/READ_ONCE for idx->seqno_submit and idx->tail, so the ordering survives a UP build and the compiler cannot tear or hoist accesses to host-visible memory.
+
+### [ ] A093 — `guest/linux/infinigpu.c:413` — 🔴 risk · effort small
+
+Ring seqnos are derived from the 32-bit tail (`seq = (u64)tail + 1` at lines 413 and 452) and then compared as u64 against seqno_retired with a plain `>=` at lines 514 and 599; igpu_ring2_push additionally truncates the retired seqno to u32 on return (line 427).
+
+**Why it is not final.** tail is a u32 that wraps. After 2^32 pushes seq restarts at 1 while the host's seqno_retired sits near 2^32, so `smp_load_acquire(&idev->ring2_idx->seqno_retired) >= want` is satisfied instantly and forever: igpu_submit_3d and igpu_submit_forwarded return 0 (success) without the host having rendered anything, and userspace reads whatever stale bytes are in the target BO. That is a silent wrong answer, not a failure — and every display flip pushes 1-3 descriptors, so the counter advances continuously for the life of the VM.
+
+**Final code would be.** Keep a genuine 64-bit monotonic submit counter in struct igpu_device, write it to idx->seqno_submit and the descriptor's seqno, and compare completion with wrap-safe signed arithmetic ((s64)(retired - want) >= 0). Drop the (u32) cast on the retired value returned from igpu_ring2_push/igpu_ring2_push_abs.
+
+### [ ] A094 — `guest/linux/infinigpu.c:513` — 🔴 risk · effort large
+
+Both submit paths busy-wait for host retire with `for (i = 0; i < 20000; i++) { ...; udelay(100); }` — up to 2 s of hard CPU spin (plus 64 x udelay(50) in the ring-full retry at lines 492-507 and 578-593) inside an ioctl, with no signal check and no sleeping.
+
+**Why it is not final.** udelay() is a hard spin, not a sleep: on the per-frame SUBMIT_FORWARDED path this pins a whole vCPU for up to two seconds whenever the host is slow, and the loop tests neither signal_pending() nor fatal_signal_pending(), so the process is unkillable for the duration. The reason it polls at all is that the driver implements no interrupt at any point (no pci_alloc_irq_vectors, no handler, and REG_IRQ_STATUS/IRQ_MASK at ABI offsets 0x0030/0x0034 are not even defined in this file) — the ~2 s bound and the comment "bounded belt-and-suspenders wait" (line 471) are a stand-in for completion signalling.
+
+**Final code would be.** Request the device's MSI-X completion vector, have the ISR/threaded handler wake a waitqueue, and replace both loops with wait_event_interruptible_timeout() on `seqno_retired >= want`. Until the interrupt exists, at minimum read_poll_timeout() with usleep_range(50, 200) plus a fatal_signal_pending() bail returning -ERESTARTSYS, so the guest can kill a stuck client and the vCPU is yielded.
+
+### [ ] A095 — `guest/linux/infinigpu.c:686` — 🔴 risk · effort medium
+
+Every SUBMIT_FORWARDED ioctl does a dma_alloc_coherent() of up to 4 MiB of physically-contiguous memory and frees it again at line 733 — an order-10 allocation and free on the per-draw hot path, unbounded in aggregate across concurrent callers.
+
+**Why it is not final.** The comment at lines 606-614 concedes the sizing is reactive ("JUST overflowed the old 1 MiB cap", raised to 4 MiB, "A frame that outgrows this needs the vertex/SSBO data moved by-reference too (a follow-up)") and claims it "Still bounds a hostile allocation" — but it bounds only the per-call size, not the rate or the concurrency: N guest threads each hold 4 MiB of CMA/contiguous memory simultaneously, and there is no accounting against the calling process. On a fragmented long-running guest this alloc simply fails, which the header comment itself traces to -EINVAL -> VK_ERROR_DEVICE_LOST -> permanent black screen.
+
+**Final code would be.** A per-drm_file staging buffer allocated once (lazily grown to the observed high-water mark, capped at IGPU_FWD_MAX_PAYLOAD) and reused across submits, so the steady-state per-frame cost is a copy_from_user and nothing else; plus a device-wide cap on outstanding staging bytes so one client cannot exhaust contiguous memory. Longer term, a scatter-gather payload descriptor removes the contiguity requirement entirely.
+
+### [ ] A096 — `guest/linux/infinigpu.c:733` — 🔴 risk · effort medium
+
+igpu_ioctl_submit_forwarded unconditionally dma_free_coherent()s the staging payload buffer, including on the -ETIMEDOUT path from igpu_submit_forwarded (line 603), while the descriptor it published is still live in the ring with d->payload_addr == staging_dma.
+
+**Why it is not final.** igpu_ring2_push_abs (line 459) publishes the absolute GPA and the tail; nothing retracts the descriptor when the retire poll times out. The function header at line 434 states the contract — "the caller ... must keep `payload_dma` alive until the submit retires" — and the timeout path is exactly the case where it did not retire. The host then DMA-reads the recycled pages and takes wl.scanout_addr out of them, so it DMA-writes width*height*bpp bytes of rendered pixels to an arbitrary guest-physical address. A render-node client can force the timeout just by flooding the 16-slot ring.
+
+**Final code would be.** Either the submit must be synchronous-or-cancelled (host acks consumption of the descriptor before the ioctl returns, e.g. a per-descriptor 'consumed' word in the index page), or the staging buffer must be owned by a per-file pool whose lifetime is the drm_file, freed only after seqno_retired has passed that descriptor's seqno. On -ETIMEDOUT: leak-and-quarantine the buffer on a device-level reclaim list drained when seqno_retired advances, and mark the device wedged — never hand the pages back to the allocator while a descriptor points at them.
+
+### [ ] A097 — `guest/linux/infinigpu.c:750` — 🔴 risk · effort medium
+
+igpu_blob_register and igpu_resource_register (lines 750, 754, 836, 840, 849) treat igpu_ring2_push()'s return value as a boolean success flag, but that function returns the host's *retired* seqno, and on partial failure they return 0 without undoing the RESOURCE_CREATE_BLOB they already pushed.
+
+**Why it is not final.** igpu_ring2_push returns 0 for "ring full" but otherwise returns smp_load_acquire(&idx->seqno_retired) (line 427), which is legitimately 0 before the host has retired anything. The author documents this exact unsoundness 260 lines earlier, at lines 488-491: "igpu_ring2_push returns the *retired* seqno, which can legitimately be 0 right after a valid push — so its return can't distinguish 'pushed' from 'full'" — and then still uses `if (!igpu_ring2_push(...))` as the failure test in the resource path. Separately, when ATTACH_BACKING or SET_SCANOUT_BLOB genuinely fails on a full ring, the function returns 0 with the res_id already consumed and CREATE_BLOB already on the wire: the host holds a blob that is never DESTROYed and the fbcache never records it, so every subsequent flip mints another orphan — an unbounded host-side ResourceTable leak driven by ring pressure.
+
+**Final code would be.** igpu_ring2_push returns int (0 or -ENOSPC/-EMSGSIZE) and the retired seqno is read explicitly by the callers that need it. The two register helpers reserve ring space for the whole CREATE_BLOB+ATTACH_BACKING(+SET_SCANOUT_BLOB) sequence up front (tail-head >= 3) so it is all-or-nothing, and on any mid-sequence failure push RESOURCE_DESTROY(res_id) to roll back before returning 0.
+
+### [ ] A098 — `guest/linux/infinigpu.c:797` — 🔴 risk · effort large
+
+igpu_ioctl_unregister_blob takes any res_id from any DRM_RENDER_ALLOW client and pushes MSG_RESOURCE_DESTROY for it, with no check that the calling drm_file ever created that resource; and there is no .postclose, so blobs registered by a client that crashes are never destroyed.
+
+**Why it is not final.** res_ids come from one device-global counter (idev->next_res_id, line 747 and line 833) shared between the render-node blob path and the display fbcache. Nothing associates a res_id with a drm_file. An unprivileged process holding /dev/dri/renderD128 can call UNREGISTER_BLOB(res_id=1..N) in a loop and destroy the scanout blob and every other process's textures — the host drops the binding and the whole VM's display goes stale/black. The mirror-image gap: drm_driver has no .postclose (line 1266), so the ICD's unregister never runs for a killed client and the host ResourceTable — which the header comment at guest/include/infinigpu_drm.h:77 says must not leak — leaks for the life of the VM.
+
+**Final code would be.** A per-drm_file IDR/xarray of owned res_ids populated by igpu_ioctl_register_blob; unregister looks the id up in the *caller's* table and returns -ENOENT if absent; a .postclose (or drm_driver.postclose) walks the file's table and pushes RESOURCE_DESTROY for each. Display fbcache res_ids live in a separate namespace or are marked kernel-owned and rejected by the ioctl. Also reject non-zero drm_infinigpu_unregister_blob.pad, which the uAPI documents as "must be 0".
+
+### [ ] A099 — `guest/linux/infinigpu.c:860` — 🟡 provisional · effort small
+
+The fbcache eviction guard `if (old == idev->scanout_res_id) idev->scanout_res_id = 0;` can never be true, because line 851 has already assigned idev->scanout_res_id = res_id (the newly created resource) nine lines earlier.
+
+**Why it is not final.** `old` is the evicted slot's res_id and is by construction different from the res_id just minted at line 833, so the comparison is dead. The comment at lines 857-859 asserts it is protective — "If the buffer we're evicting is the one currently bound to the head, forget the binding so the next flip re-issues SET_SCANOUT_BLOB (the res is about to be DESTROYed host-side)" — which is precisely the dead-code-kept-in-case pattern: it reads as a live safety check while doing nothing, so a future reordering of the bind will silently lose the protection the comment promises.
+
+**Final code would be.** Delete the guard and the comment, since the unconditional rebind at line 849-851 already guarantees the evicted resource is not the bound one. If the bind is ever made conditional, hoist the eviction above the bind so the check is genuinely reachable.
+
+### [ ] A100 — `guest/linux/infinigpu.c:1364` — 🔴 risk · effort small
+
+igpu_probe reads REG_ABI_VERSION into `abi`, prints it at line 1371, and never compares it against anything — only DEV_MAGIC is validated before the driver starts exchanging hand-mirrored wire structs with the host.
+
+**Why it is not final.** The file header (line 25) states "The register + wire layout mirrors crates/infinigpu-abi (kept in sync manually)", and the struct comments record live ABI churn — "ABI 0.16 took over the old _pad slot" (line 136), "ABI 0.14 res_id blobs" (line 608). A guest module built for one ABI loaded against a host serving another will not fail; it will mis-parse every descriptor and workload — the exact failure the BUILD_BUG_ONs at lines 1323-1348 are there to prevent at compile time, left unprotected at run time.
+
+**Final code would be.** A compiled-in IGPU_ABI_VERSION constant next to the wire structs, and a probe check that rejects the device (dev_err + -EPROTO) when the host's major differs, or when its minor is below the minimum this driver's messages require — with the ring_drainer/blob paths additionally gated on the minor that introduced them.
+
+### [ ] A101 — `guest/linux/infinigpu.c:1474` — 🟡 provisional · effort small
+
+igpu_probe calls igpu_kms_selftest() on every successful probe of the shipping (non-ring_drainer) configuration, which allocates a DMA buffer, presents a 128x128 gradient through the real display ring, and logs PASS/FAIL.
+
+**Why it is not final.** This is test-only code on the production probe path: it drives a user-visible present at every boot, and its failure branch (lines 1308-1310) only dev_err()s — probe returns 0 and the driver comes up as if nothing were wrong, so the "deterministic bring-up check" the comment at line 1279 claims it is cannot actually gate anything. It is also asymmetric: the ring_drainer path skips it entirely (line 1470-1473), so the configuration that ships with 3D enabled has no equivalent check.
+
+**Final code would be.** Remove it from probe. If a bring-up present is still wanted, expose it behind a debugfs entry or a default-off module parameter so it runs only when asked; and if it is meant to be a gate, make the FAIL branch return an error from probe rather than logging and continuing.
+
+### [ ] A102 — `guest/linux/infinigpu.c:1487` — 🔴 risk · effort medium
+
+igpu_remove/igpu_shutdown only unregister the DRM device and run drm_atomic_helper_shutdown; they never quiesce the hardware — GLOBAL_CTRL is left enabled, CMD_RING_BASE/CMD_RING_INDEX still point at the ring and index page, bus mastering is left on, and no registered blob or scanout binding is torn down.
+
+**Why it is not final.** Immediately after igpu_remove returns, devres unwinds and dmam_alloc_coherent frees idev->ring, idev->ring2 and idev->ring2_idx (allocated at lines 1387, 1399, 1401) and pcim unmaps BAR0, while the host still holds those guest-physical addresses, still has scanout head 0 bound to a blob backed by now-freed framebuffer pages, and still has DEVICE_ENABLE set. The host's persistent scanout/encoder keeps DMA-reading (and the drainer keeps DMA-writing the index page) into memory the guest kernel has handed back to the page allocator. The same hole exists on every probe error path after line 1419. The ABI even exposes REG_DEVICE_RESET (0x0028) and GLOBAL_STATUS, neither of which this driver references.
+
+**Final code would be.** A shared igpu_quiesce(idev) called from remove(), shutdown() and every post-enable probe error path: destroy all fbcache/blob resources and unbind scanout head 0, write 0 to CMD_RING_INDEX_LO/HI and CMD_RING_BASE_LO/HI, write 0 to GLOBAL_CTRL (or kick DEVICE_RESET) and read back to flush the posted writes, then pci_clear_master(). Registered as a devm action so it runs before the managed DMA frees, not after.
+
+### [ ] A103 — `guest/linux/install.sh:297` — 🟡 provisional · effort small
+
+Section 5c removed the COGL_DRIVER=gles2 pin (the file `$ENVD/95-infinigpu-cogl-driver.conf` is no longer written anywhere in the script), but line 297-298 still chmods that never-created path and line 300 still logs "[OK] Cogl backend pinned to gles2 (mutter must not auto-migrate to gl3 at GL >= 3.1)".
+
+**Why it is not final.** An incomplete edit: `grep -n 95-infinigpu-cogl` matches exactly one line — the chmod — and the surrounding 40-line comment explains at length why the pin was dropped, directly contradicting the log line 2 lines below it.
+
+**Final code would be.** Drop `$ENVD/95-infinigpu-cogl-driver.conf` from the chmod list, delete or rewrite the line-300 log message to say the Cogl backend is now auto-selected (gl3), and — since the script is documented as "Idempotent; safe to re-run" and is run on upgrade — `rm -f "$ENVD/95-infinigpu-cogl-driver.conf"` so a machine provisioned by an earlier version does not keep silently pinning mutter to gles2 forever, which is precisely the regression the comment says will present as a rendering result and not a crash.
+
+
+## Wire ABI and ring
+
+### [ ] A001 — `crates/infinigpu-abi/src/ids.rs:6` — 🟡 provisional · effort large
+
+The shipping PCI identity is `1B36:0110` — Red Hat/QEMU's vendor ID with an unallocated device ID the project picked for itself.
+
+**Why it is not final.** The comment is an explicit temporary marker: "a safe development-time placeholder. Apply for a real PCI-SIG vendor ID before GA." The device ID note (line 10) records that this already went wrong once — the original placeholder `0x0100` collides with QEMU's QXL (`1b36:0100`) "whose in-tree driver would try to bind ours" — and `0x0110` carries the identical exposure: it is squatting in a namespace QEMU allocates from, so any future QEMU device on that DID makes an in-tree guest driver bind an infinigpu, or an infinigpu KMD bind someone else's device. The `DEV_MAGIC` check in the guest probe limits the damage to a failed probe but does not prevent the wrong driver claiming the PCI function first.
+
+**Final code would be.** A PCI-SIG vendor ID (or a formally reserved device ID under 1B36 obtained from QEMU upstream) replaces the placeholder before GA, with the constants and the generated C header regenerated together; until then the constant carries a compile-time gate (a `ga` feature or a `#[deprecated]`-style build warning) so shipping a GA build on a squatted ID cannot happen by omission.
+
+### [ ] A002 — `crates/infinigpu-abi/src/ids.rs:284` — 🔴 risk · effort medium
+
+`ABI_MINOR = 28` is exported and mirrored into the `ABI_VERSION` BAR0 register, and the ABI docs mandate "gate on `negotiated_minor >= N`" in nine separate places (wire.rs:413, 1123, 1215, 1228, 1583, 1598; ids.rs 0.14/0.19/…/0.28) — but nothing on either side of the wire ever performs that gate.
+
+**Why it is not final.** `wire::Negotiate` (wire.rs:223) and `msg_type::NEGOTIATE` (wire.rs:18) have zero references outside this crate's own `size_of` assert — the device's descriptor dispatch handles only SUBMIT_CMD/CURSOR_UPDATE/resource messages (infinigpu-device/src/lib.rs:2162-2358). `regs::ctrl::CMD_RING_CAPSET` and the whole `wire::capset` module have zero references in the entire tree (host or guest). The guest KMD reads the register at guest/linux/infinigpu.c:1365 and only `dev_info()`s it, checking `DEV_MAGIC` alone. Meanwhile `ForwardedCmdListTail` grew 100→120→128→132→136 B, `DrawCmdWire` 48→60→64 B and `TextureDescWire` 20→28→32→36 B — eight incompatible layout changes — while `ABI_MAJOR` stayed `0`, so a peer has no structural field to gate on either. The deployment shape guarantees drift: the ICD ships as a prebuilt `.so` inside `source.tar.gz` and installed VMs keep whatever they installed (deploy/build-into.sh:85-92), so a guest one minor behind will carve `draw_count * 64` out of a 60-byte-stride array and misparse every trailing section including the SPIR-V.
+
+**Final code would be.** `ids.rs` gains `pub const ABI_MIN_COMPAT_MINOR: u16` plus `pub const fn is_compatible(peer_version: u32) -> bool`, and both ends enforce it: the guest `igpu_probe` refuses to bind (`-ENODEV` with a log naming both versions) when `ioread32(REG_ABI_VERSION)` falls outside the window, and the device rejects SUBMIT_CMD on a ring whose negotiated version was never programmed. Either implement the `NEGOTIATE`/`CMD_RING_CAPSET` path the ABI already declares, or delete `Negotiate`/`capset`/`GET_CAPSETS` and make the register comparison the single documented mechanism — the current state advertises a negotiation that does not exist.
+
+### [ ] A003 — `crates/infinigpu-abi/src/wire.rs:788` — 🔴 risk · effort medium
+
+`vk_topology` documents "Phase 1 only needs the triangle list; unknown values map to it", and `vk_vformat` (line 476) documents "Unknown values map host-side to the widest float" — both fail OPEN, and the host honours it verbatim (`_ => TRIANGLE_LIST` at infinigpu-replay/src/lib.rs:646, `_ => R32G32B32A32_SFLOAT` at :689, `_ => LESS_OR_EQUAL` for `depth_compare` at :699).
+
+**Why it is not final.** Every field added since ABI 0.16 fails CLOSED and the ABI says so explicitly: `polygon_mode::MAX` (wire.rs:1151) — "A host MUST reject anything above this rather than clamp: … rasterizing filled 'just in case' is the silent-wrongness outcome the field exists to prevent"; `tex_swizzle::is_valid`; `tex_format::bytes_per_pixel` returning 0. These two survivors contradict that rule, and this exact fallback has already shipped two real bugs that the file itself records: wire.rs:794 ("a 4-vertex fan replayed as a single triangle and a full-screen background quad rendered as exactly HALF the screen") and wire.rs:494-499 (the widest-float fallback "does not degrade gracefully … a 4-byte attribute described as 16 bytes makes a bound buffer look a whole element short, which the guest's fail-closed stream check then refuses — losing the device and blanking the process"), which directly refutes the "(fail-safe: …)" claim still standing at line 476. A newer guest sending a topology or attribute format this host has not learned gets silently wrong pixels instead of a rejected submit.
+
+**Final code would be.** `vk_topology` and `vk_vformat` each gain a `MAX` constant and a `pub const fn is_valid(tag: u32) -> bool`, mirroring `polygon_mode::MAX` / `tex_swizzle::is_valid`; the doc comments are rewritten to say a host MUST reject an unknown tag; the host's `map_topology`/`map_vformat`/`map_compare` return `Option<vk::…>` and the decode fails the submit closed (fence still retired) rather than substituting a default. Same treatment for `depth_compare`, `index_type` and `cull_mode`.
+
+### [x] A004 — `crates/infinigpu-abi/src/wire.rs:1462` — 🔴 risk · effort small
+
+`packed_row_pitch` computes `width * bytes_per_pixel(tag)` (and `width.div_ceil(4) * block_bytes(tag)`) in `u32` on a fully guest-controlled `TextureDescWire::width`, and `row_pitch_is_valid` (line 1488) validates the guest's declared pitch against that result.
+
+**Why it is not final.** The sibling helper `image_bytes` was deliberately widened for exactly this — "Returns a `u64` because a 16 B/px RGBA32 target at 16384x16384 overflows `u32`" (line 1447) — but the pitch pair was left at `u32`. `td.width` reaches both unclamped from the wire (infinigpu-device/src/lib.rs:1209 and :1225; the only prior check is `w == 0 || h == 0`). The workspace release profile sets no `overflow-checks`, so at 16 B/px a width ≥ 2^28 wraps to a small value: `row_pitch >= packed_row_pitch(...)` then passes trivially, i.e. the validator documented as the reason a pitch is safe to hand to `VkBufferImageCopy::bufferRowLength` can approve a pitch smaller than one row. In a debug or `cargo test` build the same expression is a guest-reachable arithmetic-overflow panic in a process serving untrusted VMs.
+
+**Final code would be.** `packed_row_pitch` returns `u64` (matching `image_bytes`) or `Option<u32>` via `checked_mul`, `row_pitch_is_valid` compares in `u64`, and the callers in infinigpu-device propagate the `None`/zero as the existing fail-closed reject — no `u32` arithmetic anywhere on a guest-supplied extent.
+
+**Closed — 0a4cc67 — packed_row_pitch/row_pitch_is_valid compute and compare in u64**
+
+### [ ] A052 — `crates/infinigpu-ring/src/lib.rs:71` — 🔴 risk · effort medium
+
+`unsafe impl<T: Send> Sync for Slot<T>` is justified by "SPSC discipline … serialises all access to a given slot through the tail/head Release/Acquire edges; no two threads ever alias one slot", and `pop` reads the slot with a plain non-atomic `p.read()` (line 253) — but in production the producer is the untrusted guest and the slots live in guest RAM.
+
+**Why it is not final.** The soundness argument assumes a cooperative producer. A hostile guest can publish `tail`, then keep rewriting the same descriptor slot while the host reads it — nothing in the shared mapping prevents it. That is a data race (UB), not merely a stale value, and the device's own drainer already knows the guest does this: infinigpu-device/src/drain.rs:54-55 reads "the descriptor slot is guest-writable (TOCTOU) and we never trust its order". The loom model checks a well-behaved SPSC pair, so it cannot catch this; the guarantee the comment states is simply not one this deployment can hold.
+
+**Final code would be.** The shared-memory consumer path reads the descriptor with `ptr::read_volatile` (or per-word relaxed atomic loads over a `repr(C)` view), so a concurrent guest write yields an arbitrary-but-defined value that the existing downstream validation already rejects; the SAFETY comment is rewritten to state that the consumer tolerates concurrent producer writes rather than asserting they cannot occur, and it distinguishes the trusted in-process producer (`push`) from the untrusted shared-memory one.
+
+### [x] A053 — `crates/infinigpu-ring/src/lib.rs:230` — 🔴 risk · effort small
+
+`push` derives the completion seqno from the 32-bit ring index — `let seqno = tail.wrapping_add(1) as u64` — while `RingIndices::seqno_submit`/`seqno_retired` are `u64` and the crate header calls it a "monotonic retired seqno".
+
+**Why it is not final.** The value wraps back to 1 after 2^32 submits, and `is_fence_signaled` (line 282) resolves fences with `self.retired() >= seqno`, so every fence outstanding across the wrap never signals again — a hung guest, not a dropped frame. At the segment-batching rates this ABI is built for (wire.rs:388 measures 8.7 segments per render pass) 2^32 is reachable by a long-lived VDI session. The same predicate is self-contradicting: its doc says "wrap-safe over the 64-bit space" but the `&& self.retired() >= seqno` clause defeats the `wrapping_sub(seqno) < 1<<63` test it is ANDed with, and it loads the atomic twice so the two halves can observe different values.
+
+**Final code would be.** The producer keeps its own `u64` monotonic counter (or widens `tail` bookkeeping) so `seqno_submit` uses the full 64-bit space the wire struct already reserves; `is_fence_signaled` loads `retired()` exactly once into a local and returns `retired.wrapping_sub(seqno) < (1u64 << 63)` alone — the genuinely wrap-safe form its doc claims.
+
+**Closed — 0a4cc67 — push derives the seqno from seqno_submit, not the 32-bit ring index**
+
+
+## Host device server (vfio-user PCI model)
+
+### [x] A005 — `crates/infinigpu-device/src/dma.rs:53` — 🔴 risk · effort small
+
+`DmaTable::map` inserts the new `Mapping` into the BTreeMap keyed by `iova` without unmapping whatever occupied that key, and `Mapping` has no `Drop` — only `unmap()`/`clear()` ever call `munmap` — so a re-MAP at a live iova leaks the previous mmap for the process lifetime, and an overlapping map at a different base is accepted silently.
+
+**Why it is not final.** The type's own doc asserts an invariant nothing enforces: 'A set of non-overlapping guest-physical → host-virtual mappings', and the `_fd` comment notes 'The mmap keeps the pages alive independently' — which is exactly why the replaced `Mapping` being dropped does not release it.
+
+**Final code would be.** `map()` first unmaps any existing entry at `iova`, then rejects (or unmaps) any entry whose interval overlaps `[iova, iova+size)`, returning an `io::Error` so the condition is reported rather than absorbed. Failure today: QEMU re-registers guest RAM without a preceding `DMA_UNMAP` (guest reboot / memory re-registration) — GBs of host VA are leaked, and if the new base differs, `resolve()`'s `range(..=addr).next_back()` can pick the stale interval, pass its bounds check, and let every subsequent present read and every writeback write the dead pages: wrong or torn frames with no error anywhere in the stack.
+
+**Closed — 15e405d — DmaTable::map unmaps first, refuses overlapping intervals**
+
+### [ ] A006 — `crates/infinigpu-device/src/lib.rs:1133` — 🔴 risk · effort medium
+
+`DrawCmd::count`, `first`, `vertex_offset` and `first_instance` are decoded straight from the wire and passed unvalidated to `cmd_draw`/`cmd_draw_indexed` (replay/src/lib.rs:10362-10372); nothing checks them against the forwarded vertex/instance/index stream lengths.
+
+**Why it is not final.** The decoder comment at 1131-1134 states that an out-of-range `first_instance` "is caught by the vertex-input bound check below (`inst_count`), not by guessing here" — there is no `inst_count` anywhere in either crate (`rg -n 'inst_count'` matches only this comment). The actual protection is that `HostGpu::open` enables the full `get_physical_device_features` set (replay/src/lib.rs:3429/3461), which happens to include `robustBufferAccess`; that is an implicit, undocumented dependency, and nothing states it or asserts it.
+
+**Final code would be.** Either validate at the trust boundary in `decode_forwarded_cmdlist` — reject when `first + count` exceeds `vdata_len/stride` (or `idata_len/idx_stride` for an indexed draw) or `first_instance + instance_count` exceeds `inst_data_len/inst_stride`, the check the comment already promises — or, at minimum, assert `core_features.robust_buffer_access == vk::TRUE` at device-create time and fail `open()` loudly if the physical device does not report it, so the safety argument is enforced rather than assumed.
+
+### [ ] A007 — `crates/infinigpu-device/src/lib.rs:1402` — 🟡 provisional · effort small
+
+BAR0 offsets 0x0F00/0x0F04/0x0F08 give the guest an arbitrary 32-bit peek/poke into its own RAM through the device: program `dbg::DMA_ADDR_LO/HI`, then a read of `dbg::DMA_DATA` does `self.dma.read_u32(self.dbg_dma_addr)` (lib.rs:2014) and a write does `self.dma.write_u32` (lib.rs:2082).
+
+**Why it is not final.** The module's own doc says it: 'Test/debug scaffolding registers in a reserved BAR0 sub-range. These let the loopback test drive DMA through the seam; they are **not** part of the guest ABI and will be removed once the real ring decoder lands.' The real ring decoder landed (`drain.rs` + `drain_ctx`), and the only consumer in the tree is `tests/loopback.rs:167-184` — this is test-only code sitting in the guest-reachable production register file.
+
+**Final code would be.** `pub mod dbg`, the `dbg_dma_addr` field and the three arms in `bar0_read_u32`/`bar0_write_u32` are gone, and loopback.rs proves zero-copy DMA through the real descriptor ring the way `tests/pr4_vfio_user.rs` already does. If bring-up still needs the poke registers, they live behind a `#[cfg(feature = "dbg-regs")]` that is off in the shipped binary.
+
+### [ ] A008 — `crates/infinigpu-device/src/lib.rs:2036` — 🟡 provisional · effort large
+
+The trapped doorbell write runs the entire ring drain inline on the single vfio-user callback thread — payload DMA read, decode, broker run-lock wait, vkQueueSubmit, fence wait and writeback — so the guest vCPU and QEMU's BQL are parked for the whole GPU round trip (measured elsewhere in this file at multiple ms/frame).
+
+**Why it is not final.** `src/mailbox.rs` is 206 lines of fully unit-tested infrastructure written for exactly this and has ZERO callers anywhere in the repo (only `pub mod mailbox;` at lib.rs:20). Its module doc states the rule this path breaks: 'GPU convert/composite work must **never** run on the single vfio-user callback thread: parking that thread across a GPU submit + broker throttle freezes the guest vCPU and QEMU's BQL … The fix is to hand each present off to a per-VM worker thread and let the callback thread return immediately.' And `serve()` admits it at lib.rs:4271-4272: 'The proper fix — running the whole GPU drain on a worker thread so the callback never blocks — is a follow-up.'
+
+**Final code would be.** `drain_ctx` pops the bounded batch on the callback thread (that part is cheap and already borrow-split for it) and `mailbox::Sender::post`s the owned batch to a per-VM worker thread that owns the SharedGpu handle, the VmTicket and the present; the callback returns immediately, and the worker publishes the retired seqno on the shared index page + the register mirror when the submit completes. The alternative final state is deleting mailbox.rs and withdrawing its module doc — but shipping both the rule and its violation is not a final state.
+
+### [ ] A009 — `crates/infinigpu-device/src/lib.rs:2344` — 🔵 polish · effort small
+
+`execute_descriptor` heap-allocates and zero-fills a fresh `vec![0u8; len]` for every drained descriptor — up to the 64 MiB `MAX_PAYLOAD` cap — and the very next line overwrites all of it with `self.dma.read`.
+
+**Why it is not final.** This is the exact pattern the crate diagnosed and fixed twice already, but never applied here: `preload_buf` (lib.rs:239-248 — 'This used to be a fresh `vec![0u8; w*h*4]` per LOAD segment: at 1080p that is an 8.3 MB `mmap`, ~2000 minor page faults … Measured at **3.5 ms per preload**') and `present_read_buf` (lib.rs:249-253). The descriptor payload is the hottest of the three — it carries every forwarded submit's SPIR-V + vertex/index + inline texture bytes, once per submit, on the same parked callback thread.
+
+**Final code would be.** A persistent `desc_payload_buf: Vec<u8>` field, `std::mem::take`n for the duration of the descriptor (the same dance `preload_buf` uses to keep `&mut self` available for `execute_resource`/`dispatch_submit`), grown only past its high-water mark, sliced as `&buf[..len]` so a larger predecessor's tail is never visible, and moved back before any return.
+
+### [ ] A010 — `crates/infinigpu-device/src/lib.rs:2344` — 🔵 polish · effort small
+
+`execute_descriptor` does `let mut payload = vec![0u8; len];` for every drained descriptor — a fresh zeroed allocation (up to the 64 MiB cap, in practice hundreds of KiB to megabytes of SPIR-V + vertex + texture bytes per 3D submit) that is freed at the end of the call.
+
+**Why it is not final.** This runs inline on the single vfio-user callback thread with the guest vCPU parked, on the 3D hot path. This file already identified and fixed exactly this pattern one function away: `present_read_buf` (line 3623) and `preload_buf` (line 2874/2891) are persistent high-water buffers precisely because "a `vec![0u8; fb_bytes]` here was an 8.3 MB calloc-and-free per present ... the kernel zeroes pages the very next line overwrites in full, and the map/fault/unmap churn lands in the tail" — and it notes the cost was being misattributed to the DMA hop. The submit path pays the same cost, unmeasured.
+
+**Final code would be.** Add a persistent `submit_payload_buf: Vec<u8>` to `InfinigpuBackend`, grow-only (`if buf.len() < len { buf.resize(len, 0) }`), DMA-read into `&mut buf[..len]`, and pass `&buf[..len]` onward — the same shape as `present_read_buf`. Take the buffer out with `std::mem::take` around the `&mut self` dispatch and put it back, exactly as `preload_buf` already does.
+
+### [ ] A011 — `crates/infinigpu-device/src/lib.rs:2434` — 🟡 provisional · effort small
+
+`present_resource_flush` (2434) and `map_resource_pixels` (2555) each re-derive the one-contiguous-segment rule inline with a `_ =>` arm: a multi-segment resource silently skips the present, and a multi-segment texture silently degrades to a 1×1 opaque-white placeholder.
+
+**Why it is not final.** Both arms are labelled as unfinished — 'segment scatter-gather is a later rung' (2433) and 'multi-segment scatter is a later rung' (2554) — and they are now redundant: `resource.rs` enforces the contract once at `attach_backing` (`ResourceError::BackingNotContiguous`) and documents `backing_range()` as 'The one accessor for a blob's backing address … callers do not re-check it'. These two sites are precisely the callers still re-checking it, and their skip paths turn a rejected attach into an unexplained dropped frame.
+
+**Final code would be.** Both sites read `let seg = self.resources.backing_range(res_id)?;` (with `map_resource_pixels` keeping its `seg.len >= len` coverage check), the local `match r.backing.as_slice()` blocks and the two 'later rung' comments are deleted, and the only place a multi-segment payload is refused — with a named error — is `attach_backing`.
+
+### [ ] A012 — `crates/infinigpu-device/src/lib.rs:2434` — 🟡 provisional · effort medium
+
+`present_resource_flush` resolves the scanout blob's address with `match r.backing.as_slice() { [seg] => seg.addr, _ => { warn; return } }` — a non-single-segment blob makes the whole present return without presenting.
+
+**Why it is not final.** "Phase-1 shortcut: a single contiguous backing segment (dma_alloc_coherent). Multi-segment scatter-gather is a later rung." The consequence is worse than the texture case at line 2555: the frame is dropped entirely, so a guest whose framebuffer blob is scatter-backed shows a frozen display while its fences keep retiring in `drain_ctx` and everything reports healthy — the failure surfaces only as one `log::warn!` per frame.
+
+**Final code would be.** The present path walks the segment list (the damage rect already restricts which segments are touched) and patches each segment's contribution into the persistent `ScanoutBuffer`; a genuinely unresolvable backing raises a device-level error rather than silently skipping a present.
+
+### [ ] A013 — `crates/infinigpu-device/src/lib.rs:2555` — 🟡 provisional · effort medium
+
+`map_resource_pixels` resolves a by-res_id texture only when its guest backing is a single contiguous segment: `match r.backing.as_slice() { [seg] if seg.len >= len => seg.addr, _ => return None }`.
+
+**Why it is not final.** The comment states the shortcut outright: "Single contiguous backing only (CMA GEM), covering the whole texture — same shortcut as present_resource_flush; multi-segment scatter is a later rung." Multi-segment backings are a first-class wire case, not hypothetical: `RESOURCE_ATTACH_BACKING` accepts up to the `MAX_MEM_ENTRIES` cap and `ResourceTable::attach_backing` stores a `Vec<BackingSegment>` (crates/infinigpu-device/src/resource.rs:33, 98) with a dedicated multi-segment test at resource.rs:223-233. A scatter-backed texture takes the `!ok` branch at line 2522 and becomes a 1x1 opaque-white image — the exact silent failure mode that made every accelerated client window composite as a white rectangle before ABI 0.27, with nothing logged at any level.
+
+**Final code would be.** Multi-segment backings resolve too: either gather-copy the segments into the staging buffer the upload path already owns, or issue one `VkBufferImageCopy` region per segment; the 1x1 placeholder is reserved for genuinely unmappable resources, and taking it logs (rate-limited) with the res_id and segment count.
+
+### [ ] A014 — `crates/infinigpu-device/src/lib.rs:3206` — 🟡 provisional · effort small
+
+In `submit_vulkan`'s non-cmdlist arm, the op dispatch is `match op { vk_op::TRIANGLE => render_triangle, _ => render_clear }` — every unrecognised op word silently renders a solid clear and DMA-writes it over the guest's scanout, then retires the fence as a success.
+
+**Why it is not final.** The comment labels it "vk_op::CLEAR + forward-compat default", but forward-compat here means overwriting the guest's framebuffer with a colour it never asked for and reporting completion. Every other unknown wire value in this same decode spine is refused with a stated reason and a log line — unknown render-target format (lib.rs:2658), unknown swizzle code (1217), unknown polygon mode (1326), unknown row pitch (1225), unsupported encoding (2228), unsupported batch segment op (2827) — each with a comment saying a value neither side names is a disagreement about the encoding, not a value to round off.
+
+**Final code would be.** `match op { vk_op::TRIANGLE => ..., vk_op::CLEAR => ..., other => { log::warn!("vulkan submit ctx={ctx}: unknown op {other} — dropped"); self.ring_retired[ctx] = sc.seqno; return; } }` — drop the submit, retire the fence so the ring cannot wedge, and leave the guest's scanout untouched.
+
+### [ ] A015 — `crates/infinigpu-device/src/lib.rs:3250` — 🔵 polish · effort small
+
+The profiler's `zerocopy` counter is bumped from the OUTER `use_zerocopy` (2785), which is only an eligibility flag: the inner shadow at 3007 (`&& fwd.geometry.is_none() && cfmt_is_rgba8`), a `None` from `host_ptr`, and a failed zero-copy render that latches the feature off (3046-3051) all leave the counter incremented for a submit that actually took the one-copy present.
+
+**Why it is not final.** The code contradicts the invariant its own comment claims at 2782-2784: 'Excluded here rather than only inside the branch so the counter at the bottom cannot over-report it.' The neighbouring `seed_zc`/`wb_zc` counters are set from the fact (`guest_pages.is_some()`, `guest_dst.is_some()`), which is the correct pattern already present in the same function.
+
+**Final code would be.** A `did_zerocopy` bool set where `zc_result = Some(..)` is assigned, and `c.zerocopy += 1` driven from it — so the counter reports what happened, like `seed_zc`/`wb_zc`, rather than what was permitted.
+
+### [ ] A016 — `crates/infinigpu-device/src/lib.rs:3295` — 🔴 risk · effort small
+
+`present_scanout` (the full-frame `DISPLAY_SCANOUT` path) consumes a guest-drawn framebuffer without calling `invalidate_elision()`, so neither the forwarded-frame elision cache nor the host's PASS-RESIDENCY claim on that scanout address is dropped.
+
+**Why it is not final.** Every other path that observes the guest touching a scanout invalidates — `present_scanout_damaged` (3466), `present_resource_flush` (2447), `render_clear_present` (4007), `dma_map` (4114), `dma_unmap` (4140). The full-frame twin of 3466 is the only one that does not, and the justification written at 3466 ('a damaged 2D present can overwrite a cached forwarded buffer') applies verbatim to a full-frame present.
+
+**Final code would be.** `present_scanout` opens with the same two lines as `present_scanout_damaged`: take the residency snapshot, then `self.invalidate_elision();` (which also drops `forget_resident_targets`), before any read or stream. Concrete failure today: a forwarded frame is rendered into scanout A (host records `last_forwarded_hash[A]` and keeps A resident); the guest then CPU-draws into A and issues `DISPLAY_SCANOUT`; both stale claims survive, so with `INFINIGPU_ELIDE_UNCHANGED=1` the next identical forwarded payload for A is elided against pixels that are no longer there, and the next `FORWARDED_CMDLIST_LOAD` segment for A loads the stale host-resident surface instead of the guest's — silently discarding the guest's 2D content with no log line.
+
+### [ ] A017 — `crates/infinigpu-device/src/lib.rs:3322` — 🔵 polish · effort small
+
+The full-frame present allocates and zero-fills the whole framebuffer read buffer per frame (`vec![0u8; total]`, up to the 64 MiB cap) plus a `w*h*4` BGRA buffer (3352) and a `w*h*3` RGB buffer (3351), all on the guest-blocking callback thread, and then discards the BGRA at the end of the call.
+
+**Why it is not final.** `self.present_read_buf` and `self.last_scanout` exist for exactly this cost and are used by the damage path (3620-3624, 3633-3641) with the reasoning spelled out at 3612-3621 ('a `vec![0u8; fb_bytes]` here was an 8.3 MB calloc-and-free per present on the vfio-user callback thread with the guest vCPU parked'). `present_scanout` was never converted, and it additionally throws the persistent surface away at 3336 (`self.last_scanout = None`), so it can neither reuse one nor leave one behind.
+
+**Final code would be.** `present_scanout` reads into `self.present_read_buf` (grown to high-water, as at 3620-3624) and swizzles into the persistent `ScanoutBuffer` through the same take-and-reuse path the full-damage branch uses, keeping `last_scanout` valid for the next present instead of nulling it and re-allocating three Vecs every frame.
+
+### [ ] A018 — `crates/infinigpu-device/src/lib.rs:3665` — 🔵 polish · effort small
+
+The incremental damage branch of `present_scanout_damaged` allocates `let mut rows = vec![0u8; dw*dh*4];` per present, plus `let mut scratch = vec![0u8; dw*4]` at 3679 (and the full-rebuild branch allocates its own `scratch` at 3645).
+
+**Why it is not final.** Same guest-blocking vfio-user callback thread, same per-frame calloc-and-free the sibling branch was explicitly rewritten to eliminate (line 3613-3622: "Persistent, exactly as `preload_buf` — and for the same reason ... an 8.3 MB calloc-and-free per present on the vfio-user callback thread with the guest vCPU parked"). The fix was applied to `present_read_buf` on the full path and to the row scratch nowhere; on a drag/scroll the damage rect is routinely several MB, and the allocation sits inside the `t_read` window so it is again reported as DMA time rather than allocation.
+
+**Final code would be.** Reuse the existing `present_read_buf` (grow-only) for the damaged-rows staging instead of a fresh `rows` Vec, and hold the one-row `scratch` as a persistent grow-only field on the backend rather than allocating it per present on both branches.
+
+### [ ] A019 — `crates/infinigpu-device/src/lib.rs:3919` — 🟡 provisional · effort medium
+
+A `CURSOR_UPDATE` carrying its sprite by resource id (`cursor_flags::SHAPE_BY_RESID`) is dropped on the floor — no DEFINE and no MOVE reaches the viewer, so the client-side cursor plane freezes on whatever shape it last had.
+
+**Why it is not final.** The comment states the dependency and that it is unmet — 'res_id shapes need PR4's ResourceTable; not resolvable yet — drop' — but PR4's ResourceTable is a field of this very struct (`self.resources`), and `map_resource_pixels` (2551) already performs exactly the res_id → bounds-checked host address resolve that this needs for by-resid textures.
+
+**Final code would be.** The by-resid branch resolves the sprite through the same accessor (`backing_range` + `DmaTable::host_ptr`, sized `pitch * height` and already bounded by `cursor_shape_ok`'s 256×256 / `CURSOR_MAX_BYTES` caps), de-pitches into the existing tightly-packed BGRA body and calls `send_plane` on the same DEFINE path as an inline shape; a genuinely unresolvable res_id logs and drops, exactly as the unmapped `shape_ref` case at 3947 already does.
+
+### [ ] A020 — `crates/infinigpu-device/src/profile.rs:129` — 🔵 polish · effort small
+
+`Counters::texture_bytes` is never incremented anywhere in the crate, yet `flush()` prints it as `tex={:.1}MiB` (profile.rs:383) in the same line as real measurements.
+
+**Why it is not final.** There are exactly two references to the field in the whole workspace: its declaration (129) and its format argument (383). Every report therefore carries `tex=0.0MiB`, which reads as a measured zero rather than an absent measurement — the failure mode this file elsewhere explicitly guards against ('a probe that returns a structural zero … looks like an answer', lib.rs:3477-3479).
+
+**Final code would be.** Either the counter is fed where the byte counts are already known — the inline-pixel branch of `decode_forwarded_cmdlist` and `resolve_resid_textures`, which returns its total — or the field and its column are deleted, so no line in the perf report is a permanent zero pretending to be data.
+
+### [x] A021 — `crates/infinigpu-device/src/resource.rs:158` — 🔴 risk · effort small
+
+`set_scanout` validates that `stride >= width*4` and that the dimensions are in range, but never checks that the bound resource's declared `size` (and therefore its attached backing) actually covers `stride * height`.
+
+**Why it is not final.** `present_resource_flush` (device/src/lib.rs:2456-2467) builds a `ScanoutPresentDamaged` from the binding's `width/height/stride` aimed at `backing_addr`, and `present_scanout_damaged` then DMA-reads `pitch * height` bytes from it. `attach_backing` only guarantees `seg.len >= res.size`. A guest that creates a 4 KiB blob, attaches 4 KiB of backing, and binds it as a 1920x1080 scanout makes the host read ~8 MB starting at that blob — `DmaTable::read` succeeds because the whole range is inside the guest-RAM mapping — and streams those bytes to the infiniPixel viewer. Unrelated guest memory is disclosed to the display stream, which is watched by operators, not only by the VM's owner.
+
+**Final code would be.** In `set_scanout`, after the dims/stride checks: `let need = (stride as u64).checked_mul(height as u64).ok_or(ResourceError::BadDims)?;` and reject with `ResourceError::BackingTooSmall` when the resource's `size` is smaller. Re-check on `attach_backing` too, since the binding may precede the backing. This is the same fail-closed "the declared geometry must fit what the guest actually provided" rule `attach_backing` already enforces for the blob itself.
+
+**Closed — 15e405d — set_scanout rejects a scanout claiming more than its blob holds**
+
+
+## Host replay (Vulkan execution on the real GPU)
+
+### [ ] A030 — `crates/infinigpu-replay/src/lib.rs:308` — 🔵 polish · effort small
+
+`Geometry::uniforms` is `Vec<UniformBlock<'a>>` while every other payload field on the same struct is a borrowed slice (`vertex_data`, `attrs`, `draws`, `push_constants`, `textures`, …). The device consequently builds that Vec per segment per submit (`infinigpu-device/src/lib.rs:753-757`, a `.iter().map().collect()`).
+
+**Why it is not final.** The owned `Vec` buys nothing — the elements are themselves `Copy` borrows into memory the caller already owns for the whole submit — and it forces one heap allocation on the hot path per segment, ~8 per frame at ~60 fps, in the same function that goes to lengths to borrow everything else. The `textures` field shows the intended pattern: the device materialises `textures_view()` into a `Vec` the caller keeps alive and hands `Geometry` a `&[Texture]`.
+
+**Final code would be.** `pub uniforms: &'a [UniformBlock<'a>]`, with `OwnedForwardedDraw` growing a `uniforms_view()` that mirrors `textures_view()` — the Vec lives beside the textures Vec in the caller's frame and `as_draw` borrows it, so a submit allocates nothing here.
+
+### [ ] A031 — `crates/infinigpu-replay/src/lib.rs:1755` — 🔵 polish · effort medium
+
+`desc_sig_of` runs `spirv_reflect::reflect` over BOTH forwarded SPIR-V blobs on every call, and it is called once per segment per submit (line 7428 for a batch, 6954 for a single segment). Each `reflect` walks the whole module and builds six fresh `HashMap`s plus two `Vec`s; the guest ICD re-sends the full SPIR-V every frame, so nothing is reused.
+
+**Why it is not final.** The result is a pure function of the two blobs and is already keyed elsewhere by content: `pipeline_for` computes `hash_spirv(vs)`/`hash_spirv(fs)` ten lines later (4459-4460) and uses them to memoize the far more expensive pipeline. A live batch of ~8 segments therefore walks the SPIR-V words 32 times per frame (2 reflects + 2 hashes per segment) and allocates ~48 HashMaps, to produce a `DescriptorSig` that is byte-identical to the previous frame's in steady state — the same redundancy `GpuObjCache`, `GeomCache`, `TexCache` and `HashMemo` were each built to remove, on the one input that was left out.
+
+**Final code would be.** Hoist `hash_spirv` for both stages to the top of the submit path, and add a `Mutex<HashMap<(u64, u64), Option<DescriptorSig>>>` memo on `HostGpu` keyed by that pair — bounded and evict-all at a cap, and cleared by the same `GpuObjCache::clear` that already drops the shader modules those hashes name. `pipeline_for` then takes the pre-computed hashes instead of recomputing them, so the words are walked at most twice per NEW shader pair and zero times in steady state.
+
+### [ ] A032 — `crates/infinigpu-replay/src/lib.rs:1761` — 🔴 risk · effort small
+
+When merging the two stages' reflected resources, a `(set, binding)` declared by both stages is folded with `res[i].stages |= f.stages` — the vertex declaration's type and count are kept and the fragment stage is added to its visibility mask, with no comparison of `ty` or `count`.
+
+**Why it is not final.** The comment immediately above (lines 1758-1760) claims this handles "a type/count disagreement at the same slot" by "keep[ing] the vertex stage's declaration" — but nothing in the code ever looks at `f.ty` or `f.count`. A guest that forwards a vertex shader declaring `set 0, binding 0` as a UNIFORM_BUFFER and a fragment shader declaring the same slot as a COMBINED_IMAGE_SAMPLER produces one layout binding of type UNIFORM_BUFFER with `VERTEX|FRAGMENT` visibility, which is exactly the "two conflicting bindings" the comment says it is avoiding — just expressed as a single wrong one. That layout is then handed to `vkCreateGraphicsPipelines` with a fragment module that samples it; with no validation layers on the shared device this is undefined behaviour in the vendor driver, not a returned error.
+
+**Final code would be.** On a hit, compare `(ty, count)` first. Equal ⇒ OR the stage flags (the real shared-descriptor case). Unequal ⇒ the two modules were compiled against different layouts: reject the whole signature (return `None` from `desc_sig_of`, dropping the submit fail-closed) rather than emit a binding that no shader actually declares. This is the same rule the wire decoders already apply to swizzle, row pitch and polygon mode.
+
+### [ ] A033 — `crates/infinigpu-replay/src/lib.rs:2648` — 🟡 provisional · effort small
+
+`ResidentGeometry::bytes`, and `ResidentTexture::{width, height, bytes}` (lines 2661-2668), are all `#[allow(dead_code)]` — written on insert and never read; the cache's VRAM bound is enforced entirely by the running `GeomCache::bytes`/`TexCache::bytes` totals.
+
+**Why it is not final.** The doc states the reason outright: "this per-entry copy documents intent / a future per-entry LRU". They are fields kept for a design that has not been built — and they are not free of consequence: a per-entry byte figure that nothing reconciles against the running total is exactly the kind of shadow accounting that goes stale the next time an entry is refreshed in place rather than replaced (`resolve_frame_textures`' refresh path already charges `c.bytes` without touching `ResidentTexture::bytes`, so the two have already diverged).
+
+**Final code would be.** Drop the four fields and the `#[allow(dead_code)]` attributes; the caches keep their running totals, which is what actually bounds them. When a per-entry LRU is written it reintroduces the field it needs, correct at that point, instead of inheriting one that has been silently drifting.
+
+### [ ] A034 — `crates/infinigpu-replay/src/lib.rs:2903` — 🟡 provisional · effort small
+
+`UploadCtx::fence` is created in `ensure_upload_ctx` (line 8715) and destroyed in `UploadCtx::destroy` (line 2914), but it is never reset, never passed to `vkQueueSubmit`, and never waited on anywhere in the crate — texture uploads ride the frame's command buffer and the frame's fence (`take_upload_cmd` → the caller's single `queue_submit` at 7190/7638).
+
+**Why it is not final.** The field's doc comment — "Kept for the fallback: still used when uploads cannot ride the frame submit" — asserts a fallback path that does not exist: `record_and_submit_uploads` only records, and there is no second submit anywhere. This is a leftover of the pre-shared-submit design kept in case, and its comment actively misleads the next reader about the upload path's synchronisation.
+
+**Final code would be.** Delete the `fence` field, its `create_fence` in `ensure_upload_ctx` (and that call's error arm, which then collapses into the command-buffer arm), and its `destroy_fence`. If a separate upload submit is ever reintroduced it brings its own fence with it, at which point the comment describes real code.
+
+### [ ] A035 — `crates/infinigpu-replay/src/lib.rs:3654` — 🟡 provisional · effort medium
+
+`exportable_scanout_handles`, `exportable_buffer_handles`, `export_scanout_fd`, `export_frame_semaphore` (+ `destroy_exported_semaphore` and the `ExportedSurface` type) are ~180 lines of public API with zero callers anywhere in the workspace outside this file's tests — no encoder consumes an exported surface today.
+
+**Why it is not final.** This is capability groundwork for an encoder that does not exist yet, kept in the shipping library in case: `exportable_buffer_handles`' own doc says it exists because "Nothing in this crate probed the buffer case, so any plan that reached for one was reaching for an untested capability" — i.e. it answers a question for a design still being formed. Meanwhile `export_scanout_fd` hands out an OWNED fd with a leak-on-misuse contract and no `Drop`, and `export_frame_semaphore` hands out a `VkSemaphore` the caller must remember to destroy — live footguns with no user to justify them.
+
+**Final code would be.** Either the encoder hand-off lands and these get a real consumer (which is also what would validate the fd-ownership contract), or they move behind a feature gate / into the proof binaries. Nothing in the process that serves untrusted VMs exports a surface handle until something imports it.
+
+### [ ] A036 — `crates/infinigpu-replay/src/lib.rs:3963` — 🟡 provisional · effort large
+
+Every attachment `build_render_pass` creates sets `stencil_load_op`/`stencil_store_op` to `DONT_CARE` and `DEPTH_FORMAT` is `D32_SFLOAT`, which carries no stencil aspect — so the depth-residency machinery that the surrounding doc says exists to unblock stencil cannot in fact carry any stencil state.
+
+**Why it is not final.** The doc comment admits the gap and defers it: "Stencil itself is deliberately NOT wired here — the aspect is still DONT_CARE and `DEPTH_FORMAT` carries no stencil; adding it is now a self-contained follow-up." `PassLoad::Resident`'s own doc (line 62) meanwhile already advertises the capability as delivered — "which is what unblocks stencil (a Cogl clip writes stencil in one batch and tests it in a later one)" — so the file states both that stencil works and that it is not implemented.
+
+**Final code would be.** Either the follow-up lands — `DEPTH_FORMAT` becomes a `D32_SFLOAT_S8_UINT`/`D24_UNORM_S8_UINT` probe, the stencil ops mirror the depth ops through the same `depth_load` flag, `depth_key_of` folds the guest's stencil state, and the ABI grows the stencil fields `draw_flags` already reserves headroom for — or the residency doc at line 62 stops claiming stencil is unblocked and says only what is true (depth survives a segment boundary).
+
+### [ ] A037 — `crates/infinigpu-replay/src/lib.rs:5262` — 🟡 provisional · effort medium
+
+`render_triangle_msaa` is ~380 lines that hand-roll an MSAA colour attachment, a single-sample resolve target, a two-attachment render pass with `resolve_attachments`, its own pipeline and its own readback — duplicating what `build_render_pass(format, with_depth, load, depth_load, samples)` (4109-4137) and `build_pipeline`'s `rasterization_samples` (4305) have done since ABI 0.25. It has no caller outside this file's own tests.
+
+**Why it is not final.** Its own doc justifies the duplication with a claim that is now false: "MSAA + a resolve attachment don't fit the cached single-sample `build_render_pass`/`build_pipeline`/`pipeline_for` hot-path, and threading them through would risk that shared path for zero steady-state benefit". The shared path was subsequently threaded through for exactly this, `SizedScratch` grew `msaa_image`/`msaa_view`, and `ScratchKey` grew `samples`. What is left is a second, unvalidated implementation of the resolve rules shipping in the production library (as are `render_to_sampled_texture`, `render_clear_format` and `convert_present_export`, none of which has a non-test caller either).
+
+**Final code would be.** `render_triangle_msaa` reduced to a thin wrapper that drives the real executor — `render_forwarded_present_into` with `samples` and `PassLoad::Clear` over `ForwardedDraw::builtin_triangle()` — so the test proves the shipping MSAA path rather than a parallel one. The other proof-only entry points either move behind `#[cfg(test)]`/a `proofs` feature or get the same treatment.
+
+### [ ] A038 — `crates/infinigpu-replay/src/lib.rs:6780` — 🔴 risk · effort small
+
+`verify_scanout` computes `bytes = width*height*4`, then matches a resident scratch surface WITHOUT filtering on format, then builds `slice::from_raw_parts(ss.rb_ptr, bytes)` and reads all of it byte-by-byte at line 6834.
+
+**Why it is not final.** `build_sized_scratch` (lib.rs:10637) sizes the readback mapping as `width*height*format_bpp(format)`, and `format_bpp` returns 1 for `R8_UNORM` and 2 for `R8G8_UNORM`/`R16_*` — all reachable render-target tags (`map_tex_format`, and `submit_vulkan` accepts any tag whose bpp is non-zero). A guest that renders a forwarded submit into an R8 target at its own scanout address and geometry leaves a `w*h`-byte scratch under that key; the next audited present then reads `w*h*4` from it — a 6 MB overread at 1080p. The sibling `capture_scanout_rect` (line 6546) DOES gate on `k.3 == B8G8R8A8_UNORM|_SRGB` for exactly this reason; `verify_scanout` inherited the format-agnostic lookup from `scanout_resident` (which never dereferences) without inheriting a format check.
+
+**Final code would be.** Match the scratch format-agnostically (to keep the probe honest, as documented), but before dereferencing, derive `bytes` from `ss` itself — `bytes = width*height*format_bpp(ss.format)` — and bail with a reported reason when that is not 4, since the guest comparison buffer the caller resolved is `w*h*4`. Same shape as `capture_scanout_rect`: a refusal is a missing measurement, never an out-of-bounds read.
+
+### [ ] A039 — `crates/infinigpu-replay/src/lib.rs:8545` — 🔴 risk · effort medium
+
+`import_texture_src` rounds the texture's host pointer DOWN to `host_ptr_align` and its length UP (lines 8549/8556), then imports `[base, base+span)` as a `TRANSFER_SRC` buffer the GPU DMA-reads from — but the caller only bounds-checked the UNROUNDED `[addr, addr+len)` (the device's `textures_view` resolves `guest_pixels` through `DmaTable::host_ptr`, not through `import_range`).
+
+**Why it is not final.** The sibling importer `import_scanout` devotes 14 lines (8651-8664) to precisely this hazard and states the contract it needs: "the caller's contract is not `[addr, addr+len)` is mapped but the range ROUNDED to `import_align()` is mapped", satisfied by the device's `import_range`, which re-validates the rounded span. The texture importer has no such caller and no such check. It also omits the `host_ptr_align <= 4096` guard that `supports_zerocopy_scanout` (line 3851) documents as the thing that keeps an import from "reference[ing] a page past what the device validated". On NVIDIA (align 4096, page-granular guest mmaps) this is latent; on any driver reporting a larger `minImportedHostPointerAlignment` — the AMD/Intel direction the project commits to — it is a GPU DMA read of unmapped host memory, i.e. device loss.
+
+**Final code would be.** `import_texture_src` refuses when `self.host_ptr_align > 4096`, matching `supports_zerocopy_scanout`; and the texture-by-reference address the device hands over is resolved through `InfinigpuBackend::import_range` (which bounds-checks the rounded span) rather than bare `host_ptr`, so the range this function imports is the range that was validated. Every refusal already degrades to the staged copy, so both are pure fallbacks.
+
+### [ ] A040 — `crates/infinigpu-replay/src/lib.rs:8556` — 🔴 risk · effort medium
+
+`import_texture_src` rounds a guest texture's host address DOWN to `host_ptr_align` and its length UP to a page multiple, then hands `[base, base+span)` to `vkImportMemoryHostPointerInfoEXT` — but the only range anyone validated is the exact, unrounded `[addr, addr+len)`.
+
+**Why it is not final.** The sibling `import_scanout` (lib.rs:8649-8663) spells out this exact hazard verbatim — "**The rounding leaves the range the caller had validated.** ... a span that runs off the end of the guest's mapping has the GPU DMA into unmapped host memory — which is not a wrong pixel, it is a device loss" — and states the caller's contract is "the range ROUNDED to `import_align()` is mapped", established by `InfinigpuBackend::import_range` (device/src/lib.rs:2609). `import_texture_src` performs the identical rounding but its producer chain is `resolve_resid_textures` → `map_resource_pixels` (device/src/lib.rs:2551), which calls `dma.host_ptr(addr, len)` with the EXACT len only. The SAFETY comment at 8567 asserts the unrounded check as if it covered the rounded span.
+
+**Final code would be.** Either (a) route by-resid textures through an `import_range`-style helper on the device side so the rounded span is what `DmaTable::host_ptr` bounds-checks, and carry `(ptr, span)` through `guest_pixels` alongside the exact len; or (b) re-validate here by refusing when `base < mapping_start || base+span > mapping_end`. Refusing costs one staged copy; the alternative is documented, in this same file, as a device loss that blanks every later frame for every tenant on the shared VkDevice.
+
+### [ ] A041 — `crates/infinigpu-replay/src/lib.rs:9200` — 🟡 provisional · effort small
+
+`upload_texture_into` — the `INFINIGPU_RESOURCE_CACHE=0` per-frame texture path — sizes the expected pixel length with `image_bytes_for` (packed) and rejects any texture whose `rgba.len()` differs; its `BufferImageCopy` at line 9990 sets no `buffer_row_length`.
+
+**Why it is not final.** The primary path, `resolve_frame_textures_inner`, was updated for ABI 0.27 padded pitch: line 8235 uses `image_bytes_pitched_for(tex.format, w, h_px, tex.row_pitch)` and line 8955 sets `.buffer_row_length(row_texels)` from `buffer_row_length_for`. The legacy path was not. Since the device decoder carves inline pixels at `image_bytes_pitched` (device/src/lib.rs:1239) and the device's own comment states "Every accelerated client window is padded, so that is not an edge case — it is every window" (device/src/lib.rs:698), this branch now returns `bad texture 300x300 ... 384000 bytes` and fails the whole submit for every real window — and if the length check were merely relaxed, the pitch-less copy would shear the image.
+
+**Final code would be.** Use `image_bytes_pitched_for(tex.format, w, h, tex.row_pitch)` for `expected`, and set `.buffer_row_length(buffer_row_length_for(tex.format, tex.row_pitch))` on the region at line 9990 — i.e. the same two lines the cached path already has. If this A/B branch is not meant to be maintained to parity, delete it and the `resource_cache_enabled` fork with it rather than keep a second, silently-divergent upload path in a production binary.
+
+### [ ] A042 — `crates/infinigpu-replay/src/lib.rs:9527` — 🔴 risk · effort medium
+
+UBOs are routed to a host descriptor set by BINDING NUMBER alone — `route(&sets, UNIFORM_BUFFER, u.binding, "ubo")` picks `sig.buffer_set(ty, binding)`, the lowest set declaring that binding — because the wire record is `[binding][len][bytes]` with no set index (`struct ForwardedUbo`, guest/icd/infinigpu_forwarded.h:434).
+
+**Why it is not final.** Admitted on both sides. Guest: "the wire has no set index, so two sets that bind a uniform block at the SAME binding number still collide on the host — that needs a wire change and is out of scope here" (guest/icd/infinigpu_sync.c:1941-1944). Host: "zink puts the per-stage default uniform block in the push set (set 0, binding = stage) and user uniform blocks in set 1 at stage*PIPE_MAX_CONSTANT_BUFFERS + index — so a program can genuinely declare UNIFORM_BUFFER at BOTH (0,4) and (1,4). The wire carries only the binding number, so both arrive as 4 and `route` sends both to the lowest declaring set" (lib.rs:9460-9472). Only the undefined-descriptor half was fixed (the zero-seal); the routing itself still delivers one block's bytes to the other block's descriptor, last write wins, and the loser reads zeros. Textures got exactly this fix in ABI 0.19; the buffer side never did.
+
+**Final code would be.** `ForwardedUbo` (and the SSBO record) carry `set` + a DESC_IDENTITY-style marker exactly as `TextureDescWire` does since 0.19; `route` keys on (set, type, binding) and falls back to binding-only routing only for a pre-identity payload.
+
+### [ ] A043 — `crates/infinigpu-replay/src/lib.rs:9723` — 🔴 risk · effort small
+
+The padding list that fills every DECLARED-but-unclaimed sampler slot with a 1x1 white texture is truncated with `.take(MAX_TEXTURES)` (= 8), so if the shaders declare more than 8 sampler slots, the surplus slots are left with no descriptor write at all.
+
+**Why it is not final.** `MAX_TEXTURES` is the cap on the WIRE's forwarded texture count (enforced separately at line 9354, `if textures.len() > MAX_TEXTURES`), not on how many samplers a shader may declare. The comment at 9717 ("Capped at `MAX_TEXTURES`, the same bound the wire's own texture count carries") conflates the two. A fragment shader legally declares 16+ combined samplers (GL guarantees 16 texture image units/stage; zink's `stage*32 + index` binding space allows 32). With, say, 12 declared slots and 2 forwarded textures, 10 are unclaimed, only 8 get padded, and 2 declared descriptors the shader statically reads are never written — which is exactly the undefined-descriptor hazard the 15-line comment block at 9699-9713 exists to eliminate ("the pool is created and destroyed per frame ... the 'undefined' content is literally the PREVIOUS draw's image view"). Guest-reachable, non-deterministic wrong pixels.
+
+**Final code would be.** Drop the `.take(MAX_TEXTURES)` entirely: pad every unclaimed resolvable slot. Nothing downstream caps the padded list (`resolve_frame_textures` has no count limit, and the descriptor pool sizes at 9389-9401 are tallied from `sig.res`, so they already cover every declared slot). The placeholders are the shared `WHITE_1X1` with `ident: None`, so N of them cost one cache entry regardless of N. If a bound is still wanted for a hostile shader, key it off `slots.len()` and return an Err rather than silently under-padding.
+
+### [ ] A044 — `crates/infinigpu-replay/src/lib.rs:9933` — 🔵 polish · effort medium
+
+The write-back always copies the whole surface (`image_extent { width, height, depth: 1 }`) out of the colour image, even when the segment's damage area covered only a small rectangle.
+
+**Why it is not final.** The damage machinery to narrow it already exists and is applied one level up: `segment_render_area` (1905-1947) computes the union of the segment's scissors and clear rect, and `record_forwarded_segment` (10188-10195) uses it to restrict `renderArea` — with the rationale that the live desktop's damage rectangle is "routinely a few hundred pixels square (`present(dmg): damage 602x602`)" against a 1920x1080 target. The copy this line records is the other half of the same traffic, quantified in the crate's own comment at 7250-7251 as "a full-frame device readback + a full-frame DMA write into guest RAM, ~8.3 MB each at 1080p", and it is left at full frame. It is sound to narrow: the readback buffer is per-target and persistent, and the guest's scanout pages already hold the previous frame, so the region outside the damage rect is already correct in the destination.
+
+**Final code would be.** Thread the batch's damage rect (the union of its segments' `segment_render_area` results, which `record_forwarded_frame`/the batch driver already has) into `end_frame_cmd` and emit the copy with `buffer_row_length(width)`, `buffer_image_height(height)`, `image_offset(area.offset)`, `image_extent(area.extent)` and `buffer_offset(dst_offset + (y*width + x) * bpp)` — gated on the same `damage_area_enabled` flag and on the destination being persistent (the readback buffer or a cached guest import), falling back to the full copy otherwise.
+
+### [ ] A045 — `crates/infinigpu-replay/src/lib.rs:9942` — 🔴 risk · effort small
+
+`end_frame_cmd` records `vkCmdCopyImageToBuffer` into the host-visible readback buffer (or the imported guest scanout) and then closes the command buffer with no memory barrier making those device writes available to the host — the code relies solely on the fence wait, plus `vkInvalidateMappedMemoryRanges` when the memory is non-coherent.
+
+**Why it is not final.** There is no `VK_ACCESS_HOST_READ_BIT` / `VK_PIPELINE_STAGE_HOST_BIT` anywhere in the crate (grep for `HOST_READ` and `PipelineStageFlags::HOST` returns nothing), yet three separate paths read device-written memory on the host: this one (9934), `render_triangle_inner` (11264), and the zero-copy DMA whose comment at 10576-10578 asserts visibility from hardware properties — "snooped → cache-coherent on x86, so the guest CPU sees it after the fence" — rather than from the API. The Vulkan spec is explicit that waiting on a fence does not by itself make device writes available to the host; a barrier with dstStageMask HOST and dstAccessMask HOST_READ is required, and `vkInvalidateMappedMemoryRanges` supplies only the visibility half for non-coherent memory. Today this is invisible on x86+NVIDIA; the project's stated goal is to also run on AMD and Intel (and the export-handle probing at 10647-10652 is written precisely for that), where a missing availability operation is a silently stale or torn frame, not an error.
+
+**Final code would be.** Inside the `if write_back` block, after `cmd_copy_image_to_buffer`, record a `VkBufferMemoryBarrier` on `dst` (offset `dst_offset`, size `width*height*bpp`) with src TRANSFER_WRITE → dst HOST_READ, `cmd_pipeline_barrier(TRANSFER → HOST)`. Do the same in `render_triangle_inner` before `end_command_buffer`. The `x86 snooping` comment at 10576 then documents a performance property instead of standing in for the required synchronisation.
+
+### [ ] A046 — `crates/infinigpu-replay/src/lib.rs:10045` — 🔴 risk · effort small
+
+When `import_scanout` refuses a `PassLoad::GuestPages` seed, the fallback stages `n = len.min(ss.size as usize)` bytes from guest RAM into the readback mapping and then seeds the full `width x height` image from that buffer — so if `len` is short, the tail of the seed is whatever the readback buffer happened to hold from an earlier frame.
+
+**Why it is not final.** The comment at 10029-10031 claims the fallback is "byte-for-byte the historical path and never a dropped frame", but the dominant refusal reason is exactly the short-range case: `import_scanout` at 8637-8643 returns `None` after `log::error!("scanout import refused: {len} bytes for a {fmt:?} target that copies {need} — ... (the caller sized the guest range for the wrong format)")`, where `need == ss.size`. The fallback then swallows that logged error and produces a `LOAD_OP_LOAD` pass whose starting pixels are part this frame's guest content and part a stale frame — a silent wrong-answer path layered on top of a condition the code has already diagnosed as a caller bug. (The other direction, `len > ss.size`, is correctly clamped and harmless.)
+
+**Final code would be.** Split the two refusal reasons. If `len < ss.size`, return `Err` from `record_forwarded_segment` (the caller already latches a failed present back onto the copy path and reports it) instead of seeding partially — or, if a frame must still be produced, memcpy the covered prefix and `write_bytes(.., 0, ..)` the remainder so the result is deterministic and obviously wrong rather than intermittently stale. Reserve the silent fallback for the refusals that really are equivalent (extension absent, misaligned pointer, import cache full).
+
+### [ ] A047 — `crates/infinigpu-replay/src/lib.rs:10489` — 🔴 risk · effort small
+
+`render_forwarded_zerocopy`'s safety contract only requires `[guest_ptr, guest_ptr + width*height*4)` to be mapped, but the import it performs allocates `size.div_ceil(align) * align` bytes (line 10424, `align = minImportedHostPointerAlignment`), so `vkAllocateMemory` pins pages past the range the contract covers.
+
+**Why it is not final.** The sibling import path documents this exact hazard at length and handles it: `import_scanout` (8650-8664) rounds `base` down and `span` up and then states "the caller's contract is not `[addr, addr+len)` is mapped but the range ROUNDED to `import_align()` is mapped", pointing at `InfinigpuBackend::import_range` which rounds first and bounds-checks the rounded span. This function's doc comment (10488-10491) never got the same treatment, and the actual caller (`crates/infinigpu-device/src/lib.rs:3012`) hardcodes `(w*h*bpp + 4095) & !4095` instead of using the `import_align()` accessor it already exposes at line 438. On NVIDIA `minImportedHostPointerAlignment` is 4096 and the two agree by luck; on a driver reporting a larger value the replay side rounds past what the device bounds-checked, and the frame sizes that are not page multiples (e.g. 1366x768x4 = 4196352) already round up by 2 KiB today.
+
+**Final code would be.** State the rounded-span requirement in the `# Safety` block (mirroring `import_scanout`'s wording), and have the caller round with `shared_gpu.import_align()` rather than a literal 4096 so the two roundings are the same arithmetic by construction. Optionally assert it here: reject the import when `size.div_ceil(align)*align` exceeds a length the caller passes in as validated.
+
+### [ ] A048 — `crates/infinigpu-replay/src/lib.rs:10500` — 🟡 provisional · effort small
+
+`render_forwarded_zerocopy` hardcodes `const FORMAT: vk::Format = vk::Format::R8G8B8A8_UNORM` and computes `size = width * height * 4` (line 10509), so the whole zero-copy scanout path only exists for one of the several colour formats the rest of the crate handles.
+
+**Why it is not final.** Every neighbouring path is format-parametric: `build_sized_scratch(width, height, format, samples)` takes the format and derives bpp via `format_bpp` (10633), refusing a tag with no texel size; `import_scanout` (8618) takes `fmt` and validates `bufferOffset` against the real texel size; `render_triangle_inner` takes `format` and sizes with `format_bpp(format)` (11025); `scratch_key` is keyed on format. Only this function is pinned. The consequence is visible in the caller: `crates/infinigpu-device/src/lib.rs:3007` gates it with `use_zerocopy && ... && cfmt_is_rgba8`, so a BGRA8 scanout — the channel order the GNOME desktop actually presents in, per the `build_sized_scratch` comment at 10622-10624 about Ubuntu orange coming out blue — silently falls back to the one-copy present and pays the ~1 ms/frame CPU copy this function was written to remove. The comment at 10501-10505 justifies rejecting *geometry*, but nothing justifies the format pin.
+
+**Final code would be.** Take `format: vk::Format` as a parameter, compute `size = width as u64 * height as u64 * format_bpp(format) as u64` and reject `format_bpp == 0` the same way `build_sized_scratch` does, pass `format` to `pipeline_for`/`scratch_key`/`build_sized_scratch`, and drop the `cfmt_is_rgba8` gate in the device caller so BGRA8 and the GLES3 render-target formats get the zero-copy DMA too.
+
+### [ ] A049 — `crates/infinigpu-replay/src/lib.rs:11416` — 🔴 risk · effort small
+
+`Drop for HostGpu` calls `self.device.destroy_device(None)` after tearing down only some of its child objects: the whole `scratch_cache` (every `SizedScratch` — colour image + memory, MSAA and depth attachments, two framebuffers, the permanently-mapped readback buffer, command pool, fence), the whole `obj_cache` (pipelines, pipeline layouts, shader modules, render passes) and `self.pipeline_cache` are never destroyed.
+
+**Why it is not final.** The teardown is visibly partial rather than deliberate: it carefully destroys the descriptor-set-layout cache (11370), the texture cache (11380), the mesh cache (11389), the upload context (11393), the descriptor pools and buffer arena (11413-11414) and the guest imports (11367) — and then stops. The two destructors it skips already exist and are used elsewhere: `GpuObjCache::clear(dev)` (2018, called on cache overflow at 4483 and at 7914) and `SizedScratch::destroy(dev)` (3120, called from `make_room_for_scratch` at 6870). `save_pipeline_cache` (3862-3879) also creates and destroys a temporary `VkPipelineCache` but never destroys `self.pipeline_cache`. Destroying a VkDevice with live child objects is invalid usage; concretely it also leaks a persistent `vkMapMemory` mapping per resident surface (up to `MAX_RESIDENT_SCRATCH` = 16 full frames of host-visible memory) on every device teardown, and a device process is torn down and respawned per VM.
+
+**Final code would be.** Before `destroy_device`, add: drain `self.scratch_cache` and `ss.destroy(&self.device)` each entry; `self.obj_cache.lock()...clear(&self.device)`; and `if self.pipeline_cache != vk::PipelineCache::null() { self.device.destroy_pipeline_cache(self.pipeline_cache, None) }` — all after the existing `device_wait_idle` at 11364, in the same style as the caches already handled.
+
+### [ ] A050 — `crates/infinigpu-replay/src/process.rs:24` — 🟡 provisional · effort large
+
+The per-VM jailed replay process — ADR-0003's isolation half — implements a two-opcode protocol (`TAG_CLEAR`, `TAG_TRIANGLE`) that can serve only the Phase-0 bring-up workloads; there is no forwarded/cmdlist/batch request at all, and `apply_jail` is three `setrlimit` calls.
+
+**Why it is not final.** Its own module doc says "Jailing today is `setrlimit` ...; namespaces + seccomp are the documented hardening step", and `apply_jail`'s doc says "**Not** a full sandbox — the strong version adds a mount/PID/net namespace ... both are the documented next step". Meanwhile device/src/lib.rs:894-897 states the live path runs "one VkDevice across tenants (ADR-0003 per-VM jailed replay process is the deferred real isolation)" and that an adversarial-but-well-formed SPIR-V module "can still hang/crash the compiler ... that would wedge co-tenants", with "Full validation (spirv-val) / process isolation is tracked for a later phase". The module is reachable only from `bin/jailed_replay_demo.rs` and `bin/replay_server.rs` — it is shipped scaffolding for a boundary the production path does not have.
+
+**Final code would be.** Either finish it — extend the protocol to carry the real forwarded payload so a VM's replay genuinely runs in its own process, and add the namespace/seccomp jail the doc names — or remove `process.rs` and its two binaries from the shipped crate so nothing advertises an isolation boundary that does not exist. Additionally, `read_response` (line 119) sizes the error buffer `len.min(4096)` and then `read_exact`s only that much, leaving the declared remainder in the stream and desynchronising every subsequent response; it must consume or discard the full declared length.
+
+### [x] A051 — `crates/infinigpu-replay/src/spirv_reflect.rs:246` — 🔴 risk · effort small
+
+Array lengths from guest `OpConstant`s are folded into `ReflectedRes::count` with only a `saturating_mul`, so a guest module can declare `count` up to `u32::MAX`; that value flows unchanged into `vk::DescriptorSetLayoutBinding::descriptor_count` (lib.rs:9150) and into the per-segment fallback pool's `vk::DescriptorPoolSize::descriptor_count` (lib.rs:9392-9400).
+
+**Why it is not final.** The sibling field two declarations up is explicitly capped for exactly this reason — `MAX_DESCRIPTOR_SET` (line 80) exists because "an untrusted module must not be able to name set 0xFFFF_FFFE and turn that into a multi-GB allocation in the shared device process". `count` is equally guest-controlled, is fed to allocation-sizing Vulkan parameters, and has no cap at all. A shader declaring `layout(set=2, binding=128) uniform sampler2D s[1<<20];` makes every segment of every frame call `vkCreateDescriptorPool` with a million COMBINED_IMAGE_SAMPLERs in a process that serves other VMs.
+
+**Final code would be.** A `MAX_DESCRIPTOR_COUNT` constant beside `MAX_DESCRIPTOR_SET` (a few thousand is far above anything zink or DXVK emits), applied where the array length is folded in: a declared count above it abandons the walk (`return None`) exactly as an over-range `DescriptorSet` decoration does, so the caller falls back to the legacy set-0 synthesis instead of sizing driver allocations from a hostile literal.
+
+**Closed — 15e405d — MAX_DESCRIPTOR_COUNT caps reflected array lengths**
+
+
+## Encode and viewer
+
+### [ ] A024 — `crates/infinigpu-pixel/src/lib.rs:482` — 🔴 risk · effort medium
+
+`Encoder::spawn` sets `.stderr(Stdio::null())`, and both reap sites (`Encoder::drop` line 653, `EncoderSession::shutdown` line 1316) do `let _ = child.wait()` — the exit status is discarded too.
+
+**Why it is not final.** ffmpeg spawns successfully even when `h264_nvenc` is unavailable, the session cap is hit, or the driver mismatches; it then prints the actual cause to stderr and exits non-zero. Both are thrown away, so the only signal that survives is the generic `"hardware NVENC produced no output — falling back to software x264"` at line 1623, and `hardware_failed` latches for the whole process lifetime. This is a fallback that hides the real failure: an operator sees a CPU-encoded (or dead) stream with nothing in the log explaining why.
+
+**Final code would be.** `.stderr(Stdio::piped())` with a small reader thread that keeps the last N lines in an `Arc<Mutex<VecDeque<String>>>`; on abnormal exit (`child.wait()` status non-zero, or the hardware-produced-nothing latch) log the captured tail and the `ExitStatus` at `warn`/`error`. The A/B knobs in this file already prove the pattern of keeping the diagnostic reachable.
+
+### [ ] A025 — `crates/infinigpu-pixel/src/lib.rs:894` — 🔵 polish · effort medium
+
+`Hub::broadcast` deep-clones the whole framed access unit once per connected client (`c.q.push(msg.clone(), ...)`), plus one more full clone into `st.last_keyframe` at line 881; `broadcast_control` does the same at line 945.
+
+**Why it is not final.** `msg` is a `Vec<u8>` holding header + the entire Annex-B access unit — a 1080p IDR is hundreds of KB to megabytes. Every broadcast therefore memcpys the AU N+1 times on the drain thread, per frame, for data that is immutable from the moment it is framed. The queue never mutates the bytes; only ownership is needed.
+
+**Final code would be.** `ClientQueue` stores `Arc<[u8]>` (or `Arc<Vec<u8>>`), `broadcast`/`broadcast_control` take the message once, wrap it in an `Arc`, and hand out `Arc::clone` per client and into `last_keyframe`/`PlaneCache`; the send thread does `ws.send(Message::Binary(bytes.as_ref().into()))` — or holds the `Arc` all the way into tungstenite's `Bytes`. Steady state becomes zero AU copies per frame.
+
+### [ ] A026 — `crates/infinigpu-pixel/src/lib.rs:968` — 🔵 polish · effort small
+
+`Hub::register` never calls `set_nodelay(true)` on the accepted `TcpStream`, so the server→client video direction runs with Nagle's algorithm enabled.
+
+**Why it is not final.** The client side of this exact socket sets it and documents why: `stream.rs:132-136` — "disable Nagle so a small frame or an input event isn't held for delayed-ACK coalescing (up to ~40ms of avoidable tail latency)". The reasoning applies at least as strongly to the video direction, where small inter-frame P-frames on an otherwise idle desktop are precisely the packets Nagle holds behind an unacked segment. For a datapath whose stated purpose is beating SPICE on latency, this is up to ~40 ms of tail added for free.
+
+**Final code would be.** In `register`, immediately after accepting and before the tungstenite handshake: `let _ = stream.set_nodelay(true);` — matching `stream.rs:135`, with the same one-line rationale comment.
+
+### [ ] A027 — `crates/infinigpu-pixel/src/lib.rs:973` — 🔴 risk · effort medium
+
+`Hub::register` runs `tungstenite::accept(stream)` on a raw `TcpStream` with no read timeout, no write timeout and no cap on concurrent clients, on a `0.0.0.0` listener.
+
+**Why it is not final.** A TCP connection that completes the handshake but never sends the HTTP upgrade parks the spawned thread in `accept` forever — one leaked OS thread per connection, unbounded, in the process that serves the VM. Symmetrically, a client that black-holes (half-open link, suspended laptop) leaves the send thread blocked in `ws.send` indefinitely; `alive` is only cleared *after* `ws.send` returns, so `broadcast`'s `retain` never evicts it and the `ClientQueue` keeps being filled. The bounded queue caps memory but nothing caps threads or client entries.
+
+**Final code would be.** Before `tungstenite::accept`: `stream.set_read_timeout(Some(Duration::from_secs(10)))` for the handshake (cleared or lengthened afterwards) and `stream.set_write_timeout(Some(Duration::from_secs(5)))`, with the send loop treating `WouldBlock`/`TimedOut` as client-dead (clear `alive`, close the queue, break). `accept_loop` refuses (or immediately closes) connections past a `MAX_CLIENTS` bound.
+
+### [ ] A028 — `crates/infinigpu-pixel/src/lib.rs:1009` — 🔴 risk · effort medium
+
+The per-client thread spawned by `Hub::register` only ever calls `ws.send(...)`; it never calls `ws.read()`. The Hub is a write-only WebSocket endpoint.
+
+**Why it is not final.** `infinigpu-viewer`'s windowed path always creates an input channel and forwards `{"t":"m",...}` text frames on the *same* socket (`stream.rs:162`), and README.md:95 documents pointing it straight at this Hub (`--port 8090`). Those bytes are never recv()'d, so the kernel receive buffer fills (~3–4 s of mouse motion at ~36 B/event), TCP advertises a zero window, and the viewer's blocking `ws.send` parks forever — the stream thread stops reading frames, video freezes permanently, and the viewer's unbounded `mpsc` input channel (`window.rs:39`) then grows without bound behind it. The same gap means a client `Ping` is never answered and a client `Close` frame is never acknowledged.
+
+**Final code would be.** `register` runs a read pump for each client — either a second thread or a non-blocking `ws.read()` interleaved in the send loop — that answers `Ping` with `Pong`, breaks on `Close`, and discards (or dispatches) inbound `Text`. A WebSocket server must drain its peer; the send-only loop is not a valid endpoint.
+
+### [ ] A029 — `crates/infinigpu-pixel/src/lib.rs:1269` — 🔴 risk · effort small
+
+`EncoderSession` owns the ffmpeg `Child` plus the feeder and drain `JoinHandle`s, but implements no `Drop`; the process/threads are only reaped by the explicit `shutdown()` called from `ensure_encoder`.
+
+**Why it is not final.** `Encoder::drop` (line 645) exists precisely because a `Child` that is merely dropped is neither killed nor reaped, and its comment states "A session that took the child via `take_child` owns this itself" — but the owner never implements the corresponding cleanup. Any drop of a `PixelStreamer` while `self.enc` is `Some` (device teardown, an error path in `start()` after `new()` bound the port, a test) orphans an ffmpeg process, and leaves the feeder parked in `mailbox.take_timeout` and the drain parked in `rx.recv()` forever, since nothing closes the mailbox or EOFs ffmpeg's stdout.
+
+**Final code would be.** `impl Drop for EncoderSession` that performs the same `mailbox.close(); child.kill(); child.wait(); feeder.join(); drain.join()` sequence, with `shutdown()` reduced to "consume self, then read `produced`" so the reap logic lives in exactly one place. `PixelStreamer` additionally gets a `Drop`/`shutdown` that closes the listener and stops the accept loop so the port is released.
+
+### [ ] A057 — `crates/infinigpu-viewer/src/stream.rs:264` — 🔵 polish · effort medium
+
+Every decoded frame allocates a fresh `vec![0u8; w*h*4]` for the RGBA output, which `FrameSlot::put` then drops (freeing the previous one); `window.rs:705` runs a second full-frame pass converting RGBA→BGRA into `clean_frame`, and `composite_into_staging` (`window.rs:484`) copies that whole buffer a third time into the staging mapping.
+
+**Why it is not final.** That is an 8 MB map/fault/free cycle plus three full-surface passes per 1080p frame at up to 60 Hz — the exact cost the server side of this same repo went to lengths to eliminate (`Mailbox`'s `free` pool, `MAX_FREE_FRAMES`, and the `mailbox_recycles_frame_buffers_instead_of_reallocating` test, whose comment states it is "the allocator churn — not the copy — that produced the tens-of-milliseconds outliers"). The client path never got the same treatment.
+
+**Final code would be.** `FrameSlot` returns the displaced `DecodedFrame`'s buffer to a bounded free list the decode thread borrows from (mirroring `Mailbox::take_buf`/`recycle`), so steady state is zero allocations; and the RGBA→BGRA swizzle is folded into the single pass that already writes `clean_frame` (or the sprite blend writes straight into staging when no cursor is active), removing one of the three full-frame passes.
+
+### [ ] A058 — `crates/infinigpu-viewer/src/window.rs:168` — 🔵 polish · effort small
+
+`RedrawRequested` unconditionally calls `win.request_redraw()` at the end of every draw, and `run()` sets `ControlFlow::Poll` — so the viewer re-acquires, re-blits and re-presents continuously even when no new frame and no cursor motion arrived.
+
+**Why it is not final.** The code already computes `need_composite` to skip the CPU composite when nothing changed, but the swapchain acquire + `cmd_blit_image` of the full frame + `queue_present` run regardless. With MAILBOX or IMMEDIATE present mode (preferred at lines 559-565) nothing throttles this, so a completely static remote desktop pegs a CPU core and re-blits the same pixels at thousands of frames per second. The stream thread already calls `proxy.request_redraw()` on every decoded frame (line 134), so the wake-up source exists.
+
+**Final code would be.** `ControlFlow::Wait`, and the trailing `request_redraw()` at line 168 issued only when something changed — a new frame was taken from the slot, `need_composite` fired, or `self.dirty` is set. Cursor motion already arrives as a `CursorMoved` event, which requests its own redraw. Idle cost drops to zero draws.
+
+### [ ] A059 — `crates/infinigpu-viewer/src/window.rs:735` — 🔴 risk · effort small
+
+`draw()` writes the composited frame into the host-mapped staging buffer (`composite_into_staging`, line 731) and may free the frame `vk::Image`+`vk::DeviceMemory`+staging buffer (`ensure_frame_image` → `destroy_frame_image`, line 701) *before* it waits on the `in_flight` fence at line 735.
+
+**Why it is not final.** The previous submission's command buffer does `cmd_copy_buffer_to_image` from `fi.staging` and `cmd_blit_image` from `fi.image`; nothing guarantees it has retired when line 731 memcpys 8 MB over that same staging allocation, or when line 606 calls `destroy_buffer`/`free_memory`/`destroy_image` on objects the GPU is still reading. `ensure_frame_image` never calls `device_wait_idle` and `record()` is the only place that touches the fence-protected region. Write-after-read tearing on every frame; a resolution change (guest scanout resize) frees live objects → validation error / `VK_ERROR_DEVICE_LOST`.
+
+**Final code would be.** Move `self.device.wait_for_fences(&[self.in_flight], true, u64::MAX)?` to the very top of `draw()`, before the `new_frame` ingest block — so the frame-image (re)creation, the RGBA→BGRA pass and `composite_into_staging` all run after the prior submission has retired. `ensure_frame_image` additionally gets a `device_wait_idle()` before `destroy_frame_image`, since a resize can also race the *presenting* swapchain image.
+
+
+## Other crates
+
+### [ ] A022 — `crates/infinigpu-hal/src/lib.rs:87` — 🟡 provisional · effort large
+
+`GpuBackend` and `MediaEncoder` (line 115) each expose exactly one method, `caps()`; neither carries a render, encode, or export operation, so no backend can actually be substituted through them.
+
+**Why it is not final.** The crate header claims "consumers query capabilities — never a vendor by name — so adding AMD … is a new backend, not a rewrite" and "consumers program against the traits", but every consumer uses the concrete `HostGpu`/`Encoder` types directly. The only non-test reader of `GpuCaps`/`CodecCaps` in the whole tree is infinigpu-device/src/bin/broker_demo.rs:123, which prints them; `GpuCaps::can_render` and `CodecCaps::can_encode` have no production callers at all. `GpuCaps::timestamp_queries` (line 69) documents itself as "the authoritative GPU-time currency the ADR-0007 scheduler debits (vs. the wall-clock proxy used until this is wired)" — an in-crate admission it is not load-bearing — and the sole implementation hardcodes `timestamp_queries: true, external_memory: true` without probing the device (infinigpu-replay/src/lib.rs:11351-11352), so the capability report is untrue as well as unread.
+
+**Final code would be.** Either the operations the stack actually calls move onto the traits (replay a forwarded submit, encode a frame, export a dma-buf) and the device holds a `Box<dyn GpuBackend>` / `Box<dyn MediaEncoder>` chosen at open time — which is what makes a second vendor a backend — or the traits are deleted and the crate keeps only the capability *types* it really provides, with the doc rewritten to say so. Alongside that, `HostGpu::caps` reports `timestamp_queries`/`external_memory` from the real device query (`limits.timestampComputeAndGraphics` / the `VK_EXT_external_memory_host` probe it already performs at replay:3395) instead of literals.
+
+### [ ] A023 — `crates/infinigpu-nvml/src/lib.rs:74` — 🔴 risk · effort small
+
+`snapshot` propagates `utilization_rates()`, `name()` and `running_graphics_processes()` failures with `?`, so an unsupported telemetry query discards the capacity fields (`total_mb`/`free_mb`) that were read successfully one line earlier; `snapshot_all` (line 96) collects into a `Result`, so one bad GPU makes the call fail for every GPU.
+
+**Why it is not final.** The crate header states the contract this violates: "on a host without NVIDIA/NVML, `NvmlProbe::open` returns an error and the caller falls back to configured policy (fail-open for *capacity discovery*, never for admission)". Only `encoder_sessions` is treated as optional (line 81, with the comment "may be unsupported on some driver/GPU combos"); the same reasoning applies to utilization, which is pure telemetry. The consumer at infinigpu-device/src/lib.rs:1737 takes any `Err` as "NVML unavailable" and silently reverts the admission ledger to a hardcoded `total_vram_mb` — a fallback that hides a partial failure as a total one, on a host where the real number was available.
+
+**Final code would be.** The capacity fields are read and returned unconditionally; every non-capacity field is `Option` (`gpu_util_pct`/`mem_util_pct` become `Option<u32>` obtained via `.ok()`, as `encoder_sessions` already is), and `snapshot_all` returns per-GPU results so one unsupported device does not blank the rest — capacity discovery degrades exactly as the crate doc promises.
+
+### [ ] A054 — `crates/infinigpu-sched/src/lib.rs:109` — 🟡 provisional · effort small
+
+`PriorityTier::Batch` returns the same refill multiplier (256 = 1.0×) as `PriorityTier::Normal`, so the `Batch` tier has zero effect anywhere in the scheduler.
+
+**Why it is not final.** `boost_num` is the *only* place `PriorityTier` influences behaviour — it feeds `effective_weight_num`, which drives the refill rate, the throttle wait, and the vruntime yardstick alike. With `Batch == Normal` a department configured as batch is scheduled identically to a normal one; the comment `// 1.0× (throttled elsewhere by low weight)` defers the differentiation to a separate knob that this enum does not set. A three-value public enum where two values are indistinguishable is an inert config surface: an admin flips it and nothing changes.
+
+**Final code would be.** `PriorityTier::Batch => 128` (0.5×, the symmetric counterpart of Interactive's 1.5×) so a batch tenant genuinely refills slower and loses the run-lock race against interactive desktops — with the ratio asserted by a fair-share test alongside the existing weight-3-vs-weight-1 one. If a de-prioritised tier is genuinely not wanted, the variant should be removed rather than left as a no-op.
+
+### [ ] A055 — `crates/infinigpu-sched/src/lib.rs:143` — 🔴 risk · effort small
+
+`VmConfig::effective_weight_num()` computes `self.weight as u64 * boost` with no floor, and `GpuBroker::record` (line 584) divides by it: `gpu_us as u128 * 256 / vm.cfg.effective_weight_num() as u128`.
+
+**Why it is not final.** `VmConfig`'s fields are all `pub`, so a caller constructing it with a struct literal — legal, and the natural thing to do when mapping the `Department` Prisma row where `gpuTimeWeight` could be 0 or unset — bypasses `VmConfig::new`'s `weight.max(1)` clamp. `effective_weight_num()` then returns 0 and `record` panics with a divide-by-zero on the render completion path, inside the broker that arbitrates every VM on the host. `begin()` is protected by an incidental `.max(1)` at line 567; `record()` is not.
+
+**Final code would be.** `fn effective_weight_num(&self) -> u64 { self.weight.max(1) as u64 * self.priority.boost_num() }` — the clamp lives in the one function whose result is used as a divisor, so no construction path can produce a zero yardstick, and `VmConfig::new`'s clamp becomes belt-and-braces rather than the sole guard.
+
+### [ ] A056 — `crates/infinigpu-sched/src/lib.rs:529` — 🔴 risk · effort small
+
+`GpuBroker::adjust_vram` returns `Err(AdmitError::AlreadyAdmitted)` when the VM is *not* in `st.vms`.
+
+**Why it is not final.** The trailing comment `// not admitted / already reaped` admits the variant does not describe the condition. The caller (and `AdmitError`'s own `Display`, line 282) renders this as "VM already admitted" for the exact opposite state — a VM that was never admitted or has been reaped. Any caller branching on the error, or any operator reading the log, is told the wrong thing; the crate already has a dedicated `NotAdmitted` type (line 293) that is not used here.
+
+**Final code would be.** Add `AdmitError::NotAdmitted` (with a `Display` of "VM is not admitted") and return it here, or change the signature to `Result<u64, VramAdjustError>` with distinct `NotAdmitted` / `InsufficientVram` variants. `VmTicket::adjust_vram` propagates the same.
+
+
+## Guest Windows IDD
+
+### [ ] A104 — `guest/windows/infinigpu-idd/Driver.cpp:117` — 🟡 provisional · effort small
+
+The IddCx render loop constructs `RealHostLink` and, if the companion device cannot be opened, silently substitutes `StubHostLink`, whose `SubmitFrame` returns true after doing nothing (guest/windows/infinigpu-idd/HostLink.h:25-30).
+
+**Why it is not final.** HostLink.h states it plainly: "Bring-up stub: accepts and drops every frame" and "the companion (infinigpu-kmdf) is not written yet, so only StubHostLink is functional". Bring-up scaffolding is selected automatically on the runtime path, and it reports success — the display driver enumerates, acquires and "submits" frames at full rate while no pixel ever reaches the host, so the only symptom is a permanently black remote console with a healthy-looking driver. `RealHostLink::SubmitFrame` additionally computes `pitch * height` in 32-bit and resizes an unbounded `thread_local` vector per frame.
+
+**Final code would be.** `StubHostLink` is deleted from the shipping build (kept, if at all, behind a debug flag); failing to open the companion is a hard init failure that logs and refuses to start the render loop, and the real submit computes its byte count in 64-bit and reuses a pre-sized buffer.
+
+
+## Deploy and packaging
+
+### [ ] A060 — `deploy/build-into.sh:24` — 🟡 provisional · effort small
+
+QEMU + its shared-library closure are republished only when `${OUT}/bin/qemu-system-x86_64` does not already exist, so the output volume is never reconciled against the QEMU the builder image actually contains.
+
+**Why it is not final.** `QEMU_VER=10.1.5` lives in deploy/Dockerfile.builder; bumping it and rebuilding the image changes nothing at runtime, because the file still exists and the branch is skipped forever. The comment names the manual escape hatch instead of fixing it: "Force a re-publish by deleting ${OUT}/bin/qemu-system-x86_64 (or wiping the volume)". Every host silently keeps running the old QEMU after a version bump, with the log line at :38 claiming this is the normal device-only path. The ETXTBSY concern the skip exists for is already solved 30 lines below for the device binary (temp file + `mv -f`, lines 56-58), so the skip is not the only way to get it.
+
+**Final code would be.** Write `${QEMU_VER}` into `${OUT}/bin/.qemu-version` at publish time and re-publish whenever it differs from the image's `${QEMU_VER}` (or the stamp is absent), using the same `install` to a dotted temp name + `patchelf` + `mv -f` atomic-rename the device binary uses, so a running VM keeps its old inode while the next spawn gets the new one. No manual delete step.
+
+### [ ] A061 — `deploy/build-into.sh:36` — 🔴 risk · effort small
+
+Both `patchelf --set-rpath '$ORIGIN/../lib'` calls (lines 36 and 57) and both shared-library copies (lines 33 and 53) end in `|| true`, and the only post-conditions are `test -x` existence checks (lines 60-61) plus a version echo that cannot fail.
+
+**Why it is not final.** A failed rpath patch publishes a QEMU or device binary that cannot resolve its bundled libs inside the backend container — the exact failure the bundling exists to prevent — and the script reports success. The one apparent smoke test, `echo ">> done: $("${OUT}/bin/qemu-system-x86_64" --version | head -1)"` (line 62), is a command substitution inside `echo`'s argument, so under `set -euo pipefail` the failing binary is swallowed and `echo` returns 0: a broken QEMU prints `>> done: ` and the build passes. The device binary is never executed at all.
+
+**Final code would be.** Drop `|| true` from both `patchelf` invocations and from the closure `cp`s (a lib that cannot be copied is a fatal packaging error, not a note), and verify by running each published binary as its own statement under `set -e` — `"${OUT}/bin/qemu-system-x86_64" --version >/dev/null` and an equivalent for `infinigpu-device` — plus `ldd -r` to catch unresolved symbols, so a mis-rpath'd artifact fails the build where it was produced.
+
+### [ ] A062 — `deploy/build-into.sh:85` — 🟡 provisional · effort medium
+
+The guest driver bundle is tarred and published to the path the backend serves (`${GD_BASE}/source.tar.gz`, line 92) unconditionally, whether or not the prebuilt Vulkan ICD was found at `${SRC}/target/icd/`; a missing ICD only prints a note (line 90) and the build still exits 0.
+
+**Why it is not final.** Line 90 reads `>> (no prebuilt ICD at ${SRC}/target/icd — guest gets the DRM module only; run guest/icd/build.sh + stage-icd.sh)` — the script depends on a manual, out-of-band step it does not perform, and papers over its absence by shipping a partial artifact. The result is a GPU VM that installs a KMD with no Vulkan ICD at all, i.e. no GPU, and the failure surfaces in-guest much later with nothing pointing back here. The viewer staging at lines 98-106 is the same shape and says so outright: "the in-container cross-build is a follow-up. Non-fatal — viewer download 404s until staged."
+
+**Final code would be.** Building the ICD is a step of this script (invoke `guest/icd/build.sh` in the builder image, which already carries the toolchain), or — if it must stay an external artifact — the absence of `libvulkan_infinigpu.so`/`infinigpu_icd.json` is fatal: `echo "!! prebuilt ICD missing …"; exit 1` before anything is written to `${GD_BASE}`. A partial bundle is never published to a serve path; the same rule applies to the viewer.

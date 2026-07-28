@@ -1857,6 +1857,14 @@ infinigpu_replay_cmdlist(struct infinigpu_device *dev, struct infinigpu_cmd_buff
                if (smp) {
                   if (smp->linear)
                      texs[i].sampler_flags |= INFINIGPU_SAMPLER_LINEAR;
+                  /* PER-FILTER SPLIT (ABI 0.29). FILTER_MIN rides UNCONDITIONALLY whenever a sampler
+                   * exists, for the same reason WRAP_V does: it makes LINEAR_MIN authoritative, so
+                   * "min is nearest" survives as itself instead of decaying to "min mirrors mag".
+                   * Only an encoder that never learned the field leaves the marker clear, and the
+                   * host then reads min = mag — the single filter this wire carried before. */
+                  texs[i].sampler_flags |= INFINIGPU_SAMPLER_FILTER_MIN;
+                  if (smp->linear_min)
+                     texs[i].sampler_flags |= INFINIGPU_SAMPLER_LINEAR_MIN;
                   if (smp->repeat)
                      texs[i].sampler_flags |= INFINIGPU_SAMPLER_REPEAT;
                   if (smp->clamp_to_border)
