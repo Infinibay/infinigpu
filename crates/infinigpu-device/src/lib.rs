@@ -1648,6 +1648,8 @@ pub struct InfinigpuBackend {
     present_verify_n: u64,
     present_verify_hit: u64,
     present_verify_exact: u64,
+    /// Sampled presents the audit could not run on — see the skip log in `present_scanout_damaged`.
+    present_verify_skipped: u64,
     /// Compute the streamer's "did this frame change?" answer while swizzling the damaged rows
     /// (see [`swizzle_row_tracking`]) instead of letting the streamer re-derive it by hashing the
     /// whole surface. Default **on**; `INFINIGPU_PRESENT_HINT=0` restores the hashing path for an
@@ -1815,6 +1817,7 @@ impl InfinigpuBackend {
                 .map(|n| if n == 1 { 60 } else { n })
                 .unwrap_or(0),
             present_verify_n: 0,
+            present_verify_skipped: 0,
             present_verify_hit: 0,
             present_verify_exact: 0,
             present_hint: std::env::var("INFINIGPU_PRESENT_HINT")
@@ -3622,7 +3625,24 @@ impl InfinigpuBackend {
             if self.present_verify_n.is_multiple_of(self.present_verify as u64) {
                 // SAFETY: `host_ptr` bounds-checks the full frame against one guest mapping and
                 // returns None otherwise; the pointer is only read inside the call below.
-                if let Some(gp) = unsafe { self.dma.host_ptr(sp.scanout_addr, w * h * 4) } {
+                let gp = unsafe { self.dma.host_ptr(sp.scanout_addr, w * h * 4) };
+                // SAY SO WHEN THE AUDIT CANNOT RUN. Silence here read as "the audit is off" for the
+                // entire compositing phase: the fbcon scanout resolves through `host_ptr` and GNOME's
+                // does not always, so the log stopped exactly when the interesting frames started.
+                // A sampled present that produces no line at all is the same trap as a probe that
+                // returns a structural zero — it looks like an answer.
+                if gp.is_none() {
+                    self.present_verify_skipped += 1;
+                    if self.present_verify_skipped.is_multiple_of(120) {
+                        log::info!(
+                            "[PRESENT-VERIFY] skipped={} — scanout {:#x} ({w}x{h}) does not resolve \
+                             to one contiguous guest mapping, so there is nothing to compare against",
+                            self.present_verify_skipped,
+                            sp.scanout_addr
+                        );
+                    }
+                }
+                if let Some(gp) = gp {
                     if let Some(r) = unsafe {
                         self.shared_gpu.verify_scanout(
                             sp.scanout_addr,
