@@ -10742,6 +10742,27 @@ impl HostGpu {
         // nothing between submits, so it never serves a LOAD segment of either flavour
         // (`render_forwarded_present` rejects one here, and `pass_resident` reports false for it).
         let sig = desc_sig_of(draw);
+        // **A draw that declares resources cannot come down this route, and refusing it is not
+        // pedantry — it is the difference between a dropped frame and a dead process.** The layout is
+        // built from the signature, so a draw whose shaders declare a UBO or a sampler produces a
+        // pipeline that expects set 0 bound, and nothing here ever binds it. The draw then reads a
+        // descriptor that was never written: not a wrong pixel, but a NULL dereference deep inside the
+        // vendor driver (`libnvidia-eglcore`, faulting at 0xf8), which kills the device server and
+        // every VM it serves along with it. `vkcube` does exactly this — an fp16 target routes it here
+        // for the format, and its shaders declare a UBO at (0,0) and a combined sampler at (0,1).
+        //
+        // The bufferless built-in triangle reflects nothing, so `desc_sig_of` returns `None` and the
+        // path this executor genuinely serves is untouched.
+        if let Some(s) = sig.as_ref() {
+            return Err(format!(
+                "the uncached executor cannot serve a draw that declares {} descriptor resource(s) \
+                 across {} set(s): it binds no descriptor set, so the draw would read an unwritten \
+                 descriptor and fault inside the driver. Route it through the cached present path.",
+                s.res.len(),
+                s.sets
+            )
+            .into());
+        }
         let (render_pass, pipeline, _layout) =
             self.pipeline_for(&mut sc, draw, format, 1, sig.as_ref(), false, false)?;
 

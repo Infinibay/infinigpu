@@ -2600,18 +2600,6 @@ impl InfinigpuBackend {
         let cfmt_tag = wl.color_format;
         let cfmt_bpp = infinigpu_abi::wire::tex_format::bytes_per_pixel(cfmt_tag) as u64;
         let cfmt_is_rgba8 = cfmt_tag == 0;
-        // The cached present renders in the guest's OWN channel order, so it handles a BGRA8 target
-        // as naturally as RGBA8 — same 4-byte layout, same w*h*4 readback. Cogl allocates the window
-        // scanout and most FBOs as BGRA8, and those carry real geometry (the compositor's command
-        // lists), so they must NOT fall through to the format-aware executor below: that one renders
-        // bufferless (vertex_count 0 for a command list) and would write back a flat clear. Only a
-        // genuinely different-layout FBO (fp16/RG/…) belongs on that path.
-        let cfmt_cached_ok = matches!(
-            cfmt_tag,
-            0 | infinigpu_abi::wire::tex_format::R8G8B8A8_SRGB
-                | infinigpu_abi::wire::tex_format::B8G8R8A8_UNORM
-                | infinigpu_abi::wire::tex_format::B8G8R8A8_SRGB
-        );
         if cfmt_bpp == 0 {
             log::error!("vulkan submit ctx={ctx}: unknown render-target format {cfmt_tag}");
             self.ring_retired[ctx] = sc.seqno;
@@ -3016,60 +3004,18 @@ impl InfinigpuBackend {
             }
             match zc_result {
                 Some(t) => t,
-                // A LOAD segment can NOT go down the format-aware executor: it has no preload of any
-                // kind (`render_forwarded_format` → `render_triangle_inner` builds a throwaway colour
-                // image with COLOR_ATTACHMENT|TRANSFER_SRC and always starts it from the clear), so it
-                // would render this segment over a clear and then DMA the whole frame back — silently
-                // destroying every earlier segment of the same guest render pass. Refuse instead: the
-                // guest target keeps what the earlier segments already wrote, and the loss is bounded
-                // to this segment's draws and LOGGED, rather than being wrong pixels nobody can see.
-                //
-                // Why not fix it properly here: honouring LOAD on this path means teaching the uncached
-                // executor a preload (TRANSFER_DST usage + a staging buffer + a LOAD render-pass
-                // variant, all format-general), and rerouting to the cached present instead is unsound
-                // — its scratch is sized `w*h*4` (build_sized_scratch), and a pass whose FIRST segment
-                // took this format path never invalidates the cached surface, so the next LOAD segment
-                // would find `pass_resident` true over LAST FRAME's pixels. Both are real work in
-                // infinigpu-replay, out of proportion to a hole that only opens on a multi-segment pass
-                // targeting a genuinely non-4-byte FBO.
-                None if !cfmt_cached_ok && is_load => {
-                    use std::sync::atomic::{AtomicBool, Ordering};
-                    static WARNED: AtomicBool = AtomicBool::new(false);
-                    if !WARNED.swap(true, Ordering::Relaxed) {
-                        log::error!(
-                            "vulkan submit ctx={ctx}: LOAD segment on a non-RGBA8 render target \
-                             (format tag {cfmt_tag}, {w}x{h}) — the format-aware path cannot preload, \
-                             so the segment is DROPPED rather than rendered over a clear (its draws \
-                             are lost; earlier segments of the pass survive)"
-                        );
-                    }
-                    self.ring_retired[ctx] = sc.seqno;
-                    return;
-                }
-                None if !cfmt_cached_ok => {
-                    // ABI 0.16 non-RGBA8 render target (a GLES3 FBO: fp16/RG/…). Render in the guest's
-                    // format on the A5000 (render_forwarded_format — the format-flexible executor), then
-                    // DMA the w*h*bpp bytes into the target BO. Slower than the RGBA8 zero-copy/cached
-                    // present, but FBO renders are far rarer than scanout frames and this keeps the
-                    // RGBA8 hot path untouched. The write-back is host→guest-RAM (coherent, proven by
-                    // the device coherency test), and for the compositor the FBO is then sampled
-                    // GPU-side, never CPU-read.
-                    let gpu_f = Arc::clone(&self.shared_gpu);
-                    let dma = &self.dma;
-                    match self.ticket.as_ref().unwrap().run_timed(|| {
-                        gpu_f.render_forwarded_format(w, h, bg, &fwd.as_draw(&tv), cfmt_tag)
-                    }) {
-                        Ok((Some(frame), st)) => {
-                            let t_dma = std::time::Instant::now();
-                            let ok = scanout_addr == 0 || dma.write(scanout_addr, &frame.rgba);
-                            (st.wait_us, st.gpu_us, t_dma.elapsed().as_micros() as u64, ok)
-                        }
-                        _ => {
-                            self.ring_retired[ctx] = sc.seqno;
-                            return;
-                        }
-                    }
-                }
+                // EVERY sizable colour format comes down the cached present, including a non-4-byte
+                // one (fp16/RG/… — a GLES3 FBO). It did not always: non-RGBA8 targets used to be
+                // split off to the format-aware uncached executor, for one stated reason — the cached
+                // scratch was sized `w*h*4` — plus a consequence of the split itself, that a pass
+                // whose first segment took the other path left the cached surface stale for the next
+                // LOAD segment. `build_sized_scratch` now sizes in the attachment's own format, which
+                // removes the first, and routing everything here removes the second by removing the
+                // split. It also closes what the split cost: the uncached executor binds no descriptor
+                // set, so a real app's draw (`vkcube`: a UBO and a combined sampler in set 0) built a
+                // pipeline expecting set 0 and drew without it — a NULL dereference inside the vendor
+                // driver that killed the device server and every VM it served. That executor now
+                // refuses such a draw outright, so this is the only route that can serve one.
                 None => {
                     // One-copy present (the default, and the zero-copy fallback): dma-write straight
                     // from the GPU readback mapping into the guest scanout (no intermediate Frame Vec
