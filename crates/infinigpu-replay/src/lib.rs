@@ -985,6 +985,9 @@ pub struct HostGpu {
     /// Keyed by [`ScratchKey`] — see [`scratch_key`] for why the guest TARGET ADDRESS leads the key
     /// (PASS RESIDENCY: two different targets of the same size must never share a surface).
     scratch_cache: Mutex<HashMap<ScratchKey, SizedScratch>>,
+    /// Built on the first audit that needs it, reused after — see [`AuditKit`]. `None` until then, so
+    /// a deployment with the audit off never allocates it.
+    audit_kit: Mutex<Option<AuditKit>>,
     /// Monotonic submit counter stamped into [`SizedScratch::last_used`] for LRU eviction.
     scratch_tick: AtomicU64,
     /// Opt-in per-phase timing of the cached render path (env `INFINIGPU_BREAKDOWN`); `None` in prod.
@@ -2131,6 +2134,26 @@ pub struct VerifyReport {
     /// information in that case — reported rather than silently compared, because comparing a stale
     /// readback against a fresh scanout produces a divergence that is an artefact of the probe.
     pub readback_bypassed: bool,
+    /// The comparison was made against a fresh copy taken from the resident IMAGE rather than from the
+    /// readback staging buffer. This is the only way the number means anything on the zero-copy path,
+    /// where the staging buffer is never filled — see [`HostGpu::audit_capture`].
+    pub image_read: bool,
+}
+
+/// The scratch objects [`HostGpu::audit_capture`] needs to copy a resident image out for the audit.
+///
+/// Deliberately its own buffer and NOT `SizedScratch::readback`. That one is the SEED staging buffer
+/// for the next preload; overwriting it here would corrupt the next frame's LOAD — a diagnostic that
+/// changes the picture it is diagnosing. Built once and reused, grown when a bigger surface shows up.
+struct AuditKit {
+    pool: vk::CommandPool,
+    cmd: vk::CommandBuffer,
+    fence: vk::Fence,
+    buf: vk::Buffer,
+    mem: vk::DeviceMemory,
+    /// Persistent mapping, as `usize` so the kit stays `Send` (same reason `SizedScratch::rb_ptr` is).
+    ptr: usize,
+    size: u64,
 }
 
 /// A resident colour surface handed to a consumer outside this device — see
@@ -3528,6 +3551,7 @@ impl HostGpu {
                     .map(|v| v != "0" && !v.eq_ignore_ascii_case("false"))
                     .unwrap_or(true),
             scratch_cache: Mutex::new(HashMap::new()),
+            audit_kit: Mutex::new(None),
             scratch_tick: AtomicU64::new(0),
             breakdown: std::env::var_os("INFINIGPU_BREAKDOWN").map(|_| Breakdown::default()),
             fence_spin_us: std::env::var("INFINIGPU_FENCE_SPIN_US")
@@ -6452,6 +6476,157 @@ impl HostGpu {
     ///
     /// Costs one full-frame `memcmp` (~600 us at 1080p), so the caller audits a sampled subset of
     /// frames. Off unless `INFINIGPU_PRESENT_VERIFY=1`.
+    /// Copy the resident colour IMAGE out into the audit buffer and return its mapped pointer, valid
+    /// for `bytes` until the next call.
+    ///
+    /// **This is what makes the freshness half of the present audit measurable at all.** The audit
+    /// compares against `SizedScratch::readback`, but on the zero-copy path the GPU writes the guest's
+    /// imported pages straight from the image and that staging buffer is never filled — so it holds an
+    /// older frame and comparing it reports a divergence that is an artefact of the probe. The pixels
+    /// the resident-encode design would actually read live in the image, so the audit has to read them
+    /// there.
+    ///
+    /// Safe to submit here: there is one submit thread per device process and it is the same thread
+    /// that runs the present, whose frame fence was already waited — nothing is in flight. The image
+    /// is left in `TRANSFER_SRC_OPTIMAL` by the render pass's final layout, so the copy needs no
+    /// transition; issuing one would be a write to an image another submit may be reading.
+    ///
+    /// Costs a full-frame device→host copy, so it is only ever reached on a sampled audit.
+    fn audit_capture(&self, ss: &SizedScratch, width: u32, height: u32, bytes: u64) -> Option<usize> {
+        let dev = &self.device;
+        let mut kit = self.audit_kit.lock().unwrap_or_else(|e| e.into_inner());
+        // Drop a kit that is too small for this surface; the next block rebuilds it at the new size.
+        if kit.as_ref().is_some_and(|k| k.size < bytes) {
+            if let Some(k) = kit.take() {
+                unsafe { self.destroy_audit_kit(&k) };
+            }
+        }
+        if kit.is_none() {
+            *kit = unsafe { self.build_audit_kit(bytes) };
+        }
+        let k = kit.as_ref()?;
+        unsafe {
+            dev.reset_fences(&[k.fence]).ok()?;
+            dev.reset_command_pool(k.pool, vk::CommandPoolResetFlags::empty()).ok()?;
+            dev.begin_command_buffer(
+                k.cmd,
+                &vk::CommandBufferBeginInfo::default()
+                    .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
+            )
+            .ok()?;
+            let region = vk::BufferImageCopy::default()
+                .image_subresource(
+                    vk::ImageSubresourceLayers::default()
+                        .aspect_mask(vk::ImageAspectFlags::COLOR)
+                        .mip_level(0)
+                        .base_array_layer(0)
+                        .layer_count(1),
+                )
+                .image_extent(vk::Extent3D { width, height, depth: 1 });
+            dev.cmd_copy_image_to_buffer(
+                k.cmd,
+                ss.image,
+                vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                k.buf,
+                &[region],
+            );
+            dev.end_command_buffer(k.cmd).ok()?;
+            let cmds = [k.cmd];
+            let submit = vk::SubmitInfo::default().command_buffers(&cmds);
+            dev.queue_submit(self.queue, &[submit], k.fence).ok()?;
+            dev.wait_for_fences(&[k.fence], true, 1_000_000_000).ok()?;
+        }
+        Some(k.ptr)
+    }
+
+    /// # Safety
+    /// Every handle must belong to this device and have no work in flight.
+    unsafe fn destroy_audit_kit(&self, k: &AuditKit) {
+        let dev = &self.device;
+        unsafe {
+            dev.destroy_fence(k.fence, None);
+            dev.destroy_command_pool(k.pool, None); // frees its command buffers
+            dev.unmap_memory(k.mem);
+            dev.destroy_buffer(k.buf, None);
+            dev.free_memory(k.mem, None);
+        }
+    }
+
+    /// # Safety
+    /// The returned handles are owned by the caller and must be destroyed with
+    /// [`Self::destroy_audit_kit`]. `None` on any failure, with everything built so far released.
+    unsafe fn build_audit_kit(&self, bytes: u64) -> Option<AuditKit> {
+        let dev = &self.device;
+        unsafe {
+            let pool = dev
+                .create_command_pool(
+                    &vk::CommandPoolCreateInfo::default().queue_family_index(self.queue_family),
+                    None,
+                )
+                .ok()?;
+            let fail = |e: &str| {
+                log::warn!("present audit: {e} — freshness will not be measured");
+                dev.destroy_command_pool(pool, None);
+                None::<AuditKit>
+            };
+            let Ok(cmds) = dev.allocate_command_buffers(
+                &vk::CommandBufferAllocateInfo::default()
+                    .command_pool(pool)
+                    .level(vk::CommandBufferLevel::PRIMARY)
+                    .command_buffer_count(1),
+            ) else {
+                return fail("cannot allocate the audit command buffer");
+            };
+            let Ok(fence) = dev.create_fence(&vk::FenceCreateInfo::default(), None) else {
+                return fail("cannot create the audit fence");
+            };
+            let Ok(buf) = dev.create_buffer(
+                &vk::BufferCreateInfo::default()
+                    .size(bytes)
+                    .usage(vk::BufferUsageFlags::TRANSFER_DST)
+                    .sharing_mode(vk::SharingMode::EXCLUSIVE),
+                None,
+            ) else {
+                dev.destroy_fence(fence, None);
+                return fail("cannot create the audit buffer");
+            };
+            let req = dev.get_buffer_memory_requirements(buf);
+            // HOST_COHERENT so the comparison needs no invalidate — one less way for the probe to
+            // report a divergence that is its own artefact.
+            let mem = self
+                .find_mem(
+                    req.memory_type_bits,
+                    vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
+                )
+                .ok()
+                .and_then(|t| {
+                    dev.allocate_memory(
+                        &vk::MemoryAllocateInfo::default()
+                            .allocation_size(req.size)
+                            .memory_type_index(t),
+                        None,
+                    )
+                    .ok()
+                });
+            let Some(mem) = mem else {
+                dev.destroy_buffer(buf, None);
+                dev.destroy_fence(fence, None);
+                return fail("no host-visible coherent memory for the audit buffer");
+            };
+            let ptr = dev
+                .bind_buffer_memory(buf, mem, 0)
+                .ok()
+                .and_then(|()| dev.map_memory(mem, 0, bytes, vk::MemoryMapFlags::empty()).ok());
+            let Some(ptr) = ptr else {
+                dev.destroy_buffer(buf, None);
+                dev.free_memory(mem, None);
+                dev.destroy_fence(fence, None);
+                return fail("cannot map the audit buffer");
+            };
+            Some(AuditKit { pool, cmd: cmds[0], fence, buf, mem, ptr: ptr as usize, size: bytes })
+        }
+    }
+
     /// Is there a single-sample resident colour surface for `target` at this size RIGHT NOW?
     ///
     /// Exists so the present path can sample residency **before** it invalidates it. `present_scanout_`
@@ -6505,27 +6680,40 @@ impl HostGpu {
         r.color_valid = true;
         // The readback buffer only describes the last frame if the last frame went THROUGH it. A
         // zero-copy present writes the guest's pages directly and leaves an older frame here, so
-        // comparing would report a divergence that is an artefact of this probe.
-        if !ss.rb_fresh {
-            r.readback_bypassed = true;
-            return r;
-        }
-        if !ss.rb_coherent {
-            let range = [vk::MappedMemoryRange::default()
-                .memory(ss.rb_mem)
-                .offset(0)
-                .size(vk::WHOLE_SIZE)];
-            // A failed invalidate means the comparison below would read stale CPU cache lines and
-            // report a divergence that is an artefact of this probe, not of the pipeline. Say so
-            // rather than produce a number that looks like evidence.
-            if unsafe { self.device.invalidate_mapped_memory_ranges(&range) }.is_err() {
-                r.invalidate_failed = true;
-                return r;
+        // comparing IT would report a divergence that is an artefact of this probe. That is the path
+        // the compositor actually takes, so bailing here left the freshness question permanently
+        // unanswered. Take the pixels from the IMAGE instead — which is where the resident-encode
+        // design would read them from anyway, so this measures the thing that matters.
+        let host_ptr = if ss.rb_fresh {
+            if !ss.rb_coherent {
+                let range = [vk::MappedMemoryRange::default()
+                    .memory(ss.rb_mem)
+                    .offset(0)
+                    .size(vk::WHOLE_SIZE)];
+                // A failed invalidate means the comparison below would read stale CPU cache lines and
+                // report a divergence that is an artefact of this probe, not of the pipeline. Say so
+                // rather than produce a number that looks like evidence.
+                if unsafe { self.device.invalidate_mapped_memory_ranges(&range) }.is_err() {
+                    r.invalidate_failed = true;
+                    return r;
+                }
             }
-        }
-        // SAFETY: `rb_ptr` maps at least `bytes` (the scratch was built for this exact w*h*4), and the
-        // caller bounds-checked `guest` for the same length against a single guest mapping.
-        let host = unsafe { std::slice::from_raw_parts(ss.rb_ptr as *const u8, bytes) };
+            ss.rb_ptr
+        } else {
+            r.readback_bypassed = true;
+            match self.audit_capture(ss, width, height, bytes as u64) {
+                Some(p) => {
+                    r.image_read = true;
+                    p
+                }
+                // Best-effort: a failed capture means NO measurement, never a wrong one.
+                None => return r,
+            }
+        };
+        // SAFETY: `host_ptr` maps at least `bytes` — either `rb_ptr` (the scratch was built for this
+        // exact surface) or the audit buffer (sized for `bytes` and just filled by a fence-waited
+        // copy) — and the caller bounds-checked `guest` for the same length against one guest mapping.
+        let host = unsafe { std::slice::from_raw_parts(host_ptr as *const u8, bytes) };
         let gst = unsafe { std::slice::from_raw_parts(guest, bytes) };
         let mut diff = 0usize;
         let mut first = usize::MAX;
@@ -11946,6 +12134,89 @@ mod tests {
             dealloc(a, layout);
             dealloc(b, layout);
         }
+    }
+
+    /// THE PRESENT-AUDIT GATE, on the path that actually runs.
+    ///
+    /// The present audit answers one question — is the host-resident surface the frame the viewer
+    /// should see — and the whole resident-encode design is staked on the answer. On the compositor's
+    /// real path it could not answer at all: the zero-copy write-back has the GPU write the guest's
+    /// pages straight from the image, so the readback staging buffer the audit compared against still
+    /// held an older frame, and the audit correctly refused to compare rather than report a divergence
+    /// that was its own artefact. Correct, and permanently uninformative.
+    ///
+    /// So it now takes the pixels from the IMAGE. This test is what says that copy is real: render a
+    /// frame zero-copy into a page-aligned buffer standing in for the guest scanout, then audit that
+    /// buffer against the surface. `readback_bypassed` must still be true (nothing went through the
+    /// staging buffer), `image_read` must be true (the audit went to the image instead), and `exact`
+    /// must hold — the image and the pages the GPU wrote from it are the same frame.
+    ///
+    /// A green `exact` here is the host-side half of the gate. It does NOT prove the live hit rate on
+    /// a desktop, which only the deployed `[PRESENT-VERIFY]` line can report; it proves the instrument
+    /// reports `exact` when the pixels really do match, which is what makes that line worth reading.
+    #[test]
+    #[ignore = "needs a real GPU"]
+    fn the_present_audit_reads_the_image_when_the_readback_was_bypassed() {
+        use std::alloc::{alloc_zeroed, dealloc, Layout};
+        std::env::set_var("INFINIGPU_SCRATCH_CACHE", "1");
+        let gpu = match HostGpu::open() {
+            Ok(g) => g,
+            Err(e) => {
+                eprintln!("skipping: no GPU ({e})");
+                return;
+            }
+        };
+        if !gpu.supports_zerocopy_scanout() {
+            eprintln!("skipping: no VK_EXT_external_memory_host on {}", gpu.device_name());
+            return;
+        }
+        let (w, h) = (256u32, 256u32);
+        let size = (w * h * 4) as usize;
+        const TARGET: u64 = 0x7_0000_0000;
+        let align = 4096usize;
+        let layout = Layout::from_size_align(size.div_ceil(align) * align, align).expect("layout");
+        // SAFETY: nonzero layout; zeroed, then written by the GPU, then freed with the same layout.
+        let buf = unsafe { alloc_zeroed(layout) };
+        assert!(!buf.is_null(), "alloc");
+
+        gpu.render_forwarded_present_into(
+            w,
+            h,
+            [0.02, 0.02, 0.03, 1.0],
+            PassLoad::Clear,
+            0,
+            1,
+            TARGET,
+            true,
+            Some((buf as usize, size)),
+            &ForwardedDraw::builtin_triangle(),
+            |_| panic!("the present callback ran — this test needs the ZERO-COPY write-back"),
+        )
+        .expect("zero-copy render");
+
+        // `resident_before` is what the device samples ahead of its own invalidation; nothing has
+        // invalidated here, so the live flag is the truth either way — pass false to prove that.
+        let r = gpu.verify_scanout(TARGET, w, h, buf as *const u8, false);
+        eprintln!(
+            "audit: hit={} valid={} rb_bypassed={} img_read={} exact={} diff={}B",
+            r.hit, r.color_valid, r.readback_bypassed, r.image_read, r.exact, r.diff_bytes
+        );
+        assert!(r.hit, "no resident surface for the target this frame was just rendered into");
+        assert!(r.color_valid, "the surface exists but claims to hold nothing");
+        assert!(
+            r.readback_bypassed,
+            "the readback staging buffer was fresh — this test is not exercising the zero-copy path \
+             it exists for"
+        );
+        assert!(r.image_read, "the audit gave up instead of reading the image");
+        assert!(
+            r.exact,
+            "the resident image and the guest pages the GPU wrote FROM it differ in {} bytes \
+             (first at {:#x}) — either the capture read the wrong thing or residency is not what it \
+             claims",
+            r.diff_bytes, r.first_off
+        );
+        unsafe { dealloc(buf, layout) };
     }
 
     /// ZERO-COPY WRITE-BACK ON A NON-4-BYTE TARGET — **the detector for a range sized in the wrong

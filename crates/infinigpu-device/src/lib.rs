@@ -3643,7 +3643,7 @@ impl InfinigpuBackend {
                             "[PRESENT-VERIFY] audits={audits} hit={}/{audits} exact={}/{audits} \
                              this: hit={} valid={} res_before={resident_before} exact={} \
                              diff={}B first={:#x} fmt={} samples={} \
-                             inval_fail={} rb_bypassed={}",
+                             inval_fail={} rb_bypassed={} img_read={}",
                             self.present_verify_hit,
                             self.present_verify_exact,
                             r.hit,
@@ -3654,10 +3654,13 @@ impl InfinigpuBackend {
                             r.format,
                             r.samples,
                             r.invalidate_failed,
-                            // Zero-copy present: the GPU wrote the guest's pages itself, so there is
-                            // no host copy of this frame to compare them against. `exact=false` here
-                            // means "not measured", not "diverged" — say which.
-                            r.readback_bypassed
+                            // Zero-copy present: the GPU wrote the guest's pages itself, so the
+                            // readback staging buffer holds an older frame. `img_read` says the
+                            // comparison was made against a fresh copy of the resident IMAGE instead —
+                            // the pixels a resident encoder would read. With `rb_bypassed=true` and
+                            // `img_read=false`, `exact=false` means "not measured", not "diverged".
+                            r.readback_bypassed,
+                            r.image_read
                         );
                     }
                 }
