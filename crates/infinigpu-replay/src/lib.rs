@@ -997,6 +997,11 @@ pub struct HostGpu {
     /// supports importing a host pointer as `VkDeviceMemory`. Lets the GPU DMA a rendered frame
     /// **straight into the guest scanout** (memfd-backed guest RAM), skipping the CPU readback copy.
     ext_mem_host: Option<ash::ext::external_memory_host::Device>,
+    /// Export a rendered surface, and a completion signal for it, to a consumer outside this device
+    /// — the encoder reading the frame where it already lives. `None` when the driver lacks the
+    /// extension, which is a reason to copy the frame out, never to pretend an export happened.
+    ext_mem_fd: Option<ash::khr::external_memory_fd::Device>,
+    ext_sem_fd: Option<ash::khr::external_semaphore_fd::Device>,
     /// The alignment a host pointer must satisfy to be imported (`minImportedHostPointerAlignment`,
     /// 4096 on NVIDIA); 0 when import is unsupported.
     host_ptr_align: u64,
@@ -2126,6 +2131,29 @@ pub struct VerifyReport {
     /// information in that case — reported rather than silently compared, because comparing a stale
     /// readback against a fresh scanout produces a divergence that is an artefact of the probe.
     pub readback_bypassed: bool,
+}
+
+/// A resident colour surface handed to a consumer outside this device — see
+/// [`HostGpu::export_scanout_fd`].
+///
+/// `fd` is OWNED: close it, or every exported frame leaks a descriptor. Deliberately NOT a type with
+/// a `Drop` that closes it, because the consumer this exists for (CUDA's
+/// `cuImportExternalMemory`) takes ownership of the fd on success and closes it itself; a `Drop`
+/// here would double-close on the happy path, which is worse than a leak on the error path.
+#[derive(Debug)]
+pub struct ExportedSurface {
+    pub fd: i32,
+    /// The whole allocation, which is what an importer must map — NOT `width*height*4`. A tiled
+    /// image's allocation is larger than its pixels, and importing the pixel count would fail or,
+    /// worse, succeed against a truncated view.
+    pub size: u64,
+    pub width: u32,
+    pub height: u32,
+    /// The **`VkFormat`** the surface was created with, as its raw value (37 = `R8G8B8A8_UNORM`,
+    /// 44 = `B8G8R8A8_UNORM`) — NOT the wire texture-format tag, which is a different numbering.
+    /// An importer needs this to interpret the bytes, and it is reported rather than assumed
+    /// because the guest chooses the channel order and the host renders in it.
+    pub format: i32,
 }
 
 /// Every sample count a scratch surface may exist at, in probe order. Single-sample first because it
@@ -3322,6 +3350,16 @@ impl HostGpu {
         let want_dma_buf = want_fd && has_ext(ash::ext::external_memory_dma_buf::NAME);
         // Fix D: import a host pointer (the guest scanout) as VkDeviceMemory for zero-copy writeback.
         let want_mem_host = has_ext(ash::ext::external_memory_host::NAME);
+        // The OTHER direction: EXPORT a rendered surface, and a signal saying when it is finished, to
+        // a consumer outside this device — a CUDA/NVENC encoder reading the frame where it already
+        // lives instead of being handed 8.3 MB of host bytes through a pipe.
+        //
+        // The semaphore matters as much as the memory. Without it the only way to tell an external
+        // encoder the render is done is the CPU fence this code already waits on, which serialises
+        // render and encode on the submit thread; with it the encoder's queue waits on the GPU and
+        // the two overlap. Enabled together because a design that exports the image and then blocks
+        // on the CPU has given back most of what the export bought.
+        let want_sem_fd = has_ext(ash::khr::external_semaphore_fd::NAME);
         let mut enabled_exts: Vec<*const c_char> = Vec::new();
         if want_fd {
             enabled_exts.push(ash::khr::external_memory_fd::NAME.as_ptr());
@@ -3331,6 +3369,9 @@ impl HostGpu {
         }
         if want_mem_host {
             enabled_exts.push(ash::ext::external_memory_host::NAME.as_ptr());
+        }
+        if want_sem_fd {
+            enabled_exts.push(ash::khr::external_semaphore_fd::NAME.as_ptr());
         }
         // Feature PARITY (own-remoting goal: the VM can do everything the host GPU can — OpenGL via
         // zink, Vulkan, DXVK/VKD3D). The forwarded model replays the app's SPIR-V + pipeline state on
@@ -3404,6 +3445,12 @@ impl HostGpu {
         } else {
             (None, 0)
         };
+        // The export side of the interop, kept as loaded entry points rather than a bool so a caller
+        // that has one cannot call the other's functions by accident.
+        let ext_mem_fd =
+            want_fd.then(|| ash::khr::external_memory_fd::Device::new(&instance, &device));
+        let ext_sem_fd =
+            want_sem_fd.then(|| ash::khr::external_semaphore_fd::Device::new(&instance, &device));
 
         // Fix A: pipeline/shader caching on by default; INFINIGPU_PIPELINE_CACHE=0/false restores
         // the per-submit compile path so the owner can measure the tail before/after on one binary.
@@ -3480,6 +3527,8 @@ impl HostGpu {
                 .unwrap_or(0),
             ext_mem_host,
             host_ptr_align,
+            ext_mem_fd,
+            ext_sem_fd,
             guest_imports: Mutex::new(HashMap::new()),
             desc_set_layouts: Mutex::new(DescLayoutCache::default()),
             // Fix F: default ON, gated behind the pipeline cache (same lifetime discipline).
@@ -3601,6 +3650,88 @@ impl HostGpu {
             }
         }
         out
+    }
+
+    /// Hand the resident colour surface for `target` to a consumer outside this device as an OS
+    /// handle, so an encoder can read the frame where it already lives.
+    ///
+    /// Returns `None` — never an error and never a partial handle — whenever the surface cannot be
+    /// exported: no such surface, the driver lacks `VK_KHR_external_memory_fd`, or the memory was not
+    /// allocated exportable (see [`Self::build_sized_scratch`], where that decision is made and
+    /// cannot be revisited). Every `None` means the caller must move the frame the old way.
+    ///
+    /// **The returned fd is owned by the caller** and must be closed, or the export leaks a file
+    /// descriptor per call. It is a reference to the memory, not a copy of it: the surface keeps
+    /// being rendered into, so a consumer that reads it without waiting for the frame's completion
+    /// reads a torn frame. That signal is a separate object — see [`Self::export_frame_semaphore`].
+    pub fn export_scanout_fd(
+        &self,
+        target: u64,
+        width: u32,
+        height: u32,
+    ) -> Option<ExportedSurface> {
+        let ext = self.ext_mem_fd.as_ref()?;
+        let cache = self.scratch_cache.lock().unwrap_or_else(|e| e.into_inner());
+        let (key, ss) = cache
+            .iter()
+            .find(|(k, ss)| k.0 == target && k.1 == width && k.2 == height && ss.samples == 1)?;
+        if !ss.color_valid {
+            return None;
+        }
+        let info = vk::MemoryGetFdInfoKHR::default()
+            .memory(ss.img_mem)
+            .handle_type(vk::ExternalMemoryHandleTypeFlags::OPAQUE_FD);
+        // SAFETY: `img_mem` is live for as long as the cache entry, and the guard is still held.
+        let fd = unsafe { ext.get_memory_fd(&info) }.ok()?;
+        Some(ExportedSurface {
+            fd,
+            size: unsafe { self.device.get_image_memory_requirements(ss.image) }.size,
+            width,
+            height,
+            format: key.3,
+        })
+    }
+
+    /// Create a semaphore an external consumer can wait on, so it learns the frame is finished from
+    /// the GPU rather than from this process's CPU fence.
+    ///
+    /// Without this the only completion signal available to an encoder is
+    /// [`Self::wait_fence`], which is a CPU block on the submit thread: render and encode would run
+    /// strictly one after the other and the export would have bought a copy but not the overlap.
+    /// With it, the encoder's queue waits on the GPU and the next frame's render proceeds meanwhile.
+    ///
+    /// **The returned fd is owned by the caller**, on the same terms as
+    /// [`Self::export_scanout_fd`] — CUDA's `cuImportExternalSemaphore` takes it. The semaphore
+    /// object itself stays owned here and is returned so the caller can pass it to
+    /// `vkQueueSubmit`'s signal list; destroy it with [`Self::destroy_exported_semaphore`].
+    pub fn export_frame_semaphore(&self) -> Option<(vk::Semaphore, i32)> {
+        let ext = self.ext_sem_fd.as_ref()?;
+        let mut export = vk::ExportSemaphoreCreateInfo::default()
+            .handle_types(vk::ExternalSemaphoreHandleTypeFlags::OPAQUE_FD);
+        let info = vk::SemaphoreCreateInfo::default().push_next(&mut export);
+        // SAFETY: `info` outlives the call; the semaphore is returned to the caller to destroy.
+        let sem = unsafe { self.device.create_semaphore(&info, None) }.ok()?;
+        let get = vk::SemaphoreGetFdInfoKHR::default()
+            .semaphore(sem)
+            .handle_type(vk::ExternalSemaphoreHandleTypeFlags::OPAQUE_FD);
+        match unsafe { ext.get_semaphore_fd(&get) } {
+            Ok(fd) => Some((sem, fd)),
+            Err(_) => {
+                // A semaphore nobody can wait on is useless and would otherwise leak.
+                unsafe { self.device.destroy_semaphore(sem, None) };
+                None
+            }
+        }
+    }
+
+    /// Destroy a semaphore from [`Self::export_frame_semaphore`]. Separate because the caller decides
+    /// when the consumer is done with it, and destroying one still queued for signal is invalid.
+    ///
+    /// # Safety
+    /// No submit may still be pending on `sem`, and the exported fd must already be closed (or owned
+    /// by an importer that has finished with it).
+    pub unsafe fn destroy_exported_semaphore(&self, sem: vk::Semaphore) {
+        self.device.destroy_semaphore(sem, None);
     }
 
     /// Fix D: whether this device can DMA a rendered frame straight into an imported guest pointer
@@ -10026,37 +10157,57 @@ impl HostGpu {
         let size = width as u64 * height as u64 * 4;
         let mut sc = RenderScratch::new(dev);
 
-        let image = unsafe {
-            dev.create_image(
-                &vk::ImageCreateInfo::default()
-                    .image_type(vk::ImageType::TYPE_2D)
-                    .format(format)
-                    .extent(vk::Extent3D { width, height, depth: 1 })
-                    .mip_levels(1)
-                    .array_layers(1)
-                    .samples(vk::SampleCountFlags::TYPE_1)
-                    .tiling(vk::ImageTiling::OPTIMAL)
-                    // TRANSFER_DST (item-6 gate 6) so a LOAD segment can seed this image with the
-                    // render target's current contents before the pass — a real LOAD_OP_LOAD needs
-                    // the pixels physically in the image, not blended in afterwards on the CPU.
-                    .usage(
-                        vk::ImageUsageFlags::COLOR_ATTACHMENT
-                            | vk::ImageUsageFlags::TRANSFER_SRC
-                            | vk::ImageUsageFlags::TRANSFER_DST,
-                    )
-                    .initial_layout(vk::ImageLayout::UNDEFINED),
-                None,
-            )?
-        };
+        // EXPORTABLE when the driver allows it, because exportability is decided HERE and cannot be
+        // added later: an image must be created with `VkExternalMemoryImageCreateInfo` and its memory
+        // allocated with `VkExportMemoryAllocateInfo`, or `vkGetMemoryFdKHR` on it is invalid usage.
+        // A surface built without this can only ever leave the GPU as a copy, which is the entire
+        // cost the resident-encode path exists to remove — so the decision is taken for every colour
+        // surface, once, at build time, rather than discovered to be impossible later.
+        //
+        // `exportable_scanout_handles` was measured on this A5000 to return `opaque_fd` and NOT
+        // `dma_buf` for exactly these creation parameters, so opaque fd is what is asked for.
+        let exportable = self.ext_mem_fd.is_some()
+            && self
+                .exportable_scanout_handles(format)
+                .contains(&vk::ExternalMemoryHandleTypeFlags::OPAQUE_FD);
+        let mut ext_img = vk::ExternalMemoryImageCreateInfo::default()
+            .handle_types(vk::ExternalMemoryHandleTypeFlags::OPAQUE_FD);
+        let mut img_info = vk::ImageCreateInfo::default()
+            .image_type(vk::ImageType::TYPE_2D)
+            .format(format)
+            .extent(vk::Extent3D { width, height, depth: 1 })
+            .mip_levels(1)
+            .array_layers(1)
+            .samples(vk::SampleCountFlags::TYPE_1)
+            .tiling(vk::ImageTiling::OPTIMAL)
+            // TRANSFER_DST (item-6 gate 6) so a LOAD segment can seed this image with the
+            // render target's current contents before the pass — a real LOAD_OP_LOAD needs
+            // the pixels physically in the image, not blended in afterwards on the CPU.
+            .usage(
+                vk::ImageUsageFlags::COLOR_ATTACHMENT
+                    | vk::ImageUsageFlags::TRANSFER_SRC
+                    | vk::ImageUsageFlags::TRANSFER_DST,
+            )
+            .initial_layout(vk::ImageLayout::UNDEFINED);
+        if exportable {
+            img_info = img_info.push_next(&mut ext_img);
+        }
+        let image = unsafe { dev.create_image(&img_info, None)? };
         sc.image = image;
         let img_req = unsafe { dev.get_image_memory_requirements(image) };
+        let mut export_info = vk::ExportMemoryAllocateInfo::default()
+            .handle_types(vk::ExternalMemoryHandleTypeFlags::OPAQUE_FD);
+        let mut alloc_info = vk::MemoryAllocateInfo::default()
+            .allocation_size(img_req.size)
+            .memory_type_index(
+                self.find_mem(img_req.memory_type_bits, vk::MemoryPropertyFlags::DEVICE_LOCAL)?,
+            );
+        if exportable {
+            alloc_info = alloc_info.push_next(&mut export_info);
+        }
         let img_mem = unsafe {
             dev.allocate_memory(
-                &vk::MemoryAllocateInfo::default()
-                    .allocation_size(img_req.size)
-                    .memory_type_index(
-                        self.find_mem(img_req.memory_type_bits, vk::MemoryPropertyFlags::DEVICE_LOCAL)?,
-                    ),
+                &alloc_info,
                 None,
             )?
         };
@@ -11153,6 +11304,81 @@ mod tests {
                 if names.is_empty() { "NONE — the encoder cannot take this image".into() } else { names.join(", ") }
             );
         }
+    }
+
+    /// **The frame can leave the GPU as a handle, not as bytes.** Renders a real frame, then exports
+    /// the surface it landed in and the completion signal for it.
+    ///
+    /// This is the foundation the resident-encode path stands on, and every part of it is a claim
+    /// that only a run can settle. Exportability is decided at ALLOCATION time — an image built
+    /// without `VkExternalMemoryImageCreateInfo`, or memory without `VkExportMemoryAllocateInfo`,
+    /// cannot be exported later no matter what the format properties say — so a driver that reports
+    /// `opaque_fd` as an exportable handle type and a build path that forgets to ask for it produce
+    /// exactly the same silence. Asserting on a real fd is what distinguishes them.
+    ///
+    /// The size assertion matters too: a tiled image's allocation is larger than its pixel count, and
+    /// an importer handed `width*height*4` would map a truncated view of it.
+    #[test]
+    #[ignore = "needs a Vulkan GPU"]
+    fn a_rendered_surface_exports_as_a_real_fd() {
+        use std::os::fd::{FromRawFd, OwnedFd};
+        std::env::set_var("INFINIGPU_SCRATCH_CACHE", "1");
+        let gpu = match HostGpu::open() {
+            Ok(g) => g,
+            Err(e) => {
+                eprintln!("skipping: no GPU ({e})");
+                return;
+            }
+        };
+        let (w, h) = (256u32, 256u32);
+        const TARGET: u64 = 0x6_0000_0000;
+        if gpu.exportable_scanout_handles(vk::Format::R8G8B8A8_UNORM).is_empty() {
+            eprintln!("skipping: {} exports no handle type for a colour surface", gpu.device_name());
+            return;
+        }
+        // A surface only exists once something has rendered into it, and only advertises itself once
+        // the render completed — so render first, and to an addressable target.
+        gpu.render_forwarded_present(
+            w, h, [0.02, 0.02, 0.03, 1.0], PassLoad::Clear, 0, 1, TARGET, true,
+            &ForwardedDraw::builtin_triangle(), |_| true,
+        )
+        .expect("render");
+
+        let ex = gpu.export_scanout_fd(TARGET, w, h).expect(
+            "the surface must export — the driver reports opaque_fd as exportable, so a None here \
+             means the allocation did not ask for it",
+        );
+        eprintln!(
+            "export: fd={} size={} ({}x{} fmt={}), pixels={}",
+            ex.fd, ex.size, ex.width, ex.height, ex.format, w * h * 4
+        );
+        assert!(ex.fd >= 0, "an exported handle must be a real descriptor");
+        assert!(
+            ex.size >= (w * h * 4) as u64,
+            "the reported size must cover the whole allocation, not just the pixels"
+        );
+        // Take ownership so the test does not leak the descriptor it just proved we can create.
+        drop(unsafe { OwnedFd::from_raw_fd(ex.fd) });
+
+        // The other half: a completion signal an external queue can wait on.
+        match gpu.export_frame_semaphore() {
+            Some((sem, fd)) => {
+                eprintln!("export: semaphore fd={fd}");
+                assert!(fd >= 0);
+                drop(unsafe { OwnedFd::from_raw_fd(fd) });
+                unsafe { gpu.destroy_exported_semaphore(sem) };
+            }
+            None => eprintln!(
+                "NOTE: no exportable semaphore — an encoder would have to wait on the CPU fence, \
+                 serialising render and encode"
+            ),
+        }
+
+        // An address nothing has rendered to has no surface, and must not invent one.
+        assert!(
+            gpu.export_scanout_fd(0xDEAD_0000, w, h).is_none(),
+            "exporting an unknown target must fail rather than hand back some other frame"
+        );
     }
 
     /// The WRITE half: delivering into the guest's imported pages must land the same bytes the
