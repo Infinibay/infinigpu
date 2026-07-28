@@ -755,6 +755,20 @@ struct ForwardedCmdListTail {
    * 1.0, which is the pipeline's default and needs no channel.
    */
   uint32_t polygon_mode;
+  /**
+   * Input-assembly state that is not the topology (`input_flags`, ABI 0.30). Bit 0 is
+   * PRIMITIVE_RESTART: the index equal to the index type's maximum (0xFFFF / 0xFFFFFFFF) ends the
+   * current strip or fan instead of naming a vertex. `0` ⇒ the pre-0.30 defaults, so a zero-filled
+   * tail assembles primitives exactly as it always did. Its own word for the same reason
+   * `polygon_mode` and `raster_samples` got theirs: `raster_flags` is out of bits.
+   *
+   * Omitting it was not benign. `vkCmdSetPrimitiveRestartEnable` was an empty body and the state was
+   * nowhere on the wire, but the damage landed before the host: `infinigpu_draw_stream_span` counts
+   * every index as a real vertex reference, so ONE sentinel made `need` 65536 (or 4294967296), blew
+   * the bound-buffer check and refused the WHOLE SUBMIT with VK_ERROR_UNKNOWN. Not a wrong picture —
+   * no picture. `glPrimitiveRestartIndex` is core in OpenGL 3.1, this stack's target.
+   */
+  uint32_t input_flags;
 };
 
 /**

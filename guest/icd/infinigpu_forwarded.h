@@ -130,6 +130,14 @@
 #define INFINIGPU_POLYGON_MODE_POINT 2u
 #define INFINIGPU_POLYGON_MODE_MAX   INFINIGPU_POLYGON_MODE_POINT
 
+/* Mirror of infinigpu_abi::wire::input_flags (ABI 0.30 — ForwardedCmdListTail.input_flags).
+ * PRIMITIVE_RESTART: the index equal to the index type's maximum (0xFFFF / 0xFFFFFFFF) ends the
+ * current strip or fan rather than naming a vertex. Clear ⇒ disabled, which is what every payload
+ * before 0.30 meant. Only the FIXED index is expressible — Vulkan restarts on the type's maximum and
+ * nothing else, while GL lets the app choose one; zink already rewrites the index buffer when the
+ * app's restart index is not the maximum, so one bit is enough. */
+#define INFINIGPU_INPUT_PRIMITIVE_RESTART 0x1u
+
 /* Mirror of infinigpu_abi::wire::tex_format (ABI 0.16 — TextureDescWire.format). Sampled-texture pixel
  * formats; 0 = RGBA8_UNORM (the pre-0.16 default, so a zero field is byte-compatible). data_len =
  * width*height*bytes_per_pixel. Keep in sync with the Rust `tex_format` module + `map_tex_format`. */
@@ -390,6 +398,10 @@
  * one-liner (dynamic value if the pipeline declared it dynamic AND the app set it, else the
  * pipeline's static blendConstants). */
 #define INFINIGPU_DYN_BLEND_CONSTANTS (1u << 6)
+/* ABI 0.30: VK_DYNAMIC_STATE_PRIMITIVE_RESTART_ENABLE. Resolved in infinigpu_sync.c for the same
+ * reason the blend constants are — a single bit's select is one line, and the pure resolver's
+ * signature is pinned by the off-VM conformance crate. */
+#define INFINIGPU_DYN_PRIMITIVE_RESTART (1u << 7)
 
 /* Wire structs whose bytes this encoder copies (defined in the generated infinigpu_abi.h). Only
  * pointers appear in the prototype, so a forward declaration keeps this header light. */
@@ -521,7 +533,7 @@ size_t infinigpu_encode_forwarded_cmdlist(
     uint32_t raster_samples,
     /* ABI 0.28 POLYGON MODE. VkPolygonMode verbatim (0 FILL / 1 LINE / 2 POINT) — the channel that
      * lets the ICD advertise `fillModeNonSolid` truthfully instead of rasterizing wireframe filled. */
-    uint32_t polygon_mode);
+    uint32_t polygon_mode, uint32_t input_flags);
 
 /* ---- ABI 0.24 SEGMENT BATCHING -------------------------------------------------------------- */
 

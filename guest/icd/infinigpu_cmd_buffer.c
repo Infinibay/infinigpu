@@ -400,6 +400,7 @@ infinigpu_capture_state(const struct infinigpu_cmd_buffer *cmd, struct infinigpu
    p->dyn_depth_write = cmd->dyn_depth_write;
    p->dyn_depth_compare = cmd->dyn_depth_compare;
    p->dyn_topology = cmd->dyn_topology;
+   p->dyn_primitive_restart = cmd->dyn_primitive_restart;
    memcpy(p->dyn_blend_constants, cmd->dyn_blend_constants, sizeof(p->dyn_blend_constants));
    /* DEPTH RESIDENCY (ABI 0.21): whether THIS segment must preserve the depth attachment. Latched true
     * for a pass's second and later segments by infinigpu_record_draw, so a pass whose loadOp cleared
@@ -448,7 +449,8 @@ infinigpu_state_differs(const struct infinigpu_cmd_buffer *cmd,
    if (cmd->dyn_set_mask != p->dyn_set_mask || cmd->dyn_cull_mode != p->dyn_cull_mode ||
        cmd->dyn_front_face != p->dyn_front_face || cmd->dyn_depth_test != p->dyn_depth_test ||
        cmd->dyn_depth_write != p->dyn_depth_write ||
-       cmd->dyn_depth_compare != p->dyn_depth_compare || cmd->dyn_topology != p->dyn_topology)
+       cmd->dyn_depth_compare != p->dyn_depth_compare || cmd->dyn_topology != p->dyn_topology ||
+       cmd->dyn_primitive_restart != p->dyn_primitive_restart)
       return true;
    /* ABI 0.21: the wire carries ONE set of blend constants per submit, so a glBlendColor change between
     * two draws has to split the segment — otherwise the later draws would blend with the earlier
@@ -998,7 +1000,12 @@ infinigpu_CmdSetDepthBiasEnable(VkCommandBuffer commandBuffer, VkBool32 depthBia
 
 VKAPI_ATTR void VKAPI_CALL
 infinigpu_CmdSetPrimitiveRestartEnable(VkCommandBuffer commandBuffer,
-                                       VkBool32 primitiveRestartEnable) { }
+                                       VkBool32 primitiveRestartEnable)
+{
+   VK_FROM_HANDLE(infinigpu_cmd_buffer, cmd, commandBuffer);
+   cmd->dyn_primitive_restart = primitiveRestartEnable;
+   cmd->dyn_set_mask |= INFINIGPU_DYN_PRIMITIVE_RESTART;
+}
 
 VKAPI_ATTR void VKAPI_CALL
 infinigpu_CmdBindDescriptorSets(VkCommandBuffer commandBuffer,
@@ -1605,17 +1612,8 @@ infinigpu_CmdEndTransformFeedbackEXT(VkCommandBuffer commandBuffer, uint32_t fir
                                      uint32_t counterBufferCount, const VkBuffer *pCounterBuffers,
                                      const VkDeviceSize *pCounterBufferOffsets) { }
 
-/* The indexed-query pair belongs to VK_EXT_transform_feedback (xfb stream queries). Query pools
- * cannot be created at all (infinigpu_query.c refuses, on purpose and loudly), so these can only
- * ever be reached with a handle that does not exist — but, like the transform-feedback commands,
- * they stay defined rather than leaving a NULL dispatch slot zink can call. */
-VKAPI_ATTR void VKAPI_CALL
-infinigpu_CmdBeginQueryIndexedEXT(VkCommandBuffer commandBuffer, VkQueryPool queryPool,
-                                  uint32_t query, VkQueryControlFlags flags, uint32_t index) { }
-
-VKAPI_ATTR void VKAPI_CALL
-infinigpu_CmdEndQueryIndexedEXT(VkCommandBuffer commandBuffer, VkQueryPool queryPool,
-                                uint32_t query, uint32_t index) { }
+/* The indexed-query pair (VK_EXT_transform_feedback xfb-stream queries) lives in infinigpu_query.c
+ * with the rest of the query state, and shares the plain pair's recorder. */
 
 /* An xfb-counter-driven draw (glDrawTransformFeedback). Without the captured counter we cannot know
  * the vertex count, so this records nothing — the same fail-safe no-op. A real implementation reads

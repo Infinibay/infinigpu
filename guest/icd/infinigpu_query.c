@@ -217,27 +217,50 @@ infinigpu_CmdResetQueryPool(VkCommandBuffer commandBuffer, VkQueryPool _pool,
       infinigpu_query_reset(pool, firstQuery, queryCount);
 }
 
+/* Begin/end shared by the plain entrypoints and the INDEXED pair from VK_EXT_transform_feedback.
+ * `stream` is the xfb vertex stream the indexed form names; 0 for the plain form, which is the only
+ * stream anything here can answer for (see the end helper). */
+static void
+infinigpu_query_begin(struct infinigpu_cmd_buffer *cmd, struct infinigpu_query_pool *pool,
+                      uint32_t query, uint32_t stream)
+{
+   if (!cmd || !pool || query >= pool->count)
+      return;
+   cmd->query_pool = pool;
+   cmd->query_index = query;
+   cmd->query_stream = stream;
+   cmd->query_prims = 0;
+}
+
 VKAPI_ATTR void VKAPI_CALL
 infinigpu_CmdBeginQuery(VkCommandBuffer commandBuffer, VkQueryPool _pool, uint32_t query,
                         VkQueryControlFlags flags)
 {
    VK_FROM_HANDLE(infinigpu_cmd_buffer, cmd, commandBuffer);
    VK_FROM_HANDLE(infinigpu_query_pool, pool, _pool);
-
-   if (!pool || query >= pool->count)
-      return;
-   cmd->query_pool = pool;
-   cmd->query_index = query;
-   cmd->query_prims = 0;
+   infinigpu_query_begin(cmd, pool, query, 0);
 }
 
+/* VK_EXT_transform_feedback's indexed begin — what zink uses for xfb-stream and primitives-generated
+ * queries. It used to be an empty body justified by "query pools cannot be created at all", which was
+ * true when it was written and has not been since: infinigpu_CreateQueryPool returns VK_SUCCESS,
+ * including for VK_QUERY_TYPE_TRANSFORM_FEEDBACK_STREAM_EXT. Only the plain CmdEndQuery ever set
+ * `available`, so a query begun and ended through the indexed pair never became available and
+ * GetQueryPoolResults reported NOT_READY forever — a spin for any caller that waits on it. */
 VKAPI_ATTR void VKAPI_CALL
-infinigpu_CmdEndQuery(VkCommandBuffer commandBuffer, VkQueryPool _pool, uint32_t query)
+infinigpu_CmdBeginQueryIndexedEXT(VkCommandBuffer commandBuffer, VkQueryPool _pool, uint32_t query,
+                                  VkQueryControlFlags flags, uint32_t index)
 {
    VK_FROM_HANDLE(infinigpu_cmd_buffer, cmd, commandBuffer);
    VK_FROM_HANDLE(infinigpu_query_pool, pool, _pool);
+   infinigpu_query_begin(cmd, pool, query, index);
+}
 
-   if (!pool || query >= pool->count || cmd->query_pool != pool)
+static void
+infinigpu_query_end(struct infinigpu_cmd_buffer *cmd, struct infinigpu_query_pool *pool,
+                    uint32_t query)
+{
+   if (!cmd || !pool || query >= pool->count || cmd->query_pool != pool)
       return;
 
    uint64_t *out = &pool->values[(size_t)query * pool->words];
@@ -263,7 +286,10 @@ infinigpu_CmdEndQuery(VkCommandBuffer commandBuffer, VkQueryPool _pool, uint32_t
    }
    case VK_QUERY_TYPE_TRANSFORM_FEEDBACK_STREAM_EXT:
       out[0] = 0;        /* written: capture is a no-op in this driver, so genuinely none */
-      out[1] = prims;    /* needed */
+      /* needed — the primitives that WOULD have been captured. Only stream 0 sees any: nothing here
+       * emits to a non-zero vertex stream (that takes a geometry shader, which this driver does not
+       * remote), so zero is the true answer for those rather than a stand-in. */
+      out[1] = cmd->query_stream == 0 ? prims : 0;
       break;
    case VK_QUERY_TYPE_OCCLUSION:
       /* Conservative: "something passed". See the header comment — this is the one type whose
@@ -278,6 +304,27 @@ infinigpu_CmdEndQuery(VkCommandBuffer commandBuffer, VkQueryPool _pool, uint32_t
    pool->available[query] = true;
    cmd->query_pool = NULL;
    cmd->query_prims = 0;
+   cmd->query_stream = 0;
+}
+
+VKAPI_ATTR void VKAPI_CALL
+infinigpu_CmdEndQuery(VkCommandBuffer commandBuffer, VkQueryPool _pool, uint32_t query)
+{
+   VK_FROM_HANDLE(infinigpu_cmd_buffer, cmd, commandBuffer);
+   VK_FROM_HANDLE(infinigpu_query_pool, pool, _pool);
+   infinigpu_query_end(cmd, pool, query);
+}
+
+/* The indexed end — see infinigpu_CmdBeginQueryIndexedEXT. The stream was recorded at begin, so this
+ * is the same close as the plain form; `index` is not re-read, because a mismatched begin/end pair is
+ * invalid usage and honouring the end's index would answer for a stream the begin never opened. */
+VKAPI_ATTR void VKAPI_CALL
+infinigpu_CmdEndQueryIndexedEXT(VkCommandBuffer commandBuffer, VkQueryPool _pool, uint32_t query,
+                                uint32_t index)
+{
+   VK_FROM_HANDLE(infinigpu_cmd_buffer, cmd, commandBuffer);
+   VK_FROM_HANDLE(infinigpu_query_pool, pool, _pool);
+   infinigpu_query_end(cmd, pool, query);
 }
 
 VKAPI_ATTR VkResult VKAPI_CALL

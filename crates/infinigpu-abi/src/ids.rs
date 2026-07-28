@@ -293,7 +293,20 @@ pub const ABI_MAJOR: u16 = 0;
 /// with the wrong filter on the axis that matters. That is aliasing on every minified texture: not a
 /// failure, just a picture that is quietly worse than the app asked for, which is the kind of defect
 /// this codebase treats as the expensive one.
-pub const ABI_MINOR: u16 = 29;
+/// v30 appends `input_flags` to [`crate::wire::ForwardedCmdListTail`] (136 → 140 B) and defines
+/// [`crate::wire::input_flags::PRIMITIVE_RESTART`] in it. The tail SIZE changed, so gate on
+/// `negotiated_minor >= 30`; a zero word is "restart on nothing", which is what every earlier payload
+/// meant.
+///
+/// Omitting it was never benign. The ICD's `vkCmdSetPrimitiveRestartEnable` was an empty body, so the
+/// state reached neither the wire nor the host — but the loss landed one step earlier, in the guest's
+/// own index-span scan, which counts every index as a real vertex reference. A single `0xFFFF`
+/// sentinel therefore made a draw appear to need 65536 vertices, blew the bound-buffer check, and
+/// refused THE WHOLE SUBMIT with `VK_ERROR_UNKNOWN` — which zink turns into a lost device, i.e. every
+/// later frame in that process blank. Not a wrong picture: no picture. `glPrimitiveRestartIndex` is
+/// core in OpenGL 3.1, the target this stack is held to, and strips with restart are how any mesh
+/// with disjoint pieces is drawn in one call.
+pub const ABI_MINOR: u16 = 30;
 
 /// Packed `ABI_VERSION` register value (`major << 16 | minor`).
 pub const fn abi_version() -> u32 {

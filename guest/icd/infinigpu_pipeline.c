@@ -178,6 +178,12 @@ infinigpu_graphics_pipeline_init(struct infinigpu_device *dev,
    p->topology = ci->pInputAssemblyState
                     ? ci->pInputAssemblyState->topology
                     : VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+   /* ABI 0.30. Primitive restart used to be captured nowhere and forwarded nowhere, and the cost was
+    * not a wrong picture but no picture: the submit-time span scan counts every index as a vertex
+    * reference, so one 0xFFFF sentinel made the draw appear to need 65536 vertices and the whole
+    * submit was refused. `glPrimitiveRestartIndex` is core in OpenGL 3.1. */
+   p->primitive_restart = ci->pInputAssemblyState &&
+                          ci->pInputAssemblyState->primitiveRestartEnable != VK_FALSE;
 
    /* Phase-2b: capture the vertex-input layout across ALL bindings. The wire is single-binding, but zink
     * maps each GL attribute to its own Vulkan binding (position→binding 0, colour→binding 1, …), so
@@ -367,6 +373,9 @@ infinigpu_graphics_pipeline_init(struct infinigpu_device *dev,
             break;
          case VK_DYNAMIC_STATE_PRIMITIVE_TOPOLOGY:
             p->dynamic_mask |= INFINIGPU_DYN_TOPOLOGY;
+            break;
+         case VK_DYNAMIC_STATE_PRIMITIVE_RESTART_ENABLE:
+            p->dynamic_mask |= INFINIGPU_DYN_PRIMITIVE_RESTART;
             break;
          /* ABI 0.21: with this declared, pColorBlendState->blendConstants above is a spec-ignored
           * placeholder and the real value arrives via vkCmdSetBlendConstants. zink declares it on every

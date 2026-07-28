@@ -1138,6 +1138,11 @@ pub struct ForwardedCmdListTail {
     /// Line WIDTH is deliberately not carried: `wideLines` stays off, so the only legal width is
     /// 1.0, which is the pipeline's default and needs no channel.
     pub polygon_mode: u32,
+    /// Input-assembly state that is not the topology ([`input_flags`], ABI 0.30). `0` ⇒ the pre-0.30
+    /// defaults, so a zero-filled tail assembles primitives exactly as it always did. Its own word for
+    /// the same reason `polygon_mode` and `raster_samples` got theirs: [`raster_flags`] is out of bits.
+    /// (The tail SIZE changed 136 → 140 B, so gate on `negotiated_minor >= 30`.)
+    pub input_flags: u32,
 }
 
 /// [`ForwardedCmdListTail::polygon_mode`] values — `VkPolygonMode` verbatim (ABI 0.28).
@@ -1549,6 +1554,32 @@ pub mod tex_format {
             _ => 0,
         }
     }
+}
+
+/// Input-assembly bits ([`ForwardedCmdListTail::input_flags`], ABI 0.30).
+pub mod input_flags {
+    /// **Primitive restart** — the index equal to the index type's maximum (`0xFFFF` for `UINT16`,
+    /// `0xFFFF_FFFF` for `UINT32`) ends the current strip or fan and starts a new one, rather than
+    /// naming a vertex. Clear ⇒ disabled, which is what every payload before 0.30 meant.
+    ///
+    /// **It was not benign to omit.** The guest's `vkCmdSetPrimitiveRestartEnable` was an empty body
+    /// and the state appeared nowhere on the wire, so the host always replayed with restart off — but
+    /// the damage landed before that. `infinigpu_draw_stream_span` counts every index as a real vertex
+    /// reference, so a single sentinel made `need` 65536 (or 4294967296), which blew the
+    /// bound-buffer check and refused THE WHOLE SUBMIT with `VK_ERROR_UNKNOWN`. Not a wrong picture —
+    /// no picture. `glPrimitiveRestartIndex` is core in OpenGL 3.1, which is this stack's target, and
+    /// strips with restart are how any mesh with disjoint pieces is drawn in one call.
+    ///
+    /// Only the FIXED index is expressible: Vulkan restarts on the type's maximum and nothing else,
+    /// while GL lets the app choose one. zink already resolves that mismatch on its side (it rewrites
+    /// the index buffer when the app's restart index is not the maximum), so the wire needs one bit.
+    pub const PRIMITIVE_RESTART: u32 = 1 << 0;
+
+    /// Every bit this ABI revision defines. A decoder rejects a word carrying anything else, the same
+    /// fail-closed rule `polygon_mode` and the texture swizzle follow: a bit we do not know is an
+    /// encoder describing state we cannot honour, and assembling primitives the old way anyway is
+    /// exactly the quiet wrongness this codebase refuses to ship.
+    pub const KNOWN: u32 = PRIMITIVE_RESTART;
 }
 
 /// Sampler configuration bits ([`TextureDescWire::sampler_flags`]).

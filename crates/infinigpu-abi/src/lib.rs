@@ -90,7 +90,7 @@ mod layout_asserts {
     // MSAA count behind desktop GL 3.1). Its trailing
     // VertexAttrWire[]/DrawCmdWire[]/TextureDescWire[] arrays are 4-multiples so they stay 4-aligned,
     // and `[f32; 4]` is 4-aligned too, so appending it introduces no padding.
-    const _: () = assert!(size_of::<ForwardedCmdListTail>() == 136);
+    const _: () = assert!(size_of::<ForwardedCmdListTail>() == 140);
     const _: () = assert!(align_of::<ForwardedCmdListTail>() == 4);
     const _: () = assert!(offset_of!(ForwardedCmdListTail, push_const_len) == 48);
     const _: () = assert!(offset_of!(ForwardedCmdListTail, tex_count) == 52);
@@ -109,6 +109,7 @@ mod layout_asserts {
     const _: () = assert!(offset_of!(ForwardedCmdListTail, instance_data_len) == 124); // 0.23
     const _: () = assert!(offset_of!(ForwardedCmdListTail, raster_samples) == 128); // 0.25
     const _: () = assert!(offset_of!(ForwardedCmdListTail, polygon_mode) == 132); // 0.28
+    const _: () = assert!(offset_of!(ForwardedCmdListTail, input_flags) == 136); // 0.30
     // TextureDescWire: 20 B through ABI 0.18, 28 B in 0.19 (the guest-side (set, binding) the host
     // routes the texture by), 32 B since 0.20 (the sampled-view component swizzle) — each appended
     // after the previous last field so the older prefix keeps every offset.
@@ -174,7 +175,7 @@ mod tests {
             abi_version(),
             (u32::from(ABI_MAJOR) << 16) | u32::from(ABI_MINOR)
         );
-        assert_eq!(abi_version(), 0x0000_001d); // 0.29
+        assert_eq!(abi_version(), 0x0000_001e); // 0.30
     }
 
     /// ABI 0.25. A block-compressed tag has NO bytes-per-pixel, and the danger is that every existing
@@ -284,12 +285,13 @@ mod tests {
         // being misparsed as a 0.23 one (the arrays are carved by stride before every trailing blob).
         assert_eq!(size_of::<wire::VertexAttrWire>(), 16);
         assert_eq!(size_of::<wire::DrawCmdWire>(), 64);
-        // 136 since ABI 0.28 appended `polygon_mode` (132 in 0.25, which appended `raster_samples`);
-        // the 0.23 offsets above are unmoved, which is what keeps this test's instance-stream
-        // assertions meaningful across the growth.
-        assert_eq!(size_of::<wire::ForwardedCmdListTail>(), 136);
+        // 140 since ABI 0.30 appended `input_flags` (136 in 0.28 `polygon_mode`, 132 in 0.25
+        // `raster_samples`); the 0.23 offsets above are unmoved, which is what keeps this test's
+        // instance-stream assertions meaningful across the growth.
+        assert_eq!(size_of::<wire::ForwardedCmdListTail>(), 140);
         assert_eq!(t.raster_samples, 0, "a zero-filled tail is single-sample, i.e. pre-0.25");
         assert_eq!(t.polygon_mode, 0, "a zero-filled tail is FILL, i.e. pre-0.28");
+        assert_eq!(t.input_flags, 0, "a zero-filled tail restarts on nothing, i.e. pre-0.30");
     }
 
     #[test]

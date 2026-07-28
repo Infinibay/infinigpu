@@ -136,6 +136,12 @@ unsafe extern "C" {
         // ABI 0.28 POLYGON MODE, declared for the same reason raster_samples is: the C definition
         // requires it, and an argument the Rust side omits is read off an uninitialised stack slot.
         polygon_mode: u32,
+        // ABI 0.30 INPUT FLAGS (primitive restart), declared for the same reason the two above are:
+        // the C definition requires it, and an argument the Rust side omits is read off an
+        // uninitialised stack slot. It bites harder than its predecessors did — the host now REJECTS
+        // an input_flags word carrying a bit it does not know, so a stale slot does not skew a
+        // fixture, it fails the decode outright.
+        input_flags: u32,
     ) -> usize;
 
     // The EDS1 static-vs-dynamic state resolver the ICD's driver_submit uses to fold the app's
@@ -340,6 +346,9 @@ pub fn encode_forwarded_cmdlist(
             // ABI 0.28 `polygon_mode`: FILL, which is what every payload before 0.28 meant, so the
             // byte-for-byte fixtures are unchanged.
             infinigpu_abi::wire::polygon_mode::FILL,
+            // ABI 0.30 `input_flags`: no primitive restart, which is what every payload before 0.30
+            // meant, so the byte-for-byte fixtures are unchanged.
+            0,
         )
     };
     assert!(n > 0, "C cmdlist encoder returned 0 (degenerate geometry or did not fit)");

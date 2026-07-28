@@ -316,6 +316,11 @@ pub struct Geometry<'a> {
     /// verbatim. `0` is what every pre-0.28 payload meant, so an older or bufferless draw rasterizes
     /// filled exactly as before. Baked into the pipeline, so it is part of the [`PipelineKey`].
     pub polygon_mode: u32,
+    /// [`infinigpu_abi::wire::input_flags`] bitfield (ABI 0.30): primitive restart, for now. `0` ⇒ the
+    /// pre-0.30 defaults, so an older or bufferless draw assembles primitives exactly as before. Baked
+    /// into the pipeline (`primitiveRestartEnable` lives in the input-assembly state), so it is part of
+    /// the [`PipelineKey`].
+    pub input_flags: u32,
     /// [`infinigpu_abi::wire::raster_flags`] bitfield: cull mode, front-face winding, alpha-blend
     /// enable. `0` ⇒ cull NONE / front-face CCW / blend off — the state `build_pipeline` hardcoded
     /// before this field, so a bufferless or older draw is unchanged. Baked into the pipeline (keyed
@@ -1554,6 +1559,10 @@ struct PipelineKey {
     /// identical shaders must not collide on one cached pipeline — the same reason `raster_flags` is
     /// here. Stored as the wire value; `0` (FILL) is what every pre-0.28 key hashed to implicitly.
     polygon_mode: u32,
+    /// Input-assembly flags (ABI 0.30). `primitiveRestartEnable` is pipeline state, so a strip drawn
+    /// with restart and one drawn without must not collide on a cached pipeline — the same reason
+    /// `polygon_mode` is here. `0` is what every pre-0.30 key hashed to implicitly.
+    input_flags: u32,
     /// Colour write mask (ABI 0.17) baked into the pipeline, as `VkColorComponentFlags` bits. `RGBA`
     /// for every pre-0.17 / bufferless path, so their key is unchanged. It cannot ride in
     /// `raster_flags` (that word is out of bits), so it is keyed separately — two draws that differ
@@ -1853,6 +1862,14 @@ fn raster_flags_of(draw: &ForwardedDraw) -> u32 {
 /// above `polygon_mode::MAX` at the trust boundary, so reaching this arm means an in-process caller
 /// built a mode this ash version has no name for, and dropping the frame over it would be worse than
 /// rasterizing it solid.
+/// Whether this draw assembles with PRIMITIVE RESTART (ABI 0.30). A bufferless or pre-0.30 draw has
+/// no `input_flags` word and restarts on nothing, which is what every payload before 0.30 meant.
+fn primitive_restart_of(draw: &ForwardedDraw) -> bool {
+    draw.geometry.as_ref().is_some_and(|g| {
+        g.input_flags & infinigpu_abi::wire::input_flags::PRIMITIVE_RESTART != 0
+    })
+}
+
 fn polygon_mode_of(draw: &ForwardedDraw) -> vk::PolygonMode {
     match draw.geometry.as_ref().map(|g| g.polygon_mode).unwrap_or(0) {
         infinigpu_abi::wire::polygon_mode::LINE => vk::PolygonMode::LINE,
@@ -4316,7 +4333,12 @@ impl HostGpu {
         let vertex_input = vk::PipelineVertexInputStateCreateInfo::default()
             .vertex_binding_descriptions(&bindings)
             .vertex_attribute_descriptions(&attrs);
-        let input_asm = vk::PipelineInputAssemblyStateCreateInfo::default().topology(topology);
+        // ABI 0.30: primitive restart is input-assembly state, so it is baked here (and keyed) rather
+        // than set dynamically. Vulkan restarts on the index type's maximum and nothing else, which is
+        // what the guest already normalises to.
+        let input_asm = vk::PipelineInputAssemblyStateCreateInfo::default()
+            .topology(topology)
+            .primitive_restart_enable(primitive_restart_of(draw));
         let viewport_state = vk::PipelineViewportStateCreateInfo::default()
             .viewport_count(1)
             .scissor_count(1);
@@ -4523,6 +4545,7 @@ impl HostGpu {
             desc_hash: sig.map(|s| s.hash),
             raster_flags: raster_flags_of(draw),
             polygon_mode: draw.geometry.as_ref().map(|g| g.polygon_mode).unwrap_or(0),
+            input_flags: draw.geometry.as_ref().map(|g| g.input_flags).unwrap_or(0),
             color_write_mask: color_write_mask_of(draw),
         };
         let mut cache = self.obj_cache.lock().unwrap_or_else(|e| e.into_inner());
@@ -13298,6 +13321,7 @@ mod tests {
                 storage: None,
                 raster_flags: 0,
                 polygon_mode: 0,
+                input_flags: 0,
                 color_write_mask: 0xf,
                 clear_rect: None,
                 blend_constants: [0.0; 4],
@@ -13597,6 +13621,7 @@ fn main(@location(0) c: vec3<f32>) -> @location(0) vec4<f32> {
                 storage: None,
                 raster_flags: 0,
                 polygon_mode: 0,
+                input_flags: 0,
                 color_write_mask: 0xf,
                 clear_rect: None,
                 blend_constants: [0.0; 4],
@@ -13722,6 +13747,7 @@ fn main(@location(0) c: vec3<f32>) -> @location(0) vec4<f32> {
                 storage: None,
                 raster_flags: 0,
                 polygon_mode: 0,
+                input_flags: 0,
                 color_write_mask: 0xf,
                 clear_rect: None,
                 blend_constants: [0.0; 4],
@@ -13819,6 +13845,7 @@ fn main(@location(0) c: vec3<f32>) -> @location(0) vec4<f32> {
                     storage: None,
                     raster_flags: 0,
                     polygon_mode: 0,
+                    input_flags: 0,
                     color_write_mask: 0xf,
                     clear_rect: None,
                     blend_constants: [0.0; 4],
@@ -13943,6 +13970,7 @@ fn main(@location(0) c: vec3<f32>) -> @location(0) vec4<f32> {
                     storage: None,
                     raster_flags: 0,
                     polygon_mode: 0,
+                    input_flags: 0,
                     color_write_mask: 0xf,
                     clear_rect: None,
                     blend_constants: [0.0; 4],
@@ -14060,6 +14088,7 @@ fn main(@location(0) c: vec3<f32>) -> @location(0) vec4<f32> {
                 storage: None,
                 raster_flags: 0,
                 polygon_mode: 0,
+                input_flags: 0,
                 color_write_mask: 0xf,
                 clear_rect: None,
                 blend_constants: [0.0; 4],
@@ -14183,6 +14212,7 @@ fn main(@location(0) c: vec3<f32>) -> @location(0) vec4<f32> {
                     storage: None,
                     raster_flags: 0,
                     polygon_mode: 0,
+                    input_flags: 0,
                     color_write_mask: 0xf,
                     clear_rect: None,
                     blend_constants: [0.0; 4],
@@ -14296,6 +14326,7 @@ fn main(@location(0) c: vec3<f32>) -> @location(0) vec4<f32> {
                     storage: None,
                     raster_flags: 0,
                     polygon_mode: 0,
+                    input_flags: 0,
                     color_write_mask: 0xf,
                     clear_rect,
                     blend_constants: [0.0; 4],
@@ -14410,6 +14441,7 @@ fn main(@location(0) c: vec3<f32>) -> @location(0) vec4<f32> {
                     storage: None,
                     raster_flags: rf,
                     polygon_mode: 0,
+                    input_flags: 0,
                     color_write_mask: 0xf,
                     clear_rect: None,
                     blend_constants: constants,
@@ -14556,6 +14588,7 @@ fn main(@location(0) c: vec3<f32>) -> @location(0) vec4<f32> {
                     storage: None,
                     raster_flags: 0,
                     polygon_mode: 0,
+                    input_flags: 0,
                     color_write_mask: 0xf,
                     clear_rect: None,
                     blend_constants: [0.0; 4],
@@ -14679,6 +14712,7 @@ fn main(@location(0) c: vec3<f32>) -> @location(0) vec4<f32> {
                     storage: None,
                     raster_flags: 0,
                     polygon_mode: 0,
+                    input_flags: 0,
                     color_write_mask: 0xf,
                     clear_rect: None,
                     blend_constants: [0.0; 4],
@@ -14793,6 +14827,7 @@ fn main(@location(0) c: vec3<f32>) -> @location(0) vec4<f32> {
                     storage: None,
                     raster_flags: 0,
                     polygon_mode: 0,
+                    input_flags: 0,
                     color_write_mask: 0xf,
                     clear_rect: None,
                     blend_constants: [0.0; 4],
@@ -14933,6 +14968,7 @@ fn main(@location(0) c: vec3<f32>) -> @location(0) vec4<f32> {
                     storage: None,
                     raster_flags: 0,
                     polygon_mode: 0,
+                    input_flags: 0,
                     color_write_mask: 0xf,
                     clear_rect: None,
                     blend_constants: [0.0; 4],
@@ -15076,6 +15112,7 @@ fn main(@location(0) c: vec3<f32>) -> @location(0) vec4<f32> {
                     storage: None,
                     raster_flags: 0,
                     polygon_mode: 0,
+                    input_flags: 0,
                     color_write_mask: 0xf,
                     clear_rect: None,
                     blend_constants: [0.0; 4],
@@ -15211,6 +15248,7 @@ fn main(@location(0) c: vec3<f32>) -> @location(0) vec4<f32> {
                     storage: None,
                     raster_flags: 0,
                     polygon_mode: 0,
+                    input_flags: 0,
                     color_write_mask: 0xf,
                     clear_rect: None,
                     blend_constants: [0.0; 4],
@@ -15307,6 +15345,7 @@ fn main(@location(0) c: vec3<f32>) -> @location(0) vec4<f32> {
             storage: None,
             raster_flags: 0,
             polygon_mode: 0,
+            input_flags: 0,
             color_write_mask: 0xf,
             clear_rect: None,
             blend_constants: [0.0; 4],
@@ -15407,6 +15446,7 @@ fn main(@location(0) c: vec3<f32>) -> @location(0) vec4<f32> {
                     storage: None,
                     raster_flags: 0,
                     polygon_mode: 0,
+                    input_flags: 0,
                     color_write_mask: 0xf,
                     clear_rect: None,
                     blend_constants: [0.0; 4],
@@ -15549,6 +15589,7 @@ fn main(@location(0) c: vec3<f32>) -> @location(0) vec4<f32> {
                     storage: None,
                     raster_flags: 0,
                     polygon_mode: 0,
+                    input_flags: 0,
                     color_write_mask: 0xf,
                     clear_rect: None,
                     blend_constants: [0.0; 4],
@@ -15728,6 +15769,7 @@ fn main(@location(0) c: vec3<f32>) -> @location(0) vec4<f32> {
                     storage: None,
                     raster_flags: 0,
                     polygon_mode: 0,
+                    input_flags: 0,
                     color_write_mask: 0xf,
                     clear_rect: None,
                     blend_constants: [0.0; 4],
@@ -15841,6 +15883,7 @@ fn main(@location(0) c: vec3<f32>) -> @location(0) vec4<f32> {
                     storage: None,
                     raster_flags: 0,
                     polygon_mode: 0,
+                    input_flags: 0,
                     color_write_mask: 0xf,
                     clear_rect: None,
                     blend_constants: [0.0; 4],
@@ -15933,6 +15976,7 @@ fn main(@location(0) c: vec3<f32>) -> @location(0) vec4<f32> {
                     storage: Some(StorageBlock { binding: 0, bytes: &ssbo }),
                     raster_flags: 0,
                     polygon_mode: 0,
+                    input_flags: 0,
                     color_write_mask: 0xf,
                     clear_rect: None,
                     blend_constants: [0.0; 4],
@@ -16028,6 +16072,7 @@ fn main(@location(0) c: vec3<f32>) -> @location(0) vec4<f32> {
                     storage: Some(StorageBlock { binding: 1, bytes: &ssbo }),
                     raster_flags: 0,
                     polygon_mode: 0,
+                    input_flags: 0,
                     color_write_mask: 0xf,
                     clear_rect: None,
                     blend_constants: [0.0; 4],
@@ -16146,6 +16191,7 @@ fn main(@location(0) c: vec3<f32>) -> @location(0) vec4<f32> {
                     storage: None,
                     raster_flags: 0,
                     polygon_mode: 0,
+                    input_flags: 0,
                     color_write_mask: 0xf,
                     clear_rect: None,
                     blend_constants: [0.0; 4],
@@ -16252,6 +16298,7 @@ fn main(@location(0) c: vec3<f32>) -> @location(0) vec4<f32> {
                     storage: None,
                     raster_flags: rf,
                     polygon_mode: 0,
+                    input_flags: 0,
                     color_write_mask: 0xf,
                     clear_rect: None,
                     blend_constants: [0.0; 4],
@@ -16332,6 +16379,7 @@ fn main(@location(0) c: vec3<f32>) -> @location(0) vec4<f32> {
                     storage: None,
                     raster_flags: rf,
                     polygon_mode: 0,
+                    input_flags: 0,
                     color_write_mask: 0xf,
                     clear_rect: None,
                     blend_constants: [0.0; 4],
@@ -16424,6 +16472,7 @@ fn main(@location(0) c: vec3<f32>) -> @location(0) vec4<f32> {
                 storage: None,
                 raster_flags: additive,
                 polygon_mode: 0,
+                input_flags: 0,
                 color_write_mask: 0xf,
                 clear_rect: None,
                 blend_constants: [0.0; 4],
@@ -16499,6 +16548,7 @@ fn main(@location(0) c: vec3<f32>) -> @location(0) vec4<f32> {
                     storage: None,
                     raster_flags: rf,
                     polygon_mode: 0,
+                    input_flags: 0,
                     color_write_mask: 0xf,
                     clear_rect: None,
                     blend_constants: [0.0; 4],
@@ -16595,6 +16645,7 @@ fn main(@location(0) c: vec3<f32>) -> @location(0) vec4<f32> {
                     storage: None,
                     raster_flags: 0,
                     polygon_mode: 0,
+                    input_flags: 0,
                     color_write_mask: 0xf,
                     clear_rect: None,
                     blend_constants: [0.0; 4],
@@ -16717,6 +16768,7 @@ fn main(@location(0) c: vec3<f32>) -> @location(0) vec4<f32> {
                 storage: None,
                 raster_flags: 0,
                 polygon_mode: 0,
+                input_flags: 0,
                 color_write_mask: 0xf,
                 clear_rect: None,
                 blend_constants: [0.0; 4],
@@ -16829,6 +16881,7 @@ fn main(@location(0) c: vec3<f32>) -> @location(0) vec4<f32> {
                 storage: None,
                 raster_flags: 0,
                 polygon_mode: 0,
+                input_flags: 0,
                 color_write_mask: 0xf,
                 clear_rect: None,
                 blend_constants: [0.0; 4],
@@ -17018,6 +17071,7 @@ fn main(@location(0) c: vec3<f32>) -> @location(0) vec4<f32> {
                     storage: None,
                     raster_flags: 0,
                     polygon_mode: 0,
+                    input_flags: 0,
                     color_write_mask: 0xf,
                     clear_rect: None,
                     blend_constants: [0.0; 4],
@@ -17180,6 +17234,7 @@ fn main(@location(0) c: vec3<f32>) -> @location(0) vec4<f32> {
                             storage: None,
                             raster_flags: 0,
                             polygon_mode: 0,
+                            input_flags: 0,
                             color_write_mask: 0xf,
                             clear_rect: None,
                             blend_constants: [0.0; 4],
@@ -17359,6 +17414,7 @@ fn main(@location(0) c: vec3<f32>) -> @location(0) vec4<f32> {
                             storage: None,
                             raster_flags: 0,
                             polygon_mode: 0,
+                            input_flags: 0,
                             color_write_mask: 0xf,
                             clear_rect: None,
                             blend_constants: [0.0; 4],
@@ -17499,6 +17555,7 @@ fn main(@location(0) c: vec3<f32>) -> @location(0) vec4<f32> {
                     storage: None,
                     raster_flags: 0,
                     polygon_mode: 0,
+                    input_flags: 0,
                     color_write_mask: 0xf,
                     clear_rect: None,
                     blend_constants: [0.0; 4],
@@ -17670,6 +17727,7 @@ fn main(@location(0) c: vec3<f32>) -> @location(0) vec4<f32> {
                     storage: None,
                     raster_flags: 0,
                     polygon_mode: 0,
+                    input_flags: 0,
                     color_write_mask: 0xf,
                     clear_rect: None,
                     blend_constants: [0.0; 4],

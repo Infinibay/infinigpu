@@ -13,6 +13,16 @@ to remove: in a GPU stack it renders plausible-looking wrong pixels, which costs
 a loud refusal. "Announced" is a legitimate end state; "quietly degraded" never is. Where a fix needs
 an ABI bump, that is written down as a feature with its wire change, not left as a TODO.
 
+**One end state is ruled out.** Several findings below offer "or retract the advertisement" as the
+cheap alternative to implementing something — report `maxColorAttachments = 1`, drop
+`EXT_vertex_attribute_divisor`, lower `maxDescriptorSetStorageBuffers` to what the wire carries. The
+owner has ruled that out: **OpenGL 3.1+ is the target and is not negotiable** (2026-07-28, verbatim:
+*"OpenGL 3.1+ no es discutible (no solo el GLES3, sino OpenGL 3.1+)"*). Every one of those limits sits
+at or below a GL 3.1 minimum, so under-advertising forfeits the target. Close these by RAISING the
+implementation, wire/ABI bump included — this codebase bumps `ABI_MINOR` routinely and gates on
+`negotiated_minor`. Announcing a limitation is still a legitimate end state for things GL 3.1 does not
+require (mipmap levels above the base, non-2D image types); it is not one for anything on the 3.1 list.
+
 **Severities.** 🔴 `risk` — a guest can reach it and get memory disclosure, corruption or a hang.
 🟡 `provisional` — works for what it was built for, documented as unfinished. 🔵 `polish` — dead
 code, stale docs, naming.
@@ -21,12 +31,12 @@ code, stale docs, naming.
 independent passes that converged). They are kept separate and closed together, because each states a
 consequence the others do not.
 
-**Progress: 17/104 closed.**
+**Progress: 19/104 closed.**
 
 
 | Component | Total | Closed | Open | 🔴 open |
 |---|---:|---:|---:|---:|
-| Guest ICD (the Vulkan driver inside the VM) | 28 | 12 | 16 | 5 |
+| Guest ICD (the Vulkan driver inside the VM) | 28 | 14 | 14 | 3 |
 | Guest KMD (the DRM kernel module) | 13 | 0 | 13 | 8 |
 | Wire ABI and ring | 6 | 2 | 4 | 3 |
 | Host device server (vfio-user PCI model) | 17 | 2 | 15 | 2 |
@@ -71,13 +81,15 @@ Twelve core-1.3 dynamic-state setters are empty bodies: stencil test-enable/op/c
 
 **Final code would be.** At minimum rasterizer-discard and the stencil group ride the wire (stencil fits the existing `depth_flags`/`raster_flags` bitfield pattern and the host already builds a depth attachment it can widen to depth-stencil); anything still not remotable calls `IGPU_UNIMPLEMENTED_ONCE` with its consequence, the way occlusion queries and texel buffers already do.
 
-### [ ] A067 — `guest/icd/infinigpu_cmd_buffer.c:992` — 🔴 risk · effort medium
+### [x] A067 — `guest/icd/infinigpu_cmd_buffer.c:992` — 🔴 risk · effort medium
 
 `infinigpu_CmdSetPrimitiveRestartEnable` is an empty body, and primitive restart appears nowhere on the wire (`grep -rn primitive.restart crates/infinigpu-abi crates/infinigpu-replay` returns nothing), so the host always replays with restart disabled.
 
 **Why it is not final.** Listed in the block comment at line 919-927 as one of "the rest ... states this driver does not yet remote", with "Forwarding any of them faithfully ... is follow-up work in the wire + replay". It is not benign the way that comment claims: with restart enabled the index buffer contains the fixed sentinel (0xFFFF / 0xFFFFFFFF), and `infinigpu_draw_stream_span` (infinigpu_sync.c:684-696) treats every index as a real vertex index, so `need` becomes 65536 or 4294967296, blows the `vert_cap` check at sync.c:707 and the WHOLE SUBMIT is refused with VK_ERROR_UNKNOWN. GLES 3.0 — which this stack now advertises (item 9) — mandates primitive restart with a fixed index, so a conformant ES3 app that draws a restarted strip does not render slightly wrong, it hard-fails the queue submit.
 
 **Final code would be.** Capture the enable (dynamic here + the pipeline's static `pInputAssemblyState->primitiveRestartEnable` in infinigpu_pipeline.c), add one bit to `ForwardedCmdListTail` alongside `topology`, set `primitive_restart_enable` on the host's `PipelineInputAssemblyStateCreateInfo` in infinigpu-replay, and teach `infinigpu_draw_stream_span` to skip the sentinel index instead of counting it as a vertex reference.
+
+**Closed — primitive restart implemented end to end (ABI 0.30): captured statically from pInputAssemblyState and dynamically from CmdSetPrimitiveRestartEnable under the EDS1 rule, carried in the new input_flags word, applied to the host's PipelineInputAssemblyStateCreateInfo and keyed into the pipeline cache — and, crucially, the guest index-span scan now skips the sentinel instead of counting it as a vertex reference and refusing the whole submit**
 
 ### [ ] A068 — `guest/icd/infinigpu_cmd_buffer.c:1537` — 🟡 provisional · effort large
 
@@ -103,13 +115,15 @@ All six VK_EXT_transform_feedback command entrypoints (`CmdBindTransformFeedback
 
 **Final code would be.** Either the capture path is implemented end to end (counter/output buffers on the wire, host-side Begin/EndTransformFeedbackEXT around the replayed draws, varyings DMA'd back through the existing SSBO readback), or the entrypoints call `IGPU_UNIMPLEMENTED_ONCE("transform feedback", ...)` so the degradation is announced instead of invisible.
 
-### [ ] A071 — `guest/icd/infinigpu_cmd_buffer.c:1566` — 🔴 risk · effort small
+### [x] A071 — `guest/icd/infinigpu_cmd_buffer.c:1566` — 🔴 risk · effort small
 
 `infinigpu_CmdBeginQueryIndexedEXT` and `infinigpu_CmdEndQueryIndexedEXT` are empty bodies, justified by the comment "Query pools cannot be created at all (infinigpu_query.c refuses, on purpose and loudly)".
 
 **Why it is not final.** That justification is factually stale and the code it excuses is now live: infinigpu_query.c's own header says "there are exactly two options: implement query pools, or ship a known crash... This file implements them", and `infinigpu_CreateQueryPool` (query.c:134) returns VK_SUCCESS — including for VK_QUERY_TYPE_TRANSFORM_FEEDBACK_STREAM_EXT (query.c:85-86 sizes it at 2 words). The indexed entrypoints are exactly the ones zink uses for xfb-stream / primitives-generated queries, and only `infinigpu_CmdEndQuery` (query.c:278) ever sets `pool->available[query] = true`. A query begun through the indexed path therefore never becomes available, and `infinigpu_GetQueryPoolResults` (query.c:308-312) returns VK_NOT_READY forever — a caller that passed VK_QUERY_RESULT_WAIT_BIT spins with no way out, on a path the file's own header exists to keep from crashing.
 
 **Final code would be.** Both indexed entrypoints route to the same recorder as `infinigpu_CmdBeginQuery`/`CmdEndQuery` (carrying `index` so stream 0 is answered and non-zero streams report zero), so availability flips exactly as the non-indexed path does; and the stale comment at 1561-1564 is deleted.
+
+**Closed — the indexed query pair routes to the same recorder as the plain pair (it lives in infinigpu_query.c now), so availability flips and GetQueryPoolResults stops reporting NOT_READY forever; the xfb stream is recorded at begin and a non-zero stream answers zero, which is its true value here; the stale 'query pools cannot be created at all' comment is gone**
 
 ### [x] A072 — `guest/icd/infinigpu_descriptor.c:115` — 🔴 risk · effort small
 

@@ -748,7 +748,7 @@ infinigpu_forward_to_image(struct infinigpu_device *dev, struct infinigpu_image 
 static VkResult
 infinigpu_draw_stream_span(struct infinigpu_device *dev, const struct infinigpu_cmd_buffer *cmd,
                            const uint8_t *idata, uint32_t nfwd, uint32_t idx_lo, uint32_t istride,
-                           uint32_t vert_cap, uint32_t inst_cap,
+                           bool restart_on, uint32_t vert_cap, uint32_t inst_cap,
                            uint64_t *vert_need, uint64_t *inst_need, uint64_t *scanned)
 {
    uint64_t vmax = 0, imax = 0, nscan = 0;
@@ -772,17 +772,29 @@ infinigpu_draw_stream_span(struct infinigpu_device *dev, const struct infinigpu_
             const uint64_t base = (uint64_t)d->first - idx_lo;   /* >= 0 for k >= k0 */
             const int32_t voff = d->vertex_offset;
             nscan += k1 - k0;
+            /* PRIMITIVE RESTART (ABI 0.30): the type's maximum index is a strip terminator, not a
+             * vertex reference, so it must not enter the span. Counting it did not render anything
+             * wrong — it made `need` 65536 (or 4294967296), blew the capacity check below and refused
+             * the WHOLE submit, so a mesh drawn with restart produced no picture at all. The sentinel
+             * is only special when restart is ON; with it off, 0xFFFF is an ordinary index and a draw
+             * that really reaches that far must still be caught. */
             if (istride == 4u) {
                const uint32_t *p32 = (const uint32_t *)idata;
                for (uint64_t k = k0; k < k1; k++) {
-                  const int64_t vi = (int64_t)p32[base + k] + voff;
+                  const uint32_t raw = p32[base + k];
+                  if (restart_on && raw == 0xFFFFFFFFu)
+                     continue;
+                  const int64_t vi = (int64_t)raw + voff;
                   if (vi >= 0 && (uint64_t)vi + 1u > need)
                      need = (uint64_t)vi + 1u;
                }
             } else {
                const uint16_t *p16 = (const uint16_t *)idata;
                for (uint64_t k = k0; k < k1; k++) {
-                  const int64_t vi = (int64_t)p16[base + k] + voff;
+                  const uint16_t raw = p16[base + k];
+                  if (restart_on && raw == 0xFFFFu)
+                     continue;
+                  const int64_t vi = (int64_t)raw + voff;
                   if (vi >= 0 && (uint64_t)vi + 1u > need)
                      need = (uint64_t)vi + 1u;
                }
@@ -1302,6 +1314,21 @@ infinigpu_replay_cmdlist(struct infinigpu_device *dev, struct infinigpu_cmd_buff
 
    const uint32_t topo = infinigpu_wire_topology(p->topology);
 
+   /* ABI 0.30 PRIMITIVE RESTART, resolved beside the topology it belongs with. Same EDS1 rule as every
+    * state below — the dynamic value wins only where the pipeline declared it dynamic AND the app
+    * actually set it — but the select is one line, so it stays out of the pure
+    * infinigpu_resolve_forwarded_state (whose signature the off-VM conformance crate pins), exactly as
+    * the blend constants do.
+    *
+    * It is resolved THIS EARLY because the index-span scan below needs it: with restart on, the
+    * sentinel index is not a vertex reference, and counting it as one made every strip appear to need
+    * 65536 (or 4294967296) vertices and refused the whole submit. */
+   const bool restart_on =
+      (p->dynamic_mask & cmd->dyn_set_mask & INFINIGPU_DYN_PRIMITIVE_RESTART)
+         ? (cmd->dyn_primitive_restart != VK_FALSE)
+         : p->primitive_restart;
+   const uint32_t input_flags = restart_on ? INFINIGPU_INPUT_PRIMITIVE_RESTART : 0u;
+
    /* Vertex source: a MESH binds vertex buffer(s); a BUFFERLESS draw (attr_count==0, e.g. vkcube pulling
     * vertices from a UBO by gl_VertexIndex) binds none — vdata=NULL, vlen=0, and the shader reads the
     * forwarded UBO/SSBO captured below. The host's replay builds an empty vertex-input for stride==0.
@@ -1570,11 +1597,12 @@ infinigpu_replay_cmdlist(struct infinigpu_device *dev, struct infinigpu_cmd_buff
        * instance stream is [firstInstance, firstInstance+instanceCount). Taking the min with the
        * capacity keeps the scan's guarantee intact and unchanged: if the draws need more than the
        * buffers hold, max_vert stays at the capacity and the scan still refuses the submit. */
+
       uint64_t draw_vert_need = 0, draw_inst_need = 0;
       IGPU_PERF_T0(t_idx);
       {
          VkResult sr = infinigpu_draw_stream_span(dev, cmd, idata, idata ? ilen / istride : 0u,
-                                                  idx_lo, istride,
+                                                  idx_lo, istride, restart_on,
                                                   vert_attr_count ? stream_max[0] : 0u,
                                                   inst_attr_count ? stream_max[1] : 0u,
                                                   &draw_vert_need, &draw_inst_need, &perf_indices);
@@ -2249,7 +2277,7 @@ infinigpu_replay_cmdlist(struct infinigpu_device *dev, struct infinigpu_cmd_buff
        * already correct without a new comparison: two different sample counts cannot share one render
        * pass, and they also cannot share one VkPipeline, so `bound_pipeline != p->bound_pipeline` —
        * the FIRST test in infinigpu_state_differs — has already split the segment. */
-      p->raster_samples, p->polygon_mode);
+      p->raster_samples, p->polygon_mode, input_flags);
    if (igpu_perf_on) {
       perf_ser_ns = os_time_get_nano() - t_ser;
       igpu_perf_record(IGPU_PERF_SERIALIZE, perf_ser_ns);

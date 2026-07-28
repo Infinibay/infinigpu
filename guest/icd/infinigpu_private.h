@@ -321,6 +321,9 @@ struct infinigpu_pipeline {
    struct vk_object_base base;
    VkPipelineBindPoint bind_point;
    VkPrimitiveTopology topology;
+   /* pInputAssemblyState->primitiveRestartEnable (ABI 0.30). Static capture; the dynamic override
+    * lives in the command buffer and wins only under the EDS1 rule. */
+   bool primitive_restart;
    uint32_t stage_count;
    struct infinigpu_pipeline_stage stages[INFINIGPU_MAX_STAGES];
 
@@ -669,6 +672,7 @@ struct infinigpu_render_pass {
    VkBool32 dyn_depth_write;
    VkCompareOp dyn_depth_compare;
    VkPrimitiveTopology dyn_topology;
+   VkBool32 dyn_primitive_restart;
    float dyn_blend_constants[4];                 /* ABI 0.21 */
    /* DEPTH RESIDENCY (ABI 0.21): this segment must LOAD the host's depth attachment rather than clear
     * it. True when the guest pass opened with pDepthAttachment->loadOp != CLEAR, and ALWAYS for a
@@ -779,11 +783,15 @@ struct infinigpu_cmd_buffer {
    VkBool32 dyn_depth_write;                    /* vkCmdSetDepthWriteEnable */
    VkCompareOp dyn_depth_compare;               /* vkCmdSetDepthCompareOp */
    VkPrimitiveTopology dyn_topology;            /* vkCmdSetPrimitiveTopology */
+   VkBool32 dyn_primitive_restart;              /* vkCmdSetPrimitiveRestartEnable (ABI 0.30) */
    float dyn_blend_constants[4];                /* vkCmdSetBlendConstants (ABI 0.21) */
    /* Active query (vkCmdBeginQuery..vkCmdEndQuery). NULL when none is open. The primitive tally
     * accumulates in infinigpu_record_draw, so it counts exactly the draws inside the pair. */
    struct infinigpu_query_pool *query_pool;
    uint32_t query_index;
+   /* The xfb vertex stream an INDEXED query named at begin (VK_EXT_transform_feedback); 0 for the
+    * plain CmdBeginQuery, and the only stream this driver can answer for. */
+   uint32_t query_stream;
    uint64_t query_prims;
 
    struct infinigpu_draw draws[INFINIGPU_MAX_DRAWS];

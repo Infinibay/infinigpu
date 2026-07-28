@@ -558,6 +558,9 @@ pub struct OwnedGeometry {
     /// did — and a value above POINT fails the submit rather than being clamped, because a mode the
     /// two sides do not agree on is a disagreement about the encoding, not a rounding error.
     pub polygon_mode: u32,
+    /// [`infinigpu_abi::wire::input_flags`] bitfield (ABI 0.30) — primitive restart, for now. `0` ⇒ the
+    /// pre-0.30 defaults, so a zero-filled tail assembles primitives exactly as it always did.
+    pub input_flags: u32,
     /// Per-channel colour write enable (ABI 0.17), already unpacked from
     /// `ForwardedCmdListTail::color_write_mask` into plain `VkColorComponentFlags` bits — so a
     /// pre-0.17 payload (field `0`, `SET` clear) arrives here as `RGBA`, the value the host used to
@@ -772,6 +775,7 @@ impl OwnedForwardedDraw {
                 }),
                 raster_flags: g.raster_flags,
                 polygon_mode: g.polygon_mode,
+                input_flags: g.input_flags,
                 color_write_mask: g.color_write_mask,
                 clear_rect: g.clear_rect,
                 blend_constants: g.blend_constants,
@@ -1346,6 +1350,13 @@ pub fn decode_forwarded_cmdlist(payload: &[u8], max_bytes: usize) -> Option<Owne
     if tail.polygon_mode > infinigpu_abi::wire::polygon_mode::MAX {
         return None;
     }
+    // ABI 0.30: same rule for the input-assembly word. An unknown bit is a disagreement about what
+    // this field means — the encoder is describing state this host has no idea how to honour — and
+    // assembling primitives the old way regardless is the silent-wrong-picture outcome the fail-closed
+    // rule exists to prevent.
+    if tail.input_flags & !infinigpu_abi::wire::input_flags::KNOWN != 0 {
+        return None;
+    }
     Some(OwnedForwardedDraw {
         vertex_spirv,
         fragment_spirv,
@@ -1384,6 +1395,7 @@ pub fn decode_forwarded_cmdlist(payload: &[u8], max_bytes: usize) -> Option<Owne
             // encoding, and rasterizing "filled just in case" is the silent wrongness the field
             // exists to prevent. `0` (FILL) is any pre-0.28 zero-filled tail.
             polygon_mode: tail.polygon_mode,
+            input_flags: tail.input_flags,
             // ABI 0.17: unpack once here so everything downstream sees plain VkColorComponentFlags.
             // `SET` clear (a pre-0.17 guest, or any zero-filled tail) ⇒ RGBA — the mask the host's
             // build_pipeline hardcoded, so an older payload renders identically.
@@ -5340,6 +5352,7 @@ mod tests {
             raster_samples: 1,
             // ABI 0.28: FILL, the mode every pre-0.28 payload implied.
             polygon_mode: 0,
+            input_flags: 0,
             vertex_spirv_len: vspv.len() as u32,
             fragment_spirv_len: fspv.len() as u32,
             vertex_entry_len: ve.len() as u32,
@@ -5795,9 +5808,11 @@ mod tests {
         let g = decode_forwarded_cmdlist(&payload, CAP).expect("decodes").geometry.expect("geometry");
         assert_eq!(g.polygon_mode, polygon_mode::FILL, "a zero word is FILL, the historical mode");
 
-        // `polygon_mode` is the LAST word of the 136-byte tail, i.e. at tail offset 132. The tail
-        // follows the 40-byte VulkanWorkload header, as in the swizzle test above.
-        let pm_off = 40 + std::mem::size_of::<infinigpu_abi::wire::ForwardedCmdListTail>() - 4;
+        // The tail follows the 40-byte VulkanWorkload header, as in the swizzle test above. Anchored
+        // by `offset_of!` rather than "the last word": ABI 0.30 appended `input_flags` after this one,
+        // and a size-relative offset would have started poking THAT field while still asserting about
+        // the polygon mode — a test that keeps passing about the wrong word.
+        let pm_off = 40 + std::mem::offset_of!(infinigpu_abi::wire::ForwardedCmdListTail, polygon_mode);
         for mode in [polygon_mode::LINE, polygon_mode::POINT] {
             let mut p = payload.clone();
             p[pm_off..pm_off + 4].copy_from_slice(&mode.to_le_bytes());
@@ -5810,6 +5825,22 @@ mod tests {
             decode_forwarded_cmdlist(&bad, CAP).is_none(),
             "an unknown polygon mode is a disagreement about the encoding — fail the submit, do not \
              rasterize filled and call it success"
+        );
+
+        // ABI 0.30: `input_flags` sits right after, and follows the same fail-closed rule.
+        let if_off = 40 + std::mem::offset_of!(infinigpu_abi::wire::ForwardedCmdListTail, input_flags);
+        let mut restart = payload.clone();
+        restart[if_off..if_off + 4]
+            .copy_from_slice(&infinigpu_abi::wire::input_flags::PRIMITIVE_RESTART.to_le_bytes());
+        let g = decode_forwarded_cmdlist(&restart, CAP).expect("decodes").geometry.expect("geometry");
+        assert_eq!(g.input_flags, infinigpu_abi::wire::input_flags::PRIMITIVE_RESTART);
+        let mut bad_input = payload.clone();
+        bad_input[if_off..if_off + 4]
+            .copy_from_slice(&(!infinigpu_abi::wire::input_flags::KNOWN).to_le_bytes());
+        assert!(
+            decode_forwarded_cmdlist(&bad_input, CAP).is_none(),
+            "an input-assembly bit this host does not know is state it cannot honour — fail the \
+             submit rather than assemble primitives the old way and call it success"
         );
     }
 
