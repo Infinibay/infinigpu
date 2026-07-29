@@ -31,15 +31,15 @@ code, stale docs, naming.
 independent passes that converged). They are kept separate and closed together, because each states a
 consequence the others do not.
 
-**Progress: 49/104 closed.**
+**Progress: 52/104 closed.**
 
 
 | Component | Total | Closed | Open | 🔴 open |
 |---|---:|---:|---:|---:|
 | Guest ICD (the Vulkan driver inside the VM) | 28 | 16 | 12 | 1 |
 | Guest KMD (the DRM kernel module) | 13 | 8 | 5 | 0 |
-| Wire ABI and ring | 6 | 3 | 3 | 2 |
-| Host device server (vfio-user PCI model) | 17 | 2 | 15 | 2 |
+| Wire ABI and ring | 6 | 4 | 2 | 1 |
+| Host device server (vfio-user PCI model) | 17 | 4 | 13 | 0 |
 | Host replay (Vulkan execution on the real GPU) | 22 | 11 | 11 | 0 |
 | Encode and viewer | 9 | 5 | 4 | 0 |
 | Other crates | 5 | 3 | 2 | 0 |
@@ -467,13 +467,15 @@ The shipping PCI identity is `1B36:0110` — Red Hat/QEMU's vendor ID with an un
 
 **Closed — 0a4cc67 — packed_row_pitch/row_pitch_is_valid compute and compare in u64**
 
-### [ ] A052 — `crates/infinigpu-ring/src/lib.rs:71` — 🔴 risk · effort medium
+### [x] A052 — `crates/infinigpu-ring/src/lib.rs:71` — 🔴 risk · effort medium
 
 `unsafe impl<T: Send> Sync for Slot<T>` is justified by "SPSC discipline … serialises all access to a given slot through the tail/head Release/Acquire edges; no two threads ever alias one slot", and `pop` reads the slot with a plain non-atomic `p.read()` (line 253) — but in production the producer is the untrusted guest and the slots live in guest RAM.
 
 **Why it is not final.** The soundness argument assumes a cooperative producer. A hostile guest can publish `tail`, then keep rewriting the same descriptor slot while the host reads it — nothing in the shared mapping prevents it. That is a data race (UB), not merely a stale value, and the device's own drainer already knows the guest does this: infinigpu-device/src/drain.rs:54-55 reads "the descriptor slot is guest-writable (TOCTOU) and we never trust its order". The loom model checks a well-behaved SPSC pair, so it cannot catch this; the guarantee the comment states is simply not one this deployment can hold.
 
 **Final code would be.** The shared-memory consumer path reads the descriptor with `ptr::read_volatile` (or per-word relaxed atomic loads over a `repr(C)` view), so a concurrent guest write yields an arbitrary-but-defined value that the existing downstream validation already rejects; the SAFETY comment is rewritten to state that the consumer tolerates concurrent producer writes rather than asserting they cannot occur, and it distinguishes the trusted in-process producer (`push`) from the untrusted shared-memory one.
+
+**Closed — Slot::pop reads with ptr::read_volatile, and the soundness argument now matches the threat model instead of contradicting it: the SPSC edges order every protocol-abiding access, but the producer is a GUEST and may keep rewriting a slot it already published, so 'no two threads ever alias one slot' was false where it mattered most. A concurrent rewrite now yields an arbitrary-but-defined value that downstream validation already rejects, rather than a data race. The requirement that makes that true — every bit pattern of T must be a valid T — is written down on Ring and on ring_over_shared's safety contract, since Copy alone does not give it**
 
 ### [x] A053 — `crates/infinigpu-ring/src/lib.rs:230` — 🔴 risk · effort small
 
@@ -498,13 +500,15 @@ The shipping PCI identity is `1B36:0110` — Red Hat/QEMU's vendor ID with an un
 
 **Closed — 15e405d — DmaTable::map unmaps first, refuses overlapping intervals**
 
-### [ ] A006 — `crates/infinigpu-device/src/lib.rs:1133` — 🔴 risk · effort medium
+### [x] A006 — `crates/infinigpu-device/src/lib.rs:1133` — 🔴 risk · effort medium
 
 `DrawCmd::count`, `first`, `vertex_offset` and `first_instance` are decoded straight from the wire and passed unvalidated to `cmd_draw`/`cmd_draw_indexed` (replay/src/lib.rs:10362-10372); nothing checks them against the forwarded vertex/instance/index stream lengths.
 
 **Why it is not final.** The decoder comment at 1131-1134 states that an out-of-range `first_instance` "is caught by the vertex-input bound check below (`inst_count`), not by guessing here" — there is no `inst_count` anywhere in either crate (`rg -n 'inst_count'` matches only this comment). The actual protection is that `HostGpu::open` enables the full `get_physical_device_features` set (replay/src/lib.rs:3429/3461), which happens to include `robustBufferAccess`; that is an implicit, undocumented dependency, and nothing states it or asserts it.
 
 **Final code would be.** Either validate at the trust boundary in `decode_forwarded_cmdlist` — reject when `first + count` exceeds `vdata_len/stride` (or `idata_len/idx_stride` for an indexed draw) or `first_instance + instance_count` exceeds `inst_data_len/inst_stride`, the check the comment already promises — or, at minimum, assert `core_features.robust_buffer_access == vk::TRUE` at device-create time and fail `open()` loudly if the physical device does not report it, so the safety argument is enforced rather than assumed.
+
+**Closed — every draw is bounded against the streams its own tail declares, in the right index space: an indexed draw's first+count against the forwarded INDICES, a non-indexed one's against the VERTICES, and first_instance+max(instance_count,1) against the INSTANCES — summed at 64 bits so it cannot wrap into a passing value. robustBufferAccess bounds the FETCH, not the DRAW, so count=4e9 was still four billion vertices of zeroes; it stays as the backstop for the one thing the decoder cannot see, an indexed draw's index VALUES. An absent stream bounds nothing (a bufferless gl_VertexIndex draw, a draw with no per-instance attributes) rather than getting an invented cap. The guest side was made exact to match: an indexed draw's count is now clamped into the forwarded index span the same way its first is rebased into it — and reported once — because that span is clamped to what the bound index buffer holds, so an app drawing past its own index buffer used to leave the wire asking for indices the payload never carried**
 
 ### [ ] A007 — `crates/infinigpu-device/src/lib.rs:1402` — 🟡 provisional · effort small
 
@@ -578,13 +582,15 @@ The profiler's `zerocopy` counter is bumped from the OUTER `use_zerocopy` (2785)
 
 **Final code would be.** A `did_zerocopy` bool set where `zc_result = Some(..)` is assigned, and `c.zerocopy += 1` driven from it — so the counter reports what happened, like `seed_zc`/`wb_zc`, rather than what was permitted.
 
-### [ ] A016 — `crates/infinigpu-device/src/lib.rs:3295` — 🔴 risk · effort small
+### [x] A016 — `crates/infinigpu-device/src/lib.rs:3295` — 🔴 risk · effort small
 
 `present_scanout` (the full-frame `DISPLAY_SCANOUT` path) consumes a guest-drawn framebuffer without calling `invalidate_elision()`, so neither the forwarded-frame elision cache nor the host's PASS-RESIDENCY claim on that scanout address is dropped.
 
 **Why it is not final.** Every other path that observes the guest touching a scanout invalidates — `present_scanout_damaged` (3466), `present_resource_flush` (2447), `render_clear_present` (4007), `dma_map` (4114), `dma_unmap` (4140). The full-frame twin of 3466 is the only one that does not, and the justification written at 3466 ('a damaged 2D present can overwrite a cached forwarded buffer') applies verbatim to a full-frame present.
 
 **Final code would be.** `present_scanout` opens with the same two lines as `present_scanout_damaged`: take the residency snapshot, then `self.invalidate_elision();` (which also drops `forget_resident_targets`), before any read or stream. Concrete failure today: a forwarded frame is rendered into scanout A (host records `last_forwarded_hash[A]` and keeps A resident); the guest then CPU-draws into A and issues `DISPLAY_SCANOUT`; both stale claims survive, so with `INFINIGPU_ELIDE_UNCHANGED=1` the next identical forwarded payload for A is elided against pixels that are no longer there, and the next `FORWARDED_CMDLIST_LOAD` segment for A loads the stale host-resident surface instead of the guest's — silently discarding the guest's 2D content with no log line.
+
+**Closed — present_scanout drops the host's claims on the address before it overwrites it — invalidate_elision() at the top, exactly what its damaged twin and every other guest-touches-a-scanout path already did; without it the elision cache still held the hash of the last RENDERED frame (so a later matching forwarded frame was elided into a frame that never appears) and the pass-residency claim survived to seed a LOAD segment from an image guest memory no longer matched**
 
 ### [ ] A017 — `crates/infinigpu-device/src/lib.rs:3322` — 🔵 polish · effort small
 

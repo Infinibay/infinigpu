@@ -1153,13 +1153,14 @@ pub fn decode_forwarded_cmdlist(payload: &[u8], max_bytes: usize) -> Option<Owne
                 let fix = |v: f32| if v.is_finite() { v.clamp(0.0, 1.0) } else { 0.0 };
                 [fix(d.vp_min_depth), fix(d.vp_max_depth)]
             }),
-            // ABI 0.23 `firstInstance`, passed through verbatim. It needs no marker word and no range
-            // check here: `0` is both a zero-filled draw and the literal zero this host passed to
-            // `cmd_draw` before the field existed. A value that reaches past the forwarded instance
-            // stream is bounded by `robustBufferAccess`, which `HostGpu::open` now REQUIRES and fails
-            // loudly without — the same guarantee covers `count`, `first` and `vertex_offset`. That
-            // used to be an unwritten dependency on a feature enabled only because the whole supported
-            // set was enabled verbatim, so nothing would have noticed it going away.
+            // ABI 0.23 `firstInstance`, passed through verbatim. It needs no marker word: `0` is
+            // both a zero-filled draw and the literal zero this host passed to `cmd_draw` before
+            // the field existed. Its range — and `count`'s, and `first`'s — is checked against the
+            // forwarded streams once the whole array is decoded (below, after `idx_stride`), where
+            // the index-vs-vertex space is known. `robustBufferAccess` remains the backstop for the
+            // one thing that check cannot see, an indexed draw's index VALUES; `HostGpu::open`
+            // REQUIRES it and fails loudly without, rather than inheriting it from a features set
+            // enabled verbatim, where nothing would have noticed it going away.
             first_instance: d.first_instance,
         });
     }
@@ -1184,6 +1185,57 @@ pub fn decode_forwarded_cmdlist(payload: &[u8], max_bytes: usize) -> Option<Owne
     let idx_stride = if index_u32 { 4 } else { 2 };
     if !idata_len.is_multiple_of(idx_stride) {
         return None;
+    }
+
+    // EVERY DRAW IS BOUNDED AGAINST THE STREAMS THIS SAME TAIL DECLARES. The draw parameters are
+    // guest input like everything else here, and until now they were the one part of the tail that
+    // reached `cmd_draw`/`cmd_draw_indexed` unexamined — on the strength of `robustBufferAccess`,
+    // which bounds the FETCH but not the draw: `count = 4_000_000_000` still asks the GPU to run
+    // four billion vertices whose reads all return zero, which is a hang, not a bad picture. A
+    // trust boundary that hands a number straight to the hardware is not a trust boundary.
+    //
+    // The bound is exact, not heuristic, because the guest packs these streams to fit the draws:
+    // it refuses any draw that overruns and then forwards `min(capacity, reach)` elements
+    // (`infinigpu_draw_stream_span` + the pack in `infinigpu_sync.c`), rebasing an indexed draw's
+    // `first` into the forwarded index span. So a well-formed list satisfies `first + count <=
+    // elements` with equality at its largest draw, and anything above it did not come from a guest
+    // that packed what it is asking us to draw.
+    //
+    // Which stream bounds `first + count` is decided list-wide by `idata_len != 0`, the same rule
+    // that decides indexed vs non-indexed everywhere else: an indexed draw's `first` is a
+    // firstINDEX, a non-indexed one's is a firstVERTEX, and they are different index spaces. What
+    // is NOT checkable here is where an indexed draw's index VALUES (plus `vertex_offset`) land in
+    // the vertex stream — that needs a scan of the index blob, which the guest already does before
+    // it packs, and `robustBufferAccess` backstops on the host.
+    //
+    // A stream that is absent bounds nothing: `stride == 0` is a bufferless `gl_VertexIndex` draw
+    // and `inst_stride == 0` is a draw with no per-instance attributes. Neither gets an invented
+    // cap here — a limit no layer of the stack actually derives is exactly the kind of arbitrary
+    // constant this audit is removing.
+    let element_capacity = if idata_len != 0 {
+        Some(idata_len / idx_stride)
+    } else if stride != 0 {
+        Some(vdata_len / stride as usize)
+    } else {
+        None
+    };
+    let instance_capacity = (inst_stride != 0).then(|| inst_data_len / inst_stride as usize);
+    for d in &draws {
+        if let Some(cap) = element_capacity {
+            // u64 throughout: `first` and `count` are each u32, so their sum is checked at full
+            // width instead of wrapping into a small, passing number.
+            if u64::from(d.first) + u64::from(d.count) > cap as u64 {
+                return None;
+            }
+        }
+        if let Some(cap) = instance_capacity {
+            // `instance_count == 0` is drawn as 1 (the host's documented reading), so it is bounded
+            // as 1 — otherwise a zero count would let `first_instance` sit one past the stream.
+            let insts = u64::from(d.instance_count.max(1));
+            if u64::from(d.first_instance) + insts > cap as u64 {
+                return None;
+            }
+        }
     }
 
     // Phase-2d: unpack the depth-test state (a `depth_flags` bitfield). `0` ⇒ no depth (2D path).
@@ -3365,6 +3417,19 @@ impl InfinigpuBackend {
         seqno: u64,
         ctx: usize,
     ) {
+        // A FULL-FRAME 2D PRESENT OVERWRITES THE SCANOUT, so the host's claims on it must be dropped —
+        // exactly what its damaged twin does one function down, and exactly what every other path that
+        // observes the guest touching a scanout does (`present_resource_flush`, `render_clear_present`,
+        // `dma_map`, `dma_unmap`). This was the only one that did not.
+        //
+        // Two things went stale as a result. The forwarded-frame elision cache still held the hash of
+        // whatever was last RENDERED into this address, so a later forwarded frame that happened to
+        // hash the same was elided as a no-op — and the pixels actually on screen were the 2D ones the
+        // guest drew over it, which is a frame that never appears. And the host kept its pass-residency
+        // claim on the address, so a later LOAD segment seeded from a host image that no longer matched
+        // guest memory. Both are wrong pictures with nothing reporting them.
+        self.invalidate_elision();
+
         use infinigpu_abi::wire::format;
 
         // Admission gate (fail-closed): a VM the broker didn't admit cannot present.
@@ -5592,6 +5657,129 @@ mod tests {
         let mut bad_magic = payload.clone();
         bad_magic[vspv_off] = bad_magic[vspv_off].wrapping_add(1);
         assert!(decode_forwarded_cmdlist(&bad_magic, CAP).is_none(), "non-SPIR-V vertex blob rejected");
+    }
+
+    /// A draw may only reach as far as the streams the SAME tail declares. This is the check the
+    /// decoder used to merely promise in a comment while passing `count`/`first`/`first_instance`
+    /// to the driver untouched, on the strength of `robustBufferAccess` — which bounds the fetch
+    /// and not the draw, so a four-billion-vertex draw of zeroes was still a four-billion-vertex
+    /// draw. Asserts each of the three index spaces separately, because they are three different
+    /// spaces and a check written against the wrong one passes for the wrong reason: a
+    /// non-indexed `first` counts VERTICES, an indexed `first` counts INDICES, and
+    /// `first_instance` counts INSTANCES.
+    #[test]
+    fn draw_parameters_are_bounded_by_the_forwarded_streams() {
+        use infinigpu_abi::wire::{vk_vformat, DrawCmdWire, ForwardedCmdListTail, VertexAttrWire};
+        use zerocopy::FromZeros;
+        const CAP: usize = 1024 * 1024;
+        const MAGIC: u32 = 0x0723_0203;
+        let vspirv = [MAGIC];
+        let fspirv = [MAGIC];
+        let attrs =
+            [VertexAttrWire { location: 0, format: vk_vformat::R32G32_SFLOAT, offset: 0, flags: 0 }];
+        // 4 vertices × stride 8, and a 6-index u16 buffer — deliberately different counts so a
+        // check that reads the wrong stream cannot accidentally agree with the right one.
+        let vdata = vec![0u8; 32];
+        let idata: Vec<u8> = [0u16, 1, 2, 0, 2, 3].iter().flat_map(|i| i.to_le_bytes()).collect();
+        let build = |draw: DrawCmdWire, idx: &[u8]| {
+            encode_forwarded_cmdlist(
+                8, 8, [0.0; 4], 0, &vspirv, &fspirv, c"vs", c"fs", 8, &attrs, &vdata, idx, false,
+                1, 0, &[], &[draw], &[], &[], &[], 0, 0, 0, &[], 0,
+            )
+        };
+        let draw = |count: u32, first: u32| DrawCmdWire {
+            count,
+            instance_count: 1,
+            first,
+            ..DrawCmdWire::new_zeroed()
+        };
+
+        // Indexed (index_data_len != 0) ⇒ `first + count` is bounded by the 6 INDICES, not the
+        // 4 vertices. 6 fits exactly — the guest packs the span to the largest draw, so equality is
+        // the normal case and must not be rejected.
+        assert!(decode_forwarded_cmdlist(&build(draw(6, 0), &idata), CAP).is_some());
+        assert!(decode_forwarded_cmdlist(&build(draw(5, 1), &idata), CAP).is_some());
+        assert!(
+            decode_forwarded_cmdlist(&build(draw(7, 0), &idata), CAP).is_none(),
+            "indexed draw past the forwarded index buffer rejected"
+        );
+        assert!(
+            decode_forwarded_cmdlist(&build(draw(6, 1), &idata), CAP).is_none(),
+            "firstIndex pushing the range past the index buffer rejected"
+        );
+        assert!(
+            decode_forwarded_cmdlist(&build(draw(1, u32::MAX), &idata), CAP).is_none(),
+            "firstIndex + count is summed at 64 bits, so it cannot wrap into a passing value"
+        );
+
+        // Non-indexed (no index blob) ⇒ the same `first + count` is bounded by the 4 VERTICES. A
+        // count of 6 was legal one assertion ago and is out of range here.
+        assert!(decode_forwarded_cmdlist(&build(draw(4, 0), &[]), CAP).is_some());
+        assert!(
+            decode_forwarded_cmdlist(&build(draw(6, 0), &[]), CAP).is_none(),
+            "non-indexed draw past the forwarded vertex stream rejected"
+        );
+
+        // Instances. The helper writes no instance stream, so splice one in: `instance_stride` /
+        // `instance_data_len` in the tail, and the bytes themselves between the vertex and index
+        // blobs, which is where the carve order puts them. Offsets come from `offset_of!` — a
+        // size-relative offset would silently start probing a different field the next time the
+        // tail grows.
+        let inst_stride = 16u32;
+        let with_instances = |draw: DrawCmdWire, n: usize| {
+            let mut p = build(draw, &[]);
+            let tail_at = size_of::<infinigpu_abi::wire::VulkanWorkload>();
+            let so = tail_at + std::mem::offset_of!(ForwardedCmdListTail, instance_stride);
+            let lo = tail_at + std::mem::offset_of!(ForwardedCmdListTail, instance_data_len);
+            let bytes = n * inst_stride as usize;
+            p[so..so + 4].copy_from_slice(&inst_stride.to_ne_bytes());
+            p[lo..lo + 4].copy_from_slice(&(bytes as u32).to_ne_bytes());
+            let at = tail_at
+                + size_of::<ForwardedCmdListTail>()
+                + std::mem::size_of_val(&attrs[..])
+                + size_of::<DrawCmdWire>()
+                + spirv_bytes(&vspirv).len()
+                + spirv_bytes(&fspirv).len()
+                + vdata.len();
+            p.splice(at..at, std::iter::repeat_n(0u8, bytes));
+            p
+        };
+        let inst = |instance_count: u32, first_instance: u32| DrawCmdWire {
+            count: 4,
+            instance_count,
+            first_instance,
+            ..DrawCmdWire::new_zeroed()
+        };
+        assert!(decode_forwarded_cmdlist(&with_instances(inst(3, 0), 3), CAP).is_some());
+        assert!(decode_forwarded_cmdlist(&with_instances(inst(1, 2), 3), CAP).is_some());
+        assert!(
+            decode_forwarded_cmdlist(&with_instances(inst(4, 0), 3), CAP).is_none(),
+            "instance count past the forwarded instance stream rejected"
+        );
+        assert!(
+            decode_forwarded_cmdlist(&with_instances(inst(1, 3), 3), CAP).is_none(),
+            "firstInstance one past the forwarded instance stream rejected"
+        );
+        assert!(
+            decode_forwarded_cmdlist(&with_instances(inst(0, 3), 3), CAP).is_none(),
+            "instance_count 0 draws ONE instance, so firstInstance is bounded as if it were 1"
+        );
+
+        // A stream that is absent bounds nothing, and inventing a cap for it would reject valid
+        // work: a bufferless `gl_VertexIndex` draw (no vertex stream) and a draw with no
+        // per-instance attributes are both well-formed at any count.
+        let bufferless = encode_forwarded_cmdlist(
+            8, 8, [0.0; 4], 0, &vspirv, &fspirv, c"vs", c"fs", 0, &[], &[], &[], false, 1, 0, &[],
+            &[draw(100_000, 0)], &[], &[], &[], 0, 0, 0, &[], 0,
+        );
+        assert!(
+            decode_forwarded_cmdlist(&bufferless, CAP).is_some(),
+            "a bufferless draw has no stream to be bounded by and stays valid"
+        );
+        assert!(
+            decode_forwarded_cmdlist(&build(inst(1_000_000, 0), &idata), CAP).is_some(),
+            "no instance stream ⇒ instance_count is unbounded here, not capped by invention"
+        );
     }
 
     /// ABI 0.14 texture-by-reference, **resolved to a borrow of the guest's pages** (the perf fix that

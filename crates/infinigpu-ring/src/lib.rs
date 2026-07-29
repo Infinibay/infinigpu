@@ -18,6 +18,21 @@
 //! reading the slot (symmetrically for `head`). This establishes the
 //! happens-before that makes the slot data race-free. The ordering is verified
 //! under [`loom`](https://docs.rs/loom) (see `tests/loom_ring.rs`), per ADR-0004.
+//!
+//! ## The producer is not assumed to be cooperative
+//!
+//! In production the producer is a **guest**, and a guest can violate the protocol:
+//! publish `tail`, then keep rewriting the slot it just published. The ordering above
+//! still buys the consumer everything it can — it is what makes the *first* observation
+//! of a slot well-defined — but it cannot buy exclusivity. So the consumer reads slots
+//! with `read_volatile` and treats the result as **attacker-chosen input**, never as a
+//! value the protocol vouches for; every field is re-validated downstream before it
+//! reaches anything that acts on it.
+//!
+//! That is also why `T` carries a bit-pattern requirement (see [`Ring`]): a concurrent
+//! rewrite of a plain-old-data descriptor yields a wrong number, which validation
+//! catches, while the same rewrite of a type with invalid bit patterns would be
+//! undefined behaviour, which nothing downstream can catch.
 
 #![cfg_attr(not(test), no_std)]
 #![allow(clippy::missing_safety_doc)]
@@ -60,14 +75,19 @@ mod sync {
 
 use sync::{fence, AtomicU32, AtomicU64, Ordering, UnsafeCell};
 
-/// One ring slot. `unsafe impl Sync` is sound because the SPSC protocol guarantees
-/// the producer and consumer never touch the same slot concurrently — a slot is
-/// written before `tail` is published and read before `head` frees it.
+/// One ring slot. Under the SPSC protocol the producer writes a slot before publishing
+/// `tail` and the consumer reads it before `head` frees it, so a *cooperative* pair never
+/// touches one slot concurrently. When the producer is a guest that ignores the protocol,
+/// the consumer's `read_volatile` keeps the read defined and hands the result to
+/// validation — see the crate-level "producer is not assumed to be cooperative".
 #[repr(transparent)]
 pub struct Slot<T>(UnsafeCell<T>);
 
-// SAFETY: SPSC discipline (below) serialises all access to a given slot through
-// the tail/head Release/Acquire edges; no two threads ever alias one slot.
+// SAFETY: the tail/head Release/Acquire edges order every protocol-abiding access to a
+// slot. They do not, by themselves, exclude a producer that keeps writing a slot it has
+// already published — the consumer handles that case by reading with `read_volatile`
+// (defined for the bit patterns `T` is required to accept) rather than by assuming
+// exclusivity, so no access through this type is undefined even against a hostile guest.
 unsafe impl<T: Send> Sync for Slot<T> {}
 
 #[cfg(not(loom))]
@@ -170,6 +190,14 @@ pub enum RingError {
 /// exposes both ends; by the SPSC contract exactly one thread calls the producer
 /// methods ([`push`](Ring::push)) and one calls the consumer methods
 /// ([`pop`](Ring::pop)).
+///
+/// **Requirement on `T` when the slots live in memory the other side can write**
+/// (i.e. every production ring, whose slots are in guest RAM): every bit pattern of
+/// `T`'s size must be a valid `T` — plain-old-data integers and `repr(C)` aggregates
+/// of them, as the wire `Descriptor` is. `Copy` alone does not give
+/// that; `bool`, `char`, and fieldless enums are `Copy` and still have invalid bit
+/// patterns. The reason is in the crate docs: a hostile producer can rewrite a slot
+/// mid-read, and the resulting value has to be *wrong* rather than *undefined*.
 pub struct Ring<'a, T: Copy> {
     slots: &'a [Slot<T>],
     idx: &'a Indices,
@@ -255,10 +283,19 @@ impl<'a, T: Copy> Ring<'a, T> {
         }
 
         let slot = &self.slots[(head & self.mask) as usize];
-        // SAFETY: slot `head & mask` was published (Acquire on `tail` synchronises
-        // with the producer's Release) and the producer will not reuse it until we
-        // advance `head` below.
-        let item = slot.0.with(|p| unsafe { p.read() });
+        // SAFETY: slot `head & mask` was published (Acquire on `tail` synchronises with the
+        // producer's Release), so it is initialised and readable for the ring's lifetime.
+        //
+        // A protocol-abiding producer will not touch it again until we advance `head`. A guest
+        // is not obliged to be one, and may keep rewriting the slot it just published — which
+        // is why this is `read_volatile` and not `read`. A plain `read` is only sound when the
+        // compiler may assume nothing else writes the location; here something else demonstrably
+        // may, so the assumption would be false and the read a data race (UB), not merely a
+        // stale value. `read_volatile` yields exactly one load of an arbitrary-but-defined
+        // value, and `T`'s bit-pattern requirement (see the type docs) makes every such value a
+        // valid `T`. The caller validates what comes out — `pop` promises a well-formed read,
+        // never a trustworthy one.
+        let item = slot.0.with(|p| unsafe { p.read_volatile() });
 
         // Release: the slot read happens-before the producer sees the slot freed.
         self.idx.head.store(head.wrapping_add(1), Ordering::Release);

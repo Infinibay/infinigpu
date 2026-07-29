@@ -1765,8 +1765,35 @@ infinigpu_replay_cmdlist(struct infinigpu_device *dev, struct infinigpu_cmd_buff
        * below `idx_lo`. It draws nothing, so any value is equivalent — but the subtraction must not
        * wrap into a huge firstIndex the host would then hand to the driver. */
       draws[i].first = cmd->draws[i].first;
-      if (cmd->draws[i].indexed)
+      if (cmd->draws[i].indexed) {
          draws[i].first = cmd->draws[i].first >= idx_lo ? cmd->draws[i].first - idx_lo : 0u;
+         /* ...and `count` follows it into that span. The span above is clamped to what the bound
+          * index buffer actually holds (`navail`), so an app that draws past the end of its own
+          * index buffer — a Vulkan VU violation, but one robustness makes survivable — leaves the
+          * wire asking for more indices than the payload carries. Nothing good can come of sending
+          * that: the host cannot read them either, and a `firstIndex + indexCount` that overruns
+          * the buffer it is bound against is exactly what the host's decoder now refuses, so the
+          * un-clamped count would cost the whole command list rather than the tail of one draw.
+          *
+          * Clamping keeps the wire self-consistent — every draw asks for indices the payload
+          * actually contains — and it is not a loss of fidelity: the indices past the end were
+          * never readable. It IS reported, once, because a draw silently losing its tail is the
+          * kind of thing that turns into an afternoon of bisection. */
+         const uint32_t nfwd = ilen / istride;
+         const uint32_t avail = draws[i].first < nfwd ? nfwd - draws[i].first : 0u;
+         if (draws[i].count > avail) {
+            static bool reported = false;
+            if (!reported) {
+               reported = true;
+               fprintf(stderr,
+                       "[infinigpu] indexed draw reaches past its own index buffer "
+                       "(firstIndex=%u indexCount=%u, the buffer supplies %u from there) — "
+                       "the draw is trimmed to what the buffer holds; the rest was never readable\n",
+                       draws[i].first, draws[i].count, avail);
+            }
+            draws[i].count = avail;
+         }
+      }
       draws[i].vertex_offset = cmd->draws[i].vertex_offset;
       /* ABI 0.23: vkCmdDraw's firstInstance, forwarded verbatim. It offsets the fetch from every
        * per-instance attribute AND is the base of gl_InstanceIndex, and GSK uses it as the INDEX OF THE

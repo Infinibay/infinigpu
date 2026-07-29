@@ -74,6 +74,10 @@ pub fn pop_batch(ring: &Ring<'_, Descriptor>, max: usize) -> Drained {
 ///   bytes) readable for `'a`. `Slot<Descriptor>` is `repr(transparent)` over the descriptor, so a
 ///   guest descriptor array is a valid slot array.
 /// - Nothing else may write the index page / descriptor array as a different type for `'a`.
+///   The *guest* may of course write both — it is the producer, and it is not obliged to
+///   respect the SPSC protocol while doing so; `Descriptor` is `repr(C)` plain-old-data, which
+///   is what makes a concurrent rewrite a wrong descriptor instead of undefined behaviour
+///   (see [`Ring`]'s requirement on `T`).
 ///
 /// The returned view is only valid while the underlying guest mapping stays mapped.
 pub unsafe fn ring_over_shared<'a>(

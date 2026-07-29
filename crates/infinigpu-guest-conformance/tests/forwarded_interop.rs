@@ -102,9 +102,13 @@ fn c_cmdlist_encoder_decodes_through_the_host_decoder() {
         VertexAttrWire { location: 0, format: vk_vformat::R32G32_SFLOAT, offset: 0, flags: 0 },
         VertexAttrWire { location: 1, format: vk_vformat::R32G32B32_SFLOAT, offset: 8, flags: 0 },
     ];
-    // 3 vertices × stride 20; a u16 index buffer with a non-trivial pattern.
+    // 3 vertices × stride 20; a u16 index buffer with a non-trivial pattern. FOUR indices, not
+    // three: draw 1 below is `firstIndex = 1, indexCount = 3`, and the host decoder bounds that
+    // against the index buffer this same tail carries. The extra index is what makes the fixture
+    // self-consistent — the same property a real guest has, since it packs the index span to fit
+    // its draws.
     let vertex_data: Vec<u8> = (0u8..60).collect();
-    let indices: [u16; 3] = [2, 0, 1];
+    let indices: [u16; 4] = [2, 0, 1, 2];
     let index_data: Vec<u8> = indices.iter().flat_map(|i| i.to_le_bytes()).collect();
     // Two draws with distinct fields so a swap/mis-placement surfaces (per-draw viewport + offset).
     // Draw 0 leaves the scissor zeroed (ABI 0.17 "no scissor" ⇒ full render target, the pre-0.17
@@ -492,7 +496,12 @@ fn seg_payload(seed: u8, topology: u32) -> Vec<u8> {
         offset: 0,
         flags: 0,
     }];
-    let vertex_data: Vec<u8> = (0u8..24).map(|i| i.wrapping_add(seed)).collect();
+    // 10 vertices × stride 8. This fixture is about BYTE LAYOUT, but the host decoder also bounds
+    // every draw against the streams the same tail declares, and the draw below starts at `seed`
+    // (7 for the second fixture) — so the stream has to actually hold `seed + count` vertices or
+    // the payload is correctly rejected before any layout assertion runs. 80 bytes is the smallest
+    // size that admits both seeds; the per-byte `wrapping_add(seed)` still makes the two differ.
+    let vertex_data: Vec<u8> = (0u8..80).map(|i| i.wrapping_add(seed)).collect();
     let draws = [DrawCmdWire {
         count: 3,
         instance_count: 1,
