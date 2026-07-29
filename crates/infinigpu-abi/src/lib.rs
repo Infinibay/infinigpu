@@ -184,6 +184,38 @@ mod tests {
         assert_eq!(abi_version(), 0x0000_001f); // 0.31
     }
 
+    /// The compatibility window is exact in BOTH directions, and the reason it has to be is that
+    /// nothing on this wire carries its own size. A peer one minor behind reads a 140-byte tail as
+    /// 136 and every trailing section after it — including the SPIR-V — moves; a peer one minor
+    /// ahead does the mirror image. Neither produces an error, both produce a picture. So the only
+    /// safe answer to "can I talk to this peer" is a version equality test, and this pins that it
+    /// stays one until a run of no-size-change minors makes a real window possible.
+    #[test]
+    fn the_compatibility_window_refuses_both_directions() {
+        use crate::ids::{is_compatible, ABI_MIN_COMPAT_MINOR};
+        assert!(is_compatible(abi_version()), "this build talks to itself");
+        assert!(
+            ABI_MIN_COMPAT_MINOR <= ABI_MINOR,
+            "the window cannot be empty — that would refuse every peer including this one"
+        );
+
+        let v = |minor: u16| (u32::from(ABI_MAJOR) << 16) | u32::from(minor);
+        assert!(
+            !is_compatible(v(ABI_MIN_COMPAT_MINOR - 1)),
+            "a peer below the window sends layouts this build cannot parse"
+        );
+        assert!(
+            !is_compatible(v(ABI_MINOR + 1)),
+            "a peer above the window sends layouts this build does not know the size of — refusing \
+             it matters as much as refusing an older one"
+        );
+        assert!(
+            !is_compatible(((u32::from(ABI_MAJOR) + 1) << 16) | u32::from(ABI_MINOR)),
+            "a different major is a different protocol, whatever the minor says"
+        );
+        assert!(!is_compatible(0), "an unprogrammed register is not a peer");
+    }
+
     /// ABI 0.25. A block-compressed tag has NO bytes-per-pixel, and the danger is that every existing
     /// caller sizes its copy as `w * h * bytes_per_pixel(tag)`. `bytes_per_pixel` therefore returns 0
     /// for the BC family — the same value it returns for an unknown tag, which every caller already

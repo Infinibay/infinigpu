@@ -31,14 +31,14 @@ code, stale docs, naming.
 independent passes that converged). They are kept separate and closed together, because each states a
 consequence the others do not.
 
-**Progress: 53/105 closed.**
+**Progress: 54/105 closed.**
 
 
 | Component | Total | Closed | Open | 🔴 open |
 |---|---:|---:|---:|---:|
 | Guest ICD (the Vulkan driver inside the VM) | 28 | 16 | 12 | 1 |
 | Guest KMD (the DRM kernel module) | 13 | 8 | 5 | 0 |
-| Wire ABI and ring | 6 | 4 | 2 | 1 |
+| Wire ABI and ring | 6 | 5 | 1 | 0 |
 | Host device server (vfio-user PCI model) | 17 | 4 | 13 | 0 |
 | Host replay (Vulkan execution on the real GPU) | 22 | 11 | 11 | 0 |
 | Encode and viewer | 9 | 5 | 4 | 0 |
@@ -440,13 +440,15 @@ The shipping PCI identity is `1B36:0110` — Red Hat/QEMU's vendor ID with an un
 
 **Final code would be.** A PCI-SIG vendor ID (or a formally reserved device ID under 1B36 obtained from QEMU upstream) replaces the placeholder before GA, with the constants and the generated C header regenerated together; until then the constant carries a compile-time gate (a `ga` feature or a `#[deprecated]`-style build warning) so shipping a GA build on a squatted ID cannot happen by omission.
 
-### [ ] A002 — `crates/infinigpu-abi/src/ids.rs:284` — 🔴 risk · effort medium
+### [x] A002 — `crates/infinigpu-abi/src/ids.rs:284` — 🔴 risk · effort medium
 
 `ABI_MINOR = 28` is exported and mirrored into the `ABI_VERSION` BAR0 register, and the ABI docs mandate "gate on `negotiated_minor >= N`" in nine separate places (wire.rs:413, 1123, 1215, 1228, 1583, 1598; ids.rs 0.14/0.19/…/0.28) — but nothing on either side of the wire ever performs that gate.
 
 **Why it is not final.** `wire::Negotiate` (wire.rs:223) and `msg_type::NEGOTIATE` (wire.rs:18) have zero references outside this crate's own `size_of` assert — the device's descriptor dispatch handles only SUBMIT_CMD/CURSOR_UPDATE/resource messages (infinigpu-device/src/lib.rs:2162-2358). `regs::ctrl::CMD_RING_CAPSET` and the whole `wire::capset` module have zero references in the entire tree (host or guest). The guest KMD reads the register at guest/linux/infinigpu.c:1365 and only `dev_info()`s it, checking `DEV_MAGIC` alone. Meanwhile `ForwardedCmdListTail` grew 100→120→128→132→136 B, `DrawCmdWire` 48→60→64 B and `TextureDescWire` 20→28→32→36 B — eight incompatible layout changes — while `ABI_MAJOR` stayed `0`, so a peer has no structural field to gate on either. The deployment shape guarantees drift: the ICD ships as a prebuilt `.so` inside `source.tar.gz` and installed VMs keep whatever they installed (deploy/build-into.sh:85-92), so a guest one minor behind will carve `draw_count * 64` out of a 60-byte-stride array and misparse every trailing section including the SPIR-V.
 
 **Final code would be.** `ids.rs` gains `pub const ABI_MIN_COMPAT_MINOR: u16` plus `pub const fn is_compatible(peer_version: u32) -> bool`, and both ends enforce it: the guest `igpu_probe` refuses to bind (`-ENODEV` with a log naming both versions) when `ioread32(REG_ABI_VERSION)` falls outside the window, and the device rejects SUBMIT_CMD on a ring whose negotiated version was never programmed. Either implement the `NEGOTIATE`/`CMD_RING_CAPSET` path the ABI already declares, or delete `Negotiate`/`capset`/`GET_CAPSETS` and make the register comparison the single documented mechanism — the current state advertises a negotiation that does not exist.
+
+**Closed — the negotiated_minor gate exists on both sides and reaches the component that actually encodes. ids.rs gains ABI_MIN_COMPAT_MINOR + is_compatible(peer_version) — the single number every 'gate on negotiated_minor >= N' note compares against, with the window EXACT in both directions because nothing on this wire is self-describing (a newer host is as unparseable as an older one). The KMD refuses to bind outside it (major + floor, already landed in debe76c), and a new DRM_IOCTL_INFINIGPU_GET_PARAM / INFINIGPU_PARAM_ABI_VERSION carries the host's version out to userspace, which is what was missing: the ICD had nothing to gate on because the version lives in a BAR0 register only the kernel can read. The ICD now refuses to OFFER a VkPhysicalDevice for an incompatible host, so the app falls back to llvmpipe with one line naming both versions instead of getting a lost device and a black window; it also records pdev->negotiated_minor for the per-field gates a wider window will need. The declared-but-unbuilt negotiation is no longer advertised as if it worked: NEGOTIATE/GET_CAPSETS/GET_DEVICE_INFO/CTX_*, Negotiate, CtxCreate, capset, api_type and CMD_RING_CAPSET are each marked RESERVED, NOT IMPLEMENTED, pointing at the register+ioctl mechanism that is real — and the opcodes are kept rather than deleted, because a freed number is one a later message can collide with (the rule MEDIA_REGION already states)**
 
 ### [x] A003 — `crates/infinigpu-abi/src/wire.rs:788` — 🔴 risk · effort medium
 

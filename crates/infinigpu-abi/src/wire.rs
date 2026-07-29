@@ -14,11 +14,26 @@ pub const DESCRIPTOR_SIZE: usize = 32;
 /// Message-class tags carried in [`MsgHeader::msg_type`] and [`Descriptor::msg_type`].
 /// Our own enum values (cribbed from virtio-gpu's command taxonomy, ADR-0004).
 pub mod msg_type {
-    // Negotiation / capability (control ring)
+    // ---- Negotiation / capability (control ring) — RESERVED, NOT IMPLEMENTED ----
+    //
+    // **Version compatibility does not go through these.** It is decided before any message is
+    // exchanged, by comparing the `ABI_VERSION` BAR0 register against
+    // [`crate::ids::is_compatible`]: the guest KMD refuses to bind a host outside the window
+    // (`igpu_probe`), and the guest ICD refuses to offer a VkPhysicalDevice for one
+    // (`DRM_IOCTL_INFINIGPU_GET_PARAM` → `infinigpu_abi_compatible`). A control-ring handshake
+    // could not do that job anyway — the ring layout is itself part of what a major bump changes,
+    // so a message asking "what version are you" has to be parseable before you know the answer.
+    //
+    // The opcodes stay reserved rather than deleted, the same way `MEDIA_REGION` below is: a freed
+    // number is a number a later message can silently collide with. Nothing sends or handles them.
     pub const NEGOTIATE: u32 = 0x0001;
     pub const GET_CAPSETS: u32 = 0x0002;
     pub const GET_DEVICE_INFO: u32 = 0x0003;
-    // Context lifecycle (control ring)
+    // ---- Context lifecycle (control ring) — RESERVED, NOT IMPLEMENTED ----
+    //
+    // The shipped topology is one device process per GPU VM with a single implicit context, so
+    // there is nothing to create, attach or destroy. Reserved for the multi-context shape (several
+    // rings per VM, a capset per context) if it is ever built.
     pub const CTX_CREATE: u32 = 0x0010;
     pub const CTX_ATTACH_RING: u32 = 0x0011;
     pub const CTX_DESTROY: u32 = 0x0012;
@@ -45,7 +60,14 @@ pub mod msg_type {
     pub const EVENT: u32 = 0x0051;
 }
 
-/// Capset bitmap (which command sub-protocol a context speaks).
+/// Capset bitmap (which command sub-protocol a context speaks) — **RESERVED, NOT IMPLEMENTED**.
+///
+/// No capset is ever requested or granted: there is no [`msg_type::NEGOTIATE`] exchange and no
+/// [`CtxCreate`], so nothing reads these bits. The two facts they were meant to carry are already
+/// carried by things that work — the wire version by the `ABI_VERSION` register
+/// ([`crate::ids::is_compatible`]), and 2D-present acceleration by the `DISPLAY_ACCEL` bit of the
+/// `DEV_CAPS` register, which the guest KMD does read at probe. Kept as the reservation for a
+/// per-context sub-protocol if multi-context is ever built.
 pub mod capset {
     pub const CAP_VULKAN: u32 = 1 << 0;
     pub const CAP_D3D12: u32 = 1 << 1;
@@ -55,7 +77,7 @@ pub mod capset {
     pub const CAP_DISPLAY_2D: u32 = 1 << 3;
 }
 
-/// `CtxCreate::api_type`.
+/// `CtxCreate::api_type` — **RESERVED, NOT IMPLEMENTED** along with [`CtxCreate`] itself.
 pub mod api_type {
     pub const DISPLAY: u32 = 0;
     pub const VULKAN: u32 = 1;
@@ -217,7 +239,13 @@ pub struct RingGeometry {
 
 // ---- Control-ring messages (fixed bodies; variable-shape ones use postcard) ----
 
-/// `NEGOTIATE` request/response body.
+/// `NEGOTIATE` request/response body — **RESERVED, NOT IMPLEMENTED**.
+///
+/// Nothing constructs, sends or parses this. Version compatibility is settled before any message is
+/// exchanged, by comparing the `ABI_VERSION` BAR0 register against [`crate::ids::is_compatible`] —
+/// see the note on [`msg_type::NEGOTIATE`] for why a control-ring handshake could not do it. The
+/// struct is kept so the reserved opcode has a frozen body shape if the exchange is ever needed;
+/// its `abi_major`/`abi_minor` fields mean the same thing the register does.
 #[derive(Debug, Clone, Copy, FromBytes, IntoBytes, Immutable, KnownLayout)]
 #[repr(C)]
 pub struct Negotiate {
@@ -229,7 +257,8 @@ pub struct Negotiate {
     pub _reserved: u32,
 }
 
-/// `CTX_CREATE` body.
+/// `CTX_CREATE` body — **RESERVED, NOT IMPLEMENTED** (see [`msg_type::CTX_CREATE`]). The shipped
+/// topology is one device process per GPU VM with a single implicit context.
 #[derive(Debug, Clone, Copy, FromBytes, IntoBytes, Immutable, KnownLayout)]
 #[repr(C)]
 pub struct CtxCreate {

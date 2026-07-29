@@ -115,8 +115,8 @@
  * a permanently black window with no explanation. Refusing to BIND says the same thing once, in
  * dmesg, with both version numbers in it.
  *
- * Raise this in lockstep with infinigpu_abi::ids::ABI_MINOR whenever the wire grows a field the ICD
- * writes unconditionally — which, until the gate exists, is every field. */
+ * Raise this in lockstep with infinigpu_abi::ids::ABI_MIN_COMPAT_MINOR, which is the Rust side of
+ * this same number and carries the reasoning for why the window is currently exact. */
 #define IGPU_ABI_MINOR_MIN   31u   /* the UBO record's leading `set` word (ABI 0.31) */
 #define GLOBAL_CTRL_ENABLE   0x1u
 
@@ -255,6 +255,10 @@ struct igpu_device {
 	struct drm_encoder encoder;
 
 	void __iomem *bar0;
+	/* The host's wire version as read from REG_ABI_VERSION at probe (major << 16 | minor), kept so
+	 * DRM_IOCTL_INFINIGPU_GET_PARAM can hand it to the ICD. Userspace cannot read BAR0, and the ICD
+	 * is the component the "gate on negotiated_minor >= N" notes are actually addressed to. */
+	u32 abi_version;
 	void *ring;            /* coherent: descriptor + submit_cmd + payload */
 	dma_addr_t ring_dma;
 	struct mutex ring_lock; /* serialises submissions (selftest vs fbcon) */
@@ -1171,6 +1175,35 @@ static int igpu_ioctl_unregister_blob(struct drm_device *dev, void *data, struct
 	return 0;
 }
 
+/* DRM_IOCTL_INFINIGPU_GET_PARAM — hand userspace one number it cannot read itself.
+ *
+ * The only consumer today is the ICD's ABI gate: the host's wire version lives in a BAR0 register,
+ * BAR0 is the kernel's, and the ICD is the component that decides which fields to encode. Without
+ * this the "gate on negotiated_minor >= N" written next to every size-changing field on this wire
+ * had nowhere to read the number from.
+ *
+ * An unknown `param` is -EINVAL rather than a zero, so a newer userspace asking an older kernel gets
+ * an answer it can distinguish from a real value of zero. */
+static int igpu_ioctl_get_param(struct drm_device *dev, void *data, struct drm_file *file)
+{
+	struct igpu_device *idev = to_igpu(dev);
+	struct drm_infinigpu_get_param *args = data;
+
+	if (args->pad)
+		return -EINVAL;
+
+	switch (args->param) {
+	case INFINIGPU_PARAM_ABI_VERSION:
+		args->value = idev->abi_version;
+		return 0;
+	case INFINIGPU_PARAM_ABI_MIN_VERSION:
+		args->value = ((u64)IGPU_ABI_MAJOR << 16) | IGPU_ABI_MINOR_MIN;
+		return 0;
+	default:
+		return -EINVAL;
+	}
+}
+
 /* Register `fb`'s backing as a host blob (CREATE_BLOB + ATTACH_BACKING + SET_SCANOUT_BLOB) once,
  * caching addr->res_id so a re-flip of the same FB skips it. The initial scanout bind is done HERE
  * (it must be — the per-flip rebind alone never establishes the FIRST binding, which black-screens
@@ -1631,6 +1664,7 @@ static const struct drm_ioctl_desc igpu_ioctls[] = {
 	DRM_IOCTL_DEF_DRV(INFINIGPU_SUBMIT_FORWARDED, igpu_ioctl_submit_forwarded, DRM_RENDER_ALLOW),
 	DRM_IOCTL_DEF_DRV(INFINIGPU_REGISTER_BLOB, igpu_ioctl_register_blob, DRM_RENDER_ALLOW),
 	DRM_IOCTL_DEF_DRV(INFINIGPU_UNREGISTER_BLOB, igpu_ioctl_unregister_blob, DRM_RENDER_ALLOW),
+	DRM_IOCTL_DEF_DRV(INFINIGPU_GET_PARAM, igpu_ioctl_get_param, DRM_RENDER_ALLOW),
 };
 
 static const struct drm_driver igpu_drm_driver = {
@@ -1762,6 +1796,7 @@ static int igpu_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 		return PTR_ERR(idev);
 	drm = &idev->drm;
 	idev->bar0 = bar0;
+	idev->abi_version = abi;
 	idev->accel_2d = !!(caps & CAP_DISPLAY_ACCEL);
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 6, 0)
 	/* The explicit cursor-plane pipeline needs drm_plane_state.hotspot_x/y (6.6+). On older

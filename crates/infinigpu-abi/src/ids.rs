@@ -320,3 +320,38 @@ pub const ABI_MINOR: u16 = 31;
 pub const fn abi_version() -> u32 {
     ((ABI_MAJOR as u32) << 16) | (ABI_MINOR as u32)
 }
+
+/// **The oldest peer minor this stack can still talk to.**
+///
+/// Every `negotiated_minor >= N` gate written in these docs needs one number to compare against, and
+/// this is it. It is not a courtesy: `ForwardedCmdListTail` has gone 100 → 120 → 128 → 132 → 136 →
+/// 140 bytes, `DrawCmdWire` 48 → 60 → 64 and `TextureDescWire` 20 → 28 → 32 → 36, all under
+/// `ABI_MAJOR = 0`. Those are *layout* changes with no structural tell — a peer one minor behind
+/// carves `draw_count * 64` out of an array whose stride is 60, and the misparse continues silently
+/// into the SPIR-V blobs. There is no partial understanding to fall back on, which is why the window
+/// is exact rather than a floor with graceful degradation.
+///
+/// It equals [`ABI_MINOR`] today and the two move together at every bump. That is deliberate while
+/// the wire is still growing a size-changing field most releases: a payload this stack emits is
+/// simply not readable by an older host, so pretending to a wider window would only turn a clean
+/// refusal into a misparse. When a run of purely marker-gated (no-size-change) minors accumulates,
+/// this constant is the one that stops advancing, and the gap becomes real backward compatibility.
+///
+/// The deployment shape is what makes this load-bearing rather than theoretical: the ICD ships as a
+/// prebuilt `.so` inside `source.tar.gz` and an installed VM keeps whatever it installed, so guest
+/// and host drift by construction (`deploy/build-into.sh`).
+pub const ABI_MIN_COMPAT_MINOR: u16 = ABI_MINOR;
+
+/// Whether a peer advertising `peer_version` (a packed [`abi_version`], i.e. what the `ABI_VERSION`
+/// BAR0 register reads) can exchange payloads with this build.
+///
+/// Fail-closed on both ends: a different major is a different protocol, and a minor outside
+/// `[ABI_MIN_COMPAT_MINOR, ABI_MINOR]` is a layout this build cannot parse **or** cannot produce.
+/// Rejecting a peer that is NEWER matters as much as rejecting an older one — a newer host sends
+/// structures this build does not know the size of, and reading them as the sizes it does know is
+/// the same misparse from the other direction.
+pub const fn is_compatible(peer_version: u32) -> bool {
+    let major = (peer_version >> 16) as u16;
+    let minor = (peer_version & 0xffff) as u16;
+    major == ABI_MAJOR && minor >= ABI_MIN_COMPAT_MINOR && minor <= ABI_MINOR
+}

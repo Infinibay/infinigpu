@@ -73,6 +73,13 @@ int infinigpu_register_blob(int fd, uint32_t bo_handle, uint32_t offset, uint32_
 /* Release a res_id from infinigpu_register_blob (DRM_IOCTL_INFINIGPU_UNREGISTER_BLOB). Best-effort. */
 void infinigpu_unregister_blob(int fd, uint32_t res_id);
 
+/* Read the HOST's wire version (DRM_IOCTL_INFINIGPU_GET_PARAM / INFINIGPU_PARAM_ABI_VERSION),
+ * packed `major << 16 | minor`. This is the number every "gate on negotiated_minor >= N" note in
+ * the ABI docs refers to; it lives in a BAR0 register only the kernel driver can read, so it has to
+ * come back through an ioctl. Returns 0 and fills *version on success, or a negative errno — in
+ * particular -EINVAL from a KMD too old to know the param, which is itself a version answer. */
+int infinigpu_get_abi_version(int fd, uint32_t *version);
+
 #ifdef __cplusplus
 }
 #endif

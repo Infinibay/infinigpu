@@ -156,6 +156,22 @@ static inline bool igpu_trace_enabled(void)
               (what), INFINIGPU_IMPORT_FENCE_TIMEOUT_MS, (unsigned)(revents)); \
    } } while (0)
 
+/* THE WIRE VERSION THIS ICD ENCODES, and the oldest host it can be encoded for.
+ *
+ * Mirrors infinigpu_abi::ids::ABI_MINOR and ABI_MIN_COMPAT_MINOR, which carry the reasoning; the
+ * short version is that nothing on this wire is self-describing. `ForwardedCmdListTail` has gone
+ * 100 → 140 bytes and `DrawCmdWire` 48 → 64, all under major 0, so a host one minor behind reads
+ * the tail at the wrong size and every trailing section after it — the SPIR-V included — moves.
+ * That is not an error the host can detect; it is a plausible wrong picture, or a refused submit
+ * that zink turns into a lost device and the user sees as a permanently black window.
+ *
+ * So the window is exact, and the gate lives at ENUMERATION: a host outside it is not offered as a
+ * VkPhysicalDevice at all, which sends the app to llvmpipe instead of to a black window. Raise both
+ * in lockstep with the Rust constants at every bump. */
+#define INFINIGPU_ABI_MAJOR            0u
+#define INFINIGPU_ABI_MINOR            31u
+#define INFINIGPU_ABI_MIN_COMPAT_MINOR 31u
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -201,6 +217,13 @@ struct infinigpu_physical_device {
 
    /* Open fd of /dev/dri/renderD128 whose drm name == "infinigpu". */
    int drm_fd;
+
+   /* THE HOST'S WIRE MINOR, read once at enumeration (DRM_IOCTL_INFINIGPU_GET_PARAM). This is the
+    * `negotiated_minor` every ABI note in infinigpu_abi::ids refers to. Enumeration already refuses
+    * a device outside the compatibility window, so anything that reaches this field is inside it —
+    * the value is here for the per-FIELD gates a wider window will eventually need, and so a trace
+    * can name the host's version rather than the version this ICD was built against. */
+   uint32_t negotiated_minor;
 
    /* Mesa common-WSI state. Embedded (not a pointer): wsi_device_init fills it,
     * pdev->vk.wsi_device points at it, wsi_device_finish tears it down. Software

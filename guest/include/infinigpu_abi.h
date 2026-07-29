@@ -86,7 +86,13 @@ struct RingGeometry {
 };
 
 /**
- * `NEGOTIATE` request/response body.
+ * `NEGOTIATE` request/response body — **RESERVED, NOT IMPLEMENTED**.
+ *
+ * Nothing constructs, sends or parses this. Version compatibility is settled before any message is
+ * exchanged, by comparing the `ABI_VERSION` BAR0 register against [`crate::ids::is_compatible`] —
+ * see the note on [`msg_type::NEGOTIATE`] for why a control-ring handshake could not do it. The
+ * struct is kept so the reserved opcode has a frozen body shape if the exchange is ever needed;
+ * its `abi_major`/`abi_minor` fields mean the same thing the register does.
  */
 struct Negotiate {
   uint16_t abi_major;
@@ -100,7 +106,8 @@ struct Negotiate {
 };
 
 /**
- * `CTX_CREATE` body.
+ * `CTX_CREATE` body — **RESERVED, NOT IMPLEMENTED** (see [`msg_type::CTX_CREATE`]). The shipped
+ * topology is one device process per GPU VM with a single implicit context.
  */
 struct CtxCreate {
   uint32_t ctx_id;
@@ -404,6 +411,7 @@ struct VulkanWorkload {
  *   2. fragment-stage SPIR-V — `fragment_spirv_len` bytes,
  *   3. vertex entry-point name — `vertex_entry_len` bytes (incl. trailing NUL),
  *   4. fragment entry-point name — `fragment_entry_len` bytes (incl. trailing NUL).
+ *
  * The render target `width`/`height`, clear `bg`, and `scanout_addr` come from the enclosing
  * [`VulkanWorkload`]. All lengths are guest-controlled and MUST be bounds-checked against the
  * actual payload length by the host before use (fail-closed). 24 bytes, 4-byte aligned.
@@ -443,19 +451,25 @@ struct ForwardedDrawTail {
  *   3. vertex-stage SPIR-V — `vertex_spirv_len` bytes (multiple of 4),
  *   4. fragment-stage SPIR-V — `fragment_spirv_len` bytes,
  *   5. vertex-buffer data — `vertex_data_len` bytes (arbitrary length),
- *   5b. instance-buffer data — `instance_data_len` bytes (ABI 0.23; 0 ⇒ no per-instance stream),
- *   6. index-buffer data — `index_data_len` bytes (0 ⇒ non-indexed draws),
- *   7. vertex entry-point name — `vertex_entry_len` bytes (incl. trailing NUL),
- *   8. fragment entry-point name — `fragment_entry_len` bytes (incl. trailing NUL).
+ *   6. instance-buffer data — `instance_data_len` bytes (ABI 0.23; 0 ⇒ no per-instance stream),
+ *   7. index-buffer data — `index_data_len` bytes (0 ⇒ non-indexed draws),
+ *   8. vertex entry-point name — `vertex_entry_len` bytes (incl. trailing NUL),
+ *   9. fragment entry-point name — `fragment_entry_len` bytes (incl. trailing NUL).
+ *
  * The 4-byte-multiple sections (attrs, draws, `tex_count`×[`TextureDescWire`], both SPIR-V blobs)
  * come first so each stays 4-aligned relative to the tail; the arbitrary-length byte blobs (vertex
  * data, index data, both entry names, push-const bytes, UBO bytes, then the concatenated texture
  * pixels) come last, read as raw bytes so their odd lengths never misalign a fixed-layout array.
- * Full order:
- *   attrs[attr_count] · draws[draw_count] · texs[tex_count] ·
- *   vSPIR-V · fSPIR-V · vertex data · instance data · index data · vertex entry · fragment entry ·
- *   push-const bytes · UBO bytes (`ubo_len`) · SSBO bytes (`ssbo_len`) ·
- *   texture pixels (RGBA8, concatenated in `texs` order).
+ * Full order (a layout diagram, not prose — the brackets are array subscripts, which is why it is
+ * fenced: unfenced, rustdoc reads `[attr_count]` as a link and renders the whole diagram wrong):
+ *
+ * ```text
+ * attrs[attr_count] · draws[draw_count] · texs[tex_count] ·
+ * vSPIR-V · fSPIR-V · vertex data · instance data · index data · vertex entry · fragment entry ·
+ * push-const bytes · UBO bytes (ubo_len) · SSBO bytes (ssbo_len) ·
+ * texture pixels (RGBA8, concatenated in `texs` order)
+ * ```
+ *
  * `push_const_len` is a transform block (ABI 0.9); `tex_count` textures (ABI 0.10) bind a sampled
  * image at binding `tex_binding + 2i` and a sampler at `tex_binding + 2i + 1`; the UBO (ABI 0.11)
  * binds at `ubo_binding` (VERTEX|FRAGMENT); the SSBO (ABI 0.13) binds at `ssbo_binding` (VERTEX|FRAGMENT).
@@ -547,19 +561,34 @@ struct ForwardedCmdListTail {
   /**
    * Total byte length of the uniform-buffer (UBO) block (ABI 0.14) — a SELF-DESCRIBING blob at the
    * same wire position as before (after the push constants, before the SSBO block). `0` ⇒ no UBOs.
-   * The block is `ubo_count` back-to-back records, each `[binding: u32][len: u32][len bytes]`; the
-   * host uploads each record's bytes into a `UNIFORM_BUFFER` bound at descriptor set 0 binding
-   * `binding` (VERTEX|FRAGMENT). This lets a draw carry SEVERAL uniform blocks at distinct bindings
-   * (e.g. an MVP matrix at binding 0 read by the VS + a material/colour block at binding 4 read by
-   * the FS) — zink's fixed-function path binds ≥2, and dropping any collapses `gl_Position`.
+   * The block is `ubo_count` back-to-back records, each `[set: u32][binding: u32][len: u32]`
+   * followed by `len` bytes; the host uploads each record's bytes into a `UNIFORM_BUFFER` bound at
+   * that `(set, binding)` (VERTEX|FRAGMENT). This lets a draw carry SEVERAL uniform blocks at
+   * distinct bindings (e.g. an MVP matrix at binding 0 read by the VS + a material/colour block at
+   * binding 4 read by the FS) — zink's fixed-function path binds ≥2, and dropping any collapses
+   * `gl_Position`.
+   *
+   * **`set` arrived in ABI 0.31**, and it is the same fix [`sampler_flags::DESC_IDENTITY`] made for
+   * textures in 0.19, left undone for uniforms. Without it a record carried a BINDING NUMBER and
+   * nothing else, so the host routed it to the lowest set declaring that binding — which is only
+   * right when no two sets share one. zink binds a per-draw push set AND a material set, so a
+   * uniform block at binding 0 in set 2 was written into set 0's binding 0 instead, and the shader
+   * read another draw's matrices: plausible geometry in the wrong place, which is worse to chase
+   * than a blank one. The guest's own comment recorded the gap ("the wire has no set index, so two
+   * sets that bind a uniform block at the SAME binding number still collide on the host").
+   *
+   * The record grew 8 → 12 bytes, so this block is not parseable by a pre-0.31 host; gate on
+   * `negotiated_minor >= 31`.
    * (ABI ≤0.13 carried a single raw UBO here + its binding in the field now named `ubo_count`.)
    */
   uint32_t ubo_len;
   /**
    * Number of UBO records packed in the UBO block (ABI 0.14; the field was `ubo_binding` in ≤0.13,
    * which carried the single UBO's binding — each record now carries its own). `0` ⇒ no UBOs. Each
-   * record's binding must not collide with the SSBO (`ssbo_binding`) nor the texture range
-   * `[tex_binding .. tex_binding + 2*tex_count)`.
+   * record's `(set, binding)` must be distinct, and within SET 0 must not collide with the SSBO
+   * (`ssbo_binding`) nor the texture range `[tex_binding .. tex_binding + 2*tex_count)` — those two
+   * are set-0 concepts (the legacy positional layout), so a uniform in another set no longer
+   * collides with them.
    */
   uint32_t ubo_count;
   /**
@@ -584,7 +613,7 @@ struct ForwardedCmdListTail {
   /**
    * Byte length of the storage-buffer (SSBO) block (ABI 0.13) — a fixed-length byte blob appended
    * after the UBO bytes and before the trailing texture pixels. `0` ⇒ no SSBO. The host uploads these
-   * bytes into a `STORAGE_BUFFER` bound at descriptor set 0 binding [`ssbo_binding`] (VERTEX|FRAGMENT),
+   * bytes into a `STORAGE_BUFFER` bound at descriptor set 0 binding [`ssbo_binding`](ForwardedCmdListTail::ssbo_binding) (VERTEX|FRAGMENT),
    * so a shader's `var<storage>` block (e.g. a DXVK structured/raw SRV, a skinning-matrix palette, or
    * per-instance data) reads them. READ-ONLY: the host never writes it back to guest memory (a shader
    * write is discarded — the present path only copies the color image). Bounded ≤ `MAX_SSBO_BYTES`
@@ -756,17 +785,10 @@ struct ForwardedCmdListTail {
    */
   uint32_t polygon_mode;
   /**
-   * Input-assembly state that is not the topology (`input_flags`, ABI 0.30). Bit 0 is
-   * PRIMITIVE_RESTART: the index equal to the index type's maximum (0xFFFF / 0xFFFFFFFF) ends the
-   * current strip or fan instead of naming a vertex. `0` ⇒ the pre-0.30 defaults, so a zero-filled
-   * tail assembles primitives exactly as it always did. Its own word for the same reason
-   * `polygon_mode` and `raster_samples` got theirs: `raster_flags` is out of bits.
-   *
-   * Omitting it was not benign. `vkCmdSetPrimitiveRestartEnable` was an empty body and the state was
-   * nowhere on the wire, but the damage landed before the host: `infinigpu_draw_stream_span` counts
-   * every index as a real vertex reference, so ONE sentinel made `need` 65536 (or 4294967296), blew
-   * the bound-buffer check and refused the WHOLE SUBMIT with VK_ERROR_UNKNOWN. Not a wrong picture —
-   * no picture. `glPrimitiveRestartIndex` is core in OpenGL 3.1, this stack's target.
+   * Input-assembly state that is not the topology ([`input_flags`], ABI 0.30). `0` ⇒ the pre-0.30
+   * defaults, so a zero-filled tail assembles primitives exactly as it always did. Its own word for
+   * the same reason `polygon_mode` and `raster_samples` got theirs: [`raster_flags`] is out of bits.
+   * (The tail SIZE changed 136 → 140 B, so gate on `negotiated_minor >= 30`.)
    */
   uint32_t input_flags;
 };
@@ -840,8 +862,8 @@ struct VertexAttrWire {
  * One draw command in a [`ForwardedCmdListTail`] (follows the attribute array). Mirrors a guest
  * `vkCmdDraw`/`vkCmdDrawIndexed`. Whether it is indexed is decided list-wide by
  * `index_data_len != 0` (a single index buffer serves the list — the common "one mesh, many draws"
- * shape). 64 bytes, 4-aligned (ABI 0.17 appended the scissor, taking it 32 → 48; 0.22 the depth range
- * + its marker, 48 → 60; 0.23 `first_instance`, 60 → 64).
+ * shape). 64 bytes, 4-aligned (ABI 0.17 appended the scissor, taking it 32 → 48; 0.22 the depth range +
+ * its marker, 48 → 60; 0.23 `first_instance`, 60 → 64).
  */
 struct DrawCmdWire {
   /**

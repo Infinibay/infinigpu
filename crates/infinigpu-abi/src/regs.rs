@@ -56,6 +56,8 @@ pub mod ctrl {
     pub const CMD_RING_BASE_HI: u64 = 0x04;
     pub const CMD_RING_SIZE: u64 = 0x08;
     pub const CMD_RING_CTRL: u64 = 0x0C;
+    /// **RESERVED, NOT IMPLEMENTED** — the per-context capset ([`crate::wire::capset`]), which
+    /// nothing programs or reads. The offset is held so a later per-ring field cannot land on it.
     pub const CMD_RING_CAPSET: u64 = 0x10;
     /// Highest retired seqno for *this* context (host-written), pollable per-ring for
     /// multi-ring completion sync. Context `i` reads it at

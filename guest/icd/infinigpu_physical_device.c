@@ -23,6 +23,9 @@
 
 #include "infinigpu_private.h"
 
+#include "infinigpu_kmd.h"   /* infinigpu_get_abi_version — the ABI gate below */
+
+#include <errno.h>
 #include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -860,6 +863,54 @@ infinigpu_open_node(bool smoke)
    return -1;
 }
 
+/* THE ABI GATE — the one every "gate on `negotiated_minor >= N`" note on this wire is addressed to.
+ *
+ * Asks the KMD for the host's wire version and answers whether this ICD can encode for it. Returns
+ * the host minor through `*minor` when it can.
+ *
+ * Refusing HERE, before the device is offered, is the whole point. The alternative is what used to
+ * happen: the ICD encodes the wire it was built against, the host parses a 140-byte tail as 136,
+ * every trailing section after it moves, the submit is refused, zink turns that into
+ * VK_ERROR_DEVICE_LOST, and the user gets a permanently black window with nothing anywhere naming a
+ * version. An unenumerated device instead sends the app to llvmpipe: slow, correct, and with one
+ * line on stderr saying which two versions disagreed. The deployment guarantees this case exists —
+ * the ICD ships prebuilt inside `source.tar.gz` and an installed VM keeps whatever it installed. */
+static bool
+infinigpu_abi_compatible(int fd, uint32_t *minor)
+{
+   uint32_t version = 0;
+   int ret = infinigpu_get_abi_version(fd, &version);
+   if (ret != 0) {
+      /* -EINVAL is a KMD that predates the param — i.e. one that predates this gate, which is
+       * itself an answer: it cannot be older than the ICD it shipped with and still be running
+       * this ICD, so the only way to see it is a mismatched pair. */
+      fprintf(stderr,
+              "[infinigpu] cannot read the host wire version from the kernel driver (%s) — not "
+              "offering the GPU rather than encoding %u.%u blind; the app falls back to software\n",
+              strerror(-ret), INFINIGPU_ABI_MAJOR, INFINIGPU_ABI_MINOR);
+      return false;
+   }
+
+   const uint32_t major = version >> 16;
+   const uint32_t host_minor = version & 0xffff;
+   if (major != INFINIGPU_ABI_MAJOR ||
+       host_minor < INFINIGPU_ABI_MIN_COMPAT_MINOR ||
+       host_minor > INFINIGPU_ABI_MINOR) {
+      fprintf(stderr,
+              "[infinigpu] host wire ABI %u.%u is outside this driver's %u.%u–%u.%u window — not "
+              "offering the GPU. Nothing on this wire is self-describing, so encoding for it would "
+              "misparse rather than fail; deploy the ICD and the host device server together\n",
+              major, host_minor, INFINIGPU_ABI_MAJOR, INFINIGPU_ABI_MIN_COMPAT_MINOR,
+              INFINIGPU_ABI_MAJOR, INFINIGPU_ABI_MINOR);
+      return false;
+   }
+
+   *minor = host_minor;
+   IGPU_TRACE("abi gate: host wire %u.%u accepted (this ICD encodes %u.%u)",
+              major, host_minor, INFINIGPU_ABI_MAJOR, INFINIGPU_ABI_MINOR);
+   return true;
+}
+
 VkResult
 infinigpu_enumerate_physical_devices(struct vk_instance *vk_instance)
 {
@@ -881,6 +932,15 @@ infinigpu_enumerate_physical_devices(struct vk_instance *vk_instance)
    if (fd < 0 && !smoke)
       return VK_SUCCESS; /* no compatible device -> empty list */
 
+   /* The version gate. Skipped only in smoke mode, where `fd` is a foreign node (or -1) and there
+    * is no infinigpu KMD behind it to ask — smoke mode exists to exercise this path on a bare host
+    * and renders nothing, so there is no payload whose layout could be misparsed. */
+   uint32_t negotiated_minor = INFINIGPU_ABI_MINOR;
+   if (fd >= 0 && !smoke && !infinigpu_abi_compatible(fd, &negotiated_minor)) {
+      close(fd);
+      return VK_SUCCESS; /* incompatible host -> empty list, and the app falls back to software */
+   }
+
    struct infinigpu_physical_device *pdev =
       vk_zalloc2(&instance->vk.alloc, NULL, sizeof(*pdev), 8,
                  VK_SYSTEM_ALLOCATION_SCOPE_INSTANCE);
@@ -897,6 +957,7 @@ infinigpu_enumerate_physical_devices(struct vk_instance *vk_instance)
       return result;
    }
 
+   pdev->negotiated_minor = negotiated_minor;
    list_addtail(&pdev->vk.link, &instance->vk.physical_devices.list);
    IGPU_TRACE("enumerate: device added, returning VK_SUCCESS");
    return VK_SUCCESS;

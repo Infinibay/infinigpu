@@ -148,3 +148,22 @@ infinigpu_unregister_blob(int fd, uint32_t res_id)
    args.res_id = res_id;
    drmIoctl(fd, DRM_IOCTL_INFINIGPU_UNREGISTER_BLOB, &args);
 }
+
+int
+infinigpu_get_abi_version(int fd, uint32_t *version)
+{
+   struct drm_infinigpu_get_param args;
+
+   memset(&args, 0, sizeof(args));
+   args.param = INFINIGPU_PARAM_ABI_VERSION;
+
+   if (drmIoctl(fd, DRM_IOCTL_INFINIGPU_GET_PARAM, &args) != 0)
+      return -errno;
+   /* The register is 32 bits; the ioctl carries it in a u64 so the param channel can also answer
+    * wider questions later. Anything above 32 bits here would be a kernel that means something
+    * else by this param, which is exactly the drift this call exists to catch. */
+   if (args.value > 0xffffffffull)
+      return -EPROTO;
+   *version = (uint32_t)args.value;
+   return 0;
+}

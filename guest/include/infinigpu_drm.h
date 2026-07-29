@@ -100,4 +100,32 @@ struct drm_infinigpu_unregister_blob {
 #define DRM_IOCTL_INFINIGPU_UNREGISTER_BLOB \
 	DRM_IOW(DRM_COMMAND_BASE + DRM_INFINIGPU_UNREGISTER_BLOB, struct drm_infinigpu_unregister_blob)
 
+/*
+ * DRM_IOCTL_INFINIGPU_GET_PARAM — read one device/driver parameter.
+ *
+ * THIS IS THE CHANNEL THAT MAKES `negotiated_minor` REAL. The wire docs mandate "gate on
+ * negotiated_minor >= N" at every size-changing field, and until this existed the number was not
+ * reachable from userspace at all: the host's version lives in a BAR0 register only the kernel
+ * driver can read, so the ICD — which is what actually encodes the payloads those gates are about —
+ * had nothing to gate on and encoded whatever it was built against.
+ *
+ * Deliberately a get-PARAM rather than a get-abi-version: this is the extension point for every
+ * later "what does the other side support" question (capability bits, ring geometry, limits), and
+ * adding a param is additive in a way that a fixed struct is not. An unknown `param` returns
+ * -EINVAL, so a newer userspace asking an older kernel gets a clean answer instead of a zero it
+ * would read as a real value.
+ */
+#define INFINIGPU_PARAM_ABI_VERSION      0x01  /* host wire version: major << 16 | minor */
+#define INFINIGPU_PARAM_ABI_MIN_VERSION  0x02  /* oldest version this driver will bind to */
+
+struct drm_infinigpu_get_param {
+	__u32 param;       /* INFINIGPU_PARAM_* */
+	__u32 pad;         /* must be 0 */
+	__u64 value;       /* OUT (unchanged on error) */
+};
+
+#define DRM_INFINIGPU_GET_PARAM 0x04
+#define DRM_IOCTL_INFINIGPU_GET_PARAM \
+	DRM_IOWR(DRM_COMMAND_BASE + DRM_INFINIGPU_GET_PARAM, struct drm_infinigpu_get_param)
+
 #endif /* _UAPI_INFINIGPU_DRM_H */
