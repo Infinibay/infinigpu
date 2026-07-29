@@ -2654,6 +2654,15 @@ struct TextureGpu {
     sampler: vk::Sampler,
     width: u32,
     height: u32,
+    /// ABI 0.27: the staging buffer's row stride in TEXELS (`buffer_row_length_for`), `0` when the
+    /// pixels are tightly packed — which is Vulkan's own "derive it from imageExtent.width".
+    ///
+    /// It has to be carried on the upload rather than derived at copy time because the copy is
+    /// recorded later, into the frame's command buffer, with only this struct in hand. Without it
+    /// this path read a padded window's pixels at the wrong stride and sheared every row — and the
+    /// length check upstream rejected the texture outright first, failing the whole submit for every
+    /// accelerated client window, which is all of them.
+    row_texels: u32,
 }
 
 impl TextureGpu {
@@ -2908,10 +2917,6 @@ fn tex_ident_key(ident: u64, t: &Texture) -> u64 {
 /// per frame, unlike a per-submit [`GeometryGpu`].
 struct ResidentGeometry {
     gpu: GeometryGpu,
-    /// Uploaded size; folded into the cache's running byte total for the VRAM cap (the total is what
-    /// bounds the cache — this per-entry copy documents intent / a future per-entry LRU).
-    #[allow(dead_code)]
-    bytes: usize,
 }
 
 /// Fix F: a sampled texture uploaded ONCE and reused across frames, keyed by [`tex_key`]. Holds no
@@ -2923,14 +2928,6 @@ struct ResidentTexture {
     image_mem: vk::DeviceMemory,
     view: vk::ImageView,
     sampler: vk::Sampler,
-    #[allow(dead_code)]
-    width: u32,
-    #[allow(dead_code)]
-    height: u32,
-    /// Uploaded size; the running cache total is what bounds VRAM (this per-entry copy documents
-    /// intent / a future per-entry LRU).
-    #[allow(dead_code)]
-    bytes: usize,
     /// Which pixels the image currently HOLDS, for an identity-keyed entry ([`Texture::ident`]):
     /// [`content_hash`] of the bytes the last upload copied in. A lookup whose hash matches is a true
     /// hit and uploads nothing; a mismatch re-uploads into this same image.
@@ -3058,9 +3055,6 @@ impl PendingTexUpload {
             image_mem: self.image_mem,
             view: self.view,
             sampler: self.sampler,
-            width: self.width,
-            height: self.height,
-            bytes: self.bytes,
             content: self.content,
             // A first upload never keeps its staging buffer: most textures are uploaded once and never
             // again, and only the SECOND appearance of one proves it is worth a permanent copy.
@@ -3164,8 +3158,6 @@ impl TexCache {
 struct UploadCtx {
     pool: vk::CommandPool,
     cmd: vk::CommandBuffer,
-    /// Kept for the fallback: still used when uploads cannot ride the frame submit.
-    fence: vk::Fence,
     /// `cmd` has been reset and `vkBeginCommandBuffer`'d for the batch being recorded now.
     open: bool,
     /// Something was recorded into it, so it must be ended and submitted with the frame.
@@ -3176,7 +3168,6 @@ impl UploadCtx {
     /// # Safety
     /// `dev` must be the owning device and no upload using these objects may still be in flight.
     unsafe fn destroy(&self, dev: &ash::Device) {
-        dev.destroy_fence(self.fence, None);
         dev.destroy_command_pool(self.pool, None); // frees self.cmd too
     }
 }
@@ -8370,7 +8361,7 @@ impl HostGpu {
         let gpu = self.upload_geometry(g)?;
         let bytes = g.vertex_data.len() + g.instance_data.len() + g.index_data.len();
         c.misses += 1;
-        c.map.insert(key, ResidentGeometry { gpu, bytes });
+        c.map.insert(key, ResidentGeometry { gpu });
         c.bytes += bytes;
         Ok(gpu)
     }
@@ -9232,14 +9223,13 @@ impl HostGpu {
                     return Err(e.into());
                 }
             };
-            let fence = match self.device.create_fence(&vk::FenceCreateInfo::default(), None) {
-                Ok(f) => f,
-                Err(e) => {
-                    self.device.destroy_command_pool(pool, None);
-                    return Err(e.into());
-                }
-            };
-            *slot = Some(UploadCtx { pool, cmd, fence, open: false, dirty: false });
+            /* No fence here, deliberately. The recorded uploads ride the FRAME's command buffer and
+             * are waited on by the frame's fence (`take_upload_cmd` → the caller's single
+             * `queue_submit`); this context owns no submit of its own. It used to carry a fence
+             * "for the fallback", and that fallback was never written — a fence that is created,
+             * destroyed, and never submitted or waited told the next reader the upload path
+             * synchronises somewhere it does not. */
+            *slot = Some(UploadCtx { pool, cmd, open: false, dirty: false });
         }
         Ok(())
     }
@@ -9718,7 +9708,12 @@ impl HostGpu {
         // so a bad format here would only be a caller bug — the size check still guards it).
         // ABI 0.25: block-aware, so a BC4/BC5 texture is sized ceil(w/4)*ceil(h/4)*block rather than
         // w*h*(a bytes-per-pixel it does not have). Zero ⇒ unknown format ⇒ rejected below.
-        let expected = usize::try_from(image_bytes_for(tex.format, w, h)).ok().filter(|n| *n != 0);
+        // ABI 0.27: sized at the guest's ROW PITCH, exactly as the cached path is. A client window's
+        // buffer is padded — the device's own note says "that is not an edge case, it is every
+        // window" — so a packed-only expectation rejected every real window here.
+        let expected = usize::try_from(image_bytes_pitched_for(tex.format, w, h, tex.row_pitch))
+            .ok()
+            .filter(|n| *n != 0);
         if w == 0 || h == 0 || w > 16384 || h > 16384 || expected != Some(tex.rgba.len()) {
             return Err(format!("bad texture {w}x{h} fmt {:?} ({} bytes)", tex.format, tex.rgba.len()).into());
         }
@@ -9809,7 +9804,17 @@ impl HostGpu {
                 // Write into the slot the shaders declared — one COMBINED_IMAGE_SAMPLER (zink) or the
                 // SAMPLED_IMAGE + SAMPLER pair — sharing the resident cache's write path.
                 self.write_texture_descriptor(slot, view, sampler);
-                Ok(TextureGpu { staging, staging_mem, image, image_mem, view, sampler, width: w, height: h })
+                Ok(TextureGpu {
+                    staging,
+                    staging_mem,
+                    image,
+                    image_mem,
+                    view,
+                    sampler,
+                    width: w,
+                    height: h,
+                    row_texels: buffer_row_length_for(tex.format, tex.row_pitch),
+                })
             }
         };
         build().inspect_err(|_| {
@@ -10649,6 +10654,9 @@ impl HostGpu {
                     &[to_dst],
                 );
                 let region = vk::BufferImageCopy::default()
+                    // ABI 0.27: read the staging buffer at the guest's row stride, the same as the
+                    // cached path. `0` is packed, so a packed texture records the region it always did.
+                    .buffer_row_length(t.row_texels)
                     .image_subresource(
                         vk::ImageSubresourceLayers::default()
                             .aspect_mask(vk::ImageAspectFlags::COLOR)
@@ -16477,6 +16485,155 @@ fn main(@location(0) c: vec3<f32>) -> @location(0) vec4<f32> {
             assert_eq!((g.hits, g.misses), (2, 1), "the identical mesh must HIT again");
         }
         eprintln!("resource_cache_reuses_texture_and_mesh_identically: OK");
+    }
+
+    /// **A PADDED texture renders identically with the resource cache ON and OFF.**
+    ///
+    /// `INFINIGPU_RESOURCE_CACHE=0` is a shipped A/B switch, so the per-frame upload path behind it is
+    /// production code — and it had silently diverged: the cached path was taught the ABI 0.27 padded
+    /// row stride and the legacy one was not, so it sized the expected pixel count as if the texture
+    /// were packed and REJECTED every real client window ("bad texture 300x300 ... 384000 bytes"),
+    /// failing the whole submit. Relaxing only the length check would have been worse — the copy
+    /// carried no `bufferRowLength`, so it would have read each row at the wrong stride and sheared
+    /// the image diagonally.
+    ///
+    /// A padded texture is the case that discriminates: the two paths must produce the same pixels,
+    /// and the padding bytes must not appear in either.
+    #[test]
+    #[ignore = "needs a Vulkan GPU"]
+    fn padded_texture_uploads_identically_with_the_cache_off() {
+        let mut gpu = match HostGpu::open() {
+            Ok(g) => g,
+            Err(e) => {
+                eprintln!("skipping: no GPU ({e})");
+                return;
+            }
+        };
+        let vs = compile_wgsl(
+            "struct VOut { @builtin(position) pos: vec4<f32>, @location(0) uv: vec2<f32> };\n\
+             @vertex fn main(@location(0) p: vec2<f32>, @location(1) uv: vec2<f32>) -> VOut {\n\
+               return VOut(vec4<f32>(p, 0.0, 1.0), uv);\n}",
+            naga::ShaderStage::Vertex,
+        );
+        let fs = compile_wgsl(
+            "@group(0) @binding(0) var tex: texture_2d<f32>;\n\
+             @group(0) @binding(1) var samp: sampler;\n\
+             @fragment fn main(@location(0) uv: vec2<f32>) -> @location(0) vec4<f32> {\n\
+               return textureSample(tex, samp, uv);\n}",
+            naga::ShaderStage::Fragment,
+        );
+        use infinigpu_abi::wire::vk_vformat as V;
+        let attrs = [
+            VertexAttr { location: 0, format: V::R32G32_SFLOAT, offset: 0, per_instance: false },
+            VertexAttr { location: 1, format: V::R32G32_SFLOAT, offset: 8, per_instance: false },
+        ];
+        let quad: [[f32; 4]; 4] = [
+            [-1.0, -1.0, 0.0, 0.0],
+            [1.0, -1.0, 1.0, 0.0],
+            [1.0, 1.0, 1.0, 1.0],
+            [-1.0, 1.0, 0.0, 1.0],
+        ];
+        let verts: Vec<u8> = quad.iter().flat_map(|v| v.iter().flat_map(|f| f.to_le_bytes())).collect();
+        let indices: [u16; 6] = [0, 1, 2, 0, 2, 3];
+        let index_data: Vec<u8> = indices.iter().flat_map(|i| i.to_le_bytes()).collect();
+        let draws = [DrawCmd { count: 6, instance_count: 1, first: 0, vertex_offset: 0, viewport: [0.0; 4], scissor: [0; 4], depth_range: None, first_instance: 0 }];
+        let (w, h) = (64u32, 64u32);
+
+        // A 2x2 texture whose rows are padded to 4 texels — the shape of every accelerated client
+        // window buffer. The padding is MAGENTA, a colour that appears nowhere in the real texels, so
+        // a stride mistake does not merely shift pixels, it paints an unmistakable colour.
+        const PAD_TEXELS: u32 = 4;
+        let mut tex_px = Vec::new();
+        for row in [[255u8, 0, 0, 255, 0, 255, 0, 255], [0, 0, 255, 255, 255, 255, 255, 255]] {
+            tex_px.extend_from_slice(&row);
+            tex_px.extend_from_slice(&[255, 0, 255, 255, 255, 0, 255, 255]); // padding
+        }
+        assert_eq!(tex_px.len(), (PAD_TEXELS * 2 * 4) as usize, "2 rows at the padded stride");
+
+        let render = |gpu: &HostGpu| -> Frame {
+            let textures = [Texture {
+                width: 2,
+                height: 2,
+                rgba: &tex_px,
+                format: vk::Format::R8G8B8A8_UNORM,
+                sampler: SamplerCfg { linear: false, repeat: false, ..Default::default() },
+                desc_id: None,
+                swizzle: vk::ComponentMapping::default(),
+                row_pitch: PAD_TEXELS * 4,
+                ident: None,
+            }];
+            let draw = ForwardedDraw {
+                extra_targets: &[],
+                vertex_spirv: &vs,
+                vertex_entry: c"main",
+                fragment_spirv: &fs,
+                fragment_entry: c"main",
+                vertex_count: 0,
+                topology: 0,
+                geometry: Some(Geometry {
+                    vertex_data: &verts,
+                    vertex_stride: 16,
+                    attrs: &attrs,
+                    index_data: &index_data,
+                    index_u32: false,
+                    draws: &draws,
+                    depth: None,
+                    push_constants: &[],
+                    textures: &textures,
+                    tex_binding: 0,
+                    uniforms: vec![],
+                    storage: None,
+                    raster_flags: 0,
+                    polygon_mode: 0,
+                    input_flags: 0,
+                    color_write_mask: 0xf,
+                    clear_rect: None,
+                    blend_constants: [0.0; 4],
+                    instance_data: &[],
+                    instance_stride: 0,
+                }),
+            };
+            gpu.render_forwarded(w, h, [0.0, 0.0, 0.0, 1.0], &draw).expect("padded texture render")
+        };
+
+        assert!(gpu.resource_cache_enabled, "the cache defaults on; this test needs both paths");
+        let cached = render(&gpu);
+        // The A/B switch, flipped directly rather than through the environment: the env var is read
+        // once at open, and a test that mutated it would decide the outcome of every other test in the
+        // process.
+        gpu.resource_cache_enabled = false;
+        let legacy = render(&gpu);
+
+        assert_eq!(
+            cached.rgba, legacy.rgba,
+            "the per-frame upload path must produce the same pixels as the cached one — it used to \
+             reject a padded texture outright, and reads it at the guest's stride now"
+        );
+        let px = |f: &Frame, x: u32, y: u32| {
+            let o = ((y * w + x) * 4) as usize;
+            (f.rgba[o], f.rgba[o + 1], f.rgba[o + 2])
+        };
+        // Each quadrant samples one of the four real texels, and the magenta padding lies outside the
+        // 2x2 image so nothing may sample it. The four quadrants are compared as a SET rather than
+        // pinned to fixed corners: which corner holds which texel is the sampler's V orientation, a
+        // convention this test does not own — while "all four texels appear exactly once, and no
+        // magenta appears at all" is precisely what a wrong row stride breaks (it duplicates a row,
+        // drops one, or pulls the padding in).
+        const MAGENTA: (u8, u8, u8) = (255, 0, 255);
+        for (name, f) in [("cached", &cached), ("legacy", &legacy)] {
+            let mut corners =
+                vec![px(f, 16, 16), px(f, 48, 16), px(f, 16, 48), px(f, 48, 48)];
+            corners.sort_unstable();
+            let mut want =
+                vec![(255u8, 0u8, 0u8), (0, 255, 0), (0, 0, 255), (255, 255, 255)];
+            want.sort_unstable();
+            assert_eq!(corners, want, "{name}: each real texel must appear in exactly one quadrant");
+            assert!(
+                !f.rgba.chunks_exact(4).any(|p| (p[0], p[1], p[2]) == MAGENTA),
+                "{name}: the row padding must never be sampled — a wrong stride pulls it in"
+            );
+        }
+        eprintln!("padded_texture_uploads_identically_with_the_cache_off: OK");
     }
 
     /// The zero-copy upload path, exercised on purpose — because it is designed to DEGRADE SILENTLY.

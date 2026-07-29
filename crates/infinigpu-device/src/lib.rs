@@ -1646,18 +1646,6 @@ use vfio_bindings::bindings::vfio::{
 };
 use vfio_user::{DmaMapFlags, DmaUnmapFlags, IrqInfo, Server, ServerBackend, ServerRegion};
 
-/// Test/debug scaffolding registers in a reserved BAR0 sub-range. These let the
-/// loopback test drive DMA through the seam; they are **not** part of the guest ABI
-/// and will be removed once the real ring decoder lands.
-pub mod dbg {
-    /// Program the guest IOVA the debug DMA register operates on (lo/hi halves).
-    pub const DMA_ADDR_LO: u64 = 0x0F00;
-    pub const DMA_ADDR_HI: u64 = 0x0F04;
-    /// Read = load a `u32` from guest RAM at the programmed IOVA (via the DMA table);
-    /// write = store a `u32` there. Proves bidirectional zero-copy DMA.
-    pub const DMA_DATA: u64 = 0x0F08;
-}
-
 /// A persistent per-VM BGRA scanout surface for the accelerated 2D damage path.
 ///
 /// The full-frame path (`DISPLAY_SCANOUT`) rebuilds the whole BGRA frame from a full
@@ -1801,7 +1789,6 @@ pub struct InfinigpuBackend {
     global_ctrl: u32,
     global_status: u32,
     irq_mask: u32,
-    dbg_dma_addr: u64,
     /// Per-context command-ring bases (guest physical), programmed via the per-context
     /// `CMD_RING_BASE` block. Index = context/ring id (`0..NUM_CONTEXTS`).
     ring_base: Vec<u64>,
@@ -2082,7 +2069,6 @@ impl InfinigpuBackend {
             global_ctrl: 0,
             global_status: regs::global_status::READY,
             irq_mask: 0,
-            dbg_dma_addr: 0,
             ring_base: vec![0; NUM_CONTEXTS],
             ring_retired: vec![0; NUM_CONTEXTS],
             ring_index: vec![0; NUM_CONTEXTS],
@@ -2288,7 +2274,6 @@ impl InfinigpuBackend {
             // Ring 0 retired mirrored at the fixed register for the Phase-0 guest driver.
             CMD_RING0_RETIRED_LO => (self.ring_retired[0] & 0xFFFF_FFFF) as u32,
             CMD_RING0_RETIRED_HI => (self.ring_retired[0] >> 32) as u32,
-            dbg::DMA_DATA => self.dma.read_u32(self.dbg_dma_addr).unwrap_or(0xFFFF_FFFF),
             _ => 0,
         }
     }
@@ -2350,15 +2335,6 @@ impl InfinigpuBackend {
                 }
             }
             IRQ_MASK => self.irq_mask = val,
-            dbg::DMA_ADDR_LO => {
-                self.dbg_dma_addr = (self.dbg_dma_addr & !0xFFFF_FFFF) | u64::from(val)
-            }
-            dbg::DMA_ADDR_HI => {
-                self.dbg_dma_addr = (self.dbg_dma_addr & 0xFFFF_FFFF) | (u64::from(val) << 32)
-            }
-            dbg::DMA_DATA => {
-                self.dma.write_u32(self.dbg_dma_addr, val);
-            }
             _ => {}
         }
     }

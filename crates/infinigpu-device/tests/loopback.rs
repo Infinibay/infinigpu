@@ -12,7 +12,6 @@
 //! (POLL_SUBMIT is the model). Here a doorbell write stands in as the poller wake.
 
 use infinigpu_abi::{abi_version, regs, DEV_MAGIC};
-use infinigpu_device::dbg;
 use std::os::unix::io::RawFd;
 use std::time::{Duration, Instant};
 use vfio_bindings::bindings::vfio::{
@@ -122,77 +121,17 @@ fn loopback_seam_smoke() {
         "GLOBAL_CTRL round-trip"
     );
 
-    // ---- (c) zero-copy DMA through a shared memfd ----
-    const GUEST_BASE: u64 = 0x8000_0000;
-    const RAM_SIZE: usize = 0x10000;
-    const PAT_OFF: usize = 0x2000;
-    const PATTERN: u32 = 0xCAFE_B0BA;
-
-    // create "guest RAM", map it ourselves, write a pattern the device should read.
-    let ram_fd: RawFd = unsafe { libc::memfd_create(c"guestram".as_ptr(), 0) };
-    assert!(ram_fd >= 0, "memfd_create");
-    assert_eq!(
-        unsafe { libc::ftruncate(ram_fd, RAM_SIZE as libc::off_t) },
-        0
-    );
-    let ram = unsafe {
-        libc::mmap(
-            std::ptr::null_mut(),
-            RAM_SIZE,
-            libc::PROT_READ | libc::PROT_WRITE,
-            libc::MAP_SHARED,
-            ram_fd,
-            0,
-        )
-    };
-    assert_ne!(ram, libc::MAP_FAILED, "mmap guest ram");
-    unsafe {
-        std::ptr::copy_nonoverlapping(
-            PATTERN.to_le_bytes().as_ptr(),
-            (ram as *mut u8).add(PAT_OFF),
-            4,
-        );
-    }
-
-    // hand the memfd to the device via DMA_MAP (SCM_RIGHTS over the socket).
-    client
-        .dma_map(0, GUEST_BASE, RAM_SIZE as u64, ram_fd)
-        .expect("dma_map");
-
-    // program the debug DMA address and read it back *through the device*.
-    let addr = GUEST_BASE + PAT_OFF as u64;
-    write_u32(
-        &mut client,
-        VFIO_PCI_BAR0_REGION_INDEX,
-        dbg::DMA_ADDR_LO,
-        addr as u32,
-    );
-    write_u32(
-        &mut client,
-        VFIO_PCI_BAR0_REGION_INDEX,
-        dbg::DMA_ADDR_HI,
-        (addr >> 32) as u32,
-    );
-    let seen = read_u32(&mut client, VFIO_PCI_BAR0_REGION_INDEX, dbg::DMA_DATA);
-    assert_eq!(seen, PATTERN, "device read guest RAM zero-copy");
-
-    // device writes back into guest RAM; confirm via our own mapping.
-    const REPLY: u32 = 0x1234_5678;
-    write_u32(
-        &mut client,
-        VFIO_PCI_BAR0_REGION_INDEX,
-        dbg::DMA_DATA,
-        REPLY,
-    );
-    let mut back = [0u8; 4];
-    unsafe {
-        std::ptr::copy_nonoverlapping((ram as *const u8).add(PAT_OFF), back.as_mut_ptr(), 4);
-    }
-    assert_eq!(
-        u32::from_le_bytes(back),
-        REPLY,
-        "device wrote guest RAM zero-copy"
-    );
+    /* (c) ZERO-COPY DMA used to be proved here, by programming a debug peek/poke register pair in a
+     * reserved BAR0 range and reading a pattern out of a shared memfd through it. Those registers are
+     * gone: they were test scaffolding sitting in the guest-reachable production register file, which
+     * meant every shipped device exposed an arbitrary 32-bit read/write into the VM's own RAM through
+     * BAR0 for the sole benefit of this assertion.
+     *
+     * Nothing is lost. `pr4_vfio_user.rs` proves the same seam through the REAL path — it DMA-maps a
+     * memfd holding a live SPSC ring plus a RESOURCE_* stream, rings the doorbell, and checks that the
+     * device read the descriptors zero-copy and wrote the drained head and the retired fence back into
+     * the guest's own index page. That is a strictly stronger statement than a register that reads four
+     * bytes, and it is made over the interface the guest actually uses. */
 
     // ---- (d) MSI-X delivery via eventfds ----
     let ev0: RawFd = unsafe { libc::eventfd(0, libc::EFD_NONBLOCK) };
@@ -239,8 +178,6 @@ fn loopback_seam_smoke() {
     server.join().ok();
 
     unsafe {
-        libc::munmap(ram, RAM_SIZE);
-        libc::close(ram_fd);
         libc::close(ev0);
         libc::close(ev1);
     }

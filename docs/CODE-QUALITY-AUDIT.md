@@ -31,7 +31,7 @@ code, stale docs, naming.
 independent passes that converged). They are kept separate and closed together, because each states a
 consequence the others do not.
 
-**Progress: 70/105 closed.** No 🔴 remains open: A063 (multiple render targets) was the last one, and it was BUILT — the alternative the owner ruled out was to retract `maxColorAttachments`.
+**Progress: 74/105 closed.** No 🔴 remains open: A063 (multiple render targets) was the last one, and it was BUILT — the alternative the owner ruled out was to retract `maxColorAttachments`.
 
 
 | Component | Total | Closed | Open | 🔴 open |
@@ -39,8 +39,8 @@ consequence the others do not.
 | Guest ICD (the Vulkan driver inside the VM) | 28 | 21 | 7 | 0 |
 | Guest KMD (the DRM kernel module) | 13 | 8 | 5 | 0 |
 | Wire ABI and ring | 6 | 5 | 1 | 0 |
-| Host device server (vfio-user PCI model) | 17 | 15 | 2 | 0 |
-| Host replay (Vulkan execution on the real GPU) | 22 | 11 | 11 | 0 |
+| Host device server (vfio-user PCI model) | 17 | 16 | 1 | 0 |
+| Host replay (Vulkan execution on the real GPU) | 22 | 14 | 8 | 0 |
 | Encode and viewer | 9 | 5 | 4 | 0 |
 | Other crates | 5 | 3 | 2 | 0 |
 | Guest Windows IDD | 1 | 0 | 1 | 0 |
@@ -646,13 +646,21 @@ The shipping PCI identity is `1B36:0110` — Red Hat/QEMU's vendor ID with an un
 
 **Closed — every draw is bounded against the streams its own tail declares, in the right index space: an indexed draw's first+count against the forwarded INDICES, a non-indexed one's against the VERTICES, and first_instance+max(instance_count,1) against the INSTANCES — summed at 64 bits so it cannot wrap into a passing value. robustBufferAccess bounds the FETCH, not the DRAW, so count=4e9 was still four billion vertices of zeroes; it stays as the backstop for the one thing the decoder cannot see, an indexed draw's index VALUES. An absent stream bounds nothing (a bufferless gl_VertexIndex draw, a draw with no per-instance attributes) rather than getting an invented cap. The guest side was made exact to match: an indexed draw's count is now clamped into the forwarded index span the same way its first is rebased into it — and reported once — because that span is clamped to what the bound index buffer holds, so an app drawing past its own index buffer used to leave the wire asking for indices the payload never carried**
 
-### [ ] A007 — `crates/infinigpu-device/src/lib.rs:1402` — 🟡 provisional · effort small
+### [x] A007 — `crates/infinigpu-device/src/lib.rs:1402` — 🟡 provisional · effort small
 
 BAR0 offsets 0x0F00/0x0F04/0x0F08 give the guest an arbitrary 32-bit peek/poke into its own RAM through the device: program `dbg::DMA_ADDR_LO/HI`, then a read of `dbg::DMA_DATA` does `self.dma.read_u32(self.dbg_dma_addr)` (lib.rs:2014) and a write does `self.dma.write_u32` (lib.rs:2082).
 
 **Why it is not final.** The module's own doc says it: 'Test/debug scaffolding registers in a reserved BAR0 sub-range. These let the loopback test drive DMA through the seam; they are **not** part of the guest ABI and will be removed once the real ring decoder lands.' The real ring decoder landed (`drain.rs` + `drain_ctx`), and the only consumer in the tree is `tests/loopback.rs:167-184` — this is test-only code sitting in the guest-reachable production register file.
 
 **Final code would be.** `pub mod dbg`, the `dbg_dma_addr` field and the three arms in `bar0_read_u32`/`bar0_write_u32` are gone, and loopback.rs proves zero-copy DMA through the real descriptor ring the way `tests/pr4_vfio_user.rs` already does. If bring-up still needs the poke registers, they live behind a `#[cfg(feature = "dbg-regs")]` that is off in the shipped binary.
+
+**Closed — the debug peek/poke registers are gone from the register file.** `pub mod dbg`, the
+`dbg_dma_addr` field and the three `bar0_read_u32`/`bar0_write_u32` arms are deleted: every shipped
+device was exposing an arbitrary 32-bit read/write into the VM's own RAM through BAR0 for the benefit
+of one test assertion. `loopback.rs`'s section (c) went with them, and nothing is lost —
+`pr4_vfio_user.rs` proves the same seam through the REAL path (a DMA-mapped memfd holding a live SPSC
+ring, the doorbell rung, the drained head and retired fence written back into the guest's own index
+page), which is a strictly stronger statement made over the interface the guest actually uses.
 
 ### [ ] A008 — `crates/infinigpu-device/src/lib.rs:2036` — 🟡 provisional · effort large
 
@@ -821,7 +829,7 @@ When merging the two stages' reflected resources, a `(set, binding)` declared by
 
 **Closed — the merge takes the LARGER count when both stages declare the same slot (one layout must satisfy both; over-declaring costs unused slots, under-declaring is an out-of-bounds descriptor read), and a type conflict — which no single binding can satisfy — is reported once instead of being resolved in favour of the vertex stage in silence**
 
-### [ ] A033 — `crates/infinigpu-replay/src/lib.rs:2648` — 🟡 provisional · effort small
+### [x] A033 — `crates/infinigpu-replay/src/lib.rs:2648` — 🟡 provisional · effort small
 
 `ResidentGeometry::bytes`, and `ResidentTexture::{width, height, bytes}` (lines 2661-2668), are all `#[allow(dead_code)]` — written on insert and never read; the cache's VRAM bound is enforced entirely by the running `GeomCache::bytes`/`TexCache::bytes` totals.
 
@@ -829,13 +837,26 @@ When merging the two stages' reflected resources, a `(set, binding)` declared by
 
 **Final code would be.** Drop the four fields and the `#[allow(dead_code)]` attributes; the caches keep their running totals, which is what actually bounds them. When a per-entry LRU is written it reintroduces the field it needs, correct at that point, instead of inheriting one that has been silently drifting.
 
-### [ ] A034 — `crates/infinigpu-replay/src/lib.rs:2903` — 🟡 provisional · effort small
+**Closed — the shadow accounting is gone.** `ResidentGeometry::bytes` and `ResidentTexture::{width,
+height, bytes}` are deleted with their `#[allow(dead_code)]`. The caches keep their running
+`bytes` totals, which is what actually bounds them; the per-entry copies were written on insert,
+never reconciled, and had already diverged (the in-place refresh path charges the running total
+without touching the entry's own figure). A per-entry LRU will reintroduce the field it needs,
+correct at that point, rather than inherit one that has been drifting.
+
+### [x] A034 — `crates/infinigpu-replay/src/lib.rs:2903` — 🟡 provisional · effort small
 
 `UploadCtx::fence` is created in `ensure_upload_ctx` (line 8715) and destroyed in `UploadCtx::destroy` (line 2914), but it is never reset, never passed to `vkQueueSubmit`, and never waited on anywhere in the crate — texture uploads ride the frame's command buffer and the frame's fence (`take_upload_cmd` → the caller's single `queue_submit` at 7190/7638).
 
 **Why it is not final.** The field's doc comment — "Kept for the fallback: still used when uploads cannot ride the frame submit" — asserts a fallback path that does not exist: `record_and_submit_uploads` only records, and there is no second submit anywhere. This is a leftover of the pre-shared-submit design kept in case, and its comment actively misleads the next reader about the upload path's synchronisation.
 
 **Final code would be.** Delete the `fence` field, its `create_fence` in `ensure_upload_ctx` (and that call's error arm, which then collapses into the command-buffer arm), and its `destroy_fence`. If a separate upload submit is ever reintroduced it brings its own fence with it, at which point the comment describes real code.
+
+**Closed — `UploadCtx::fence` is deleted**, with its `create_fence` (whose error arm collapsed into
+the command-buffer arm) and its `destroy_fence`. Its doc claimed a fallback submit that does not
+exist anywhere in the crate: uploads ride the frame's command buffer and the frame's fence. A fence
+created, destroyed, and never submitted or waited on told the next reader the upload path
+synchronises somewhere it does not.
 
 ### [ ] A035 — `crates/infinigpu-replay/src/lib.rs:3654` — 🟡 provisional · effort medium
 
@@ -891,13 +912,23 @@ Every attachment `build_render_pass` creates sets `stencil_load_op`/`stencil_sto
 
 **Closed — import_texture_src refuses any host_ptr_align above one page. The rounding (base DOWN, span UP) is what vkImportMemoryHostPointerInfoEXT demands, and it is safe exactly while the alignment is page-sized, because guest mappings are page-granular so the rounded span cannot leave the mapping DmaTable::host_ptr already bounds-checked. Above a page it could, and the GPU would DMA-read unmapped host memory — not a wrong texel but a device loss for every tenant on the shared VkDevice. NVIDIA reports 4096; AMD and Intel are not required to, so this refuses rather than assumes (landed in 15e405d)**
 
-### [ ] A041 — `crates/infinigpu-replay/src/lib.rs:9200` — 🟡 provisional · effort small
+### [x] A041 — `crates/infinigpu-replay/src/lib.rs:9200` — 🟡 provisional · effort small
 
 `upload_texture_into` — the `INFINIGPU_RESOURCE_CACHE=0` per-frame texture path — sizes the expected pixel length with `image_bytes_for` (packed) and rejects any texture whose `rgba.len()` differs; its `BufferImageCopy` at line 9990 sets no `buffer_row_length`.
 
 **Why it is not final.** The primary path, `resolve_frame_textures_inner`, was updated for ABI 0.27 padded pitch: line 8235 uses `image_bytes_pitched_for(tex.format, w, h_px, tex.row_pitch)` and line 8955 sets `.buffer_row_length(row_texels)` from `buffer_row_length_for`. The legacy path was not. Since the device decoder carves inline pixels at `image_bytes_pitched` (device/src/lib.rs:1239) and the device's own comment states "Every accelerated client window is padded, so that is not an edge case — it is every window" (device/src/lib.rs:698), this branch now returns `bad texture 300x300 ... 384000 bytes` and fails the whole submit for every real window — and if the length check were merely relaxed, the pitch-less copy would shear the image.
 
 **Final code would be.** Use `image_bytes_pitched_for(tex.format, w, h, tex.row_pitch)` for `expected`, and set `.buffer_row_length(buffer_row_length_for(tex.format, tex.row_pitch))` on the region at line 9990 — i.e. the same two lines the cached path already has. If this A/B branch is not meant to be maintained to parity, delete it and the `resource_cache_enabled` fork with it rather than keep a second, silently-divergent upload path in a production binary.
+
+**Closed — the A/B path is at parity, and there is now a test that proves it.** `upload_texture_into`
+sizes with `image_bytes_pitched_for(..., tex.row_pitch)` and `TextureGpu` carries the row stride in
+texels so the deferred copy can set `bufferRowLength` — the two lines the cached path already had.
+The stride has to ride on the struct because the copy is recorded later, into the frame's command
+buffer, with nothing else in hand. `padded_texture_uploads_identically_with_the_cache_off` renders a
+row-padded texture through both paths and asserts they agree pixel for pixel, that all four real
+texels appear, and that the (deliberately magenta) padding is never sampled — the assertion that
+fails loudly on either half of the old bug: the length check rejected every real window outright, and
+relaxing it alone would have sheared each row.
 
 ### [x] A042 — `crates/infinigpu-replay/src/lib.rs:9527` — 🔴 risk · effort medium
 
