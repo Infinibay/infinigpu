@@ -58,7 +58,88 @@ infinigpu_CmdBeginRendering reads `pRenderingInfo->pColorAttachments[0]` and not
 
 **Final code would be.** Either forward all attachments (colour_att becomes an array, ForwardedCmdListTail grows an attachment count and the host builds an N-target render pass), or — as the interim that is still honest — refuse the pass: when colorAttachmentCount > 1, log through IGPU_REFUSE and set cmd->color_att = NULL so the segment is a no-op, and clamp maxColorAttachments/maxFragmentOutputAttachments to 1 so no app is told MRT works.
 
-**Scoped 2026-07-29, deliberately left open.** The interim in that sentence is ruled out by the owner's GL 3.1 decision, so the only close is to BUILD it, and the build is five layers deep: the ICD's `color_att` becomes an array with per-attachment load-ops and clear values (and `infinigpu_state_differs` has to compare them); the extra targets need `REGISTER_BLOB` res_ids so the DRM uAPI does not grow a per-attachment `bo_handle`; `ForwardedCmdListTail` grows an attachment array (ABI 0.32); the host decodes it; and the host replay — which is single-target from `render_forwarded_present_into` down through `build_render_pass`, `build_pipeline`'s blend-attachment array, `PipelineKey`, the scratch cache, the elision cache, the pass-residency map and the writeback — carries N. That is the largest single item in this file and it lands on the exact path that renders the live desktop, so it wants a dedicated pass with a GPU VM to validate against, not a tail-end of one. The shape that keeps it safe is written down: `colorAttachmentCount == 1` must emit byte-identical payloads to today, so every new field is marker-gated and the existing path is untouched. Until then the loss is announced once per process (`IGPU_UNIMPLEMENTED_ONCE` at infinigpu_cmd_buffer.c:250) rather than silent, which is the state the rest of this audit calls "announced, not final".
+**Design settled 2026-07-29 — build it, do not retract it.** The owner reaffirmed the GL 3.1 ruling
+("nada de atajos … hay que construirlo"), so the interim in the paragraph above is off the table.
+The design below is decided; what remains is writing it. It was scoped against the real code, and
+the reason it is not already in the tree is size, not doubt: ~900 lines across eight files, most of
+it in the host replay, on the hottest path in the stack.
+
+**The invariant that keeps it safe.** `colorAttachmentCount == 1` must emit and decode
+byte-for-byte what it does today. Every new field is therefore appended and zero-valued in the
+single-target case, and every new host branch is entered only when the count is non-zero. A live
+compositing desktop is a single-target workload; it must not be able to tell this landed.
+
+**Wire (ABI 0.32).** `ForwardedCmdListTail` appends `extra_color_count: u32` (140 → 144 B). A
+`ColorAttachmentWire` array of that many records follows the `TextureDescWire` array — with the
+other fixed 4-aligned arrays, so a zero count leaves every later section byte-identical. The
+record is 48 B, padding-free:
+
+```text
+res_id u32 · format u32 · width u32 · height u32 · row_pitch u32
+flags u32 · blend_flags u32 · write_mask u32 · clear [f32;4]
+```
+
+- `res_id` is a `REGISTER_BLOB` id in the same `ResourceTable` space `sampler_flags::PIXELS_BY_RESID`
+  textures use, resolved the same way (`backing_range` → `DmaTable::host_ptr`). **This is what keeps
+  MRT out of the DRM uAPI**: the submit ioctl carries one `bo_handle`, which is attachment 0's, so
+  the extras cannot use that channel and must not grow it.
+- `format` is a `tex_format` tag, per attachment — a deferred G-buffer pairs an RGBA8 albedo with an
+  fp16 normal target.
+- `row_pitch == 0` ⇒ tightly packed, the `TextureDescWire::row_pitch` convention.
+- `flags` carries `color_att_flags::CLEAR` (marker, not a sentinel clear colour — `(0,0,0,0)` is a
+  legal clear). Absent ⇒ LOAD from the attachment's own guest pages, which is also the right answer
+  for `DONT_CARE` (the `depth_flags::LOAD` rule).
+- `blend_flags` and `write_mask` are **per attachment, and that is not optional**: the ICD
+  advertises `independentBlend` (the cap that lifts zink off GL 1.5 — it cannot be retracted) and
+  `glColorMaski` is core in GL 3.0. One shared equation for N targets would be the same
+  advertise-without-honour defect one level down. Only the blend sub-fields of the `raster_flags`
+  layout are read; cull, front face and depth clamp stay pipeline-wide.
+- `MAX_EXTRA_COLOR_ATT = 7` (8 attachments total = the advertised `maxColorAttachments`). A larger
+  count is rejected fail-closed.
+
+Bump `ABI_MINOR`/`ABI_MIN_COMPAT_MINOR`, `IGPU_ABI_MINOR_MIN` and the ICD's two constants together —
+see A002.
+
+**Guest ICD.** `cmd->color_att` and the pass segment's copy become arrays of
+`INFINIGPU_MAX_COLOR_ATT`, with per-attachment `clear_value`/`has_clear`; `infinigpu_state_differs`
+must compare the new fields or two passes with different extras will share a segment. At submit,
+each extra's `VkImage` memory is registered as a blob (`infinigpu_register_blob`, cached per image
+exactly as the texture path caches its res_ids) and one record is emitted per attachment. The
+mip/layer-0 drop rule and the `IGPU_UNIMPLEMENTED_ONCE` at `infinigpu_cmd_buffer.c:250` go away with
+it.
+
+**Host decode.** Add `extras_bytes` to the section total and carve after `texs_b`; reject
+`extra_color_count > MAX_EXTRA_COLOR_ATT`, `flags & !color_att_flags::KNOWN`, a zero `res_id`, an
+unknown `format`, and an extent that differs from the render target's (Vulkan renders one
+framebuffer at one extent — a mismatch is malformed, not something to letterbox). Resolve each
+`res_id` to a host pointer with the accessor `map_resource_pixels` already uses, and carry them as
+`ForwardedDraw::extra_targets`.
+
+**Host replay** — the bulk:
+
+- `SizedScratch` gains `extras: Vec<ExtraSurface>` (image/mem/view, its MSAA twin when `samples > 1`,
+  its format, and a readback buffer), built lazily like the depth attachment and keyed so they
+  cannot evict the compositor's hot single-target surface.
+- `build_render_pass` takes the extras' formats and builds its attachment/reference lists as `Vec`s
+  instead of the current fixed arrays. Under MSAA every colour attachment needs its own resolve
+  entry (`pResolveAttachments` must match `pColorAttachments` in length), so the order becomes
+  `[msaa0, resolve0, msaa1, resolve1, …, depth]`; single-sample is `[color0, color1, …, depth]`.
+- `ensure_framebuffer` builds the matching view list and records the extra count it was built for,
+  rebuilding when it changes.
+- `build_pipeline` emits N `PipelineColorBlendAttachmentState`s from each record's `blend_flags` and
+  `write_mask`; `PipelineKey` gains the per-attachment `(format, blend_flags, write_mask)` list, or
+  two passes differing only in target 1's blend silently share a pipeline.
+- Clear values become a `Vec` in attachment order (the existing four-way `match` on
+  `(msaa, with_depth)` collapses into it).
+- Seed and write-back: an extra with no `CLEAR` is uploaded from its guest pages before the pass
+  (the `Preload` path, per attachment); on `write_back` each extra is copied image → readback →
+  guest pages, the same three steps attachment 0 takes.
+
+**Tests.** A decode round-trip with two attachments of different formats and different blend/mask
+words (proving the record placement and that neither is folded into the other), a rejection test per
+validation rule above, and a GPU test (`#[ignore]`, like its siblings) that renders distinct colours
+into two targets and reads both back — the one assertion that would have caught the original defect,
+since today target 1 keeps its previous contents.
 
 ### [ ] A064 — `guest/icd/infinigpu_cmd_buffer.c:238` — 🟡 provisional · effort large
 
