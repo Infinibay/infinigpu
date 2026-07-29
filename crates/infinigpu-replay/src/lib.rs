@@ -11318,8 +11318,20 @@ impl HostGpu {
         bg: [f32; 4],
         draw: &ForwardedDraw,
         guest_ptr: *mut u8,
+        color_tag: u32,
     ) -> R<()> {
-        const FORMAT: vk::Format = vk::Format::R8G8B8A8_UNORM;
+        // The scanout's OWN format (a wire `tex_format` tag, as every other entry point here takes),
+        // not a hardcoded RGBA8. It used to be pinned, and the cost was paid by the workload that
+        // matters most: the GNOME desktop presents BGRA8, so the device's caller gated this path on
+        // "is the tag 0" and every desktop frame took the one-copy present and its CPU memcpy —
+        // measured at ~1.07 ms/batch on nine 1080p passes. Every neighbouring path here
+        // (`build_sized_scratch`, `import_scanout`, `render_triangle_inner`, `scratch_key`) was
+        // already format-parametric; only this one was not.
+        let bpp = u64::from(infinigpu_abi::wire::tex_format::bytes_per_pixel(color_tag));
+        if bpp == 0 {
+            return Err(format!("render_forwarded_zerocopy: unknown colour format {color_tag}").into());
+        }
+        let format = map_tex_format(color_tag);
         // Zero-copy scanout is the bufferless present fast path (Fix D). A Phase-2b mesh draw would
         // need its vertex buffers uploaded + freed per submit anyway, so it goes through the copy
         // present path instead; reject it here rather than silently drop the geometry and render a
@@ -11344,7 +11356,7 @@ impl HostGpu {
         if !self.supports_zerocopy_scanout() {
             return Err("render_forwarded_zerocopy: host-pointer import unavailable or over-aligned".into());
         }
-        let size = (width as u64) * (height as u64) * 4;
+        let size = (width as u64) * (height as u64) * bpp;
         let key = (guest_ptr as usize, size);
 
         let mut throwaway = RenderScratch::new(&self.device);
@@ -11352,7 +11364,7 @@ impl HostGpu {
         // Never a LOAD segment either: this DMAs straight into guest RAM, so there is no host image
         // to seed — the device routes LOAD-op cmdlists to the one-copy present path instead.
         let (render_pass, pipeline, layout) =
-            self.pipeline_for(&mut throwaway, draw, FORMAT, 1, None, false, false)?;
+            self.pipeline_for(&mut throwaway, draw, format, 1, None, false, false)?;
 
         // Import (cached) — do it first so a failure returns before we touch the render scratch.
         let dst = {
@@ -11373,12 +11385,12 @@ impl HostGpu {
         // Target 0: this path DMAs into guest RAM and always clears, so it never holds — nor claims —
         // a resident surface, and it keeps the pre-residency "any same-size scratch will do" sharing
         // (safe precisely because it re-seeds the image on every submit).
-        let sk = scratch_key(0, width, height, FORMAT, 1);
+        let sk = scratch_key(0, width, height, format, 1);
         let tick = self.scratch_tick.fetch_add(1, Ordering::Relaxed);
         let mut cache = self.scratch_cache.lock().unwrap_or_else(|e| e.into_inner());
         if !cache.contains_key(&sk) {
             self.make_room_for_scratch(&mut cache, size);
-            let ss = self.build_sized_scratch(width, height, FORMAT, 1)?;
+            let ss = self.build_sized_scratch(width, height, format, 1)?;
             cache.insert(sk, ss);
         }
         let ss = cache.get_mut(&sk).expect("just inserted above");
@@ -12864,7 +12876,7 @@ mod tests {
 
         // SAFETY: `raw` is page-aligned and `[raw, raw+size)` is valid for the render's lifetime.
         unsafe {
-            gpu.render_forwarded_zerocopy(w, h, bg, &draw, raw)
+            gpu.render_forwarded_zerocopy(w, h, bg, &draw, raw, /*RGBA8*/ 0)
                 .expect("zerocopy render");
         }
         let got = unsafe { std::slice::from_raw_parts(raw as *const u8, size) };
@@ -12879,6 +12891,76 @@ mod tests {
             "zerocopy pixels must be identical to the copy path"
         );
         unsafe { dealloc(raw, layout) };
+    }
+
+    /// **Zero-copy scanout in BGRA8 — the format the desktop actually presents in.**
+    ///
+    /// The fast path used to hardcode `R8G8B8A8_UNORM`, and the device consequently gated it on "is
+    /// the wire tag 0", so a BGRA8 scanout — every GNOME frame — fell back to the one-copy present
+    /// and paid the CPU memcpy this path exists to remove (~1.07 ms/batch over nine 1080p passes).
+    ///
+    /// The assertion is not "it renders": it is that the channel ORDER differs from RGBA8 in exactly
+    /// the way BGRA8 means. A format parameter that were accepted and then ignored would produce
+    /// byte-identical output to the RGBA8 run and pass a weaker test.
+    #[test]
+    #[ignore = "needs a Vulkan GPU"]
+    fn zerocopy_scanout_honours_a_bgra8_target() {
+        use infinigpu_abi::wire::tex_format as T;
+        use std::alloc::{alloc_zeroed, dealloc, Layout};
+        std::env::set_var("INFINIGPU_SCRATCH_CACHE", "1");
+        let gpu = match HostGpu::open() {
+            Ok(g) => g,
+            Err(e) => {
+                eprintln!("skipping: no GPU ({e})");
+                return;
+            }
+        };
+        if !gpu.supports_zerocopy_scanout() {
+            eprintln!("skipping: no VK_EXT_external_memory_host on {}", gpu.device_name());
+            return;
+        }
+        let (w, h) = (64u32, 64u32);
+        // A background whose channels are all distinct, so a swap cannot hide: R high, G mid, B low.
+        let bg = [1.0f32, 0.5, 0.0, 1.0];
+        let draw = ForwardedDraw::builtin_triangle();
+        let size = (w * h * 4) as usize;
+        let layout = Layout::from_size_align(size.div_ceil(4096) * 4096, 4096).expect("layout");
+
+        let render = |tag: u32| -> Vec<u8> {
+            // SAFETY: nonzero layout; the allocation is page-aligned, valid for the whole render, and
+            // freed with the same layout below.
+            let raw = unsafe { alloc_zeroed(layout) };
+            assert!(!raw.is_null(), "alloc");
+            // SAFETY: `raw` is page-aligned and `[raw, raw+size)` is valid for the render's lifetime.
+            unsafe {
+                gpu.render_forwarded_zerocopy(w, h, bg, &draw, raw, tag)
+                    .unwrap_or_else(|e| panic!("zerocopy render (tag {tag}): {e}"));
+            }
+            let out = unsafe { std::slice::from_raw_parts(raw as *const u8, size) }.to_vec();
+            unsafe { dealloc(raw, layout) };
+            out
+        };
+
+        let rgba = render(T::RGBA8_UNORM);
+        let bgra = render(T::B8G8R8A8_UNORM);
+
+        // A corner pixel is background in both runs — the built-in triangle does not reach it.
+        let corner = |f: &[u8]| (f[0], f[1], f[2], f[3]);
+        let (r0, g0, b0, a0) = corner(&rgba);
+        let (r1, g1, b1, a1) = corner(&bgra);
+        assert_eq!((r0, a0), (255, 255), "RGBA8: red channel first, opaque");
+        assert!(b0 < 32, "RGBA8: blue is the low channel — got {b0}");
+        // BGRA8 writes the SAME colour with B and R swapped in memory, so the first byte is now the
+        // low channel and the third is the high one.
+        assert!(r1 < 32, "BGRA8: first byte must be the BLUE channel — got {r1}");
+        assert_eq!((b1, a1), (255, 255), "BGRA8: third byte must be the RED channel, opaque");
+        assert_eq!(g0, g1, "the middle channel is in the same place in both layouts");
+        assert_ne!(rgba, bgra, "a format parameter that were ignored would produce identical bytes");
+        eprintln!(
+            "zerocopy_scanout_honours_a_bgra8_target: OK (rgba corner={:?}, bgra corner={:?})",
+            (r0, g0, b0, a0),
+            (r1, g1, b1, a1)
+        );
     }
 
     /// The LOAD half of zero-copy: seeding a pass from the guest's OWN pages must produce the same

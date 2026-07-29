@@ -73,7 +73,7 @@ fn main() {
         match mode {
             // SAFETY: scan_ptr is page-aligned and valid for `size` bytes for the whole run.
             2 => unsafe {
-                gpu.render_forwarded_zerocopy(w, h, bg, &draw, scanout.as_mut_ptr())
+                gpu.render_forwarded_zerocopy(w, h, bg, &draw, scanout.as_mut_ptr(), /*RGBA8*/ 0)
                     .is_ok()
             },
             // A whole pass in one submit (clear + write back), which is what this benchmark measures.

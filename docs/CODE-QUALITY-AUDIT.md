@@ -31,7 +31,7 @@ code, stale docs, naming.
 independent passes that converged). They are kept separate and closed together, because each states a
 consequence the others do not.
 
-**Progress: 74/105 closed.** No 🔴 remains open: A063 (multiple render targets) was the last one, and it was BUILT — the alternative the owner ruled out was to retract `maxColorAttachments`.
+**Progress: 75/105 closed.** No 🔴 remains open: A063 (multiple render targets) was the last one, and it was BUILT — the alternative the owner ruled out was to retract `maxColorAttachments`.
 
 
 | Component | Total | Closed | Open | 🔴 open |
@@ -40,7 +40,7 @@ consequence the others do not.
 | Guest KMD (the DRM kernel module) | 13 | 8 | 5 | 0 |
 | Wire ABI and ring | 6 | 5 | 1 | 0 |
 | Host device server (vfio-user PCI model) | 17 | 16 | 1 | 0 |
-| Host replay (Vulkan execution on the real GPU) | 22 | 14 | 8 | 0 |
+| Host replay (Vulkan execution on the real GPU) | 22 | 15 | 7 | 0 |
 | Encode and viewer | 9 | 5 | 4 | 0 |
 | Other crates | 5 | 3 | 2 | 0 |
 | Guest Windows IDD | 1 | 0 | 1 | 0 |
@@ -988,13 +988,25 @@ When `import_scanout` refuses a `PassLoad::GuestPages` seed, the fallback stages
 
 **Closed — the page-alignment ceiling moved INSIDE render_forwarded_zerocopy instead of living only in supports_zerocopy_scanout, and the safety contract now states that the import covers a ROUNDED span rather than exactly the range the caller guarantees — a safety property that holds only when every caller remembers to ask first is not a safety property**
 
-### [ ] A048 — `crates/infinigpu-replay/src/lib.rs:10500` — 🟡 provisional · effort small
+### [x] A048 — `crates/infinigpu-replay/src/lib.rs:10500` — 🟡 provisional · effort small
 
 `render_forwarded_zerocopy` hardcodes `const FORMAT: vk::Format = vk::Format::R8G8B8A8_UNORM` and computes `size = width * height * 4` (line 10509), so the whole zero-copy scanout path only exists for one of the several colour formats the rest of the crate handles.
 
 **Why it is not final.** Every neighbouring path is format-parametric: `build_sized_scratch(width, height, format, samples)` takes the format and derives bpp via `format_bpp` (10633), refusing a tag with no texel size; `import_scanout` (8618) takes `fmt` and validates `bufferOffset` against the real texel size; `render_triangle_inner` takes `format` and sizes with `format_bpp(format)` (11025); `scratch_key` is keyed on format. Only this function is pinned. The consequence is visible in the caller: `crates/infinigpu-device/src/lib.rs:3007` gates it with `use_zerocopy && ... && cfmt_is_rgba8`, so a BGRA8 scanout — the channel order the GNOME desktop actually presents in, per the `build_sized_scratch` comment at 10622-10624 about Ubuntu orange coming out blue — silently falls back to the one-copy present and pays the ~1 ms/frame CPU copy this function was written to remove. The comment at 10501-10505 justifies rejecting *geometry*, but nothing justifies the format pin.
 
 **Final code would be.** Take `format: vk::Format` as a parameter, compute `size = width as u64 * height as u64 * format_bpp(format) as u64` and reject `format_bpp == 0` the same way `build_sized_scratch` does, pass `format` to `pipeline_for`/`scratch_key`/`build_sized_scratch`, and drop the `cfmt_is_rgba8` gate in the device caller so BGRA8 and the GLES3 render-target formats get the zero-copy DMA too.
+
+**Closed — the zero-copy scanout is format-parametric, and the RGBA8 gate in the device is gone.**
+`render_forwarded_zerocopy` takes the wire `tex_format` tag (the same shape every neighbouring entry
+point takes), sizes the import from `bytes_per_pixel`, rejects an unknown tag, and passes the format
+to `pipeline_for`/`scratch_key`/`build_sized_scratch`. The device forwards `cfmt_tag` and no longer
+tests `cfmt_is_rgba8`, so a **BGRA8 scanout — which is what the GNOME desktop actually presents in —
+now gets the DMA straight into the guest's pages** instead of the one-copy present it was forced onto,
+worth ~1.07 ms/batch of CPU memcpy on the measured nine-pass 1080p compositor frame.
+
+`zerocopy_scanout_honours_a_bgra8_target` is the gate, and it asserts the channel ORDER rather than
+merely that a frame appears: a format argument accepted and then ignored would produce bytes identical
+to the RGBA8 run, which the test rejects explicitly.
 
 ### [x] A049 — `crates/infinigpu-replay/src/lib.rs:11416` — 🔴 risk · effort small
 

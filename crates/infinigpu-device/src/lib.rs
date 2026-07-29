@@ -450,10 +450,13 @@ impl SharedGpu {
     /// Fix D: render a forwarded draw and DMA the result **straight into the guest scanout** at
     /// `guest_ptr` — no host readback buffer, no CPU copy. Returns whether the render succeeded.
     ///
+    /// `color_tag` is the wire `tex_format` of the scanout, so a BGRA8 desktop gets the zero-copy DMA
+    /// too — this used to be RGBA8-only and every GNOME frame paid the one-copy present instead.
+    ///
     /// # Safety
-    /// `[guest_ptr, guest_ptr + width*height*4)` must be valid, page-aligned, mapped guest RAM that
-    /// stays mapped for the call; the caller drops the import on any DMA remap (see
-    /// [`Self::forget_all_guest_imports`]).
+    /// `[guest_ptr, guest_ptr + width*height*bytes_per_pixel(color_tag))` must be valid,
+    /// page-aligned, mapped guest RAM that stays mapped for the call; the caller drops the import on
+    /// any DMA remap (see [`Self::forget_all_guest_imports`]).
     pub unsafe fn render_forwarded_zerocopy(
         &self,
         width: u32,
@@ -461,6 +464,7 @@ impl SharedGpu {
         bg: [f32; 4],
         draw: &ForwardedDraw,
         guest_ptr: *mut u8,
+        color_tag: u32,
     ) -> bool {
         let mut g = self.gpu.lock().unwrap_or_else(|e| e.into_inner());
         if g.is_none() {
@@ -475,7 +479,7 @@ impl SharedGpu {
         match g
             .as_ref()
             .unwrap()
-            .render_forwarded_zerocopy(width, height, bg, draw, guest_ptr)
+            .render_forwarded_zerocopy(width, height, bg, draw, guest_ptr, color_tag)
         {
             Ok(()) => true,
             Err(e) => {
@@ -2948,12 +2952,12 @@ impl InfinigpuBackend {
             self.ring_retired[ctx] = sc.seqno;
             return;
         };
-        // Render-target colour format (ABI 0.16, ex-`_pad`). `0` = RGBA8 = the scanout/default path
-        // (untouched, incl. zero-copy). Non-zero = an off-screen GLES3 FBO in that format: the host
-        // renders it and DMA-writes w*h*bpp back. Fail-closed on an unknown tag (bpp 0).
+        // Render-target colour format (ABI 0.16, ex-`_pad`). `0` = RGBA8, the historical default;
+        // non-zero names the real format — a BGRA8 window scanout or an off-screen GLES3 FBO — and
+        // the host renders it and DMA-writes w*h*bpp back in that format. Every path below is
+        // format-parametric, the zero-copy scanout included. Fail-closed on an unknown tag (bpp 0).
         let cfmt_tag = wl.color_format;
         let cfmt_bpp = infinigpu_abi::wire::tex_format::bytes_per_pixel(cfmt_tag) as u64;
-        let cfmt_is_rgba8 = cfmt_tag == 0;
         if cfmt_bpp == 0 {
             log::error!("vulkan submit ctx={ctx}: unknown render-target format {cfmt_tag}");
             self.ring_retired[ctx] = sc.seqno;
@@ -3347,16 +3351,20 @@ impl InfinigpuBackend {
             decode_us = t_start.elapsed().as_micros() as u64;
 
             // Zero-copy scanout is bufferless-only (the mesh path uploads + frees vertex buffers per
-            // submit and goes through the one-copy present); force it off for a command list. Also
-            // RGBA8-only — the zero-copy import + GPU DMA assume the 4-bpp scanout layout, so a
-            // non-RGBA8 FBO target takes the format-aware one-copy present path below.
+            // submit and goes through the one-copy present); force it off for a command list.
+            //
+            // It is NO LONGER RGBA8-only. The import size and the host render both take the target's
+            // real bytes-per-pixel now (`cfmt_tag` rides through to the replay), so a BGRA8 scanout —
+            // which is what the GNOME desktop actually presents in — gets the DMA-straight-into-guest
+            // pages instead of paying the CPU copy the fast path exists to remove.
+            //
             // ABI 0.32: the zero-copy scanout path writes ONE surface straight into the guest's
             // imported pages and never builds a framebuffer, so it cannot serve an MRT pass — the
             // extras need a render pass with N attachments and a write-back per target. An MRT
             // submit therefore takes the ordinary cached route, which is correct and simply not the
             // fastest; the single-target compositor path that route exists for is unaffected.
             let use_zerocopy =
-                use_zerocopy && fwd.geometry.is_none() && cfmt_is_rgba8 && fwd.extra_targets.is_empty();
+                use_zerocopy && fwd.geometry.is_none() && fwd.extra_targets.is_empty();
 
             // Fix D zero-copy: resolve the scanout to a page-aligned host pointer in guest RAM and
             // have the GPU DMA straight into it — no readback buffer, no CPU copy. The imported size
@@ -3384,7 +3392,14 @@ impl InfinigpuBackend {
                     // SAFETY: ptr is a page-aligned guest-RAM region valid for the frame; the device
                     // drops all imports on any DMA remap, so it can't dangle mid-submit.
                     unsafe {
-                        gpu_zc.render_forwarded_zerocopy(w, h, bg, &fwd.as_draw(&tv, &ev), ptr_addr as *mut u8)
+                        gpu_zc.render_forwarded_zerocopy(
+                            w,
+                            h,
+                            bg,
+                            &fwd.as_draw(&tv, &ev),
+                            ptr_addr as *mut u8,
+                            cfmt_tag,
+                        )
                     }
                 }) {
                     // Success: the writeback is folded into the GPU phase (DMA during execution).
