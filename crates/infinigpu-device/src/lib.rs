@@ -824,10 +824,29 @@ impl OwnedForwardedDraw {
         }
     }
 
+    /// The forwarded uniform blocks as borrowed records, for [`Self::as_draw`] to point at.
+    ///
+    /// Mirrors [`Self::textures_view`] and exists for the same reason: `Geometry::uniforms` is a
+    /// borrowed slice, so the array has to be owned by the caller's frame rather than allocated
+    /// inside `as_draw` — which is what it used to be, one `Vec` per segment per submit on the hot
+    /// path (~8 per frame at 60 fps) holding nothing but `Copy` borrows into memory this submit
+    /// already owns.
+    pub fn uniforms_view(&self) -> Vec<UniformBlock<'_>> {
+        match &self.geometry {
+            Some(g) => g
+                .uniforms
+                .iter()
+                .map(|u| UniformBlock { set: Some(u.set), binding: u.binding, bytes: &u.bytes })
+                .collect(),
+            None => Vec::new(),
+        }
+    }
+
     fn as_draw<'a>(
         &'a self,
         textures: &'a [Texture<'a>],
         extra_targets: &'a [infinigpu_replay::ExtraColorTarget],
+        uniforms: &'a [UniformBlock<'a>],
     ) -> ForwardedDraw<'a> {
         ForwardedDraw {
             extra_targets,
@@ -850,11 +869,7 @@ impl OwnedForwardedDraw {
                 push_constants: &g.push_constants,
                 textures,
                 tex_binding: g.tex_binding,
-                uniforms: g
-                    .uniforms
-                    .iter()
-                    .map(|u| UniformBlock { set: Some(u.set), binding: u.binding, bytes: &u.bytes })
-                    .collect(),
+                uniforms,
                 storage: g.storage.as_ref().map(|s| StorageBlock {
                     binding: s.binding,
                     bytes: &s.bytes,
@@ -3265,14 +3280,18 @@ impl InfinigpuBackend {
             // must outlive every `as_draw` below for the same reason.
             let evs: Vec<Vec<infinigpu_replay::ExtraColorTarget>> =
                 fwds.iter().map(|f| f.extra_targets_view()).collect();
+            // Same lifetime rule for the uniform blocks (ABI 0.14): borrowed by the draw, so they
+            // live out here beside the texture and attachment views.
+            let uvs: Vec<Vec<UniformBlock<'_>>> = fwds.iter().map(|f| f.uniforms_view()).collect();
             let segs: Vec<infinigpu_replay::BatchSegment<'_>> = fwds
                 .iter()
                 .zip(tvs.iter())
                 .zip(evs.iter())
+                .zip(uvs.iter())
                 .zip(bgs.iter())
-                .map(|(((f, tv), ev), bg)| infinigpu_replay::BatchSegment {
+                .map(|((((f, tv), ev), uv), bg)| infinigpu_replay::BatchSegment {
                     bg: *bg,
-                    draw: f.as_draw(tv, ev),
+                    draw: f.as_draw(tv, ev, uv),
                 })
                 .collect();
 
@@ -3384,6 +3403,7 @@ impl InfinigpuBackend {
             // below (empty for the bufferless zero-copy path, which has no geometry).
             let tv = fwd.textures_view();
             let ev = fwd.extra_targets_view();
+            let uv = fwd.uniforms_view();
             let mut zc_result: Option<(u64, u64, u64, bool)> = None;
             if let Some(ptr) = zc_ptr {
                 let ptr_addr = ptr as usize; // pass as usize to keep the closure Send-clean
@@ -3396,7 +3416,7 @@ impl InfinigpuBackend {
                             w,
                             h,
                             bg,
-                            &fwd.as_draw(&tv, &ev),
+                            &fwd.as_draw(&tv, &ev, &uv),
                             ptr_addr as *mut u8,
                             cfmt_tag,
                         )
@@ -3537,7 +3557,7 @@ impl InfinigpuBackend {
                         // `last_in_pass` gates the write-back: only the segment that CLOSES the guest
                         // render pass reads the frame off the device and DMAs it into guest RAM. Unset
                         // flags mean "last", so a pre-0.18 guest writes back every submit as before.
-                        gpu_p.render_forwarded_present_into(w, h, bg, load, cfmt_tag, samples_p, scanout_addr, last_in_pass, guest_dst, &fwd.as_draw(&tv, &ev), |px| {
+                        gpu_p.render_forwarded_present_into(w, h, bg, load, cfmt_tag, samples_p, scanout_addr, last_in_pass, guest_dst, &fwd.as_draw(&tv, &ev, &uv), |px| {
                             if scanout_addr == 0 {
                                 return true;
                             }

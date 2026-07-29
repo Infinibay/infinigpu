@@ -16,26 +16,49 @@ QEMU_PREFIX=/opt/qemu-vfio-user
 
 mkdir -p "${OUT}/bin" "${OUT}/lib"
 
-# Publish QEMU + its non-glibc shared-lib closure ONCE. QEMU is image-cached and only
-# rebuilds when QEMU_VER changes, so on the common device-only rebuild we skip it — which
-# also avoids `Text file busy` (ETXTBSY) when a GPU VM is running: the in-use QEMU binary
-# and its mmap'd libs cannot be overwritten in place. Force a re-publish by deleting
-# ${OUT}/bin/qemu-system-x86_64 (or wiping the volume).
-if [ ! -x "${OUT}/bin/qemu-system-x86_64" ]; then
-  echo ">> publishing vfio-user QEMU → ${OUT}"
-  cp -a "${QEMU_PREFIX}/." "${OUT}/"
+# Publish QEMU + its non-glibc shared-lib closure when the VERSION changes — not merely when the
+# binary is absent.
+#
+# The old condition was `[ ! -x ${OUT}/bin/qemu-system-x86_64 ]`, which meant bumping QEMU_VER in
+# Dockerfile.builder and rebuilding the image changed NOTHING at runtime: the file still existed, the
+# branch was skipped forever, and every host silently kept running the old QEMU while the log claimed
+# the normal device-only path. The escape hatch was a documented "delete the file by hand".
+#
+# The reason that skip existed is real — `Text file busy` (ETXTBSY): a running GPU VM has the QEMU
+# binary executing and its libraries mmap'd, and neither can be overwritten in place. That is solved
+# the same way the device binary 30 lines below already solves it: write a temp name, patch it, then
+# `mv -f`. Rename hands the live process its old inode and the next spawn the new one.
+QEMU_STAMP="${OUT}/bin/.qemu-version"
+QEMU_HAVE="$( [ -f "${QEMU_STAMP}" ] && cat "${QEMU_STAMP}" || echo none )"
+if [ ! -x "${OUT}/bin/qemu-system-x86_64" ] || [ "${QEMU_HAVE}" != "${QEMU_VER}" ]; then
+  echo ">> publishing vfio-user QEMU ${QEMU_VER} → ${OUT} (have: ${QEMU_HAVE})"
+  # Everything outside bin/ is data (share/, libexec/…): nothing there is executing or mmap'd by a
+  # running VM, so it can be copied in place.
+  ( cd "${QEMU_PREFIX}" && tar cf - --exclude=./bin . ) | ( cd "${OUT}" && tar xf - )
   echo ">> bundling non-glibc shared-lib closure → ${OUT}/lib"
-  { ldd "${OUT}/bin/qemu-system-x86_64" || true; } \
+  { ldd "${QEMU_PREFIX}/bin/qemu-system-x86_64" || true; } \
     | awk '/=> \//{print $3}' | sort -u | while read -r so; do
       case "${so}" in
         # glibc + the runtime loader: always resolve from the container, never bundle.
         */libc.so.*|*/libm.so.*|*/libpthread.so.*|*/libdl.so.*|*/librt.so.*|*/libresolv.so.*|*/ld-linux*) : ;;
-        *) cp -Lv "${so}" "${OUT}/lib/" ;;
+        # Atomic per-library rename for the same reason as the binaries: a running VM has these
+        # mmap'd, and `cp` over an mmap'd library is ETXTBSY (or worse, a torn library).
+        *) base="$(basename "${so}")"
+           install -m0644 -T "${so}" "${OUT}/lib/.${base}.new"
+           mv -f "${OUT}/lib/.${base}.new" "${OUT}/lib/${base}"
+           echo "   lib ${base}" ;;
       esac
     done
-  patchelf --set-rpath '$ORIGIN/../lib' "${OUT}/bin/qemu-system-x86_64"
+  for exe in "${QEMU_PREFIX}"/bin/*; do
+    base="$(basename "${exe}")"
+    install -m0755 -T "${exe}" "${OUT}/bin/.${base}.new"
+    patchelf --set-rpath '$ORIGIN/../lib' "${OUT}/bin/.${base}.new"
+    mv -f "${OUT}/bin/.${base}.new" "${OUT}/bin/${base}"
+  done
+  # Written LAST, so an interrupted publish re-runs next time instead of claiming success.
+  printf '%s\n' "${QEMU_VER}" > "${QEMU_STAMP}"
 else
-  echo ">> vfio-user QEMU already published — skipping (device-only rebuild; a running VM keeps its binary)"
+  echo ">> vfio-user QEMU ${QEMU_VER} already published — skipping (device-only rebuild)"
 fi
 
 echo ">> building infinigpu-device (release, bookworm ABI)…"

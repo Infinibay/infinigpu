@@ -1056,6 +1056,13 @@ impl Hub {
             log::warn!("ws: cannot set write timeout for {peer}: {e}");
             return;
         }
+        // TCP_NODELAY on the SERVER side too. The viewer sets it on the same socket and says why
+        // (viewer/src/stream.rs: "a small frame or an input event isn't held for delayed-ACK
+        // coalescing — up to ~40ms of avoidable tail latency"), and the argument is stronger in this
+        // direction: a small inter-frame P-frame on an otherwise idle desktop is exactly the packet
+        // Nagle holds behind an unacked segment. Best-effort — a socket that refuses the option is
+        // still usable, just slower.
+        let _ = stream.set_nodelay(true);
         // Refuse rather than accumulate. Each client costs a thread and a bounded frame queue, so an
         // unbounded count is a memory and scheduler amplifier reachable by anyone who can connect.
         if self.client_count() >= MAX_WS_CLIENTS {

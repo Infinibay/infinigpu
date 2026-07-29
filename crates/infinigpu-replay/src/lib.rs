@@ -356,7 +356,13 @@ pub struct Geometry<'a> {
     /// for a shader's `var<uniform>` blocks. Empty ⇒ no UBOs. ABI 0.14 carries SEVERAL — zink's
     /// fixed-function path needs an MVP@0 for the VS AND a colour@4 for the FS, and dropping either
     /// collapses gl_Position. Composes with `textures`/`storage` in the same set at distinct bindings.
-    pub uniforms: Vec<UniformBlock<'a>>,
+    ///
+    /// A BORROWED slice, like every other payload field on this struct. It was an owned `Vec`, which
+    /// bought nothing — the elements are `Copy` borrows into memory the caller already owns for the
+    /// whole submit — and cost one heap allocation per segment per frame on the hot path, in the same
+    /// function that goes to lengths to borrow everything else. The device materialises it beside its
+    /// texture view (`uniforms_view()`) and hands the slice in, exactly as it does for `textures`.
+    pub uniforms: &'a [UniformBlock<'a>],
     /// One READ-ONLY storage buffer (Phase-2c SSBO) bound at descriptor set 0 binding `storage.binding`
     /// (VERTEX|FRAGMENT), for a shader's `var<storage>` block (a DXVK structured/raw SRV, a skinning
     /// palette, per-instance data). `None` ⇒ no SSBO. Composes with the UBO + textures in the same set
@@ -7562,7 +7568,7 @@ impl HostGpu {
                 let g = draw.geometry.as_ref().expect("desc_sig_of ⇒ geometry present");
                 let built = self.desc_set_layouts(sig).and_then(|sl| {
                     self.build_frame_descriptors(
-                        &g.uniforms,
+                        g.uniforms,
                         g.storage.as_ref(),
                         g.textures,
                         sig,
@@ -8037,7 +8043,7 @@ impl HostGpu {
                         let g = s.draw.geometry.as_ref().expect("desc_sig_of ⇒ geometry present");
                         let sl = self.desc_set_layouts(sig)?;
                         Some(self.build_frame_descriptors(
-                            &g.uniforms,
+                            g.uniforms,
                             g.storage.as_ref(),
                             g.textures,
                             sig,
@@ -14379,7 +14385,7 @@ mod tests {
                     ident: None,
                 }],
                 tex_binding: 0,
-                uniforms: vec![],
+                uniforms: &[],
                 storage: None,
                 raster_flags: 0,
                 polygon_mode: 0,
@@ -14681,7 +14687,7 @@ fn main(@location(0) c: vec3<f32>) -> @location(0) vec4<f32> {
                 push_constants: &[],
                 textures: &[],
                 tex_binding: 0,
-                uniforms: vec![],
+                uniforms: &[],
                 storage: None,
                 raster_flags: 0,
                 polygon_mode: 0,
@@ -14808,7 +14814,7 @@ fn main(@location(0) c: vec3<f32>) -> @location(0) vec4<f32> {
                 push_constants: &[],
                 textures: &[],
                 tex_binding: 0,
-                uniforms: vec![],
+                uniforms: &[],
                 storage: None,
                 raster_flags: 0,
                 polygon_mode: 0,
@@ -14907,7 +14913,7 @@ fn main(@location(0) c: vec3<f32>) -> @location(0) vec4<f32> {
                     push_constants: &[],
                     textures: &[],
                     tex_binding: 0,
-                    uniforms: vec![],
+                    uniforms: &[],
                     storage: None,
                     raster_flags: 0,
                     polygon_mode: 0,
@@ -15033,7 +15039,7 @@ fn main(@location(0) c: vec3<f32>) -> @location(0) vec4<f32> {
                     push_constants: m,
                     textures: &[],
                     tex_binding: 0,
-                    uniforms: vec![],
+                    uniforms: &[],
                     storage: None,
                     raster_flags: 0,
                     polygon_mode: 0,
@@ -15152,7 +15158,7 @@ fn main(@location(0) c: vec3<f32>) -> @location(0) vec4<f32> {
                     ident: None,
                 }],
                 tex_binding: 0,
-                uniforms: vec![],
+                uniforms: &[],
                 storage: None,
                 raster_flags: 0,
                 polygon_mode: 0,
@@ -15278,7 +15284,7 @@ fn main(@location(0) c: vec3<f32>) -> @location(0) vec4<f32> {
                     push_constants: &[],
                     textures: &tex,
                     tex_binding: 0,
-                    uniforms: vec![],
+                    uniforms: &[],
                     storage: None,
                     raster_flags: 0,
                     polygon_mode: 0,
@@ -15394,7 +15400,7 @@ fn main(@location(0) c: vec3<f32>) -> @location(0) vec4<f32> {
                     push_constants: &[],
                     textures: &[],
                     tex_binding: 0,
-                    uniforms: vec![],
+                    uniforms: &[],
                     storage: None,
                     raster_flags: 0,
                     polygon_mode: 0,
@@ -15510,7 +15516,7 @@ fn main(@location(0) c: vec3<f32>) -> @location(0) vec4<f32> {
                     push_constants: &[],
                     textures: &[],
                     tex_binding: 0,
-                    uniforms: vec![],
+                    uniforms: &[],
                     storage: None,
                     raster_flags: rf,
                     polygon_mode: 0,
@@ -15658,7 +15664,7 @@ fn main(@location(0) c: vec3<f32>) -> @location(0) vec4<f32> {
                     push_constants: &[],
                     textures: &tex,
                     tex_binding: 0,
-                    uniforms: vec![],
+                    uniforms: &[],
                     storage: None,
                     raster_flags: 0,
                     polygon_mode: 0,
@@ -15783,7 +15789,7 @@ fn main(@location(0) c: vec3<f32>) -> @location(0) vec4<f32> {
                     push_constants: &[],
                     textures: &tex,
                     tex_binding: 0,
-                    uniforms: vec![],
+                    uniforms: &[],
                     storage: None,
                     raster_flags: 0,
                     polygon_mode: 0,
@@ -15899,7 +15905,7 @@ fn main(@location(0) c: vec3<f32>) -> @location(0) vec4<f32> {
                     push_constants: &[],
                     textures: &[],
                     tex_binding: 0,
-                    uniforms: vec![],
+                    uniforms: &[],
                     storage: None,
                     raster_flags: 0,
                     polygon_mode: 0,
@@ -16041,7 +16047,7 @@ fn main(@location(0) c: vec3<f32>) -> @location(0) vec4<f32> {
                     push_constants: &[],
                     textures: &[],
                     tex_binding: 0,
-                    uniforms: vec![],
+                    uniforms: &[],
                     storage: None,
                     raster_flags: 0,
                     polygon_mode: 0,
@@ -16186,7 +16192,7 @@ fn main(@location(0) c: vec3<f32>) -> @location(0) vec4<f32> {
                     push_constants: &[],
                     textures: &[],
                     tex_binding: 0,
-                    uniforms: vec![],
+                    uniforms: &[],
                     storage: None,
                     raster_flags: 0,
                     polygon_mode: 0,
@@ -16323,7 +16329,7 @@ fn main(@location(0) c: vec3<f32>) -> @location(0) vec4<f32> {
                     push_constants: &[],
                     textures: &[],
                     tex_binding: 0,
-                    uniforms: vec![],
+                    uniforms: &[],
                     storage: None,
                     raster_flags: 0,
                     polygon_mode: 0,
@@ -16420,7 +16426,7 @@ fn main(@location(0) c: vec3<f32>) -> @location(0) vec4<f32> {
             push_constants: &[],
             textures: &[],
             tex_binding: 0,
-            uniforms: vec![],
+            uniforms: &[],
             storage: None,
             raster_flags: 0,
             polygon_mode: 0,
@@ -16522,7 +16528,7 @@ fn main(@location(0) c: vec3<f32>) -> @location(0) vec4<f32> {
                     push_constants: &[],
                     textures: &textures,
                     tex_binding: 0,
-                    uniforms: vec![],
+                    uniforms: &[],
                     storage: None,
                     raster_flags: 0,
                     polygon_mode: 0,
@@ -16663,7 +16669,7 @@ fn main(@location(0) c: vec3<f32>) -> @location(0) vec4<f32> {
                     push_constants: &[],
                     textures: &textures,
                     tex_binding: 0,
-                    uniforms: vec![],
+                    uniforms: &[],
                     storage: None,
                     raster_flags: 0,
                     polygon_mode: 0,
@@ -16815,7 +16821,7 @@ fn main(@location(0) c: vec3<f32>) -> @location(0) vec4<f32> {
                     push_constants: &[],
                     textures: &textures,
                     tex_binding: 0,
-                    uniforms: vec![],
+                    uniforms: &[],
                     storage: None,
                     raster_flags: 0,
                     polygon_mode: 0,
@@ -16996,7 +17002,7 @@ fn main(@location(0) c: vec3<f32>) -> @location(0) vec4<f32> {
                     push_constants: &[],
                     textures: &textures,
                     tex_binding: 0,
-                    uniforms: vec![],
+                    uniforms: &[],
                     storage: None,
                     raster_flags: 0,
                     polygon_mode: 0,
@@ -17111,7 +17117,7 @@ fn main(@location(0) c: vec3<f32>) -> @location(0) vec4<f32> {
                     push_constants: &[],
                     textures: &[],
                     tex_binding: 0,
-                    uniforms: vec![UniformBlock { set: None, binding: 0, bytes: &ubo }],
+                    uniforms: &[UniformBlock { set: None, binding: 0, bytes: &ubo }],
                     storage: None,
                     raster_flags: 0,
                     polygon_mode: 0,
@@ -17205,7 +17211,7 @@ fn main(@location(0) c: vec3<f32>) -> @location(0) vec4<f32> {
                     push_constants: &[],
                     textures: &[],
                     tex_binding: 0,
-                    uniforms: vec![],
+                    uniforms: &[],
                     storage: Some(StorageBlock { binding: 0, bytes: &ssbo }),
                     raster_flags: 0,
                     polygon_mode: 0,
@@ -17302,7 +17308,7 @@ fn main(@location(0) c: vec3<f32>) -> @location(0) vec4<f32> {
                     push_constants: &[],
                     textures: &[],
                     tex_binding: 0,
-                    uniforms: vec![UniformBlock { set: None, binding: 0, bytes: &ubo }],
+                    uniforms: &[UniformBlock { set: None, binding: 0, bytes: &ubo }],
                     storage: Some(StorageBlock { binding: 1, bytes: &ssbo }),
                     raster_flags: 0,
                     polygon_mode: 0,
@@ -17422,7 +17428,7 @@ fn main(@location(0) c: vec3<f32>) -> @location(0) vec4<f32> {
                         ident: None,
                     }],
                     tex_binding: 1, // image@1, sampler@2 — composes with the UBO@0
-                    uniforms: vec![UniformBlock { set: None, binding: 0, bytes: &ubo }],
+                    uniforms: &[UniformBlock { set: None, binding: 0, bytes: &ubo }],
                     storage: None,
                     raster_flags: 0,
                     polygon_mode: 0,
@@ -17530,7 +17536,7 @@ fn main(@location(0) c: vec3<f32>) -> @location(0) vec4<f32> {
                     push_constants: &[],
                     textures: &[],
                     tex_binding: 0,
-                    uniforms: vec![],
+                    uniforms: &[],
                     storage: None,
                     raster_flags: rf,
                     polygon_mode: 0,
@@ -17612,7 +17618,7 @@ fn main(@location(0) c: vec3<f32>) -> @location(0) vec4<f32> {
                     push_constants: &[],
                     textures: &[],
                     tex_binding: 0,
-                    uniforms: vec![],
+                    uniforms: &[],
                     storage: None,
                     raster_flags: rf,
                     polygon_mode: 0,
@@ -17706,7 +17712,7 @@ fn main(@location(0) c: vec3<f32>) -> @location(0) vec4<f32> {
                 push_constants: &[],
                 textures: &[],
                 tex_binding: 0,
-                uniforms: vec![],
+                uniforms: &[],
                 storage: None,
                 raster_flags: additive,
                 polygon_mode: 0,
@@ -17783,7 +17789,7 @@ fn main(@location(0) c: vec3<f32>) -> @location(0) vec4<f32> {
                     push_constants: &[],
                     textures: &[],
                     tex_binding: 0,
-                    uniforms: vec![],
+                    uniforms: &[],
                     storage: None,
                     raster_flags: rf,
                     polygon_mode: 0,
@@ -17881,7 +17887,7 @@ fn main(@location(0) c: vec3<f32>) -> @location(0) vec4<f32> {
                     push_constants: &[],
                     textures: &[Texture { width: 1, height: 1, rgba: &red_px, format: vk::Format::R8G8B8A8_UNORM, sampler: cfg, desc_id: None, swizzle: vk::ComponentMapping::default(), row_pitch: 0, ident: None }],
                     tex_binding: 0,
-                    uniforms: vec![],
+                    uniforms: &[],
                     storage: None,
                     raster_flags: 0,
                     polygon_mode: 0,
@@ -18005,7 +18011,7 @@ fn main(@location(0) c: vec3<f32>) -> @location(0) vec4<f32> {
                 push_constants: &[],
                 textures: &textures,
                 tex_binding: 0, // t0 @0/s0 @1, t1 @2/s1 @3
-                uniforms: vec![],
+                uniforms: &[],
                 storage: None,
                 raster_flags: 0,
                 polygon_mode: 0,
@@ -18130,7 +18136,7 @@ fn main(@location(0) c: vec3<f32>) -> @location(0) vec4<f32> {
                     push_constants: &[],
                     textures: &[],
                     tex_binding: 0,
-                    uniforms: vec![],
+                    uniforms: &[],
                     storage: None,
                     raster_flags: 0,
                     polygon_mode: 0,
@@ -18260,7 +18266,7 @@ fn main(@location(0) c: vec3<f32>) -> @location(0) vec4<f32> {
                 push_constants: &[],
                 textures: &[],
                 tex_binding: 0,
-                uniforms: vec![],
+                uniforms: &[],
                 storage: None,
                 raster_flags: 0,
                 polygon_mode: 0,
@@ -18451,7 +18457,7 @@ fn main(@location(0) c: vec3<f32>) -> @location(0) vec4<f32> {
                     push_constants: &[],
                     textures: &[],
                     tex_binding: 0,
-                    uniforms: vec![],
+                    uniforms: &[],
                     storage: None,
                     raster_flags: 0,
                     polygon_mode: 0,
@@ -18592,9 +18598,16 @@ fn main(@location(0) c: vec3<f32>) -> @location(0) vec4<f32> {
                     return None;
                 }
             };
+            // The uniform blocks live HERE, beside the fixtures they borrow, because `Geometry::uniforms`
+            // is a slice now — a temporary array built inside the closure would not outlive it.
+            let ubos: Vec<[UniformBlock; 1]> = fixtures
+                .iter()
+                .map(|(_, ubo)| [UniformBlock { set: None, binding: 0, bytes: ubo }])
+                .collect();
             let segs: Vec<BatchSegment> = fixtures
                 .iter()
-                .map(|(verts, ubo)| BatchSegment {
+                .zip(ubos.iter())
+                .map(|((verts, _), ubo)| BatchSegment {
                     bg,
                     draw: ForwardedDraw {
                         extra_targets: &[],
@@ -18615,7 +18628,7 @@ fn main(@location(0) c: vec3<f32>) -> @location(0) vec4<f32> {
                             push_constants: &[],
                             textures: &[],
                             tex_binding: 0,
-                            uniforms: vec![UniformBlock { set: None, binding: 0, bytes: ubo }],
+                            uniforms: ubo,
                             storage: None,
                             raster_flags: 0,
                             polygon_mode: 0,
@@ -18772,10 +18785,17 @@ fn main(@location(0) c: vec3<f32>) -> @location(0) vec4<f32> {
                     }]
                 })
                 .collect();
+            // Hoisted beside `texs` for the same reason it is: `Geometry::uniforms` is a borrowed
+            // slice, so the array cannot be a temporary inside the closure.
+            let ubos: Vec<[UniformBlock; 1]> = fixtures
+                .iter()
+                .map(|(_, _, ubo)| [UniformBlock { set: None, binding: 0, bytes: ubo }])
+                .collect();
             let segs: Vec<BatchSegment> = fixtures
                 .iter()
                 .zip(texs.iter())
-                .map(|((verts, _, ubo), tx)| BatchSegment {
+                .zip(ubos.iter())
+                .map(|(((verts, _, _), tx), ubo)| BatchSegment {
                     bg,
                     draw: ForwardedDraw {
                         extra_targets: &[],
@@ -18796,7 +18816,7 @@ fn main(@location(0) c: vec3<f32>) -> @location(0) vec4<f32> {
                             push_constants: &[],
                             textures: tx,
                             tex_binding: 1,
-                            uniforms: vec![UniformBlock { set: None, binding: 0, bytes: ubo }],
+                            uniforms: ubo,
                             storage: None,
                             raster_flags: 0,
                             polygon_mode: 0,
@@ -18917,7 +18937,9 @@ fn main(@location(0) c: vec3<f32>) -> @location(0) vec4<f32> {
             attrs: &'a [VertexAttr],
             draws: &'a [DrawCmd],
             verts: &'a [u8],
-            ubo: &'a [u8],
+            // The uniform SLICE, not the bytes: `Geometry::uniforms` borrows now, so the one-element
+            // array has to be owned by the caller (see the `ubos` Vec below).
+            ubo: &'a [UniformBlock<'a>],
         ) -> ForwardedDraw<'a> {
             ForwardedDraw {
                 extra_targets: &[],
@@ -18938,7 +18960,7 @@ fn main(@location(0) c: vec3<f32>) -> @location(0) vec4<f32> {
                     push_constants: &[],
                     textures: &[],
                     tex_binding: 0,
-                    uniforms: vec![UniformBlock { set: None, binding: 0, bytes: ubo }],
+                    uniforms: ubo,
                     storage: None,
                     raster_flags: 0,
                     polygon_mode: 0,
@@ -18953,11 +18975,15 @@ fn main(@location(0) c: vec3<f32>) -> @location(0) vec4<f32> {
         }
         let (w, h) = (128u32, 128u32);
         let bg = [0.0, 0.0, 0.0, 1.0];
+        let ubos: Vec<[UniformBlock; 1]> = fixtures
+            .iter()
+            .map(|(_, ubo)| [UniformBlock { set: None, binding: 0, bytes: ubo }])
+            .collect();
 
         // Reference: the same segments one submit at a time — one segment can never observe another
         // segment's arena range, so this is the answer a spilling batch has to reproduce exactly.
         let mut sequential = Vec::new();
-        for (i, (verts, ubo)) in fixtures.iter().enumerate() {
+        for (i, ((verts, _), ubo)) in fixtures.iter().zip(ubos.iter()).enumerate() {
             let load = if i == 0 { PassLoad::Clear } else { PassLoad::Resident };
             let last = i + 1 == N;
             let d = mk(&vs, &fs, &attrs, &draws, verts, ubo);
@@ -18971,7 +18997,11 @@ fn main(@location(0) c: vec3<f32>) -> @location(0) vec4<f32> {
         }
         let segs: Vec<BatchSegment> = fixtures
             .iter()
-            .map(|(verts, ubo)| BatchSegment { bg, draw: mk(&vs, &fs, &attrs, &draws, verts, ubo) })
+            .zip(ubos.iter())
+            .map(|((verts, _), ubo)| BatchSegment {
+                bg,
+                draw: mk(&vs, &fs, &attrs, &draws, verts, ubo),
+            })
             .collect();
         let mut batched = Vec::new();
         gpu.render_forwarded_batch_present(w, h, PassLoad::Clear, 0, 1, 0xD300, true, &segs, |px| {
@@ -19111,7 +19141,7 @@ fn main(@location(0) c: vec3<f32>) -> @location(0) vec4<f32> {
                     push_constants: &[],
                     textures: &[],
                     tex_binding: 0,
-                    uniforms: vec![],
+                    uniforms: &[],
                     storage: None,
                     raster_flags: 0,
                     polygon_mode: 0,

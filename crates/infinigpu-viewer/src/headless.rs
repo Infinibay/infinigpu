@@ -34,7 +34,7 @@ pub fn run(url: &str, frames: usize, out: Option<&str>) -> Result<(), Box<dyn Er
         );
         last = Some(f);
         got < frames
-    })?;
+    }, /*on_cursor*/ || {})?;
 
     let last = last.ok_or("no frames decoded")?;
     println!("\nDecoded {got} frame(s), {keyframes} keyframe(s); last = {}x{}", last.width, last.height);

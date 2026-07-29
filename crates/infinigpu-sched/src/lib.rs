@@ -102,11 +102,20 @@ pub enum PriorityTier {
 
 impl PriorityTier {
     /// Refill multiplier (numerator/256) applied on top of `weight`.
+    ///
+    /// This is the ONLY place the tier influences behaviour — it feeds `effective_weight_num`, which
+    /// drives the refill rate, the throttle wait and the vruntime yardstick alike — so two tiers with
+    /// the same multiplier are the same tier. `Batch` used to return 256, identical to `Normal`, with
+    /// a comment deferring the difference to a knob this enum does not set: an admin could move a
+    /// department to Batch and nothing whatsoever changed.
+    ///
+    /// 0.5× is the symmetric counterpart of `Interactive`'s 1.5×, so a batch tenant genuinely refills
+    /// slower and loses the run-lock race against an interactive desktop.
     fn boost_num(self) -> u64 {
         match self {
             PriorityTier::Interactive => 384, // 1.5×
             PriorityTier::Normal => 256,      // 1.0×
-            PriorityTier::Batch => 256,       // 1.0× (throttled elsewhere by low weight)
+            PriorityTier::Batch => 128,       // 0.5×
         }
     }
 }
@@ -903,6 +912,54 @@ mod tests {
     }
 
     #[test]
+    fn the_priority_tier_actually_changes_the_share() {
+        // Every tier must be distinguishable, or it is an inert config surface: an admin moves a
+        // department to Batch and nothing happens. `Batch` returned the same multiplier as `Normal`
+        // until this was asserted.
+        let clock = Arc::new(ManualClock::default());
+        let cfg = BrokerConfig {
+            bucket_burst_us: 10_000,
+            refill_us_per_s_per_weight: 100_000,
+            min_refill_us_per_s: 0, // isolate the tier law, exactly as the weight test does
+            ..Default::default()
+        };
+        let b = broker_with(clock.clone(), cfg);
+        let i = b
+            .admit(
+                VmConfig::new("desktop", 1, 4_000).with_priority(PriorityTier::Interactive),
+                1_000,
+            )
+            .unwrap();
+        let z = b
+            .admit(
+                VmConfig::new("render-farm", 1, 4_000).with_priority(PriorityTier::Batch),
+                1_000,
+            )
+            .unwrap();
+
+        // Same weight, different tier: 1.5x against 0.5x is a 3x share, the symmetric spread the
+        // multipliers spell out.
+        let bi = sustained_over_us(&b, &clock, i.vm_id(), 10_000_000);
+        let bz = sustained_over_us(&b, &clock, z.vm_id(), 10_000_000);
+        let ratio = bi as f64 / bz as f64;
+        assert!(
+            (2.8..=3.2).contains(&ratio),
+            "Interactive/Batch share ratio {ratio} (interactive={bi} batch={bz}) should be ≈3"
+        );
+        // And each tier differs from Normal — the property that was actually broken.
+        assert_ne!(
+            PriorityTier::Batch.boost_num(),
+            PriorityTier::Normal.boost_num(),
+            "Batch must not be Normal under another name"
+        );
+        assert_ne!(
+            PriorityTier::Interactive.boost_num(),
+            PriorityTier::Normal.boost_num(),
+            "Interactive must not be Normal under another name"
+        );
+    }
+
+    #[test]
     fn throttle_disabled_never_blocks_a_lone_vm() {
         // Per-process single-tenant broker: even a VM that far outspends its refill must never be
         // throttled (no co-tenant to protect). With the bucket on, this refill would block it hard.
@@ -941,21 +998,24 @@ mod tests {
             ..Default::default()
         };
         let b = broker_with(clock.clone(), cfg);
-        // Same weight, different tier: Interactive gets a 1.5× boost.
+        // Same weight, different tier: Interactive gets a 1.5× boost — measured against NORMAL,
+        // which is what "1.5×" means. This used to be measured against Batch, and passed only
+        // because Batch was silently identical to Normal; the Interactive-vs-Batch spread is its own
+        // test (`the_priority_tier_actually_changes_the_share`).
         let office = b
             .admit(
                 VmConfig::new("office", 1, 4_000).with_priority(PriorityTier::Interactive),
                 1_000,
             )
             .unwrap();
-        let batch = b
+        let normal = b
             .admit(
-                VmConfig::new("batch", 1, 4_000).with_priority(PriorityTier::Batch),
+                VmConfig::new("normal", 1, 4_000).with_priority(PriorityTier::Normal),
                 1_000,
             )
             .unwrap();
         let ratio = sustained_over_us(&b, &clock, office.vm_id(), 10_000_000) as f64
-            / sustained_over_us(&b, &clock, batch.vm_id(), 10_000_000) as f64;
+            / sustained_over_us(&b, &clock, normal.vm_id(), 10_000_000) as f64;
         assert!(
             (1.45..=1.55).contains(&ratio),
             "interactive boost ratio {ratio} should be ≈1.5"

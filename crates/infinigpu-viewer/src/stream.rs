@@ -121,11 +121,17 @@ impl CursorSlot {
 /// relay injects into the guest over QMP. Frames arrive as **binary**; the two directions
 /// share this one socket. When `input_rx` is present the read is time-boxed so a static
 /// screen (no incoming frames) never stalls outgoing input.
+///
+/// `on_cursor` is called after a cursor-sideband update lands in `cursor`. A render loop that parks
+/// when idle (`ControlFlow::Wait`) has no other way to learn that the pointer's SHAPE or visibility
+/// changed with no video frame attached, and would keep drawing the previous cursor until the next
+/// frame happened to arrive. The headless path passes a no-op — it has no loop to wake.
 pub fn run_stream(
     url: &str,
     input_rx: Option<Receiver<String>>,
     cursor: Option<Arc<CursorSlot>>,
     mut on_frame: impl FnMut(DecodedFrame) -> bool,
+    mut on_cursor: impl FnMut(),
 ) -> Result<(), Box<dyn Error>> {
     let (mut ws, _resp) = tungstenite::connect(url)?;
     log::info!("infiniPixel: connected to {url}");
@@ -235,6 +241,7 @@ pub fn run_stream(
                         }
                         _ => {}
                     }
+                    on_cursor();
                 }
             }
             continue;

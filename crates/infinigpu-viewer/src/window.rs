@@ -34,7 +34,12 @@ type R<T> = Result<T, Box<dyn Error>>;
 pub fn run(url: &str) -> R<()> {
     let event_loop = EventLoop::new()?;
     // Continuous redraw — a video client always wants the next frame.
-    event_loop.set_control_flow(ControlFlow::Poll);
+    // WAIT, not Poll. Every redraw has an explicit source: a decoded frame or a cursor-sideband
+    // update wakes the loop from the stream thread, and winit delivers pointer/keyboard/resize events
+    // on their own. Under Poll the loop re-acquired, re-blitted and re-presented the same pixels
+    // forever — with MAILBOX/IMMEDIATE present mode (both preferred below) nothing throttled it, so a
+    // completely static remote desktop pegged a CPU core at thousands of frames per second.
+    event_loop.set_control_flow(ControlFlow::Wait);
     // Guest-input back-channel: window events → the stream thread → the server WebSocket.
     let (input_tx, input_rx) = channel::<String>();
     let mut app = App {
@@ -129,11 +134,20 @@ impl ApplicationHandler for App {
             let proxy = window.clone();
             let input_rx = self.input_rx.take();
             std::thread::spawn(move || {
-                let r = run_stream(&url, input_rx, Some(cursor_slot), |f| {
-                    slot.put(f);
-                    proxy.request_redraw(); // wake the render loop
-                    true
-                });
+                let cursor_proxy = proxy.clone();
+                let r = run_stream(
+                    &url,
+                    input_rx,
+                    Some(cursor_slot),
+                    |f| {
+                        slot.put(f);
+                        proxy.request_redraw(); // wake the render loop
+                        true
+                    },
+                    // A cursor shape/visibility change carries no video frame, so it needs its own
+                    // wake now that the loop parks when idle.
+                    move || cursor_proxy.request_redraw(),
+                );
                 if let Err(e) = r {
                     log::error!("stream thread ended: {e}");
                 }
@@ -149,6 +163,11 @@ impl ApplicationHandler for App {
                 if let Some(vk) = self.vk.as_mut() {
                     vk.mark_dirty(size.width, size.height);
                 }
+                // Rebuilding the swapchain is done by the next draw, which under ControlFlow::Wait
+                // only happens if something asks for it.
+                if let Some(win) = self.window.as_ref() {
+                    win.request_redraw();
+                }
             }
             WindowEvent::RedrawRequested => {
                 if let (Some(vk), Some(win)) = (self.vk.as_mut(), self.window.as_ref()) {
@@ -162,10 +181,17 @@ impl ApplicationHandler for App {
                         self.os_cursor_hidden = want_hidden;
                     }
                     let frame = self.slot.take();
-                    if let Err(e) = vk.draw(frame) {
-                        log::error!("draw failed: {e}");
+                    match vk.draw(frame) {
+                        // A swapchain that went out of date (or came back suboptimal) has to be
+                        // rebuilt and re-presented, and under ControlFlow::Wait no event would
+                        // arrive to make that happen — so this is the one case that re-arms itself.
+                        Ok(again) => {
+                            if again {
+                                win.request_redraw();
+                            }
+                        }
+                        Err(e) => log::error!("draw failed: {e}"),
                     }
-                    win.request_redraw(); // keep presenting (frame or not)
                 }
             }
             // ---- guest input: forwarded to the server only while the pointer is in the window
@@ -184,6 +210,10 @@ impl ApplicationHandler for App {
                         if let Some(vk) = self.vk.as_mut() {
                             vk.set_local_cursor(Some((x as f32, y as f32)));
                         }
+                        // The client-drawn cursor moved, so the frame has to be recomposited. Under
+                        // ControlFlow::Wait this is the request that used to come for free from the
+                        // continuous redraw loop.
+                        win.request_redraw();
                         self.send_input(Some(input::mouse_move(x, y)));
                     }
                 }
@@ -686,12 +716,18 @@ impl VkViewer {
 
     /// Present one frame. If `new_frame` is `Some`, upload it first; otherwise re-present
     /// the last uploaded frame (or clear to black if nothing has arrived yet).
-    fn draw(&mut self, new_frame: Option<DecodedFrame>) -> R<()> {
+    ///
+    /// Returns whether the caller must schedule ANOTHER draw immediately. That is true only when the
+    /// swapchain needs rebuilding (out-of-date, suboptimal, or a zero extent): the loop parks when
+    /// idle, so a draw that ends with `self.dirty` set would otherwise never be retried.
+    fn draw(&mut self, new_frame: Option<DecodedFrame>) -> R<bool> {
         if self.dirty {
             self.recreate_swapchain()?;
         }
         if self.extent.width == 0 || self.swapchain == vk::SwapchainKHR::null() {
-            return Ok(());
+            // A zero extent is a minimized or not-yet-sized window: nothing to present, and nothing to
+            // retry until a Resized event arrives.
+            return Ok(false);
         }
 
         // WAIT FOR THE PREVIOUS SUBMISSION FIRST — before anything below touches, frees or rewrites
@@ -756,7 +792,7 @@ impl VkViewer {
             Ok(v) => v,
             Err(vk::Result::ERROR_OUT_OF_DATE_KHR) => {
                 self.dirty = true;
-                return Ok(());
+                return Ok(true); // rebuild and present again
             }
             Err(e) => return Err(Box::new(e)),
         };
@@ -790,7 +826,9 @@ impl VkViewer {
             Ok(true) | Err(vk::Result::ERROR_OUT_OF_DATE_KHR) => self.dirty = true,
             Err(e) => return Err(Box::new(e)),
         }
-        Ok(())
+        // `dirty` here means the swapchain must be rebuilt before the next present, which the caller
+        // has to schedule: nothing else will.
+        Ok(self.dirty)
     }
 
     /// Record the per-frame command buffer: (optionally) copy staging→frame image, then

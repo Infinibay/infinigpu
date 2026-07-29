@@ -31,7 +31,7 @@ code, stale docs, naming.
 independent passes that converged). They are kept separate and closed together, because each states a
 consequence the others do not.
 
-**Progress: 80/105 closed.** No 🔴 remains open: A063 (multiple render targets) was the last one, and it was BUILT — the alternative the owner ruled out was to retract `maxColorAttachments`.
+**Progress: 85/105 closed.** No 🔴 remains open: A063 (multiple render targets) was the last one, and it was BUILT — the alternative the owner ruled out was to retract `maxColorAttachments`.
 
 
 | Component | Total | Closed | Open | 🔴 open |
@@ -40,11 +40,11 @@ consequence the others do not.
 | Guest KMD (the DRM kernel module) | 13 | 12 | 1 | 0 |
 | Wire ABI and ring | 6 | 5 | 1 | 0 |
 | Host device server (vfio-user PCI model) | 17 | 16 | 1 | 0 |
-| Host replay (Vulkan execution on the real GPU) | 22 | 15 | 7 | 0 |
-| Encode and viewer | 9 | 5 | 4 | 0 |
-| Other crates | 5 | 3 | 2 | 0 |
+| Host replay (Vulkan execution on the real GPU) | 22 | 16 | 6 | 0 |
+| Encode and viewer | 9 | 7 | 2 | 0 |
+| Other crates | 5 | 4 | 1 | 0 |
 | Guest Windows IDD | 1 | 0 | 1 | 0 |
-| Deploy and packaging | 3 | 2 | 1 | 0 |
+| Deploy and packaging | 3 | 3 | 0 | 0 |
 | Cross-cutting (build hygiene) | 1 | 1 | 0 | 0 |
 
 
@@ -848,13 +848,20 @@ A `CURSOR_UPDATE` carrying its sprite by resource id (`cursor_flags::SHAPE_BY_RE
 
 ## Host replay (Vulkan execution on the real GPU)
 
-### [ ] A030 — `crates/infinigpu-replay/src/lib.rs:308` — 🔵 polish · effort small
+### [x] A030 — `crates/infinigpu-replay/src/lib.rs:308` — 🔵 polish · effort small
 
 `Geometry::uniforms` is `Vec<UniformBlock<'a>>` while every other payload field on the same struct is a borrowed slice (`vertex_data`, `attrs`, `draws`, `push_constants`, `textures`, …). The device consequently builds that Vec per segment per submit (`infinigpu-device/src/lib.rs:753-757`, a `.iter().map().collect()`).
 
 **Why it is not final.** The owned `Vec` buys nothing — the elements are themselves `Copy` borrows into memory the caller already owns for the whole submit — and it forces one heap allocation on the hot path per segment, ~8 per frame at ~60 fps, in the same function that goes to lengths to borrow everything else. The `textures` field shows the intended pattern: the device materialises `textures_view()` into a `Vec` the caller keeps alive and hands `Geometry` a `&[Texture]`.
 
 **Final code would be.** `pub uniforms: &'a [UniformBlock<'a>]`, with `OwnedForwardedDraw` growing a `uniforms_view()` that mirrors `textures_view()` — the Vec lives beside the textures Vec in the caller's frame and `as_draw` borrows it, so a submit allocates nothing here.
+
+**Closed — `Geometry::uniforms` is a borrowed slice like every other payload field.** The device
+materialises it as `uniforms_view()` beside `textures_view()`/`extra_targets_view()` and `as_draw`
+borrows it, so a submit allocates nothing here — it used to build one `Vec` per segment per frame
+(~8/frame at 60 fps) holding nothing but `Copy` borrows into memory the submit already owned. The
+tests that built uniform blocks inline now hoist them next to the fixtures they borrow, which is the
+same lifetime rule the texture views already followed.
 
 ### [ ] A031 — `crates/infinigpu-replay/src/lib.rs:1755` — 🔵 polish · effort medium
 
@@ -1102,7 +1109,7 @@ Array lengths from guest `OpConstant`s are folded into `ReflectedRes::count` wit
 
 **Final code would be.** `ClientQueue` stores `Arc<[u8]>` (or `Arc<Vec<u8>>`), `broadcast`/`broadcast_control` take the message once, wrap it in an `Arc`, and hand out `Arc::clone` per client and into `last_keyframe`/`PlaneCache`; the send thread does `ws.send(Message::Binary(bytes.as_ref().into()))` — or holds the `Arc` all the way into tungstenite's `Bytes`. Steady state becomes zero AU copies per frame.
 
-### [ ] A026 — `crates/infinigpu-pixel/src/lib.rs:968` — 🔵 polish · effort small
+### [x] A026 — `crates/infinigpu-pixel/src/lib.rs:968` — 🔵 polish · effort small
 
 `Hub::register` never calls `set_nodelay(true)` on the accepted `TcpStream`, so the server→client video direction runs with Nagle's algorithm enabled.
 
@@ -1148,7 +1155,7 @@ Every decoded frame allocates a fresh `vec![0u8; w*h*4]` for the RGBA output, wh
 
 **Final code would be.** `FrameSlot` returns the displaced `DecodedFrame`'s buffer to a bounded free list the decode thread borrows from (mirroring `Mailbox::take_buf`/`recycle`), so steady state is zero allocations; and the RGBA→BGRA swizzle is folded into the single pass that already writes `clean_frame` (or the sprite blend writes straight into staging when no cursor is active), removing one of the three full-frame passes.
 
-### [ ] A058 — `crates/infinigpu-viewer/src/window.rs:168` — 🔵 polish · effort small
+### [x] A058 — `crates/infinigpu-viewer/src/window.rs:168` — 🔵 polish · effort small
 
 `RedrawRequested` unconditionally calls `win.request_redraw()` at the end of every draw, and `run()` sets `ControlFlow::Poll` — so the viewer re-acquires, re-blits and re-presents continuously even when no new frame and no cursor motion arrived.
 
@@ -1164,6 +1171,21 @@ Every decoded frame allocates a fresh `vec![0u8; w*h*4]` for the RGBA output, wh
 
 **Final code would be.** Move `self.device.wait_for_fences(&[self.in_flight], true, u64::MAX)?` to the very top of `draw()`, before the `new_frame` ingest block — so the frame-image (re)creation, the RGBA→BGRA pass and `composite_into_staging` all run after the prior submission has retired. `ensure_frame_image` additionally gets a `device_wait_idle()` before `destroy_frame_image`, since a resize can also race the *presenting* swapchain image.
 
+
+**Closed — `set_nodelay(true)` on the accepted socket**, matching what the viewer already does on the
+same connection and for the stronger reason: a small inter-frame P-frame on an otherwise idle desktop
+is exactly the packet Nagle holds behind an unacked segment, and this is the direction that carries
+video. Best-effort, so a socket that refuses the option is still served.
+
+**Closed — the viewer parks when idle.** `ControlFlow::Wait`, and the trailing `request_redraw()` is
+gone: `draw` now returns whether ANOTHER draw is required (only when the swapchain must be rebuilt,
+which nothing else would schedule). Every real redraw source is explicit — a decoded frame wakes the
+loop from the stream thread as it already did, `CursorMoved` and `Resized` ask for their own repaint,
+and a cursor-sideband update now wakes the loop too (`run_stream` gained an `on_cursor` callback,
+because a shape or visibility change carries no video frame and the parked loop had no other way to
+hear about it). Under `Poll` with MAILBOX/IMMEDIATE present mode nothing throttled the loop, so a
+completely static remote desktop re-acquired, re-blitted and re-presented the same pixels at thousands
+of frames per second and pegged a CPU core.
 
 ## Other crates
 
@@ -1187,13 +1209,24 @@ Every decoded frame allocates a fresh `vec![0u8; w*h*4]` for the RGBA output, wh
 
 **Closed — only the device handle and its memory info are fatal; utilization, name and the process count degrade to defaults instead of discarding the capacity numbers that were already read successfully. graphics_processes is Option so 'unsupported here' stays distinguishable from 'zero processes running'. snapshot_all no longer drops every GPU because one is unreadable**
 
-### [ ] A054 — `crates/infinigpu-sched/src/lib.rs:109` — 🟡 provisional · effort small
+### [x] A054 — `crates/infinigpu-sched/src/lib.rs:109` — 🟡 provisional · effort small
 
 `PriorityTier::Batch` returns the same refill multiplier (256 = 1.0×) as `PriorityTier::Normal`, so the `Batch` tier has zero effect anywhere in the scheduler.
 
 **Why it is not final.** `boost_num` is the *only* place `PriorityTier` influences behaviour — it feeds `effective_weight_num`, which drives the refill rate, the throttle wait, and the vruntime yardstick alike. With `Batch == Normal` a department configured as batch is scheduled identically to a normal one; the comment `// 1.0× (throttled elsewhere by low weight)` defers the differentiation to a separate knob that this enum does not set. A three-value public enum where two values are indistinguishable is an inert config surface: an admin flips it and nothing changes.
 
 **Final code would be.** `PriorityTier::Batch => 128` (0.5×, the symmetric counterpart of Interactive's 1.5×) so a batch tenant genuinely refills slower and loses the run-lock race against interactive desktops — with the ratio asserted by a fair-share test alongside the existing weight-3-vs-weight-1 one. If a de-prioritised tier is genuinely not wanted, the variant should be removed rather than left as a no-op.
+
+**Closed — `Batch` is 128 (0.5×), the symmetric counterpart of `Interactive`'s 1.5×.** It returned
+256, identical to `Normal`, and `boost_num` is the ONLY place the tier influences anything — so a
+three-value public enum had two indistinguishable values and an admin could move a department to Batch
+with no effect whatsoever.
+
+The existing `interactive_priority_boosts_share` test was itself evidence of the bug: it asserted the
+1.5× boost by measuring Interactive against **Batch**, which only worked because Batch was Normal
+under another name. It now measures against Normal, and a new
+`the_priority_tier_actually_changes_the_share` pins the Interactive/Batch spread at ≈3× and asserts
+that neither tier's multiplier equals Normal's.
 
 ### [x] A055 — `crates/infinigpu-sched/src/lib.rs:143` — 🔴 risk · effort small
 
@@ -1229,7 +1262,7 @@ The IddCx render loop constructs `RealHostLink` and, if the companion device can
 
 ## Deploy and packaging
 
-### [ ] A060 — `deploy/build-into.sh:24` — 🟡 provisional · effort small
+### [x] A060 — `deploy/build-into.sh:24` — 🟡 provisional · effort small
 
 QEMU + its shared-library closure are republished only when `${OUT}/bin/qemu-system-x86_64` does not already exist, so the output volume is never reconciled against the QEMU the builder image actually contains.
 
@@ -1246,6 +1279,18 @@ Both `patchelf --set-rpath '$ORIGIN/../lib'` calls (lines 36 and 57) and both sh
 **Final code would be.** Drop `|| true` from both `patchelf` invocations and from the closure `cp`s (a lib that cannot be copied is a fatal packaging error, not a note), and verify by running each published binary as its own statement under `set -e` — `"${OUT}/bin/qemu-system-x86_64" --version >/dev/null` and an equivalent for `infinigpu-device` — plus `ldd -r` to catch unresolved symbols, so a mis-rpath'd artifact fails the build where it was produced.
 
 **Closed — the dependency copies and rpath patches no longer end in '|| true', and both published binaries are checked with ldd for unresolved libraries — a build that could not resolve its own dependencies used to 'succeed' and surface an hour later as a device server that would not start**
+
+**Closed — QEMU republishes when its VERSION changes, not merely when the binary is absent.**
+`${OUT}/bin/.qemu-version` is stamped at publish time (LAST, so an interrupted publish re-runs) and
+compared against the image's `${QEMU_VER}`. Bumping `QEMU_VER` in `Dockerfile.builder` used to change
+nothing at runtime — the file existed, the branch was skipped forever, and every host silently kept
+the old QEMU while the log claimed the normal device-only path; the documented fix was "delete the
+file by hand".
+
+The ETXTBSY hazard the skip existed for is handled the way the device binary already handled it:
+everything outside `bin/` is data and copied in place, while each executable and each bundled library
+goes through a temp name + `patchelf` + `mv -f`, so a running VM keeps its old inode and the next spawn
+gets the new one.
 
 ### [ ] A062 — `deploy/build-into.sh:85` — 🟡 provisional · effort medium
 
