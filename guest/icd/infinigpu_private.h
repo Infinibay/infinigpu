@@ -198,14 +198,23 @@ extern "C" {
  * `REGISTER_BLOB` res_ids, which is what keeps MRT out of the DRM uAPI. */
 #define INFINIGPU_MAX_COLOR_ATT 8
 
-/* A real compositor (mutter) records FAR more draws/copies per command buffer than a triangle test:
- * a damage-heavy frame issues one copy per damage box (zink logs "> 100 copy boxes") plus many draws.
- * The old caps (DRAWS 512, COPIES 4, UPLOADS 8) overflowed -> vkEndCommandBuffer returned
- * VK_ERROR_OUT_OF_HOST_MEMORY -> zink discarded the frame -> black screen. Sized generously to clear a
- * 4K compositor frame; still a fixed ceiling (a frame beyond it fails closed rather than corrupting).
- * TODO(perf): make these grow dynamically + coalesce adjacent copy boxes, and cap present to ~60fps in
- * the device server so the forwarded copy volume is bounded regardless of compositor repaint rate. */
-#define INFINIGPU_MAX_DRAWS 4096
+/* INITIAL sizes for the per-command-buffer recording arrays — NOT ceilings.
+ *
+ * A real compositor (mutter) records FAR more draws/copies per command buffer than a triangle test: a
+ * damage-heavy frame issues one copy per damage box (zink logs "> 100 copy boxes") plus many draws.
+ * These were once fixed ceilings, and the frame that crossed one made `vkEndCommandBuffer` return
+ * VK_ERROR_OUT_OF_HOST_MEMORY, which zink answers by discarding the whole frame — a black screen
+ * caused by nothing the app did wrong. There is no size that is right for every workload, so the
+ * arrays GROW instead (`infinigpu_recording_reserve`, doubling, freed with the command buffer and
+ * KEPT across resets so a per-frame buffer stops reallocating after its first few frames).
+ *
+ * What remains here is the FIRST allocation, and it is deliberately small: doubling is amortized O(1),
+ * so a compositor frame reaches its real size in a handful of reallocs that never repeat, whereas a
+ * first allocation sized for the worst case would be paid in full by every command buffer that
+ * records three draws. That is what the inline arrays did — `struct infinigpu_cmd_buffer` was
+ * 1 508 696 bytes, per command buffer, whether it recorded one draw or four thousand; it is 9 624
+ * now. */
+#define INFINIGPU_INIT_DRAWS 256
 #define INFINIGPU_MAX_PUSH_CONST 256
 
 /* How many descriptor sets a command buffer tracks — MUST match the maxBoundDescriptorSets we advertise
@@ -518,7 +527,13 @@ struct infinigpu_descriptor_pool {
 /* One uniform buffer bound in a descriptor set: the buffer + write offset/range + the dstBinding. A set
  * carries SEVERAL (e.g. zink's fixed-function VS reads an MVP matrix at binding 0 and the FS a colour
  * block at binding 4) — keeping only one collapses gl_Position, so they are stored per-binding. */
-#define INFINIGPU_MAX_SET_UBOS 8
+/* How many uniform buffers ONE forwarded draw carries, across every bound set.
+ *
+ * Same rule as INFINIGPU_MAX_SET_TEXTURES, from GL 3.1's GL_MAX_*_UNIFORM_BLOCKS >= 12 per stage:
+ * the advertised per-stage limit must exceed 12 (st/mesa spends one binding on the default uniform
+ * block), so 16 per stage and 32 combined clear it with the headroom that makes the gate safe rather
+ * than exact. */
+#define INFINIGPU_MAX_SET_UBOS 32
 struct infinigpu_desc_ubo {
    struct infinigpu_buffer *buffer;
    uint64_t offset;
@@ -537,7 +552,15 @@ struct infinigpu_desc_ubo {
 
 /* One sampled texture bound in a descriptor set: its image + sampler + the dstBinding the sampled image
  * was written at (image@binding, sampler@binding+1). A real material shader binds several. */
-#define INFINIGPU_MAX_SET_TEXTURES 8
+/* How many sampled textures ONE forwarded draw carries, across every bound set.
+ *
+ * 32 is not a round number: OpenGL 3.1 requires GL_MAX_TEXTURE_IMAGE_UNITS >= 16 in the fragment
+ * stage and 16 more in the vertex stage, so 32 is the combined minimum a GL 3.1 driver must honour —
+ * and the advertised `maxDescriptorSetSampledImages` says exactly this number
+ * (infinigpu_physical_device.c). It was 8, which is what the gather silently truncated a material
+ * shader to; the limits block meanwhile advertised 1024. Raising the implementation is the only way
+ * to close that gap: under-advertising forfeits GL 3.1, which is this stack's target. */
+#define INFINIGPU_MAX_SET_TEXTURES 32
 struct infinigpu_desc_texture {
    struct infinigpu_image_view *image;
    struct infinigpu_sampler *sampler;
@@ -617,7 +640,7 @@ struct infinigpu_desc_snapshot {
 
 /* A deferred image->buffer copy, executed at submit AFTER the draw so the host
  * writeback is already in the image's memory. Supports the common readback case. */
-#define INFINIGPU_MAX_COPIES 4096   /* was 4 — a compositor damages hundreds of boxes per frame */
+#define INFINIGPU_INIT_COPIES 64   /* a compositor damages hundreds of boxes per frame; it grows */
 struct infinigpu_pending_copy {
    struct infinigpu_image *src;
    struct infinigpu_buffer *dst;
@@ -630,7 +653,7 @@ struct infinigpu_pending_copy {
 /* A deferred buffer->image copy (texture UPLOAD), executed at submit BEFORE the draw so a sampled
  * texture staged in a buffer is present in the image's (LINEAR-packed) memory when the forwarded
  * draw reads it. The mirror of infinigpu_pending_copy. */
-#define INFINIGPU_MAX_UPLOADS 1024   /* was 8 — compositor texture/glyph uploads per frame */
+#define INFINIGPU_INIT_UPLOADS 32   /* compositor texture/glyph uploads per frame; it grows */
 struct infinigpu_pending_upload {
    struct infinigpu_buffer *src;
    struct infinigpu_image *dst;
@@ -645,7 +668,7 @@ struct infinigpu_pending_upload {
  * hold the host DMA-writeback before the copy reads it. A CPU blit between two LINEAR images'
  * host-mapped rows. Without this the destination texture stays ZERO and the composite samples black
  * (item-6 gate 6). */
-#define INFINIGPU_MAX_IMAGE_COPIES 256
+#define INFINIGPU_INIT_IMAGE_COPIES 16
 struct infinigpu_pending_image_copy {
    struct infinigpu_image *src;
    struct infinigpu_image *dst;
@@ -725,7 +748,7 @@ struct infinigpu_extra_color_att {
    bool has_clear;
 };
 
-#define INFINIGPU_MAX_RENDER_PASSES 512
+#define INFINIGPU_INIT_RENDER_PASSES 16
 struct infinigpu_render_pass {
    struct infinigpu_image_view *color_att;
    /* ABI 0.32: colour attachments 1..N-1 of this segment, and how many there are. `0` ⇒ a
@@ -819,8 +842,10 @@ struct infinigpu_op {
    uint8_t kind;     /* enum infinigpu_op_kind */
 };
 
-#define INFINIGPU_MAX_OPS (INFINIGPU_MAX_UPLOADS + INFINIGPU_MAX_RENDER_PASSES + \
-                           INFINIGPU_MAX_COPIES + INFINIGPU_MAX_IMAGE_COPIES)
+/* First allocation for the record-order list: one entry per operation the four arrays above can hold
+ * without growing, so a frame that fits their initial sizes fits this too. It grows with them. */
+#define INFINIGPU_INIT_OPS (INFINIGPU_INIT_UPLOADS + INFINIGPU_INIT_RENDER_PASSES + \
+                           INFINIGPU_INIT_COPIES + INFINIGPU_INIT_IMAGE_COPIES)
 
 /* ---- VkCommandBuffer: direct-record model (no enqueue/replay) ---- */
 struct infinigpu_cmd_buffer {
@@ -897,7 +922,10 @@ struct infinigpu_cmd_buffer {
    uint32_t query_stream;
    uint64_t query_prims;
 
-   struct infinigpu_draw draws[INFINIGPU_MAX_DRAWS];
+   /* GROWN ON DEMAND (see infinigpu_recording_reserve). `draws_cap` is how many the current
+    * allocation holds; INFINIGPU_INIT_DRAWS is the FIRST size, not a ceiling. */
+   struct infinigpu_draw *draws;
+   uint32_t draws_cap;
    uint32_t push_const_len;                      /* highest push-constant byte written */
    uint8_t push_const[INFINIGPU_MAX_PUSH_CONST]; /* CmdPushConstants payload (offset-placed) */
 
@@ -920,26 +948,31 @@ struct infinigpu_cmd_buffer {
    struct infinigpu_desc_snapshot desc_snap;
 
    /* Texture uploads (buffer->image), run BEFORE the forwarded draw. */
-   struct infinigpu_pending_upload uploads[INFINIGPU_MAX_UPLOADS];
+   struct infinigpu_pending_upload *uploads;
    uint32_t upload_count;
+   uint32_t uploads_cap;
 
-   struct infinigpu_pending_copy copies[INFINIGPU_MAX_COPIES];
+   struct infinigpu_pending_copy *copies;
    uint32_t copy_count;
+   uint32_t copies_cap;
 
    /* Image->image copies (vkCmdCopyImage2). */
-   struct infinigpu_pending_image_copy image_copies[INFINIGPU_MAX_IMAGE_COPIES];
+   struct infinigpu_pending_image_copy *image_copies;
    uint32_t image_copy_count;
+   uint32_t image_copies_cap;
 
    /* The RECORD-ORDER index over the four arrays above + passes[] — what submit actually replays.
     * See `struct infinigpu_op`: the arrays hold WHAT each operation does, this holds WHEN. */
-   struct infinigpu_op ops[INFINIGPU_MAX_OPS];
+   struct infinigpu_op *ops;
    uint32_t op_count;
+   uint32_t ops_cap;
 
    /* The render passes recorded in THIS command buffer (one per CmdBeginRendering/EndRendering pair),
     * each forwarded to its own attachment at submit. `cur_pass_draw_start` marks where the in-progress
     * pass's draws begin in the shared draws[] list. Reset in BeginCommandBuffer. */
-   struct infinigpu_render_pass passes[INFINIGPU_MAX_RENDER_PASSES];
+   struct infinigpu_render_pass *passes;
    uint32_t pass_count;
+   uint32_t passes_cap;
    uint32_t cur_pass_draw_start;
 
    /* PASS RESIDENCY bookkeeping (ABI 0.18), both reset at every CmdBeginRendering:

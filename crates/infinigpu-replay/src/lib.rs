@@ -414,10 +414,15 @@ pub struct Geometry<'a> {
     pub blend_constants: [f32; 4],
 }
 
-/// Max sampled textures a single forwarded draw may bind into descriptor set 0 (Phase-2c multi-texture).
-/// A real material shader binds a handful (albedo/normal/metallic/roughness/ao/emissive); 8 covers the
-/// common case. The device decode enforces the same cap fail-closed.
-pub const MAX_TEXTURES: usize = 8;
+/// Max sampled textures a single forwarded draw may bind, across every descriptor set it carries.
+///
+/// 32 is the OpenGL 3.1 combined minimum — `GL_MAX_TEXTURE_IMAGE_UNITS >= 16` in the fragment stage
+/// and 16 more in the vertex stage — and it is what the guest ICD advertises as
+/// `maxDescriptorSetSampledImages` and enforces as `INFINIGPU_MAX_SET_TEXTURES`. The two constants
+/// are the same number by intent: this one is the trust boundary, the guest's is the producer, and a
+/// host that accepted fewer than the guest may legally send would drop a material shader's last
+/// textures at the decode instead of at the draw. The device decode enforces it fail-closed.
+pub const MAX_TEXTURES: usize = 32;
 
 /// Max bytes a single forwarded storage buffer (SSBO) may carry. Deliberately far larger than the UBO's
 /// 64 KiB cap — Vulkan guarantees `maxStorageBufferRange` ≥ 128 MiB, and real SSBO content (skinning

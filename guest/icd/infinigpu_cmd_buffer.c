@@ -70,19 +70,61 @@ infinigpu_cmd_reset_state(struct infinigpu_cmd_buffer *cmd)
    cmd->last_in_pass = true;
 }
 
+/* Make room for one more entry in a per-command-buffer recording array, growing it if needed.
+ *
+ * These arrays used to be fixed inline ceilings, and crossing one made `vkEndCommandBuffer` fail with
+ * VK_ERROR_OUT_OF_HOST_MEMORY — which zink answers by discarding the frame. A legal command buffer is
+ * never refused for being large: the array doubles instead, and only a genuine allocation failure
+ * (which IS an out-of-host-memory condition) sets the error.
+ *
+ * Capacity is KEPT across `vkResetCommandBuffer`, so a command buffer re-recorded every frame pays
+ * its allocations once and then never again — the steady state is one compare and an increment, the
+ * same cost the fixed ceilings had. `vk_realloc` on the POOL's allocator, so an app-supplied
+ * allocator still sees every byte this driver takes.
+ *
+ * Returns false with the command buffer's error already set, so the caller only has to bail out. */
+static bool
+infinigpu_recording_reserve(struct infinigpu_cmd_buffer *cmd, void **arr, uint32_t *cap,
+                            uint32_t count, uint32_t first, size_t elem)
+{
+   if (count < *cap)
+      return true;
+   /* Double, starting from the documented first size. `count` can only be *cap here, so one doubling
+    * is always enough. */
+   uint32_t want = *cap ? *cap * 2u : first;
+   /* Guard the multiply itself: at u32 the doubling would wrap long before malloc refused, and a
+    * wrapped capacity is a heap overflow, not an allocation failure. */
+   if (want <= count || (size_t)want > SIZE_MAX / elem) {
+      vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
+      return false;
+   }
+   void *grown = vk_realloc(&cmd->vk.pool->alloc, *arr, (size_t)want * elem, 8,
+                            VK_SYSTEM_ALLOCATION_SCOPE_OBJECT);
+   if (grown == NULL) {
+      vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
+      return false;
+   }
+   *arr = grown;
+   *cap = want;
+   return true;
+}
+
+/* Reserve one entry in `field` of `cmd`, naming its count/cap/first-size by convention. Expands to a
+ * plain bool so it reads as the cap test it replaces. */
+#define IGPU_RESERVE(cmd, field, count, first)                                                     \
+   infinigpu_recording_reserve((cmd), (void **)&(cmd)->field, &(cmd)->field##_cap, (cmd)->count,   \
+                               (first), sizeof *(cmd)->field)
+
 /* Append one deferred operation to the RECORD-ORDER list submit replays (see `struct infinigpu_op`).
  * Called immediately after — and only after — the operation itself was appended to its own array, so
- * `index` always names a live entry. INFINIGPU_MAX_OPS is the sum of the four array caps, so the
- * overflow branch is unreachable by construction; it is kept because it costs one compare and keeps
- * this fail-closed the same way every other cap in this file is (flag the recording, let
- * vkEndCommandBuffer return the error) rather than silently dropping an operation. */
+ * `index` always names a live entry. The list grows with the arrays it indexes, so the only way this
+ * fails is a real allocation failure — flagged on the recording so vkEndCommandBuffer returns it,
+ * rather than silently dropping an operation. */
 static void
 infinigpu_record_op(struct infinigpu_cmd_buffer *cmd, enum infinigpu_op_kind kind, uint32_t index)
 {
-   if (cmd->op_count >= INFINIGPU_MAX_OPS) {
-      vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
+   if (!IGPU_RESERVE(cmd, ops, op_count, INFINIGPU_INIT_OPS))
       return;
-   }
    struct infinigpu_op *op = &cmd->ops[cmd->op_count++];
    op->index = index;
    op->kind = (uint8_t)kind;
@@ -132,8 +174,17 @@ infinigpu_cmd_buffer_destroy(struct vk_command_buffer *vk_cmd)
 {
    struct infinigpu_cmd_buffer *cmd =
       container_of(vk_cmd, struct infinigpu_cmd_buffer, vk);
+   /* The grown recording arrays (see infinigpu_recording_reserve) are the command buffer's own
+    * allocations — they survive resets, so this is the only place they are released. */
+   const VkAllocationCallbacks *alloc = &cmd->vk.pool->alloc;
+   vk_free(alloc, cmd->draws);
+   vk_free(alloc, cmd->uploads);
+   vk_free(alloc, cmd->copies);
+   vk_free(alloc, cmd->image_copies);
+   vk_free(alloc, cmd->ops);
+   vk_free(alloc, cmd->passes);
    vk_command_buffer_finish(&cmd->vk);
-   vk_free(&cmd->vk.pool->alloc, cmd);
+   vk_free(alloc, cmd);
 }
 
 static VkResult
@@ -155,6 +206,21 @@ infinigpu_create_cmd_buffer(struct vk_command_pool *pool,
       return result;
    }
    cmd->device = device;
+   /* The recording arrays start EMPTY and are grown on first use — `vk_alloc` does not zero, and
+    * `infinigpu_cmd_reset_state` deliberately leaves capacity alone (it runs on every reset, where
+    * throwing the allocations away is exactly the wrong thing). */
+   cmd->draws = NULL;
+   cmd->draws_cap = 0;
+   cmd->uploads = NULL;
+   cmd->uploads_cap = 0;
+   cmd->copies = NULL;
+   cmd->copies_cap = 0;
+   cmd->image_copies = NULL;
+   cmd->image_copies_cap = 0;
+   cmd->ops = NULL;
+   cmd->ops_cap = 0;
+   cmd->passes = NULL;
+   cmd->passes_cap = 0;
    infinigpu_cmd_reset_state(cmd);
 
    *cmd_buffer_out = &cmd->vk;
@@ -569,10 +635,8 @@ infinigpu_close_segment(struct infinigpu_cmd_buffer *cmd)
    if (!cmd->seg_open)
       return;
    cmd->seg_open = false;
-   if (cmd->pass_count >= INFINIGPU_MAX_RENDER_PASSES) {
-      vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
+   if (!IGPU_RESERVE(cmd, passes, pass_count, INFINIGPU_INIT_RENDER_PASSES))
       return;
-   }
    struct infinigpu_render_pass *p = &cmd->passes[cmd->pass_count++];
    *p = cmd->seg_state;
    p->draw_count = cmd->draw_count - p->draw_start;
@@ -620,10 +684,8 @@ infinigpu_CmdEndRendering(VkCommandBuffer commandBuffer)
        * nothing, leaving the historical path byte-identical. */
       if (cmd->pass_count > cmd->pass_seg_first)
          infinigpu_break_pass_residency(cmd);
-      if (cmd->pass_count >= INFINIGPU_MAX_RENDER_PASSES) {
-         vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
+      if (!IGPU_RESERVE(cmd, passes, pass_count, INFINIGPU_INIT_RENDER_PASSES))
          return;
-      }
       struct infinigpu_render_pass *p = &cmd->passes[cmd->pass_count++];
       infinigpu_capture_state(cmd, p);
       /* ABI 0.20: run_clear fills the entry's `render_area`, so a scissored clear that reached the end
@@ -655,18 +717,16 @@ infinigpu_CmdEndRendering(VkCommandBuffer commandBuffer)
    cmd->has_clear = false;
 }
 
-/* Append a recorded draw to the multi-draw list (shared by CmdDraw + CmdDrawIndexed). Silently caps
- * at INFINIGPU_MAX_DRAWS — a command buffer with more draws than that overflows the static list; we
- * flag it so the submit fails closed rather than dropping geometry. */
+/* Append a recorded draw to the multi-draw list (shared by CmdDraw + CmdDrawIndexed). The list grows
+ * as needed, so a draw is only ever refused when the allocation itself fails — flagged so the submit
+ * fails closed rather than dropping geometry. */
 static void
 infinigpu_record_draw(struct infinigpu_cmd_buffer *cmd, uint32_t count,
                       uint32_t instance_count, uint32_t first, uint32_t first_instance,
                       int32_t vertex_offset, bool indexed)
 {
-   if (cmd->draw_count >= INFINIGPU_MAX_DRAWS) {
-      vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
+   if (!IGPU_RESERVE(cmd, draws, draw_count, INFINIGPU_INIT_DRAWS))
       return;
-   }
    /* Segment on state change (item-6 gate 6): a draw is forwarded with the state it was RECORDED
     * under, not with whatever happened to be bound when the pass ended. If the live state no longer
     * matches the open segment's, close that segment first — its draws all shared the captured state.
@@ -1210,10 +1270,8 @@ infinigpu_CmdCopyImage2(VkCommandBuffer commandBuffer, const VkCopyImageInfo2 *p
     * copies (e.g. a rendered surface into a sampled texture); without this the destination stays zero
     * and the composite samples black. */
    for (uint32_t i = 0; i < pInfo->regionCount; i++) {
-      if (cmd->image_copy_count >= INFINIGPU_MAX_IMAGE_COPIES) {
-         vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
+      if (!IGPU_RESERVE(cmd, image_copies, image_copy_count, INFINIGPU_INIT_IMAGE_COPIES))
          return;
-      }
       const VkImageCopy2 *r = &pInfo->pRegions[i];
       /* Level 0 only on the WRITE side — see the note in CmdBeginRendering. run_image_copy walks
        * `row_pitch`-strided level-0 rows of both images, so a dstSubresource naming mip N > 0 (or a
@@ -1273,10 +1331,8 @@ infinigpu_CmdResolveImage2(VkCommandBuffer commandBuffer, const VkResolveImageIn
    struct infinigpu_image *dst = infinigpu_image_from_handle(pInfo->dstImage);
 
    for (uint32_t i = 0; i < pInfo->regionCount; i++) {
-      if (cmd->image_copy_count >= INFINIGPU_MAX_IMAGE_COPIES) {
-         vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
+      if (!IGPU_RESERVE(cmd, image_copies, image_copy_count, INFINIGPU_INIT_IMAGE_COPIES))
          return;
-      }
       const VkImageResolve2 *r = &pInfo->pRegions[i];
       /* Level 0 / layer 0 only on the WRITE side, identically to CmdCopyImage2 and for the identical
        * reason: run_image_copy walks level-0 rows at `row_pitch`, so honouring a higher destination
@@ -1335,10 +1391,8 @@ infinigpu_CmdBlitImage2(VkCommandBuffer commandBuffer, const VkBlitImageInfo2 *p
    struct infinigpu_image *dst = infinigpu_image_from_handle(pInfo->dstImage);
 
    for (uint32_t i = 0; i < pInfo->regionCount; i++) {
-      if (cmd->image_copy_count >= INFINIGPU_MAX_IMAGE_COPIES) {
-         vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
+      if (!IGPU_RESERVE(cmd, image_copies, image_copy_count, INFINIGPU_INIT_IMAGE_COPIES))
          return;
-      }
       const VkImageBlit2 *r = &pInfo->pRegions[i];
 
       if (r->dstSubresource.mipLevel != 0 || r->dstSubresource.baseArrayLayer != 0) {
@@ -1366,6 +1420,44 @@ infinigpu_CmdBlitImage2(VkCommandBuffer commandBuffer, const VkBlitImageInfo2 *p
    }
 }
 
+/* Can the buffer<->image region `(offset, row_length, img_off, img_ext)` be folded into the region
+ * `prev` describes, giving EXACTLY the same bytes in exactly the same places?
+ *
+ * The second half of the old "coalesce adjacent copy boxes" TODO. A compositor emits damage as a run
+ * of boxes that are frequently vertically adjacent with the same x and width — mutter tracks damage
+ * in row bands, and zink logs "> 100 copy boxes" on a busy frame. Two such regions describe precisely
+ * the bytes one taller region does, so folding them removes a submit-time row loop and a wire record
+ * per box at zero semantic cost.
+ *
+ * Only an EXACT union merges, and that restriction is the whole point: a general rect merge would
+ * read or write pixels the app never named — into a buffer the APP owns, on the image→buffer side —
+ * which is corruption dressed as an optimization. So all of these must hold: same row length, same
+ * column span, same slice, the new box starting exactly where the previous one ended, and the two
+ * buffer ranges being contiguous at the image's own row stride. */
+static bool
+infinigpu_region_extends(const struct infinigpu_image *img, uint64_t prev_offset,
+                         uint32_t prev_row_length, VkOffset3D prev_off, VkExtent3D prev_ext,
+                         uint64_t offset, uint32_t row_length, VkOffset3D off, VkExtent3D ext)
+{
+   if (img == NULL || img->vk.extent.width == 0 || prev_row_length != row_length)
+      return false;
+   if (prev_off.x != off.x || prev_off.z != off.z || prev_ext.width != ext.width ||
+       prev_ext.depth != ext.depth || prev_ext.depth != 1)
+      return false;
+   /* Vertically adjacent, in that order. `int64_t` so a huge extent cannot wrap the sum into a match. */
+   if ((int64_t)prev_off.y + (int64_t)prev_ext.height != (int64_t)off.y)
+      return false;
+   /* Bytes per pixel, derived from the image's own linear stride rather than a format table — and
+    * REFUSED when the two disagree, which is what a block-compressed image looks like here (its
+    * row_pitch counts block rows, so `pitch / width` is not a pixel size and the arithmetic below
+    * would be wrong by the block factor). */
+   const uint32_t bpp = img->row_pitch / img->vk.extent.width;
+   if (bpp == 0 || bpp * img->vk.extent.width != img->row_pitch)
+      return false;
+   const uint64_t row_bytes = (uint64_t)(row_length ? row_length : ext.width) * bpp;
+   return offset == prev_offset + (uint64_t)prev_ext.height * row_bytes;
+}
+
 VKAPI_ATTR void VKAPI_CALL
 infinigpu_CmdCopyImageToBuffer2(VkCommandBuffer commandBuffer,
                                 const VkCopyImageToBufferInfo2 *pInfo)
@@ -1376,11 +1468,24 @@ infinigpu_CmdCopyImageToBuffer2(VkCommandBuffer commandBuffer,
 
    /* Defer each region to submit, in record order — the host must render into the image first. */
    for (uint32_t i = 0; i < pInfo->regionCount; i++) {
-      if (cmd->copy_count >= INFINIGPU_MAX_COPIES) {
-         vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
-         return;
-      }
       const VkBufferImageCopy2 *r = &pInfo->pRegions[i];
+      /* Fold into the previous copy when the two are one taller box (infinigpu_region_extends). The
+       * previous copy must also be the LAST operation recorded: the op list is the record ORDER, and
+       * folding across an intervening draw would move this copy back before it. */
+      if (cmd->copy_count > 0 && cmd->op_count > 0 &&
+          cmd->ops[cmd->op_count - 1].kind == (uint8_t)INFINIGPU_OP_COPY &&
+          cmd->ops[cmd->op_count - 1].index == cmd->copy_count - 1) {
+         struct infinigpu_pending_copy *prev = &cmd->copies[cmd->copy_count - 1];
+         if (prev->src == src && prev->dst == dst &&
+             infinigpu_region_extends(src, prev->buffer_offset, prev->buffer_row_length,
+                                      prev->image_offset, prev->image_extent, r->bufferOffset,
+                                      r->bufferRowLength, r->imageOffset, r->imageExtent)) {
+            prev->image_extent.height += r->imageExtent.height;
+            continue;
+         }
+      }
+      if (!IGPU_RESERVE(cmd, copies, copy_count, INFINIGPU_INIT_COPIES))
+         return;
       struct infinigpu_pending_copy *pc = &cmd->copies[cmd->copy_count++];
       pc->src = src;
       pc->dst = dst;
@@ -1405,10 +1510,6 @@ infinigpu_CmdCopyBufferToImage2(VkCommandBuffer commandBuffer,
     * longer jumps ahead of draws recorded BEFORE it — a texture re-uploaded mid-frame must not be
     * seen by the earlier passes that sampled the old contents.) */
    for (uint32_t i = 0; i < pInfo->regionCount; i++) {
-      if (cmd->upload_count >= INFINIGPU_MAX_UPLOADS) {
-         vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
-         return;
-      }
       const VkBufferImageCopy2 *r = &pInfo->pRegions[i];
       /* Level 0 only — see the note in CmdBeginRendering. The upload lands at
        * `dst->mem->map + dst->mem_offset + y * dst->row_pitch`, i.e. LEVEL 0's plane at LEVEL 0's
@@ -1420,6 +1521,22 @@ infinigpu_CmdCopyBufferToImage2(VkCommandBuffer commandBuffer,
                     r->imageSubresource.mipLevel, r->imageSubresource.baseArrayLayer);
          continue;
       }
+      /* Same fold as the image→buffer path above, mirrored: a glyph/texture upload split into row
+       * bands is one upload. Same "must be the last op" rule, for the same reason. */
+      if (cmd->upload_count > 0 && cmd->op_count > 0 &&
+          cmd->ops[cmd->op_count - 1].kind == (uint8_t)INFINIGPU_OP_UPLOAD &&
+          cmd->ops[cmd->op_count - 1].index == cmd->upload_count - 1) {
+         struct infinigpu_pending_upload *prev = &cmd->uploads[cmd->upload_count - 1];
+         if (prev->src == src && prev->dst == dst &&
+             infinigpu_region_extends(dst, prev->buffer_offset, prev->buffer_row_length,
+                                      prev->image_offset, prev->image_extent, r->bufferOffset,
+                                      r->bufferRowLength, r->imageOffset, r->imageExtent)) {
+            prev->image_extent.height += r->imageExtent.height;
+            continue;
+         }
+      }
+      if (!IGPU_RESERVE(cmd, uploads, upload_count, INFINIGPU_INIT_UPLOADS))
+         return;
       struct infinigpu_pending_upload *pu = &cmd->uploads[cmd->upload_count++];
       pu->src = src;
       pu->dst = dst;
@@ -1534,10 +1651,8 @@ static void
 infinigpu_flush_pending_clear(struct infinigpu_cmd_buffer *cmd, const VkRect2D *area)
 {
    infinigpu_break_pass_residency(cmd);
-   if (cmd->pass_count >= INFINIGPU_MAX_RENDER_PASSES) {
-      vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
+   if (!IGPU_RESERVE(cmd, passes, pass_count, INFINIGPU_INIT_RENDER_PASSES))
       return;
-   }
    struct infinigpu_render_pass *p = &cmd->passes[cmd->pass_count++];
    infinigpu_capture_state(cmd, p);
    p->render_area = *area;          /* the CLEAR's rect, which is what run_clear fills */

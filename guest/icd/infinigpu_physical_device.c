@@ -421,29 +421,54 @@ infinigpu_get_properties(const struct infinigpu_physical_device *pdev,
        * trap). Values are generous, spec-compliant ceilings: the A5000 backs them and
        * SPIR-V is forwarded verbatim. Where the WIRE is structurally narrower we report
        * the honest cap (maxVertexInputAttributes == INFINIGPU_MAX_ATTRS; single-sample
-       * framebuffers because the replay hardcodes VK_SAMPLE_COUNT_1_BIT). Deeper wire
-       * limits (one descriptor set, one UBO/SSBO, <=8 textures) are an M2 correctness
-       * matter, not a device-selection or sizing limit. The colour-target limit is no
-       * longer among them: maxColorAttachments = 8 is IMPLEMENTED as of ABI 0.32, which
-       * carries a ColorAttachmentWire record per attachment beyond attachment 0. */
+       * framebuffers because the replay hardcodes VK_SAMPLE_COUNT_1_BIT), and that is now
+       * true of the DESCRIPTOR limits too — see the block below. The two limits that used
+       * to be listed here as "an M2 correctness matter" are closed: maxColorAttachments = 8
+       * is implemented (ABI 0.32 carries a record per attachment beyond attachment 0), and
+       * the texture/UBO counts are the wire's own, raised to clear OpenGL 3.1. */
       .maxTexelBufferElements               = 1u << 16,
       .maxUniformBufferRange                = 1u << 16,   /* zink asserts >= 16384 */
       .maxStorageBufferRange                = 1u << 30,   /* zink asserts >= 1<<27 */
-      .maxPerStageDescriptorSamplers        = 1024,
-      .maxPerStageDescriptorUniformBuffers  = 1024,
-      .maxPerStageDescriptorStorageBuffers  = 1024,
-      .maxPerStageDescriptorSampledImages   = 1024,
-      .maxPerStageDescriptorStorageImages   = 1024,
-      .maxPerStageDescriptorInputAttachments = 1024,
-      .maxPerStageResources                 = 1024,
-      .maxDescriptorSetSamplers             = 1024,
-      .maxDescriptorSetUniformBuffers       = 1024,
+      /* DESCRIPTOR LIMITS = WHAT THE WIRE HONOURS. These read 1024 across the board, which was a
+       * number chosen to stop zink clamping to zero — and it was a promise nothing kept: the submit
+       * gather forwards at most INFINIGPU_MAX_SET_TEXTURES sampled images and INFINIGPU_MAX_SET_UBOS
+       * uniform buffers across every bound set, and truncates the rest with no diagnostic. A shader
+       * told it could bind 1024 textures sampled white from the 9th on.
+       *
+       * The numbers below are the wire's real capacity, and the wire's capacity was RAISED to clear
+       * OpenGL 3.1 rather than the advertisement lowered to match it (GL 3.1 is this stack's target,
+       * so under-advertising forfeits it):
+       *   - sampled images / samplers: GL 3.1 wants GL_MAX_TEXTURE_IMAGE_UNITS >= 16 per stage, so
+       *     16 per stage and INFINIGPU_MAX_SET_TEXTURES (32) combined — vertex + fragment.
+       *   - uniform buffers: GL 3.1 wants GL_MAX_*_UNIFORM_BLOCKS >= 12 per stage and st/mesa spends
+       *     one binding on the default uniform block, so 16 per stage clears it with headroom.
+       *   - storage buffers: the wire carries exactly ONE per draw. SSBOs are a GL 4.3 feature and
+       *     appear nowhere on the GL 3.1 requirement list, so 1 is an ANNOUNCED limit, not a
+       *     forfeited target — the one end state this audit accepts short of implementing.
+       *   - storage images and input attachments: the wire carries NONE. Advertising them was the
+       *     same defect one step further along, since an app that bound one would have had it
+       *     dropped silently rather than being told the driver has no such thing. */
+      .maxPerStageDescriptorSamplers        = INFINIGPU_MAX_SET_TEXTURES / 2,
+      .maxPerStageDescriptorUniformBuffers  = INFINIGPU_MAX_SET_UBOS / 2,
+      .maxPerStageDescriptorStorageBuffers  = 1,
+      .maxPerStageDescriptorSampledImages   = INFINIGPU_MAX_SET_TEXTURES / 2,
+      .maxPerStageDescriptorStorageImages   = 0,
+      .maxPerStageDescriptorInputAttachments = 0,
+      /* The sum a single stage can actually reach: its samplers + sampled images + uniform buffers +
+       * the one storage buffer + the colour attachments it may write. Spelled as the sum so it cannot
+       * drift away from the lines above. */
+      .maxPerStageResources                 = INFINIGPU_MAX_SET_TEXTURES / 2 +
+                                              INFINIGPU_MAX_SET_TEXTURES / 2 +
+                                              INFINIGPU_MAX_SET_UBOS / 2 + 1 +
+                                              INFINIGPU_MAX_COLOR_ATT,
+      .maxDescriptorSetSamplers             = INFINIGPU_MAX_SET_TEXTURES,
+      .maxDescriptorSetUniformBuffers       = INFINIGPU_MAX_SET_UBOS,
       .maxDescriptorSetUniformBuffersDynamic = 8,
-      .maxDescriptorSetStorageBuffers       = 1024,
-      .maxDescriptorSetStorageBuffersDynamic = 8,
-      .maxDescriptorSetSampledImages        = 1024,
-      .maxDescriptorSetStorageImages        = 1024,
-      .maxDescriptorSetInputAttachments     = 1024,
+      .maxDescriptorSetStorageBuffers       = 1,
+      .maxDescriptorSetStorageBuffersDynamic = 1,
+      .maxDescriptorSetSampledImages        = INFINIGPU_MAX_SET_TEXTURES,
+      .maxDescriptorSetStorageImages        = 0,
+      .maxDescriptorSetInputAttachments     = 0,
       .maxVertexInputAttributes             = INFINIGPU_MAX_ATTRS,   /* 16 — wire cap */
       .maxVertexInputBindings               = INFINIGPU_MAX_ATTRS,
       .maxVertexInputAttributeOffset        = 2047,

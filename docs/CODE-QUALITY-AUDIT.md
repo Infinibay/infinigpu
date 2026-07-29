@@ -31,12 +31,12 @@ code, stale docs, naming.
 independent passes that converged). They are kept separate and closed together, because each states a
 consequence the others do not.
 
-**Progress: 67/105 closed.** No 🔴 remains open: A063 (multiple render targets) was the last one, and it was BUILT — the alternative the owner ruled out was to retract `maxColorAttachments`.
+**Progress: 70/105 closed.** No 🔴 remains open: A063 (multiple render targets) was the last one, and it was BUILT — the alternative the owner ruled out was to retract `maxColorAttachments`.
 
 
 | Component | Total | Closed | Open | 🔴 open |
 |---|---:|---:|---:|---:|
-| Guest ICD (the Vulkan driver inside the VM) | 28 | 18 | 10 | 0 |
+| Guest ICD (the Vulkan driver inside the VM) | 28 | 21 | 7 | 0 |
 | Guest KMD (the DRM kernel module) | 13 | 8 | 5 | 0 |
 | Wire ABI and ring | 6 | 5 | 1 | 0 |
 | Host device server (vfio-user PCI model) | 17 | 15 | 2 | 0 |
@@ -333,13 +333,26 @@ VK_EXT_custom_border_color, VK_EXT_line_rasterization and VK_EXT_depth_clip_enab
 
 **Final code would be.** Follow the fillModeNonSolid precedent that is already in this file: add the four border-colour floats to the sampler wire (they fit where the 3-value border preset sits today) and a 2-bit line mode to raster_flags, capture them in infinigpu_CreateSampler / infinigpu_graphics_pipeline_init, and only then leave these features true. depthClipEnable is already half-done — infinigpu_pipeline.c:283 parses VkPipelineRasterizationDepthClipStateCreateInfoEXT into INFINIGPU_RASTER_DEPTH_CLAMP — so that one should have its stale 'wire follow-up' comment corrected rather than the code changed.
 
-### [ ] A083 — `guest/icd/infinigpu_physical_device.c:423` — 🟡 provisional · effort large
+### [x] A083 — `guest/icd/infinigpu_physical_device.c:423` — 🟡 provisional · effort large
 
 The limits block advertises `maxPerStageDescriptorSampledImages = 1024` and `maxDescriptorSetStorageBuffers = 1024` while the wire carries at most 8 textures (INFINIGPU_MAX_SET_TEXTURES) and exactly 1 SSBO; the excess is dropped without a diagnostic at infinigpu_cmd_buffer.c:303-307 (loop bounded by `n < INFINIGPU_MAX_SET_TEXTURES`) and at infinigpu_private.h:492 ("the first bound set holding one wins").
 
 **Why it is not final.** The comment itself defers it: "Deeper wire limits (one descriptor set, one UBO/SSBO, <=8 textures, one color target) are an M2 correctness matter, not a device-selection or sizing limit." It is also partly stale — `maxBoundDescriptorSets` is 8 now, not one.
 
 **Final code would be.** Report the limits the wire can actually honour (sampled images = INFINIGPU_MAX_SET_TEXTURES, storage buffers = 1) so the client is never told it may bind more, mirroring what was already done for `maxViewports = 1` (line 394) and `maxVertexInputAttributes = INFINIGPU_MAX_ATTRS`. If the tail must still be dropped, count it (IGPU_PERF) and trace it, so "the 9th texture sampled white" is diagnosable from a log instead of by bisection.
+
+**Closed — the descriptor limits are now the wire's own, and the wire was RAISED to clear OpenGL 3.1
+rather than the advertisement lowered to match it.** `INFINIGPU_MAX_SET_TEXTURES` 8 → 32 and
+`INFINIGPU_MAX_SET_UBOS` 8 → 32 (with `infinigpu_replay::MAX_TEXTURES` following, since the host
+decode is the trust boundary for the same number), so the gather no longer truncates: GL 3.1 wants
+`GL_MAX_TEXTURE_IMAGE_UNITS >= 16` and `GL_MAX_*_UNIFORM_BLOCKS >= 12` per stage, and the limits block
+now reports exactly that — 16 per stage, 32 per set, spelled as expressions over the two constants so
+they cannot drift apart. The two types the wire carries NONE of (storage images, input attachments)
+report 0 instead of 1024, and `maxPerStageResources` is the honest sum. Storage buffers report 1, the
+one the wire carries: SSBOs are a GL 4.3 feature and appear nowhere on the GL 3.1 list, so that one is
+an ANNOUNCED limit — the end state this audit accepts short of implementing — rather than a forfeited
+requirement. The raise was affordable because A085 landed first: the arrays that grew with these
+constants are no longer inline in every command buffer.
 
 ### [x] A084 — `guest/icd/infinigpu_pipeline.c:191` — 🔴 risk · effort medium
 
@@ -351,7 +364,7 @@ infinigpu_graphics_pipeline_init walks pVertexInputState's bindings and attribut
 
 **Closed — VkPipelineVertexInputDivisorStateCreateInfoEXT is parsed into a per-binding divisor (default 1) and honoured in BOTH places it matters: the stream-capacity check counts instances rather than elements, so a valid divisor-4 draw is no longer refused as a 4x overrun, and the instance repack reads source element floor(instance/divisor) — divisor 0 pins every instance to element 0. No wire change: the packed instance stream is one element per instance by construction, so the divisor resolves entirely on the read side**
 
-### [ ] A085 — `guest/icd/infinigpu_private.h:157` — 🟡 provisional · effort medium
+### [x] A085 — `guest/icd/infinigpu_private.h:157` — 🟡 provisional · effort medium
 
 The per-command-buffer recording arrays are fixed ceilings (INFINIGPU_MAX_DRAWS 4096, MAX_COPIES 4096, MAX_UPLOADS 1024, MAX_IMAGE_COPIES 256, MAX_RENDER_PASSES 512) allocated inline in struct infinigpu_cmd_buffer; overflowing any of them makes vkEndCommandBuffer return VK_ERROR_OUT_OF_HOST_MEMORY and zink discard the whole frame.
 
@@ -359,13 +372,34 @@ The per-command-buffer recording arrays are fixed ceilings (INFINIGPU_MAX_DRAWS 
 
 **Final code would be.** Replace each fixed array with a growable vector (vk_alloc + doubling, or a per-command-buffer arena the reset path rewinds), so recording capacity is bounded by host memory rather than by a constant, and coalesce adjacent damage boxes in CmdCopyImageToBuffer2/CmdCopyBufferToImage2 before they consume a slot. Keeping a fixed cap is defensible only if it is chosen from an advertised limit the app can query — which none of these are.
 
-### [ ] A086 — `guest/icd/infinigpu_private.h:157` — 🔵 polish · effort medium
+**Closed — the recording arrays grow instead of failing.** `draws`, `uploads`, `copies`,
+`image_copies`, `ops` and `passes` are heap blocks grown by doubling
+(`infinigpu_recording_reserve`), freed with the command buffer and KEPT across resets, so a
+per-frame command buffer stops reallocating after its first few frames and the steady state costs the
+same compare-and-increment the fixed ceilings did. A legal command buffer is no longer refused for
+being large: only a real allocation failure sets the error. `struct infinigpu_cmd_buffer` went from
+1 508 696 bytes to 9 624 — measured, not estimated — which is also what made A083's 4x raise of the
+descriptor counts affordable. The constants survive as documented FIRST sizes and were renamed
+`INFINIGPU_INIT_*` so the names stop claiming to be ceilings.
+
+The TODO's second half is done too: `infinigpu_region_extends` folds a buffer↔image region into its
+predecessor when the two describe exactly one taller box — the shape a compositor's row-band damage
+actually takes — which removes a wire record and a submit-time row loop per box. Only an EXACT union
+merges, and only when the previous copy is still the last recorded operation, because a general rect
+merge would touch pixels the app never named and folding across an intervening draw would reorder it.
+(The third clause, capping present rate in the device server, is a host-side matter and is not part of
+this finding.)
+
+### [x] A086 — `guest/icd/infinigpu_private.h:157` — 🔵 polish · effort medium
 
 Every VkCommandBuffer carries fixed-size arrays inline: draws[4096], passes[512] (each ~1.3 KB with its own push_const[256] and desc_snapshot), copies[4096], uploads[1024], image_copies[256] and ops[5888] — well over a megabyte of guest RAM per command buffer, vk_alloc'd eagerly in `infinigpu_create_cmd_buffer`.
 
 **Why it is not final.** Labelled `TODO(perf): make these grow dynamically + coalesce adjacent copy boxes, and cap present to ~60fps in the device server so the forwarded copy volume is bounded regardless of compositor repaint rate." The caps were raised from (512, 4, 8) to (4096, 4096, 1024) purely to stop overflows, without changing the storage strategy.
 
 **Final code would be.** Back draws/copies/uploads/image_copies/passes with growable arrays (util_dynarray or a simple realloc-doubling helper) sized from the recording, so a triangle test allocates hundreds of bytes and a 4K compositor frame grows to what it needs. That also removes the fixed ceiling, so a frame beyond 4096 draws stops failing closed. Coalescing adjacent damage boxes into one copy is the second half of the same TODO and directly reduces forwarded payload bytes per frame.
+
+**Closed by A085** — same defect from the memory-footprint angle; the arrays are heap-grown now and
+`struct infinigpu_cmd_buffer` is 9 624 bytes instead of 1 508 696.
 
 ### [x] A087 — `guest/icd/infinigpu_sync.c:233` — 🔴 risk · effort small
 
