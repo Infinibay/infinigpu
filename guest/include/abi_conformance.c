@@ -70,7 +70,16 @@ _Static_assert(offsetof(struct ForwardedBatchTail, data_offset) == 4, "Forwarded
  * blend_constants[4], and to 128 B in 0.23 with the per-instance vertex stream instance_stride +
  * instance_data_len). The encoder in infinigpu_forwarded.c depends on these exact sizes so the
  * trailing sections land where the host decoder reads them. */
-_Static_assert(sizeof(struct ForwardedCmdListTail) == 140, "ForwardedCmdListTail size");
+_Static_assert(sizeof(struct ForwardedCmdListTail) == 144, "ForwardedCmdListTail size");
+/* ABI 0.32 MULTIPLE RENDER TARGETS: the tail grew `extra_color_count` and a ColorAttachmentWire
+ * array now follows the texdescs. The record is all-u32 plus a 4-aligned float quad, so it is
+ * padding-free and keeps the fixed-array region 4-aligned. */
+_Static_assert(sizeof(struct ColorAttachmentWire) == 48, "ColorAttachmentWire size");
+_Static_assert(_Alignof(struct ColorAttachmentWire) == 4, "ColorAttachmentWire align");
+_Static_assert(offsetof(struct ColorAttachmentWire, res_id) == 0, "ColorAttachmentWire.res_id");
+_Static_assert(offsetof(struct ColorAttachmentWire, row_pitch) == 16, "ColorAttachmentWire.row_pitch");
+_Static_assert(offsetof(struct ColorAttachmentWire, blend_flags) == 24, "ColorAttachmentWire.blend_flags");
+_Static_assert(offsetof(struct ColorAttachmentWire, clear) == 32, "ColorAttachmentWire.clear");
 _Static_assert(offsetof(struct ForwardedCmdListTail, input_flags) == 136, "ForwardedCmdListTail.input_flags offset");
 /* ABI 0.25 appended raster_samples — the MSAA count behind desktop GL 3.1 (Mesa gates ver_3_0 on
  * MaxSamples >= 4, src/mesa/main/version.c:272). Appended after the last 0.23 field, so every offset

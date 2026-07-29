@@ -314,7 +314,32 @@ pub const ABI_MAJOR: u16 = 0;
 /// sets share one. zink binds a per-draw push set AND a material set, so a uniform at binding 0 in
 /// set 2 was written into set 0 and the shader read another draw's matrices — plausible geometry in
 /// the wrong place. The block's record layout changed, so gate on `negotiated_minor >= 31`.
-pub const ABI_MINOR: u16 = 31;
+/// v32 makes MULTIPLE RENDER TARGETS real. [`crate::wire::ForwardedCmdListTail`] grows
+/// `extra_color_count` (140 → 144 B) and a [`crate::wire::ColorAttachmentWire`] array follows the
+/// texdesc array — one 48-byte record per colour attachment beyond attachment 0, each naming a
+/// `REGISTER_BLOB` `res_id`, its own format/extent/pitch, its own load-op + clear colour, and its
+/// own blend equation and write mask. `extra_color_count == 0` is a single-target pass, so a
+/// zero-filled tail is byte-for-byte every payload before this one; gate on
+/// `negotiated_minor >= 32` before sending a non-zero count.
+///
+/// **Attachment 0 stays where it was.** It is the writeback target and it already has a channel —
+/// the enclosing `VulkanWorkload`'s `scanout_addr`/`width`/`height`/`color_format`, which the KMD
+/// patches from the submit ioctl's single `bo_handle`. There is only one `bo_handle`, so the extras
+/// ride as res_ids and the host reaches their pixels the same way it reaches a `PIXELS_BY_RESID`
+/// texture's. That is what keeps MRT out of the DRM uAPI entirely.
+///
+/// **Why it had to be built rather than retracted.** The ICD advertises `maxColorAttachments = 8`
+/// and `maxFragmentOutputAttachments = 8` — the GL 3.1 minimum for `GL_MAX_DRAW_BUFFERS` — while
+/// `vkCmdBeginRendering` read `pColorAttachments[0]` and dropped the rest. Every MRT pass (a
+/// deferred G-buffer, `glDrawBuffers` with two targets, GSK's offscreen pairs) rendered target 0
+/// and left the others holding whatever they held, with the app told the write succeeded. Lowering
+/// the advertised limit was ruled out: GL 3.1 is this stack's target and 8 is on its list.
+///
+/// The per-attachment blend equation and write mask are part of the same debt. `independentBlend`
+/// is advertised (it is the cap that lifts zink off GL 1.5) and `glColorMaski` is core in GL 3.0,
+/// so carrying one shared equation for N targets would have been the same advertise-without-honour
+/// shape one level down.
+pub const ABI_MINOR: u16 = 32;
 
 /// Packed `ABI_VERSION` register value (`major << 16 | minor`).
 pub const fn abi_version() -> u32 {
@@ -341,6 +366,11 @@ pub const fn abi_version() -> u32 {
 /// prebuilt `.so` inside `source.tar.gz` and an installed VM keeps whatever it installed, so guest
 /// and host drift by construction (`deploy/build-into.sh`).
 pub const ABI_MIN_COMPAT_MINOR: u16 = ABI_MINOR;
+
+/// The window cannot be empty — an inverted pair would refuse every peer including this build's own
+/// other half. It is a relation between two constants, so it is checked at BUILD time: a bad edit
+/// fails to compile rather than failing a test somebody has to run.
+const _: () = assert!(ABI_MIN_COMPAT_MINOR <= ABI_MINOR);
 
 /// Whether a peer advertising `peer_version` (a packed [`abi_version`], i.e. what the `ABI_VERSION`
 /// BAR0 register reads) can exchange payloads with this build.

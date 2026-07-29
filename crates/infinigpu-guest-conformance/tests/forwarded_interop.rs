@@ -36,6 +36,7 @@ fn c_encoder_sets_render_target_color_format() {
         16, 16, [0.0; 4], 0, fmt, &vspirv, &fspirv, c"m", c"m", 0, &[], &[], /*instance*/ 0, &[], &[], false, 0, 0, &[],
         &draws, &[], &[], &[], 0, &[], 0, 0, 0, /*color_write_mask*/ 0, /*clear_rect*/ None,
         /*blend_constants*/ None,
+        /*extras*/ &[],
     );
     assert_eq!(cfmt(&p2), fmt, "cmdlist encoder must carry the render-target format");
     // A zero (default) tag stays zero — backward compatible with the pre-0.16 scanout path.
@@ -186,6 +187,7 @@ fn c_cmdlist_encoder_decodes_through_the_host_decoder() {
         // above — these four floats would decode as garbage. Deliberately asymmetric and non-trivial so
         // a swapped channel or a half-word slip is legible.
         Some([0.25, 0.5, 0.75, 1.0]),
+        /*extras*/ &[],
     );
 
     let o = decode_forwarded_cmdlist(&payload, CAP).expect("C-encoded cmdlist must decode");
@@ -270,6 +272,7 @@ fn c_cmdlist_encoder_no_clear_rect_is_absent() {
         64, 64, [0.0; 4], 0, 0, &vspirv, &fspirv, c"m", c"m", 4, &attrs, &vertex_data, /*instance*/ 0, &[], &[], false, 0, 0,
         &[], &draws, &[], &[], &[], 0, /*ssbo*/ &[], 0, /*tex_binding*/ 0, 0,
         /*color_write_mask*/ 0, /*clear_rect*/ None, /*blend_constants*/ None,
+        /*extras*/ &[],
     );
     let g = decode_forwarded_cmdlist(&payload, CAP).expect("decodes").geometry.expect("geometry");
     assert_eq!(g.clear_rect, None, "no rect clear ⇒ the load-op is the whole story (pre-0.20)");
@@ -329,6 +332,7 @@ fn c_cmdlist_encoder_carries_the_abi_021_fields() {
         // renders identically to "absent" today, but the two must be distinguishable on the wire,
         // because (0,0,0,0) is a legal glBlendColor and not a sentinel.
         Some([0.0; 4]),
+        /*extras*/ &[],
     );
     let g = decode_forwarded_cmdlist(&payload, CAP).expect("decodes").geometry.expect("geometry");
 
@@ -365,6 +369,7 @@ fn c_cmdlist_encoder_carries_the_abi_021_fields() {
         depth_flags::pack(true, true, depth_compare::LESS),
         &[], &draws, &texs_old, &texpix_old, &[], 0, &[], 0, 0, 0,
         /*color_write_mask*/ 0, /*clear_rect*/ None, /*blend_constants*/ None,
+        /*extras*/ &[],
     );
     let g = decode_forwarded_cmdlist(&payload, CAP).expect("decodes").geometry.expect("geometry");
     assert!(!g.depth.expect("depth").load, "no LOAD bit ⇒ clear depth, the pre-0.21 behaviour");
@@ -405,6 +410,7 @@ fn c_cmdlist_encoder_two_textures_decode() {
         64, 64, [0.0; 4], 0, 0, &vspirv, &fspirv, c"m", c"m", 8, &attrs, &vertex_data, /*instance*/ 0, &[], &[], false, 0, 0,
         &[], &draws, &texs, &texpix, &[], 0, /*ssbo*/ &[], 0, /*tex_binding*/ 0, 0,
         /*color_write_mask*/ 0, /*clear_rect*/ None, /*blend_constants*/ None,
+        /*extras*/ &[],
     );
     let o = decode_forwarded_cmdlist(&payload, CAP).expect("C two-texture cmdlist must decode");
     let g = o.geometry.expect("geometry");
@@ -464,6 +470,7 @@ fn c_cmdlist_encoder_pixels_by_resid_decode() {
         64, 64, [0.0; 4], 0, 0, &vspirv, &fspirv, c"m", c"m", 8, &attrs, &vertex_data, /*instance*/ 0, &[], &[], false, 0, 0,
         &[], &draws, &texs, &texpix, &[], 0, /*ssbo*/ &[], 0, /*tex_binding*/ 0, 0,
         /*color_write_mask*/ 0, /*clear_rect*/ None, /*blend_constants*/ None,
+        /*extras*/ &[],
     );
     let o = decode_forwarded_cmdlist(&payload, CAP).expect("C by-resid cmdlist must decode");
     let g = o.geometry.expect("geometry");
@@ -556,6 +563,7 @@ fn seg_payload(seed: u8, topology: u32) -> Vec<u8> {
         0,
         None,
         None,
+        /*extras*/ &[],
     )
 }
 
@@ -705,4 +713,188 @@ fn batch_split_rejects_malformed_headers() {
         infinigpu_device::split_forwarded_batch(&good[..good.len() - 8]).is_none(),
         "truncated body rejected"
     );
+}
+
+/// **ABI 0.32 — MULTIPLE RENDER TARGETS, C encoder → host decoder.**
+///
+/// The extra colour attachments are the first section this wire carries that names its pixels by
+/// `res_id` *and* is a render TARGET, so both halves have to agree on more than a byte layout: the
+/// per-attachment blend equation and write mask (this driver advertises `independentBlend` and
+/// GL 3.0's `glColorMaski`, so one shared equation for N targets would be an advertise-without-
+/// implement gap), and the CLEAR marker, which is a marker and not a sentinel colour because
+/// `(0,0,0,0)` is a perfectly ordinary `glClearColor`.
+#[test]
+fn c_cmdlist_encoder_carries_the_extra_colour_attachments() {
+    use infinigpu_abi::wire::{
+        color_att_flags, color_write_mask, raster_flags, tex_format, ColorAttachmentWire,
+        DrawCmdWire, VertexAttrWire,
+    };
+    let vspirv = [0x0723_0203u32, 0x0001_0000, 0, 1, 0];
+    let fspirv = [0x0723_0203u32, 0x0001_0000, 0, 2, 0];
+    let attrs = [VertexAttrWire { location: 0, format: 0, offset: 0, flags: 0 }];
+    let draws = [DrawCmdWire {
+        count: 3, instance_count: 1, first: 0, vertex_offset: 0,
+        vp_x: 0.0, vp_y: 0.0, vp_w: 0.0, vp_h: 0.0, sc_x: 0, sc_y: 0, sc_w: 0, sc_h: 0,
+        vp_min_depth: 0.0, vp_max_depth: 0.0, draw_flags: 0, first_instance: 0 }];
+    let vertex_data = vec![0u8; 12];
+    // Two extras that differ in EVERY per-attachment field, so a field read from the wrong record
+    // (or from attachment 0) cannot pass: different format, pitch, load-op, blend and write mask.
+    let extras = [
+        ColorAttachmentWire {
+            res_id: 41,
+            format: tex_format::RGBA8_UNORM,
+            width: 64,
+            height: 64,
+            row_pitch: 0, // packed — the `0 ⇒ width * bpp` convention the decoder normalizes away
+            flags: color_att_flags::CLEAR,
+            blend_flags: raster_flags::BLEND,
+            write_mask: color_write_mask::pack(color_write_mask::R | color_write_mask::G),
+            clear: [0.0, 0.0, 0.0, 0.0], // an EXPLICIT transparent-black clear — the marker's reason
+        },
+        ColorAttachmentWire {
+            res_id: 42,
+            format: tex_format::R16G16B16A16_SFLOAT,
+            width: 64,
+            height: 64,
+            row_pitch: 64 * 8 + 32, // padded rows, which a render target is entitled to have
+            flags: 0,               // no CLEAR marker ⇒ LOAD from this attachment's own guest pages
+            blend_flags: 0,
+            write_mask: color_write_mask::pack(color_write_mask::RGBA),
+            clear: [1.0, 1.0, 1.0, 1.0], // ignored: the marker, not the value, decides
+        },
+    ];
+    let payload = guest::encode_forwarded_cmdlist(
+        64, 64, [0.0; 4], 0, 0, &vspirv, &fspirv, c"m", c"m", 4, &attrs, &vertex_data,
+        /*instance*/ 0, &[], &[], false, 0, 0, &[], &draws, &[], &[], &[], 0, /*ssbo*/ &[], 0,
+        /*tex_binding*/ 0, 0, /*color_write_mask*/ 0, /*clear_rect*/ None,
+        /*blend_constants*/ None, &extras,
+    );
+    let owned = decode_forwarded_cmdlist(&payload, CAP).expect("MRT payload decodes");
+    assert_eq!(owned.extra_targets.len(), 2, "both colour attachments survive the C→Rust trip");
+
+    let a = &owned.extra_targets[0];
+    assert_eq!(a.res_id, 41);
+    assert_eq!(a.format, tex_format::RGBA8_UNORM);
+    assert_eq!(a.row_pitch, 64 * 4, "a packed record is normalized to width * bpp at decode");
+    assert_eq!(a.clear, Some([0.0; 4]), "the CLEAR marker makes transparent black a real clear");
+    assert_eq!(a.blend_flags, raster_flags::BLEND, "attachment 1 blends");
+    assert_eq!(
+        a.write_mask,
+        color_write_mask::pack(color_write_mask::R | color_write_mask::G),
+        "…and writes RG only"
+    );
+
+    let b = &owned.extra_targets[1];
+    assert_eq!(b.res_id, 42);
+    assert_eq!(b.format, tex_format::R16G16B16A16_SFLOAT, "each target keeps its OWN pixel format");
+    assert_eq!(b.row_pitch, 64 * 8 + 32, "a padded pitch is carried verbatim");
+    assert_eq!(b.clear, None, "no marker ⇒ LOAD, whatever the clear bytes happen to hold");
+    assert_eq!(b.blend_flags, 0, "attachment 2 does NOT blend — per-attachment, as advertised");
+    assert_eq!(b.write_mask, color_write_mask::pack(color_write_mask::RGBA));
+}
+
+/// ABI 0.32: a payload with NO extras must be the pre-0.32 payload byte for byte. This is the safety
+/// invariant the whole feature rests on — every existing app renders one target, and the count word
+/// is the only thing standing between them and a re-encoded wire.
+#[test]
+fn c_cmdlist_encoder_without_extras_is_the_pre_032_payload() {
+    use infinigpu_abi::wire::{DrawCmdWire, VertexAttrWire};
+    let vspirv = [0x0723_0203u32, 0x0001_0000, 0, 1, 0];
+    let fspirv = [0x0723_0203u32, 0x0001_0000, 0, 2, 0];
+    let attrs = [VertexAttrWire { location: 0, format: 0, offset: 0, flags: 0 }];
+    let draws = [DrawCmdWire {
+        count: 3, instance_count: 1, first: 0, vertex_offset: 0,
+        vp_x: 0.0, vp_y: 0.0, vp_w: 0.0, vp_h: 0.0, sc_x: 0, sc_y: 0, sc_w: 0, sc_h: 0,
+        vp_min_depth: 0.0, vp_max_depth: 0.0, draw_flags: 0, first_instance: 0 }];
+    let vertex_data = vec![0u8; 12];
+    let payload = guest::encode_forwarded_cmdlist(
+        64, 64, [0.0; 4], 0, 0, &vspirv, &fspirv, c"m", c"m", 4, &attrs, &vertex_data,
+        /*instance*/ 0, &[], &[], false, 0, 0, &[], &draws, &[], &[], &[], 0, /*ssbo*/ &[], 0,
+        /*tex_binding*/ 0, 0, /*color_write_mask*/ 0, /*clear_rect*/ None,
+        /*blend_constants*/ None, /*extras*/ &[],
+    );
+    let owned = decode_forwarded_cmdlist(&payload, CAP).expect("decodes");
+    assert!(owned.extra_targets.is_empty(), "no records ⇒ a single-target pass");
+
+    // The count word is the LAST 4 bytes of the tail. Zero is what "absent" means, and it is what a
+    // pre-0.32 encoder left there by not writing it at all.
+    let tail_at = std::mem::size_of::<infinigpu_abi::wire::VulkanWorkload>();
+    let count_at = tail_at + std::mem::size_of::<infinigpu_abi::wire::ForwardedCmdListTail>() - 4;
+    assert_eq!(
+        u32::from_le_bytes(payload[count_at..count_at + 4].try_into().unwrap()),
+        0,
+        "extra_color_count is 0 on a single-target payload"
+    );
+}
+
+/// ABI 0.32: the host decoder fails CLOSED on every guest-controlled word in a colour-attachment
+/// record. These are the bytes a compromised guest would forge to make the host render into memory
+/// it does not own, so each rejection is checked one mutation at a time.
+#[test]
+fn host_decoder_rejects_malformed_extra_colour_attachments() {
+    use infinigpu_abi::wire::{color_att_flags, tex_format, ColorAttachmentWire, DrawCmdWire, VertexAttrWire};
+    let vspirv = [0x0723_0203u32, 0x0001_0000, 0, 1, 0];
+    let fspirv = [0x0723_0203u32, 0x0001_0000, 0, 2, 0];
+    let attrs = [VertexAttrWire { location: 0, format: 0, offset: 0, flags: 0 }];
+    let draws = [DrawCmdWire {
+        count: 3, instance_count: 1, first: 0, vertex_offset: 0,
+        vp_x: 0.0, vp_y: 0.0, vp_w: 0.0, vp_h: 0.0, sc_x: 0, sc_y: 0, sc_w: 0, sc_h: 0,
+        vp_min_depth: 0.0, vp_max_depth: 0.0, draw_flags: 0, first_instance: 0 }];
+    let vertex_data = vec![0u8; 12];
+    let good = ColorAttachmentWire {
+        res_id: 7,
+        format: tex_format::RGBA8_UNORM,
+        width: 64,
+        height: 64,
+        row_pitch: 0,
+        flags: color_att_flags::CLEAR,
+        blend_flags: 0,
+        write_mask: 0,
+        clear: [0.5; 4],
+    };
+    let encode = |e: &[ColorAttachmentWire]| {
+        guest::encode_forwarded_cmdlist(
+            64, 64, [0.0; 4], 0, 0, &vspirv, &fspirv, c"m", c"m", 4, &attrs, &vertex_data,
+            /*instance*/ 0, &[], &[], false, 0, 0, &[], &draws, &[], &[], &[], 0, /*ssbo*/ &[], 0,
+            /*tex_binding*/ 0, 0, /*color_write_mask*/ 0, /*clear_rect*/ None,
+            /*blend_constants*/ None, e,
+        )
+    };
+    assert!(decode_forwarded_cmdlist(&encode(&[good]), CAP).is_some(), "the baseline record decodes");
+
+    // res_id 0 is the whole id space's "unset" value, so it names no resource.
+    let mut zero = good;
+    zero.res_id = 0;
+    assert!(decode_forwarded_cmdlist(&encode(&[zero]), CAP).is_none(), "res_id 0 is not a resource");
+
+    // An unknown format tag means the two sides disagree about the pixel encoding — there is no safe
+    // default to fall back to, because the byte length of the target depends on it.
+    let mut fmt = good;
+    fmt.format = 0xDEAD;
+    assert!(decode_forwarded_cmdlist(&encode(&[fmt]), CAP).is_none(), "unknown tex_format rejected");
+
+    // An unknown flag bit means the encoder is describing state this decoder cannot apply.
+    let mut flg = good;
+    flg.flags = color_att_flags::CLEAR | 0x8000_0000;
+    assert!(decode_forwarded_cmdlist(&encode(&[flg]), CAP).is_none(), "unknown flag bit rejected");
+
+    // Vulkan renders ONE framebuffer at ONE extent: an attachment that disagrees is malformed, not
+    // something to letterbox.
+    let mut ext = good;
+    ext.width = 32;
+    assert!(decode_forwarded_cmdlist(&encode(&[ext]), CAP).is_none(), "extent must match the target");
+    let mut exh = good;
+    exh.height = 65;
+    assert!(decode_forwarded_cmdlist(&encode(&[exh]), CAP).is_none(), "…in both axes");
+
+    // A pitch that cannot hold one row would shear every row the host reads out of it.
+    let mut pitch = good;
+    pitch.row_pitch = 64 * 4 - 1;
+    assert!(decode_forwarded_cmdlist(&encode(&[pitch]), CAP).is_none(), "sub-row pitch rejected");
+
+    // More attachments than the driver advertises. The C encoder refuses to emit it at all, which is
+    // the first of the two fences; the host's own bound is proven by the device-side decode tests.
+    let many = vec![good; (infinigpu_abi::wire::MAX_EXTRA_COLOR_ATT + 1) as usize];
+    let over = std::panic::catch_unwind(|| encode(&many));
+    assert!(over.is_err(), "the C encoder refuses more extras than maxColorAttachments allows");
 }

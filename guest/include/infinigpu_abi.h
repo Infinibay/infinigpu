@@ -791,6 +791,24 @@ struct ForwardedCmdListTail {
    * (The tail SIZE changed 136 → 140 B, so gate on `negotiated_minor >= 30`.)
    */
   uint32_t input_flags;
+  /**
+   * **How many colour attachments beyond attachment 0** this pass renders into (ABI 0.32) — the
+   * count of [`ColorAttachmentWire`] records that follow the texdesc array. `0` ⇒ a
+   * single-target pass, which is what every payload before 0.32 meant, so a zero-filled tail is
+   * byte-for-byte the old behaviour.
+   *
+   * **Attachment 0 is not in the array.** It is the pass's writeback target and it already has a
+   * channel: the enclosing [`VulkanWorkload`]'s `scanout_addr`/`width`/`height`/`color_format`,
+   * which the guest KMD patches from the submit ioctl's single `bo_handle`. The extras cannot use
+   * that channel — there is one `bo_handle` — so each carries a `REGISTER_BLOB` `res_id` instead
+   * and the host reaches its pixels exactly as it reaches a by-res_id texture's. That is what
+   * keeps MRT out of the DRM uAPI.
+   *
+   * Bounded by [`MAX_EXTRA_COLOR_ATT`]: the ICD advertises `maxColorAttachments = 8`, which is the
+   * GL 3.1 minimum for `GL_MAX_DRAW_BUFFERS` and therefore not negotiable downward, so the wire
+   * carries 7 extras. A host MUST reject a larger count fail-closed.
+   */
+  uint32_t extra_color_count;
 };
 
 /**
@@ -1097,4 +1115,75 @@ struct TextureDescWire {
    * repacking megabytes per frame.
    */
   uint32_t row_pitch;
+};
+
+/**
+ * **One colour attachment beyond attachment 0** (ABI 0.32) — `extra_color_count` of these follow
+ * the [`TextureDescWire`] array, in `pColorAttachments` order starting at index 1. 48 bytes,
+ * 4-aligned.
+ *
+ * Everything the host needs to build the attachment, seed it, blend into it and write it back is
+ * here, because none of it can be inferred: the extras are ordinary guest images of their own size
+ * and format, not slices of the render target.
+ */
+struct ColorAttachmentWire {
+  /**
+   * `REGISTER_BLOB` resource id whose backing holds this attachment's pixels — the same
+   * `ResourceTable` id space [`sampler_flags::PIXELS_BY_RESID`] textures use, resolved the same
+   * way (`backing_range` → `DmaTable::host_ptr`). Zero is not a valid id and is rejected.
+   */
+  uint32_t res_id;
+  /**
+   * Pixel format as a [`tex_format`] tag — the same table the render target's
+   * `VulkanWorkload::color_format` uses. Attachments in one pass routinely differ (a deferred
+   * G-buffer pairs RGBA8 albedo with an fp16 normal target), so it is per attachment.
+   */
+  uint32_t format;
+  /**
+   * Extent in pixels. Vulkan renders one framebuffer at one extent, so a host MUST reject an
+   * attachment whose extent differs from the render target's rather than silently rendering a
+   * partial or over-large image into it.
+   */
+  uint32_t width;
+  /**
+   * See [`width`](Self::width).
+   */
+  uint32_t height;
+  /**
+   * Bytes per row in the guest's buffer; `0` ⇒ tightly packed (`width * bytes_per_pixel`). Same
+   * convention and same reason as [`TextureDescWire::row_pitch`]: a guest image is allocated with
+   * the driver's own alignment, and reading it as packed shears the picture.
+   */
+  uint32_t row_pitch;
+  /**
+   * [`color_att_flags`].
+   */
+  uint32_t flags;
+  /**
+   * This attachment's blend equation, in the same bit layout [`raster_flags`] uses for
+   * attachment 0 (`BLEND`, `BLEND_CUSTOM` and the six factor/op sub-fields). Only those bits are
+   * read — cull mode, front face and depth clamp are pipeline-wide and come from the tail.
+   *
+   * **It is per attachment because the ICD advertises `independentBlend`**, which zink maps to
+   * gallium's `blend_equation_separate` and Mesa's version compute reads as the gate for desktop
+   * GL 2.0 and GLES 2.0 — so it cannot be retracted. Carrying one shared equation while claiming
+   * the feature would be the advertise-without-implement shape this driver refuses everywhere
+   * else: an app that blends additively into target 1 and normally into target 0 would get one of
+   * them wrong, silently.
+   */
+  uint32_t blend_flags;
+  /**
+   * This attachment's colour write mask, packed by [`color_write_mask::pack`] — `SET` clear ⇒
+   * RGBA, so a zero word is "write everything", which is what a pre-0.32 pass meant. Per
+   * attachment for the same reason as [`blend_flags`](Self::blend_flags): `glColorMaski` is core
+   * in GL 3.0.
+   */
+  uint32_t write_mask;
+  /**
+   * The clear colour, meaningful only with [`color_att_flags::CLEAR`]. Absent ⇒ the attachment is
+   * LOADED from its own guest pages, which is both the spec answer for `LOAD` and the safe answer
+   * for `DONT_CARE` (the app declared the contents irrelevant, so preserving them is legal and
+   * cheaper than a clear it did not ask for — the rule [`depth_flags::LOAD`] already follows).
+   */
+  float clear[4];
 };

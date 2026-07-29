@@ -144,6 +144,12 @@ unsafe extern "C" {
         // an input_flags word carrying a bit it does not know, so a stale slot does not skew a
         // fixture, it fails the decode outright.
         input_flags: u32,
+        // ABI 0.32 MULTIPLE RENDER TARGETS: `extras` is `extra_count` ColorAttachmentWire records
+        // for colour attachments 1..N. Declared for the same reason the three above are — the C
+        // definition takes them, and an argument the Rust side omits is read off an uninitialised
+        // stack slot. NULL/0 ⇒ a single-target pass, the pre-0.32 payload byte for byte.
+        extras: *const infinigpu_abi::wire::ColorAttachmentWire,
+        extra_count: u32,
     ) -> usize;
 
     // The EDS1 static-vs-dynamic state resolver the ICD's driver_submit uses to fold the app's
@@ -255,6 +261,10 @@ pub fn encode_forwarded_cmdlist(
     // for byte. `Some([0.0; 4])` is a DIFFERENT payload — an explicit all-zero constant colour, which
     // is a legal value and is exactly why the field needs a marker bit rather than a zero sentinel.
     blend_constants: Option<[f32; 4]>,
+    // ABI 0.32 colour attachments 1..N, in `pColorAttachments` order. Empty ⇒ a single-target pass,
+    // which is the pre-0.32 wire byte for byte — attachment 0 is NOT in here, it is the submit's
+    // writeback target named by `width`/`height`/`color_format`/`scanout_addr` above.
+    extras: &[infinigpu_abi::wire::ColorAttachmentWire],
 ) -> Vec<u8> {
     // The fixed header is counted EXACTLY (it was a hardcoded 128 B of slack, which the ABI 0.20 tail
     // growth 84 → 100 B silently overran — the encoder then returned 0 and every interop test failed
@@ -277,7 +287,11 @@ pub fn encode_forwarded_cmdlist(
         + ssbo.len()
         + texpix.len()
         + vertex_entry.to_bytes_with_nul().len()
-        + fragment_entry.to_bytes_with_nul().len();
+        + fragment_entry.to_bytes_with_nul().len()
+        // ABI 0.32: the extra colour attachments are a fixed-stride array appended after the
+        // texdescs. Counted exactly, for the reason the header above is — slack is what let the 0.20
+        // tail growth silently overrun this estimate.
+        + std::mem::size_of_val(extras);
     let mut out = vec![0u8; cap];
     // ABI 0.14: the encoder takes an array of UBOs. This wrapper forwards a single UBO (the C ICD's
     // common case for these interop tests), so build a one-element array (empty ⇒ zero UBOs).
@@ -352,6 +366,10 @@ pub fn encode_forwarded_cmdlist(
             // ABI 0.30 `input_flags`: no primitive restart, which is what every payload before 0.30
             // meant, so the byte-for-byte fixtures are unchanged.
             0,
+            // ABI 0.32 extra colour attachments. An empty slice passes NULL/0, which the encoder
+            // treats as a single-target pass — the pre-0.32 bytes exactly.
+            if extras.is_empty() { std::ptr::null() } else { extras.as_ptr() },
+            extras.len() as u32,
         )
     };
     assert!(n > 0, "C cmdlist encoder returned 0 (degenerate geometry or did not fit)");

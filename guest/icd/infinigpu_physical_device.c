@@ -422,8 +422,10 @@ infinigpu_get_properties(const struct infinigpu_physical_device *pdev,
        * SPIR-V is forwarded verbatim. Where the WIRE is structurally narrower we report
        * the honest cap (maxVertexInputAttributes == INFINIGPU_MAX_ATTRS; single-sample
        * framebuffers because the replay hardcodes VK_SAMPLE_COUNT_1_BIT). Deeper wire
-       * limits (one descriptor set, one UBO/SSBO, <=8 textures, one color target) are
-       * an M2 correctness matter, not a device-selection or sizing limit. */
+       * limits (one descriptor set, one UBO/SSBO, <=8 textures) are an M2 correctness
+       * matter, not a device-selection or sizing limit. The colour-target limit is no
+       * longer among them: maxColorAttachments = 8 is IMPLEMENTED as of ABI 0.32, which
+       * carries a ColorAttachmentWire record per attachment beyond attachment 0. */
       .maxTexelBufferElements               = 1u << 16,
       .maxUniformBufferRange                = 1u << 16,   /* zink asserts >= 16384 */
       .maxStorageBufferRange                = 1u << 30,   /* zink asserts >= 1<<27 */
@@ -690,10 +692,10 @@ infinigpu_get_features(struct vk_features *f)
        * Mesa's version compute gates BOTH desktop GL 2.0 (version.c compute_version ver_2_0) AND OpenGL
        * ES 2.0 (compute_version_es2) on that extension. Without it, compat GL is stuck at 1.5 and NO
        * GLES2-renderable EGL config exists, so mutter/gnome-shell + every GLES app fall back to llvmpipe.
-       * The A5000 supports independentBlend; separate RGB/alpha blend equations are basic. (The per-
-       * attachment blend STATE isn't fully forwarded yet — see raster_flags — so an app using a truly
-       * independent per-target blend gets the default until that state rides the wire; the version/config
-       * unblock is the win, with no regression for the overwhelming majority that use neither.) */
+       * The A5000 supports independentBlend; separate RGB/alpha blend equations are basic. Since ABI
+       * 0.32 the per-attachment blend state is FULLY forwarded — each colour attachment beyond 0 rides
+       * its own equation and write mask in its ColorAttachmentWire record, captured per attachment from
+       * pColorBlendState->pAttachments[i] — so this cap is implemented, not merely advertised. */
       .independentBlend    = true,
 
       /* customBorderColor + lineRasterization: the remaining two zink base requirements.

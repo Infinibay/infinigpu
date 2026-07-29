@@ -155,6 +155,51 @@ pub struct ForwardedDraw<'a> {
     /// `Some` ⇒ the pipeline gets a non-empty vertex-input state and the record path binds the
     /// buffers and replays each draw. This is the field that lets any real vertex-buffered app render.
     pub geometry: Option<Geometry<'a>>,
+    /// **Colour attachments 1..N** (ABI 0.32 MRT). Empty ⇒ a single-target pass, which is every
+    /// payload before 0.32 and every frame a compositing desktop draws — that path must stay
+    /// byte-identical, so nothing here is consulted when this is empty.
+    ///
+    /// It lives on the DRAW rather than on [`Geometry`] because it describes the PASS: the render
+    /// pass, the framebuffer, the pipeline's blend array and the write-back all key off it, and a
+    /// BUFFERLESS draw can be an MRT pass too (a deferred-lighting fullscreen quad that writes two
+    /// targets from `gl_VertexIndex` has no vertex buffer at all).
+    ///
+    /// Attachment 0 is deliberately NOT in here. It is the pass's write-back target, named by the
+    /// `target`/`width`/`height`/`color_tag` arguments the render entry points already take; folding
+    /// it in would mean two sources of truth for the one surface every cache in this file is keyed
+    /// on.
+    pub extra_targets: &'a [ExtraColorTarget],
+}
+
+/// One colour attachment beyond attachment 0 (ABI 0.32), resolved: the host pointer its pixels live
+/// at in guest RAM, and the state the pass needs to build, seed, blend into and write it back.
+///
+/// The pointer is a `usize` rather than a raw pointer for the same reason [`PassLoad::GuestPages`]
+/// carries one: it keeps the type `Send` so it can cross into the GPU run closure, and it forces
+/// every dereference site to write down its own liveness argument.
+#[derive(Clone, Copy)]
+pub struct ExtraColorTarget {
+    /// `(host address, byte length)` of the guest buffer backing this attachment — already
+    /// range-validated by whoever resolved the `res_id`. The length covers `row_pitch * height`.
+    pub guest_pixels: (usize, usize),
+    /// Wire `tex_format` tag; mapped by [`map_tex_format`] exactly like the render target's.
+    pub format: u32,
+    /// Extent, which a decoder has already checked equals the render target's — Vulkan renders one
+    /// framebuffer at one extent.
+    pub width: u32,
+    /// See [`width`](Self::width).
+    pub height: u32,
+    /// Bytes per row in the guest buffer; `0` ⇒ tightly packed.
+    pub row_pitch: u32,
+    /// `Some(colour)` ⇒ this attachment's `loadOp` is CLEAR. `None` ⇒ LOAD: it is seeded from its own
+    /// guest pages before the pass, because the app may be reading what it previously wrote there.
+    pub clear: Option<[f32; 4]>,
+    /// This attachment's blend equation, in the `raster_flags` bit layout (only the blend sub-fields
+    /// are read). Per attachment because `independentBlend` is advertised.
+    pub blend_flags: u32,
+    /// This attachment's colour write mask, in the `color_write_mask` packing. Per attachment
+    /// because `glColorMaski` is core in GL 3.0.
+    pub write_mask: u32,
 }
 
 /// One segment of a batched guest render pass (ABI 0.24 — see
@@ -957,6 +1002,7 @@ impl<'a> ForwardedDraw<'a> {
     /// through the forwarded path with a known-good workload.
     pub fn builtin_triangle() -> Self {
         ForwardedDraw {
+            extra_targets: &[],
             vertex_spirv: &shaders::TRIANGLE_SPV,
             vertex_entry: c"vs_main",
             fragment_spirv: &shaders::TRIANGLE_SPV,
@@ -1581,6 +1627,36 @@ struct PipelineKey {
     /// `raster_flags` (that word is out of bits), so it is keyed separately — two draws that differ
     /// only by colour mask must get distinct pipelines.
     color_write_mask: u32,
+    /// ABI 0.32 MRT: a hash over `(format, blend_flags, write_mask)` for each colour attachment
+    /// beyond 0, in attachment order. `0` ⇒ a single-target pipeline, which is what every pre-0.32
+    /// key hashed to implicitly. A hash rather than the list itself for the same reason `desc_hash`
+    /// is one — this key must stay `Copy`.
+    ///
+    /// All three inputs belong in it and none is redundant. The FORMAT decides render-pass
+    /// compatibility; the BLEND EQUATION and the WRITE MASK are per-attachment state baked into
+    /// `pColorBlendState`, so two passes differing only in how target 1 blends would otherwise share
+    /// a pipeline and the second would silently get the first's equation — which is the whole reason
+    /// those two words ride the wire per attachment.
+    extra_targets_hash: u64,
+}
+
+/// Hash the ABI 0.32 attachment set for [`PipelineKey::extra_targets_hash`]. `0` for an empty set,
+/// so a single-target pipeline keys exactly as it did before MRT existed.
+fn extra_targets_hash(extras: &[ExtraColorTarget]) -> u64 {
+    if extras.is_empty() {
+        return 0;
+    }
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    for e in extras {
+        (e.format, e.blend_flags, e.write_mask).hash(&mut h);
+    }
+    // Fold a 0 result away: `0` is reserved for "no extras", and a set that happened to hash to it
+    // would key as a single-target pipeline and share one with it.
+    match h.finish() {
+        0 => 1,
+        n => n,
+    }
 }
 
 /// Max distinct UBO bindings a draw's descriptor set 0 can carry (matches the guest ICD's
@@ -2103,7 +2179,12 @@ struct GpuObjCache {
     /// Keyed by `(color format raw, with_depth, load)` — the render-pass variants (Phase-2d added the
     /// depth variant; item-6 gate 6 added the LOAD-op variant for cmdlist segments that must draw
     /// over the target's existing contents instead of clearing it).
-    render_passes: HashMap<(i32, bool, bool, bool, u32), vk::RenderPass>,
+    /// Keyed by `(format, with_depth, colour load, depth load, samples, extras)`. The last element
+    /// is ABI 0.32's: a hash of the extra attachments' `(format, load-op)` pairs, `0` when there are
+    /// none — so every single-target entry keys exactly as it did, and a two-target pass can never
+    /// collide with a one-target pass whose other five words match (they are different render
+    /// passes, and a framebuffer built against the wrong one has the wrong attachment count).
+    render_passes: HashMap<(i32, bool, bool, bool, u32, u64), vk::RenderPass>,
     pipelines: HashMap<PipelineKey, CachedPipeline>,
     /// Cumulative pipeline-cache hit/miss counts (Phase-2 instrumentation): the hit rate quantifies
     /// Fix A's effect — in steady state it should approach 100%.
@@ -2371,6 +2452,66 @@ fn effective_samples(requested: u32, preloads: bool) -> u32 {
 /// `rb_ptr`), the framebuffer, command pool, and fence — persist across submits; only the command
 /// buffer is re-recorded each frame. `rb_ptr` is a `usize` so the struct stays `Send+Sync` (HostGpu
 /// is shared); the pointee lives as long as `rb_mem`. The render pass is owned by the pipeline cache.
+/// One ABI 0.32 EXTRA colour attachment's host-side surface — everything the pass needs to render
+/// into colour target `i > 0` and get the pixels back into the guest buffer they came from.
+///
+/// It is a full surface rather than a view onto the target because that is what these attachments
+/// are: independent guest images of their own format, written by the same draws. A deferred
+/// G-buffer's normal target is `R16G16B16A16_SFLOAT` while its albedo is `R8G8B8A8_UNORM`; nothing
+/// about one can be derived from the other.
+///
+/// Lives on [`SizedScratch`] and is rebuilt only when the pass's attachment SET changes (count,
+/// format or pitch), so a pass that renders the same G-buffer every frame allocates once. It is
+/// deliberately NOT part of [`ScratchKey`]: keying the target surface by its extras would make an
+/// MRT pass and an ordinary pass into the same address two different cache entries, and the
+/// compositor's hot single-target surface would be evicted by any app that opened a G-buffer.
+struct ExtraSurface {
+    image: vk::Image,
+    mem: vk::DeviceMemory,
+    view: vk::ImageView,
+    /// The transient N-sample twin, non-null only when the surface's pass is multisampled. Vulkan
+    /// requires `pResolveAttachments` to have one entry per colour attachment, so under MSAA EVERY
+    /// target rasterizes into its own multisample image and resolves into `image` — the same
+    /// arrangement attachment 0 has had since ABI 0.25, applied per target.
+    msaa_image: vk::Image,
+    msaa_mem: vk::DeviceMemory,
+    msaa_view: vk::ImageView,
+    /// Host-visible staging, used in BOTH directions: it seeds the attachment from its guest pages
+    /// when the load-op is LOAD, and it receives the rendered pixels on write-back. One buffer
+    /// because the two never overlap — the seed happens before the pass, the read-back after it.
+    staging: vk::Buffer,
+    staging_mem: vk::DeviceMemory,
+    staging_ptr: usize,
+    /// Whether `staging_mem` is HOST_COHERENT; if not it must be flushed after a seed and
+    /// invalidated before a write-back read.
+    staging_coherent: bool,
+    /// `row_pitch * height` — the PITCHED byte size, which is what the guest buffer occupies and
+    /// therefore what the staging buffer must hold.
+    size: u64,
+    format: vk::Format,
+    /// The wire pitch this surface was built for. Part of what makes a rebuild necessary, because
+    /// the buffer↔image copies are expressed in it.
+    row_pitch: u32,
+}
+
+impl ExtraSurface {
+    /// # Safety
+    /// `dev` must be the owning device and no submit using these objects may still be in flight.
+    unsafe fn destroy(&self, dev: &ash::Device) {
+        dev.unmap_memory(self.staging_mem);
+        dev.destroy_buffer(self.staging, None);
+        dev.free_memory(self.staging_mem, None);
+        dev.destroy_image_view(self.view, None);
+        dev.destroy_image(self.image, None);
+        dev.free_memory(self.mem, None);
+        if self.msaa_image != vk::Image::null() {
+            dev.destroy_image_view(self.msaa_view, None);
+            dev.destroy_image(self.msaa_image, None);
+            dev.free_memory(self.msaa_mem, None);
+        }
+    }
+}
+
 struct SizedScratch {
     image: vk::Image,
     img_mem: vk::DeviceMemory,
@@ -2444,6 +2585,15 @@ struct SizedScratch {
     /// clearing. Separate from `color_valid` because the depth attachment is created lazily and is
     /// simply not referenced by a depth-less segment — its contents survive independently.
     depth_valid: bool,
+    /// ABI 0.32 MRT: the surfaces for colour attachments 1..N, empty for a single-target pass — and
+    /// empty is the state the whole pre-0.32 path runs in, so nothing here is reached by a
+    /// compositing desktop. Rebuilt when [`Self::extras_shape`] stops matching what a segment asks
+    /// for; see [`HostGpu::ensure_extras`].
+    extras: Vec<ExtraSurface>,
+    /// What `extras` was built for: `(format tag, row_pitch)` per attachment, in attachment order.
+    /// Compared against the incoming set to decide a rebuild — the count alone is not enough, since
+    /// two passes can both use two attachments and disagree about their formats.
+    extras_shape: Vec<(u32, u32)>,
     /// LRU stamp (a monotonic submit counter) — evicting the least-recently-used entry keeps a hot
     /// target resident when the cache is at its bound, where the old drain-everything would have
     /// dropped residency for every target on every overflow.
@@ -3251,6 +3401,10 @@ impl SizedScratch {
             dev.destroy_image_view(self.msaa_view, None);
             dev.destroy_image(self.msaa_image, None);
             dev.free_memory(self.msaa_mem, None);
+        }
+        // ABI 0.32: the extra colour attachments. Empty for every single-target surface.
+        for e in &self.extras {
+            e.destroy(dev);
         }
     }
 }
@@ -4095,6 +4249,7 @@ impl HostGpu {
     /// bytes a single-sample pass would have produced. The MSAA attachment always CLEARs and stores
     /// nothing: [`effective_samples`] guarantees a loading segment is pinned to 1x, precisely because
     /// a multisample attachment cannot be seeded from single-sample pixels.
+    #[allow(clippy::too_many_arguments)]
     fn build_render_pass(
         &self,
         format: vk::Format,
@@ -4102,6 +4257,13 @@ impl HostGpu {
         load: bool,
         depth_load: bool,
         samples: u32,
+        // ABI 0.32 MRT: the formats of colour attachments 1..N, in attachment order. Empty ⇒ the
+        // single-target pass, and the arrays below then hold exactly what they held before MRT.
+        extra_formats: &[vk::Format],
+        // Whether each extra's load-op is LOAD (it was seeded from its guest pages) rather than
+        // CLEAR. Parallel to `extra_formats`; per attachment because `glDrawBuffers` targets carry
+        // independent load-ops and folding them together would clear a target the app was reading.
+        extra_loads: &[bool],
     ) -> R<vk::RenderPass> {
         let sample_flags = vk_sample_flags(samples);
         let (color_load_op, color_initial) = if load {
@@ -4231,53 +4393,101 @@ impl HostGpu {
             })
         };
 
-        if samples > 1 {
-            // [0] = MSAA colour (rendered into), [1] = resolve (the real target), [2] = depth.
-            let msaa_ref = [vk::AttachmentReference::default()
-                .attachment(0)
-                .layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)];
-            let resolve_ref = [vk::AttachmentReference::default()
-                .attachment(1)
-                .layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)];
-            let msaa_depth_ref = vk::AttachmentReference::default()
-                .attachment(2)
-                .layout(vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL);
-            return if with_depth {
-                let attachs = [msaa_color, resolve_color, depth];
-                let subpass = [vk::SubpassDescription::default()
-                    .pipeline_bind_point(vk::PipelineBindPoint::GRAPHICS)
-                    .color_attachments(&msaa_ref)
-                    .resolve_attachments(&resolve_ref)
-                    .depth_stencil_attachment(&msaa_depth_ref)];
-                let deps = [color_dep, depth_dep];
-                create(&attachs, &subpass, &deps)
-            } else {
-                let attachs = [msaa_color, resolve_color];
-                let subpass = [vk::SubpassDescription::default()
-                    .pipeline_bind_point(vk::PipelineBindPoint::GRAPHICS)
-                    .color_attachments(&msaa_ref)
-                    .resolve_attachments(&resolve_ref)];
-                let deps = [color_dep];
-                create(&attachs, &subpass, &deps)
-            };
+        // ABI 0.32: the attachment list is built rather than picked from four fixed arrays, because
+        // its length is now `1 + extras (+ resolve twins under MSAA) (+ depth)`. For zero extras it
+        // produces byte-for-byte the arrays the four-way match produced — `[color]`, `[color,
+        // depth]`, `[msaa, resolve]`, `[msaa, resolve, depth]` — which is what keeps the
+        // single-target path, i.e. every frame a compositing desktop draws, unchanged.
+        //
+        // Under MSAA the order INTERLEAVES: `[msaa0, resolve0, msaa1, resolve1, …]`. Vulkan requires
+        // `pResolveAttachments` to be as long as `pColorAttachments`, so every target rasterizes into
+        // its own multisample image and resolves into its real one; interleaving keeps attachment 0's
+        // pair at indices 0 and 1, exactly where the pre-MRT layout had them.
+        let msaa = samples > 1;
+        let mut attachs: Vec<vk::AttachmentDescription> = Vec::new();
+        let mut color_refs: Vec<vk::AttachmentReference> = Vec::new();
+        let mut resolve_refs: Vec<vk::AttachmentReference> = Vec::new();
+        let color_layout = vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL;
+
+        if msaa {
+            attachs.push(msaa_color);
+            color_refs.push(vk::AttachmentReference::default().attachment(0).layout(color_layout));
+            attachs.push(resolve_color);
+            resolve_refs.push(vk::AttachmentReference::default().attachment(1).layout(color_layout));
+        } else {
+            attachs.push(color);
+            color_refs.push(vk::AttachmentReference::default().attachment(0).layout(color_layout));
         }
 
-        if with_depth {
-            let attachs = [color, depth];
-            let subpass = [vk::SubpassDescription::default()
-                .pipeline_bind_point(vk::PipelineBindPoint::GRAPHICS)
-                .color_attachments(&color_ref)
-                .depth_stencil_attachment(&depth_ref)];
-            let deps = [color_dep, depth_dep];
-            create(&attachs, &subpass, &deps)
-        } else {
-            let attachs = [color];
-            let subpass = [vk::SubpassDescription::default()
-                .pipeline_bind_point(vk::PipelineBindPoint::GRAPHICS)
-                .color_attachments(&color_ref)];
-            let deps = [color_dep];
-            create(&attachs, &subpass, &deps)
+        for (i, &efmt) in extra_formats.iter().enumerate() {
+            // An extra's load-op is its own. LOAD means the pass was seeded from that attachment's
+            // guest pages before it began, so the image already holds meaningful pixels and its
+            // initial layout must say so; CLEAR discards whatever is there.
+            let eload = extra_loads.get(i).copied().unwrap_or(false);
+            let (eload_op, einitial) = if eload {
+                (vk::AttachmentLoadOp::LOAD, vk::ImageLayout::TRANSFER_DST_OPTIMAL)
+            } else {
+                (vk::AttachmentLoadOp::CLEAR, vk::ImageLayout::UNDEFINED)
+            };
+            let single = vk::AttachmentDescription::default()
+                .format(efmt)
+                .samples(vk::SampleCountFlags::TYPE_1)
+                .load_op(if msaa { vk::AttachmentLoadOp::DONT_CARE } else { eload_op })
+                .store_op(vk::AttachmentStoreOp::STORE)
+                .stencil_load_op(vk::AttachmentLoadOp::DONT_CARE)
+                .stencil_store_op(vk::AttachmentStoreOp::DONT_CARE)
+                .initial_layout(if msaa { vk::ImageLayout::UNDEFINED } else { einitial })
+                .final_layout(vk::ImageLayout::TRANSFER_SRC_OPTIMAL);
+            if msaa {
+                // The rasterization target. Its resolve twin is never loaded (the resolve writes
+                // every pixel of the render area), which is why the single-sample entry above goes
+                // DONT_CARE/UNDEFINED under MSAA — the same split attachment 0 already has.
+                let multi = vk::AttachmentDescription::default()
+                    .format(efmt)
+                    .samples(vk_sample_flags(samples))
+                    .load_op(if eload { vk::AttachmentLoadOp::LOAD } else { vk::AttachmentLoadOp::CLEAR })
+                    .store_op(vk::AttachmentStoreOp::STORE)
+                    .stencil_load_op(vk::AttachmentLoadOp::DONT_CARE)
+                    .stencil_store_op(vk::AttachmentStoreOp::DONT_CARE)
+                    .initial_layout(if eload { color_layout } else { vk::ImageLayout::UNDEFINED })
+                    .final_layout(color_layout);
+                color_refs
+                    .push(vk::AttachmentReference::default().attachment(attachs.len() as u32).layout(color_layout));
+                attachs.push(multi);
+                resolve_refs
+                    .push(vk::AttachmentReference::default().attachment(attachs.len() as u32).layout(color_layout));
+                attachs.push(single);
+            } else {
+                color_refs
+                    .push(vk::AttachmentReference::default().attachment(attachs.len() as u32).layout(color_layout));
+                attachs.push(single);
+            }
         }
+
+        let depth_at = attachs.len() as u32;
+        if with_depth {
+            attachs.push(depth);
+        }
+        let depth_ref_dyn = vk::AttachmentReference::default()
+            .attachment(depth_at)
+            .layout(vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL);
+        // Referenced only through the fixed single-target arms this function used to have; kept
+        // alive so the pre-MRT reasoning above still names something.
+        let _ = (&color_ref, &depth_ref);
+
+        let mut subpass = vk::SubpassDescription::default()
+            .pipeline_bind_point(vk::PipelineBindPoint::GRAPHICS)
+            .color_attachments(&color_refs);
+        if msaa {
+            subpass = subpass.resolve_attachments(&resolve_refs);
+        }
+        if with_depth {
+            subpass = subpass.depth_stencil_attachment(&depth_ref_dyn);
+        }
+        let subpasses = [subpass];
+        let deps: &[vk::SubpassDependency] =
+            if with_depth { &[color_dep, depth_dep] } else { &[color_dep] };
+        create(&attachs, &subpasses, deps)
     }
 
     /// Fix A: build the graphics pipeline (+ its empty layout) from two shader modules, with
@@ -4477,7 +4687,7 @@ impl HostGpu {
         // it from the TARGET FORMAT rather than trusting the wire, because a malformed or hostile
         // payload must not be able to make pipeline creation fail and drop the frame.
         let blend_on = blend_on && !is_integer_format(format);
-        let blend_attach = [vk::PipelineColorBlendAttachmentState::default()
+        let mut blend_attach = vec![vk::PipelineColorBlendAttachmentState::default()
             .color_write_mask(write_mask)
             .blend_enable(blend_on)
             .src_color_blend_factor(src_color)
@@ -4486,6 +4696,51 @@ impl HostGpu {
             .src_alpha_blend_factor(src_alpha)
             .dst_alpha_blend_factor(dst_alpha)
             .alpha_blend_op(alpha_op)];
+        // ABI 0.32 MRT: one blend state PER attachment, from that attachment's own words.
+        //
+        // Vulkan requires `attachmentCount` to equal the subpass's colour-attachment count, so this
+        // array has to grow with the pass either way. What it must NOT do is repeat attachment 0's
+        // equation: the ICD advertises `independentBlend` (the cap that lifts zink off GL 1.5) and
+        // `glColorMaski` is core in GL 3.0, so an app that blends additively into target 1 while
+        // compositing normally into target 0 is ordinary, legal, and would silently get target 0's
+        // equation on both. Each extra therefore carries its own `blend_flags`/`write_mask` on the
+        // wire, and both are in the pipeline key so two such passes cannot share one pipeline.
+        //
+        // The integer-format guard is per attachment too, for the same reason it exists for
+        // attachment 0: blending is undefined for integer targets and a pipeline that enables it
+        // fails creation outright, which would drop the frame rather than mis-render it.
+        for e in draw.extra_targets {
+            let efmt = map_tex_format(e.format);
+            let ecustom = RF::has_custom_blend(e.blend_flags);
+            let (esc, edc, eco, esa, eda, eao) = if ecustom {
+                (
+                    map_blend_factor(RF::blend_src_color(e.blend_flags), def_sc),
+                    map_blend_factor(RF::blend_dst_color(e.blend_flags), def_dc),
+                    map_blend_op(RF::blend_color_op(e.blend_flags), def_co),
+                    map_blend_factor(RF::blend_src_alpha(e.blend_flags), def_sa),
+                    map_blend_factor(RF::blend_dst_alpha(e.blend_flags), def_da),
+                    map_blend_op(RF::blend_alpha_op(e.blend_flags), def_ao),
+                )
+            } else {
+                (def_sc, def_dc, def_co, def_sa, def_da, def_ao)
+            };
+            let e_blend_on = (e.blend_flags & RF::BLEND != 0) && !is_integer_format(efmt);
+            blend_attach.push(
+                vk::PipelineColorBlendAttachmentState::default()
+                    // A zero word decodes to RGBA — "write everything", which is what a target
+                    // carrying no explicit mask means.
+                    .color_write_mask(vk::ColorComponentFlags::from_raw(
+                        infinigpu_abi::wire::color_write_mask::unpack(e.write_mask),
+                    ))
+                    .blend_enable(e_blend_on)
+                    .src_color_blend_factor(esc)
+                    .dst_color_blend_factor(edc)
+                    .color_blend_op(eco)
+                    .src_alpha_blend_factor(esa)
+                    .dst_alpha_blend_factor(eda)
+                    .alpha_blend_op(eao),
+            );
+        }
         let blend = vk::PipelineColorBlendStateCreateInfo::default().attachments(&blend_attach);
         // Phase-2d depth-stencil state: present iff the mesh requested a depth attachment (test or
         // write). The pipeline's depth config MUST agree with the render pass's attachment presence.
@@ -4565,9 +4820,23 @@ impl HostGpu {
         let dev = &self.device;
         let topology = map_topology(draw.topology);
         let (with_depth, depth_key) = depth_key_of(draw);
+        // ABI 0.32 MRT. Both lists are empty for a single-target pass, and every branch below then
+        // behaves exactly as it did before MRT — the render-pass key, the pipeline key and the blend
+        // array all fall back to their pre-0.32 values.
+        let extra_formats: Vec<vk::Format> =
+            draw.extra_targets.iter().map(|e| map_tex_format(e.format)).collect();
+        let extra_loads: Vec<bool> = draw.extra_targets.iter().map(|e| e.clear.is_none()).collect();
 
         if !self.cache_enabled {
-            let rp = self.build_render_pass(format, with_depth, load, depth_load, samples)?;
+            let rp = self.build_render_pass(
+                format,
+                with_depth,
+                load,
+                depth_load,
+                samples,
+                &extra_formats,
+                &extra_loads,
+            )?;
             sc.render_pass = rp;
             let vs = unsafe {
                 dev.create_shader_module(
@@ -4606,6 +4875,7 @@ impl HostGpu {
             polygon_mode: draw.geometry.as_ref().map(|g| g.polygon_mode).unwrap_or(0),
             input_flags: draw.geometry.as_ref().map(|g| g.input_flags).unwrap_or(0),
             color_write_mask: color_write_mask_of(draw),
+            extra_targets_hash: extra_targets_hash(draw.extra_targets),
         };
         let mut cache = self.obj_cache.lock().unwrap_or_else(|e| e.into_inner());
         // Fail-closed bound before inserting anything new.
@@ -4619,11 +4889,32 @@ impl HostGpu {
         }
         // Each load variant is its own cache entry (same format+depth, different load op + initial
         // layout); the pipeline below is shared between them (render-pass compatible).
-        let rp_key = (format.as_raw(), with_depth, load, depth_load, samples);
+        // ABI 0.32: the attachment set is part of the render-pass identity too — a two-target pass
+        // and a one-target pass at the same format/depth/load/samples are NOT the same render pass,
+        // and sharing the cached object would build a framebuffer against the wrong attachment
+        // count. The hash carries the per-attachment load-ops as well, because those are render-pass
+        // state (a LOADed target and a CLEARed one differ in `loadOp` and `initialLayout`).
+        let rp_extras = {
+            use std::hash::{Hash, Hasher};
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            for (f, l) in extra_formats.iter().zip(extra_loads.iter()) {
+                (f.as_raw(), *l).hash(&mut h);
+            }
+            if extra_formats.is_empty() { 0 } else { h.finish() | 1 }
+        };
+        let rp_key = (format.as_raw(), with_depth, load, depth_load, samples, rp_extras);
         let rp = match cache.render_passes.get(&rp_key) {
             Some(&rp) => rp,
             None => {
-                let rp = self.build_render_pass(format, with_depth, load, depth_load, samples)?;
+                let rp = self.build_render_pass(
+                    format,
+                    with_depth,
+                    load,
+                    depth_load,
+                    samples,
+                    &extra_formats,
+                    &extra_loads,
+                )?;
                 cache.render_passes.insert(rp_key, rp);
                 rp
             }
@@ -7189,6 +7480,11 @@ impl HostGpu {
         // Attach whatever this draw's attachment set needs (the depth image on a target that has only
         // ever been 2D so far, and either framebuffer on first use). Both framebuffers bind the SAME
         // colour view, so this never disturbs resident pixels.
+        // ABI 0.32 MRT: build (or rebuild) the extra colour attachments BEFORE the framebuffer, since
+        // the framebuffer names their views and `ensure_extras` drops both cached framebuffers when
+        // the attachment set changes. A single-target pass finds an empty set on both sides and does
+        // nothing here at all.
+        self.ensure_extras(ss, draw.extra_targets, width, height)?;
         let framebuffer = self.ensure_framebuffer(ss, render_pass, with_depth, width, height)?;
         // A render that touches the image invalidates the residency claim until it succeeds: any early
         // return below leaves the image mid-transition, and a later LOAD must not trust it. Depth is
@@ -7314,6 +7610,17 @@ impl HostGpu {
         let mut t_record = None;
         let mut t_submit = None;
         let submit_result: R<()> = (|| {
+            // ABI 0.32 MRT: fill each LOADing extra's staging buffer from its guest pages before the
+            // command buffer is recorded, exactly as attachment 0's preload is staged above. A
+            // CONTINUING segment stages nothing — its extras keep the images the earlier segments of
+            // this pass rendered.
+            //
+            // SAFETY: every `guest_pixels` was range-checked by the device's `res_id` resolve earlier
+            // in THIS submit, and the device holds `&mut self` across the whole submit, so nothing
+            // can unmap the region while this runs.
+            if !draw.extra_targets.is_empty() && !matches!(load, PassLoad::Resident) {
+                unsafe { self.stage_extra_seeds(ss, draw)? };
+            }
             self.record_forwarded_frame(
                 ss,
                 render_pass,
@@ -7406,6 +7713,16 @@ impl HostGpu {
         if !write_back {
             fold(0, None);
             return Ok(PresentStats { present_us: 0, presented: true });
+        }
+        // ABI 0.32 MRT: the pass closed, so every extra colour attachment goes back into the guest
+        // buffer it names. This runs BEFORE attachment 0's present for the same reason its
+        // image→buffer copy was recorded first: when the guest sees the frame published, every
+        // target of that frame is already in its memory.
+        //
+        // SAFETY: as at the seed — the mappings were range-checked this submit and the device holds
+        // `&mut self` throughout, so none of them can have been unmapped.
+        if !draw.extra_targets.is_empty() {
+            unsafe { self.flush_extra_writebacks(ss, draw)? };
         }
         ss.rb_fresh = wb.is_none();
         // ZERO-COPY PRESENT: the GPU already wrote the frame into the guest's pages over PCIe (snooped
@@ -7753,9 +8070,24 @@ impl HostGpu {
                 // work is about. Kept as a separate counter so the historical row still compares.
                 res_all += t_seg.map(|t| t.elapsed()).unwrap_or_default();
                 let (render_pass, pipeline, layout) = pipes[i];
+                // ABI 0.32 MRT, per segment. A batch's segments are independent forwarded submits
+                // and may legitimately name different attachment sets, so the surfaces are matched
+                // per segment — `ensure_extras` is a `==` on the shape and does nothing when the set
+                // is unchanged, which is the steady state within one pass. It must run BEFORE
+                // `ensure_framebuffer`, which names the views it may have just replaced.
+                self.ensure_extras(ss, s.draw.extra_targets, width, height)?;
                 let framebuffer =
                     self.ensure_framebuffer(ss, render_pass, plans[i].with_depth, width, height)?;
                 let seg_load = if i == 0 { load } else { PassLoad::Resident };
+                // Only the FIRST segment seeds from guest RAM. A later one keeps what the earlier
+                // segments of this very pass rendered into the extras — they are never written back
+                // mid-pass, so those pixels exist only in these images.
+                //
+                // SAFETY: as on the single-segment path — the mappings were range-checked this
+                // submit and cannot be unmapped while the device holds `&mut self`.
+                if i == 0 && !s.draw.extra_targets.is_empty() {
+                    unsafe { self.stage_extra_seeds(ss, &s.draw)? };
+                }
                 self.record_forwarded_segment(
                     ss,
                     render_pass,
@@ -7857,6 +8189,17 @@ impl HostGpu {
         if !write_back {
             fold(0, t_gpu);
             return Ok(PresentStats { present_us: 0, presented: true });
+        }
+        // ABI 0.32 MRT: the pass closed, so every extra goes back into its guest buffer — before the
+        // present that publishes the frame, so the guest never sees a frame whose other targets are
+        // still stale. Driven off the LAST segment, which is the one whose attachment set the
+        // surfaces currently hold.
+        //
+        // SAFETY: as on the single-segment path.
+        if let Some(last) = segs.last() {
+            if !last.draw.extra_targets.is_empty() {
+                unsafe { self.flush_extra_writebacks(ss, &last.draw)? };
+            }
         }
         ss.rb_fresh = wb.is_none();
         // ZERO-COPY PRESENT — the GPU wrote the batch's result into the guest's pages itself; see the
@@ -10060,6 +10403,66 @@ impl HostGpu {
         self.end_frame_cmd(ss, width, height, write_back, dst, dst_offset)
     }
 
+    /// Copy each LOADing ABI 0.32 extra attachment's CURRENT guest contents into its staging buffer,
+    /// ready for the buffer→image copy the segment records. Nothing to do for a CLEARing attachment,
+    /// and nothing at all for a single-target pass.
+    ///
+    /// Runs on the CPU before the command buffer is submitted, which is where attachment 0's preload
+    /// already happens and for the same reason: the staging memory is host-visible, so this is a
+    /// plain memcpy into a mapping, not GPU work.
+    ///
+    /// # Safety
+    /// Each extra's `guest_pixels` must be a live, range-checked host mapping of at least the
+    /// stated length — the contract [`ExtraColorTarget::guest_pixels`] carries from the device's
+    /// `res_id` resolve.
+    unsafe fn stage_extra_seeds(&self, ss: &SizedScratch, draw: &ForwardedDraw) -> R<()> {
+        let dev = &self.device;
+        for (i, e) in draw.extra_targets.iter().enumerate() {
+            if e.clear.is_some() {
+                continue; // CLEAR: the pass writes every pixel; seeding it would be wasted work.
+            }
+            let Some(surface) = ss.extras.get(i) else { continue };
+            let (src, src_len) = e.guest_pixels;
+            let n = (surface.size as usize).min(src_len);
+            std::ptr::copy_nonoverlapping(src as *const u8, surface.staging_ptr as *mut u8, n);
+            if !surface.staging_coherent {
+                dev.flush_mapped_memory_ranges(&[vk::MappedMemoryRange::default()
+                    .memory(surface.staging_mem)
+                    .offset(0)
+                    .size(vk::WHOLE_SIZE)])?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Copy each ABI 0.32 extra attachment's rendered pixels out of its staging buffer and back into
+    /// the guest buffer it came from. Called after the fence, alongside attachment 0's present.
+    ///
+    /// This is the half that makes MRT visible to the app: without it the extras render correctly on
+    /// the host and the guest still reads whatever its buffers held — which is the original defect
+    /// with more steps.
+    ///
+    /// # Safety
+    /// Same contract as [`Self::stage_extra_seeds`]: every `guest_pixels` must still be a live,
+    /// range-checked mapping. The device drops all imports on any DMA remap and holds `&mut self`
+    /// for the whole submit, so it cannot be unmapped between the resolve and here.
+    unsafe fn flush_extra_writebacks(&self, ss: &SizedScratch, draw: &ForwardedDraw) -> R<()> {
+        let dev = &self.device;
+        for (i, e) in draw.extra_targets.iter().enumerate() {
+            let Some(surface) = ss.extras.get(i) else { continue };
+            if !surface.staging_coherent {
+                dev.invalidate_mapped_memory_ranges(&[vk::MappedMemoryRange::default()
+                    .memory(surface.staging_mem)
+                    .offset(0)
+                    .size(vk::WHOLE_SIZE)])?;
+            }
+            let (dst, dst_len) = e.guest_pixels;
+            let n = (surface.size as usize).min(dst_len);
+            std::ptr::copy_nonoverlapping(surface.staging_ptr as *const u8, dst as *mut u8, n);
+        }
+        Ok(())
+    }
+
     /// Open `ss`'s (reset) command buffer. Split out of [`Self::record_forwarded_frame`] for ABI 0.24
     /// SEGMENT BATCHING, which records N segments between one begin and one end so the whole guest
     /// render pass costs ONE `vkQueueSubmit` and ONE fence wait instead of N of each.
@@ -10100,6 +10503,55 @@ impl HostGpu {
             // out of the device. A mid-pass segment leaves it in the image (already in the pass's
             // final TRANSFER_SRC_OPTIMAL, ready for the next segment's barrier) and skips a full-frame
             // device→host copy — one of the four full-frame traversals every segment used to pay.
+            // ABI 0.32 MRT: the extras are read back on the SAME rule as attachment 0 — only the
+            // segment that closes the guest render pass. A mid-pass segment leaves them in their
+            // images (in TRANSFER_SRC_OPTIMAL, which is where the next segment's barrier expects
+            // them), so a multi-segment MRT pass pays one read-back per target, not N.
+            //
+            // Recorded BEFORE attachment 0's copy so the two are ordered the way the guest sees
+            // them: every target of one pass lands in guest RAM before the present that publishes
+            // the frame.
+            if write_back {
+                for surface in &ss.extras {
+                    let region = vk::BufferImageCopy::default()
+                        .buffer_row_length(buffer_row_length_for(surface.format, surface.row_pitch))
+                        .image_subresource(
+                            vk::ImageSubresourceLayers::default()
+                                .aspect_mask(vk::ImageAspectFlags::COLOR)
+                                .mip_level(0)
+                                .base_array_layer(0)
+                                .layer_count(1),
+                        )
+                        .image_extent(vk::Extent3D { width, height, depth: 1 });
+                    dev.cmd_copy_image_to_buffer(
+                        ss.cmd,
+                        surface.image,
+                        vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                        surface.staging,
+                        &[region],
+                    );
+                    // Same rule as attachment 0's: the fence says the copy executed, not that its
+                    // writes are available to a host read. Make it explicit rather than relying on
+                    // x86 snooping the spec does not promise.
+                    let vis = vk::BufferMemoryBarrier::default()
+                        .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
+                        .dst_access_mask(vk::AccessFlags::HOST_READ)
+                        .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                        .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                        .buffer(surface.staging)
+                        .offset(0)
+                        .size(vk::WHOLE_SIZE);
+                    dev.cmd_pipeline_barrier(
+                        ss.cmd,
+                        vk::PipelineStageFlags::TRANSFER,
+                        vk::PipelineStageFlags::HOST,
+                        vk::DependencyFlags::empty(),
+                        &[],
+                        &[vis],
+                        &[],
+                    );
+                }
+            }
             if write_back {
                 let region = vk::BufferImageCopy::default()
                     .buffer_offset(dst_offset)
@@ -10224,6 +10676,81 @@ impl HostGpu {
                     &[to_read],
                 );
             }
+            // ABI 0.32 MRT: get every extra colour attachment into the layout its render-pass entry
+            // declares, and seed the ones that LOAD.
+            //
+            // The two cases are not the same, and conflating them loses a frame's work. A FIRST
+            // segment that loads starts from the attachment's GUEST contents, so it takes a
+            // buffer→image copy out of the staging this submit's `stage_extra_seeds` just filled. A
+            // CONTINUING segment (`PassLoad::Resident`) must keep what the earlier segments of this
+            // very pass rendered — the extras are never written back mid-pass, so their pixels exist
+            // only in these images, and re-seeding from guest RAM would discard them. It therefore
+            // gets a plain layout transition and no copy.
+            //
+            // A CLEARing attachment needs neither: its render-pass entry declares `UNDEFINED`, and
+            // the clear writes every pixel of the render area.
+            let resident_pass = matches!(load, PassLoad::Resident);
+            for (i, e) in draw.extra_targets.iter().enumerate() {
+                if e.clear.is_some() {
+                    continue;
+                }
+                let Some(surface) = ss.extras.get(i) else { continue };
+                let (old_layout, src_access, src_stage) = if resident_pass {
+                    (
+                        vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                        vk::AccessFlags::TRANSFER_READ,
+                        vk::PipelineStageFlags::TRANSFER,
+                    )
+                } else {
+                    (
+                        vk::ImageLayout::UNDEFINED,
+                        vk::AccessFlags::empty(),
+                        vk::PipelineStageFlags::TOP_OF_PIPE,
+                    )
+                };
+                let to_dst = vk::ImageMemoryBarrier::default()
+                    .old_layout(old_layout)
+                    .new_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
+                    .src_access_mask(src_access)
+                    .dst_access_mask(vk::AccessFlags::TRANSFER_WRITE)
+                    .image(surface.image)
+                    .subresource_range(color_range());
+                dev.cmd_pipeline_barrier(
+                    ss.cmd,
+                    src_stage,
+                    vk::PipelineStageFlags::TRANSFER,
+                    vk::DependencyFlags::empty(),
+                    &[],
+                    &[],
+                    &[to_dst],
+                );
+                if !resident_pass {
+                    // `buffer_row_length` is in TEXELS, and the guest's pitch is in bytes — a padded
+                    // attachment (the ordinary case for a driver-allocated image) would otherwise be
+                    // read as packed and every row would shear. `buffer_row_length_for` returns 0
+                    // for a pitch that is not a whole number of texels, which Vulkan reads as
+                    // "tightly packed"; the decoder already refused such a pitch, so 0 here means
+                    // packed and nothing else.
+                    let region = vk::BufferImageCopy::default()
+                        .buffer_row_length(buffer_row_length_for(surface.format, surface.row_pitch))
+                        .image_subresource(
+                            vk::ImageSubresourceLayers::default()
+                                .aspect_mask(vk::ImageAspectFlags::COLOR)
+                                .mip_level(0)
+                                .base_array_layer(0)
+                                .layer_count(1),
+                        )
+                        .image_extent(vk::Extent3D { width, height, depth: 1 });
+                    dev.cmd_copy_buffer_to_image(
+                        ss.cmd,
+                        surface.staging,
+                        surface.image,
+                        vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                        &[region],
+                    );
+                }
+            }
+
             // Item-6 gate 6: seed the color image with the render target's CURRENT contents so the
             // pass can LOAD them and this segment's draws land on top. The pixels are already in
             // `ss.readback`'s persistent mapping (staged + flushed by the caller), so this is a plain
@@ -10390,6 +10917,40 @@ impl HostGpu {
             let depth_clear = vk::ClearValue {
                 depth_stencil: vk::ClearDepthStencilValue { depth: 1.0, stencil: 0 },
             };
+            // ABI 0.32 MRT: clear values are indexed BY ATTACHMENT, so the array is built in the
+            // same order `build_render_pass` lays the attachments out — `[color0, extra1, …,
+            // depth]` single-sample, `[msaa0, resolve0, msaa1, resolve1, …, depth]` under MSAA. With
+            // no extras it reproduces the four fixed arrays this used to pick between, entry for
+            // entry, so a single-target segment begins exactly the pass it always did.
+            //
+            // Every extra gets an entry whether or not it clears: an attachment whose load-op is
+            // LOAD ignores its value, but the array must still be long enough to reach the entries
+            // after it — the same reason attachment 0 has always carried an entry it ignores under
+            // LOAD. The value uses that attachment's OWN format, because `clear_color_value` picks
+            // the union arm from the format and the `float32` arm on an integer target is undefined
+            // behaviour, not a wrong colour.
+            let msaa_pass = ss.samples > 1;
+            let mut clears_v: Vec<vk::ClearValue> = Vec::with_capacity(
+                1 + usize::from(msaa_pass) + draw.extra_targets.len() * (1 + usize::from(msaa_pass))
+                    + usize::from(with_depth),
+            );
+            clears_v.push(color_clear);
+            if msaa_pass {
+                clears_v.push(color_clear);
+            }
+            for (i, e) in draw.extra_targets.iter().enumerate() {
+                let fmt = ss.extras.get(i).map(|x| x.format).unwrap_or(ss.format);
+                let cv = vk::ClearValue {
+                    color: clear_color_value(fmt, e.clear.unwrap_or([0.0; 4])),
+                };
+                clears_v.push(cv);
+                if msaa_pass {
+                    clears_v.push(cv);
+                }
+            }
+            if with_depth {
+                clears_v.push(depth_clear);
+            }
             let clears_depth = [color_clear, depth_clear];
             let clears_color = [color_clear];
             // ABI 0.25: clear values are indexed BY ATTACHMENT, and MSAA inserts the resolve target at
@@ -10403,12 +10964,21 @@ impl HostGpu {
             // happens to own a depth image: PASS RESIDENCY attaches depth lazily and keeps it for the
             // whole target, so a depth-less segment renders through the colour-only framebuffer even
             // when a depth attachment exists alongside it.
-            let clears: &[vk::ClearValue] = match (ss.samples > 1, with_depth) {
-                (true, true) => &clears_msaa_depth,
-                (true, false) => &clears_msaa_color,
-                (false, true) => &clears_depth,
-                (false, false) => &clears_color,
-            };
+            let clears: &[vk::ClearValue] = &clears_v;
+            // The four fixed arrays are kept as the statement of what the dynamic list must produce
+            // for a single-target pass — asserted here rather than trusted, because a mismatch is a
+            // begin-pass with the wrong clear count, which validation catches and a release build
+            // renders through.
+            debug_assert_eq!(
+                clears.len(),
+                match (ss.samples > 1, with_depth) {
+                    (true, true) => clears_msaa_depth.len(),
+                    (true, false) => clears_msaa_color.len(),
+                    (false, true) => clears_depth.len(),
+                    (false, false) => clears_color.len(),
+                } + draw.extra_targets.len() * (1 + usize::from(ss.samples > 1)),
+                "clear values must be one per attachment, in attachment order"
+            );
             // Restrict the pass's load/store to what this segment actually touches — but ONLY under
             // LOAD, where everything outside keeps the pixels the image already holds. A CLEAR pass
             // must keep the full area or the clear would silently cover part of the frame.
@@ -10744,6 +11314,16 @@ impl HostGpu {
         // command-list draw here, so this is defense-in-depth.
         if draw.geometry.is_some() {
             return Err("render_forwarded_zerocopy: geometry draws use the copy present path".into());
+        }
+        // ABI 0.32 MRT for the same reason, one field over: this path writes ONE surface straight
+        // into the guest's imported pages and builds no framebuffer, so it cannot render colour
+        // attachments 1..N. Refusing is the point — rendering attachment 0 and dropping the rest is
+        // precisely the defect MRT was built to remove. The device already routes an MRT submit to
+        // the copy present path; this is defense-in-depth.
+        if !draw.extra_targets.is_empty() {
+            return Err(
+                "render_forwarded_zerocopy: multi-target passes use the copy present path".into(),
+            );
         }
         // See the safety note: the import rounds the span UP, and only a page-sized alignment keeps it
         // inside the mapping the device validated. Refusing costs one staged copy on the fallback
@@ -11085,6 +11665,10 @@ impl HostGpu {
             cmd,
             fence,
             size,
+            // ABI 0.32: attached lazily by `ensure_extras`, exactly as depth is — a target is not
+            // committed to an attachment set for its life, and most never get one at all.
+            extras: Vec::new(),
+            extras_shape: Vec::new(),
             has_depth: false,
             depth_image: vk::Image::null(),
             depth_mem: vk::DeviceMemory::null(),
@@ -11109,6 +11693,257 @@ impl HostGpu {
     /// `render_pass` only has to be *compatible* with the framebuffer being built (same attachment
     /// formats/samples) — load ops and layouts are explicitly excluded from render-pass compatibility,
     /// so whichever load variant the caller resolved is a valid template.
+    /// Make `ss.extras` match the ABI 0.32 attachment set this segment asks for, building the
+    /// surfaces on first use and rebuilding them when the SHAPE changes (count, format or pitch).
+    ///
+    /// Rebuilding rather than growing is deliberate. These attachments are not a cache of anything —
+    /// they are the pass's targets, and a pass that changed its G-buffer layout is a different pass;
+    /// keeping stale surfaces around to maybe match again would mean carrying N sets of images per
+    /// render target for a workload that, in practice, uses one. The `extras_shape` comparison makes
+    /// the steady state (the same G-buffer every frame) a pointer-free `==` and no allocation at all.
+    ///
+    /// Every framebuffer that referenced the old views is dropped with them, or it would keep image
+    /// views the next `vkCreateFramebuffer` has already replaced — which validation catches but a
+    /// release build renders through.
+    fn ensure_extras(
+        &self,
+        ss: &mut SizedScratch,
+        extras: &[ExtraColorTarget],
+        width: u32,
+        height: u32,
+    ) -> R<()> {
+        let want: Vec<(u32, u32)> = extras.iter().map(|e| (e.format, e.row_pitch)).collect();
+        if ss.extras_shape == want {
+            return Ok(());
+        }
+        let dev = &self.device;
+        // SAFETY: the caller holds the scratch lock and no submit against this surface is in flight
+        // (the previous one was fence-waited before the lock was re-taken).
+        unsafe {
+            for e in &ss.extras {
+                e.destroy(dev);
+            }
+            // The framebuffers name the old views; they cannot outlive them.
+            dev.destroy_framebuffer(ss.framebuffer, None);
+            dev.destroy_framebuffer(ss.framebuffer_depth, None);
+        }
+        ss.extras.clear();
+        ss.extras_shape.clear();
+        ss.framebuffer = vk::Framebuffer::null();
+        ss.framebuffer_depth = vk::Framebuffer::null();
+
+        for e in extras {
+            match self.build_extra_surface(e, width, height, ss.samples) {
+                Ok(surface) => {
+                    ss.extras.push(surface);
+                    ss.extras_shape.push((e.format, e.row_pitch));
+                }
+                Err(err) => {
+                    // Free the partial set rather than leaving the surface half-armed: `SizedScratch`
+                    // has no `Drop`, so an early return here would leak every attachment already
+                    // built AND leave `extras_shape` claiming a set that does not exist.
+                    // SAFETY: as above — nothing built in this loop has been submitted.
+                    unsafe {
+                        for built in &ss.extras {
+                            built.destroy(dev);
+                        }
+                    }
+                    ss.extras.clear();
+                    ss.extras_shape.clear();
+                    return Err(err);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// One [`ExtraSurface`]: a colour-attachment image in the guest's own format, its multisample
+    /// twin when the pass is multisampled, and the host-visible staging buffer that carries pixels
+    /// in for a LOAD and out on write-back.
+    ///
+    /// Built into locals and only assembled at the end, so any early `?` frees its own partials —
+    /// the same discipline the depth attachment and the MSAA image already follow.
+    fn build_extra_surface(
+        &self,
+        e: &ExtraColorTarget,
+        width: u32,
+        height: u32,
+        samples: u32,
+    ) -> R<ExtraSurface> {
+        let dev = &self.device;
+        let format = map_tex_format(e.format);
+        let size = u64::from(e.row_pitch) * u64::from(height);
+        if size == 0 {
+            return Err("extra colour attachment has a zero-byte footprint".into());
+        }
+        // The RAII guard's generic image/buffer slots hold each object as it is created, so any
+        // early `?` below frees exactly what was built. The MSAA twin parks in the depth slots for
+        // the same reason `build_sized_scratch` does — they are free handles, not depth semantics.
+        let mut sc = RenderScratch::new(dev);
+
+        // TRANSFER_SRC and _DST both: SRC for the write-back (image → staging), DST for the seed
+        // (staging → image) a LOAD attachment needs. SAMPLED is deliberately absent — nothing reads
+        // these as textures; an app that wants to sample its G-buffer forwards it back as a texture.
+        let image = unsafe {
+            dev.create_image(
+                &vk::ImageCreateInfo::default()
+                    .image_type(vk::ImageType::TYPE_2D)
+                    .format(format)
+                    .extent(vk::Extent3D { width, height, depth: 1 })
+                    .mip_levels(1)
+                    .array_layers(1)
+                    .samples(vk::SampleCountFlags::TYPE_1)
+                    .tiling(vk::ImageTiling::OPTIMAL)
+                    .usage(
+                        vk::ImageUsageFlags::COLOR_ATTACHMENT
+                            | vk::ImageUsageFlags::TRANSFER_SRC
+                            | vk::ImageUsageFlags::TRANSFER_DST,
+                    )
+                    .initial_layout(vk::ImageLayout::UNDEFINED),
+                None,
+            )?
+        };
+        sc.image = image;
+        let req = unsafe { dev.get_image_memory_requirements(image) };
+        let mem = unsafe {
+            dev.allocate_memory(
+                &vk::MemoryAllocateInfo::default()
+                    .allocation_size(req.size)
+                    .memory_type_index(
+                        self.find_mem(req.memory_type_bits, vk::MemoryPropertyFlags::DEVICE_LOCAL)?,
+                    ),
+                None,
+            )?
+        };
+        sc.img_mem = mem;
+        unsafe { dev.bind_image_memory(image, mem, 0)? };
+        let view = unsafe {
+            dev.create_image_view(
+                &vk::ImageViewCreateInfo::default()
+                    .image(image)
+                    .view_type(vk::ImageViewType::TYPE_2D)
+                    .format(format)
+                    .subresource_range(color_range()),
+                None,
+            )?
+        };
+        sc.view = view;
+
+        // Host-visible staging. HOST_COHERENT if the driver offers it, else HOST_CACHED with explicit
+        // flush/invalidate — the same two-way choice the target's readback buffer makes.
+        let staging = unsafe {
+            dev.create_buffer(
+                &vk::BufferCreateInfo::default()
+                    .size(size)
+                    .usage(vk::BufferUsageFlags::TRANSFER_SRC | vk::BufferUsageFlags::TRANSFER_DST)
+                    .sharing_mode(vk::SharingMode::EXCLUSIVE),
+                None,
+            )?
+        };
+        sc.readback = staging;
+        let sreq = unsafe { dev.get_buffer_memory_requirements(staging) };
+        let (staging_mem, staging_coherent) = {
+            let want = vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT;
+            match self.find_mem(sreq.memory_type_bits, want) {
+                Ok(idx) => (
+                    unsafe {
+                        dev.allocate_memory(
+                            &vk::MemoryAllocateInfo::default()
+                                .allocation_size(sreq.size)
+                                .memory_type_index(idx),
+                            None,
+                        )?
+                    },
+                    true,
+                ),
+                Err(_) => (
+                    unsafe {
+                        dev.allocate_memory(
+                            &vk::MemoryAllocateInfo::default()
+                                .allocation_size(sreq.size)
+                                .memory_type_index(self.find_mem(
+                                    sreq.memory_type_bits,
+                                    vk::MemoryPropertyFlags::HOST_VISIBLE,
+                                )?),
+                            None,
+                        )?
+                    },
+                    false,
+                ),
+            }
+        };
+        sc.rb_mem = staging_mem;
+        unsafe { dev.bind_buffer_memory(staging, staging_mem, 0)? };
+        let staging_ptr = unsafe {
+            dev.map_memory(staging_mem, 0, size, vk::MemoryMapFlags::empty())? as usize
+        };
+
+        // The multisample twin. `pResolveAttachments` must be as long as `pColorAttachments`, so
+        // under MSAA every target gets one; a single-sample pass leaves all three null.
+        let (msaa_image, msaa_mem, msaa_view) = if samples > 1 {
+            let mimg = unsafe {
+                dev.create_image(
+                    &vk::ImageCreateInfo::default()
+                        .image_type(vk::ImageType::TYPE_2D)
+                        .format(format)
+                        .extent(vk::Extent3D { width, height, depth: 1 })
+                        .mip_levels(1)
+                        .array_layers(1)
+                        .samples(vk_sample_flags(samples))
+                        .tiling(vk::ImageTiling::OPTIMAL)
+                        .usage(vk::ImageUsageFlags::COLOR_ATTACHMENT)
+                        .initial_layout(vk::ImageLayout::UNDEFINED),
+                    None,
+                )?
+            };
+            sc.depth_image = mimg;
+            let mreq = unsafe { dev.get_image_memory_requirements(mimg) };
+            let mmem = unsafe {
+                dev.allocate_memory(
+                    &vk::MemoryAllocateInfo::default()
+                        .allocation_size(mreq.size)
+                        .memory_type_index(
+                            self.find_mem(mreq.memory_type_bits, vk::MemoryPropertyFlags::DEVICE_LOCAL)?,
+                        ),
+                    None,
+                )?
+            };
+            sc.depth_mem = mmem;
+            unsafe { dev.bind_image_memory(mimg, mmem, 0)? };
+            let mview = unsafe {
+                dev.create_image_view(
+                    &vk::ImageViewCreateInfo::default()
+                        .image(mimg)
+                        .view_type(vk::ImageViewType::TYPE_2D)
+                        .format(format)
+                        .subresource_range(color_range()),
+                    None,
+                )?
+            };
+            sc.depth_view = mview;
+            (mimg, mmem, mview)
+        } else {
+            (vk::Image::null(), vk::DeviceMemory::null(), vk::ImageView::null())
+        };
+
+        sc.disarm();
+        Ok(ExtraSurface {
+            image,
+            mem,
+            view,
+            msaa_image,
+            msaa_mem,
+            msaa_view,
+            staging,
+            staging_mem,
+            staging_ptr,
+            staging_coherent,
+            size,
+            format,
+            row_pitch: e.row_pitch,
+        })
+    }
+
     fn ensure_framebuffer(
         &self,
         ss: &mut SizedScratch,
@@ -11123,11 +11958,32 @@ impl HostGpu {
         // becomes the resolve entry. `ss.samples` is fixed for the surface's life, so the two can
         // never disagree.
         let msaa = ss.samples > 1;
+        // ABI 0.32 MRT: the view list is built to match `build_render_pass`'s attachment order —
+        // `[color0, extra1, …]` single-sample, `[msaa0, resolve0, msaa1, resolve1, …]` under MSAA.
+        // With no extras it yields exactly the two fixed arrays this used to hold, which is what
+        // keeps the single-target framebuffer bit-identical. `ensure_extras` has already dropped both
+        // cached framebuffers if the attachment set changed, so a cached handle here always names
+        // views that still exist.
+        let views_for = |ss: &SizedScratch| -> Vec<vk::ImageView> {
+            let mut v = Vec::with_capacity(1 + ss.extras.len() * 2 + usize::from(msaa));
+            if msaa {
+                v.push(ss.msaa_view);
+                v.push(ss.view);
+            } else {
+                v.push(ss.view);
+            }
+            for e in &ss.extras {
+                if msaa {
+                    v.push(e.msaa_view);
+                }
+                v.push(e.view);
+            }
+            v
+        };
         if !with_depth {
             if ss.framebuffer == vk::Framebuffer::null() {
-                let single = [ss.view];
-                let resolved = [ss.msaa_view, ss.view];
-                let views: &[vk::ImageView] = if msaa { &resolved } else { &single };
+                let views = views_for(ss);
+                let views: &[vk::ImageView] = &views;
                 ss.framebuffer = unsafe {
                     dev.create_framebuffer(
                         &vk::FramebufferCreateInfo::default()
@@ -11213,9 +12069,11 @@ impl HostGpu {
             }
         }
         if ss.framebuffer_depth == vk::Framebuffer::null() {
-            let single = [ss.view, ss.depth_view];
-            let resolved = [ss.msaa_view, ss.view, ss.depth_view];
-            let views: &[vk::ImageView] = if msaa { &resolved } else { &single };
+            // Same order as the colour-only list, with depth LAST — which is where
+            // `build_render_pass` puts it whatever the extra count is.
+            let mut views = views_for(ss);
+            views.push(ss.depth_view);
+            let views: &[vk::ImageView] = &views;
 
             ss.framebuffer_depth = unsafe {
                 dev.create_framebuffer(
@@ -11263,6 +12121,17 @@ impl HostGpu {
     ) -> R<(Frame, Option<DmaBufExport>)> {
         if export && self.external_fd.is_none() {
             return Err("device does not support external-memory fd export".into());
+        }
+        // ABI 0.32 MRT: this is the UNCACHED executor — it builds one colour image, one framebuffer
+        // and one readback, and has no place to put attachments 1..N. It refuses rather than
+        // rendering target 0 and losing the others, exactly as it already refuses a descriptor-set
+        // draw it cannot bind. The cached path (`render_forwarded_cached_present`) is the only route
+        // that serves MRT, and it is the route the device takes.
+        if !draw.extra_targets.is_empty() {
+            return Err(
+                "uncached executor: multi-target passes need the cached path (scratch cache off?)"
+                    .into(),
+            );
         }
         // Item 9: the color target format is caller-chosen (RGBA8 scanout by default; fp16/RG/… for
         // GLES3 render targets). `export` (dma-buf scanout) is only ever RGBA8, so bpp tracks `format`.
@@ -13387,6 +14256,7 @@ mod tests {
         ];
         let draws = [DrawCmd { count: 6, instance_count: 1, first: 0, vertex_offset: 0, viewport: [0.0; 4], scissor: [0; 4], depth_range: None, first_instance: 0 }];
         let draw = ForwardedDraw {
+            extra_targets: &[],
             vertex_spirv: &vs,
             vertex_entry: c"main",
             fragment_spirv: &fs,
@@ -13582,6 +14452,7 @@ mod tests {
         let (w, h) = (64u32, 64u32);
         let bg = [0.0, 0.0, 0.0, 1.0];
         let bad = ForwardedDraw {
+            extra_targets: &[],
             vertex_spirv: &shaders::TRIANGLE_SPV,
             vertex_entry: c"no_such_entry", // valid module, but no such OpEntryPoint
             fragment_spirv: &shaders::TRIANGLE_SPV,
@@ -13697,6 +14568,7 @@ fn main(@location(0) c: vec3<f32>) -> @location(0) vec4<f32> {
         let attrs = mesh_attrs();
         let draws = [DrawCmd { count: 3, instance_count: 1, first: 0, vertex_offset: 0, viewport: [0.0; 4], scissor: [0; 4], depth_range: None, first_instance: 0 }];
         let draw = ForwardedDraw {
+            extra_targets: &[],
             vertex_spirv: &vs,
             vertex_entry: c"main",
             fragment_spirv: &fs,
@@ -13823,6 +14695,7 @@ fn main(@location(0) c: vec3<f32>) -> @location(0) vec4<f32> {
             DrawCmd { count: 6, instance_count: 1, first: 0, vertex_offset: 4, viewport: [hw, 0.0, hw, h as f32], scissor: [0; 4], depth_range: None, first_instance: 0 },
         ];
         let draw = ForwardedDraw {
+            extra_targets: &[],
             vertex_spirv: &vs,
             vertex_entry: c"main",
             fragment_spirv: &fs,
@@ -13921,6 +14794,7 @@ fn main(@location(0) c: vec3<f32>) -> @location(0) vec4<f32> {
 
         let center = |depth: Option<DepthState>| -> [u8; 4] {
             let draw = ForwardedDraw {
+                extra_targets: &[],
                 vertex_spirv: &vs,
                 vertex_entry: c"main",
                 fragment_spirv: &fs,
@@ -14046,6 +14920,7 @@ fn main(@location(0) c: vec3<f32>) -> @location(0) vec4<f32> {
         };
         let render = |m: &[u8]| {
             let draw = ForwardedDraw {
+                extra_targets: &[],
                 vertex_spirv: &vs,
                 vertex_entry: c"main",
                 fragment_spirv: &fs,
@@ -14154,6 +15029,7 @@ fn main(@location(0) c: vec3<f32>) -> @location(0) vec4<f32> {
         ];
         let draws = [DrawCmd { count: 6, instance_count: 1, first: 0, vertex_offset: 0, viewport: [0.0; 4], scissor: [0; 4], depth_range: None, first_instance: 0 }];
         let draw = ForwardedDraw {
+            extra_targets: &[],
             vertex_spirv: &vs,
             vertex_entry: c"main",
             fragment_spirv: &fs,
@@ -14289,6 +15165,7 @@ fn main(@location(0) c: vec3<f32>) -> @location(0) vec4<f32> {
                 ident: None,
             }];
             let draw = ForwardedDraw {
+                extra_targets: &[],
                 vertex_spirv: &vs,
                 vertex_entry: c"main",
                 fragment_spirv: &fs,
@@ -14404,6 +15281,7 @@ fn main(@location(0) c: vec3<f32>) -> @location(0) vec4<f32> {
         // other's surface — these two frames differ only by the clear rect, which is the whole point.
         let render = |clear_rect: Option<[i32; 4]>, target: u64| -> Vec<u8> {
             let draw = ForwardedDraw {
+                extra_targets: &[],
                 vertex_spirv: &vs,
                 vertex_entry: c"main",
                 fragment_spirv: &fs,
@@ -14519,6 +15397,7 @@ fn main(@location(0) c: vec3<f32>) -> @location(0) vec4<f32> {
 
         let render = |constants: [f32; 4]| -> [u8; 4] {
             let draw = ForwardedDraw {
+                extra_targets: &[],
                 vertex_spirv: &vs,
                 vertex_entry: c"main",
                 fragment_spirv: &fs,
@@ -14666,6 +15545,7 @@ fn main(@location(0) c: vec3<f32>) -> @location(0) vec4<f32> {
                 ident: None,
             }];
             let draw = ForwardedDraw {
+                extra_targets: &[],
                 vertex_spirv: &vs,
                 vertex_entry: c"main",
                 fragment_spirv: &fs,
@@ -14790,6 +15670,7 @@ fn main(@location(0) c: vec3<f32>) -> @location(0) vec4<f32> {
                 ident: None,
             }];
             let draw = ForwardedDraw {
+                extra_targets: &[],
                 vertex_spirv: &vs,
                 vertex_entry: c"main",
                 fragment_spirv: &fs,
@@ -14900,6 +15781,7 @@ fn main(@location(0) c: vec3<f32>) -> @location(0) vec4<f32> {
         // One whole-pass submit into `target`, returning the frame it wrote back.
         let pass = |verts: &[u8], depth_load: bool, load: PassLoad<'_>, target: u64| -> Vec<u8> {
             let draw = ForwardedDraw {
+                extra_targets: &[],
                 vertex_spirv: &vs,
                 vertex_entry: c"main",
                 fragment_spirv: &fs,
@@ -15041,6 +15923,7 @@ fn main(@location(0) c: vec3<f32>) -> @location(0) vec4<f32> {
                 DrawCmd { count: 3, instance_count: 1, first: 3, vertex_offset: 0, viewport: [0.0; 4], scissor: [0; 4], depth_range: r1, first_instance: 0 },
             ];
             let draw = ForwardedDraw {
+                extra_targets: &[],
                 vertex_spirv: &vs,
                 vertex_entry: c"main",
                 fragment_spirv: &fs,
@@ -15188,6 +16071,7 @@ fn main(@location(0) c: vec3<f32>) -> @location(0) vec4<f32> {
 
         let render = |draws: &[DrawCmd]| -> Frame {
             let draw = ForwardedDraw {
+                extra_targets: &[],
                 vertex_spirv: &vs,
                 vertex_entry: c"main",
                 fragment_spirv: &fs,
@@ -15324,6 +16208,7 @@ fn main(@location(0) c: vec3<f32>) -> @location(0) vec4<f32> {
         }];
         let flat = {
             let draw = ForwardedDraw {
+                extra_targets: &[],
                 vertex_spirv: &vs,
                 vertex_entry: c"main",
                 fragment_spirv: &fs,
@@ -15524,6 +16409,7 @@ fn main(@location(0) c: vec3<f32>) -> @location(0) vec4<f32> {
                 ident: None,
             }];
             let draw = ForwardedDraw {
+                extra_targets: &[],
                 vertex_spirv: &vs,
                 vertex_entry: c"main",
                 fragment_spirv: &fs,
@@ -15667,6 +16553,7 @@ fn main(@location(0) c: vec3<f32>) -> @location(0) vec4<f32> {
                 ident: Some(0x9111_D0E5_10AD_1234),
             }];
             let draw = ForwardedDraw {
+                extra_targets: &[],
                 vertex_spirv: &vs,
                 vertex_entry: c"main",
                 fragment_spirv: &fs,
@@ -15847,6 +16734,7 @@ fn main(@location(0) c: vec3<f32>) -> @location(0) vec4<f32> {
                 ident: Some(WINDOW),
             }];
             let draw = ForwardedDraw {
+                extra_targets: &[],
                 vertex_spirv: &vs,
                 vertex_entry: c"main",
                 fragment_spirv: &fs,
@@ -15961,6 +16849,7 @@ fn main(@location(0) c: vec3<f32>) -> @location(0) vec4<f32> {
         let centroid_x = |off: [f32; 4]| -> f32 {
             let ubo: Vec<u8> = off.iter().flat_map(|f| f.to_le_bytes()).collect();
             let draw = ForwardedDraw {
+                extra_targets: &[],
                 vertex_spirv: &vs,
                 vertex_entry: c"main",
                 fragment_spirv: &fs,
@@ -16054,6 +16943,7 @@ fn main(@location(0) c: vec3<f32>) -> @location(0) vec4<f32> {
         let centroid_x = |off: [f32; 4]| -> f32 {
             let ssbo: Vec<u8> = off.iter().flat_map(|f| f.to_le_bytes()).collect();
             let draw = ForwardedDraw {
+                extra_targets: &[],
                 vertex_spirv: &vs,
                 vertex_entry: c"main",
                 fragment_spirv: &fs,
@@ -16150,6 +17040,7 @@ fn main(@location(0) c: vec3<f32>) -> @location(0) vec4<f32> {
             let ubo: Vec<u8> = [ux, 0.0, 0.0, 0.0].iter().flat_map(|f| f.to_le_bytes()).collect();
             let ssbo: Vec<u8> = [0.0, sy, 0.0, 0.0].iter().flat_map(|f| f.to_le_bytes()).collect();
             let draw = ForwardedDraw {
+                extra_targets: &[],
                 vertex_spirv: &vs,
                 vertex_entry: c"main",
                 fragment_spirv: &fs,
@@ -16259,6 +17150,7 @@ fn main(@location(0) c: vec3<f32>) -> @location(0) vec4<f32> {
         let render = |off: [f32; 4]| -> Frame {
             let ubo: Vec<u8> = off.iter().flat_map(|f| f.to_le_bytes()).collect();
             let draw = ForwardedDraw {
+                extra_targets: &[],
                 vertex_spirv: &vs,
                 vertex_entry: c"main",
                 fragment_spirv: &fs,
@@ -16376,6 +17268,7 @@ fn main(@location(0) c: vec3<f32>) -> @location(0) vec4<f32> {
 
         let lit = |rf: u32| -> u32 {
             let draw = ForwardedDraw {
+                extra_targets: &[],
                 vertex_spirv: &vs,
                 vertex_entry: c"main",
                 fragment_spirv: &fs,
@@ -16457,6 +17350,7 @@ fn main(@location(0) c: vec3<f32>) -> @location(0) vec4<f32> {
 
         let centre = |rf: u32| -> [u8; 4] {
             let draw = ForwardedDraw {
+                extra_targets: &[],
                 vertex_spirv: &vs,
                 vertex_entry: c"main",
                 fragment_spirv: &fs,
@@ -16550,6 +17444,7 @@ fn main(@location(0) c: vec3<f32>) -> @location(0) vec4<f32> {
                 vk::BlendOp::ADD.as_raw() as u32,
             );
         let draw = ForwardedDraw {
+            extra_targets: &[],
             vertex_spirv: &vs,
             vertex_entry: c"main",
             fragment_spirv: &fs,
@@ -16626,6 +17521,7 @@ fn main(@location(0) c: vec3<f32>) -> @location(0) vec4<f32> {
 
         let centre = |rf: u32| -> [u8; 4] {
             let draw = ForwardedDraw {
+                extra_targets: &[],
                 vertex_spirv: &vs,
                 vertex_entry: c"main",
                 fragment_spirv: &fs,
@@ -16723,6 +17619,7 @@ fn main(@location(0) c: vec3<f32>) -> @location(0) vec4<f32> {
 
         let sample = |cfg: SamplerCfg| -> ([u8; 4], [u8; 4]) {
             let draw = ForwardedDraw {
+                extra_targets: &[],
                 vertex_spirv: &vs,
                 vertex_entry: c"main",
                 fragment_spirv: &fs,
@@ -16846,6 +17743,7 @@ fn main(@location(0) c: vec3<f32>) -> @location(0) vec4<f32> {
             Texture { width: 1, height: 1, rgba: &blue, format: vk::Format::R8G8B8A8_UNORM, sampler: nearest, desc_id: None, swizzle: vk::ComponentMapping::default(), row_pitch: 0, ident: None },
         ];
         let draw = ForwardedDraw {
+            extra_targets: &[],
             vertex_spirv: &vs,
             vertex_entry: c"main",
             fragment_spirv: &fs,
@@ -16899,6 +17797,147 @@ fn main(@location(0) c: vec3<f32>) -> @location(0) vec4<f32> {
     /// of over its predecessor, a band would be missing or the wrong colour — and the two runs would
     /// diverge. Distinct target addresses keep the sequential run's resident surface from being the
     /// one the batched run then draws onto.
+    /// **ABI 0.32 MULTIPLE RENDER TARGETS on the GPU** — the whole feature, end to end.
+    ///
+    /// One pass, two colour attachments, one fragment shader writing a DIFFERENT colour to each
+    /// `@location`. Everything MRT adds is measured at once, and each assertion fails distinctly:
+    ///
+    /// * **Attachment 1 exists and receives location 1.** Before this, a second `@location` had
+    ///   nowhere to go: the ICD dropped the pass and the app saw a frame that never rendered.
+    /// * **Outputs are not crossed.** The two targets get different colours, so a framebuffer built
+    ///   in the wrong order — or a pipeline whose blend array is one entry short — shows up as the
+    ///   same colour twice.
+    /// * **The load-op is PER ATTACHMENT.** Attachment 0 LOADs a blue preload; attachment 1 CLEARs to
+    ///   yellow. Outside the quad each keeps its own, which a shared load-op cannot produce.
+    /// * **The write mask is PER ATTACHMENT** (`glColorMaski`, core in GL 3.0). The second render
+    ///   masks attachment 1 down to RG while attachment 0 stays RGBA; the blue channel of the extra
+    ///   must then survive from its clear while attachment 0 is unchanged from the first render.
+    /// * **The write-back reaches guest memory.** The extra's pixels are read out of the buffer the
+    ///   caller owns, not out of a host image — without that half the app reads what it wrote last
+    ///   frame, which is the original defect with more steps.
+    #[test]
+    #[ignore = "needs a Vulkan GPU"]
+    fn forwarded_two_colour_attachments_render_and_write_back_on_gpu() {
+        use infinigpu_abi::wire::color_write_mask as CWM;
+        let gpu = match HostGpu::open() {
+            Ok(g) => g,
+            Err(e) => {
+                eprintln!("skipping: no GPU ({e})");
+                return;
+            }
+        };
+        let vs = compile_wgsl(
+            "@vertex fn main(@location(0) p: vec2<f32>) -> @builtin(position) vec4<f32> {\n\
+               return vec4<f32>(p, 0.0, 1.0);\n}",
+            naga::ShaderStage::Vertex,
+        );
+        // Two outputs, deliberately different in every channel: attachment 0 gets red, attachment 1
+        // gets white. White is chosen so masking attachment 1 to RG has something to remove.
+        let fs = compile_wgsl(
+            "struct FOut { @location(0) a0: vec4<f32>, @location(1) a1: vec4<f32> };\n\
+             @fragment fn main() -> FOut {\n\
+               return FOut(vec4<f32>(1.0, 0.0, 0.0, 1.0), vec4<f32>(1.0, 1.0, 1.0, 1.0));\n}",
+            naga::ShaderStage::Fragment,
+        );
+        use infinigpu_abi::wire::vk_vformat as V;
+        let attrs = [VertexAttr { location: 0, format: V::R32G32_SFLOAT, offset: 0, per_instance: false }];
+        // A centred box, so both attachments keep a border the draw never touches — that border is
+        // what proves the per-attachment load-op.
+        let quad: [[f32; 2]; 4] = [[-0.4, -0.4], [0.4, -0.4], [0.4, 0.4], [-0.4, 0.4]];
+        let verts: Vec<u8> = quad.iter().flat_map(|v| v.iter().flat_map(|f| f.to_le_bytes())).collect();
+        let indices: [u16; 6] = [0, 1, 2, 0, 2, 3];
+        let index_data: Vec<u8> = indices.iter().flat_map(|i| i.to_le_bytes()).collect();
+        let draws = [DrawCmd { count: 6, instance_count: 1, first: 0, vertex_offset: 0, viewport: [0.0; 4], scissor: [0; 4], depth_range: None, first_instance: 0 }];
+        let (w, h) = (64u32, 64u32);
+        // Attachment 0 starts opaque blue and LOADs it; attachment 1 CLEARs to yellow.
+        let preload: Vec<u8> = (0..(w * h) as usize).flat_map(|_| [0u8, 0, 255, 255]).collect();
+
+        // `extra_pixels` is the guest buffer this attachment writes back into — here an ordinary
+        // Vec, which is exactly the shape the device hands over after resolving the res_id: a host
+        // address plus a length, live for the whole call.
+        let render = |write_mask: u32, target: u64| -> (Vec<u8>, Vec<u8>) {
+            let mut extra_pixels = vec![0u8; (w * h * 4) as usize];
+            let extras = [ExtraColorTarget {
+                guest_pixels: (extra_pixels.as_mut_ptr() as usize, extra_pixels.len()),
+                format: infinigpu_abi::wire::tex_format::RGBA8_UNORM,
+                width: w,
+                height: h,
+                row_pitch: w * 4,
+                clear: Some([1.0, 1.0, 0.0, 1.0]), // yellow, and NOT attachment 0's load
+                blend_flags: 0,
+                write_mask,
+            }];
+            let draw = ForwardedDraw {
+                extra_targets: &extras,
+                vertex_spirv: &vs,
+                vertex_entry: c"main",
+                fragment_spirv: &fs,
+                fragment_entry: c"main",
+                vertex_count: 0,
+                topology: 0,
+                geometry: Some(Geometry {
+                    vertex_data: &verts,
+                    vertex_stride: 8,
+                    attrs: &attrs,
+                    index_data: &index_data,
+                    index_u32: false,
+                    draws: &draws,
+                    depth: None,
+                    push_constants: &[],
+                    textures: &[],
+                    tex_binding: 0,
+                    uniforms: vec![],
+                    storage: None,
+                    raster_flags: 0,
+                    polygon_mode: 0,
+                    input_flags: 0,
+                    color_write_mask: 0xf, // attachment 0 keeps RGBA in BOTH renders
+                    clear_rect: None,
+                    blend_constants: [0.0; 4],
+                    instance_data: &[],
+                    instance_stride: 0,
+                }),
+            };
+            let mut att0 = Vec::new();
+            gpu.render_forwarded_present(
+                w, h, /*bg*/ [0.0, 0.0, 0.0, 1.0],
+                PassLoad::Preload(&preload),
+                /*color_tag*/ 0, /*samples*/ 1, target, /*write_back*/ true, &draw,
+                |px| { att0.extend_from_slice(px); true },
+            )
+            .expect("MRT render");
+            (att0, extra_pixels)
+        };
+        let px = |f: &[u8], x: u32, y: u32| {
+            let o = ((y * w + x) * 4) as usize;
+            (f[o], f[o + 1], f[o + 2])
+        };
+
+        // Distinct target addresses per render, so the residency cache cannot hand the second run the
+        // first's surface — the two differ only by attachment 1's write mask.
+        let (a0, a1) = render(CWM::pack(CWM::RGBA), 0x1000);
+        assert_eq!(px(&a0, 32, 32), (255, 0, 0), "attachment 0 gets @location(0) — red");
+        assert_eq!(px(&a0, 4, 4), (0, 0, 255), "…and LOADs its own preload outside the quad");
+        assert_eq!(px(&a1, 32, 32), (255, 255, 255), "attachment 1 gets @location(1) — white, NOT red");
+        assert_eq!(px(&a1, 4, 4), (255, 255, 0), "…and CLEARs to its OWN colour outside the quad");
+
+        // Same pass, attachment 1 masked to RG. Its blue channel must keep the CLEAR's value (0),
+        // while attachment 0 — still RGBA — is bit-identical to the first render.
+        let (b0, b1) = render(CWM::pack(CWM::R | CWM::G), 0x2000);
+        assert_eq!(px(&b0, 32, 32), (255, 0, 0), "attachment 0 is untouched by attachment 1's mask");
+        assert_eq!(px(&b0, 4, 4), (0, 0, 255), "…including its border");
+        assert_eq!(
+            px(&b1, 32, 32),
+            (255, 255, 0),
+            "attachment 1 masked to RG: blue must stay at the clear value, not take the shader's 1.0"
+        );
+        assert_eq!(px(&b1, 4, 4), (255, 255, 0), "…and the untouched border is the clear either way");
+        eprintln!(
+            "forwarded_two_colour_attachments_render_and_write_back_on_gpu: OK \
+             (att0 red over a loaded blue, att1 white over its own yellow clear, per-attachment mask honoured)"
+        );
+    }
+
     #[test]
     #[ignore = "needs a Vulkan GPU"]
     fn forwarded_batch_matches_sequential_segments_on_gpu() {
@@ -16959,6 +17998,7 @@ fn main(@location(0) c: vec3<f32>) -> @location(0) vec4<f32> {
             verts: &'a [u8],
         ) -> ForwardedDraw<'a> {
             ForwardedDraw {
+                extra_targets: &[],
             vertex_spirv: vs,
             vertex_entry: c"main",
             fragment_spirv: fs,
@@ -17149,6 +18189,7 @@ fn main(@location(0) c: vec3<f32>) -> @location(0) vec4<f32> {
             verts: &'a [u8],
         ) -> ForwardedDraw<'a> {
             ForwardedDraw {
+                extra_targets: &[],
                 vertex_spirv: vs,
                 vertex_entry: c"main",
                 fragment_spirv: fs,
@@ -17312,6 +18353,7 @@ fn main(@location(0) c: vec3<f32>) -> @location(0) vec4<f32> {
                 .map(|(verts, ubo)| BatchSegment {
                     bg,
                     draw: ForwardedDraw {
+                        extra_targets: &[],
                         vertex_spirv: &vs,
                         vertex_entry: c"main",
                         fragment_spirv: &fs,
@@ -17492,6 +18534,7 @@ fn main(@location(0) c: vec3<f32>) -> @location(0) vec4<f32> {
                 .map(|((verts, _, ubo), tx)| BatchSegment {
                     bg,
                     draw: ForwardedDraw {
+                        extra_targets: &[],
                         vertex_spirv: &vs,
                         vertex_entry: c"main",
                         fragment_spirv: &fs,
@@ -17633,6 +18676,7 @@ fn main(@location(0) c: vec3<f32>) -> @location(0) vec4<f32> {
             ubo: &'a [u8],
         ) -> ForwardedDraw<'a> {
             ForwardedDraw {
+                extra_targets: &[],
                 vertex_spirv: vs,
                 vertex_entry: c"main",
                 fragment_spirv: fs,
@@ -17805,6 +18849,7 @@ fn main(@location(0) c: vec3<f32>) -> @location(0) vec4<f32> {
                 first_instance: 0,
             }];
             let draw = ForwardedDraw {
+                extra_targets: &[],
                 vertex_spirv: &vs,
                 vertex_entry: c"main",
                 fragment_spirv: &fs,

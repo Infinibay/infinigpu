@@ -96,7 +96,7 @@ mod layout_asserts {
     // MSAA count behind desktop GL 3.1). Its trailing
     // VertexAttrWire[]/DrawCmdWire[]/TextureDescWire[] arrays are 4-multiples so they stay 4-aligned,
     // and `[f32; 4]` is 4-aligned too, so appending it introduces no padding.
-    const _: () = assert!(size_of::<ForwardedCmdListTail>() == 140);
+    const _: () = assert!(size_of::<ForwardedCmdListTail>() == 144);
     const _: () = assert!(align_of::<ForwardedCmdListTail>() == 4);
     const _: () = assert!(offset_of!(ForwardedCmdListTail, push_const_len) == 48);
     const _: () = assert!(offset_of!(ForwardedCmdListTail, tex_count) == 52);
@@ -116,6 +116,18 @@ mod layout_asserts {
     const _: () = assert!(offset_of!(ForwardedCmdListTail, raster_samples) == 128); // 0.25
     const _: () = assert!(offset_of!(ForwardedCmdListTail, polygon_mode) == 132); // 0.28
     const _: () = assert!(offset_of!(ForwardedCmdListTail, input_flags) == 136); // 0.30
+    const _: () = assert!(offset_of!(ForwardedCmdListTail, extra_color_count) == 140); // 0.32
+    // ColorAttachmentWire (ABI 0.32): the per-attachment record for colour targets 1..N-1. All-u32
+    // plus a 4-aligned `[f32; 4]`, so it is padding-free and keeps the fixed-array region 4-aligned.
+    const _: () = assert!(size_of::<ColorAttachmentWire>() == 48);
+    const _: () = assert!(align_of::<ColorAttachmentWire>() == 4);
+    const _: () = assert!(offset_of!(ColorAttachmentWire, res_id) == 0);
+    const _: () = assert!(offset_of!(ColorAttachmentWire, format) == 4);
+    const _: () = assert!(offset_of!(ColorAttachmentWire, row_pitch) == 16);
+    const _: () = assert!(offset_of!(ColorAttachmentWire, flags) == 20);
+    const _: () = assert!(offset_of!(ColorAttachmentWire, blend_flags) == 24);
+    const _: () = assert!(offset_of!(ColorAttachmentWire, write_mask) == 28);
+    const _: () = assert!(offset_of!(ColorAttachmentWire, clear) == 32);
     // TextureDescWire: 20 B through ABI 0.18, 28 B in 0.19 (the guest-side (set, binding) the host
     // routes the texture by), 32 B since 0.20 (the sampled-view component swizzle) — each appended
     // after the previous last field so the older prefix keeps every offset.
@@ -181,23 +193,23 @@ mod tests {
             abi_version(),
             (u32::from(ABI_MAJOR) << 16) | u32::from(ABI_MINOR)
         );
-        assert_eq!(abi_version(), 0x0000_001f); // 0.31
+        assert_eq!(abi_version(), 0x0000_0020); // 0.32
     }
 
     /// The compatibility window is exact in BOTH directions, and the reason it has to be is that
-    /// nothing on this wire carries its own size. A peer one minor behind reads a 140-byte tail as
-    /// 136 and every trailing section after it — including the SPIR-V — moves; a peer one minor
+    /// nothing on this wire carries its own size. A peer one minor behind reads a 144-byte tail as
+    /// 140 and every trailing section after it — including the SPIR-V — moves; a peer one minor
     /// ahead does the mirror image. Neither produces an error, both produce a picture. So the only
     /// safe answer to "can I talk to this peer" is a version equality test, and this pins that it
     /// stays one until a run of no-size-change minors makes a real window possible.
+    ///
+    /// The window's non-emptiness is not asserted here: it is a relation between two constants, so
+    /// it belongs to the build, not to a test run — see the `const _` next to the constants
+    /// themselves.
     #[test]
     fn the_compatibility_window_refuses_both_directions() {
         use crate::ids::{is_compatible, ABI_MIN_COMPAT_MINOR};
         assert!(is_compatible(abi_version()), "this build talks to itself");
-        assert!(
-            ABI_MIN_COMPAT_MINOR <= ABI_MINOR,
-            "the window cannot be empty — that would refuse every peer including this one"
-        );
 
         let v = |minor: u16| (u32::from(ABI_MAJOR) << 16) | u32::from(minor);
         assert!(
@@ -323,13 +335,18 @@ mod tests {
         // being misparsed as a 0.23 one (the arrays are carved by stride before every trailing blob).
         assert_eq!(size_of::<wire::VertexAttrWire>(), 16);
         assert_eq!(size_of::<wire::DrawCmdWire>(), 64);
-        // 140 since ABI 0.30 appended `input_flags` (136 in 0.28 `polygon_mode`, 132 in 0.25
-        // `raster_samples`); the 0.23 offsets above are unmoved, which is what keeps this test's
-        // instance-stream assertions meaningful across the growth.
-        assert_eq!(size_of::<wire::ForwardedCmdListTail>(), 140);
+        // 144 since ABI 0.32 appended `extra_color_count` (140 in 0.30 `input_flags`, 136 in 0.28
+        // `polygon_mode`, 132 in 0.25 `raster_samples`); the 0.23 offsets above are unmoved, which is
+        // what keeps this test's instance-stream assertions meaningful across the growth.
+        assert_eq!(size_of::<wire::ForwardedCmdListTail>(), 144);
         assert_eq!(t.raster_samples, 0, "a zero-filled tail is single-sample, i.e. pre-0.25");
         assert_eq!(t.polygon_mode, 0, "a zero-filled tail is FILL, i.e. pre-0.28");
         assert_eq!(t.input_flags, 0, "a zero-filled tail restarts on nothing, i.e. pre-0.30");
+        assert_eq!(
+            t.extra_color_count, 0,
+            "a zero-filled tail renders into ONE colour attachment, i.e. pre-0.32 — which is what \
+             makes every payload written before MRT existed still mean exactly what it meant"
+        );
     }
 
     #[test]

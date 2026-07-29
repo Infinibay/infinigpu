@@ -305,6 +305,10 @@
 #define INFINIGPU_BLEND_SRC_ALPHA_SHIFT 17u
 #define INFINIGPU_BLEND_DST_ALPHA_SHIFT 22u
 #define INFINIGPU_BLEND_ALPHA_OP_SHIFT 27u
+/* Mirror of infinigpu_abi::wire::raster_flags::BLEND_BITS — every bit that describes BLENDING and
+ * nothing else (BLEND, the six equation sub-fields in bits 4–30, and BLEND_CUSTOM). Cull mode, front
+ * face and depth clamp are pass-level, so an extra colour attachment's blend_flags carry only these. */
+#define INFINIGPU_RASTER_BLEND_BITS (INFINIGPU_RASTER_BLEND | 0x7ffffff0u)
 /* Disable depth clipping / clamp fragment depth to [near,far] (ABI 0.15) — the pipeline's
  * depthClampEnable (bit 31, disjoint from the blend field). */
 #define INFINIGPU_RASTER_DEPTH_CLAMP (1u << 31)
@@ -408,6 +412,7 @@
 struct VertexAttrWire;
 struct DrawCmdWire;
 struct TextureDescWire;
+struct ColorAttachmentWire;
 
 /*
  * Serialize a forwarded draw into `out` (capacity `cap` bytes). Layout (matches ForwardedDrawTail):
@@ -504,6 +509,18 @@ infinigpu_forwarded_set_pass_flags(uint8_t *payload, size_t n, bool first_in_pas
     memcpy(payload, &op, sizeof op);
 }
 
+/* Mirror of infinigpu_abi::wire::color_att_flags (ABI 0.32 — ColorAttachmentWire.flags) and of
+ * wire::MAX_EXTRA_COLOR_ATT.
+ *
+ * CLEAR is a MARKER, not a sentinel colour: (0,0,0,0) is a perfectly ordinary clear, so "clear to
+ * transparent black" and "do not clear" cannot be the same bytes. Absent ⇒ the attachment is LOADED
+ * from its own guest pages, which is both the spec answer for LOAD and the safe answer for
+ * DONT_CARE. */
+#define INFINIGPU_COLOR_ATT_CLEAR 0x1u
+/* Attachment 0 plus 7 extras is the maxColorAttachments = 8 this driver advertises, which is the
+ * OpenGL 3.1 minimum for GL_MAX_DRAW_BUFFERS. */
+#define INFINIGPU_MAX_EXTRA_COLOR_ATT 7u
+
 size_t infinigpu_encode_forwarded_cmdlist(
     uint8_t *out, size_t cap,
     uint32_t width, uint32_t height, const float bg[4], uint64_t scanout_addr,
@@ -534,7 +551,12 @@ size_t infinigpu_encode_forwarded_cmdlist(
     uint32_t raster_samples,
     /* ABI 0.28 POLYGON MODE. VkPolygonMode verbatim (0 FILL / 1 LINE / 2 POINT) — the channel that
      * lets the ICD advertise `fillModeNonSolid` truthfully instead of rasterizing wireframe filled. */
-    uint32_t polygon_mode, uint32_t input_flags);
+    uint32_t polygon_mode, uint32_t input_flags,
+    /* ABI 0.32 MULTIPLE RENDER TARGETS. `extras` is `extra_count` records for colour attachments
+     * 1..N, in pColorAttachments order; NULL/0 ⇒ a single-target pass, which is what every payload
+     * before 0.32 meant, so the bytes are unchanged. Attachment 0 is NOT here — it is the submit's
+     * writeback target, named by `scanout_addr`/`width`/`height`/`color_format` above. */
+    const struct ColorAttachmentWire *extras, uint32_t extra_count);
 
 /* ---- ABI 0.24 SEGMENT BATCHING -------------------------------------------------------------- */
 

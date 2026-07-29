@@ -167,6 +167,42 @@ infinigpu_pipeline_free_stages(struct infinigpu_device *dev,
    p->stage_count = 0;
 }
 
+/* Pack one colour attachment's blend equation into the wire's `raster_flags` blend sub-fields.
+ *
+ * VkBlendFactor (0–18) and the basic VkBlendOp (ADD/SUB/RSUB/MIN/MAX = 0–4) are stored directly,
+ * exactly as the CULL field mirrors VkCullModeFlagBits. Only pack the equation when it fits our
+ * sub-fields: basic ops (≤ VK_BLEND_OP_MAX) and 5-bit factors. An advanced blend op (VK_BLEND_OP_*_EXT,
+ * ≥ 1000148000) leaves BLEND_CUSTOM clear ⇒ the host keeps its safe src-alpha-over default rather than
+ * misinterpreting a truncated enum.
+ *
+ * Attachment 0 folds the result into `raster_flags`; attachments 1..N carry theirs in their own
+ * ColorAttachmentWire record (ABI 0.32), where these are the only bits the host reads. */
+static uint32_t
+infinigpu_pack_blend_equation(const VkPipelineColorBlendAttachmentState *a)
+{
+   if (!a->blendEnable)
+      return 0;
+   uint32_t rf = INFINIGPU_RASTER_BLEND;
+   if (a->colorBlendOp <= VK_BLEND_OP_MAX && a->alphaBlendOp <= VK_BLEND_OP_MAX &&
+       a->srcColorBlendFactor <= INFINIGPU_BLEND_FACTOR_MASK &&
+       a->dstColorBlendFactor <= INFINIGPU_BLEND_FACTOR_MASK &&
+       a->srcAlphaBlendFactor <= INFINIGPU_BLEND_FACTOR_MASK &&
+       a->dstAlphaBlendFactor <= INFINIGPU_BLEND_FACTOR_MASK) {
+      rf |= INFINIGPU_RASTER_BLEND_CUSTOM;
+      rf |= ((uint32_t)a->srcColorBlendFactor & INFINIGPU_BLEND_FACTOR_MASK)
+            << INFINIGPU_BLEND_SRC_COLOR_SHIFT;
+      rf |= ((uint32_t)a->dstColorBlendFactor & INFINIGPU_BLEND_FACTOR_MASK)
+            << INFINIGPU_BLEND_DST_COLOR_SHIFT;
+      rf |= ((uint32_t)a->colorBlendOp & INFINIGPU_BLEND_OP_MASK) << INFINIGPU_BLEND_COLOR_OP_SHIFT;
+      rf |= ((uint32_t)a->srcAlphaBlendFactor & INFINIGPU_BLEND_FACTOR_MASK)
+            << INFINIGPU_BLEND_SRC_ALPHA_SHIFT;
+      rf |= ((uint32_t)a->dstAlphaBlendFactor & INFINIGPU_BLEND_FACTOR_MASK)
+            << INFINIGPU_BLEND_DST_ALPHA_SHIFT;
+      rf |= ((uint32_t)a->alphaBlendOp & INFINIGPU_BLEND_OP_MASK) << INFINIGPU_BLEND_ALPHA_OP_SHIFT;
+   }
+   return rf;
+}
+
 static VkResult
 infinigpu_graphics_pipeline_init(struct infinigpu_device *dev,
                                  const VkGraphicsPipelineCreateInfo *ci,
@@ -332,37 +368,29 @@ infinigpu_graphics_pipeline_init(struct infinigpu_device *dev,
       memcpy(p->blend_constants, cb->blendConstants, sizeof p->blend_constants);
       p->has_blend_constants = true;
    }
-   if (cb && cb->attachmentCount > 0 && cb->pAttachments &&
-       cb->pAttachments[0].blendEnable) {
-      rf |= INFINIGPU_RASTER_BLEND;
-      /* ABI 0.15: forward the FULL blend equation, not just "blend on" (the host used to hardcode
-       * src-alpha-over). VkBlendFactor (0–18) and the basic VkBlendOp (ADD/SUB/RSUB/MIN/MAX = 0–4)
-       * are stored directly, exactly as the CULL field mirrors VkCullModeFlagBits. Only pack the
-       * equation when it fits our sub-fields: basic ops (≤ VK_BLEND_OP_MAX) and 5-bit factors. An
-       * advanced blend op (VK_BLEND_OP_*_EXT, ≥ 1000148000) leaves BLEND_CUSTOM clear ⇒ the host
-       * keeps its safe src-alpha-over default rather than misinterpreting a truncated enum. */
-      const VkPipelineColorBlendAttachmentState *a0 = &cb->pAttachments[0];
-      if (a0->colorBlendOp <= VK_BLEND_OP_MAX && a0->alphaBlendOp <= VK_BLEND_OP_MAX &&
-          a0->srcColorBlendFactor <= INFINIGPU_BLEND_FACTOR_MASK &&
-          a0->dstColorBlendFactor <= INFINIGPU_BLEND_FACTOR_MASK &&
-          a0->srcAlphaBlendFactor <= INFINIGPU_BLEND_FACTOR_MASK &&
-          a0->dstAlphaBlendFactor <= INFINIGPU_BLEND_FACTOR_MASK) {
-         rf |= INFINIGPU_RASTER_BLEND_CUSTOM;
-         rf |= ((uint32_t)a0->srcColorBlendFactor & INFINIGPU_BLEND_FACTOR_MASK)
-               << INFINIGPU_BLEND_SRC_COLOR_SHIFT;
-         rf |= ((uint32_t)a0->dstColorBlendFactor & INFINIGPU_BLEND_FACTOR_MASK)
-               << INFINIGPU_BLEND_DST_COLOR_SHIFT;
-         rf |= ((uint32_t)a0->colorBlendOp & INFINIGPU_BLEND_OP_MASK)
-               << INFINIGPU_BLEND_COLOR_OP_SHIFT;
-         rf |= ((uint32_t)a0->srcAlphaBlendFactor & INFINIGPU_BLEND_FACTOR_MASK)
-               << INFINIGPU_BLEND_SRC_ALPHA_SHIFT;
-         rf |= ((uint32_t)a0->dstAlphaBlendFactor & INFINIGPU_BLEND_FACTOR_MASK)
-               << INFINIGPU_BLEND_DST_ALPHA_SHIFT;
-         rf |= ((uint32_t)a0->alphaBlendOp & INFINIGPU_BLEND_OP_MASK)
-               << INFINIGPU_BLEND_ALPHA_OP_SHIFT;
+   /* ABI 0.15: forward the FULL blend equation, not just "blend on" (the host used to hardcode
+    * src-alpha-over). */
+   if (cb && cb->attachmentCount > 0 && cb->pAttachments)
+      rf |= infinigpu_pack_blend_equation(&cb->pAttachments[0]);
+   p->raster_flags = rf;
+
+   /* ABI 0.32 MULTIPLE RENDER TARGETS: the same two words for colour attachments 1..N.
+    *
+    * They are captured per attachment because this driver advertises `independentBlend` and GL 3.0's
+    * glColorMaski, so a pipeline may legitimately blend target 1 while target 2 only writes RG. A
+    * pipeline whose blend state stops short of an attachment the pass carries leaves that entry zero,
+    * and the submit falls back to attachment 0's state — which is what a single-entry
+    * pColorBlendState means, and what `independentBlend` disabled would force anyway. */
+   p->att_blend_count = 0;
+   if (cb && cb->pAttachments) {
+      for (uint32_t i = 1; i < cb->attachmentCount && i < INFINIGPU_MAX_COLOR_ATT; i++) {
+         p->att_blend_flags[i - 1] = infinigpu_pack_blend_equation(&cb->pAttachments[i]);
+         p->att_write_mask[i - 1] =
+            INFINIGPU_COLOR_WRITE_SET |
+            ((uint32_t)cb->pAttachments[i].colorWriteMask & INFINIGPU_COLOR_WRITE_RGBA);
+         p->att_blend_count = i;
       }
    }
-   p->raster_flags = rf;
 
    /* Extended-dynamic-state (EDS1, core Vulkan 1.3): note which of the states we forward the app
     * declared DYNAMIC. For those the static fields above are placeholders — the real value arrives via a

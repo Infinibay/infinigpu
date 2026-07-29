@@ -2312,6 +2312,95 @@ infinigpu_replay_cmdlist(struct infinigpu_device *dev, struct infinigpu_cmd_buff
       rect_clear = true;
    }
 
+   /* ABI 0.32 MULTIPLE RENDER TARGETS — build the wire records for colour attachments 1..N.
+    *
+    * Each rides by `REGISTER_BLOB` res_id, cached on the image exactly as a by-reference texture's
+    * is, because the submit ioctl carries ONE `bo_handle` and that one is attachment 0's. An
+    * attachment whose backing cannot be registered REFUSES THE SEGMENT: rendering the rest would
+    * hand the app a frame with one target silently stale, which is the defect MRT exists to end.
+    *
+    * The blend equation and the write mask come from the BOUND PIPELINE, per attachment. They are
+    * per attachment because this driver advertises `independentBlend` — the cap that lifts zink off
+    * GL 1.5, so it cannot be retracted — and because `glColorMaski` is core in GL 3.0. A pipeline
+    * that carries only one attachment's state (every pipeline built before this landed) gives every
+    * target attachment 0's, which is exactly what a single-attachment `pColorBlendState` means. */
+   struct ColorAttachmentWire extras[INFINIGPU_MAX_COLOR_ATT - 1];
+   uint32_t extra_count = 0;
+   memset(extras, 0, sizeof extras);
+   const int att_drm_fd = dev->physical_device->drm_fd;
+   const char *att_refusal = NULL;   /* non-NULL ⇒ refuse the whole segment, see below */
+   uint32_t att_refused = 0;
+   for (uint32_t i = 0; i < cmd->extra_color_count; i++) {
+      const struct infinigpu_extra_color_att *e = &cmd->extra_color[i];
+      struct infinigpu_image *ei = e->view ? e->view->image : NULL;
+      if (!ei || !ei->mem || att_drm_fd < 0 || ei->mem->gem_handle == 0 ||
+          ei->mem_offset > 0xffffffffull) {
+         att_refusal = "has no registrable backing";
+         att_refused = i + 1;
+         break;
+      }
+      /* The RAW format mapping, NOT infinigpu_render_target_format(): that folds an unknown format
+       * to RGBA8 because attachment 0 is the window scanout and the host's default path renders it
+       * correctly either way. An extra attachment has no such default — the host would render RGBA8
+       * and write those bytes into a buffer the app reads as something else, which is precisely the
+       * silently-wrong target MRT exists to remove. So an unmappable (or block-compressed, which is
+       * never a legal render target) format refuses the segment instead. */
+      const uint32_t etag = infinigpu_vkformat_to_tex_format(ei->vk.format);
+      if (etag == INFINIGPU_TEX_FORMAT_UNSUPPORTED ||
+          infinigpu_tex_format_is_block_compressed(etag)) {
+         att_refusal = "has a format this wire cannot name";
+         att_refused = i + 1;
+         break;
+      }
+      const uint32_t epitch = ei->row_pitch;
+      if (ei->res_id == 0) {
+         uint32_t bytes = (uint32_t)infinigpu_tex_format_image_bytes_pitched(
+            etag, ei->vk.extent.width, ei->vk.extent.height, epitch);
+         uint32_t got = 0;
+         IGPU_PERF_COUNT(IGPU_CNT_BLOB_REG, 1);
+         if (infinigpu_register_blob(att_drm_fd, ei->mem->gem_handle, (uint32_t)ei->mem_offset,
+                                     bytes, &got) == 0)
+            ei->res_id = got;
+      } else {
+         IGPU_PERF_COUNT(IGPU_CNT_BLOB_HIT, 1);
+      }
+      if (ei->res_id == 0) {
+         att_refusal = "could not be registered as a host blob";
+         att_refused = i + 1;
+         break;
+      }
+      extras[extra_count].res_id = ei->res_id;
+      extras[extra_count].format = etag;
+      extras[extra_count].width = ei->vk.extent.width;
+      extras[extra_count].height = ei->vk.extent.height;
+      extras[extra_count].row_pitch = epitch;
+      /* This attachment's OWN blend equation and write mask, from the bound pipeline. An attachment
+       * the pipeline's blend state did not reach falls back to attachment 0's — see
+       * infinigpu_pipeline::att_blend_flags. Attachment 0's word carries cull/front-face/depth-clamp
+       * as well; those are pass-level, and the host reads only the blend bits out of an extra. */
+      const bool has_own = i < p->att_blend_count;
+      extras[extra_count].blend_flags =
+         has_own ? p->att_blend_flags[i] : (raster_flags & INFINIGPU_RASTER_BLEND_BITS);
+      extras[extra_count].write_mask = has_own ? p->att_write_mask[i] : p->color_write_mask;
+      if (e->has_clear) {
+         extras[extra_count].flags = INFINIGPU_COLOR_ATT_CLEAR;
+         memcpy(extras[extra_count].clear, e->clear_value.float32,
+                sizeof extras[extra_count].clear);
+      }
+      extra_count++;
+   }
+   if (att_refusal) {
+      free(draws);
+      free(texpix);
+      free(packed);
+      free(packed_inst);
+      free(owned);
+      return IGPU_REFUSE(dev, VK_ERROR_UNKNOWN,
+                         "colour attachment %u %s — refusing the whole segment rather than rendering "
+                         "the other targets and leaving this one silently stale",
+                         att_refused, att_refusal);
+   }
+
    /* scanout_addr=0: the KMD overwrites it with the target BO's dma_addr. color_format from the
     * render-target image so an off-screen non-RGBA8 FBO (GLES3) is rendered in its own format. */
    IGPU_PERF_T0(t_ser);
@@ -2345,7 +2434,10 @@ infinigpu_replay_cmdlist(struct infinigpu_device *dev, struct infinigpu_cmd_buff
        * already correct without a new comparison: two different sample counts cannot share one render
        * pass, and they also cannot share one VkPipeline, so `bound_pipeline != p->bound_pipeline` —
        * the FIRST test in infinigpu_state_differs — has already split the segment. */
-      p->raster_samples, p->polygon_mode, input_flags);
+      p->raster_samples, p->polygon_mode, input_flags,
+      /* ABI 0.32: colour attachments 1..N. 0 ⇒ single-target, which is what every payload before
+       * 0.32 meant, so those bytes are unchanged. */
+      extra_count ? extras : NULL, extra_count);
    if (igpu_perf_on) {
       perf_ser_ns = os_time_get_nano() - t_ser;
       igpu_perf_record(IGPU_PERF_SERIALIZE, perf_ser_ns);
@@ -2601,6 +2693,11 @@ static void
 infinigpu_load_pass(struct infinigpu_cmd_buffer *cmd, const struct infinigpu_render_pass *p)
 {
    cmd->color_att = p->color_att;
+   /* ABI 0.32: the segment's colour attachments 1..N, restored with the rest of its captured state —
+    * without this the submit would read whatever the LAST pass recorded and MRT would write the wrong
+    * targets, which is the class of bug the whole feature exists to end. */
+   cmd->extra_color_count = p->extra_color_count;
+   memcpy(cmd->extra_color, p->extra_color, sizeof cmd->extra_color);
    cmd->render_area = p->render_area;
    cmd->clear_value = p->clear_value;
    cmd->has_clear = p->has_clear;

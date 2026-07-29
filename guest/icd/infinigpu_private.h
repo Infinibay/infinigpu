@@ -169,8 +169,8 @@ static inline bool igpu_trace_enabled(void)
  * VkPhysicalDevice at all, which sends the app to llvmpipe instead of to a black window. Raise both
  * in lockstep with the Rust constants at every bump. */
 #define INFINIGPU_ABI_MAJOR            0u
-#define INFINIGPU_ABI_MINOR            31u
-#define INFINIGPU_ABI_MIN_COMPAT_MINOR 31u
+#define INFINIGPU_ABI_MINOR            32u
+#define INFINIGPU_ABI_MIN_COMPAT_MINOR 32u
 
 #ifdef __cplusplus
 extern "C" {
@@ -189,6 +189,15 @@ extern "C" {
  * attributes and draws per command buffer, and cap push constants at the Vulkan maximum (256 B). */
 #define INFINIGPU_MAX_ATTRS 16
 #define INFINIGPU_MAX_VBINDINGS 16
+
+/* ABI 0.32 MULTIPLE RENDER TARGETS — how many colour attachments one pass can carry.
+ *
+ * 8 is not a round number: it is `maxColorAttachments`/`maxFragmentOutputAttachments` as this driver
+ * advertises them, which is the OpenGL 3.1 minimum for `GL_MAX_DRAW_BUFFERS`. Attachment 0 is the
+ * submit's writeback target (the ioctl's single `bo_handle`); attachments 1..7 ride the wire as
+ * `REGISTER_BLOB` res_ids, which is what keeps MRT out of the DRM uAPI. */
+#define INFINIGPU_MAX_COLOR_ATT 8
+
 /* A real compositor (mutter) records FAR more draws/copies per command buffer than a triangle test:
  * a damage-heavy frame issues one copy per damage box (zink logs "> 100 copy boxes") plus many draws.
  * The old caps (DRAWS 512, COPIES 4, UPLOADS 8) overflowed -> vkEndCommandBuffer returned
@@ -408,6 +417,20 @@ struct infinigpu_pipeline {
     * so a pipeline that never set it is unchanged. It could not live in raster_flags: that word has no
     * free bit left, and the mask matters with blending off too. */
    uint32_t color_write_mask;
+   /* ABI 0.32 MULTIPLE RENDER TARGETS: the same two words for colour attachments 1..N, indexed
+    * [i] == pColorBlendState->pAttachments[i + 1]. They ride the wire per attachment because this
+    * driver advertises `independentBlend` (the cap that lifts zink off GL 1.5) and GL 3.0's
+    * glColorMaski — one shared equation for N targets would be an advertise-without-implement gap.
+    * `att_blend_count` is how many entries beyond attachment 0 the pipeline actually carried; an
+    * attachment past it takes attachment 0's state, which is exactly what a single-entry
+    * pColorBlendState means (and what `independentBlend` disabled would force anyway).
+    *
+    * Only the BLEND sub-fields of raster_flags are meaningful here — cull mode, front face and depth
+    * clamp are pass-level state, not per attachment — and that is all the host reads out of an
+    * extra's `blend_flags`. */
+   uint32_t att_blend_flags[INFINIGPU_MAX_COLOR_ATT - 1];
+   uint32_t att_write_mask[INFINIGPU_MAX_COLOR_ATT - 1];
+   uint32_t att_blend_count;
    /* ABI 0.21: pColorBlendState->blendConstants — the app's glBlendColor. `has_blend_constants` is
     * false only when the pipeline carries no colour-blend state at all, in which case the submit leaves
     * the wire field ABSENT and the host uses (0,0,0,0). Captured even when blending is off: a later
@@ -691,9 +714,24 @@ struct infinigpu_draw {
  * target + bound state; draws stay in the shared cmd->draws[] and are referenced by [draw_start,
  * +draw_count). At submit, each pass is forwarded to its OWN attachment in record order, so an
  * offscreen FBO is rendered + DMA'd back to guest RAM BEFORE the composite that samples it. */
+/* One colour attachment beyond attachment 0, as the recorder captures it. The res_id is resolved at
+ * SUBMIT time (the image's memory may not be registered yet when the pass opens), so this holds the
+ * view and its load-op and nothing else — the per-attachment blend equation and write mask come from
+ * the BOUND PIPELINE (`infinigpu_pipeline::att_blend_flags`), which is where attachment 0's come from
+ * too, and a pass may well be opened before any pipeline is bound. */
+struct infinigpu_extra_color_att {
+   struct infinigpu_image_view *view;
+   VkClearColorValue clear_value;
+   bool has_clear;
+};
+
 #define INFINIGPU_MAX_RENDER_PASSES 512
 struct infinigpu_render_pass {
    struct infinigpu_image_view *color_att;
+   /* ABI 0.32: colour attachments 1..N-1 of this segment, and how many there are. `0` ⇒ a
+    * single-target segment, which is every pass a compositing desktop records. */
+   struct infinigpu_extra_color_att extra_color[INFINIGPU_MAX_COLOR_ATT - 1];
+   uint32_t extra_color_count;
    VkRect2D render_area;
    VkClearColorValue clear_value;
    bool has_clear;
@@ -792,6 +830,10 @@ struct infinigpu_cmd_buffer {
    /* accumulated recording state */
    struct infinigpu_pipeline *bound_pipeline;   /* CmdBindPipeline */
    struct infinigpu_image_view *color_att;      /* CmdBeginRendering color attachment 0 */
+   /* ABI 0.32: pColorAttachments[1..N-1] of the OPEN pass, captured at CmdBeginRendering and copied
+    * into each segment it produces. Zero count ⇒ single-target, the pre-0.32 shape. */
+   struct infinigpu_extra_color_att extra_color[INFINIGPU_MAX_COLOR_ATT - 1];
+   uint32_t extra_color_count;
    VkRect2D render_area;
    VkClearColorValue clear_value;               /* pColorAttachments[0].clearValue (LOAD_OP_CLEAR) */
    bool has_clear;

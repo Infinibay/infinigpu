@@ -24,6 +24,11 @@ infinigpu_cmd_reset_state(struct infinigpu_cmd_buffer *cmd)
 {
    cmd->bound_pipeline = NULL;
    cmd->color_att = NULL;
+   cmd->extra_color_count = 0;
+   /* Zeroed as well as counted: `infinigpu_state_differs` memcmps the WHOLE array, so a stale tail
+    * left by a previous pass would make two identical passes look different (or, worse, two
+    * different ones look identical if the stale bytes happened to agree). */
+   memset(cmd->extra_color, 0, sizeof cmd->extra_color);
    cmd->has_clear = false;
    memset(&cmd->clear_rect, 0, sizeof(cmd->clear_rect));   /* zero extent ⇒ the whole render area */
    /* DEPTH RESIDENCY (ABI 0.21): no pass is open, so nothing wants depth preserved. False ⇒ the wire's
@@ -206,6 +211,11 @@ infinigpu_CmdBeginRendering(VkCommandBuffer commandBuffer,
 
    cmd->render_area = pRenderingInfo->renderArea;
    cmd->color_att = NULL;
+   cmd->extra_color_count = 0;
+   /* Zeroed as well as counted: `infinigpu_state_differs` memcmps the WHOLE array, so a stale tail
+    * left by a previous pass would make two identical passes look different (or, worse, two
+    * different ones look identical if the stale bytes happened to agree). */
+   memset(cmd->extra_color, 0, sizeof cmd->extra_color);
    cmd->has_clear = false;
    /* A loadOp clear covers the WHOLE render area; the zero rect spells exactly that (ABI 0.20), so a
     * pass that never calls vkCmdClearAttachments forwards a zero-filled clear_* and is unchanged. */
@@ -235,22 +245,15 @@ infinigpu_CmdBeginRendering(VkCommandBuffer commandBuffer,
                      pRenderingInfo->pDepthAttachment->imageView != VK_NULL_HANDLE &&
                      pRenderingInfo->pDepthAttachment->loadOp != VK_ATTACHMENT_LOAD_OP_CLEAR;
 
-   /* MULTIPLE RENDER TARGETS are not forwarded yet: the submit path is built around ONE target end to
-    * end — the ioctl carries a single `bo_handle`, the KMD patches a single `scanout_addr`, and the
-    * host holds and writes back a single resident colour image. Attachments 1..N-1 are therefore
-    * dropped, which used to happen with no trace at all: `glDrawBuffers` with two targets rendered
-    * target 0 and left the rest holding whatever they held, and deferred-shading output looked
-    * plausible rather than broken.
+   /* ATTACHMENT 0 is special, and stays special (ABI 0.32). It is the one target the SUBMIT PATH can
+    * name: the ioctl carries a single `bo_handle`, the KMD patches a single `scanout_addr`, and the
+    * host holds and writes back a single resident colour image keyed on it. Attachments 1..N-1 are
+    * captured just below and ride the wire by `REGISTER_BLOB` res_id instead, which is what let MRT
+    * land without touching the DRM uAPI at all.
     *
-    * The advertised maxColorAttachments stays at 8 and is NOT being lowered to match — GL 3.1+ is this
-    * stack's target and 8 is on its requirement list, so the gap closes by building MRT, not by
-    * under-advertising it. Until then the loss is announced. See docs/CODE-QUALITY-AUDIT.md A063 for
-    * the staged plan (extra attachments ride as REGISTER_BLOB res_ids in the tail, so the DRM uAPI does
-    * not change; the host builds an N-attachment pass and writes each back into its blob's pages). */
-   if (pRenderingInfo->colorAttachmentCount > 1)
-      IGPU_UNIMPLEMENTED_ONCE("more than one colour attachment (MRT / glDrawBuffers)",
-                              "only attachment 0 is rendered; the others keep their previous contents");
-
+    * The advertised maxColorAttachments was never lowered to 1 to match the old single-target wire —
+    * GL 3.1+ is this stack's target and 8 is on its requirement list, so the gap closed by BUILDING
+    * MRT (docs/CODE-QUALITY-AUDIT.md A063). */
    if (pRenderingInfo->colorAttachmentCount >= 1) {
       const VkRenderingAttachmentInfo *att = &pRenderingInfo->pColorAttachments[0];
       struct infinigpu_image_view *iv = infinigpu_image_view_from_handle(att->imageView);
@@ -288,6 +291,63 @@ infinigpu_CmdBeginRendering(VkCommandBuffer commandBuffer,
          cmd->clear_value = att->clearValue.color;
          cmd->has_clear = true;
       }
+   }
+
+   /* ABI 0.32 MULTIPLE RENDER TARGETS — attachments 1..N-1.
+    *
+    * They are captured with the SAME rules attachment 0 gets, because they are the same kind of
+    * thing: a level-0/layer-0 view of a guest image, with its own load-op. What they cannot share is
+    * the writeback channel — the submit ioctl carries one `bo_handle` — so at submit each is
+    * registered as a blob and rides the wire by res_id.
+    *
+    * A view this driver cannot back (mip or array level above 0, for the reason spelled out above)
+    * DROPS THE WHOLE PASS rather than just that attachment. Rendering the rest would put the app in
+    * exactly the position MRT was built to end: told the write succeeded while one of its targets
+    * keeps stale pixels. `color_att = NULL` makes the segment a no-op at submit. */
+   cmd->extra_color_count = 0;
+   for (uint32_t i = 1; i < pRenderingInfo->colorAttachmentCount; i++) {
+      if (i >= INFINIGPU_MAX_COLOR_ATT) {
+         /* Checked FIRST, so the array bound holds no matter what the checks below do. Unreachable
+          * through a conforming app — maxColorAttachments is what this driver advertises — so it is
+          * a refusal, not a clamp. Clamping would silently drop a target. */
+         IGPU_REFUSE(cmd->device, VK_ERROR_UNKNOWN,
+                     "render pass has %u colour attachments; this driver advertises %u",
+                     pRenderingInfo->colorAttachmentCount, INFINIGPU_MAX_COLOR_ATT);
+         cmd->color_att = NULL;
+         cmd->extra_color_count = 0;
+         return;
+      }
+      const VkRenderingAttachmentInfo *att = &pRenderingInfo->pColorAttachments[i];
+      struct infinigpu_image_view *iv = infinigpu_image_view_from_handle(att->imageView);
+      if (!iv || !iv->image) {
+         /* A NULL/unused attachment entry is legal Vulkan (the fragment output at that location is
+          * discarded). It occupies its index in the shader's output map, so it cannot be squeezed
+          * out of the array — but this wire has no way to say "discard location i", so a pass that
+          * uses one is refused rather than renumbered onto a different target. */
+         IGPU_TRACE("BeginRendering: DROPPING pass — colour attachment %u is unused/NULL and this "
+                    "wire cannot express a discarded fragment output", i);
+         cmd->color_att = NULL;
+         cmd->extra_color_count = 0;
+         return;
+      }
+      if (iv->vk.base_mip_level != 0 || iv->vk.base_array_layer != 0) {
+         IGPU_TRACE("BeginRendering: DROPPING pass — colour attachment %u is mip %u / layer %u, and "
+                    "this driver only backs level 0", i, iv->vk.base_mip_level,
+                    iv->vk.base_array_layer);
+         cmd->color_att = NULL;
+         cmd->extra_color_count = 0;
+         return;
+      }
+      struct infinigpu_extra_color_att *e = &cmd->extra_color[cmd->extra_color_count++];
+      memset(e, 0, sizeof *e);
+      e->view = iv;
+      if (att->loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR) {
+         e->clear_value = att->clearValue.color;
+         e->has_clear = true;
+      }
+      /* The per-attachment blend equation and write mask are filled at submit from the bound
+       * pipeline, which is where attachment 0's come from too — a pass may be opened before any
+       * pipeline is bound, and zink rebinds between draws. */
    }
 }
 
@@ -396,6 +456,11 @@ static void
 infinigpu_capture_state(const struct infinigpu_cmd_buffer *cmd, struct infinigpu_render_pass *p)
 {
    p->color_att = cmd->color_att;
+   /* ABI 0.32: the segment inherits the OPEN pass's attachment set. Copied rather than pointed at
+    * because a segment outlives the recording state it was cut from — the same reason every other
+    * field here is a copy. */
+   p->extra_color_count = cmd->extra_color_count;
+   memcpy(p->extra_color, cmd->extra_color, sizeof p->extra_color);
    p->render_area = cmd->render_area;
    p->clear_value = cmd->clear_value;
    p->has_clear = cmd->has_clear;
@@ -443,6 +508,14 @@ infinigpu_state_differs(const struct infinigpu_cmd_buffer *cmd,
                         const struct infinigpu_render_pass *p)
 {
    if (cmd->bound_pipeline != p->bound_pipeline)
+      return true;
+   /* ABI 0.32: the colour attachment SET is state. Two passes that draw with everything else
+    * identical but render into different targets must not share a segment — the segment carries one
+    * attachment array to the host, so folding them would send the second pass's draws into the
+    * first pass's buffers. `extra_color` is fully zeroed at capture, so the memcmp over its unused
+    * tail (and over padding) is well-defined. */
+   if (cmd->extra_color_count != p->extra_color_count ||
+       memcmp(cmd->extra_color, p->extra_color, sizeof p->extra_color) != 0)
       return true;
    if (memcmp(cmd->bound_desc_sets, p->bound_desc_sets, sizeof(p->bound_desc_sets)) != 0)
       return true;

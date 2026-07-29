@@ -525,6 +525,41 @@ pub struct OwnedForwardedDraw {
     /// Normalized at decode: anything outside {1,2,4} becomes 1, so the host never has to re-validate
     /// a guest-controlled count before handing it to `vkCreateRenderPass`.
     pub raster_samples: u32,
+    /// ABI 0.32 MRT: colour attachments 1..N, still naming their pixels by `res_id`. Empty ⇒ a
+    /// single-target pass, which is every pre-0.32 payload. Each entry's `guest_pixels` is `None`
+    /// until [`InfinigpuBackend::resolve_extra_targets`] resolves it against the per-VM
+    /// `ResourceTable`; a submit whose extras do not all resolve is DROPPED rather than rendered,
+    /// because rendering it would silently lose a target — the exact defect MRT exists to fix.
+    pub extra_targets: Vec<OwnedExtraTarget>,
+}
+
+/// One decoded colour attachment beyond attachment 0 (ABI 0.32) before its `res_id` is resolved.
+///
+/// The split mirrors [`OwnedTexture`]'s: the decoder is a free function with no view of the
+/// `ResourceTable`, so it validates everything that is checkable from the record and leaves the
+/// address lookup to the backend method that owns the table.
+#[derive(Debug, Clone, Copy)]
+pub struct OwnedExtraTarget {
+    /// `REGISTER_BLOB` id naming this attachment's guest buffer. Never 0 — the decoder rejects it.
+    pub res_id: u32,
+    /// Wire `tex_format` tag; already known-good (`bytes_per_pixel != 0`).
+    pub format: u32,
+    /// Extent, already checked equal to the render target's.
+    pub width: u32,
+    /// See [`width`](Self::width).
+    pub height: u32,
+    /// Bytes per row, NORMALIZED: the wire's `0 ⇒ packed` has already been resolved to
+    /// `width * bytes_per_pixel`, so nothing downstream carries the convention.
+    pub row_pitch: u32,
+    /// `Some` ⇒ `loadOp` CLEAR to this colour; `None` ⇒ LOAD from the attachment's own guest pages.
+    /// Decided by the flag, not by the value — `(0,0,0,0)` is a legal clear colour.
+    pub clear: Option<[f32; 4]>,
+    /// This attachment's blend equation (the `raster_flags` blend sub-fields).
+    pub blend_flags: u32,
+    /// This attachment's colour write mask (the `color_write_mask` packing).
+    pub write_mask: u32,
+    /// `(host address, byte length)` once resolved; `None` until then.
+    pub guest_pixels: Option<(usize, usize)>,
 }
 
 /// Owning form of a decoded Phase-2b mesh (see [`decode_forwarded_cmdlist`]). Holds the vertex/index
@@ -674,6 +709,31 @@ impl OwnedForwardedDraw {
     /// Borrowing `Texture` views over the decoded [`OwnedTexture`]s — the backing for
     /// [`Geometry::textures`]. Built by the caller so its `Vec` outlives the [`ForwardedDraw`]
     /// [`as_draw`](Self::as_draw) returns (a `&[Texture]` can't be owned by the returned struct).
+    /// The resolved colour attachments 1..N as the replayer wants them (ABI 0.32 MRT). Empty for a
+    /// single-target pass, and empty is the only answer the render path acts on differently — the
+    /// pre-0.32 route is untouched.
+    ///
+    /// Only ever called after [`InfinigpuBackend::resolve_extra_targets`] has returned true, so
+    /// every `guest_pixels` here is `Some`; an unresolved extra is a dropped submit, not a rendered
+    /// one, because rendering it would silently lose the target MRT exists to deliver.
+    pub fn extra_targets_view(&self) -> Vec<infinigpu_replay::ExtraColorTarget> {
+        self.extra_targets
+            .iter()
+            .filter_map(|t| {
+                Some(infinigpu_replay::ExtraColorTarget {
+                    guest_pixels: t.guest_pixels?,
+                    format: t.format,
+                    width: t.width,
+                    height: t.height,
+                    row_pitch: t.row_pitch,
+                    clear: t.clear,
+                    blend_flags: t.blend_flags,
+                    write_mask: t.write_mask,
+                })
+            })
+            .collect()
+    }
+
     pub fn textures_view(&self) -> Vec<Texture<'_>> {
         match &self.geometry {
             Some(g) => g
@@ -760,8 +820,13 @@ impl OwnedForwardedDraw {
         }
     }
 
-    fn as_draw<'a>(&'a self, textures: &'a [Texture<'a>]) -> ForwardedDraw<'a> {
+    fn as_draw<'a>(
+        &'a self,
+        textures: &'a [Texture<'a>],
+        extra_targets: &'a [infinigpu_replay::ExtraColorTarget],
+    ) -> ForwardedDraw<'a> {
         ForwardedDraw {
+            extra_targets,
             vertex_spirv: &self.vertex_spirv,
             vertex_entry: &self.vertex_entry,
             fragment_spirv: &self.fragment_spirv,
@@ -942,6 +1007,9 @@ pub fn decode_forwarded(payload: &[u8], max_bytes: usize) -> Option<OwnedForward
         // single-sample (it predates ABI 0.25 and carries only the built-in/synthesized geometry).
         raster_samples: 1,
         geometry: None,
+        // The pre-0.32 bufferless op has no attachment array and never had one: it renders the
+        // built-in triangle/clear into the single scanout target.
+        extra_targets: Vec::new(),
     })
 }
 
@@ -959,8 +1027,8 @@ const SPIRV_MAGIC: u32 = 0x0723_0203;
 /// off-VM conformance test can drive it with the guest encoder's bytes.
 pub fn decode_forwarded_cmdlist(payload: &[u8], max_bytes: usize) -> Option<OwnedForwardedDraw> {
     use infinigpu_abi::wire::{
-        draw_flags, tex_format, DrawCmdWire, ForwardedCmdListTail, TextureDescWire, VertexAttrWire,
-        VulkanWorkload,
+        color_att_flags, draw_flags, tex_format, ColorAttachmentWire, DrawCmdWire,
+        ForwardedCmdListTail, TextureDescWire, VertexAttrWire, VulkanWorkload,
     };
     use zerocopy::FromBytes;
 
@@ -987,6 +1055,9 @@ pub fn decode_forwarded_cmdlist(payload: &[u8], max_bytes: usize) -> Option<Owne
     // pre-0.23 payload; see the paired-rule check below.
     let inst_stride = tail.instance_stride;
     let inst_data_len = tail.instance_data_len as usize;
+    // ABI 0.32 MRT: colour attachments beyond attachment 0. `0` ⇒ single-target, which is every
+    // pre-0.32 payload and every frame a compositing desktop draws.
+    let extra_color_count = tail.extra_color_count as usize;
 
     // Scalar bounds (cheap rejects before any arithmetic on attacker lengths). Push constants are
     // hardware-capped (256 B on every Vulkan implementation) — reject anything larger fail-closed. The
@@ -1009,6 +1080,9 @@ pub fn decode_forwarded_cmdlist(payload: &[u8], max_bytes: usize) -> Option<Owne
         || idata_len > max_bytes
         || pc_len > 256
         || tex_count > infinigpu_replay::MAX_TEXTURES
+        // ABI 0.32: attachment 0 plus 7 extras is the `maxColorAttachments = 8` the ICD
+        // advertises. A larger count is a payload this decoder cannot describe to Vulkan.
+        || extra_color_count > infinigpu_abi::wire::MAX_EXTRA_COLOR_ATT as usize
         // Bound tex_binding like every other field so the host's `tex_binding + 2i` layout arithmetic
         // can't overflow (real descriptor bindings are tiny; 65535 is astronomically above any).
         || tex_binding > 65535
@@ -1069,9 +1143,13 @@ pub fn decode_forwarded_cmdlist(payload: &[u8], max_bytes: usize) -> Option<Owne
     let attrs_bytes = attr_count.checked_mul(size_of::<VertexAttrWire>())?;
     let draws_bytes = draw_count.checked_mul(size_of::<DrawCmdWire>())?;
     let texs_bytes = tex_count.checked_mul(size_of::<TextureDescWire>())?;
+    // ABI 0.32: the extra colour attachments ride with the other fixed 4-aligned arrays, after the
+    // texdescs — so a zero count leaves every later section at exactly the offset it had before MRT.
+    let extras_bytes = extra_color_count.checked_mul(size_of::<ColorAttachmentWire>())?;
     let total = attrs_bytes
         .checked_add(draws_bytes)?
         .checked_add(texs_bytes)?
+        .checked_add(extras_bytes)?
         .checked_add(vlen)?
         .checked_add(flen)?
         .checked_add(vdata_len)?
@@ -1088,6 +1166,7 @@ pub fn decode_forwarded_cmdlist(payload: &[u8], max_bytes: usize) -> Option<Owne
     let (attrs_b, r) = rest.split_at(attrs_bytes);
     let (draws_b, r) = r.split_at(draws_bytes);
     let (texs_b, r) = r.split_at(texs_bytes);
+    let (extras_b, r) = r.split_at(extras_bytes);
     let (vspirv_b, r) = r.split_at(vlen);
     let (fspirv_b, r) = r.split_at(flen);
     let (vdata_b, r) = r.split_at(vdata_len);
@@ -1445,7 +1524,58 @@ pub fn decode_forwarded_cmdlist(payload: &[u8], max_bytes: usize) -> Option<Owne
     if attrs.iter().any(|a| a.format > infinigpu_abi::wire::vk_vformat::MAX) {
         return None;
     }
+
+    // ABI 0.32 MRT — colour attachments 1..N, validated against the render target they share a
+    // framebuffer with. The target's extent lives in the enclosing `VulkanWorkload`, which this
+    // decoder skipped over to reach the tail; it is read back here because "same extent" is the one
+    // rule that cannot be checked from the record alone, and a mismatch is not something to
+    // letterbox — Vulkan renders ONE framebuffer at ONE extent, so a record that disagrees is
+    // malformed.
+    let mut extra_targets = Vec::with_capacity(extra_color_count);
+    if extra_color_count > 0 {
+        let (wl, _) = VulkanWorkload::read_from_prefix(payload).ok()?;
+        let mut eb = extras_b;
+        for _ in 0..extra_color_count {
+            let (a, next) = ColorAttachmentWire::read_from_prefix(eb).ok()?;
+            eb = next;
+            // Fail closed on every guest-controlled word, for the reasons this decode spine already
+            // applies one field over: a res_id of 0 is not a resource (it is the "unset" value the
+            // whole id space reserves), an unknown format tag means the two sides disagree about the
+            // pixel encoding, an unknown flag bit means the encoder is describing state this decoder
+            // cannot apply, and a pitch that cannot hold one row would shear every row it reads.
+            if a.res_id == 0
+                || a.flags & !color_att_flags::KNOWN != 0
+                || a.width != wl.width
+                || a.height != wl.height
+            {
+                return None;
+            }
+            let bpp = tex_format::bytes_per_pixel(a.format);
+            if bpp == 0 {
+                return None;
+            }
+            if a.row_pitch != 0 && !tex_format::row_pitch_is_valid(a.format, a.width, a.row_pitch) {
+                return None;
+            }
+            extra_targets.push(OwnedExtraTarget {
+                res_id: a.res_id,
+                format: a.format,
+                width: a.width,
+                height: a.height,
+                // Normalized here so nothing downstream has to remember the `0 ⇒ packed` convention.
+                row_pitch: if a.row_pitch != 0 { a.row_pitch } else { a.width * bpp },
+                // The MARKER decides, not the value: `(0,0,0,0)` is a legal clear colour, so
+                // "clear to transparent black" and "do not clear" cannot be the same bytes.
+                clear: (a.flags & color_att_flags::CLEAR != 0).then_some(a.clear),
+                blend_flags: a.blend_flags,
+                write_mask: a.write_mask,
+                guest_pixels: None,
+            });
+        }
+    }
+
     Some(OwnedForwardedDraw {
+        extra_targets,
         vertex_spirv,
         fragment_spirv,
         vertex_entry: cstr(ventry_b)?,
@@ -2639,6 +2769,39 @@ impl InfinigpuBackend {
     /// residency is never assumed from `res_id` (which the guest reuses across in-place mutations),
     /// only from content — see `resolve_frame_textures`, which re-checks the key after staging a miss.
     ///
+    /// Resolve every ABI 0.32 extra colour attachment's `res_id` to a bounds-checked host address.
+    /// Returns whether ALL of them resolved.
+    ///
+    /// **A false return must drop the submit**, and that is the whole point of returning it. The
+    /// alternative — render the attachments that resolved and skip the rest — is precisely the defect
+    /// MRT was built to remove: an app told the write succeeded while one of its targets keeps
+    /// whatever it held. A `res_id` that does not resolve means the guest asked us to render into a
+    /// buffer it never registered (or unregistered mid-frame), which is malformed, not partial.
+    ///
+    /// The region is `row_pitch * height` — the PITCHED size, not the packed one, for the same reason
+    /// `resolve_resid_textures` maps the pitched span: a guest image allocated with the driver's
+    /// alignment occupies its padding, and mapping only the packed length would leave the last rows
+    /// outside the checked range.
+    fn resolve_extra_targets(&self, fwd: &mut OwnedForwardedDraw) -> bool {
+        let mut all = true;
+        for t in fwd.extra_targets.iter_mut() {
+            let len = (t.row_pitch as usize).saturating_mul(t.height as usize);
+            match self.map_resource_pixels(t.res_id, len) {
+                Some(p) => t.guest_pixels = Some((p, len)),
+                None => {
+                    log::warn!(
+                        "cmdlist: colour attachment res {} ({} bytes) unresolvable — the whole \
+                         submit is dropped rather than rendering the other targets and losing this one",
+                        t.res_id,
+                        len
+                    );
+                    all = false;
+                }
+            }
+        }
+        all
+    }
+
     /// Bytes of INLINE texture pixels a decoded segment carries — the ones that travelled in the
     /// payload rather than being referenced by `res_id`. The twin of what `resolve_resid_textures`
     /// returns, and the two together are the segment's whole texture traffic.
@@ -3013,6 +3176,17 @@ impl InfinigpuBackend {
                 };
                 resid_bytes += self.resolve_resid_textures(&mut fwd);
                 inline_tex_bytes += Self::inline_texture_bytes(&fwd);
+                // ABI 0.32: an MRT segment whose extra attachments do not all resolve is dropped
+                // with the whole batch. Rendering the rest would deliver a frame with one target
+                // silently stale, which is the failure this feature exists to end.
+                if !self.resolve_extra_targets(&mut fwd) {
+                    log::warn!(
+                        "vulkan submit ctx={ctx}: batch segment {i} names an unresolvable colour \
+                         attachment — batch dropped"
+                    );
+                    self.ring_retired[ctx] = sc.seqno;
+                    return;
+                }
                 if i == 0 {
                     seg_first = pass_flags::first_in_pass(swl.op);
                     seg0_loads = sop == vk_op::FORWARDED_CMDLIST_LOAD;
@@ -3106,13 +3280,19 @@ impl InfinigpuBackend {
 
             let tvs: Vec<Vec<infinigpu_replay::Texture<'_>>> =
                 fwds.iter().map(|f| f.textures_view()).collect();
+            // ABI 0.32 MRT, per segment: a batch's segments are independent forwarded submits and may
+            // name different attachment sets, so the views are built alongside the texture views and
+            // must outlive every `as_draw` below for the same reason.
+            let evs: Vec<Vec<infinigpu_replay::ExtraColorTarget>> =
+                fwds.iter().map(|f| f.extra_targets_view()).collect();
             let segs: Vec<infinigpu_replay::BatchSegment<'_>> = fwds
                 .iter()
                 .zip(tvs.iter())
+                .zip(evs.iter())
                 .zip(bgs.iter())
-                .map(|((f, tv), bg)| infinigpu_replay::BatchSegment {
+                .map(|(((f, tv), ev), bg)| infinigpu_replay::BatchSegment {
                     bg: *bg,
-                    draw: f.as_draw(tv),
+                    draw: f.as_draw(tv, ev),
                 })
                 .collect();
 
@@ -3179,13 +3359,28 @@ impl InfinigpuBackend {
             // guest pages — so the rest of the path (textures_view/upload) is unchanged.
             resid_bytes = self.resolve_resid_textures(&mut fwd);
             inline_tex_bytes = Self::inline_texture_bytes(&fwd);
+            // ABI 0.32: see the batch arm — a partially resolvable MRT pass is not rendered.
+            if !self.resolve_extra_targets(&mut fwd) {
+                log::warn!(
+                    "vulkan submit ctx={ctx}: cmdlist names an unresolvable colour attachment — \
+                     dropped"
+                );
+                self.ring_retired[ctx] = sc.seqno;
+                return;
+            }
             decode_us = t_start.elapsed().as_micros() as u64;
 
             // Zero-copy scanout is bufferless-only (the mesh path uploads + frees vertex buffers per
             // submit and goes through the one-copy present); force it off for a command list. Also
             // RGBA8-only — the zero-copy import + GPU DMA assume the 4-bpp scanout layout, so a
             // non-RGBA8 FBO target takes the format-aware one-copy present path below.
-            let use_zerocopy = use_zerocopy && fwd.geometry.is_none() && cfmt_is_rgba8;
+            // ABI 0.32: the zero-copy scanout path writes ONE surface straight into the guest's
+            // imported pages and never builds a framebuffer, so it cannot serve an MRT pass — the
+            // extras need a render pass with N attachments and a write-back per target. An MRT
+            // submit therefore takes the ordinary cached route, which is correct and simply not the
+            // fastest; the single-target compositor path that route exists for is unaffected.
+            let use_zerocopy =
+                use_zerocopy && fwd.geometry.is_none() && cfmt_is_rgba8 && fwd.extra_targets.is_empty();
 
             // Fix D zero-copy: resolve the scanout to a page-aligned host pointer in guest RAM and
             // have the GPU DMA straight into it — no readback buffer, no CPU copy. The imported size
@@ -3204,6 +3399,7 @@ impl InfinigpuBackend {
             // Borrowing texture views backing Geometry::textures; must outlive both as_draw() calls
             // below (empty for the bufferless zero-copy path, which has no geometry).
             let tv = fwd.textures_view();
+            let ev = fwd.extra_targets_view();
             let mut zc_result: Option<(u64, u64, u64, bool)> = None;
             if let Some(ptr) = zc_ptr {
                 let ptr_addr = ptr as usize; // pass as usize to keep the closure Send-clean
@@ -3212,7 +3408,7 @@ impl InfinigpuBackend {
                     // SAFETY: ptr is a page-aligned guest-RAM region valid for the frame; the device
                     // drops all imports on any DMA remap, so it can't dangle mid-submit.
                     unsafe {
-                        gpu_zc.render_forwarded_zerocopy(w, h, bg, &fwd.as_draw(&tv), ptr_addr as *mut u8)
+                        gpu_zc.render_forwarded_zerocopy(w, h, bg, &fwd.as_draw(&tv, &ev), ptr_addr as *mut u8)
                     }
                 }) {
                     // Success: the writeback is folded into the GPU phase (DMA during execution).
@@ -3350,7 +3546,7 @@ impl InfinigpuBackend {
                         // `last_in_pass` gates the write-back: only the segment that CLOSES the guest
                         // render pass reads the frame off the device and DMAs it into guest RAM. Unset
                         // flags mean "last", so a pre-0.18 guest writes back every submit as before.
-                        gpu_p.render_forwarded_present_into(w, h, bg, load, cfmt_tag, samples_p, scanout_addr, last_in_pass, guest_dst, &fwd.as_draw(&tv), |px| {
+                        gpu_p.render_forwarded_present_into(w, h, bg, load, cfmt_tag, samples_p, scanout_addr, last_in_pass, guest_dst, &fwd.as_draw(&tv, &ev), |px| {
                             if scanout_addr == 0 {
                                 return true;
                             }
@@ -5340,6 +5536,7 @@ mod tests {
         let vspirv: [u32; 3] = [MAGIC, 0x1111_1111, 0x2222_2222];
         let fspirv: [u32; 5] = [MAGIC, 0x3333_3333, 0x4444_4444, 0x5555_5555, 0x6666_6666];
         let draw = ForwardedDraw {
+            extra_targets: &[],
             vertex_spirv: &vspirv,
             vertex_entry: c"vmain",
             fragment_spirv: &fspirv,
@@ -5641,6 +5838,9 @@ mod tests {
             blend_constants: [0.0; 4],
             instance_stride: 0,
             instance_data_len: 0,
+            // ABI 0.32: this helper builds single-target payloads, which is also what a
+            // zero-filled (pre-0.32) tail means — so its bytes are unchanged by MRT.
+            extra_color_count: 0,
         };
         let mut p = Vec::new();
         p.extend_from_slice(wl.as_bytes());

@@ -22,11 +22,15 @@ _Static_assert(offsetof(struct VulkanWorkload, scanout_addr) == 32, "scanout_add
  * 84 B in 0.17 (color_write_mask), 100 B in 0.20 (the rect clear), 120 B in 0.21 (blend_flags + the
  * four blend_constants floats), 128 B in 0.23 (instance_stride + instance_data_len — the per-instance
  * vertex stream), 132 B in 0.25 (raster_samples — the MSAA count behind desktop GL 3.1), 136 B in 0.28
- * (polygon_mode) and 140 B in 0.30 (input_flags — primitive restart). DrawCmdWire grew to 48 B in 0.17 (the per-draw scissor), 60 B in 0.22 (the per-draw
+ * (polygon_mode), 140 B in 0.30 (input_flags — primitive restart) and 144 B in 0.32
+ * (extra_color_count — the count of ColorAttachmentWire records carrying colour attachments 1..N). DrawCmdWire grew to 48 B in 0.17 (the per-draw scissor), 60 B in 0.22 (the per-draw
  * depth range + its draw_flags marker) and 64 B in 0.23 (first_instance); VertexAttrWire to 16 B in 0.23
  * (the flags word naming the attribute's stream) — both arrays are memcpy'd wholesale, so their STRIDE
  * has to agree with the host or every trailing section shifts. */
-_Static_assert(sizeof(struct ForwardedCmdListTail) == 140, "ForwardedCmdListTail is 140 bytes");
+_Static_assert(sizeof(struct ForwardedCmdListTail) == 144, "ForwardedCmdListTail is 144 bytes");
+/* ABI 0.32: the extra colour attachments ride as a fixed-stride array copied wholesale, so its
+ * stride is the only thing that has to agree with the host — assert it here too. */
+_Static_assert(sizeof(struct ColorAttachmentWire) == 48, "ColorAttachmentWire is 48 bytes");
 _Static_assert(sizeof(struct VertexAttrWire) == 16, "VertexAttrWire is 16 bytes");
 _Static_assert(sizeof(struct DrawCmdWire) == 64, "DrawCmdWire is 64 bytes");
 /* TextureDescWire grew to 20 B in 0.16 (format), 28 B in 0.19 (the guest-side (set, binding) the host
@@ -125,7 +129,8 @@ size_t infinigpu_encode_forwarded_cmdlist(
     /* ABI 0.28 POLYGON MODE. VkPolygonMode verbatim: 0 FILL / 1 LINE / 2 POINT. 0 is the pre-0.28
      * payload byte for byte; anything above POINT is clamped to FILL here so the wire only ever
      * carries a value the host agreed to, and the host still rejects out-of-range fail-closed. */
-    uint32_t polygon_mode, uint32_t input_flags)
+    uint32_t polygon_mode, uint32_t input_flags,
+    const struct ColorAttachmentWire *extras, uint32_t extra_count)
 {
 	const size_t vbytes = (size_t)vspirv_words * 4u;
 	const size_t fbytes = (size_t)fspirv_words * 4u;
@@ -134,6 +139,10 @@ size_t infinigpu_encode_forwarded_cmdlist(
 	const size_t attrs_bytes = (size_t)attr_count * sizeof(struct VertexAttrWire);
 	const size_t draws_bytes = (size_t)draw_count * sizeof(struct DrawCmdWire);
 	const size_t texs_bytes = (size_t)tex_count * sizeof(struct TextureDescWire);
+	/* ABI 0.32: the extra colour attachments sit with the other fixed 4-aligned arrays, right after
+	 * the texdescs — so a zero count leaves every later section at exactly the offset it had before
+	 * MRT existed, which is what keeps a single-target payload byte-identical. */
+	const size_t extras_bytes = (size_t)extra_count * sizeof(struct ColorAttachmentWire);
 
 	/* Self-describing UBO block (ABI 0.14): ubo_count records, each a 12-byte header (set, binding, len)
 	 * followed by `len` bytes. `ubo_bytes` is the total on-wire size (headers + data). */
@@ -154,9 +163,13 @@ size_t infinigpu_encode_forwarded_cmdlist(
 	if (draw_count == 0u || (vertex_stride == 0u) != (vertex_data_len == 0u) ||
 	    (instance_stride == 0u) != (instance_data_len == 0u))
 		return 0;
+	/* Refuse rather than clamp: a payload that names more attachments than the wire carries is one
+	 * this encoder cannot describe, and dropping the tail would silently lose a render target. */
+	if (extra_count > INFINIGPU_MAX_EXTRA_COLOR_ATT || (extra_count > 0u && extras == NULL))
+		return 0;
 
 	const size_t total = sizeof(struct VulkanWorkload) + sizeof(struct ForwardedCmdListTail) +
-	                     attrs_bytes + draws_bytes + texs_bytes + vbytes + fbytes +
+	                     attrs_bytes + draws_bytes + texs_bytes + extras_bytes + vbytes + fbytes +
 	                     (size_t)vertex_data_len + (size_t)instance_data_len +
 	                     (size_t)index_data_len + velen + felen +
 	                     (size_t)push_const_len + ubo_bytes + (size_t)ssbo_len + (size_t)texpix_len;
@@ -212,6 +225,8 @@ size_t infinigpu_encode_forwarded_cmdlist(
 	/* ABI 0.17: 0 ⇒ RGBA (the pre-0.17 host default), so a caller that doesn't know the field is
 	 * byte-identical to before; INFINIGPU_COLOR_WRITE_SET is what makes "write nothing" expressible. */
 	tail.color_write_mask = color_write_mask;
+	/* ABI 0.32: zero ⇒ single-target, i.e. every pre-0.32 payload. */
+	tail.extra_color_count = extra_count;
 	/* ABI 0.20 rect clear: NULL or a zero width ⇒ leave the four words zero, which is "no rect clear"
 	 * — the attachment's fate is the op word's load-op alone, exactly as before this field existed. */
 	if (clear_rect != NULL && clear_rect[2] > 0 && clear_rect[3] > 0) {
@@ -249,6 +264,12 @@ size_t infinigpu_encode_forwarded_cmdlist(
 	if (texs_bytes) {
 		memcpy(out + o, texs, texs_bytes);
 		o += texs_bytes;
+	}
+	/* ABI 0.32: the extra colour attachments, immediately after the texdescs and before the SPIR-V —
+	 * the last of the fixed 4-aligned arrays. */
+	if (extras_bytes) {
+		memcpy(out + o, extras, extras_bytes);
+		o += extras_bytes;
 	}
 	memcpy(out + o, vspirv, vbytes);
 	o += vbytes;

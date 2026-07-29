@@ -31,12 +31,12 @@ code, stale docs, naming.
 independent passes that converged). They are kept separate and closed together, because each states a
 consequence the others do not.
 
-**Progress: 65/105 closed.**
+**Progress: 67/105 closed.** No 🔴 remains open: A063 (multiple render targets) was the last one, and it was BUILT — the alternative the owner ruled out was to retract `maxColorAttachments`.
 
 
 | Component | Total | Closed | Open | 🔴 open |
 |---|---:|---:|---:|---:|
-| Guest ICD (the Vulkan driver inside the VM) | 28 | 16 | 12 | 1 |
+| Guest ICD (the Vulkan driver inside the VM) | 28 | 18 | 10 | 0 |
 | Guest KMD (the DRM kernel module) | 13 | 8 | 5 | 0 |
 | Wire ABI and ring | 6 | 5 | 1 | 0 |
 | Host device server (vfio-user PCI model) | 17 | 15 | 2 | 0 |
@@ -50,7 +50,7 @@ consequence the others do not.
 
 ## Guest ICD (the Vulkan driver inside the VM)
 
-### [ ] A063 — `guest/icd/infinigpu_cmd_buffer.c:238` — 🔴 risk · effort large
+### [x] A063 — `guest/icd/infinigpu_cmd_buffer.c:238` — 🔴 risk · effort large
 
 infinigpu_CmdBeginRendering reads `pRenderingInfo->pColorAttachments[0]` and nothing else; colour attachments 1..N-1 are discarded with no trace, no error, and no fallback.
 
@@ -141,13 +141,29 @@ validation rule above, and a GPU test (`#[ignore]`, like its siblings) that rend
 into two targets and reads both back — the one assertion that would have caught the original defect,
 since today target 1 keeps its previous contents.
 
-### [ ] A064 — `guest/icd/infinigpu_cmd_buffer.c:238` — 🟡 provisional · effort large
+**Closed — MRT is implemented end to end (ABI 0.32), not retracted.** `ForwardedCmdListTail` carries
+`extra_color_count` and a `ColorAttachmentWire` array; the ICD captures attachments 1..N at
+`CmdBeginRendering`, restores them with the segment in `infinigpu_load_pass`, registers each one's
+backing as a blob at submit and refuses the segment if any cannot be registered (rendering the rest
+is the defect MRT removes); the pipeline now captures the blend equation and write mask PER
+attachment, so `independentBlend` and `glColorMaski` are honoured rather than merely advertised; the
+host decodes fail-closed on every guest word, builds an N-target render pass (interleaved
+`[msaa0, resolve0, …]` under MSAA), keys the pipeline cache on the extras, seeds each LOADing
+attachment from its own guest pages and writes all of them back. Proven by three C↔Rust conformance
+tests (round trip, the single-target invariant byte for byte, and one rejection per validation rule)
+and by `forwarded_two_colour_attachments_render_and_write_back_on_gpu`, which renders distinct
+colours into two targets on the A5000 and asserts the per-attachment load-op and write mask.
+
+### [x] A064 — `guest/icd/infinigpu_cmd_buffer.c:238` — 🟡 provisional · effort large
 
 `infinigpu_CmdBeginRendering` reads `pRenderingInfo->pColorAttachments[0]` under `if (colorAttachmentCount >= 1)` and never looks at attachments 1..N-1; the whole recording/forwarding chain carries a single `color_att`.
 
 **Why it is not final.** Only one of several legal cases is handled, silently. The driver advertises `maxColorAttachments = 8` and `maxFragmentOutputAttachments = 8` (infinigpu_physical_device.c:448,451), so zink exposes GL_MAX_DRAW_BUFFERS = 8 and any MRT pass (core since GL 2.0 / ARB_draw_buffers) is legal. The block comment at 240-263 carefully argues the mip/layer drop case but says nothing about the extra attachments.
 
 **Final code would be.** Either extend the wire to carry N colour targets and forward each, or — the honest interim — clamp the advertised `maxColorAttachments`/`maxFragmentOutputAttachments` to 1 and IGPU_REFUSE a pass with `colorAttachmentCount > 1`, exactly as the driver's own doctrine ("advertise means implement", infinigpu_cmd_buffer.c:1214) requires. Today an MRT pass renders only into attachment 0 and the other targets keep whatever bytes they held, with no error anywhere.
+
+**Closed by A063** — the same defect seen from the recording side; the wire, the ICD and the host
+all carry N colour attachments now, so nothing is advertised that is not implemented.
 
 ### [ ] A065 — `guest/icd/infinigpu_cmd_buffer.c:928` — 🟡 provisional · effort large
 
