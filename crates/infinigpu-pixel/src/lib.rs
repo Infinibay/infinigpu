@@ -23,6 +23,12 @@
 //! intra-refresh/GDR (v0 uses periodic IDR for simple client start-up), the perceptual
 //! /foveation layer, HEVC/AV1 negotiation, adaptive control, and the local cursor
 //! sprite. None of those change the datapath proven here.
+// These crates' rustdoc is engineering documentation for the people working on this stack, not a
+// published API reference, and the most useful cross-references it makes are to the private items
+// that do the work — the pipeline cache key, the scratch types, the scanout importers. rustdoc
+// renders those as plain code text either way; the lint only objects to the intent. Dropping the
+// references to silence it would remove the part of the doc that says where to look next.
+#![allow(rustdoc::private_intra_doc_links)]
 
 use std::collections::{HashMap, VecDeque};
 use std::io::{self, BufRead, BufReader, Read, Write};
@@ -1813,7 +1819,7 @@ impl PixelStreamer {
             let now = Instant::now();
             let due = self
                 .last_forced_idr
-                .map_or(true, |t| now.duration_since(t) >= MIN_FORCED_IDR_INTERVAL);
+                .is_none_or(|t| now.duration_since(t) >= MIN_FORCED_IDR_INTERVAL);
             if due {
                 self.last_forced_idr = Some(now);
                 self.force_respawn = true;
@@ -2228,7 +2234,7 @@ mod tests {
         let de = cursor_hdr(proto::plane::op::DESTROY, 0);
         hub.broadcast_control(de.plane_id, de.op, de.message(&[]));
         let _ = q.pop().unwrap();
-        assert!(hub.state.lock().unwrap().planes.get(&0).is_none(), "DESTROY drops the plane");
+        assert!(!hub.state.lock().unwrap().planes.contains_key(&0), "DESTROY drops the plane");
     }
 
     #[test]

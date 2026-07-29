@@ -10,6 +10,12 @@
 //! no vGPU license) — and [`HostGpu::render_clear`], a minimal render-pass workload
 //! that proves the whole submit → execute → fence → DMA-readback datapath runs on
 //! real silicon without QEMU. Real command-stream replay layers on top of this.
+// These crates' rustdoc is engineering documentation for the people working on this stack, not a
+// published API reference, and the most useful cross-references it makes are to the private items
+// that do the work — the pipeline cache key, the scratch types, the scanout importers. rustdoc
+// renders those as plain code text either way; the lint only objects to the intent. Dropping the
+// references to silence it would remove the part of the doc that says where to look next.
+#![allow(rustdoc::private_intra_doc_links)]
 
 use ash::vk;
 use std::collections::{HashMap, HashSet};
@@ -886,13 +892,13 @@ fn buffer_row_length_for(format: vk::Format, row_pitch: u32) -> u32 {
             vk::Format::BC4_UNORM_BLOCK | vk::Format::BC4_SNORM_BLOCK => 8u32,
             _ => 16u32,
         };
-        if row_pitch % block != 0 {
+        if !row_pitch.is_multiple_of(block) {
             return 0;
         }
         (row_pitch / block) * 4
     } else {
         let bpp = format_bpp(format);
-        if bpp == 0 || row_pitch % bpp != 0 {
+        if bpp == 0 || !row_pitch.is_multiple_of(bpp) {
             return 0;
         }
         row_pitch / bpp
@@ -2233,11 +2239,11 @@ pub struct VerifyReport {
     pub readback_bypassed: bool,
     /// The comparison was made against a fresh copy taken from the resident IMAGE rather than from the
     /// readback staging buffer. This is the only way the number means anything on the zero-copy path,
-    /// where the staging buffer is never filled — see [`HostGpu::audit_capture`].
+    /// where the staging buffer is never filled — see `HostGpu::image_capture`.
     pub image_read: bool,
 }
 
-/// The scratch objects [`HostGpu::audit_capture`] needs to copy a resident image out for the audit.
+/// The scratch objects `HostGpu::image_capture` needs to copy a resident image out for the audit.
 ///
 /// Deliberately its own buffer and NOT `SizedScratch::readback`. That one is the SEED staging buffer
 /// for the next preload; overwriting it here would corrupt the next frame's LOAD — a diagnostic that
@@ -4539,6 +4545,10 @@ impl HostGpu {
     /// differ only in load/store ops (and attachment layouts) are *render-pass compatible* per the
     /// Vulkan spec, so one compiled pipeline is valid with all of them and the expensive object stays
     /// shared — only the cheap render-pass object is duplicated.
+    // Eight, and each one is an independent axis of the pipeline this returns. Bundling them into a
+    // struct would only move the same eight fields one level away from the cache lookup that reads
+    // them, which is the opposite of what makes this function readable.
+    #[allow(clippy::too_many_arguments)]
     fn pipeline_for(
         &self,
         sc: &mut RenderScratch,
@@ -5337,7 +5347,7 @@ impl HostGpu {
     /// Render a **shader-executed** triangle: a graphics pipeline built from our
     /// precompiled SPIR-V (see [`shaders`]) draws 3 hardcoded, per-vertex-coloured
     /// vertices over a cleared `bg`, on the GPU's shader cores — a bare `draw(3,1,0,0)`
-    /// with no vertex buffers. Same submit→fence→readback datapath as [`render_clear`],
+    /// with no vertex buffers. Same submit→fence→readback datapath as [`render_clear`](Self::render_clear),
     /// but proving real SM execution (interpolated gradient), not just a fixed-function
     /// clear. Returns the read-back frame.
     pub fn render_triangle(&self, width: u32, height: u32, bg: [f32; 4]) -> R<Frame> {
@@ -5373,8 +5383,8 @@ impl HostGpu {
     /// color attachment (`samples` per pixel), let the GPU **resolve** it into a single-sample image in
     /// the same subpass, and read that back. This is the missing host capability behind Mesa's `ver_3_0`
     /// gate — zink advertises `GL_MAX_SAMPLES`/`GL_MAX_COLOR_TEXTURE_SAMPLES` from the Vulkan sample-count
-    /// support the ICD reports, and GL 3.0 / GLES 3.0 require ≥4. Proves the A5000 does MSAA rasterization
-    /// + fixed-function resolve through our host executor (not just single-sample). Returns the *resolved*
+    /// support the ICD reports, and GL 3.0 / GLES 3.0 require ≥4. Proves the A5000 does MSAA rasterization +
+    /// fixed-function resolve through our host executor (not just single-sample). Returns the *resolved*
     /// (single-sample) frame; anti-aliased edges show as intermediate colours between `bg` and the
     /// triangle. Errors if the device's `framebufferColorSampleCounts` lacks `samples`.
     ///
@@ -5767,6 +5777,9 @@ impl HostGpu {
     /// shaders (`sample_vs`/`sample_fs`, entry `main`) over a fullscreen quad — pos(vec2)@loc0 +
     /// uv(vec2)@loc1, stride 16 — into a fresh `R8G8B8A8` target cleared to `bg2`, then copies it to a
     /// host-visible buffer and reads it back. `linear` selects the sampler min/mag filter.
+    // Two extents, two clear colours, two shader blobs and a filter — eight scalars that describe a
+    // two-pass render, with no natural grouping that is not an alias for "the arguments".
+    #[allow(clippy::too_many_arguments)]
     pub fn render_to_sampled_texture(
         &self,
         width: u32,
@@ -8707,7 +8720,7 @@ impl HostGpu {
         let off = (addr - base) as u64;
         // VkBufferImageCopy::bufferOffset must be a multiple of the texel block size (and of 4).
         let block = u64::from(format_block_bytes(tex.format)).max(1);
-        if off % block != 0 || off % 4 != 0 {
+        if !off.is_multiple_of(block) || !off.is_multiple_of(4) {
             return None;
         }
         let span = (off + tex.rgba.len() as u64).div_ceil(align) * align;
@@ -9010,7 +9023,7 @@ impl HostGpu {
                 })
             }
         };
-        build().map_err(|e| {
+        build().inspect_err(|_| {
             unsafe {
                 if sampler != vk::Sampler::null() {
                     dev.destroy_sampler(sampler, None);
@@ -9031,7 +9044,6 @@ impl HostGpu {
                     dev.free_memory(staging_mem, None);
                 }
             }
-            e
         })
     }
 
@@ -9452,7 +9464,7 @@ impl HostGpu {
                 Ok(TextureGpu { staging, staging_mem, image, image_mem, view, sampler, width: w, height: h })
             }
         };
-        build().map_err(|e| {
+        build().inspect_err(|_| {
             // Free whatever was built (skip nulls), in dependency-safe order.
             unsafe {
                 if sampler != vk::Sampler::null() {
@@ -9474,7 +9486,6 @@ impl HostGpu {
                     dev.free_memory(staging_mem, None);
                 }
             }
-            e
         })
     }
 
@@ -9986,7 +9997,7 @@ impl HostGpu {
                 Ok(FrameDescriptors { pool, sets, ubos, ssbo, tex: tgpu })
             }
         };
-        build().map_err(|e| {
+        build().inspect_err(|_| {
             unsafe {
                 for b in &ubo_bufs {
                     dev.destroy_buffer(*b, None);
@@ -10001,7 +10012,6 @@ impl HostGpu {
                 // start, and rewinding mid-frame is the one thing that would hand an already
                 // recorded segment of this command buffer memory the next one overwrites.
             }
-            e
         })
     }
 
@@ -10636,7 +10646,7 @@ impl HostGpu {
             .as_ref()
             .ok_or("VK_EXT_external_memory_host not supported")?;
         let align = self.host_ptr_align.max(1);
-        if (ptr as usize as u64) % align != 0 {
+        if !(ptr as usize as u64).is_multiple_of(align) {
             return Err(format!("guest pointer {ptr:?} not aligned to {align}").into());
         }
         let alloc_size = size.div_ceil(align) * align;
@@ -11807,8 +11817,8 @@ mod tests {
     }
 
     /// **The resident-texture cache must not alias two views of the same pixels.** The cache entry owns
-    /// a `VkImageView`, and the swizzle is baked into that view — so a key made of content + dimensions
-    /// + sampler + format alone would make the SECOND of any such pair a cache HIT on the first and
+    /// a `VkImageView`, and the swizzle is baked into that view — so a key made of content + dimensions +
+    /// sampler + format alone would make the SECOND of any such pair a cache HIT on the first and
     /// silently sample the first one's channels. GL produces that pair routinely: zink emulates
     /// `GL_ALPHA` / `GL_LUMINANCE` / `GL_LUMINANCE_ALPHA` as ONE `R8`/`RG8` image seen through three
     /// different component mappings, and `zink_clamp_void_swizzle` gives an alpha-less view of an RGBA
@@ -14196,7 +14206,7 @@ fn main(@location(0) c: vec3<f32>) -> @location(0) vec4<f32> {
             blue += (b > 180 && r < 60 && g < 60) as u32;
             white += (r > 180 && g > 180 && b > 180) as u32;
         }
-        let quad_px = (w * h / 4) as u32;
+        let quad_px = w * h / 4;
         for (name, n) in [("red", red), ("green", green), ("blue", blue), ("white", white)] {
             assert!(
                 n > quad_px / 2,
@@ -14218,6 +14228,7 @@ fn main(@location(0) c: vec3<f32>) -> @location(0) vec4<f32> {
     ///     image): the junk alpha 17/255 must become an opaque 1.0;
     ///   * `(R,R,R,ONE)` — `GL_LUMINANCE` emulated on a single-channel image: the red value must
     ///     appear in green and blue too.
+    ///
     /// It also pins the cache trap: all three sample the SAME pixel bytes at the same dimensions and
     /// sampler, so a `tex_key` that ignored the swizzle would make the 2nd and 3rd cache-hit the 1st
     /// and reproduce the identity colour — which is exactly what this asserts they do not do.
@@ -14355,6 +14366,7 @@ fn main(@location(0) c: vec3<f32>) -> @location(0) vec4<f32> {
     ///   * left half  → RED   (the rect was cleared)
     ///   * right half → BLUE  (the preload survived — the clear did NOT spill)
     ///   * centre     → GREEN (the draws still ran, after the clear)
+    ///
     /// Dropping the clear leaves the left half blue; over-clearing (folding the rect into the load-op)
     /// turns the right half red. Both are distinguished here.
     #[test]
@@ -16310,7 +16322,7 @@ fn main(@location(0) c: vec3<f32>) -> @location(0) vec4<f32> {
             blue += (b > 180 && r < 60 && g < 60) as u32;
             white += (r > 180 && g > 180 && b > 180) as u32;
         }
-        let quad_px = (w * h / 4) as u32;
+        let quad_px = w * h / 4;
         for (name, n) in [("red", red), ("green", green), ("blue", blue), ("white", white)] {
             assert!(
                 n > quad_px / 2,

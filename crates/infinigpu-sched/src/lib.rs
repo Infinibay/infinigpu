@@ -1061,7 +1061,7 @@ mod tests {
         let mut held = Vec::new();
         for i in 0..5 {
             held.push(
-                b.admit(VmConfig::new(&format!("vm{i}"), 1, 4_000), AdmitRequest::streaming(100))
+                b.admit(VmConfig::new(format!("vm{i}"), 1, 4_000), AdmitRequest::streaming(100))
                     .unwrap(),
             );
         }

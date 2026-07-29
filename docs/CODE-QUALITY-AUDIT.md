@@ -31,7 +31,7 @@ code, stale docs, naming.
 independent passes that converged). They are kept separate and closed together, because each states a
 consequence the others do not.
 
-**Progress: 52/104 closed.**
+**Progress: 53/105 closed.**
 
 
 | Component | Total | Closed | Open | 🔴 open |
@@ -45,6 +45,7 @@ consequence the others do not.
 | Other crates | 5 | 3 | 2 | 0 |
 | Guest Windows IDD | 1 | 0 | 1 | 0 |
 | Deploy and packaging | 3 | 1 | 2 | 0 |
+| Cross-cutting (build hygiene) | 1 | 1 | 0 | 0 |
 
 
 ## Guest ICD (the Vulkan driver inside the VM)
@@ -1008,3 +1009,16 @@ The guest driver bundle is tarred and published to the path the backend serves (
 **Why it is not final.** Line 90 reads `>> (no prebuilt ICD at ${SRC}/target/icd — guest gets the DRM module only; run guest/icd/build.sh + stage-icd.sh)` — the script depends on a manual, out-of-band step it does not perform, and papers over its absence by shipping a partial artifact. The result is a GPU VM that installs a KMD with no Vulkan ICD at all, i.e. no GPU, and the failure surfaces in-guest much later with nothing pointing back here. The viewer staging at lines 98-106 is the same shape and says so outright: "the in-container cross-build is a follow-up. Non-fatal — viewer download 404s until staged."
 
 **Final code would be.** Building the ICD is a step of this script (invoke `guest/icd/build.sh` in the builder image, which already carries the toolchain), or — if it must stay an external artifact — the absence of `libvulkan_infinigpu.so`/`infinigpu_icd.json` is fatal: `echo "!! prebuilt ICD missing …"; exit 1` before anything is written to `${GD_BASE}`. A partial bundle is never published to a serve path; the same rule applies to the viewer.
+
+
+## Cross-cutting (build hygiene)
+
+### [x] A105 — `crates/` (workspace-wide) — 🔵 polish · effort medium
+
+`cargo clippy --workspace --all-targets` reported 153 warnings and `cargo doc --workspace --no-deps` another 33, so neither tool could be used as a gate: a warning introduced by the next change would arrive into a screenful of pre-existing ones and be invisible.
+
+**Why it is not final.** Two of the categories were not style at all. 125 of the clippy warnings were `doc_lazy_continuation`, and the cause in four places was a doc line that happened to start with `+ ` — markdown reads that as a bullet, so the entire ABI-version changelog in `ids.rs` (70+ lines) rendered as ONE giant list item, and the `ForwardedCmdListTail` layout diagram had its array subscripts (`attrs[attr_count]`) parsed as broken links. 33 rustdoc warnings were unresolved intra-doc links — `[`VulkanWorkload`]` written from inside a nested module, `[`tex_format`]` written from another crate — which render as inert text, and one of them (`HostGpu::audit_capture`) named a method that does not exist under that name.
+
+**Final code would be.** Both commands clean, so both can gate. The auto-fixable lints applied; the ones that are a genuine judgment call (`too_many_arguments` on two functions whose arguments have no natural grouping) carry an `#[allow]` with the reasoning written next to it, not a bare suppression. Prose that markdown would misread is rewrapped or fenced rather than indented to satisfy the linter — clippy's own suggestion for the `+ ` case was to indent 70 lines of prose under a phantom bullet, which would have made the rendering worse while making the warning go away.
+
+**Closed — cargo clippy --workspace --all-targets and cargo doc --workspace --no-deps both report ZERO warnings, so both are usable as gates now. Fixed rather than suppressed: four doc lines starting with '+ ' (markdown bullets that swallowed the ABI changelog and a layout diagram), the diagram and the input-protocol shape fenced as code, real lists separated from the prose paragraphs that follow them, 33 intra-doc links qualified (crate::wire::X inside nested modules, infinigpu_abi::wire::X across crates) and one that named a method that never existed (HostGpu::audit_capture → the private image_capture, in code font). The judgment calls are documented where they are made: two #[allow(clippy::too_many_arguments)] with the reasoning, and one #![allow(rustdoc::private_intra_doc_links)] per crate saying these docs are internal engineering documentation whose most useful cross-references point at private items**

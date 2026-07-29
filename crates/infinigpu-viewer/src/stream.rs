@@ -159,7 +159,7 @@ pub fn run_stream(
         // the producer. Frames are binary, input is text; the two directions share the socket.
         if let Some(rx) = &input_rx {
             while let Ok(js) = rx.try_recv() {
-                if let Err(e) = ws.send(Message::Text(js.into())) {
+                if let Err(e) = ws.send(Message::Text(js)) {
                     log::debug!("infiniPixel: input send failed: {e}");
                 }
             }

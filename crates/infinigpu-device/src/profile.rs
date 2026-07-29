@@ -223,9 +223,9 @@ impl SubmitProfiler {
     /// `Some` iff `INFINIGPU_PROFILE` is set. `INFINIGPU_PROFILE_EVERY` (default 300) sets the
     /// flush cadence; `INFINIGPU_FRAME_BUDGET_US` (default 16667) sets the % baseline.
     pub fn from_env(vm_id: &str) -> Option<Self> {
-        if std::env::var_os("INFINIGPU_PROFILE").is_none() {
-            return None;
-        }
+        // Profiling is opt-in: an unset `INFINIGPU_PROFILE` short-circuits the whole constructor to
+        // `None`, which is what every caller reads as "no profiler on this build".
+        std::env::var_os("INFINIGPU_PROFILE")?;
         let flush_every = std::env::var("INFINIGPU_PROFILE_EVERY")
             .ok()
             .and_then(|s| s.parse().ok())

@@ -12,6 +12,12 @@
 //! — modelled here by an immediate MSI-X raise for the loopback test). The whole
 //! seam is exercised by `tests/loopback.rs` with the in-process `Client`, so it is
 //! validated **before** QEMU exists.
+// These crates' rustdoc is engineering documentation for the people working on this stack, not a
+// published API reference, and the most useful cross-references it makes are to the private items
+// that do the work — the pipeline cache key, the scratch types, the scanout importers. rustdoc
+// renders those as plain code text either way; the lint only objects to the intent. Dropping the
+// references to silence it would remove the part of the doc that says where to look next.
+#![allow(rustdoc::private_intra_doc_links)]
 
 mod config;
 pub mod dispatch;
@@ -600,10 +606,10 @@ pub struct OwnedTexture {
     /// The pointer aliases shared guest RAM, so treat the bytes as untrusted and never assume
     /// exclusive access — the same contract as [`DmaTable::host_ptr`], which validated the range.
     pub guest_pixels: Option<(usize, usize)>,
-    /// `Some(res_id)` (ABI 0.14, [`sampler_flags::PIXELS_BY_RESID`]) when the pixels are NOT inline but
+    /// `Some(res_id)` (ABI 0.14, [`sampler_flags::PIXELS_BY_RESID`](infinigpu_abi::wire::sampler_flags::PIXELS_BY_RESID)) when the pixels are NOT inline but
     /// referenced by a blob in the per-VM `ResourceTable`; `None` for the classic inline-pixel form.
     pub res_id: Option<u32>,
-    /// Wire pixel format tag ([`tex_format`], ABI 0.16); `0` = `RGBA8_UNORM`.
+    /// Wire pixel format tag ([`tex_format`](infinigpu_abi::wire::tex_format), ABI 0.16); `0` = `RGBA8_UNORM`.
     pub format: u32,
     /// Linear **magnification**; before ABI 0.29 this drove both filters.
     pub linear: bool,
@@ -625,7 +631,7 @@ pub struct OwnedTexture {
     /// Clamp-to-border addressing on the **V (t)** axis (ABI 0.21); overrides `repeat_v`.
     pub clamp_to_border_v: bool,
     /// The descriptor `(set, binding)` the GUEST bound this texture at (ABI 0.19), present iff the
-    /// texdesc set [`sampler_flags::DESC_IDENTITY`]. `None` ⇒ no identity on the wire, and the host
+    /// texdesc set [`sampler_flags::DESC_IDENTITY`](infinigpu_abi::wire::sampler_flags::DESC_IDENTITY). `None` ⇒ no identity on the wire, and the host
     /// keeps the pre-0.19 positional routing. A zero pair can't stand in for "absent" — `set 0,
     /// binding 0` is a real binding — which is why the flag, not the values, decides.
     pub desc_id: Option<(u32, u32)>,
@@ -803,7 +809,7 @@ pub const MAX_BATCH_SEGMENTS: usize = 64;
 
 /// Split a `vk_op::FORWARDED_CMDLIST_BATCH` payload into its sub-payloads (ABI 0.24 — SEGMENT
 /// BATCHING). Each returned slice is a COMPLETE single-segment forwarded payload, starting with its
-/// own [`VulkanWorkload`], so the caller decodes it with the unmodified single-segment decoder — the
+/// own [`VulkanWorkload`](infinigpu_abi::wire::VulkanWorkload), so the caller decodes it with the unmodified single-segment decoder — the
 /// property that makes a batched segment provably identical to the same segment sent alone.
 ///
 /// Fully bounds-checked against hostile guest input, fail-closed on any violation: the count must be
@@ -858,7 +864,7 @@ pub fn split_forwarded_batch(payload: &[u8]) -> Option<Vec<&[u8]>> {
 }
 
 /// Decode the [`ForwardedDrawTail`](infinigpu_abi::wire::ForwardedDrawTail) + trailing SPIR-V/entry
-/// blobs that follow the fixed [`VulkanWorkload`] in a `vk_op::FORWARDED` SUBMIT_CMD payload. Fully
+/// blobs that follow the fixed [`VulkanWorkload`](infinigpu_abi::wire::VulkanWorkload) in a `vk_op::FORWARDED` SUBMIT_CMD payload. Fully
 /// bounds-checked against hostile guest input: every declared length must fit the remaining bytes
 /// without overflow, each SPIR-V blob must be a non-empty multiple of 4 (Vulkan words) within
 /// `max_bytes`, and each entry name must be a NUL-terminated string in its declared span. Returns
@@ -945,7 +951,7 @@ const SPIRV_MAGIC: u32 = 0x0723_0203;
 
 /// Decode a [`ForwardedCmdListTail`](infinigpu_abi::wire::ForwardedCmdListTail) + its trailing
 /// sections (attributes, draws, two SPIR-V blobs, vertex/index data, two entry names) that follow
-/// the fixed [`VulkanWorkload`] in a `vk_op::FORWARDED_CMDLIST` payload. This is the Phase-2b path:
+/// the fixed [`VulkanWorkload`](infinigpu_abi::wire::VulkanWorkload) in a `vk_op::FORWARDED_CMDLIST` payload. This is the Phase-2b path:
 /// a real mesh with a vertex buffer, optional index buffer, and multi-draw. Fully bounds-checked
 /// against hostile guest input — every declared length must fit the remaining payload without
 /// overflow, SPIR-V blobs are non-empty word streams starting with the magic, and the counts are
@@ -1579,7 +1585,7 @@ fn cursor_shape_ok(width: u16, height: u16, pitch: u32, format: u32) -> bool {
         && h <= CURSOR_MAX_DIM
         && format == infinigpu_abi::wire::format::B8G8R8A8
         && pitch >= w * 4
-        && pitch.checked_mul(h).map_or(false, |t| t <= CURSOR_MAX_BYTES)
+        && pitch.checked_mul(h).is_some_and(|t| t <= CURSOR_MAX_BYTES)
 }
 
 /// Repack one source scanout row (32-bpp) into a tightly-packed BGRA encoder row.
@@ -1833,14 +1839,16 @@ fn fnv1a_64(data: &[u8]) -> u64 {
 }
 
 pub fn broker_config_from_nvml() -> BrokerConfig {
-    let mut cfg = BrokerConfig::default();
-    // This broker is per-process and arbitrates exactly ONE VM (the shipped topology spawns one
-    // device process per GPU VM). The token bucket enforces cross-tenant fair-share, so throttling
-    // a lone VM protects no one — at the default refill it caps that VM to ~20% GPU duty and injects
-    // multi-ms sleeps onto the vfio-user doorbell-drain thread (parking the guest vCPU), amplifying
-    // exactly the tail we care about. Disable it here; a real shared broker (serve_with_broker /
-    // broker_demo) keeps its own throttle on to arbitrate several VMs.
-    cfg.throttle_enabled = false;
+    let mut cfg = BrokerConfig {
+        // This broker is per-process and arbitrates exactly ONE VM (the shipped topology spawns one
+        // device process per GPU VM). The token bucket enforces cross-tenant fair-share, so
+        // throttling a lone VM protects no one — at the default refill it caps that VM to ~20% GPU
+        // duty and injects multi-ms sleeps onto the vfio-user doorbell-drain thread (parking the
+        // guest vCPU), amplifying exactly the tail we care about. Disable it here; a real shared
+        // broker (serve_with_broker / broker_demo) keeps its own throttle on to arbitrate several VMs.
+        throttle_enabled: false,
+        ..Default::default()
+    };
     // PR8: a host on an older driver/SKU whose NVENC block caps concurrent sessions sets this so
     // an over-cap streaming VM is denied-with-reason instead of getting a silent black stream.
     // Unset (default `None`) = unlimited, matching drivers ≥550.
@@ -1902,12 +1910,12 @@ impl InfinigpuBackend {
         let stream_fps: u32 = std::env::var("INFINIGPU_STREAM_FPS")
             .ok()
             .and_then(|s| s.parse().ok())
-            .filter(|&f| f >= 1 && f <= 240)
+            .filter(|&f| (1..=240).contains(&f))
             .unwrap_or(60);
         let stream_kbps: u32 = std::env::var("INFINIGPU_STREAM_KBPS")
             .ok()
             .and_then(|s| s.parse().ok())
-            .filter(|&b| b >= 500 && b <= 200_000)
+            .filter(|&b| (500..=200_000).contains(&b))
             .unwrap_or(12000);
         let pixel = pixel_port.and_then(|port| match infinigpu_pixel::PixelStreamer::new(stream_fps, stream_kbps, port) {
             Ok(s) => {
@@ -3000,7 +3008,7 @@ impl InfinigpuBackend {
                 // dropped on any DMA remap, so it cannot dangle across this submit.
                 let pages = unsafe { self.import_range(scanout_addr, n) }.map(|(p, _)| p);
                 if let Some(ptr) = pages {
-                    guest_pages = Some((ptr as usize, n));
+                    guest_pages = Some((ptr, n));
                 } else {
                     if prev.len() < n {
                         prev.resize(n, 0);
@@ -3233,7 +3241,7 @@ impl InfinigpuBackend {
                         // dropped on any DMA remap, so it cannot dangle across this submit.
                         let pages = unsafe { self.import_range(scanout_addr, n) }.map(|(p, _)| p);
                         if let Some(ptr) = pages {
-                            guest_pages = Some((ptr as usize, n));
+                            guest_pages = Some((ptr, n));
                         } else {
                             if prev.len() < n {
                                 prev.resize(n, 0);
@@ -3379,8 +3387,8 @@ impl InfinigpuBackend {
             }
             if let Some((hits, misses, _)) = self.shared_gpu.cache_stats() {
                 let c = p.counters();
-                c.pipeline_hit = hits as u64;
-                c.pipeline_miss = misses as u64;
+                c.pipeline_hit = hits;
+                c.pipeline_miss = misses;
             }
             if let Some((th, tm, tref, tvol, tzc)) = self.shared_gpu.tex_cache_stats() {
                 let c = p.counters();
@@ -4036,7 +4044,7 @@ impl InfinigpuBackend {
             let pos = (cu.pos_x, cu.pos_y);
             // A single driving viewer renders the cursor at its own local pointer → it needs no
             // MOVE. Suppress unless there are extra (view-only) viewers or this is a warp teleport.
-            let extra_viewers = self.pixel.as_ref().map_or(false, |p| p.client_count() > 1);
+            let extra_viewers = self.pixel.as_ref().is_some_and(|p| p.client_count() > 1);
             if !warp && !extra_viewers {
                 self.cursor.last_pos = Some(pos);
                 self.cursor.last_visible = true;

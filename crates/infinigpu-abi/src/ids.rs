@@ -40,8 +40,8 @@ pub const ABI_MAJOR: u16 = 0;
 /// payload transport (`desc_flags::PAYLOAD_ABS` + `Descriptor::payload_addr` — a large SUBMIT_CMD
 /// body, e.g. a forwarded draw's KBs of SPIR-V, DMA-read from an absolute guest address instead of
 /// the fixed per-slot ring payload region; the guest ICD's `driver_submit` needs it to carry real
-/// shaders that never fit inline). v8 added the Phase-2b forwarded command list (`vk_op::FORWARDED_CMDLIST`
-/// + `ForwardedCmdListTail` + `VertexAttrWire`/`DrawCmdWire` + `vk_vformat`/`index_type` — a real mesh
+/// shaders that never fit inline). v8 added the Phase-2b forwarded command list (`vk_op::FORWARDED_CMDLIST` +
+/// `ForwardedCmdListTail` + `VertexAttrWire`/`DrawCmdWire` + `vk_vformat`/`index_type` — a real mesh
 /// with a vertex buffer, optional index buffer, vertex-input layout, and multi-draw; the op that lets
 /// any vertex-buffered app render. A guest gates on `negotiated_minor >= 8` before sending it, since an
 /// older host would fall through to the clear default). v9 grew `ForwardedCmdListTail` by
@@ -141,6 +141,7 @@ pub const ABI_MAJOR: u16 = 0;
 ///     `pDepthAttachment->loadOp` (and always for a pass's second and later segments). Absent ⇒ CLEAR,
 ///     the pre-0.21 behaviour; a host honours it only while it genuinely still holds that target's depth
 ///     image, else it falls back to the clear.
+///
 /// The tail SIZE changed, so a pre-0.21 guest must not talk to a 0.21 device server at all — gate on
 /// `negotiated_minor >= 21`. That gate is what makes the three no-size-change items safe as well.
 /// v22 grows `DrawCmdWire` by the per-draw depth range `vp_min_depth`/`vp_max_depth` + a `draw_flags`

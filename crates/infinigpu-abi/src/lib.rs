@@ -17,6 +17,12 @@
 //! research/11 (protocol design), research/24 (register-level device spec).
 
 #![cfg_attr(not(test), no_std)]
+// These crates' rustdoc is engineering documentation for the people working on this stack, not a
+// published API reference, and the most useful cross-references it makes are to the private items
+// that do the work — the pipeline cache key, the scratch types, the scanout importers. rustdoc
+// renders those as plain code text either way; the lint only objects to the intent. Dropping the
+// references to silence it would remove the part of the doc that says where to look next.
+#![allow(rustdoc::private_intra_doc_links)]
 
 pub mod ids;
 pub mod regs;

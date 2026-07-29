@@ -6,7 +6,7 @@
 //! - **Blast radius = one VM.** A GPU fault or a driver crash takes down *that* replay
 //!   process, not the shared device serving every VM.
 //! - **Exact attribution.** Each replay process is one OS pid, so NVML
-//!   ([`infinigpu_nvml`]) attributes its VRAM/utilization precisely — no per-VM estimate.
+//!   (`infinigpu-nvml`) attributes its VRAM/utilization precisely — no per-VM estimate.
 //!
 //! This module is the mechanism: a tiny length-prefixed protocol over a UNIX socket, a
 //! [`serve`] loop (the `infinigpu-replay-server` binary) that owns one [`HostGpu`] and

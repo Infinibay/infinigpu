@@ -2,10 +2,13 @@
 //! protocol (JSON text messages) the master relay injects over QMP.
 //!
 //! Wire shape (one JSON object per WebSocket text message):
-//!   {"t":"m","x":0.0..1.0,"y":0.0..1.0}     mouse absolute move (window-normalized)
-//!   {"t":"b","b":"l"|"r"|"m","d":0|1}        mouse button up/down
-//!   {"t":"w","d":+1|-1}                      wheel notch
-//!   {"t":"k","q":"<qcode>","d":0|1}          key up/down (QEMU qcode)
+//!
+//! ```text
+//! {"t":"m","x":0.0..1.0,"y":0.0..1.0}     mouse absolute move (window-normalized)
+//! {"t":"b","b":"l"|"r"|"m","d":0|1}       mouse button up/down
+//! {"t":"w","d":+1|-1}                     wheel notch
+//! {"t":"k","q":"<qcode>","d":0|1}         key up/down (QEMU qcode)
+//! ```
 //!
 //! Messages are built by hand (no serde) — they are tiny and fixed-shape, and the viewer
 //! avoids a JSON dependency. QEMU `abs` axes want 0..32767; we send a normalized fraction

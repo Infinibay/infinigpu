@@ -2,6 +2,7 @@
 //! (`guest/icd/infinigpu_tex_test.c`). Two modules, each entry `main`:
 //!   - vertex: pos vec2 @location(0) + uv vec2 @location(1) -> position + uv,
 //!   - fragment: `textureSample` of a `texture_2d`(set0/binding0) + `sampler`(set0/binding1).
+//!
 //! These are byte-identical to the shaders the host replay's `forwarded_texture_samples_onto_a_quad`
 //! test renders on the A5000, so the guest app drives the identical texture path end-to-end.
 //!

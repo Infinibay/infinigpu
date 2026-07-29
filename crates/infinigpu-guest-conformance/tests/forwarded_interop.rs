@@ -645,7 +645,7 @@ fn c_batch_preserves_each_segments_op_word() {
 #[test]
 fn c_batch_of_one_splits() {
     let a = seg_payload(3, 0);
-    let batch = guest::encode_forwarded_batch(64, 64, 0, &[a.clone()]);
+    let batch = guest::encode_forwarded_batch(64, 64, 0, std::slice::from_ref(&a));
     let subs = infinigpu_device::split_forwarded_batch(&batch).expect("a one-segment batch splits");
     assert_eq!(subs.len(), 1);
     assert_eq!(subs[0], &a[..]);

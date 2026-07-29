@@ -2,6 +2,7 @@
 //! app (`guest/icd/infinigpu_mesh_test.c`). Two separate modules, each entry point `main`:
 //!   - vertex: reads `pos: vec2 @location(0)` + `color: vec3 @location(1)` from the vertex buffer,
 //!   - fragment: emits the interpolated colour.
+//!
 //! These are the exact shaders the host replay's `forwarded_vbo_triangle_renders_mesh_colors` test
 //! renders on the A5000, so the guest app drives the identical mesh path end-to-end.
 //!

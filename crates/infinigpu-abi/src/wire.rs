@@ -129,7 +129,7 @@ pub mod desc_flags {
     /// rather than in the ring's data region at `data_offset`.
     pub const INLINE: u32 = 1 << 1;
     /// Payload lives **out-of-line** at an absolute guest-physical address carried in
-    /// [`Descriptor::payload_addr`] (the field otherwise `_reserved`), not at
+    /// [`Descriptor::payload_addr`](crate::wire::Descriptor::payload_addr) (the field otherwise `_reserved`), not at
     /// `ring_base + data_offset`. Used for large SUBMIT_CMD bodies that don't fit the
     /// per-slot ring payload region — e.g. a `vk_op::FORWARDED` draw carrying the guest
     /// app's vertex/fragment SPIR-V (KBs). The host DMA-reads `len` bytes from that address
@@ -356,14 +356,14 @@ pub mod vk_op {
     /// Draw a shader-executed triangle over `bg` — real SM/pipeline execution on the host GPU.
     pub const TRIANGLE: u32 = 1;
     /// **Forwarded draw** (Phase-1 own-ICD, `docs/adr/GUEST-ICD-IMPLEMENTATION.md`): the guest
-    /// ICD serialized a real app's shaders + draw. The [`VulkanWorkload`] is immediately
-    /// followed by a [`ForwardedDrawTail`] + the SPIR-V blobs + entry-point names; the host
+    /// ICD serialized a real app's shaders + draw. The [`VulkanWorkload`](crate::wire::VulkanWorkload) is immediately
+    /// followed by a [`ForwardedDrawTail`](crate::wire::ForwardedDrawTail) + the SPIR-V blobs + entry-point names; the host
     /// compiles the forwarded SPIR-V with the real driver and replays the draw (no fixed op).
     pub const FORWARDED: u32 = 2;
     /// **Forwarded command list** (Phase-2b, `docs/3D-COMPLETENESS-ROADMAP.md`): the superset of
     /// [`FORWARDED`] that carries a real mesh — a vertex buffer (+ optional index buffer), a
     /// vertex-input layout, and an ordered list of draws (multi-draw) each with its own viewport.
-    /// The [`VulkanWorkload`] is followed by a [`ForwardedCmdListTail`] and its trailing sections
+    /// The [`VulkanWorkload`](crate::wire::VulkanWorkload) is followed by a [`ForwardedCmdListTail`](crate::wire::ForwardedCmdListTail) and its trailing sections
     /// (see that struct's docs). This is the op that makes any real vertex-buffered geometry render;
     /// [`FORWARDED`] remains the bufferless single-draw fast path (the built-in triangle, fullscreen
     /// shader passes). Both share the same SPIR-V-compile + present machinery host-side.
@@ -391,14 +391,14 @@ pub mod vk_op {
     ///
     /// **Layout.** `[VulkanWorkload][ForwardedBatchTail][u32 seg_len[seg_count]] … [sub-payload]…`,
     /// each sub-payload starting at a 4-byte-aligned offset from the payload base and being **byte
-    /// for byte** what the same segment would have sent on its own — its own [`VulkanWorkload`]
-    /// (carrying its own op word, i.e. its own load-op and [`pass_flags`]), its own
-    /// [`ForwardedCmdListTail`] and its own trailing sections. That is deliberate: the host decodes a
+    /// for byte** what the same segment would have sent on its own — its own [`VulkanWorkload`](crate::wire::VulkanWorkload)
+    /// (carrying its own op word, i.e. its own load-op and [`pass_flags`](crate::wire::pass_flags)), its own
+    /// [`ForwardedCmdListTail`](crate::wire::ForwardedCmdListTail) and its own trailing sections. That is deliberate: the host decodes a
     /// sub-payload with the unmodified single-segment decoder, so batching cannot change how any
     /// segment is interpreted.
     ///
     /// **Which fields are authoritative.** The guest KMD patches only the OUTER
-    /// [`VulkanWorkload`]'s `width`/`height`/`scanout_addr` (it sees one ioctl, one target BO), so
+    /// [`VulkanWorkload`](crate::wire::VulkanWorkload)'s `width`/`height`/`scanout_addr` (it sees one ioctl, one target BO), so
     /// the outer header is the authority for all three and every sub-payload carries `scanout_addr
     /// == 0`. This is sound because a batch may only ever contain segments of ONE guest render pass,
     /// which by construction share one colour attachment: same target, same extent, same format. A
@@ -566,7 +566,7 @@ pub mod depth_flags {
     pub const WRITE: u32 = 1 << 1;
     /// **DEPTH RESIDENCY** (ABI 0.21) — this submit's depth attachment must be `LOAD`ed from whatever
     /// the host already holds for this render target, not cleared to the far plane. It is the depth
-    /// half of the colour load-op ([`vk_op::FORWARDED_CMDLIST_LOAD`]) and is set from the guest render
+    /// half of the colour load-op ([`vk_op::FORWARDED_CMDLIST_LOAD`](crate::wire::vk_op::FORWARDED_CMDLIST_LOAD)) and is set from the guest render
     /// pass's `pDepthAttachment->loadOp` (plus, for the second and later SEGMENTS of one pass, always —
     /// a pass's depth clear belongs to its first segment exactly like its colour clear).
     ///
@@ -587,7 +587,7 @@ pub mod depth_flags {
     /// residency bookkeeping); otherwise it falls back to the clear. Loading an undefined depth image
     /// would be worse than the bug this fixes.
     pub const LOAD: u32 = 1 << 2;
-    /// Bit offset of the [`depth_compare`] sub-field.
+    /// Bit offset of the [`depth_compare`](crate::wire::depth_compare) sub-field.
     pub const COMPARE_SHIFT: u32 = 4;
     /// Mask (pre-shift applied) selecting the compare sub-field.
     pub const COMPARE_MASK: u32 = 0x7 << 4;
@@ -628,9 +628,9 @@ pub mod cull_mode {
 /// `BLEND` WITHOUT `BLEND_CUSTOM` is the pre-0.15 meaning: standard src-alpha-over (so an older guest,
 /// or one whose blend op is an unrepresentable advanced op, is unchanged). MSAA is still deferred.
 pub mod raster_flags {
-    /// Bit offset of the [`cull_mode`] sub-field (bits 0–1).
+    /// Bit offset of the [`cull_mode`](crate::wire::cull_mode) sub-field (bits 0–1).
     pub const CULL_SHIFT: u32 = 0;
-    /// Mask selecting the [`cull_mode`] sub-field.
+    /// Mask selecting the [`cull_mode`](crate::wire::cull_mode) sub-field.
     pub const CULL_MASK: u32 = 0x3;
     /// Front face is clockwise when set; counter-clockwise (the pre-0.12 default) when clear.
     pub const FRONT_FACE_CW: u32 = 1 << 2;
@@ -665,7 +665,7 @@ pub mod raster_flags {
             | ((front_face_cw as u32) << 2)
             | ((blend as u32) << 3)
     }
-    /// Extract the [`cull_mode`] value.
+    /// Extract the [`cull_mode`](crate::wire::cull_mode) value.
     pub const fn cull(flags: u32) -> u32 {
         (flags >> CULL_SHIFT) & CULL_MASK
     }
@@ -774,7 +774,7 @@ pub mod color_write_mask {
 /// fallback changed. Same reasoning, same spelling as [`color_write_mask::SET`] and
 /// [`sampler_flags::DESC_IDENTITY`]: an explicit bit, and a zero word decodes to the pre-0.21 default.
 pub mod blend_flags {
-    /// The four [`ForwardedCmdListTail::blend_constants`] floats are authoritative. Clear ⇒ they are
+    /// The four [`ForwardedCmdListTail::blend_constants`](crate::wire::ForwardedCmdListTail::blend_constants) floats are authoritative. Clear ⇒ they are
     /// absent and the host uses `(0,0,0,0)` — the value `VkPipelineColorBlendStateCreateInfo` defaults
     /// to and the value every pre-0.21 payload effectively rendered with.
     pub const CONSTANTS_SET: u32 = 1 << 0;
@@ -875,6 +875,7 @@ pub struct ForwardedBatchTail {
 ///   2. fragment-stage SPIR-V — `fragment_spirv_len` bytes,
 ///   3. vertex entry-point name — `vertex_entry_len` bytes (incl. trailing NUL),
 ///   4. fragment entry-point name — `fragment_entry_len` bytes (incl. trailing NUL).
+///
 /// The render target `width`/`height`, clear `bg`, and `scanout_addr` come from the enclosing
 /// [`VulkanWorkload`]. All lengths are guest-controlled and MUST be bounds-checked against the
 /// actual payload length by the host before use (fail-closed). 24 bytes, 4-byte aligned.
@@ -902,19 +903,25 @@ pub struct ForwardedDrawTail {
 ///   3. vertex-stage SPIR-V — `vertex_spirv_len` bytes (multiple of 4),
 ///   4. fragment-stage SPIR-V — `fragment_spirv_len` bytes,
 ///   5. vertex-buffer data — `vertex_data_len` bytes (arbitrary length),
-///   5b. instance-buffer data — `instance_data_len` bytes (ABI 0.23; 0 ⇒ no per-instance stream),
-///   6. index-buffer data — `index_data_len` bytes (0 ⇒ non-indexed draws),
-///   7. vertex entry-point name — `vertex_entry_len` bytes (incl. trailing NUL),
-///   8. fragment entry-point name — `fragment_entry_len` bytes (incl. trailing NUL).
+///   6. instance-buffer data — `instance_data_len` bytes (ABI 0.23; 0 ⇒ no per-instance stream),
+///   7. index-buffer data — `index_data_len` bytes (0 ⇒ non-indexed draws),
+///   8. vertex entry-point name — `vertex_entry_len` bytes (incl. trailing NUL),
+///   9. fragment entry-point name — `fragment_entry_len` bytes (incl. trailing NUL).
+///
 /// The 4-byte-multiple sections (attrs, draws, `tex_count`×[`TextureDescWire`], both SPIR-V blobs)
 /// come first so each stays 4-aligned relative to the tail; the arbitrary-length byte blobs (vertex
 /// data, index data, both entry names, push-const bytes, UBO bytes, then the concatenated texture
 /// pixels) come last, read as raw bytes so their odd lengths never misalign a fixed-layout array.
-/// Full order:
-///   attrs[attr_count] · draws[draw_count] · texs[tex_count] ·
-///   vSPIR-V · fSPIR-V · vertex data · instance data · index data · vertex entry · fragment entry ·
-///   push-const bytes · UBO bytes (`ubo_len`) · SSBO bytes (`ssbo_len`) ·
-///   texture pixels (RGBA8, concatenated in `texs` order).
+/// Full order (a layout diagram, not prose — the brackets are array subscripts, which is why it is
+/// fenced: unfenced, rustdoc reads `[attr_count]` as a link and renders the whole diagram wrong):
+///
+/// ```text
+/// attrs[attr_count] · draws[draw_count] · texs[tex_count] ·
+/// vSPIR-V · fSPIR-V · vertex data · instance data · index data · vertex entry · fragment entry ·
+/// push-const bytes · UBO bytes (ubo_len) · SSBO bytes (ssbo_len) ·
+/// texture pixels (RGBA8, concatenated in `texs` order)
+/// ```
+///
 /// `push_const_len` is a transform block (ABI 0.9); `tex_count` textures (ABI 0.10) bind a sampled
 /// image at binding `tex_binding + 2i` and a sampler at `tex_binding + 2i + 1`; the UBO (ABI 0.11)
 /// binds at `ubo_binding` (VERTEX|FRAGMENT); the SSBO (ABI 0.13) binds at `ssbo_binding` (VERTEX|FRAGMENT).
@@ -1022,7 +1029,7 @@ pub struct ForwardedCmdListTail {
     pub raster_flags: u32,
     /// Byte length of the storage-buffer (SSBO) block (ABI 0.13) — a fixed-length byte blob appended
     /// after the UBO bytes and before the trailing texture pixels. `0` ⇒ no SSBO. The host uploads these
-    /// bytes into a `STORAGE_BUFFER` bound at descriptor set 0 binding [`ssbo_binding`] (VERTEX|FRAGMENT),
+    /// bytes into a `STORAGE_BUFFER` bound at descriptor set 0 binding [`ssbo_binding`](ForwardedCmdListTail::ssbo_binding) (VERTEX|FRAGMENT),
     /// so a shader's `var<storage>` block (e.g. a DXVK structured/raw SRV, a skinning-matrix palette, or
     /// per-instance data) reads them. READ-ONLY: the host never writes it back to guest memory (a shader
     /// write is discarded — the present path only copies the color image). Bounded ≤ `MAX_SSBO_BYTES`
@@ -1417,7 +1424,7 @@ pub mod tex_format {
     /// the format being integer rather than normalized, and both are hard requirements, not polish:
     ///   1. The clear value lives in the `uint32`/`int32` arm of `VkClearColorValue`, never `float32`.
     ///      Writing the float arm for an integer attachment is undefined behaviour in Vulkan — not a
-    ///      wrong colour, an invalid command. The host converts [`VulkanWorkload::bg`] accordingly.
+    ///      wrong colour, an invalid command. The host converts [`VulkanWorkload::bg`](crate::wire::VulkanWorkload::bg) accordingly.
     ///   2. Blending must be OFF. There is no integer blending in Vulkan or GL, and a pipeline that
     ///      enables it on an integer attachment fails validation. The ICD reports neither
     ///      `COLOR_ATTACHMENT_BLEND_BIT` nor `SAMPLED_IMAGE_FILTER_LINEAR_BIT` for these, so zink will
@@ -1532,7 +1539,9 @@ pub mod tex_format {
         let unit = if is_block_compressed(tag) { block_bytes(tag) } else { bytes_per_pixel(tag) };
         // Compared in u64: the packed pitch is computed there because a guest extent can overflow a
         // u32, and a wrapped comparison would pass a pitch that cannot hold one row.
-        unit != 0 && row_pitch % unit == 0 && (row_pitch as u64) >= packed_row_pitch(tag, width)
+        unit != 0
+            && row_pitch.is_multiple_of(unit)
+            && (row_pitch as u64) >= packed_row_pitch(tag, width)
     }
 
     /// **The one correct size for an image stored at an explicit `row_pitch`** — `0` ⇒ tightly packed,
@@ -1800,12 +1809,12 @@ pub mod attr_flags {
 /// authoritative. One bit today; the remaining 31 are headroom for the per-draw state still missing
 /// from the wire (depth bias, per-draw stencil reference).
 pub mod draw_flags {
-    /// [`DrawCmdWire::vp_min_depth`] / [`vp_max_depth`](DrawCmdWire::vp_max_depth) are authoritative.
+    /// [`DrawCmdWire::vp_min_depth`](crate::wire::DrawCmdWire::vp_min_depth) / [`vp_max_depth`](crate::wire::DrawCmdWire::vp_max_depth) are authoritative.
     /// Clear ⇒ they are absent and the host uses `(0.0, 1.0)` — the Vulkan/GL default and the value
     /// every host `vk::Viewport` hardcoded before this field existed.
     ///
     /// **Why a marker rather than a sentinel.** `(0.0, 1.0)` is the LEGAL default `glDepthRange`, so —
-    /// exactly as with [`blend_flags::CONSTANTS_SET`] — absence must not be inferred from a legal
+    /// exactly as with [`blend_flags::CONSTANTS_SET`](crate::wire::blend_flags::CONSTANTS_SET) — absence must not be inferred from a legal
     /// value. It deliberately does NOT hang off `vp_w == 0` either: that sentinel already means "no
     /// viewport rect, fall back to the full render target", which is an independent fact from "this
     /// draw carries a depth range", and a full-frame viewport with a custom depth range is perfectly
@@ -1826,8 +1835,8 @@ pub mod draw_flags {
 /// One draw command in a [`ForwardedCmdListTail`] (follows the attribute array). Mirrors a guest
 /// `vkCmdDraw`/`vkCmdDrawIndexed`. Whether it is indexed is decided list-wide by
 /// `index_data_len != 0` (a single index buffer serves the list — the common "one mesh, many draws"
-/// shape). 64 bytes, 4-aligned (ABI 0.17 appended the scissor, taking it 32 → 48; 0.22 the depth range
-/// + its marker, 48 → 60; 0.23 `first_instance`, 60 → 64).
+/// shape). 64 bytes, 4-aligned (ABI 0.17 appended the scissor, taking it 32 → 48; 0.22 the depth range +
+/// its marker, 48 → 60; 0.23 `first_instance`, 60 → 64).
 #[derive(Debug, Clone, Copy, FromBytes, IntoBytes, Immutable, KnownLayout)]
 #[repr(C)]
 pub struct DrawCmdWire {
