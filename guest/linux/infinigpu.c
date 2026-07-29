@@ -146,6 +146,7 @@
 #define CUR_WARP             (1u << 4)
 
 /* DEV_CAPS bits (infinigpu-abi regs::caps) */
+#define CAP_POLL_SUBMIT      (1u << 4)  /* host polls the shared index page: the real ring drainer */
 #define CAP_DISPLAY_ACCEL    (1u << 5)  /* device accepts DISPLAY_SCANOUT_DAMAGE */
 #define CAP_CURSOR_PLANE     (1u << 6)  /* cursor is off the primary: emit CURSOR_UPDATE */
 
@@ -201,7 +202,19 @@ struct igpu_cursor_update {
  * verified by crates/infinigpu-guest-conformance). Only used on the ring_drainer path. ---- */
 
 /* Mirrors wire::RingIndices — one 64-byte cacheline shared with the host consumer. The guest owns
- * tail/seqno_submit; the host owns head/seqno_retired/status. */
+ * tail/seqno_submit; the host owns head/seqno_retired/status.
+ *
+ * ORDERING USES THE virt_* FAMILY, NOT smp_*, and that is not a style choice. The peer across this
+ * cacheline is a host USER-SPACE PROCESS, not another CPU in this guest's coherency domain. On a
+ * CONFIG_SMP=n build — a single-vCPU VDI guest is an ordinary deployment — smp_store_release()
+ * degrades to a bare compiler barrier, so the tail publish would no longer be ordered against the
+ * descriptor and payload writes it is publishing and the host could drain a half-written slot. This is
+ * the hazard virtio solved with virt_mb()/virt_store_release() (asm/barrier.h), and it is why virtio
+ * never uses smp_* for device-shared rings.
+ *
+ * Every plain access to a field the host also touches goes through READ_ONCE/WRITE_ONCE for the
+ * matching reason: the compiler is free to tear or re-load ordinary memory, and this memory is not
+ * ordinary. */
 struct igpu_ring_indices {
 	u32 tail;
 	u32 head;
@@ -235,13 +248,33 @@ struct igpu_resource_flush {
 #define IGPU_RING2_PSTRIDE 128u
 #define IGPU_FBCACHE       4     /* framebuffer->res_id registrations kept live */
 
-/* PR4 real ring-drainer path is off by default (bring-up gate): the tested-and-shipped default is
- * the single-descriptor DISPLAY_SCANOUT[_DAMAGE] path. Enable with infinigpu.ring_drainer=1 once a
- * host advertising the drainer is running, so nothing regresses on today's stack. */
-static bool ring_drainer_param;
-module_param_named(ring_drainer, ring_drainer_param, bool, 0444);
+/* The real ring drainer follows the DEVICE'S OWN CAPABILITY BIT, not a hand-typed modprobe argument.
+ *
+ * It used to default off as a bring-up gate, and the cost of leaving it that way is total: the four
+ * render-node ioctls all return -ENODEV without the drainer, so a guest that booted without
+ * `infinigpu.ring_drainer=1` had no 3D at all — no Vulkan, no zink, no accelerated desktop — with
+ * nothing in dmesg saying why. Capability negotiation is how the rest of this probe decides the same
+ * kind of question (accel_2d from CAP_DISPLAY_ACCEL, accel_cursor from CAP_CURSOR_PLANE), and
+ * CAP_POLL_SUBMIT means exactly "the host polls the shared index page for submissions".
+ *
+ * The parameter survives as an OVERRIDE for debugging, and it is a tristate: -1 (the default) follows
+ * the capability bit, 0 forces the legacy single-descriptor present path, 1 forces the drainer on
+ * against a host that does not advertise it. */
+static int ring_drainer_param = -1;
+module_param_named(ring_drainer, ring_drainer_param, int, 0444);
 MODULE_PARM_DESC(ring_drainer,
-		 "Use the PR4 real ring drainer + RESOURCE_* blob present path (default: off)");
+		 "Real ring drainer + RESOURCE_* blob present: -1 = follow DEV_CAPS (default), 0 = off, 1 = force on");
+
+/* The KMS bring-up self-test is OFF unless asked for. It presents a user-visible 128x128 gradient
+ * through the legacy single-descriptor path, which means it (a) paints something at every boot of a
+ * production VM, and (b) cannot run at all on the negotiated ring-drainer path, because the legacy
+ * submit reprograms CMD_RING_BASE away from the real ring. It also could not GATE anything while it
+ * lived on the probe path: the FAIL branch logged and probe returned 0. Requested explicitly it is a
+ * real gate — a failed present now fails the probe. */
+static bool selftest_param;
+module_param_named(selftest, selftest_param, bool, 0444);
+MODULE_PARM_DESC(selftest,
+		 "Present a bring-up gradient through the legacy KMS ring and FAIL the probe if the host does not retire it (default: off)");
 
 struct igpu_device {
 	struct drm_device drm;
@@ -415,7 +448,7 @@ static u32 igpu_submit_cursor(struct igpu_device *idev, const struct igpu_cursor
 	 * (IGPU_RING2_PSTRIDE). */
 	if (idev->ring_drainer) {
 		const bool pushed = igpu_ring2_push(idev, MSG_CURSOR_UPDATE, cu, sizeof(*cu));
-		const u32 retired = (u32)smp_load_acquire(&idev->ring2_idx->seqno_retired);
+		const u32 retired = (u32)virt_load_acquire(&idev->ring2_idx->seqno_retired);
 
 		mutex_unlock(&idev->ring_lock);
 		/* Both callers discard this; a dropped cursor update is a stale sprite for one frame,
@@ -451,7 +484,7 @@ static u32 igpu_submit_cursor(struct igpu_device *idev, const struct igpu_cursor
 }
 
 /* ---- PR4 real ring-drainer producer (mirrors the interop-verified C reference in
- * crates/infinigpu-guest-conformance; here the tail publish is smp_store_release). Only used on
+ * crates/infinigpu-guest-conformance; here the tail publish is virt_store_release). Only used on
  * the `ring_drainer` path; the descriptor array + a per-slot payload region are DMA-coherent. ---- */
 
 /* SPSC push one message onto the real ring: stage the payload in this slot's payload region, fill
@@ -471,8 +504,8 @@ static bool igpu_ring2_push(struct igpu_device *idev, u32 msg_type,
 	struct igpu_ring_indices *idx = idev->ring2_idx;
 	u8 *descs = idev->ring2;
 	u8 *payloads = descs + IGPU_RING2_CAP * sizeof(struct igpu_descriptor);
-	u32 tail = idx->tail;                       /* producer owns tail */
-	u32 head = smp_load_acquire(&idx->head);    /* observe host-freed slots */
+	u32 tail = READ_ONCE(idx->tail);            /* producer owns tail */
+	u32 head = virt_load_acquire(&idx->head);    /* observe host-freed slots */
 	struct igpu_descriptor *d;
 	u32 slot;
 	u64 seq;
@@ -489,7 +522,7 @@ static bool igpu_ring2_push(struct igpu_device *idev, u32 msg_type,
 	 * the wrap `retired >= want` is false forever and every submit times out. Advancing seqno_submit
 	 * itself is the same fix the Rust producer took (infinigpu-ring: "the submit seqno does not
 	 * restart when the ring index wraps"), and it keeps the two producers describing one numbering. */
-	seq = idx->seqno_submit + 1;
+	seq = READ_ONCE(idx->seqno_submit) + 1;
 
 	memcpy(payloads + slot * IGPU_RING2_PSTRIDE, payload, payload_len);
 	d->msg_type = msg_type;
@@ -499,8 +532,8 @@ static bool igpu_ring2_push(struct igpu_device *idev, u32 msg_type,
 	d->seqno = seq;
 	d->payload_addr = 0;
 
-	idx->seqno_submit = seq;
-	smp_store_release(&idx->tail, tail + 1);    /* slot visible before tail */
+	WRITE_ONCE(idx->seqno_submit, seq);
+	virt_store_release(&idx->tail, tail + 1);    /* slot visible before tail */
 
 	iowrite32(1, idev->bar0 + REG_DOORBELL_CMD0);
 	return true;
@@ -537,7 +570,7 @@ static int igpu_wait_retire(struct igpu_device *idev, u64 want)
 	int spins = IGPU_RETIRE_SPINS;
 
 	for (;;) {
-		if (igpu_seqno_passed(smp_load_acquire(&idev->ring2_idx->seqno_retired), want))
+		if (igpu_seqno_passed(virt_load_acquire(&idev->ring2_idx->seqno_retired), want))
 			return 0;
 		if (spins > 0) {
 			spins--;
@@ -563,18 +596,18 @@ static u32 igpu_ring2_push_abs(struct igpu_device *idev, u32 msg_type,
 {
 	struct igpu_ring_indices *idx = idev->ring2_idx;
 	u8 *descs = idev->ring2;
-	u32 tail = idx->tail;
-	u32 head = smp_load_acquire(&idx->head);
+	u32 tail = READ_ONCE(idx->tail);
+	u32 head = virt_load_acquire(&idx->head);
 	struct igpu_descriptor *d;
 	u32 slot;
 	u64 seq;
 
 	if ((u32)(tail - head) >= IGPU_RING2_CAP)
-		return (u32)smp_load_acquire(&idx->seqno_retired);
+		return (u32)virt_load_acquire(&idx->seqno_retired);
 
 	slot = tail & (IGPU_RING2_CAP - 1);
 	d = (struct igpu_descriptor *)(descs + slot * sizeof(*d));
-	seq = idx->seqno_submit + 1;   /* monotonic — see igpu_ring2_push */
+	seq = READ_ONCE(idx->seqno_submit) + 1;   /* monotonic — see igpu_ring2_push */
 
 	d->msg_type = msg_type;
 	d->flags = IGPU_DESC_F_PAYLOAD_ABS;
@@ -583,11 +616,11 @@ static u32 igpu_ring2_push_abs(struct igpu_device *idev, u32 msg_type,
 	d->seqno = seq;
 	d->payload_addr = (u64)payload_dma;
 
-	idx->seqno_submit = seq;
-	smp_store_release(&idx->tail, tail + 1);    /* descriptor visible before tail */
+	WRITE_ONCE(idx->seqno_submit, seq);
+	virt_store_release(&idx->tail, tail + 1);    /* descriptor visible before tail */
 
 	iowrite32(1, idev->bar0 + REG_DOORBELL_CMD0);
-	return (u32)smp_load_acquire(&idx->seqno_retired);
+	return (u32)virt_load_acquire(&idx->seqno_retired);
 }
 
 /* 3D render-node submit: wrap a VulkanWorkload as a SUBMIT_CMD{VULKAN_VENUSLIKE} on the command
@@ -618,9 +651,9 @@ static int igpu_submit_3d(struct igpu_device *idev, const struct igpu_vulkan_wor
 		u64 before, after;
 
 		mutex_lock(&idev->ring_lock);
-		before = idev->ring2_idx->seqno_submit;
+		before = READ_ONCE(idev->ring2_idx->seqno_submit);
 		igpu_ring2_push(idev, MSG_SUBMIT_CMD, buf, sizeof(buf));
-		after = idev->ring2_idx->seqno_submit;
+		after = READ_ONCE(idev->ring2_idx->seqno_submit);
 		mutex_unlock(&idev->ring_lock);
 
 		if (after != before) {
@@ -651,7 +684,7 @@ static int igpu_ioctl_submit3d(struct drm_device *dev, void *data, struct drm_fi
 	int ret;
 
 	if (!idev->ring_drainer)
-		return -ENODEV;   /* 3D submit rides the real command ring (infinigpu.ring_drainer=1) */
+		return -ENODEV;   /* 3D rides the real command ring; this host does not advertise it */
 	if (args->op > VK_OP_TRIANGLE)
 		return -EINVAL;
 	if (args->width == 0 || args->height == 0 ||
@@ -699,9 +732,9 @@ static int igpu_submit_forwarded(struct igpu_device *idev, dma_addr_t staging_dm
 		u64 before, after;
 
 		mutex_lock(&idev->ring_lock);
-		before = idev->ring2_idx->seqno_submit;
+		before = READ_ONCE(idev->ring2_idx->seqno_submit);
 		igpu_ring2_push_abs(idev, MSG_SUBMIT_CMD, staging_dma, total_len);
-		after = idev->ring2_idx->seqno_submit;
+		after = READ_ONCE(idev->ring2_idx->seqno_submit);
 		mutex_unlock(&idev->ring_lock);
 
 		if (after != before) {
@@ -776,7 +809,7 @@ static void igpu_fwd_quarantine_drain(struct igpu_device *idev)
 	if (list_empty(&idev->fwd_quarantine))
 		return;
 
-	retired = smp_load_acquire(&idev->ring2_idx->seqno_retired);
+	retired = virt_load_acquire(&idev->ring2_idx->seqno_retired);
 	spin_lock(&idev->fwd_quarantine_lock);
 	list_for_each_entry_safe(st, tmp, &idev->fwd_quarantine, link)
 		if (igpu_seqno_passed(retired, st->seqno))
@@ -888,7 +921,7 @@ static int igpu_ioctl_submit_forwarded(struct drm_device *dev, void *data, struc
 	int ret;
 
 	if (!idev->ring_drainer)
-		return -ENODEV;   /* 3D submit rides the real command ring (infinigpu.ring_drainer=1) */
+		return -ENODEV;   /* 3D rides the real command ring; this host does not advertise it */
 	if (args->width == 0 || args->height == 0 ||
 	    args->width > 16384 || args->height > 16384)
 		return -EINVAL;
@@ -1257,11 +1290,16 @@ static u32 igpu_resource_register(struct igpu_device *idev, dma_addr_t addr,
 	if (idev->fbcache[i].valid) {
 		u32 old = idev->fbcache[i].res_id;
 
-		/* If the buffer we're evicting is the one currently bound to the head, forget the
-		 * binding so the next flip re-issues SET_SCANOUT_BLOB (the res is about to be
-		 * DESTROYed host-side). */
-		if (old == idev->scanout_res_id)
-			idev->scanout_res_id = 0;
+		/* `old` is never the currently-bound res: the bind above is UNCONDITIONAL and just set
+		 * scanout_res_id to the freshly-minted res_id, which no cache slot can hold. There used to
+		 * be an `if (old == idev->scanout_res_id) scanout_res_id = 0;` here — dead code that read
+		 * like a live safety check, so a later reordering would have lost the protection its comment
+		 * promised without anything failing.
+		 *
+		 * The eviction cannot simply move above the bind to make such a check reachable, either: the
+		 * three pushes above unwind and return on failure, so evicting first would destroy a live
+		 * resource and leave its cache slot naming it. If the bind is ever made conditional, the
+		 * binding must be forgotten HERE, and then this needs the check back. */
 		igpu_ring2_push(idev, MSG_RESOURCE_DESTROY, &old, sizeof(old));
 	}
 	idev->fbcache[i].addr = addr;
@@ -1682,20 +1720,24 @@ static const struct drm_driver igpu_drm_driver = {
 	.minor = 2,   /* +INFINIGPU_{,UN}REGISTER_BLOB (texture-by-reference blob registration) */
 };
 
-/* Deterministic bring-up check: present a recognizable gradient through the KMS
- * ring path and confirm the host retired it. Runs before fbdev is up so it can't
- * race a concurrent console flush. The host also dumps it as frame-0001.ppm. */
-static void igpu_kms_selftest(struct igpu_device *idev)
+/* Deterministic bring-up check, run only when `infinigpu.selftest=1`: present a recognizable gradient
+ * through the legacy KMS ring path and confirm the host retired it. Runs before fbdev is up so it
+ * cannot race a concurrent console flush. The host also dumps it as frame-0001.ppm.
+ *
+ * Returns 0 on a retired present and a negative errno otherwise, and the caller FAILS THE PROBE on
+ * that — because a self-test whose failure branch only logs is not a check, it is a message. */
+static int igpu_kms_selftest(struct igpu_device *idev)
 {
 	const u32 w = 128, h = 128;
 	dma_addr_t dma;
 	u32 *px, i, retired;
 	void *buf;
+	int ret;
 
 	buf = dma_alloc_coherent(idev->drm.dev, w * h * 4, &dma, GFP_KERNEL);
 	if (!buf) {
-		dev_warn(idev->drm.dev, "INFINIGPU-KMS: selftest buffer alloc failed\n");
-		return;
+		dev_err(idev->drm.dev, "INFINIGPU-KMS: selftest buffer alloc failed\n");
+		return -ENOMEM;
 	}
 	px = buf;
 	for (i = 0; i < w * h; i++) {
@@ -1715,7 +1757,9 @@ static void igpu_kms_selftest(struct igpu_device *idev)
 			"INFINIGPU-KMS: FAIL retired=%u seqno=%llu\n",
 			retired, idev->seqno);
 
+	ret = (retired >= idev->seqno) ? 0 : -EIO;
 	dma_free_coherent(idev->drm.dev, w * h * 4, buf, dma);
+	return ret;
 }
 
 static int igpu_probe(struct pci_dev *pdev, const struct pci_device_id *id)
@@ -1813,10 +1857,18 @@ static int igpu_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 	if (!idev->ring)
 		return -ENOMEM;
 
-	/* PR4 real ring drainer (opt-in): a shared RingIndices page + a descriptor/payload ring.
-	 * Programming a non-zero CMD_RING_INDEX switches the host to the bounded two-phase drainer;
-	 * the scanout path then registers each FB as a blob and flips via RESOURCE_FLUSH. */
-	idev->ring_drainer = ring_drainer_param;
+	/* PR4 real ring drainer: a shared RingIndices page + a descriptor/payload ring. Programming a
+	 * non-zero CMD_RING_INDEX switches the host to the bounded two-phase drainer; the scanout path
+	 * then registers each FB as a blob and flips via RESOURCE_FLUSH.
+	 *
+	 * Negotiated, not configured — see ring_drainer_param. A host that advertises CAP_POLL_SUBMIT
+	 * gets the drainer (and therefore 3D) with no module argument at all. */
+	idev->ring_drainer = ring_drainer_param >= 0 ? !!ring_drainer_param
+						     : !!(caps & CAP_POLL_SUBMIT);
+	if (ring_drainer_param >= 0)
+		drm_info(drm, "ring drainer %s by module parameter (DEV_CAPS says %s)\n",
+			 idev->ring_drainer ? "FORCED ON" : "FORCED OFF",
+			 (caps & CAP_POLL_SUBMIT) ? "supported" : "unsupported");
 	if (idev->ring_drainer) {
 		size_t ring2_bytes = IGPU_RING2_CAP * sizeof(struct igpu_descriptor) +
 				     IGPU_RING2_CAP * IGPU_RING2_PSTRIDE;
@@ -1892,12 +1944,20 @@ static int igpu_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 	if (ret)
 		return ret;
 
-	/* Prove the KMS ring path deterministically before fbcon starts flushing. Skipped on the
-	 * ring_drainer path: the selftest uses the legacy single-descriptor submit, which reprograms
-	 * CMD_RING_BASE away from the real ring (the ring2 wire path is covered off-hardware by the
-	 * infinigpu-guest-conformance interop test instead). */
-	if (!idev->ring_drainer)
-		igpu_kms_selftest(idev);
+	/* Opt-in only (`infinigpu.selftest=1`), and never on the ring-drainer path: the self-test uses
+	 * the legacy single-descriptor submit, which reprograms CMD_RING_BASE away from the real ring.
+	 * The ring2 wire path is covered off-hardware by the infinigpu-guest-conformance interop test,
+	 * and on-hardware by the display coming up at all. Asked for, it gates: a present the host does
+	 * not retire fails the probe rather than logging into an otherwise-clean boot. */
+	if (selftest_param) {
+		if (idev->ring_drainer) {
+			drm_warn(drm, "selftest=1 ignored: it needs the legacy submit path (ring_drainer=0)\n");
+		} else {
+			ret = igpu_kms_selftest(idev);
+			if (ret)
+				return ret;
+		}
+	}
 
 	/* Bring up fbdev emulation → fbcon renders the console on our framebuffer. */
 	drm_client_setup(drm, NULL);

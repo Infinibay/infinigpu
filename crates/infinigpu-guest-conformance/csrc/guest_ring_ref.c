@@ -40,10 +40,12 @@ _Static_assert(offsetof(struct igpu_ring_indices, status) == 24, "status@24");
  * and head (Acquire), reject when full, write the descriptor slot at (tail & (cap-1)), then publish
  * seqno_submit and tail. Returns the assigned 1-based seqno, or 0 if the ring is full.
  *
- * In the .ko the final `tail` store is smp_store_release(&idx->tail, tail+1) (and the head load is
- * smp_load_acquire); here the single-threaded test uses plain stores — what this verifies is the
- * LAYOUT + index arithmetic + slot encoding, i.e. the transcription-risk half. The ordering is
- * inherited by construction from the loom-verified Rust reference.
+ * In the .ko the final `tail` store is virt_store_release(&idx->tail, tail+1) and the head load is
+ * virt_load_acquire — the virt_* family, not smp_*, because the peer is a host user-space process and
+ * smp_* degrades to a compiler barrier on a CONFIG_SMP=n (single-vCPU) guest. Here the
+ * single-threaded test uses plain stores: what this verifies is the LAYOUT + index arithmetic + slot
+ * encoding, i.e. the transcription-risk half. The ordering is inherited by construction from the
+ * loom-verified Rust reference.
  */
 uint64_t igpu_gref_push(uint8_t *idx_base, uint8_t *desc_base, uint32_t cap,
 			uint32_t msg_type, uint32_t data_offset, uint32_t len)
@@ -68,7 +70,7 @@ uint64_t igpu_gref_push(uint8_t *idx_base, uint8_t *desc_base, uint32_t cap,
 	slot->payload_addr = 0;
 
 	idx->seqno_submit = seqno;
-	idx->tail = tail + 1u; /* .ko: smp_store_release(&idx->tail, tail + 1) */
+	idx->tail = tail + 1u; /* .ko: virt_store_release(&idx->tail, tail + 1) */
 	return seqno;
 }
 

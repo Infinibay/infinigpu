@@ -31,20 +31,20 @@ code, stale docs, naming.
 independent passes that converged). They are kept separate and closed together, because each states a
 consequence the others do not.
 
-**Progress: 75/105 closed.** No 🔴 remains open: A063 (multiple render targets) was the last one, and it was BUILT — the alternative the owner ruled out was to retract `maxColorAttachments`.
+**Progress: 80/105 closed.** No 🔴 remains open: A063 (multiple render targets) was the last one, and it was BUILT — the alternative the owner ruled out was to retract `maxColorAttachments`.
 
 
 | Component | Total | Closed | Open | 🔴 open |
 |---|---:|---:|---:|---:|
 | Guest ICD (the Vulkan driver inside the VM) | 28 | 21 | 7 | 0 |
-| Guest KMD (the DRM kernel module) | 13 | 8 | 5 | 0 |
+| Guest KMD (the DRM kernel module) | 13 | 12 | 1 | 0 |
 | Wire ABI and ring | 6 | 5 | 1 | 0 |
 | Host device server (vfio-user PCI model) | 17 | 16 | 1 | 0 |
 | Host replay (Vulkan execution on the real GPU) | 22 | 15 | 7 | 0 |
 | Encode and viewer | 9 | 5 | 4 | 0 |
 | Other crates | 5 | 3 | 2 | 0 |
 | Guest Windows IDD | 1 | 0 | 1 | 0 |
-| Deploy and packaging | 3 | 1 | 2 | 0 |
+| Deploy and packaging | 3 | 2 | 1 | 0 |
 | Cross-cutting (build hygiene) | 1 | 1 | 0 | 0 |
 
 
@@ -442,7 +442,7 @@ The sub-allocated-image path of `infinigpu_forward_to_image` allocates its scrat
 
 **Closed — the sub-allocated scratch path derives bytes-per-pixel from the target format instead of assuming 4 — matching the KMD, the batch encoder and infinigpu_render_target_format — and the row_pitch guard now covers the WRITE-BACK loop as well as the seed; a non-renderable or block-compressed target is refused rather than given a plausible byte count**
 
-### [ ] A091 — `guest/linux/infinigpu.c:208` — 🟡 provisional · effort small
+### [x] A091 — `guest/linux/infinigpu.c:208` — 🟡 provisional · effort small
 
 The entire real-ring path — and with it all four render-node ioctls, which return -ENODEV without it (lines 535, 667, 772, 802) — is gated behind a module parameter that defaults to off, rather than on the DEV_CAPS bit the driver already reads.
 
@@ -450,13 +450,35 @@ The entire real-ring path — and with it all four render-node ioctls, which ret
 
 **Final code would be.** idev->ring_drainer = !!(caps & CAP_POLL_SUBMIT) (with CAP_POLL_SUBMIT (1u << 4) added to the caps block at lines 116-117), so the drainer turns on exactly when the host advertises it. Keep the module param only as an override that can force it off for debugging, documented as such — not as the enable.
 
-### [ ] A092 — `guest/linux/infinigpu.c:401` — 🔵 polish · effort small
+**Closed — the drainer is negotiated, not configured.** `idev->ring_drainer` follows
+`CAP_POLL_SUBMIT` in `DEV_CAPS`, exactly as `accel_2d` follows `CAP_DISPLAY_ACCEL` and
+`accel_cursor` follows `CAP_CURSOR_PLANE`. The shipped device advertises the bit in every
+configuration (`PHASE0_DEV_CAPS` is part of both `PHASE1_` and `PHASE2_DEV_CAPS`), so a guest now
+boots with 3D and no module argument at all — where before, a VM installed without a hand-typed
+`infinigpu.ring_drainer=1` had all four render-node ioctls returning `-ENODEV` and nothing in dmesg
+saying why. The parameter survives as a debugging OVERRIDE and is a tristate: `-1` (default) follows
+the capability bit, `0` forces the legacy path, `1` forces the drainer on against a host that does not
+advertise it — and a forced value is logged next to what `DEV_CAPS` actually said. `install.sh` no
+longer writes `options infinigpu ring_drainer=1`, and REMOVES the file if an earlier version left one,
+since it would now override the negotiation it was standing in for.
+
+### [x] A092 — `guest/linux/infinigpu.c:401` — 🔵 polish · effort small
 
 The ring2 producer synchronises with the host using smp_load_acquire/smp_store_release (lines 401, 424, 442, 462, 514, 599) and plain loads/stores for the other shared index-page fields (`u32 tail = idx->tail;` line 400, `idx->seqno_submit = seq;` line 423, and the before/after reads at lines 496-498).
 
 **Why it is not final.** The peer here is a host user-space process, not a CPU in this guest's coherency domain. On a kernel built with CONFIG_SMP=n — a single-vCPU VDI guest is a normal deployment — the smp_* family degrades to compiler barriers only, so the tail publish is no longer ordered against the descriptor and payload writes and the host can drain a half-written slot. This is the same hazard virtio solved with the virt_mb()/virt_store_release() family, and it is why virtio never uses smp_* for device-shared rings. The plain accesses to idx fields the host also touches are likewise missing READ_ONCE/WRITE_ONCE.
 
 **Final code would be.** Use virt_store_release()/virt_load_acquire() (asm/barrier.h, as virtio_config.h does) for the tail publish and the head/seqno_retired observations, and WRITE_ONCE/READ_ONCE for idx->seqno_submit and idx->tail, so the ordering survives a UP build and the compiler cannot tear or hoist accesses to host-visible memory.
+
+**Closed — the ring uses the `virt_*` family, like virtio.** Every `smp_load_acquire`/
+`smp_store_release` over the shared index page is now `virt_load_acquire`/`virt_store_release`, and
+every plain access to a host-touched field goes through `READ_ONCE`/`WRITE_ONCE`. The peer across that
+cacheline is a host user-space process, not a CPU in this guest's coherency domain: on a
+`CONFIG_SMP=n` build — an ordinary single-vCPU VDI guest — `smp_store_release` degrades to a bare
+compiler barrier, so the tail publish was no longer ordered against the descriptor and payload writes
+it publishes and the host could drain a half-written slot. The reasoning is recorded once, on the
+`igpu_ring_indices` declaration, and the conformance crate's reference producer comment was corrected
+to match.
 
 ### [x] A093 — `guest/linux/infinigpu.c:413` — 🔴 risk · effort small
 
@@ -518,13 +540,21 @@ igpu_ioctl_unregister_blob takes any res_id from any DRM_RENDER_ALLOW client and
 
 **Closed — blobs belong to the drm_file that registered them: UNREGISTER_BLOB refuses a res_id this client does not own (it could previously destroy another client's textures, or the display path's scanout blob, by walking the dense id space), and a new .postclose destroys whatever a client — including a crashed one — still held**
 
-### [ ] A099 — `guest/linux/infinigpu.c:860` — 🟡 provisional · effort small
+### [x] A099 — `guest/linux/infinigpu.c:860` — 🟡 provisional · effort small
 
 The fbcache eviction guard `if (old == idev->scanout_res_id) idev->scanout_res_id = 0;` can never be true, because line 851 has already assigned idev->scanout_res_id = res_id (the newly created resource) nine lines earlier.
 
 **Why it is not final.** `old` is the evicted slot's res_id and is by construction different from the res_id just minted at line 833, so the comparison is dead. The comment at lines 857-859 asserts it is protective — "If the buffer we're evicting is the one currently bound to the head, forget the binding so the next flip re-issues SET_SCANOUT_BLOB (the res is about to be DESTROYed host-side)" — which is precisely the dead-code-kept-in-case pattern: it reads as a live safety check while doing nothing, so a future reordering of the bind will silently lose the protection the comment promises.
 
 **Final code would be.** Delete the guard and the comment, since the unconditional rebind at line 849-851 already guarantees the evicted resource is not the bound one. If the bind is ever made conditional, hoist the eviction above the bind so the check is genuinely reachable.
+
+**Closed — the dead guard is gone, and why it is dead is written down.** The bind above it is
+unconditional and has just set `scanout_res_id` to a freshly-minted `res_id` that no cache slot can
+hold, so `old == idev->scanout_res_id` could never be true; it read like a live safety check while
+doing nothing. The replacement comment also records why the eviction cannot simply move above the
+bind to make such a check reachable — the three pushes unwind on failure, so evicting first would
+destroy a live resource and leave its cache slot naming it — and what to restore if the bind ever
+becomes conditional.
 
 ### [x] A100 — `guest/linux/infinigpu.c:1364` — 🔴 risk · effort small
 
@@ -536,13 +566,21 @@ igpu_probe reads REG_ABI_VERSION into `abi`, prints it at line 1371, and never c
 
 **Closed — probe now refuses a host whose wire ABI major differs or whose minor is below what the driver's hand-mirrored structs assume, instead of reading the register, printing it, and exchanging messages at possibly-wrong offsets**
 
-### [ ] A101 — `guest/linux/infinigpu.c:1474` — 🟡 provisional · effort small
+### [x] A101 — `guest/linux/infinigpu.c:1474` — 🟡 provisional · effort small
 
 igpu_probe calls igpu_kms_selftest() on every successful probe of the shipping (non-ring_drainer) configuration, which allocates a DMA buffer, presents a 128x128 gradient through the real display ring, and logs PASS/FAIL.
 
 **Why it is not final.** This is test-only code on the production probe path: it drives a user-visible present at every boot, and its failure branch (lines 1308-1310) only dev_err()s — probe returns 0 and the driver comes up as if nothing were wrong, so the "deterministic bring-up check" the comment at line 1279 claims it is cannot actually gate anything. It is also asymmetric: the ring_drainer path skips it entirely (line 1470-1473), so the configuration that ships with 3D enabled has no equivalent check.
 
 **Final code would be.** Remove it from probe. If a bring-up present is still wanted, expose it behind a debugfs entry or a default-off module parameter so it runs only when asked; and if it is meant to be a gate, make the FAIL branch return an error from probe rather than logging and continuing.
+
+**Closed — the self-test is off the probe path and is now a real gate when asked for.** It runs only
+under `infinigpu.selftest=1`, and it returns an errno that FAILS THE PROBE, because a check whose
+failure branch only logs is a message, not a check. It was also unreachable in practice as of A091:
+it needs the legacy single-descriptor submit (which reprograms `CMD_RING_BASE` away from the real
+ring), and the drainer is now negotiated on for every shipped host — so what it actually did on a
+production VM was paint a gradient at boot. The ring2 path is covered off-hardware by the
+guest-conformance interop test.
 
 ### [x] A102 — `guest/linux/infinigpu.c:1487` — 🔴 risk · effort medium
 
@@ -554,7 +592,7 @@ igpu_remove/igpu_shutdown only unregister the DRM device and run drm_atomic_help
 
 **Closed — igpu_quiesce points the device away from the ring (CMD_RING_INDEX/BASE zeroed), disables GLOBAL_CTRL and drops bus mastering on both remove and shutdown, so devres-freed coherent pages cannot still be DMA targets — which on kexec are the pages the next kernel is loading into**
 
-### [ ] A103 — `guest/linux/install.sh:297` — 🟡 provisional · effort small
+### [x] A103 — `guest/linux/install.sh:297` — 🟡 provisional · effort small
 
 Section 5c removed the COGL_DRIVER=gles2 pin (the file `$ENVD/95-infinigpu-cogl-driver.conf` is no longer written anywhere in the script), but line 297-298 still chmods that never-created path and line 300 still logs "[OK] Cogl backend pinned to gles2 (mutter must not auto-migrate to gl3 at GL >= 3.1)".
 
@@ -562,6 +600,13 @@ Section 5c removed the COGL_DRIVER=gles2 pin (the file `$ENVD/95-infinigpu-cogl-
 
 **Final code would be.** Drop `$ENVD/95-infinigpu-cogl-driver.conf` from the chmod list, delete or rewrite the line-300 log message to say the Cogl backend is now auto-selected (gl3), and — since the script is documented as "Idempotent; safe to re-run" and is run on upgrade — `rm -f "$ENVD/95-infinigpu-cogl-driver.conf"` so a machine provisioned by an earlier version does not keep silently pinning mutter to gles2 forever, which is precisely the regression the comment says will present as a rendering result and not a crash.
 
+
+**Closed — the incomplete edit is finished.** The `chmod` no longer names the never-written
+`95-infinigpu-cogl-driver.conf`, the log line no longer claims a `gles2` pin the script stopped
+writing, and the script now `rm -f`s that file — so a machine provisioned by an earlier version stops
+pinning mutter to `gles2` on the next run, instead of keeping a stale override forever. That mattered
+because the script is documented as safe to re-run, which is worth nothing if re-running cannot undo
+what it used to write, and because the symptom would have been a rendering RESULT with clean logs.
 
 ## Wire ABI and ring
 

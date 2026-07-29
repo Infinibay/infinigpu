@@ -76,13 +76,18 @@ mkdir -p /etc/modules-load.d
 printf 'drm_dma_helper\ninfinigpu\n' > /etc/modules-load.d/infinigpu.conf
 log "[OK] /etc/modules-load.d/infinigpu.conf written"
 
-# 4b. Load with ring_drainer=1. The 3D forwarded-submit ioctl (the Vulkan render path) is
-# gated behind this module param — without it every vkQueueSubmit returns DEVICE_LOST
-# (KMD ioctl -ENODEV). The display/2D path also uses the real ring (RESOURCE_* blob scanout)
-# when it's on. Default-off in the module is a dev safeguard; a GPU VM always wants it on.
+# 4b. No `options infinigpu ring_drainer=1` any more — and an older install's copy is REMOVED.
+#
+# The real ring drainer (and with it the 3D forwarded-submit ioctl, i.e. the whole Vulkan render
+# path) is negotiated from the device's DEV_CAPS bit CAP_POLL_SUBMIT, exactly as the 2D damage path
+# and the cursor plane already were. A modprobe.d line forcing it on would now OVERRIDE that
+# negotiation, which is worse than useless: on a host that does not advertise the drainer it would
+# force the guest onto a submission path the host is not draining.
 mkdir -p /etc/modprobe.d
-printf 'options infinigpu ring_drainer=1\n' > /etc/modprobe.d/infinigpu.conf
-log "[OK] /etc/modprobe.d/infinigpu.conf written (ring_drainer=1 → 3D submit enabled)"
+if [ -f /etc/modprobe.d/infinigpu.conf ]; then
+  rm -f /etc/modprobe.d/infinigpu.conf
+  log "[OK] removed the stale /etc/modprobe.d/infinigpu.conf (the drainer is negotiated now)"
+fi
 
 # 4b'. Reserve a CMA pool so the KMD can allocate LARGE contiguous scanout framebuffers.
 # The infinigpu KMD backs dumb/scanout buffers with GEM-DMA (physically-contiguous
@@ -119,7 +124,7 @@ fi
 # systemd-modules-load.service runs EARLY — before dkms.service compiles the .ko — so the
 # modules-load.d entry above silently no-ops and the guest boots with NO /dev/dri (blank
 # GPU console + a manual `modprobe` needed). This oneshot orders After=dkms.service, so the
-# .ko is guaranteed present, then modprobes it (ring_drainer=1 comes from modprobe.d).
+# .ko is guaranteed present, then modprobes it (the drainer is negotiated from DEV_CAPS).
 # Idempotent: a no-op on later boots where modules-load.d already loaded it.
 if command -v systemctl >/dev/null 2>&1; then
   cat > /etc/systemd/system/infinigpu-load.service <<'UNIT'
@@ -294,10 +299,14 @@ export MESA_LOADER_DRIVER_OVERRIDE=zink GALLIUM_DRIVER=zink __GLX_VENDOR_LIBRARY
 export VK_ICD_FILENAMES=$ICDDIR/infinigpu_icd.x86_64.json:$SNAPVK/infinigpu_icd.x86_64.json
 export VK_DRIVER_FILES=$ICDDIR/infinigpu_icd.x86_64.json:$SNAPVK/infinigpu_icd.x86_64.json
 PROFCONF
-  chmod 0644 "$ENVD/90-infinigpu-zink.conf" /etc/profile.d/90-infinigpu-zink.sh \
-        "$ENVD/95-infinigpu-cogl-driver.conf"
+  chmod 0644 "$ENVD/90-infinigpu-zink.conf" /etc/profile.d/90-infinigpu-zink.sh
+  # The COGL_DRIVER=gles2 pin is gone (see the comment above). Remove any copy an earlier version of
+  # this script left behind: the file is read on every login, so a machine provisioned before the pin
+  # was dropped would keep forcing mutter onto gles2 forever — and this script is documented as safe
+  # to re-run, which is worth nothing if re-running does not undo what it used to write.
+  rm -f "$ENVD/95-infinigpu-cogl-driver.conf"
   log "[OK] OpenGL default → zink→infinigpu (A5000); llvmpipe is no longer the default GL path"
-  log "[OK] Cogl backend pinned to gles2 (mutter must not auto-migrate to gl3 at GL >= 3.1)"
+  log "[OK] Cogl backend auto-selected (gl3 at GL >= 3.1); no COGL_DRIVER pin is written"
 
   # Ship + best-effort build the end-to-end validation app (run it after the GPU attaches).
   if [ -f "$SRC_DIR/infinigpu_tri_test.c" ]; then
