@@ -694,6 +694,20 @@ impl VkViewer {
             return Ok(());
         }
 
+        // WAIT FOR THE PREVIOUS SUBMISSION FIRST — before anything below touches, frees or rewrites
+        // the resources it may still be reading.
+        //
+        // This wait used to sit after the ingest block, which meant `ensure_frame_image` could
+        // `destroy_frame_image` the VkImage, its VkDeviceMemory and the staging buffer — and
+        // `composite_into_staging` could rewrite that staging buffer — while the prior frame's command
+        // buffer was still in flight against exactly those handles. Destroying a resource in use is
+        // undefined behaviour, and the window in which it bites is precisely a resize (the only time
+        // the frame image is recreated), where the symptom is a driver crash or corruption that reads
+        // as "the viewer died when I resized it" rather than as a synchronisation bug.
+        unsafe {
+            self.device.wait_for_fences(&[self.in_flight], true, u64::MAX)?;
+        }
+
         // Ingest a new decoded frame into the persistent CLEAN (cursor-free) buffer, so the
         // cursor can be re-blended at the moving local pointer each draw without smearing.
         let mut need_composite = false;
@@ -729,10 +743,6 @@ impl VkViewer {
         }
         if need_composite {
             self.composite_into_staging();
-        }
-
-        unsafe {
-            self.device.wait_for_fences(&[self.in_flight], true, u64::MAX)?;
         }
 
         let (image_index, suboptimal) = match unsafe {

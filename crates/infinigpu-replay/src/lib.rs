@@ -6888,7 +6888,14 @@ impl HostGpu {
     /// `resident_before` is what [`Self::scanout_resident`] reported before this present invalidated
     /// anything. The live `color_valid` is still consulted, so a caller that has not invalidated can
     /// pass `false` and get the unchanged behaviour.
-    pub fn verify_scanout(
+    ///
+    /// # Safety
+    /// `guest` must point at `width * height * 4` readable bytes for the duration of the call. It is
+    /// dereferenced to compare the guest's scanout against the host's — the whole purpose of the probe
+    /// — so the marker belongs on the signature. It was a safe `pub fn` that dereferenced a
+    /// caller-supplied pointer, which the device server's own wrapper already declared `unsafe`; only
+    /// this end of the pair said otherwise.
+    pub unsafe fn verify_scanout(
         &self,
         target: u64,
         width: u32,
@@ -9869,18 +9876,19 @@ impl HostGpu {
                 static WHITE_1X1: [u8; 4] = [255, 255, 255, 255];
                 // The declared-but-unclaimed slots, in declaration order. An UNRESOLVABLE one is left
                 // out rather than padded: its write would be exactly as invalid as the real one's.
-                // Capped at `MAX_TEXTURES`, the same bound the wire's own texture count carries.
+                //
+                // NOT truncated to `MAX_TEXTURES`. That cap is the wire's per-draw texture count, not
+                // a bound on what a shader may DECLARE, and truncating here left every surplus slot
+                // with no descriptor write at all — an unwritten descriptor the draw then samples,
+                // which is precisely the undefined read this padding exists to prevent. Nothing
+                // downstream needs the cap either: the pool sizes are tallied from the reflected
+                // signature, so they already cover every declared slot, and the placeholders are all
+                // the one shared 1x1 white image.
                 let unclaimed: Vec<usize> = claim
                     .iter()
                     .enumerate()
                     .filter(|(s, c)| c.is_none() && resolved[*s].is_some())
                     .map(|(s, _)| s)
-                    // NOT truncated: every DECLARED slot must get a descriptor write. A shader declaring
-            // more sampler slots than the wire's per-draw texture cap left the surplus with no write
-            // at all, which is an unwritten descriptor the draw then samples — the exact undefined
-            // read this padding exists to prevent. Nothing downstream caps the list: the pool sizes
-            // are tallied from the reflected signature, so they already cover every declared slot,
-            // and the placeholders are all the one shared 1x1 white image.
                     .collect();
                 let mut tex_slots: Vec<Option<TexSlot>> =
                     Vec::with_capacity(textures.len() + unclaimed.len());
@@ -10240,6 +10248,17 @@ impl HostGpu {
                                 0,
                                 ss.size as usize - n,
                             );
+                            // A black tail is the safe answer, not a correct one — the guest asked to
+                            // LOAD a surface and got part of it. Say so once: the two causes (a guest
+                            // scanout shorter than the surface, and a surface grown without the guest
+                            // resizing its buffer) both look like a rendering bug from the screen.
+                            if desc_report_due() {
+                                log::error!(
+                                    "[LOAD] guest seed covers {n} of {} bytes — the rest of this \
+                                     segment's preload is black",
+                                    ss.size
+                                );
+                            }
                         }
                         if !ss.rb_coherent {
                             dev.flush_mapped_memory_ranges(&[vk::MappedMemoryRange::default()
@@ -12719,7 +12738,8 @@ mod tests {
 
         // `resident_before` is what the device samples ahead of its own invalidation; nothing has
         // invalidated here, so the live flag is the truth either way — pass false to prove that.
-        let r = gpu.verify_scanout(TARGET, w, h, buf as *const u8, false);
+        // SAFETY: `buf` is this test's own w*h*4 allocation, live for the call.
+        let r = unsafe { gpu.verify_scanout(TARGET, w, h, buf as *const u8, false) };
         eprintln!(
             "audit: hit={} valid={} rb_bypassed={} img_read={} exact={} diff={}B",
             r.hit, r.color_valid, r.readback_bypassed, r.image_read, r.exact, r.diff_bytes

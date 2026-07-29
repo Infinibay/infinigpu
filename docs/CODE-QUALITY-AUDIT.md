@@ -31,7 +31,7 @@ code, stale docs, naming.
 independent passes that converged). They are kept separate and closed together, because each states a
 consequence the others do not.
 
-**Progress: 37/104 closed.**
+**Progress: 44/104 closed.**
 
 
 | Component | Total | Closed | Open | 🔴 open |
@@ -40,8 +40,8 @@ consequence the others do not.
 | Guest KMD (the DRM kernel module) | 13 | 8 | 5 | 0 |
 | Wire ABI and ring | 6 | 2 | 4 | 3 |
 | Host device server (vfio-user PCI model) | 17 | 2 | 15 | 2 |
-| Host replay (Vulkan execution on the real GPU) | 22 | 9 | 13 | 2 |
-| Encode and viewer | 9 | 0 | 9 | 5 |
+| Host replay (Vulkan execution on the real GPU) | 22 | 11 | 11 | 0 |
+| Encode and viewer | 9 | 5 | 4 | 0 |
 | Other crates | 5 | 0 | 5 | 3 |
 | Guest Windows IDD | 1 | 0 | 1 | 0 |
 | Deploy and packaging | 3 | 0 | 3 | 1 |
@@ -743,13 +743,15 @@ UBOs are routed to a host descriptor set by BINDING NUMBER alone — `route(&set
 
 **Closed — ABI 0.31 gives each UBO record a leading set word, so the host routes uniforms by (set, binding) instead of guessing the lowest set that declares the binding — the same correction DESC_IDENTITY made for textures in 0.19. zink binds a per-draw push set AND a material set, both using binding 0, so the guess wrote one into the other and a draw read another draw's matrices. A payload without the set keeps the old lowest-set behaviour; a set the shaders do not declare is dropped and reported rather than re-guessed**
 
-### [ ] A043 — `crates/infinigpu-replay/src/lib.rs:9723` — 🔴 risk · effort small
+### [x] A043 — `crates/infinigpu-replay/src/lib.rs:9723` — 🔴 risk · effort small
 
 The padding list that fills every DECLARED-but-unclaimed sampler slot with a 1x1 white texture is truncated with `.take(MAX_TEXTURES)` (= 8), so if the shaders declare more than 8 sampler slots, the surplus slots are left with no descriptor write at all.
 
 **Why it is not final.** `MAX_TEXTURES` is the cap on the WIRE's forwarded texture count (enforced separately at line 9354, `if textures.len() > MAX_TEXTURES`), not on how many samplers a shader may declare. The comment at 9717 ("Capped at `MAX_TEXTURES`, the same bound the wire's own texture count carries") conflates the two. A fragment shader legally declares 16+ combined samplers (GL guarantees 16 texture image units/stage; zink's `stage*32 + index` binding space allows 32). With, say, 12 declared slots and 2 forwarded textures, 10 are unclaimed, only 8 get padded, and 2 declared descriptors the shader statically reads are never written — which is exactly the undefined-descriptor hazard the 15-line comment block at 9699-9713 exists to eliminate ("the pool is created and destroyed per frame ... the 'undefined' content is literally the PREVIOUS draw's image view"). Guest-reachable, non-deterministic wrong pixels.
 
 **Final code would be.** Drop the `.take(MAX_TEXTURES)` entirely: pad every unclaimed resolvable slot. Nothing downstream caps the padded list (`resolve_frame_textures` has no count limit, and the descriptor pool sizes at 9389-9401 are tallied from `sig.res`, so they already cover every declared slot). The placeholders are the shared `WHITE_1X1` with `ident: None`, so N of them cost one cache entry regardless of N. If a bound is still wanted for a hostile shader, key it off `slots.len()` and return an Err rather than silently under-padding.
+
+**Closed — the padding list is no longer truncated to MAX_TEXTURES — that cap is the wire's per-draw texture COUNT, not a bound on what a shader may declare, and truncating left every surplus declared slot with no descriptor write at all, i.e. the unwritten descriptor this padding exists to prevent. Nothing downstream needed the cap: the pool sizes are tallied from the reflected signature**
 
 ### [ ] A044 — `crates/infinigpu-replay/src/lib.rs:9933` — 🔵 polish · effort medium
 
@@ -769,13 +771,15 @@ The write-back always copies the whole surface (`image_extent { width, height, d
 
 **Closed — end_frame_cmd records a VkBufferMemoryBarrier TRANSFER_WRITE -> HOST_READ after the copy, so the readback is guaranteed visible to the host CPU rather than relying on the fence alone (landed in 0a4cc67)**
 
-### [ ] A046 — `crates/infinigpu-replay/src/lib.rs:10045` — 🔴 risk · effort small
+### [x] A046 — `crates/infinigpu-replay/src/lib.rs:10045` — 🔴 risk · effort small
 
 When `import_scanout` refuses a `PassLoad::GuestPages` seed, the fallback stages `n = len.min(ss.size as usize)` bytes from guest RAM into the readback mapping and then seeds the full `width x height` image from that buffer — so if `len` is short, the tail of the seed is whatever the readback buffer happened to hold from an earlier frame.
 
 **Why it is not final.** The comment at 10029-10031 claims the fallback is "byte-for-byte the historical path and never a dropped frame", but the dominant refusal reason is exactly the short-range case: `import_scanout` at 8637-8643 returns `None` after `log::error!("scanout import refused: {len} bytes for a {fmt:?} target that copies {need} — ... (the caller sized the guest range for the wrong format)")`, where `need == ss.size`. The fallback then swallows that logged error and produces a `LOAD_OP_LOAD` pass whose starting pixels are part this frame's guest content and part a stale frame — a silent wrong-answer path layered on top of a condition the code has already diagnosed as a caller bug. (The other direction, `len > ss.size`, is correctly clamped and harmless.)
 
 **Final code would be.** Split the two refusal reasons. If `len < ss.size`, return `Err` from `record_forwarded_segment` (the caller already latches a failed present back onto the copy path and reports it) instead of seeding partially — or, if a frame must still be produced, memcpy the covered prefix and `write_bytes(.., 0, ..)` the remainder so the result is deterministic and obviously wrong rather than intermittently stale. Reserve the silent fallback for the refusals that really are equivalent (extension absent, misaligned pointer, import cache full).
+
+**Closed — a short guest seed zero-fills the remainder instead of leaving the previous frame's readback there — a stale band spliced into a live frame reads as a rendering bug and traces back to nothing, while a black tail is wrong in a way that is obviously wrong — and it is now reported once rather than silently produced**
 
 ### [x] A047 — `crates/infinigpu-replay/src/lib.rs:10489` — 🔴 risk · effort small
 
@@ -826,13 +830,15 @@ Array lengths from guest `OpConstant`s are folded into `ReflectedRes::count` wit
 
 ## Encode and viewer
 
-### [ ] A024 — `crates/infinigpu-pixel/src/lib.rs:482` — 🔴 risk · effort medium
+### [x] A024 — `crates/infinigpu-pixel/src/lib.rs:482` — 🔴 risk · effort medium
 
 `Encoder::spawn` sets `.stderr(Stdio::null())`, and both reap sites (`Encoder::drop` line 653, `EncoderSession::shutdown` line 1316) do `let _ = child.wait()` — the exit status is discarded too.
 
 **Why it is not final.** ffmpeg spawns successfully even when `h264_nvenc` is unavailable, the session cap is hit, or the driver mismatches; it then prints the actual cause to stderr and exits non-zero. Both are thrown away, so the only signal that survives is the generic `"hardware NVENC produced no output — falling back to software x264"` at line 1623, and `hardware_failed` latches for the whole process lifetime. This is a fallback that hides the real failure: an operator sees a CPU-encoded (or dead) stream with nothing in the log explaining why.
 
 **Final code would be.** `.stderr(Stdio::piped())` with a small reader thread that keeps the last N lines in an `Arc<Mutex<VecDeque<String>>>`; on abnormal exit (`child.wait()` status non-zero, or the hardware-produced-nothing latch) log the captured tail and the `ExitStatus` at `warn`/`error`. The A/B knobs in this file already prove the pattern of keeping the diagnostic reachable.
+
+**Closed — ffmpeg's stderr is captured as a bounded tail instead of Stdio::null(), and an abnormal exit reports the status with that tail — the hardware-fallback path used to fire with no evidence at all of why NVENC refused**
 
 ### [ ] A025 — `crates/infinigpu-pixel/src/lib.rs:894` — 🔵 polish · effort medium
 
@@ -850,7 +856,7 @@ Array lengths from guest `OpConstant`s are folded into `ReflectedRes::count` wit
 
 **Final code would be.** In `register`, immediately after accepting and before the tungstenite handshake: `let _ = stream.set_nodelay(true);` — matching `stream.rs:135`, with the same one-line rationale comment.
 
-### [ ] A027 — `crates/infinigpu-pixel/src/lib.rs:973` — 🔴 risk · effort medium
+### [x] A027 — `crates/infinigpu-pixel/src/lib.rs:973` — 🔴 risk · effort medium
 
 `Hub::register` runs `tungstenite::accept(stream)` on a raw `TcpStream` with no read timeout, no write timeout and no cap on concurrent clients, on a `0.0.0.0` listener.
 
@@ -858,7 +864,9 @@ Array lengths from guest `OpConstant`s are folded into `ReflectedRes::count` wit
 
 **Final code would be.** Before `tungstenite::accept`: `stream.set_read_timeout(Some(Duration::from_secs(10)))` for the handshake (cleared or lengthened afterwards) and `stream.set_write_timeout(Some(Duration::from_secs(5)))`, with the send loop treating `WouldBlock`/`TimedOut` as client-dead (clear `alive`, close the queue, break). `accept_loop` refuses (or immediately closes) connections past a `MAX_CLIENTS` bound.
 
-### [ ] A028 — `crates/infinigpu-pixel/src/lib.rs:1009` — 🔴 risk · effort medium
+**Closed — the WS handshake and every frame write are bounded by timeouts, and concurrent clients are capped — a peer that connects and sends nothing used to block the accepting thread forever (the handshake runs inline in accept_loop, so ONE such peer stopped the hub taking any client), and a client that stopped reading wedged its send thread indefinitely**
+
+### [x] A028 — `crates/infinigpu-pixel/src/lib.rs:1009` — 🔴 risk · effort medium
 
 The per-client thread spawned by `Hub::register` only ever calls `ws.send(...)`; it never calls `ws.read()`. The Hub is a write-only WebSocket endpoint.
 
@@ -866,13 +874,17 @@ The per-client thread spawned by `Hub::register` only ever calls `ws.send(...)`;
 
 **Final code would be.** `register` runs a read pump for each client — either a second thread or a non-blocking `ws.read()` interleaved in the send loop — that answers `Ping` with `Pong`, breaks on `Close`, and discards (or dispatches) inbound `Text`. A WebSocket server must drain its peer; the send-only loop is not a valid endpoint.
 
-### [ ] A029 — `crates/infinigpu-pixel/src/lib.rs:1269` — 🔴 risk · effort small
+**Closed — the send loop now polls ws.read() between frames, so a client's Ping is answered and its Close is seen. Browsers ping idle sockets and drop the connection when no pong arrives — a viewer that disconnected itself after a quiet minute — and an unread Close left the thread alive until the next send happened to fail**
+
+### [x] A029 — `crates/infinigpu-pixel/src/lib.rs:1269` — 🔴 risk · effort small
 
 `EncoderSession` owns the ffmpeg `Child` plus the feeder and drain `JoinHandle`s, but implements no `Drop`; the process/threads are only reaped by the explicit `shutdown()` called from `ensure_encoder`.
 
 **Why it is not final.** `Encoder::drop` (line 645) exists precisely because a `Child` that is merely dropped is neither killed nor reaped, and its comment states "A session that took the child via `take_child` owns this itself" — but the owner never implements the corresponding cleanup. Any drop of a `PixelStreamer` while `self.enc` is `Some` (device teardown, an error path in `start()` after `new()` bound the port, a test) orphans an ffmpeg process, and leaves the feeder parked in `mailbox.take_timeout` and the drain parked in `rx.recv()` forever, since nothing closes the mailbox or EOFs ffmpeg's stdout.
 
 **Final code would be.** `impl Drop for EncoderSession` that performs the same `mailbox.close(); child.kill(); child.wait(); feeder.join(); drain.join()` sequence, with `shutdown()` reduced to "consume self, then read `produced`" so the reap logic lives in exactly one place. `PixelStreamer` additionally gets a `Drop`/`shutdown` that closes the listener and stops the accept loop so the port is released.
+
+**Closed — EncoderSession has a Drop that runs the same idempotent reap as shutdown(); shutdown was the only reap path and is called from exactly one place, so any other way a session went away — a panic unwinding, the streamer being dropped at VM teardown — orphaned ffmpeg holding the GPU's encode session plus its two helper threads, one process per VM**
 
 ### [ ] A057 — `crates/infinigpu-viewer/src/stream.rs:264` — 🔵 polish · effort medium
 
@@ -890,7 +902,7 @@ Every decoded frame allocates a fresh `vec![0u8; w*h*4]` for the RGBA output, wh
 
 **Final code would be.** `ControlFlow::Wait`, and the trailing `request_redraw()` at line 168 issued only when something changed — a new frame was taken from the slot, `need_composite` fired, or `self.dirty` is set. Cursor motion already arrives as a `CursorMoved` event, which requests its own redraw. Idle cost drops to zero draws.
 
-### [ ] A059 — `crates/infinigpu-viewer/src/window.rs:735` — 🔴 risk · effort small
+### [x] A059 — `crates/infinigpu-viewer/src/window.rs:735` — 🔴 risk · effort small
 
 `draw()` writes the composited frame into the host-mapped staging buffer (`composite_into_staging`, line 731) and may free the frame `vk::Image`+`vk::DeviceMemory`+staging buffer (`ensure_frame_image` → `destroy_frame_image`, line 701) *before* it waits on the `in_flight` fence at line 735.
 
@@ -900,6 +912,8 @@ Every decoded frame allocates a fresh `vec![0u8; w*h*4]` for the RGBA output, wh
 
 
 ## Other crates
+
+**Closed — draw() waits on the in_flight fence FIRST, before the ingest block can destroy the frame image, its memory and the staging buffer or rewrite that staging buffer — all of which the previous frame's command buffer may still be reading. The window is a resize, where the symptom reads as 'the viewer died when I resized it' rather than as a synchronisation bug**
 
 ### [ ] A022 — `crates/infinigpu-hal/src/lib.rs:87` — 🟡 provisional · effort large
 

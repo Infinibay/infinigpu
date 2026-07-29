@@ -326,7 +326,8 @@ impl SharedGpu {
         resident_before: bool,
     ) -> Option<infinigpu_replay::VerifyReport> {
         let g = self.gpu.lock().unwrap_or_else(|e| e.into_inner());
-        g.as_ref().map(|x| x.verify_scanout(target, width, height, guest, resident_before))
+        // SAFETY: forwarded from this function's own contract, which requires the same range.
+        g.as_ref().map(|x| unsafe { x.verify_scanout(target, width, height, guest, resident_before) })
     }
 
     /// The present's pixels, straight out of VRAM — see

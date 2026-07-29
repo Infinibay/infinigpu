@@ -25,7 +25,7 @@
 //! sprite. None of those change the datapath proven here.
 
 use std::collections::{HashMap, VecDeque};
-use std::io::{self, Read, Write};
+use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -435,6 +435,43 @@ pub struct Encoder {
     rx: Option<Receiver<EncodedAu>>,
     codec: Codec,
     hardware: bool,
+    /// The tail of ffmpeg's stderr, bounded to [`ENCODER_LOG_LINES`]. Captured rather than discarded
+    /// because it is the only place ffmpeg says WHY it refused — which encoder it opened, why NVENC
+    /// was unavailable, what a malformed frame was. Bounded rather than streamed: ffmpeg is chatty at
+    /// frame rate, and this runs once per VM.
+    log: Arc<Mutex<VecDeque<String>>>,
+}
+
+/// How long the WebSocket handshake may take before the accepting thread gives up. Without a bound,
+/// a peer that connects and sends nothing blocks that thread forever — and since `accept_loop` runs
+/// the handshake inline, one such peer stops the hub taking any client at all.
+const WS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long a single frame write may block before the client is treated as dead. A viewer that stops
+/// reading otherwise wedges its send thread indefinitely, holding its queue and its slot.
+const WS_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
+/// Read timeout on an established client socket. The send loop polls for control frames between
+/// sends, so this is what makes that read return instead of blocking; short enough not to pace the
+/// stream, long enough not to spin.
+const WS_READ_POLL: Duration = Duration::from_millis(1);
+/// Concurrent viewers one hub will serve. Each costs a thread and a bounded frame queue, so an
+/// unbounded count is a memory and scheduler amplifier reachable by anyone who can open a socket.
+/// A console is watched by one or two people; this leaves room for reconnect churn.
+const MAX_WS_CLIENTS: usize = 16;
+
+/// How many trailing stderr lines to keep per encoder. Enough for ffmpeg's encoder-selection banner
+/// plus the error that follows it; small enough to stay bounded under a chatty run.
+const ENCODER_LOG_LINES: usize = 32;
+
+impl Encoder {
+    /// The captured stderr tail, formatted for a log line — empty when nothing was captured, so a
+    /// clean failure does not print a bare "ffmpeg said:" with nothing after it.
+    fn log_tail(&self) -> String {
+        let l = self.log.lock().unwrap_or_else(|e| e.into_inner());
+        if l.is_empty() {
+            return String::new();
+        }
+        format!("; ffmpeg said:\n{}", l.iter().cloned().collect::<Vec<_>>().join("\n"))
+    }
 }
 
 /// Encoder settings.
@@ -475,15 +512,36 @@ impl Encoder {
         // Try hardware NVENC first; if spawning/among the first bytes it fails, the
         // caller can retry with prefer_hardware=false.
         let hardware = cfg.prefer_hardware;
+        // KEEP ffmpeg's STDERR. It was `Stdio::null()`, and ffmpeg says everything it knows there:
+        // which encoder it opened, why NVENC refused, what a malformed frame was. Discarding it left
+        // the hardware fallback with no evidence at all — the encoder produced nothing, the fallback
+        // to libx264 fired, and the reason was gone. Kept as a bounded tail rather than streamed,
+        // because ffmpeg is chatty at frame rate and this runs per VM.
         let mut child = Command::new("ffmpeg")
             .args(Self::ffmpeg_args(cfg, hardware))
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null())
+            .stderr(Stdio::piped())
             .spawn()?;
 
         let stdin = child.stdin.take();
         let stdout = child.stdout.take().expect("piped stdout");
+        let stderr = child.stderr.take().expect("piped stderr");
+
+        let log = Arc::new(Mutex::new(VecDeque::<String>::with_capacity(ENCODER_LOG_LINES)));
+        {
+            let log = Arc::clone(&log);
+            thread::spawn(move || {
+                let rd = BufReader::new(stderr);
+                for line in rd.lines().map_while(Result::ok) {
+                    let mut l = log.lock().unwrap_or_else(|e| e.into_inner());
+                    if l.len() == ENCODER_LOG_LINES {
+                        l.pop_front();
+                    }
+                    l.push_back(line);
+                }
+            });
+        }
 
         let (tx, rx) = channel();
         let codec = cfg.codec;
@@ -495,6 +553,7 @@ impl Encoder {
             rx: Some(rx),
             codec,
             hardware,
+            log,
         })
     }
 
@@ -650,7 +709,15 @@ impl Drop for Encoder {
         self.stdin.take();
         if let Some(mut child) = self.child.take() {
             let _ = child.kill();
-            let _ = child.wait();
+            // REPORT AN ABNORMAL EXIT. `let _ = child.wait()` threw the status away, so an ffmpeg that
+            // died on a bad argument or an unavailable encoder looked exactly like one we killed
+            // ourselves on shutdown — and the captured stderr that says which went with it.
+            // `kill()` above makes SIGKILL the expected outcome, so only a non-zero CODE is reported.
+            if let Ok(status) = child.wait() {
+                if status.code().is_some_and(|c| c != 0) {
+                    log::warn!("ffmpeg exited with {status}{}", self.log_tail());
+                }
+            }
         }
     }
 }
@@ -970,6 +1037,25 @@ impl Hub {
             .peer_addr()
             .map(|a| a.to_string())
             .unwrap_or_default();
+        // BOUND THE HANDSHAKE AND THE SENDS. This listener binds 0.0.0.0, and `tungstenite::accept`
+        // on a raw stream with no timeout blocks the accepting thread forever on a peer that opens a
+        // connection and sends nothing — one such peer per accept, and the hub stops taking clients.
+        // The write timeout matters for the same reason on the other side: a client that stops
+        // reading otherwise wedges its send thread indefinitely, holding its queue and its slot.
+        if let Err(e) = stream.set_read_timeout(Some(WS_HANDSHAKE_TIMEOUT)) {
+            log::warn!("ws: cannot set read timeout for {peer}: {e}");
+            return;
+        }
+        if let Err(e) = stream.set_write_timeout(Some(WS_WRITE_TIMEOUT)) {
+            log::warn!("ws: cannot set write timeout for {peer}: {e}");
+            return;
+        }
+        // Refuse rather than accumulate. Each client costs a thread and a bounded frame queue, so an
+        // unbounded count is a memory and scheduler amplifier reachable by anyone who can connect.
+        if self.client_count() >= MAX_WS_CLIENTS {
+            log::warn!("ws: refusing {peer} — already serving {MAX_WS_CLIENTS} clients");
+            return;
+        }
         let mut ws = match tungstenite::accept(stream) {
             Ok(ws) => ws,
             Err(e) => {
@@ -977,6 +1063,9 @@ impl Hub {
                 return;
             }
         };
+        // The handshake is done; the read timeout now governs the read pump below, which only ever
+        // polls, so a longer bound is right — it exists to unwedge a dead peer, not to pace anything.
+        let _ = ws.get_ref().set_read_timeout(Some(WS_READ_POLL));
         let q = ClientQueue::new();
         let alive = Arc::new(AtomicBool::new(true));
         // Prime + insert under the one lock, so this client is atomic w.r.t. broadcast:
@@ -1008,6 +1097,24 @@ impl Hub {
             while let Some(msg) = q.pop() {
                 if ws.send(tungstenite::Message::Binary(msg)).is_err() {
                     break;
+                }
+                // DRAIN THE PEER. This was a send-only endpoint: it never called `ws.read()`, so a
+                // client's Ping was never answered with a Pong and its Close was never seen. Browsers
+                // ping idle sockets and drop the connection when the pong does not come, which is a
+                // viewer that disconnects itself after a quiet minute; and an unread Close left this
+                // thread alive until the next send happened to fail. Interleaved rather than run on a
+                // second thread because `WebSocket` is not shareable, and the read timeout set above
+                // makes this a poll: it costs one syscall per frame and blocks for nothing.
+                match ws.read() {
+                    Ok(tungstenite::Message::Close(_)) => break,
+                    // tungstenite answers a Ping by queueing a Pong; the next send flushes it.
+                    Ok(_) => {}
+                    Err(tungstenite::Error::Io(e))
+                        if matches!(
+                            e.kind(),
+                            std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                        ) => {}
+                    Err(_) => break,
                 }
             }
             // Signal the broadcast side to evict us, and stop draining.
@@ -1310,6 +1417,13 @@ impl EncoderSession {
     /// stopped, so it can no longer broadcast a stale-size frame onto the shared hub.
     /// Returns whether this session ever produced output.
     fn shutdown(mut self) -> bool {
+        self.reap();
+        self.produced.load(Ordering::Acquire) > 0
+    }
+
+    /// Close the mailbox, kill and reap ffmpeg, and join both helper threads. Idempotent — every
+    /// handle it consumes is an `Option` it takes — so `Drop` running after `shutdown` is a no-op.
+    fn reap(&mut self) {
         self.mailbox.close(); // feeder wakes, drops the sink (closes ffmpeg stdin)
         if let Some(mut child) = self.child.take() {
             let _ = child.kill(); // guarantee a wedged ffmpeg dies → stdout EOF
@@ -1321,7 +1435,18 @@ impl EncoderSession {
         if let Some(d) = self.drain.take() {
             let _ = d.join();
         }
-        self.produced.load(Ordering::Acquire) > 0
+    }
+}
+
+impl Drop for EncoderSession {
+    /// A session dropped WITHOUT `shutdown()` used to leak everything it owns: ffmpeg kept running as
+    /// an orphan holding the GPU's encode session, and its feeder and drain threads kept running
+    /// against it. `shutdown()` was the only reap path and it is called from exactly one place
+    /// (`ensure_encoder`), so any other way a session goes away — a panic unwinding through
+    /// `PixelStreamer`, the streamer itself being dropped at VM teardown — leaked a process per VM.
+    /// The reap lives in one function and both paths call it.
+    fn drop(&mut self) {
+        self.reap();
     }
 }
 
