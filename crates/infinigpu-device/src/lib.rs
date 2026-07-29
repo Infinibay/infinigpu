@@ -1780,6 +1780,23 @@ pub struct InfinigpuBackend {
     /// was an 8.3 MB calloc/free on the guest's critical path whose every byte the DMA read
     /// immediately overwrites. Grown to its high-water length and never shrunk.
     present_read_buf: Vec<u8>,
+    /// The BGRA frame handed to the encoder. Persistent for the same reason as the two above: it is
+    /// a `w*h*4` calloc-and-free per present (8.3 MB at 1080p) on the vfio-user callback thread with
+    /// the guest vCPU parked, and every byte of it is overwritten by the swizzle loop that follows.
+    present_bgra_buf: Vec<u8>,
+    /// The one-row comparison scratch `swizzle_row_tracking` needs (`INFINIGPU_PRESENT_HINT`). Both
+    /// branches of the damaged present allocated it per frame; it is at most a few KiB, but it is
+    /// allocated on the guest-blocking thread inside the timed region, which is exactly where a
+    /// per-frame allocation gets misattributed to the work around it.
+    present_scratch_row: Vec<u8>,
+    /// The drained descriptor's payload buffer. Third instance of the same fix, on the hottest of
+    /// the three: this one carries EVERY forwarded submit's SPIR-V, vertex/index bytes and inline
+    /// texture pixels, once per submit, on the same parked vfio-user callback thread as the other
+    /// two. It was a fresh `vec![0u8; len]` per descriptor — hundreds of KiB to megabytes of pages
+    /// the kernel zeroes and `DmaTable::read` overwrites in full on the very next line, then frees.
+    /// Grown to its high-water length and sliced as `[..len]`, so a larger predecessor's tail is
+    /// never visible to a smaller payload.
+    desc_payload_buf: Vec<u8>,
     /// PRESENT-SOURCE AUDIT (`INFINIGPU_PRESENT_VERIFY=1`): every Nth present, compare the
     /// host-resident composite against the guest's own scanout. This is the gate on ever sourcing the
     /// present from the host image, and it exists because the failure it guards against — a stale but
@@ -1968,6 +1985,9 @@ impl InfinigpuBackend {
             cursor_updates: 0,
             preload_buf: Vec::new(),
             present_read_buf: Vec::new(),
+            present_bgra_buf: Vec::new(),
+            present_scratch_row: Vec::new(),
+            desc_payload_buf: Vec::new(),
             // Audit 1 present in N. Off by default: one full-frame memcmp is ~600 us at 1080p, which
             // is instrumentation cost, not a path.
             present_verify: std::env::var("INFINIGPU_PRESENT_VERIFY")
@@ -2468,9 +2488,17 @@ impl InfinigpuBackend {
             }
             return;
         }
-        let mut payload = vec![0u8; len];
-        if len > 0 && !self.dma.read(payload_addr, &mut payload) {
+        // The PERSISTENT payload buffer, moved out for the duration so `&mut self` stays available
+        // to `dispatch_submit`/`present_resource_flush` below — the same dance `preload_buf` uses,
+        // and it must be put back on EVERY exit or the next descriptor starts from an empty Vec and
+        // pays the allocation this field exists to remove.
+        let mut payload = std::mem::take(&mut self.desc_payload_buf);
+        if payload.len() < len {
+            payload.resize(len, 0);
+        }
+        if len > 0 && !self.dma.read(payload_addr, &mut payload[..len]) {
             log::error!("drain ctx={ctx}: payload {payload_addr:#x} ({len} B) not mapped");
+            self.desc_payload_buf = payload;
             return;
         }
         // A SUBMIT_CMD over the real ring carries a `SubmitCmd` header followed by the
@@ -2480,15 +2508,16 @@ impl InfinigpuBackend {
         if desc.msg_type == infinigpu_abi::wire::msg_type::SUBMIT_CMD {
             use infinigpu_abi::wire::SubmitCmd;
             use zerocopy::FromBytes;
-            match SubmitCmd::read_from_prefix(&payload) {
+            match SubmitCmd::read_from_prefix(&payload[..len]) {
                 Ok((sc, enc_payload)) => self.dispatch_submit(&sc, enc_payload, ctx),
                 Err(_) => log::warn!("drain ctx={ctx}: short SUBMIT_CMD dropped"),
             }
+            self.desc_payload_buf = payload;
             return;
         }
         // Otherwise dispatch against the resource table first (needs &mut self.resources), then act
         // on the outcome (the present needs &mut self) — no overlapping borrow.
-        match execute_resource(desc, &payload, &mut self.resources) {
+        match execute_resource(desc, &payload[..len], &mut self.resources) {
             Executed::Flush { res_id, rect } => {
                 self.present_resource_flush(res_id, rect, desc.seqno, ctx)
             }
@@ -2499,6 +2528,7 @@ impl InfinigpuBackend {
             }
             ok => log::debug!("drain ctx={ctx}: {ok:?}"),
         }
+        self.desc_payload_buf = payload;
     }
 
     /// Dispatch a `SUBMIT_CMD` drained from the real ring by its encoding — the ring-path twin of
@@ -2609,6 +2639,16 @@ impl InfinigpuBackend {
     /// residency is never assumed from `res_id` (which the guest reuses across in-place mutations),
     /// only from content — see `resolve_frame_textures`, which re-checks the key after staging a miss.
     ///
+    /// Bytes of INLINE texture pixels a decoded segment carries — the ones that travelled in the
+    /// payload rather than being referenced by `res_id`. The twin of what `resolve_resid_textures`
+    /// returns, and the two together are the segment's whole texture traffic.
+    fn inline_texture_bytes(fwd: &OwnedForwardedDraw) -> u64 {
+        fwd.geometry
+            .as_ref()
+            .map(|g| g.textures.iter().map(|t| t.rgba.len() as u64).sum())
+            .unwrap_or(0)
+    }
+
     /// Returns the total by-resid pixel bytes referenced — the guest-RAM traffic this used to copy,
     /// reported as the `tex_resid` profiler counter so the saving stays visible.
     fn resolve_resid_textures(&self, fwd: &mut OwnedForwardedDraw) -> u64 {
@@ -2886,9 +2926,21 @@ impl InfinigpuBackend {
         // write-back needs the submit to close the pass — and because "the extension is present" is
         // not evidence that either one actually engaged on the live desktop.
         let (mut seed_zc, mut wb_zc) = (false, false);
+        // WHAT HAPPENED, not what was permitted. `use_zerocopy` is an ELIGIBILITY flag: the inner
+        // shadow narrows it further (bufferless + RGBA8 only), `host_ptr` can decline the import,
+        // and a failed zero-copy render latches the feature off and falls back this same frame.
+        // Counting from the outer flag reported zero-copy submits that took the one-copy present —
+        // the exact over-report the comment beside that flag claims to prevent. `seed_zc`/`wb_zc`
+        // beside it are already set from the fact; this is the third.
+        let mut did_zerocopy = false;
         // ABI 0.14 by-resid texture bytes this segment referenced (counter only — they are borrowed
         // from guest RAM now, not copied).
         let mut resid_bytes = 0u64;
+        // INLINE texture pixels this submit carried, the twin of `resid_bytes` (which counts the
+        // by-res_id pixels borrowed in place). The field existed and was reported as `tex=...MiB`
+        // while nothing ever incremented it, so every report carried a structural zero in a column
+        // of real measurements — an absent measurement that reads as an answer.
+        let mut inline_tex_bytes = 0u64;
         let scanout_addr = wl.scanout_addr; // 0 → render-only (no scanout present)
         // Fix D: DMA straight into the guest scanout when enabled + supported. Checked once here
         // (after the prewarm opened the GPU) so the hot path just branches on a bool.
@@ -2960,6 +3012,7 @@ impl InfinigpuBackend {
                     return;
                 };
                 resid_bytes += self.resolve_resid_textures(&mut fwd);
+                inline_tex_bytes += Self::inline_texture_bytes(&fwd);
                 if i == 0 {
                     seg_first = pass_flags::first_in_pass(swl.op);
                     seg0_loads = sop == vk_op::FORWARDED_CMDLIST_LOAD;
@@ -3125,6 +3178,7 @@ impl InfinigpuBackend {
             // ABI 0.14: fill any texture-by-reference (PIXELS_BY_RESID) textures from their blobs'
             // guest pages — so the rest of the path (textures_view/upload) is unchanged.
             resid_bytes = self.resolve_resid_textures(&mut fwd);
+            inline_tex_bytes = Self::inline_texture_bytes(&fwd);
             decode_us = t_start.elapsed().as_micros() as u64;
 
             // Zero-copy scanout is bufferless-only (the mesh path uploads + frees vertex buffers per
@@ -3162,7 +3216,10 @@ impl InfinigpuBackend {
                     }
                 }) {
                     // Success: the writeback is folded into the GPU phase (DMA during execution).
-                    Ok((true, st)) => zc_result = Some((st.wait_us, st.gpu_us, 0, true)),
+                    Ok((true, st)) => {
+                        zc_result = Some((st.wait_us, st.gpu_us, 0, true));
+                        did_zerocopy = true;
+                    }
                     // Import/render failed: disable zero-copy for this VM and fall back this frame.
                     Ok((false, _)) => {
                         log::warn!(
@@ -3323,9 +3380,26 @@ impl InfinigpuBackend {
             }
         } else {
             // Triangle/clear (debug + 2D): keep the Frame path, dma-write outside the timed region.
+            //
+            // AN OP NEITHER SIDE NAMES IS A DISAGREEMENT ABOUT THE ENCODING, not a value to round
+            // off. This used to fall through to `render_clear`, i.e. an unrecognised op word
+            // overwrote the guest's whole framebuffer with a colour it never asked for and then
+            // retired the fence as a success — a wrong picture reported as a right one, which is
+            // the failure mode this decode spine refuses everywhere else (unknown render-target
+            // format, swizzle code, polygon mode, row pitch, batch segment op). Drop the submit
+            // instead, and still retire so the ring cannot wedge behind it.
+            if op != vk_op::TRIANGLE && op != vk_op::CLEAR {
+                log::warn!(
+                    "vulkan submit ctx={ctx}: unknown op {op} — dropped (the scanout is left \
+                     untouched; a host and guest that disagree about op words disagree about the \
+                     whole payload)"
+                );
+                self.ring_retired[ctx] = sc.seqno;
+                return;
+            }
             let outcome = self.ticket.as_ref().unwrap().run_timed(move || match op {
                 vk_op::TRIANGLE => gpu.render_triangle(w, h, bg),
-                _ => gpu.render_clear(w, h, bg), // vk_op::CLEAR + forward-compat default
+                _ => gpu.render_clear(w, h, bg),
             });
             let (frame, st) = match outcome {
                 Ok((Some(f), st)) => (f, st),
@@ -3374,7 +3448,7 @@ impl InfinigpuBackend {
                 if preload_us > 0 {
                     c.preloads += 1;
                 }
-                if use_zerocopy {
+                if did_zerocopy {
                     c.zerocopy += 1;
                 }
                 if seed_zc {
@@ -3383,6 +3457,7 @@ impl InfinigpuBackend {
                 if wb_zc {
                     c.wb_zerocopy += 1;
                 }
+                c.texture_bytes += inline_tex_bytes;
                 c.tex_resid_bytes += resid_bytes;
             }
             if let Some((hits, misses, _)) = self.shared_gpu.cache_stats() {
@@ -3459,12 +3534,22 @@ impl InfinigpuBackend {
         };
         // PR8: true up the broker VRAM reservation to this scanout's real footprint (once per size).
         self.account_scanout_vram(sp.width, sp.height);
-        let mut buf = vec![0u8; total];
-        if !self.dma.read(sp.scanout_addr, &mut buf) {
+        // The PERSISTENT read buffer, moved out for the duration (the `preload_buf` dance) so
+        // `&mut self` stays available below. This used to be a fresh `vec![0u8; total]` per frame —
+        // the same 8.3 MB calloc-and-free the damaged path was explicitly rewritten to remove, on
+        // the same guest-blocking thread, and inside the window whose cost gets attributed to DMA.
+        // Grown to its high-water length and read as `[..total]`, so a larger predecessor's tail is
+        // never visible. Put back on EVERY exit or the next present starts from an empty Vec.
+        let mut buf = std::mem::take(&mut self.present_read_buf);
+        if buf.len() < total {
+            buf.resize(total, 0);
+        }
+        if !self.dma.read(sp.scanout_addr, &mut buf[..total]) {
             log::error!(
                 "present: framebuffer {:#x} ({total} bytes) not mapped",
                 sp.scanout_addr
             );
+            self.present_read_buf = buf;
             return;
         }
         // A full-frame present invalidates any damage surface (this is the resize/modeset
@@ -3489,7 +3574,13 @@ impl InfinigpuBackend {
         let want_rgb = self.present_dir.is_some();
         let streaming = self.pixel.is_some();
         let mut rgb = if want_rgb { vec![0u8; w * h * 3] } else { Vec::new() };
-        let mut bgra = if streaming { vec![0u8; w * h * 4] } else { Vec::new() };
+        // Dev-only (`present_dir`), so `rgb` stays a per-call Vec — it is not on the live path.
+        // `bgra` IS, so it comes from the persistent buffer.
+        let bgra_len = if streaming { w * h * 4 } else { 0 };
+        let mut bgra = std::mem::take(&mut self.present_bgra_buf);
+        if bgra.len() < bgra_len {
+            bgra.resize(bgra_len, 0);
+        }
         let mut nonblank = 0usize;
         for y in 0..h {
             let row = &buf[y * pitch..y * pitch + w * 4];
@@ -3559,7 +3650,7 @@ impl InfinigpuBackend {
 
         // infiniPixel: encode this framebuffer on NVENC and stream it to any browsers.
         if streaming {
-            self.stream_frame(&bgra, w as u32, h as u32);
+            self.stream_frame(&bgra[..bgra_len], w as u32, h as u32);
             if self.present_count.is_multiple_of(60) {
                 if let Some(p) = &self.pixel {
                     let (sent, skipped) = p.stats();
@@ -3571,6 +3662,11 @@ impl InfinigpuBackend {
                 }
             }
         }
+
+        // Both persistent buffers go home at their high-water length, so the next present finds
+        // warm, already-faulted pages and does one memcpy into them.
+        self.present_read_buf = buf;
+        self.present_bgra_buf = bgra;
     }
 
     /// Accelerated 2D present (`DISPLAY_SCANOUT_DAMAGE`): patch only the guest-reported
@@ -3790,12 +3886,23 @@ impl InfinigpuBackend {
                 }
             };
             let t_sw = std::time::Instant::now();
-            let mut scratch = vec![0u8; if self.present_hint { w * 4 } else { 0 }];
+            // The scratch is the PERSISTENT one. `present_hint` is hoisted so the loop holds one
+            // mutable borrow of `self` (for the scratch) rather than a mutable and an immutable.
+            let hint = self.present_hint;
+            if hint && self.present_scratch_row.len() < w * 4 {
+                self.present_scratch_row.resize(w * 4, 0);
+            }
             for y in 0..h {
                 let src = &buf[y * pitch..y * pitch + w * 4];
                 let dst = &mut bgra[y * w * 4..(y * w + w) * 4];
-                if self.present_hint {
-                    swizzle_row_tracking(dst, src, bgra_is_copy, &mut scratch, &mut changed);
+                if hint {
+                    swizzle_row_tracking(
+                        dst,
+                        src,
+                        bgra_is_copy,
+                        &mut self.present_scratch_row[..w * 4],
+                        &mut changed,
+                    );
                 } else {
                     swizzle_row_to_bgra(dst, src, bgra_is_copy);
                 }
@@ -3810,21 +3917,34 @@ impl InfinigpuBackend {
             // don't retire, letting the guest re-present. (Previously the writes were interleaved
             // with the reads, so a failure left the already-processed rows applied — audit finding.)
             let t_read = std::time::Instant::now();
-            let mut rows = vec![0u8; dw * dh * 4];
+            // The damaged rows land in the PERSISTENT read buffer. On a drag or a scroll this rect
+            // is routinely several MB, and it was a fresh calloc-and-free per present inside the
+            // `t_read` window — so the cost was reported as DMA time, on the thread that has the
+            // guest vCPU parked. Moved out for the duration so `&mut self` stays available, and put
+            // back on every exit.
+            let rows_len = dw * dh * 4;
+            let mut rows = std::mem::take(&mut self.present_read_buf);
+            if rows.len() < rows_len {
+                rows.resize(rows_len, 0);
+            }
             for r in 0..dh {
                 let y = dy + r;
                 let src = sp.scanout_addr + (y as u64) * (pitch as u64) + (dx as u64) * 4;
                 if !self.dma.read(src, &mut rows[r * dw * 4..(r + 1) * dw * 4]) {
                     log::error!("present(dmg): damaged row {y} @ {src:#x} not mapped");
+                    self.present_read_buf = rows;
                     return;
                 }
             }
             read_us = t_read.elapsed().as_micros() as u64;
             let t_sw = std::time::Instant::now();
+            let hint = self.present_hint;
+            let mut scratch = std::mem::take(&mut self.present_scratch_row);
+            if hint && scratch.len() < dw * 4 {
+                scratch.resize(dw * 4, 0);
+            }
             // `unwrap` is sound — `need_full` was false, so `last_scanout` is `Some`.
             let b = self.last_scanout.as_mut().unwrap();
-            let hint = self.present_hint;
-            let mut scratch = vec![0u8; if hint { dw * 4 } else { 0 }];
             for r in 0..dh {
                 let y = dy + r;
                 let dst_row = (y * w + dx) * 4;
@@ -3837,6 +3957,8 @@ impl InfinigpuBackend {
                 }
             }
             swizzle_us = t_sw.elapsed().as_micros() as u64;
+            self.present_read_buf = rows;
+            self.present_scratch_row = scratch;
             self.bytes_read_last = dw * dh * 4;
         } else {
             // Empty damage after clamp: nothing changed — re-stream the persistent surface
@@ -4076,12 +4198,37 @@ impl InfinigpuBackend {
             log::warn!("cursor: bad shape {w}x{h} pitch {pitch} fmt {} — dropped", cu.format);
             return;
         }
-        if cu.flags & cursor_flags::SHAPE_BY_RESID != 0 {
-            // res_id shapes need PR4's ResourceTable; not resolvable yet — drop.
-            return;
-        }
+        // WHERE THE SPRITE BYTES ARE. `shape_ref` is a guest-physical address, or — with
+        // SHAPE_BY_RESID — a `ResourceTable` res_id naming the blob that holds them. The by-resid
+        // form used to be dropped on the floor ("not resolvable yet"), which meant no DEFINE and no
+        // MOVE reached the viewer, so the client-side cursor plane froze on whatever shape it last
+        // had. The table it needed is a field of this very struct, and the resolve is the one
+        // `map_resource_pixels` already performs for by-resid textures.
+        //
+        // The length check is the real one: it is what stops the de-pitch below from reading past
+        // the backing the guest attached. `cursor_shape_ok` above has already bounded the geometry
+        // to 256×256 / CURSOR_MAX_BYTES, so `pitch * h` cannot overflow here.
+        let sprite_addr = if cu.flags & cursor_flags::SHAPE_BY_RESID != 0 {
+            let res_id = cu.shape_ref as u32;
+            let need = pitch * h;
+            match self.resources.backing_range(res_id).filter(|seg| (seg.len as usize) >= need) {
+                Some(seg) => seg.addr,
+                None => {
+                    log::warn!(
+                        "cursor: sprite res {res_id} unresolvable or shorter than {need} bytes —                          dropped"
+                    );
+                    return;
+                }
+            }
+        } else {
+            cu.shape_ref
+        };
 
-        let key = (cu.shape_ref, cu.width, cu.height, cu.pitch);
+        // Keyed by the RESOLVED address, so a res_id and a raw address that happen to share a
+        // numeric value cannot be mistaken for the same sprite. Two different sprites that land on
+        // one address are the pre-existing property of the inline path (a recycled guest page), and
+        // the same rate limit and re-DEFINE handling cover both.
+        let key = (sprite_addr, cu.width, cu.height, cu.pitch);
         if self.cursor.last_shape == Some(key) {
             // Same shape re-DEFINE (a move that re-sent the shape): treat as a move — don't re-read.
             if let Some(p) = self.pixel.as_ref() {
@@ -4103,8 +4250,8 @@ impl InfinigpuBackend {
         // DMA-read the ARGB sprite and de-pitch it into a tightly-packed body. The DRM cursor
         // format ARGB8888 == our B8G8R8A8 byte order, so this strips pitch padding — no swap.
         let mut src = vec![0u8; pitch * h];
-        if !self.dma.read(cu.shape_ref, &mut src) {
-            log::warn!("cursor: sprite {:#x} ({} bytes) not mapped", cu.shape_ref, pitch * h);
+        if !self.dma.read(sprite_addr, &mut src) {
+            log::warn!("cursor: sprite {sprite_addr:#x} ({} bytes) not mapped", pitch * h);
             return;
         }
         let mut bgra = vec![0u8; w * h * 4];

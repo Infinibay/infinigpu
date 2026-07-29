@@ -31,7 +31,7 @@ code, stale docs, naming.
 independent passes that converged). They are kept separate and closed together, because each states a
 consequence the others do not.
 
-**Progress: 54/105 closed.**
+**Progress: 65/105 closed.**
 
 
 | Component | Total | Closed | Open | 🔴 open |
@@ -39,7 +39,7 @@ consequence the others do not.
 | Guest ICD (the Vulkan driver inside the VM) | 28 | 16 | 12 | 1 |
 | Guest KMD (the DRM kernel module) | 13 | 8 | 5 | 0 |
 | Wire ABI and ring | 6 | 5 | 1 | 0 |
-| Host device server (vfio-user PCI model) | 17 | 4 | 13 | 0 |
+| Host device server (vfio-user PCI model) | 17 | 15 | 2 | 0 |
 | Host replay (Vulkan execution on the real GPU) | 22 | 11 | 11 | 0 |
 | Encode and viewer | 9 | 5 | 4 | 0 |
 | Other crates | 5 | 3 | 2 | 0 |
@@ -57,6 +57,8 @@ infinigpu_CmdBeginRendering reads `pRenderingInfo->pColorAttachments[0]` and not
 **Why it is not final.** The condition is literally `if (pRenderingInfo->colorAttachmentCount >= 1)` and only index 0 is dereferenced, while the device advertises maxColorAttachments = 8 and maxFragmentOutputAttachments = 8 (infinigpu_physical_device.c:451/448). infinigpu_physical_device.c:422 concedes the mismatch in passing — "Deeper wire limits (one descriptor set, one UBO/SSBO, <=8 textures, one color target) are an M2 correctness matter". Every MRT path in GL 3.0 (glDrawBuffers with 2+ targets, deferred shading, GSK's offscreen pairs) therefore renders target 0 and leaves the rest holding whatever was there before, with the app told the write succeeded.
 
 **Final code would be.** Either forward all attachments (colour_att becomes an array, ForwardedCmdListTail grows an attachment count and the host builds an N-target render pass), or — as the interim that is still honest — refuse the pass: when colorAttachmentCount > 1, log through IGPU_REFUSE and set cmd->color_att = NULL so the segment is a no-op, and clamp maxColorAttachments/maxFragmentOutputAttachments to 1 so no app is told MRT works.
+
+**Scoped 2026-07-29, deliberately left open.** The interim in that sentence is ruled out by the owner's GL 3.1 decision, so the only close is to BUILD it, and the build is five layers deep: the ICD's `color_att` becomes an array with per-attachment load-ops and clear values (and `infinigpu_state_differs` has to compare them); the extra targets need `REGISTER_BLOB` res_ids so the DRM uAPI does not grow a per-attachment `bo_handle`; `ForwardedCmdListTail` grows an attachment array (ABI 0.32); the host decodes it; and the host replay — which is single-target from `render_forwarded_present_into` down through `build_render_pass`, `build_pipeline`'s blend-attachment array, `PipelineKey`, the scratch cache, the elision cache, the pass-residency map and the writeback — carries N. That is the largest single item in this file and it lands on the exact path that renders the live desktop, so it wants a dedicated pass with a GPU VM to validate against, not a tail-end of one. The shape that keeps it safe is written down: `colorAttachmentCount == 1` must emit byte-identical payloads to today, so every new field is marker-gated and the existing path is untouched. Until then the loss is announced once per process (`IGPU_UNIMPLEMENTED_ONCE` at infinigpu_cmd_buffer.c:250) rather than silent, which is the state the rest of this audit calls "announced, not final".
 
 ### [ ] A064 — `guest/icd/infinigpu_cmd_buffer.c:238` — 🟡 provisional · effort large
 
@@ -529,7 +531,7 @@ The trapped doorbell write runs the entire ring drain inline on the single vfio-
 
 **Final code would be.** `drain_ctx` pops the bounded batch on the callback thread (that part is cheap and already borrow-split for it) and `mailbox::Sender::post`s the owned batch to a per-VM worker thread that owns the SharedGpu handle, the VmTicket and the present; the callback returns immediately, and the worker publishes the retired seqno on the shared index page + the register mirror when the submit completes. The alternative final state is deleting mailbox.rs and withdrawing its module doc — but shipping both the rule and its violation is not a final state.
 
-### [ ] A009 — `crates/infinigpu-device/src/lib.rs:2344` — 🔵 polish · effort small
+### [x] A009 — `crates/infinigpu-device/src/lib.rs:2344` — 🔵 polish · effort small
 
 `execute_descriptor` heap-allocates and zero-fills a fresh `vec![0u8; len]` for every drained descriptor — up to the 64 MiB `MAX_PAYLOAD` cap — and the very next line overwrites all of it with `self.dma.read`.
 
@@ -537,7 +539,9 @@ The trapped doorbell write runs the entire ring drain inline on the single vfio-
 
 **Final code would be.** A persistent `desc_payload_buf: Vec<u8>` field, `std::mem::take`n for the duration of the descriptor (the same dance `preload_buf` uses to keep `&mut self` available for `execute_resource`/`dispatch_submit`), grown only past its high-water mark, sliced as `&buf[..len]` so a larger predecessor's tail is never visible, and moved back before any return.
 
-### [ ] A010 — `crates/infinigpu-device/src/lib.rs:2344` — 🔵 polish · effort small
+**Closed — the drained descriptor's payload is read into a PERSISTENT grow-only desc_payload_buf, taken out for the duration (the preload_buf dance) so &mut self stays available to dispatch_submit, and put back on every exit path. It was a fresh vec![0u8; len] per descriptor — the third and hottest instance of a pattern this file had already diagnosed and fixed twice, carrying every forwarded submit's SPIR-V, vertex/index and inline texture bytes on the parked vfio-user callback thread, with the kernel zeroing pages the very next DMA read overwrites in full. Sliced as [..len] so a larger predecessor's tail is never visible**
+
+### [x] A010 — `crates/infinigpu-device/src/lib.rs:2344` — 🔵 polish · effort small
 
 `execute_descriptor` does `let mut payload = vec![0u8; len];` for every drained descriptor — a fresh zeroed allocation (up to the 64 MiB cap, in practice hundreds of KiB to megabytes of SPIR-V + vertex + texture bytes per 3D submit) that is freed at the end of the call.
 
@@ -545,7 +549,9 @@ The trapped doorbell write runs the entire ring drain inline on the single vfio-
 
 **Final code would be.** Add a persistent `submit_payload_buf: Vec<u8>` to `InfinigpuBackend`, grow-only (`if buf.len() < len { buf.resize(len, 0) }`), DMA-read into `&mut buf[..len]`, and pass `&buf[..len]` onward — the same shape as `present_read_buf`. Take the buffer out with `std::mem::take` around the `&mut self` dispatch and put it back, exactly as `preload_buf` already does.
 
-### [ ] A011 — `crates/infinigpu-device/src/lib.rs:2434` — 🟡 provisional · effort small
+**Closed — the drained descriptor's payload is read into a PERSISTENT grow-only desc_payload_buf, taken out for the duration (the preload_buf dance) so &mut self stays available to dispatch_submit, and put back on every exit path. It was a fresh vec![0u8; len] per descriptor — the third and hottest instance of a pattern this file had already diagnosed and fixed twice, carrying every forwarded submit's SPIR-V, vertex/index and inline texture bytes on the parked vfio-user callback thread, with the kernel zeroing pages the very next DMA read overwrites in full. Sliced as [..len] so a larger predecessor's tail is never visible**
+
+### [x] A011 — `crates/infinigpu-device/src/lib.rs:2434` — 🟡 provisional · effort small
 
 `present_resource_flush` (2434) and `map_resource_pixels` (2555) each re-derive the one-contiguous-segment rule inline with a `_ =>` arm: a multi-segment resource silently skips the present, and a multi-segment texture silently degrades to a 1×1 opaque-white placeholder.
 
@@ -553,7 +559,9 @@ The trapped doorbell write runs the entire ring drain inline on the single vfio-
 
 **Final code would be.** Both sites read `let seg = self.resources.backing_range(res_id)?;` (with `map_resource_pixels` keeping its `seg.len >= len` coverage check), the local `match r.backing.as_slice()` blocks and the two 'later rung' comments are deleted, and the only place a multi-segment payload is refused — with a named error — is `attach_backing`.
 
-### [ ] A012 — `crates/infinigpu-device/src/lib.rs:2434` — 🟡 provisional · effort medium
+**Closed — the one-contiguous-segment rule is enforced ONCE, at attach_backing, with a named error (ResourceError::BackingNotContiguous) — and the two sites that used to re-derive it inline now read it through backing_range(), so a rejected resource is a refusal at the boundary instead of a dropped frame (present) or a 1x1 white placeholder (texture) with nothing logged. Closed as a GENUINE limit rather than as multi-segment support: the data plane is built on one host mapping per blob, and the guest KMD allocates blob backing with a single dma_alloc_coherent and sends num_entries = 1 at both emit sites (infinigpu.c:990, 1233), so a multi-segment payload is malformed, not unsupported. Both remaining skip paths (no scanout binding, no backing attached) log with the res_id**
+
+### [x] A012 — `crates/infinigpu-device/src/lib.rs:2434` — 🟡 provisional · effort medium
 
 `present_resource_flush` resolves the scanout blob's address with `match r.backing.as_slice() { [seg] => seg.addr, _ => { warn; return } }` — a non-single-segment blob makes the whole present return without presenting.
 
@@ -561,7 +569,9 @@ The trapped doorbell write runs the entire ring drain inline on the single vfio-
 
 **Final code would be.** The present path walks the segment list (the damage rect already restricts which segments are touched) and patches each segment's contribution into the persistent `ScanoutBuffer`; a genuinely unresolvable backing raises a device-level error rather than silently skipping a present.
 
-### [ ] A013 — `crates/infinigpu-device/src/lib.rs:2555` — 🟡 provisional · effort medium
+**Closed — the one-contiguous-segment rule is enforced ONCE, at attach_backing, with a named error (ResourceError::BackingNotContiguous) — and the two sites that used to re-derive it inline now read it through backing_range(), so a rejected resource is a refusal at the boundary instead of a dropped frame (present) or a 1x1 white placeholder (texture) with nothing logged. Closed as a GENUINE limit rather than as multi-segment support: the data plane is built on one host mapping per blob, and the guest KMD allocates blob backing with a single dma_alloc_coherent and sends num_entries = 1 at both emit sites (infinigpu.c:990, 1233), so a multi-segment payload is malformed, not unsupported. Both remaining skip paths (no scanout binding, no backing attached) log with the res_id**
+
+### [x] A013 — `crates/infinigpu-device/src/lib.rs:2555` — 🟡 provisional · effort medium
 
 `map_resource_pixels` resolves a by-res_id texture only when its guest backing is a single contiguous segment: `match r.backing.as_slice() { [seg] if seg.len >= len => seg.addr, _ => return None }`.
 
@@ -569,7 +579,9 @@ The trapped doorbell write runs the entire ring drain inline on the single vfio-
 
 **Final code would be.** Multi-segment backings resolve too: either gather-copy the segments into the staging buffer the upload path already owns, or issue one `VkBufferImageCopy` region per segment; the 1x1 placeholder is reserved for genuinely unmappable resources, and taking it logs (rate-limited) with the res_id and segment count.
 
-### [ ] A014 — `crates/infinigpu-device/src/lib.rs:3206` — 🟡 provisional · effort small
+**Closed — the one-contiguous-segment rule is enforced ONCE, at attach_backing, with a named error (ResourceError::BackingNotContiguous) — and the two sites that used to re-derive it inline now read it through backing_range(), so a rejected resource is a refusal at the boundary instead of a dropped frame (present) or a 1x1 white placeholder (texture) with nothing logged. Closed as a GENUINE limit rather than as multi-segment support: the data plane is built on one host mapping per blob, and the guest KMD allocates blob backing with a single dma_alloc_coherent and sends num_entries = 1 at both emit sites (infinigpu.c:990, 1233), so a multi-segment payload is malformed, not unsupported. Both remaining skip paths (no scanout binding, no backing attached) log with the res_id**
+
+### [x] A014 — `crates/infinigpu-device/src/lib.rs:3206` — 🟡 provisional · effort small
 
 In `submit_vulkan`'s non-cmdlist arm, the op dispatch is `match op { vk_op::TRIANGLE => render_triangle, _ => render_clear }` — every unrecognised op word silently renders a solid clear and DMA-writes it over the guest's scanout, then retires the fence as a success.
 
@@ -577,13 +589,17 @@ In `submit_vulkan`'s non-cmdlist arm, the op dispatch is `match op { vk_op::TRIA
 
 **Final code would be.** `match op { vk_op::TRIANGLE => ..., vk_op::CLEAR => ..., other => { log::warn!("vulkan submit ctx={ctx}: unknown op {other} — dropped"); self.ring_retired[ctx] = sc.seqno; return; } }` — drop the submit, retire the fence so the ring cannot wedge, and leave the guest's scanout untouched.
 
-### [ ] A015 — `crates/infinigpu-device/src/lib.rs:3250` — 🔵 polish · effort small
+**Closed — an op word neither side names is a disagreement about the encoding, so submit_vulkan drops it and says so instead of falling through to render_clear — which overwrote the guest's whole framebuffer with a colour it never asked for and then retired the fence as a success. The fence still retires, so the ring cannot wedge behind the dropped submit; the scanout is left untouched. Now matches what every other unknown value in this decode spine already did**
+
+### [x] A015 — `crates/infinigpu-device/src/lib.rs:3250` — 🔵 polish · effort small
 
 The profiler's `zerocopy` counter is bumped from the OUTER `use_zerocopy` (2785), which is only an eligibility flag: the inner shadow at 3007 (`&& fwd.geometry.is_none() && cfmt_is_rgba8`), a `None` from `host_ptr`, and a failed zero-copy render that latches the feature off (3046-3051) all leave the counter incremented for a submit that actually took the one-copy present.
 
 **Why it is not final.** The code contradicts the invariant its own comment claims at 2782-2784: 'Excluded here rather than only inside the branch so the counter at the bottom cannot over-report it.' The neighbouring `seed_zc`/`wb_zc` counters are set from the fact (`guest_pages.is_some()`, `guest_dst.is_some()`), which is the correct pattern already present in the same function.
 
 **Final code would be.** A `did_zerocopy` bool set where `zc_result = Some(..)` is assigned, and `c.zerocopy += 1` driven from it — so the counter reports what happened, like `seed_zc`/`wb_zc`, rather than what was permitted.
+
+**Closed — the zerocopy counter is driven by did_zerocopy, set where the zero-copy render actually succeeds, instead of by the outer eligibility flag — which the inner shadow narrows further (bufferless + RGBA8), a declined host_ptr import bypasses, and a failed render latches off while falling back that same frame. It now reports what happened, like seed_zerocopy/wb_zerocopy beside it, which is what the comment next to the flag already claimed**
 
 ### [x] A016 — `crates/infinigpu-device/src/lib.rs:3295` — 🔴 risk · effort small
 
@@ -595,7 +611,7 @@ The profiler's `zerocopy` counter is bumped from the OUTER `use_zerocopy` (2785)
 
 **Closed — present_scanout drops the host's claims on the address before it overwrites it — invalidate_elision() at the top, exactly what its damaged twin and every other guest-touches-a-scanout path already did; without it the elision cache still held the hash of the last RENDERED frame (so a later matching forwarded frame was elided into a frame that never appears) and the pass-residency claim survived to seed a LOAD segment from an image guest memory no longer matched**
 
-### [ ] A017 — `crates/infinigpu-device/src/lib.rs:3322` — 🔵 polish · effort small
+### [x] A017 — `crates/infinigpu-device/src/lib.rs:3322` — 🔵 polish · effort small
 
 The full-frame present allocates and zero-fills the whole framebuffer read buffer per frame (`vec![0u8; total]`, up to the 64 MiB cap) plus a `w*h*4` BGRA buffer (3352) and a `w*h*3` RGB buffer (3351), all on the guest-blocking callback thread, and then discards the BGRA at the end of the call.
 
@@ -603,7 +619,9 @@ The full-frame present allocates and zero-fills the whole framebuffer read buffe
 
 **Final code would be.** `present_scanout` reads into `self.present_read_buf` (grown to high-water, as at 3620-3624) and swizzles into the persistent `ScanoutBuffer` through the same take-and-reuse path the full-damage branch uses, keeping `last_scanout` valid for the next present instead of nulling it and re-allocating three Vecs every frame.
 
-### [ ] A018 — `crates/infinigpu-device/src/lib.rs:3665` — 🔵 polish · effort small
+**Closed — present_scanout reads into the persistent present_read_buf and swizzles into a persistent present_bgra_buf, both grown to high-water and moved out for the duration so &mut self stays available (the preload_buf dance), put back on every exit. It was three fresh Vecs per frame — an 8.3 MB calloc-and-free at 1080p plus a w*h*4 BGRA — on the vfio-user callback thread with the guest vCPU parked, which is exactly the cost the damaged path had already been rewritten to remove. The RGB buffer stays per-call and says why: it is only built under present_dir, a dev-only dump path**
+
+### [x] A018 — `crates/infinigpu-device/src/lib.rs:3665` — 🔵 polish · effort small
 
 The incremental damage branch of `present_scanout_damaged` allocates `let mut rows = vec![0u8; dw*dh*4];` per present, plus `let mut scratch = vec![0u8; dw*4]` at 3679 (and the full-rebuild branch allocates its own `scratch` at 3645).
 
@@ -611,7 +629,9 @@ The incremental damage branch of `present_scanout_damaged` allocates `let mut ro
 
 **Final code would be.** Reuse the existing `present_read_buf` (grow-only) for the damaged-rows staging instead of a fresh `rows` Vec, and hold the one-row `scratch` as a persistent grow-only field on the backend rather than allocating it per present on both branches.
 
-### [ ] A019 — `crates/infinigpu-device/src/lib.rs:3919` — 🟡 provisional · effort medium
+**Closed — the damaged present's per-frame allocations are gone from both branches: the damaged ROWS staging (dw*dh*4 — routinely several MB on a drag or scroll, and allocated inside the t_read window so its cost was reported as DMA time) now comes from the persistent present_read_buf, and the one-row tracking scratch from a new persistent present_scratch_row. The full-rebuild branch hoists present_hint into a local so the loop holds one borrow of self instead of two**
+
+### [x] A019 — `crates/infinigpu-device/src/lib.rs:3919` — 🟡 provisional · effort medium
 
 A `CURSOR_UPDATE` carrying its sprite by resource id (`cursor_flags::SHAPE_BY_RESID`) is dropped on the floor — no DEFINE and no MOVE reaches the viewer, so the client-side cursor plane freezes on whatever shape it last had.
 
@@ -619,13 +639,17 @@ A `CURSOR_UPDATE` carrying its sprite by resource id (`cursor_flags::SHAPE_BY_RE
 
 **Final code would be.** The by-resid branch resolves the sprite through the same accessor (`backing_range` + `DmaTable::host_ptr`, sized `pitch * height` and already bounded by `cursor_shape_ok`'s 256×256 / `CURSOR_MAX_BYTES` caps), de-pitches into the existing tightly-packed BGRA body and calls `send_plane` on the same DEFINE path as an inline shape; a genuinely unresolvable res_id logs and drops, exactly as the unmapped `shape_ref` case at 3947 already does.
 
-### [ ] A020 — `crates/infinigpu-device/src/profile.rs:129` — 🔵 polish · effort small
+**Closed — a CURSOR_UPDATE carrying its sprite by res_id resolves through the same accessor by-resid textures use (backing_range, length-checked against pitch*height, on top of cursor_shape_ok's 256x256 / CURSOR_MAX_BYTES bound) and takes the ordinary DEFINE path. It used to be dropped outright — no DEFINE and no MOVE reached the viewer, so the client-side cursor plane froze on its last shape — on the grounds that it needs PR4's ResourceTable, which is a field of that same struct. An unresolvable or short res_id logs and drops, exactly as the unmapped-address case beside it. The shape cache is keyed by the RESOLVED address so a res_id and a raw address sharing a numeric value cannot alias**
+
+### [x] A020 — `crates/infinigpu-device/src/profile.rs:129` — 🔵 polish · effort small
 
 `Counters::texture_bytes` is never incremented anywhere in the crate, yet `flush()` prints it as `tex={:.1}MiB` (profile.rs:383) in the same line as real measurements.
 
 **Why it is not final.** There are exactly two references to the field in the whole workspace: its declaration (129) and its format argument (383). Every report therefore carries `tex=0.0MiB`, which reads as a measured zero rather than an absent measurement — the failure mode this file elsewhere explicitly guards against ('a probe that returns a structural zero … looks like an answer', lib.rs:3477-3479).
 
 **Final code would be.** Either the counter is fed where the byte counts are already known — the inline-pixel branch of `decode_forwarded_cmdlist` and `resolve_resid_textures`, which returns its total — or the field and its column are deleted, so no line in the perf report is a permanent zero pretending to be data.
+
+**Closed — texture_bytes is fed from the inline texture pixels each segment carries (Self::inline_texture_bytes), the twin of the by-res_id bytes tex_resid already reports — so tex=...MiB is a measurement instead of a permanent structural zero sitting in a column of real ones**
 
 ### [x] A021 — `crates/infinigpu-device/src/resource.rs:158` — 🔴 risk · effort small
 
