@@ -2104,9 +2104,9 @@ infinigpu_replay_cmdlist(struct infinigpu_device *dev, struct infinigpu_cmd_buff
     * own binding, so the host binds an MVP@0 for the VS AND a colour@4 for the FS — zink's fixed-function
     * path binds >=2 and dropping any collapses gl_Position. buf->map already includes the
     * BindBufferMemory bind offset, so add ONLY the write offset (never double-count). Like the textures,
-    * the slots come from the segment's snapshot, already flattened in (set index, slot) order; the wire
-    * has no set index, so two sets that bind a uniform block at the SAME binding number still collide on
-    * the host — that needs a wire change and is out of scope here. The snapshot is capped at
+    * the slots come from the segment's snapshot, already flattened in (set index, slot) order, and each
+    * record carries that set index on the wire since ABI 0.31 — so two sets binding a uniform block at
+    * the same binding number no longer collide on the host. The snapshot is capped at
     * INFINIGPU_MAX_SET_UBOS, so an overflowing bind drops the tail exactly as before. */
    struct ForwardedUbo ubos[INFINIGPU_MAX_SET_UBOS];
    uint32_t ubo_count = 0;
@@ -2127,6 +2127,10 @@ infinigpu_replay_cmdlist(struct infinigpu_device *dev, struct infinigpu_cmd_buff
       ubos[ubo_count].data = (const uint8_t *)du->buffer->map + du->offset;
       ubos[ubo_count].len = (uint32_t)range;
       ubos[ubo_count].binding = du->binding;
+      /* ABI 0.31: forward the SET too. The comment above used to end "the wire has no set index, so
+       * two sets that bind a uniform block at the SAME binding number still collide on the host" —
+       * this is that wire change. */
+      ubos[ubo_count].set = du->set;
       /* A draw whose shader DERIVES its texture coordinates (glamor's composite computes them from
        * the vertex position and a uniform transform, so the pipeline declares a single vec2
        * attribute) lives or dies by this block: a uniform that arrives zeroed collapses every

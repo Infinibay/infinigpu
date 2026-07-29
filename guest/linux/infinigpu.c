@@ -117,7 +117,7 @@
  *
  * Raise this in lockstep with infinigpu_abi::ids::ABI_MINOR whenever the wire grows a field the ICD
  * writes unconditionally — which, until the gate exists, is every field. */
-#define IGPU_ABI_MINOR_MIN   30u   /* ForwardedCmdListTail::input_flags (ABI 0.30) */
+#define IGPU_ABI_MINOR_MIN   31u   /* the UBO record's leading `set` word (ABI 0.31) */
 #define GLOBAL_CTRL_ENABLE   0x1u
 
 /* wire enums (infinigpu-abi wire) */

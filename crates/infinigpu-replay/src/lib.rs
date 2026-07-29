@@ -379,7 +379,12 @@ pub const MAX_SSBO_BYTES: usize = 16 * 1024 * 1024;
 /// uploads into a `UNIFORM_BUFFER` for the shader's `var<uniform>` block to read (VERTEX|FRAGMENT).
 #[derive(Clone, Copy)]
 pub struct UniformBlock<'a> {
-    /// Descriptor-set-0 binding this UBO occupies (must differ from the texture's image/sampler bindings).
+    /// Descriptor SET the guest bound this UBO at (ABI 0.31). `None` ⇒ no set on the wire, and the
+    /// host falls back to routing by binding number alone — the pre-0.31 behaviour, which picks the
+    /// lowest set declaring that binding and is only right when no two sets share one. An in-process
+    /// caller that has one set means set 0 and can leave this `None`.
+    pub set: Option<u32>,
+    /// Binding this UBO occupies. Within set 0 it must differ from the texture's image/sampler bindings.
     pub binding: u32,
     /// The uniform bytes (host uploads verbatim; std140 layout is the shader author's concern).
     pub bytes: &'a [u8],
@@ -1616,7 +1621,23 @@ impl DescriptorSig {
     /// genuinely has no such binding). More than one match — the same binding declared in two sets —
     /// is ambiguous on a wire that carries no set index, so warn and take the LOWEST set, which
     /// `res`'s sort order puts first.
-    fn buffer_set(&self, ty: vk::DescriptorType, binding: u32) -> Option<u32> {
+    fn buffer_set(&self, ty: vk::DescriptorType, binding: u32, want: Option<u32>) -> Option<u32> {
+        // ROUTE BY THE GUEST'S OWN (set, binding) WHEN IT SENT ONE (ABI 0.31). This is the same
+        // correction `sampler_flags::DESC_IDENTITY` made for textures in 0.19: a binding number alone
+        // is not an address. zink binds a per-draw push set AND a material set, so "binding 0" names
+        // two different uniform blocks, and the guess below wrote the second into the first — the
+        // shader then read another draw's matrices, which is plausible geometry in the wrong place.
+        if let Some(w) = want {
+            if self.res.iter().any(|r| r.ty == ty && r.binding == binding && r.set == w) {
+                return Some(w);
+            }
+            // The shaders do not declare it where the guest bound it. Falling back to another set
+            // would be the same guess this parameter exists to remove, and writing a descriptor the
+            // layout has no slot for is invalid usage — so drop it and let the caller report.
+            return None;
+        }
+        // No set on the wire (a pre-0.31 payload, or an in-process caller with one set): the old
+        // lowest-set guess, kept so those render exactly as they did.
         let mut it = self.res.iter().filter(|r| r.ty == ty && r.binding == binding);
         let first = it.next()?;
         if it.next().is_some() {
@@ -1795,10 +1816,36 @@ fn desc_sig_of(draw: &ForwardedDraw) -> Option<DescriptorSig> {
     let mut res = spirv_reflect::reflect(draw.vertex_spirv, vk::ShaderStageFlags::VERTEX);
     for f in spirv_reflect::reflect(draw.fragment_spirv, vk::ShaderStageFlags::FRAGMENT) {
         match res.iter().position(|r| r.set == f.set && r.binding == f.binding) {
-            // A type/count disagreement at the same slot means the two stages were compiled against
-            // different layouts (malformed pair): keep the vertex stage's declaration rather than
-            // emit two conflicting bindings, which `vkCreateDescriptorSetLayout` would reject.
-            Some(i) => res[i].stages |= f.stages,
+            Some(i) => {
+                // The comment here used to CLAIM this arm resolved a type/count disagreement, while
+                // the code only OR'd the stage flags — so a fragment stage declaring a LARGER array
+                // than the vertex stage got the vertex stage's smaller count, and the descriptor set
+                // was then too small for the bindings that stage actually reads.
+                //
+                // The count is the easy half: one layout must satisfy BOTH stages, so it takes the
+                // larger. Over-declaring a descriptor array is legal and costs a few unused slots;
+                // under-declaring is an out-of-bounds descriptor read.
+                res[i].count = res[i].count.max(f.count);
+                // The TYPE is not reconcilable — one binding cannot be a uniform buffer for one stage
+                // and a sampled image for the other, and a SPIR-V pair that says so was compiled
+                // against different layouts. Keeping the vertex declaration is what this already did;
+                // what is new is saying so, because the consequence is one stage silently reading
+                // through the wrong descriptor type. Not fail-closed on purpose: the reflection is
+                // ours, and a bug in it must not be able to reject every draw in the system.
+                if res[i].ty != f.ty {
+                    static REPORTED: std::sync::atomic::AtomicBool =
+                        std::sync::atomic::AtomicBool::new(false);
+                    if !REPORTED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                        eprintln!(
+                            "[infinigpu] shader pair disagrees at (set {}, binding {}): vertex says \
+                             {:?}, fragment says {:?} — binding the vertex declaration, so the \
+                             fragment stage reads through the wrong descriptor type",
+                            f.set, f.binding, res[i].ty, f.ty
+                        );
+                    }
+                }
+                res[i].stages |= f.stages;
+            }
             None => res.push(f),
         }
     }
@@ -9530,9 +9577,10 @@ impl HostGpu {
                 let route = |sets: &[vk::DescriptorSet],
                              ty: vk::DescriptorType,
                              binding: u32,
+                             want: Option<u32>,
                              what: &str|
                  -> Option<(u32, vk::DescriptorSet)> {
-                    let Some(set_ix) = sig.buffer_set(ty, binding) else {
+                    let Some(set_ix) = sig.buffer_set(ty, binding, want) else {
                         if desc_report_due() {
                             log::error!(
                                 "[DESC] UNMATCHED {what} binding={binding}: no {ty:?} declared in any set — dropped"
@@ -9631,7 +9679,7 @@ impl HostGpu {
                     // Owned from here on, so skipping the write below can never leak the buffer.
                     // (Arena-served ranges have no owner — the arena keeps them.)
                     ubos.extend(owned);
-                    if let Some((set_ix, dst)) = route(&sets, vk::DescriptorType::UNIFORM_BUFFER, u.binding, "ubo") {
+                    if let Some((set_ix, dst)) = route(&sets, vk::DescriptorType::UNIFORM_BUFFER, u.binding, u.set, "ubo") {
                         let binfo = [vk::DescriptorBufferInfo::default()
                             .buffer(buf)
                             .offset(off)
@@ -9668,7 +9716,7 @@ impl HostGpu {
                     // the success path's `ubos` can never both free it.
                     ubos.extend(owned);
                     // Same routing as the UBO: the set the shaders declared this binding in.
-                    if let Some((set_ix, dst)) = route(&sets, vk::DescriptorType::STORAGE_BUFFER, s.binding, "ssbo") {
+                    if let Some((set_ix, dst)) = route(&sets, vk::DescriptorType::STORAGE_BUFFER, s.binding, None, "ssbo") {
                         let binfo = [vk::DescriptorBufferInfo::default()
                             .buffer(sbuf)
                             .offset(soff)
@@ -10638,6 +10686,17 @@ impl HostGpu {
     /// `[guest_ptr, guest_ptr + width*height*4)` must be valid, mapped, page-aligned guest RAM that
     /// stays mapped until [`Self::forget_all_guest_imports`] is called (the device does so on any DMA
     /// remap). One submit thread per process ⇒ no concurrent forget vs. in-flight submit.
+    ///
+    /// **The import covers a ROUNDED span, not exactly that range.**
+    /// `vkImportMemoryHostPointerInfoEXT` requires a page-multiple size, so
+    /// `import_guest_buffer_as` allocates `size.div_ceil(host_ptr_align) * host_ptr_align` — up to one
+    /// alignment unit past what this contract asks the caller to guarantee. That is safe only while
+    /// the alignment is at most one page, because guest mappings are page-granular and the rounded
+    /// span therefore cannot leave the mapping the device already validated. The check is enforced
+    /// BELOW rather than left to the caller: [`Self::supports_zerocopy_scanout`] states the same
+    /// ceiling, but a safety property that holds only when every caller remembers to ask first is not
+    /// a safety property. Exceeding it would have the GPU DMA-write unmapped host memory, which is a
+    /// device loss for every tenant sharing this `VkDevice`, not a wrong frame.
     pub unsafe fn render_forwarded_zerocopy(
         &self,
         width: u32,
@@ -10654,6 +10713,12 @@ impl HostGpu {
         // command-list draw here, so this is defense-in-depth.
         if draw.geometry.is_some() {
             return Err("render_forwarded_zerocopy: geometry draws use the copy present path".into());
+        }
+        // See the safety note: the import rounds the span UP, and only a page-sized alignment keeps it
+        // inside the mapping the device validated. Refusing costs one staged copy on the fallback
+        // path; assuming costs the device.
+        if !self.supports_zerocopy_scanout() {
+            return Err("render_forwarded_zerocopy: host-pointer import unavailable or over-aligned".into());
         }
         let size = (width as u64) * (height as u64) * 4;
         let key = (guest_ptr as usize, size);
@@ -15879,7 +15944,7 @@ fn main(@location(0) c: vec3<f32>) -> @location(0) vec4<f32> {
                     push_constants: &[],
                     textures: &[],
                     tex_binding: 0,
-                    uniforms: vec![UniformBlock { binding: 0, bytes: &ubo }],
+                    uniforms: vec![UniformBlock { set: None, binding: 0, bytes: &ubo }],
                     storage: None,
                     raster_flags: 0,
                     polygon_mode: 0,
@@ -16068,7 +16133,7 @@ fn main(@location(0) c: vec3<f32>) -> @location(0) vec4<f32> {
                     push_constants: &[],
                     textures: &[],
                     tex_binding: 0,
-                    uniforms: vec![UniformBlock { binding: 0, bytes: &ubo }],
+                    uniforms: vec![UniformBlock { set: None, binding: 0, bytes: &ubo }],
                     storage: Some(StorageBlock { binding: 1, bytes: &ssbo }),
                     raster_flags: 0,
                     polygon_mode: 0,
@@ -16187,7 +16252,7 @@ fn main(@location(0) c: vec3<f32>) -> @location(0) vec4<f32> {
                         ident: None,
                     }],
                     tex_binding: 1, // image@1, sampler@2 — composes with the UBO@0
-                    uniforms: vec![UniformBlock { binding: 0, bytes: &ubo }],
+                    uniforms: vec![UniformBlock { set: None, binding: 0, bytes: &ubo }],
                     storage: None,
                     raster_flags: 0,
                     polygon_mode: 0,
@@ -17230,7 +17295,7 @@ fn main(@location(0) c: vec3<f32>) -> @location(0) vec4<f32> {
                             push_constants: &[],
                             textures: &[],
                             tex_binding: 0,
-                            uniforms: vec![UniformBlock { binding: 0, bytes: ubo }],
+                            uniforms: vec![UniformBlock { set: None, binding: 0, bytes: ubo }],
                             storage: None,
                             raster_flags: 0,
                             polygon_mode: 0,
@@ -17410,7 +17475,7 @@ fn main(@location(0) c: vec3<f32>) -> @location(0) vec4<f32> {
                             push_constants: &[],
                             textures: tx,
                             tex_binding: 1,
-                            uniforms: vec![UniformBlock { binding: 0, bytes: ubo }],
+                            uniforms: vec![UniformBlock { set: None, binding: 0, bytes: ubo }],
                             storage: None,
                             raster_flags: 0,
                             polygon_mode: 0,
@@ -17551,7 +17616,7 @@ fn main(@location(0) c: vec3<f32>) -> @location(0) vec4<f32> {
                     push_constants: &[],
                     textures: &[],
                     tex_binding: 0,
-                    uniforms: vec![UniformBlock { binding: 0, bytes: ubo }],
+                    uniforms: vec![UniformBlock { set: None, binding: 0, bytes: ubo }],
                     storage: None,
                     raster_flags: 0,
                     polygon_mode: 0,

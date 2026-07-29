@@ -464,6 +464,7 @@ struct ForwardedUbo {
     const uint8_t *data;
     uint32_t len;
     uint32_t binding;
+    uint32_t set;      /* ABI 0.31 — the descriptor set the guest bound this block at */
 };
 
 /* Flip an already-encoded cmdlist payload to the LOAD variant — the draws land ON TOP of the render

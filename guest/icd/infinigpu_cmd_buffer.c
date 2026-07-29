@@ -366,6 +366,9 @@ infinigpu_capture_bindings(const struct infinigpu_cmd_buffer *cmd,
          u->offset = ds->ubos[i].offset + cmd->bound_dyn_ubo_off[s][i];
          u->range = ds->ubos[i].range;
          u->binding = ds->ubos[i].binding;
+         /* The set index the flatten is walking — the one piece of the identity the flattened array
+          * would otherwise destroy, and the one the host needs to route by (ABI 0.31). */
+         u->set = s;
          u->dynamic = ds->ubos[i].dynamic;
       }
    }

@@ -963,17 +963,32 @@ pub struct ForwardedCmdListTail {
     pub tex_count: u32,
     /// Total byte length of the uniform-buffer (UBO) block (ABI 0.14) — a SELF-DESCRIBING blob at the
     /// same wire position as before (after the push constants, before the SSBO block). `0` ⇒ no UBOs.
-    /// The block is `ubo_count` back-to-back records, each `[binding: u32][len: u32][len bytes]`; the
-    /// host uploads each record's bytes into a `UNIFORM_BUFFER` bound at descriptor set 0 binding
-    /// `binding` (VERTEX|FRAGMENT). This lets a draw carry SEVERAL uniform blocks at distinct bindings
-    /// (e.g. an MVP matrix at binding 0 read by the VS + a material/colour block at binding 4 read by
-    /// the FS) — zink's fixed-function path binds ≥2, and dropping any collapses `gl_Position`.
+    /// The block is `ubo_count` back-to-back records, each `[set: u32][binding: u32][len: u32]`
+    /// followed by `len` bytes; the host uploads each record's bytes into a `UNIFORM_BUFFER` bound at
+    /// that `(set, binding)` (VERTEX|FRAGMENT). This lets a draw carry SEVERAL uniform blocks at
+    /// distinct bindings (e.g. an MVP matrix at binding 0 read by the VS + a material/colour block at
+    /// binding 4 read by the FS) — zink's fixed-function path binds ≥2, and dropping any collapses
+    /// `gl_Position`.
+    ///
+    /// **`set` arrived in ABI 0.31**, and it is the same fix [`sampler_flags::DESC_IDENTITY`] made for
+    /// textures in 0.19, left undone for uniforms. Without it a record carried a BINDING NUMBER and
+    /// nothing else, so the host routed it to the lowest set declaring that binding — which is only
+    /// right when no two sets share one. zink binds a per-draw push set AND a material set, so a
+    /// uniform block at binding 0 in set 2 was written into set 0's binding 0 instead, and the shader
+    /// read another draw's matrices: plausible geometry in the wrong place, which is worse to chase
+    /// than a blank one. The guest's own comment recorded the gap ("the wire has no set index, so two
+    /// sets that bind a uniform block at the SAME binding number still collide on the host").
+    ///
+    /// The record grew 8 → 12 bytes, so this block is not parseable by a pre-0.31 host; gate on
+    /// `negotiated_minor >= 31`.
     /// (ABI ≤0.13 carried a single raw UBO here + its binding in the field now named `ubo_count`.)
     pub ubo_len: u32,
     /// Number of UBO records packed in the UBO block (ABI 0.14; the field was `ubo_binding` in ≤0.13,
     /// which carried the single UBO's binding — each record now carries its own). `0` ⇒ no UBOs. Each
-    /// record's binding must not collide with the SSBO (`ssbo_binding`) nor the texture range
-    /// `[tex_binding .. tex_binding + 2*tex_count)`.
+    /// record's `(set, binding)` must be distinct, and within SET 0 must not collide with the SSBO
+    /// (`ssbo_binding`) nor the texture range `[tex_binding .. tex_binding + 2*tex_count)` — those two
+    /// are set-0 concepts (the legacy positional layout), so a uniform in another set no longer
+    /// collides with them.
     pub ubo_count: u32,
     /// Base descriptor-set-0 binding of texture 0's sampled image (ABI 0.11); sampler at `tex_binding+1`,
     /// texture `i` at `tex_binding + 2i` / `+ 2i + 1`. `0` (the pre-0.11 default) ⇒ image@0 / sampler@1,

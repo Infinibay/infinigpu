@@ -135,11 +135,11 @@ size_t infinigpu_encode_forwarded_cmdlist(
 	const size_t draws_bytes = (size_t)draw_count * sizeof(struct DrawCmdWire);
 	const size_t texs_bytes = (size_t)tex_count * sizeof(struct TextureDescWire);
 
-	/* Self-describing UBO block (ABI 0.14): ubo_count records, each an 8-byte header (binding, len)
+	/* Self-describing UBO block (ABI 0.14): ubo_count records, each a 12-byte header (set, binding, len)
 	 * followed by `len` bytes. `ubo_bytes` is the total on-wire size (headers + data). */
 	size_t ubo_bytes = 0;
 	for (uint32_t i = 0; i < ubo_count; i++)
-		ubo_bytes += 8u + (size_t)ubos[i].len;
+		ubo_bytes += 12u + (size_t)ubos[i].len;   /* [set][binding][len] since ABI 0.31 */
 
 	/* A command list carries at least one draw. It is either a MESH (a vertex buffer: stride>0 with
 	 * vertex bytes) or a BUFFERLESS draw (gl_VertexIndex pulling from a UBO, like vkcube: stride==0 AND
@@ -278,11 +278,12 @@ size_t infinigpu_encode_forwarded_cmdlist(
 		memcpy(out + o, push_const, push_const_len);
 		o += push_const_len;
 	}
-	/* UBO block: ubo_count self-describing records — [binding u32][len u32][len bytes] each — at the
+	/* UBO block: ubo_count self-describing records — [set u32][binding u32][len u32][len bytes]
+	 * each (the leading `set` since ABI 0.31, so the host routes by identity rather than guessing) — at the
 	 * same wire position the single UBO occupied pre-0.14. Written little-endian by field so it matches
 	 * the host's zerocopy read of two u32 headers per record. */
 	for (uint32_t i = 0; i < ubo_count; i++) {
-		uint32_t hdr[2] = { ubos[i].binding, ubos[i].len };
+		uint32_t hdr[3] = { ubos[i].set, ubos[i].binding, ubos[i].len };
 		memcpy(out + o, hdr, sizeof hdr);
 		o += sizeof hdr;
 		if (ubos[i].len) {

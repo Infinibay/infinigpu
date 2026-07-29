@@ -306,7 +306,14 @@ pub const ABI_MAJOR: u16 = 0;
 /// later frame in that process blank. Not a wrong picture: no picture. `glPrimitiveRestartIndex` is
 /// core in OpenGL 3.1, the target this stack is held to, and strips with restart are how any mesh
 /// with disjoint pieces is drawn in one call.
-pub const ABI_MINOR: u16 = 30;
+/// v31 grows each UBO record in the self-describing UBO block by a leading `set` word (8 → 12 B
+/// header), so a uniform block is routed by `(set, binding)` rather than by binding alone. This is the
+/// fix `sampler_flags::DESC_IDENTITY` made for textures in 0.19, left undone for uniforms: the host
+/// had to guess, and guessed "the lowest set declaring that binding", which is only right when no two
+/// sets share one. zink binds a per-draw push set AND a material set, so a uniform at binding 0 in
+/// set 2 was written into set 0 and the shader read another draw's matrices — plausible geometry in
+/// the wrong place. The block's record layout changed, so gate on `negotiated_minor >= 31`.
+pub const ABI_MINOR: u16 = 31;
 
 /// Packed `ABI_VERSION` register value (`major << 16 | minor`).
 pub const fn abi_version() -> u32 {

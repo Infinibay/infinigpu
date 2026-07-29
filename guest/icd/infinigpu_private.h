@@ -478,6 +478,12 @@ struct infinigpu_desc_ubo {
    uint64_t offset;
    uint64_t range;
    uint32_t binding;
+   /* WHICH SET this slot was bound at. Meaningful in a snapshot (where slots from several sets are
+    * flattened into one array) and unused in a descriptor set's own table, where it is implicit.
+    * Forwarded since ABI 0.31: without it the host received a binding NUMBER and routed it to the
+    * lowest set declaring that binding, so zink's push set and material set — which both use binding
+    * 0 — collapsed onto one and a draw read another draw's matrices. */
+   uint32_t set;
    /* UNIFORM_BUFFER_DYNAMIC: `offset` is the write's base and the per-bind offset from
     * CmdBindDescriptorSets is added on top at capture time. False for the plain UNIFORM_BUFFER. */
    bool dynamic;

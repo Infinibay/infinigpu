@@ -641,8 +641,18 @@ pub struct OwnedTexture {
     pub row_pitch: u32,
 }
 
-/// Owning form of a decoded Phase-2c uniform buffer: the descriptor-set-0 binding + the raw bytes.
+/// The highest descriptor set a forwarded record may name. Matches the guest's
+/// `INFINIGPU_MAX_BOUND_SETS` (8) and the `maxBoundDescriptorSets` the ICD advertises; a record
+/// naming a set beyond it describes a layout neither side can build, so it fails the submit closed
+/// rather than being clamped into someone else's set.
+const MAX_DESC_SET: u32 = 7;
+
+/// Owning form of a decoded Phase-2c uniform buffer: its `(set, binding)` + the raw bytes.
 pub struct OwnedUniform {
+    /// Descriptor set the GUEST bound this uniform block at (ABI 0.31). Before it existed the host
+    /// routed by binding number alone and picked the lowest set declaring it — see
+    /// `infinigpu_abi::wire::ForwardedCmdListTail::ubo_len` for what that mis-bound.
+    pub set: u32,
     pub binding: u32,
     pub bytes: Vec<u8>,
 }
@@ -767,7 +777,7 @@ impl OwnedForwardedDraw {
                 uniforms: g
                     .uniforms
                     .iter()
-                    .map(|u| UniformBlock { binding: u.binding, bytes: &u.bytes })
+                    .map(|u| UniformBlock { set: Some(u.set), binding: u.binding, bytes: &u.bytes })
                     .collect(),
                 storage: g.storage.as_ref().map(|s| StorageBlock {
                     binding: s.binding,
@@ -1310,30 +1320,35 @@ pub fn decode_forwarded_cmdlist(payload: &[u8], max_bytes: usize) -> Option<Owne
         out
     };
 
-    // Phase-2c multi-UBO (ABI 0.14): `ubo_b` is `ubo_count` self-describing records, each an 8-byte
-    // header `[binding: u32][len: u32]` (native-endian, matching the guest's `memcpy` of two u32s and
-    // the SPIR-V word decode above) followed by `len` bytes. Walk it, validating each record stays
-    // inside the block and each binding is distinct + doesn't collide with the texture range or the
-    // SSBO — fail-closed on any overrun/collision so a hostile guest can't over-read or mis-bind.
+    // Phase-2c multi-UBO (ABI 0.14, `set` added in 0.31): `ubo_b` is `ubo_count` self-describing
+    // records, each a 12-byte header `[set: u32][binding: u32][len: u32]` (native-endian, matching the
+    // guest's `memcpy` of three u32s and the SPIR-V word decode above) followed by `len` bytes. Walk
+    // it, validating each record stays inside the block and each (set, binding) is distinct — and,
+    // within SET 0, does not collide with the texture range or the SSBO. Those two are set-0 concepts
+    // (the legacy positional layout), so qualifying the check is what lets a uniform live at the same
+    // binding number in another set instead of being refused. Fail-closed on any overrun or collision,
+    // so a hostile guest can neither over-read nor mis-bind.
     let mut uniforms: Vec<OwnedUniform> = Vec::with_capacity(ubo_count);
     let mut ub = ubo_b;
     for _ in 0..ubo_count {
-        let hdr = ub.get(..8)?;
-        let binding = u32::from_ne_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]);
-        let len = u32::from_ne_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]) as usize;
-        ub = &ub[8..];
-        if binding > 65535
+        let hdr = ub.get(..12)?;
+        let set = u32::from_ne_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]);
+        let binding = u32::from_ne_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]);
+        let len = u32::from_ne_bytes([hdr[8], hdr[9], hdr[10], hdr[11]]) as usize;
+        ub = &ub[12..];
+        if set > MAX_DESC_SET
+            || binding > 65535
             || len > 65536
             || len > ub.len()
-            || in_tex_range(binding)
-            || (ssbo_len > 0 && binding == ssbo_binding)
-            || uniforms.iter().any(|u| u.binding == binding)
+            || (set == 0 && in_tex_range(binding))
+            || (set == 0 && ssbo_len > 0 && binding == ssbo_binding)
+            || uniforms.iter().any(|u| u.set == set && u.binding == binding)
         {
             return None;
         }
         let (bytes, next) = ub.split_at(len);
         ub = next;
-        uniforms.push(OwnedUniform { binding, bytes: bytes.to_vec() });
+        uniforms.push(OwnedUniform { set, binding, bytes: bytes.to_vec() });
     }
 
     // Phase-2c SSBO: the read-only storage buffer, if any (`ssbo_len == 0` ⇒ none). `ssbo_b` was carved
@@ -5369,7 +5384,8 @@ mod tests {
             tex_count: texs.len() as u32,
             // ABI 0.14: the UBO block is self-describing. This test helper carries a single UBO, so the
             // block is one [binding][len][bytes] record (empty ⇒ no UBOs).
-            ubo_len: if ubo.is_empty() { 0 } else { (8 + ubo.len()) as u32 },
+            // ABI 0.31: the record header is [set][binding][len], 12 bytes.
+            ubo_len: if ubo.is_empty() { 0 } else { (12 + ubo.len()) as u32 },
             ubo_count: if ubo.is_empty() { 0 } else { 1 },
             tex_binding,
             raster_flags,
@@ -5411,6 +5427,7 @@ mod tests {
         p.extend_from_slice(fe);
         p.extend_from_slice(push_const);
         if !ubo.is_empty() {
+            p.extend_from_slice(&0u32.to_ne_bytes());   // set 0 — what this helper's payloads mean
             p.extend_from_slice(&ubo_binding.to_ne_bytes());
             p.extend_from_slice(&(ubo.len() as u32).to_ne_bytes());
             p.extend_from_slice(ubo);

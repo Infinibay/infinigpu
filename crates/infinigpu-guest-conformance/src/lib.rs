@@ -10,13 +10,15 @@
 //! guarantee the offsets stay in bounds of the backing allocation.
 
 /// Mirror of the C `struct ForwardedUbo` (guest/icd/infinigpu_forwarded.h) — one uniform buffer to
-/// forward: its bytes, length, and descriptor-set-0 binding. Passed as an array to the cmdlist encoder
-/// (ABI 0.14 multi-UBO). `#[repr(C)]` so the field layout matches the C struct byte-for-byte.
+/// forward: its bytes, length, and the `(set, binding)` the guest bound it at. Passed as an array to
+/// the cmdlist encoder (ABI 0.14 multi-UBO; `set` since 0.31). `#[repr(C)]` so the field layout
+/// matches the C struct byte-for-byte.
 #[repr(C)]
 struct ForwardedUbo {
     data: *const u8,
     len: u32,
     binding: u32,
+    set: u32,
 }
 
 unsafe extern "C" {
@@ -268,9 +270,10 @@ pub fn encode_forwarded_cmdlist(
         + instance_data.len()
         + index_data.len()
         + push_const.len()
-        // The UBO block is self-describing (ABI 0.14): one `[binding][len]` header per record. It used
-        // to fit in the slack above; the 0.17 tail growth ate that, so count it explicitly.
-        + if ubo.is_empty() { 0 } else { 8 + ubo.len() }
+        // The UBO block is self-describing (ABI 0.14): one `[set][binding][len]` header per record
+        // (12 B since 0.31, 8 before it). It used to fit in the slack above; the 0.17 tail growth ate
+        // that, so count it explicitly.
+        + if ubo.is_empty() { 0 } else { 12 + ubo.len() }
         + ssbo.len()
         + texpix.len()
         + vertex_entry.to_bytes_with_nul().len()
@@ -281,7 +284,7 @@ pub fn encode_forwarded_cmdlist(
     let ubos: Vec<ForwardedUbo> = if ubo.is_empty() {
         Vec::new()
     } else {
-        vec![ForwardedUbo { data: ubo.as_ptr(), len: ubo.len() as u32, binding: ubo_binding }]
+        vec![ForwardedUbo { data: ubo.as_ptr(), len: ubo.len() as u32, binding: ubo_binding, set: 0 }]
     };
     let n = unsafe {
         infinigpu_encode_forwarded_cmdlist(
