@@ -529,6 +529,13 @@ pub mod vk_vformat {
     pub const B8G8R8A8_UNORM: u32 = 26;
     /// The packed 10/10/10/2 normal-and-colour format (`GL_INT_2_10_10_10_REV`).
     pub const A2B10G10R10_UNORM_PACK32: u32 = 27;
+    /// Highest tag this revision defines. A decoder REFUSES anything above it rather than mapping it
+    /// to the widest float, which the doc used to call a fail-safe. It is not one: a 4-byte attribute
+    /// silently typed as RGBA32F makes the host fetch 16 bytes per vertex from a stream sized for 4,
+    /// and `robustBufferAccess` then returns zeros — a mesh that renders, collapsed onto the origin.
+    /// The 0.26 note on this module records the same lesson for a MISSING tag; this is the bound that
+    /// stops an unknown one being answered at all.
+    pub const MAX: u32 = A2B10G10R10_UNORM_PACK32;
 }
 
 /// Index-buffer element width ([`ForwardedCmdListTail::index_type`]).
@@ -785,9 +792,17 @@ pub mod blend_flags {
 
 /// Primitive topology on the wire ([`ForwardedDrawTail::topology`]) — our own small enum so the
 /// wire doesn't couple to any Vulkan header's numeric values; the host maps it to the real
-/// `VkPrimitiveTopology`. Phase 1 only needs the triangle list; unknown values map to it.
+/// `VkPrimitiveTopology`. A value above [`vk_topology::MAX`] is refused at the decode boundary, not
+/// folded onto the triangle list.
 pub mod vk_topology {
     pub const TRIANGLE_LIST: u32 = 0;
+    /// Highest tag this revision defines. A decoder REFUSES anything above it rather than folding it
+    /// onto the triangle list, which is what the doc above used to promise: mapping an unknown tag to
+    /// a real topology is not a fail-safe, it is a wrong answer that draws. That exact fold is how a
+    /// 4-vertex fan replayed as one triangle and a full-screen quad became half a screen (item-6) —
+    /// the tag was simply missing, and the fold turned "we do not know this" into "we are sure it is
+    /// a list". The bound is checked at the trust boundary, like `polygon_mode` and `input_flags`.
+    pub const MAX: u32 = LINE_STRIP;
     pub const TRIANGLE_STRIP: u32 = 1;
     /// A quad drawn as a fan — the shape Clutter/Cogl (and therefore GNOME Shell) uses for every
     /// rectangle. Missing it was NOT harmless: the guest mapped every non-STRIP topology to

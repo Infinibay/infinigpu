@@ -141,7 +141,15 @@ impl VmConfig {
     /// drives the token refill rate, the throttle-wait, *and* the vruntime yardstick,
     /// so those three never diverge (verify-scheduler finding: they must agree).
     fn effective_weight_num(&self) -> u64 {
-        self.weight as u64 * self.priority.boost_num()
+        // FLOOR AT 1. `weight` comes from department config and `boost_num` from the priority table,
+        // and this value is a DIVISOR in `GpuBroker::record` (`gpu_us * 256 / effective_weight_num`)
+        // as well as the token refill rate. A configured weight of 0 — a perfectly ordinary way to
+        // spell "do not schedule this VM" — therefore panicked the accounting path in debug and
+        // divided by zero in release, taking down the broker for every tenant rather than starving
+        // one. A weight of 0 now behaves as the minimum weight, which is what "smallest possible
+        // share" means; refusing the config outright belongs at config-validation time, not in the
+        // hot accounting path.
+        (self.weight as u64 * self.priority.boost_num()).max(1)
     }
 }
 
@@ -258,6 +266,10 @@ pub enum AdmitError {
     ExceedsVmCap { requested_mb: u64, cap_mb: u64 },
     /// This vm_id is already admitted.
     AlreadyAdmitted,
+    /// This vm_id is NOT admitted (never was, or has been reaped). `adjust_vram` used to answer this
+    /// case with `AlreadyAdmitted`, which is its exact opposite — a caller matching on the error to
+    /// decide whether to retry the admission would do the one thing guaranteed not to help.
+    NotAdmitted,
     /// All hardware-encode (NVENC) sessions are in use (`cap` concurrent). PR8: surfaced as a
     /// fail-closed denial instead of a silent black stream.
     NoEncoderSession { cap: u32 },
@@ -269,6 +281,7 @@ impl std::fmt::Display for AdmitError {
             AdmitError::AtConcurrencyCap { cap } => {
                 write!(f, "at concurrent-GPU-VM cap ({cap})")
             }
+            AdmitError::NotAdmitted => write!(f, "vm is not admitted"),
             AdmitError::InsufficientVram {
                 requested_mb,
                 available_mb,
@@ -526,7 +539,7 @@ impl GpuBroker {
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let old = match st.vms.get(vm_id) {
             Some(vm) => vm.vram_reserved_mb,
-            None => return Err(AdmitError::AlreadyAdmitted), // not admitted / already reaped
+            None => return Err(AdmitError::NotAdmitted), // never admitted, or already reaped
         };
         if new_mb > old {
             let budget = self.cfg.total_vram_mb.saturating_sub(self.cfg.vram_reserve_mb);

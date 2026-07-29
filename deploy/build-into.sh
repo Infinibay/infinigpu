@@ -30,10 +30,10 @@ if [ ! -x "${OUT}/bin/qemu-system-x86_64" ]; then
       case "${so}" in
         # glibc + the runtime loader: always resolve from the container, never bundle.
         */libc.so.*|*/libm.so.*|*/libpthread.so.*|*/libdl.so.*|*/librt.so.*|*/libresolv.so.*|*/ld-linux*) : ;;
-        *) cp -Lv "${so}" "${OUT}/lib/" || true ;;
+        *) cp -Lv "${so}" "${OUT}/lib/" ;;
       esac
     done
-  patchelf --set-rpath '$ORIGIN/../lib' "${OUT}/bin/qemu-system-x86_64" || true
+  patchelf --set-rpath '$ORIGIN/../lib' "${OUT}/bin/qemu-system-x86_64"
 else
   echo ">> vfio-user QEMU already published — skipping (device-only rebuild; a running VM keeps its binary)"
 fi
@@ -50,15 +50,27 @@ echo ">> bundling device shared-lib closure → ${OUT}/lib"
 ldd /target/release/infinigpu-device | awk '/=> \//{print $3}' | sort -u | while read -r so; do
   case "${so}" in
     */libc.so.*|*/libm.so.*|*/libpthread.so.*|*/libdl.so.*|*/librt.so.*|*/libresolv.so.*|*/ld-linux*) : ;;
-    *) [ -e "${OUT}/lib/$(basename "${so}")" ] || cp -Lv "${so}" "${OUT}/lib/" || true ;;
+    *) [ -e "${OUT}/lib/$(basename "${so}")" ] || cp -Lv "${so}" "${OUT}/lib/" ;;
   esac
 done
 install -m0755 /target/release/infinigpu-device "${OUT}/bin/.infinigpu-device.new"
-patchelf --set-rpath '$ORIGIN/../lib' "${OUT}/bin/.infinigpu-device.new" || true
+patchelf --set-rpath '$ORIGIN/../lib' "${OUT}/bin/.infinigpu-device.new"
 mv -f "${OUT}/bin/.infinigpu-device.new" "${OUT}/bin/infinigpu-device"
 
 test -x "${OUT}/bin/qemu-system-x86_64" || { echo "!! QEMU missing in output"; exit 1; }
 test -x "${OUT}/bin/infinigpu-device"   || { echo "!! device binary missing in output"; exit 1; }
+# EXISTENCE IS NOT ENOUGH. Both binaries above were published even when their dependency copy or
+# their rpath patch had failed (every one of those steps ended in `|| true`), so a build that could
+# not resolve its own libraries still "succeeded" — and the failure surfaced later as a device server
+# that would not start, with the build log claiming it was fine. `ldd` names an unresolved dependency
+# now, where the fix is one line up rather than an hour away.
+for b in "${OUT}/bin/qemu-system-x86_64" "${OUT}/bin/infinigpu-device"; do
+  if ldd "${b}" 2>/dev/null | grep -q 'not found'; then
+    echo "!! ${b} has unresolved shared libraries:"
+    ldd "${b}" | grep 'not found'
+    exit 1
+  fi
+done
 echo ">> done: $("${OUT}/bin/qemu-system-x86_64" --version | head -1)"
 echo ">> device binary published → ${OUT}/bin/infinigpu-device"
 

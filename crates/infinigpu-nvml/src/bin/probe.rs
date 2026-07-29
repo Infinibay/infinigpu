@@ -26,11 +26,16 @@ fn main() {
             .encoder_sessions
             .map(|n| n.to_string())
             .unwrap_or_else(|| "n/a".into());
+        // "n/a" for a query this driver/GPU does not support — printing 0 would claim the GPU is idle.
+        let procs = s
+            .graphics_processes
+            .map(|n| n.to_string())
+            .unwrap_or_else(|| "n/a".into());
         println!(
             "  GPU{} {:<22} VRAM {:>6}/{:>6} MB free ({} used) | util gpu {}% mem {}% | \
              enc-sessions {} | gfx-procs {}",
             s.index, s.name, s.free_mb, s.total_mb, s.used_mb, s.gpu_util_pct, s.mem_util_pct,
-            sessions, s.graphics_processes,
+            sessions, procs,
         );
         println!(
             "       broker-usable VRAM (free − 1024 MB reserve): {} MB",

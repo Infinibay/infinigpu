@@ -671,8 +671,9 @@ fn clear_color_value(format: vk::Format, bg: [f32; 4]) -> vk::ClearColorValue {
     }
 }
 
-/// Wire `vk_topology` u32 → `VkPrimitiveTopology`. Unknown values fall back to a triangle list
-/// (fail-safe: an unrecognized topology still draws something rather than erroring).
+/// Wire `vk_topology` u32 → `VkPrimitiveTopology`. The tag is bounded by
+/// [`infinigpu_abi::wire::vk_topology::MAX`] at the decode boundary, so the catch-all arm is
+/// unreachable from the wire — it stands for an in-process caller.
 fn map_topology(t: u32) -> vk::PrimitiveTopology {
     // Keep in sync with `infinigpu_abi::wire::vk_topology`. TRIANGLE_FAN matters in particular:
     // Clutter/Cogl draws every GNOME Shell rectangle as a 4-vertex fan, and replaying that as a
@@ -688,9 +689,10 @@ fn map_topology(t: u32) -> vk::PrimitiveTopology {
     }
 }
 
-/// Wire `vk_vformat` u32 → `VkFormat` for a vertex attribute. Unknown values fall back to the widest
-/// float (RGBA32F): a fail-safe, since the driver reads at most the declared vertex stride and never
-/// past the bound buffer, so a bogus format can't induce an out-of-bounds fetch.
+/// Wire `vk_vformat` u32 → `VkFormat` for a vertex attribute. The tag is bounded by
+/// [`infinigpu_abi::wire::vk_vformat::MAX`] at the decode boundary, so the catch-all arm below is
+/// unreachable from the wire — it stands for an in-process caller and picks the widest float rather
+/// than panicking.
 fn map_vformat(f: u32) -> vk::Format {
     use infinigpu_abi::wire::vk_vformat as V;
     match f {

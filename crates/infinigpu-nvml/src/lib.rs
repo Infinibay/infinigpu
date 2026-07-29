@@ -32,7 +32,10 @@ pub struct GpuSnapshot {
     /// Memory-controller utilization, percent.
     pub mem_util_pct: u32,
     /// Processes with a graphics context on this GPU.
-    pub graphics_processes: usize,
+    /// Graphics processes NVML reported on this GPU, or `None` when the query is unsupported for
+    /// this driver/GPU combination — a different fact from "zero processes running", and one a
+    /// consumer deciding whether the GPU is idle needs to be able to tell apart.
+    pub graphics_processes: Option<usize>,
     /// Active NVENC encode sessions (the scarce ADR-0007 admission resource on GA102),
     /// or `None` if the driver doesn't report it.
     pub encoder_sessions: Option<u32>,
@@ -71,12 +74,22 @@ impl NvmlProbe {
     }
 
     /// A capacity/utilization snapshot for GPU `index`.
+    ///
+    /// **Only the two queries this snapshot cannot exist without are fatal**: the device handle and
+    /// its memory info. Everything else degrades to a default, because these fields have wildly
+    /// different support across driver and virtualization combinations and they used to be joined by
+    /// `?` — so one unsupported telemetry query threw away the capacity numbers that had already been
+    /// read successfully on the line above. The caller's question is almost always "how much VRAM is
+    /// free", and answering "NVML error" to that because the utilization counters are unavailable is
+    /// losing the answer we had. A missing value reads as a default rather than as a lie: utilization
+    /// 0, no name, no process count.
     pub fn snapshot(&self, index: u32) -> R<GpuSnapshot> {
         let dev = self.nvml.device_by_index(index)?;
         let mem = dev.memory_info()?;
-        let util = dev.utilization_rates()?;
-        let name = dev.name()?;
-        let graphics_processes = dev.running_graphics_processes()?.len();
+        let util = dev.utilization_rates().ok();
+        let name = dev.name().unwrap_or_default();
+        // `None` ⇒ unsupported here, which is a different fact from "zero processes running".
+        let graphics_processes = dev.running_graphics_processes().ok().map(|p| p.len());
         // encoder_sessions may be unsupported on some driver/GPU combos — treat as optional.
         let encoder_sessions = dev.encoder_sessions().ok().map(|s| s.len() as u32);
         Ok(GpuSnapshot {
@@ -85,17 +98,21 @@ impl NvmlProbe {
             total_mb: mem.total / MB,
             used_mb: mem.used / MB,
             free_mb: mem.free / MB,
-            gpu_util_pct: util.gpu,
-            mem_util_pct: util.memory,
+            gpu_util_pct: util.as_ref().map_or(0, |u| u.gpu),
+            mem_util_pct: util.as_ref().map_or(0, |u| u.memory),
             graphics_processes,
             encoder_sessions,
         })
     }
 
     /// Snapshots for every visible GPU.
+    ///
+    /// One unreadable device no longer discards the rest: `collect()` into a `Result` stopped at the
+    /// first error and returned nothing, so a single GPU in a bad state made a whole multi-GPU host
+    /// look unobservable.
     pub fn snapshot_all(&self) -> R<Vec<GpuSnapshot>> {
         let n = self.device_count()?;
-        (0..n).map(|i| self.snapshot(i)).collect()
+        Ok((0..n).filter_map(|i| self.snapshot(i).ok()).collect())
     }
 
     /// Per-process VRAM attribution on GPU `index` — the ADR-0003 mechanism: each jailed

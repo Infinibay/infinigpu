@@ -31,20 +31,20 @@ code, stale docs, naming.
 independent passes that converged). They are kept separate and closed together, because each states a
 consequence the others do not.
 
-**Progress: 44/104 closed.**
+**Progress: 49/104 closed.**
 
 
 | Component | Total | Closed | Open | 🔴 open |
 |---|---:|---:|---:|---:|
 | Guest ICD (the Vulkan driver inside the VM) | 28 | 16 | 12 | 1 |
 | Guest KMD (the DRM kernel module) | 13 | 8 | 5 | 0 |
-| Wire ABI and ring | 6 | 2 | 4 | 3 |
+| Wire ABI and ring | 6 | 3 | 3 | 2 |
 | Host device server (vfio-user PCI model) | 17 | 2 | 15 | 2 |
 | Host replay (Vulkan execution on the real GPU) | 22 | 11 | 11 | 0 |
 | Encode and viewer | 9 | 5 | 4 | 0 |
-| Other crates | 5 | 0 | 5 | 3 |
+| Other crates | 5 | 3 | 2 | 0 |
 | Guest Windows IDD | 1 | 0 | 1 | 0 |
-| Deploy and packaging | 3 | 0 | 3 | 1 |
+| Deploy and packaging | 3 | 1 | 2 | 0 |
 
 
 ## Guest ICD (the Vulkan driver inside the VM)
@@ -447,13 +447,15 @@ The shipping PCI identity is `1B36:0110` — Red Hat/QEMU's vendor ID with an un
 
 **Final code would be.** `ids.rs` gains `pub const ABI_MIN_COMPAT_MINOR: u16` plus `pub const fn is_compatible(peer_version: u32) -> bool`, and both ends enforce it: the guest `igpu_probe` refuses to bind (`-ENODEV` with a log naming both versions) when `ioread32(REG_ABI_VERSION)` falls outside the window, and the device rejects SUBMIT_CMD on a ring whose negotiated version was never programmed. Either implement the `NEGOTIATE`/`CMD_RING_CAPSET` path the ABI already declares, or delete `Negotiate`/`capset`/`GET_CAPSETS` and make the register comparison the single documented mechanism — the current state advertises a negotiation that does not exist.
 
-### [ ] A003 — `crates/infinigpu-abi/src/wire.rs:788` — 🔴 risk · effort medium
+### [x] A003 — `crates/infinigpu-abi/src/wire.rs:788` — 🔴 risk · effort medium
 
 `vk_topology` documents "Phase 1 only needs the triangle list; unknown values map to it", and `vk_vformat` (line 476) documents "Unknown values map host-side to the widest float" — both fail OPEN, and the host honours it verbatim (`_ => TRIANGLE_LIST` at infinigpu-replay/src/lib.rs:646, `_ => R32G32B32A32_SFLOAT` at :689, `_ => LESS_OR_EQUAL` for `depth_compare` at :699).
 
 **Why it is not final.** Every field added since ABI 0.16 fails CLOSED and the ABI says so explicitly: `polygon_mode::MAX` (wire.rs:1151) — "A host MUST reject anything above this rather than clamp: … rasterizing filled 'just in case' is the silent-wrongness outcome the field exists to prevent"; `tex_swizzle::is_valid`; `tex_format::bytes_per_pixel` returning 0. These two survivors contradict that rule, and this exact fallback has already shipped two real bugs that the file itself records: wire.rs:794 ("a 4-vertex fan replayed as a single triangle and a full-screen background quad rendered as exactly HALF the screen") and wire.rs:494-499 (the widest-float fallback "does not degrade gracefully … a 4-byte attribute described as 16 bytes makes a bound buffer look a whole element short, which the guest's fail-closed stream check then refuses — losing the device and blanking the process"), which directly refutes the "(fail-safe: …)" claim still standing at line 476. A newer guest sending a topology or attribute format this host has not learned gets silently wrong pixels instead of a rejected submit.
 
 **Final code would be.** `vk_topology` and `vk_vformat` each gain a `MAX` constant and a `pub const fn is_valid(tag: u32) -> bool`, mirroring `polygon_mode::MAX` / `tex_swizzle::is_valid`; the doc comments are rewritten to say a host MUST reject an unknown tag; the host's `map_topology`/`map_vformat`/`map_compare` return `Option<vk::…>` and the decode fails the submit closed (fence still retired) rather than substituting a default. Same treatment for `depth_compare`, `index_type` and `cull_mode`.
+
+**Closed — the topology and every vertex-attribute format are bounded at the DECODE boundary (vk_topology::MAX / vk_vformat::MAX) instead of failing open deeper in. Neither fold was a fail-safe: an unknown topology mapped to TRIANGLE_LIST turns 'we do not know this' into 'we are sure it is a list' AND DRAWS — the item-6 fan-as-one-triangle bug is exactly that fold — and an unknown vertex format mapped to RGBA32F makes the host fetch 16 bytes per vertex from a stream sized for 4, which robustBufferAccess answers with zeros: a mesh that renders, collapsed onto the origin**
 
 ### [x] A004 — `crates/infinigpu-abi/src/wire.rs:1462` — 🔴 risk · effort small
 
@@ -923,13 +925,15 @@ Every decoded frame allocates a fresh `vec![0u8; w*h*4]` for the RGBA output, wh
 
 **Final code would be.** Either the operations the stack actually calls move onto the traits (replay a forwarded submit, encode a frame, export a dma-buf) and the device holds a `Box<dyn GpuBackend>` / `Box<dyn MediaEncoder>` chosen at open time — which is what makes a second vendor a backend — or the traits are deleted and the crate keeps only the capability *types* it really provides, with the doc rewritten to say so. Alongside that, `HostGpu::caps` reports `timestamp_queries`/`external_memory` from the real device query (`limits.timestampComputeAndGraphics` / the `VK_EXT_external_memory_host` probe it already performs at replay:3395) instead of literals.
 
-### [ ] A023 — `crates/infinigpu-nvml/src/lib.rs:74` — 🔴 risk · effort small
+### [x] A023 — `crates/infinigpu-nvml/src/lib.rs:74` — 🔴 risk · effort small
 
 `snapshot` propagates `utilization_rates()`, `name()` and `running_graphics_processes()` failures with `?`, so an unsupported telemetry query discards the capacity fields (`total_mb`/`free_mb`) that were read successfully one line earlier; `snapshot_all` (line 96) collects into a `Result`, so one bad GPU makes the call fail for every GPU.
 
 **Why it is not final.** The crate header states the contract this violates: "on a host without NVIDIA/NVML, `NvmlProbe::open` returns an error and the caller falls back to configured policy (fail-open for *capacity discovery*, never for admission)". Only `encoder_sessions` is treated as optional (line 81, with the comment "may be unsupported on some driver/GPU combos"); the same reasoning applies to utilization, which is pure telemetry. The consumer at infinigpu-device/src/lib.rs:1737 takes any `Err` as "NVML unavailable" and silently reverts the admission ledger to a hardcoded `total_vram_mb` — a fallback that hides a partial failure as a total one, on a host where the real number was available.
 
 **Final code would be.** The capacity fields are read and returned unconditionally; every non-capacity field is `Option` (`gpu_util_pct`/`mem_util_pct` become `Option<u32>` obtained via `.ok()`, as `encoder_sessions` already is), and `snapshot_all` returns per-GPU results so one unsupported device does not blank the rest — capacity discovery degrades exactly as the crate doc promises.
+
+**Closed — only the device handle and its memory info are fatal; utilization, name and the process count degrade to defaults instead of discarding the capacity numbers that were already read successfully. graphics_processes is Option so 'unsupported here' stays distinguishable from 'zero processes running'. snapshot_all no longer drops every GPU because one is unreadable**
 
 ### [ ] A054 — `crates/infinigpu-sched/src/lib.rs:109` — 🟡 provisional · effort small
 
@@ -939,7 +943,7 @@ Every decoded frame allocates a fresh `vec![0u8; w*h*4]` for the RGBA output, wh
 
 **Final code would be.** `PriorityTier::Batch => 128` (0.5×, the symmetric counterpart of Interactive's 1.5×) so a batch tenant genuinely refills slower and loses the run-lock race against interactive desktops — with the ratio asserted by a fair-share test alongside the existing weight-3-vs-weight-1 one. If a de-prioritised tier is genuinely not wanted, the variant should be removed rather than left as a no-op.
 
-### [ ] A055 — `crates/infinigpu-sched/src/lib.rs:143` — 🔴 risk · effort small
+### [x] A055 — `crates/infinigpu-sched/src/lib.rs:143` — 🔴 risk · effort small
 
 `VmConfig::effective_weight_num()` computes `self.weight as u64 * boost` with no floor, and `GpuBroker::record` (line 584) divides by it: `gpu_us as u128 * 256 / vm.cfg.effective_weight_num() as u128`.
 
@@ -947,7 +951,9 @@ Every decoded frame allocates a fresh `vec![0u8; w*h*4]` for the RGBA output, wh
 
 **Final code would be.** `fn effective_weight_num(&self) -> u64 { self.weight.max(1) as u64 * self.priority.boost_num() }` — the clamp lives in the one function whose result is used as a divisor, so no construction path can produce a zero yardstick, and `VmConfig::new`'s clamp becomes belt-and-braces rather than the sole guard.
 
-### [ ] A056 — `crates/infinigpu-sched/src/lib.rs:529` — 🔴 risk · effort small
+**Closed — effective_weight_num floors at 1. It is a DIVISOR in GpuBroker::record and the token refill rate, and a configured weight of 0 — an ordinary way to spell 'do not schedule this VM' — panicked the accounting path in debug and divided by zero in release, taking the broker down for every tenant rather than starving one**
+
+### [x] A056 — `crates/infinigpu-sched/src/lib.rs:529` — 🔴 risk · effort small
 
 `GpuBroker::adjust_vram` returns `Err(AdmitError::AlreadyAdmitted)` when the VM is *not* in `st.vms`.
 
@@ -957,6 +963,8 @@ Every decoded frame allocates a fresh `vec![0u8; w*h*4]` for the RGBA output, wh
 
 
 ## Guest Windows IDD
+
+**Closed — adjust_vram answers a VM that is not admitted with AdmitError::NotAdmitted instead of AlreadyAdmitted — its exact opposite, which would send a caller matching on the error to do the one thing guaranteed not to help**
 
 ### [ ] A104 — `guest/windows/infinigpu-idd/Driver.cpp:117` — 🟡 provisional · effort small
 
@@ -977,13 +985,15 @@ QEMU + its shared-library closure are republished only when `${OUT}/bin/qemu-sys
 
 **Final code would be.** Write `${QEMU_VER}` into `${OUT}/bin/.qemu-version` at publish time and re-publish whenever it differs from the image's `${QEMU_VER}` (or the stamp is absent), using the same `install` to a dotted temp name + `patchelf` + `mv -f` atomic-rename the device binary uses, so a running VM keeps its old inode while the next spawn gets the new one. No manual delete step.
 
-### [ ] A061 — `deploy/build-into.sh:36` — 🔴 risk · effort small
+### [x] A061 — `deploy/build-into.sh:36` — 🔴 risk · effort small
 
 Both `patchelf --set-rpath '$ORIGIN/../lib'` calls (lines 36 and 57) and both shared-library copies (lines 33 and 53) end in `|| true`, and the only post-conditions are `test -x` existence checks (lines 60-61) plus a version echo that cannot fail.
 
 **Why it is not final.** A failed rpath patch publishes a QEMU or device binary that cannot resolve its bundled libs inside the backend container — the exact failure the bundling exists to prevent — and the script reports success. The one apparent smoke test, `echo ">> done: $("${OUT}/bin/qemu-system-x86_64" --version | head -1)"` (line 62), is a command substitution inside `echo`'s argument, so under `set -euo pipefail` the failing binary is swallowed and `echo` returns 0: a broken QEMU prints `>> done: ` and the build passes. The device binary is never executed at all.
 
 **Final code would be.** Drop `|| true` from both `patchelf` invocations and from the closure `cp`s (a lib that cannot be copied is a fatal packaging error, not a note), and verify by running each published binary as its own statement under `set -e` — `"${OUT}/bin/qemu-system-x86_64" --version >/dev/null` and an equivalent for `infinigpu-device` — plus `ldd -r` to catch unresolved symbols, so a mis-rpath'd artifact fails the build where it was produced.
+
+**Closed — the dependency copies and rpath patches no longer end in '|| true', and both published binaries are checked with ldd for unresolved libraries — a build that could not resolve its own dependencies used to 'succeed' and surface an hour later as a device server that would not start**
 
 ### [ ] A062 — `deploy/build-into.sh:85` — 🟡 provisional · effort medium
 

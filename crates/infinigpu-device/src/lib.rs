@@ -1373,6 +1373,20 @@ pub fn decode_forwarded_cmdlist(payload: &[u8], max_bytes: usize) -> Option<Owne
     if tail.input_flags & !infinigpu_abi::wire::input_flags::KNOWN != 0 {
         return None;
     }
+    // A003: the topology and every attribute format are bounded HERE, at the trust boundary, rather
+    // than folded onto a default deeper in. Both used to fail OPEN and both were documented as
+    // fail-safe, which neither is: an unknown topology mapped to TRIANGLE_LIST turns "we do not know
+    // this" into "we are sure it is a list" and draws (the item-6 fan-as-one-triangle bug is exactly
+    // that fold), and an unknown vertex format mapped to the widest float makes the host fetch 16
+    // bytes per vertex from a stream sized for 4 — robustBufferAccess then returns zeros and the mesh
+    // renders collapsed onto the origin. A tag neither side names is a disagreement about the
+    // encoding; refuse the submit, the same rule polygon_mode and the swizzle already follow.
+    if tail.topology > infinigpu_abi::wire::vk_topology::MAX {
+        return None;
+    }
+    if attrs.iter().any(|a| a.format > infinigpu_abi::wire::vk_vformat::MAX) {
+        return None;
+    }
     Some(OwnedForwardedDraw {
         vertex_spirv,
         fragment_spirv,
