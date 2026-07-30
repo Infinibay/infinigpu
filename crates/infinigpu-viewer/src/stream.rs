@@ -1,5 +1,5 @@
 //! infiniPixel network + decode: connect to the server's WebSocket, parse the owned
-//! [`FrameHeader`] contract, and decode each H.264 access unit to RGBA with openh264.
+//! [`FrameHeader`] contract, and decode each H.264 access unit to BGRA with openh264.
 //!
 //! One WebSocket **binary message = one full frame** (header + one Annex-B access unit),
 //! exactly as the server sends it (`FrameHeader::message`) — so there is no reassembly:
@@ -16,14 +16,51 @@ use std::time::Duration;
 use tungstenite::stream::MaybeTlsStream;
 use tungstenite::Message;
 
-/// A decoded frame ready to upload to the GPU. `rgba` is tightly packed `width*height*4`
-/// in R8G8B8A8 order (openh264's output order).
+/// A decoded frame ready to upload to the GPU. `bgra` is tightly packed `width*height*4` in
+/// B8G8R8A8 order — **the swapchain's order**, not openh264's.
+///
+/// It used to be RGBA, openh264's `write_rgba8` output, and the renderer then walked the whole
+/// surface a second time swapping R and B. Both passes read and write every pixel of an 8 MiB
+/// buffer at up to 60 Hz, and the second one existed only to undo a channel order chosen one
+/// function earlier. [`write_bgra8`] does the same colour conversion and stores the channels in the
+/// order the GPU wants, so the swizzle costs nothing and the pass is gone.
 pub struct DecodedFrame {
-    pub rgba: Vec<u8>,
+    pub bgra: Vec<u8>,
     pub width: u32,
     pub height: u32,
     pub seq: u32,
     pub keyframe: bool,
+}
+
+/// YUV (I420) → **BGRA**, tightly packed, alpha forced opaque.
+///
+/// This is openh264's own `DecodedYUV::write_rgba8` with the store order changed, deliberately kept
+/// arithmetically identical — the same BT.601 coefficients, the same `mul_add`, the same truncating
+/// `as u8` — so switching to it cannot shift a single pixel value. Only which byte each component
+/// lands in differs. It lives here rather than being asked of the upstream crate because upstream
+/// offers RGB8 and RGBA8 and nothing else, and the alternative was to keep paying a full-frame pass
+/// per frame for the reorder.
+///
+/// The alpha channel is written as 255 rather than carried: H.264 has no alpha, and the swapchain
+/// image is opaque.
+fn write_bgra8(yuv: &openh264::decoder::DecodedYUV<'_>, target: &mut [u8]) {
+    let (w, h) = yuv.dimensions();
+    let (sy, su, sv) = yuv.strides();
+    let (py, pu, pv) = (yuv.y(), yuv.u(), yuv.v());
+    debug_assert_eq!(target.len(), w * h * 4, "BGRA target must be exactly w*h*4");
+    for row in 0..h {
+        for col in 0..w {
+            let t = (row * w + col) * 4;
+            let y: f32 = py[row * sy + col].into();
+            let u: f32 = pu[(row / 2) * su + (col / 2)].into();
+            let v: f32 = pv[(row / 2) * sv + (col / 2)].into();
+            let px = &mut target[t..t + 4];
+            px[0] = 1.772f32.mul_add(u - 128.0, y) as u8; // B
+            px[1] = 0.714f32.mul_add(-(v - 128.0), 0.344f32.mul_add(-(u - 128.0), y)) as u8; // G
+            px[2] = 1.402f32.mul_add(v - 128.0, y) as u8; // R
+            px[3] = 255;
+        }
+    }
 }
 
 /// How many spare frame buffers the slot keeps. Two covers the steady state — one in flight to the
@@ -38,7 +75,7 @@ const MAX_FREE_FRAMES: usize = 3;
 #[derive(Default)]
 pub struct FrameSlot {
     inner: Mutex<Option<DecodedFrame>>,
-    /// Spare RGBA allocations, handed back to the decode thread instead of freed.
+    /// Spare frame allocations, handed back to the decode thread instead of freed.
     ///
     /// A 1080p frame is 8 MiB, and allocating one per decode means an 8 MiB map/fault/free cycle at up
     /// to 60 Hz. The SERVER side of this repo already went to lengths to eliminate exactly that
@@ -59,7 +96,7 @@ impl FrameSlot {
     pub fn put(&self, f: DecodedFrame) {
         let displaced = self.inner.lock().unwrap_or_else(|e| e.into_inner()).replace(f);
         if let Some(old) = displaced {
-            self.recycle(old.rgba);
+            self.recycle(old.bgra);
         }
     }
     /// Take the latest frame if one arrived since the last call.
@@ -314,13 +351,13 @@ pub fn run_stream(
                 synced = true;
                 let (w, h) = yuv.dimensions();
                 log::debug!("decoded frame seq={} {w}x{h} key={}", hdr.frame_seq, hdr.is_keyframe());
-                let mut rgba = match &pool {
+                let mut bgra = match &pool {
                     Some(p) => p.take_buf(w * h * 4),
                     None => vec![0u8; w * h * 4],
                 };
-                yuv.write_rgba8(&mut rgba);
+                write_bgra8(&yuv, &mut bgra);
                 let frame = DecodedFrame {
-                    rgba,
+                    bgra,
                     width: w as u32,
                     height: h as u32,
                     seq: hdr.frame_seq,
@@ -344,4 +381,58 @@ pub fn run_stream(
     }
     log::info!("infiniPixel: stream ended");
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// [`write_bgra8`] must be openh264's own `write_rgba8` with the channels reordered and NOTHING
+    /// else — same coefficients, same rounding, same alpha.
+    ///
+    /// This is the whole safety of folding the swizzle into the conversion. The old code produced
+    /// RGBA and then walked the surface again swapping R and B; the new code stores B, G, R directly.
+    /// If the arithmetic drifted, every frame would be subtly off-colour and nothing would fail —
+    /// video that is "a bit wrong" is exactly the kind of defect nobody traces back to a converter.
+    /// So the reference is upstream's own output, on a REAL decoded picture (encoded here, then run
+    /// through the same decoder the viewer uses) rather than on a synthetic YUV plane, because the
+    /// strides of a decoder's output are padded and reading them wrongly is the likeliest mistake.
+    #[test]
+    fn bgra_conversion_matches_openh264_rgba_with_the_channels_swapped() {
+        const W: usize = 64;
+        const H: usize = 48;
+
+        // A picture with real chroma in it: flat grey would pass even with the U/V terms deleted.
+        let mut rgb = vec![0u8; W * H * 3];
+        for y in 0..H {
+            for x in 0..W {
+                let p = (y * W + x) * 3;
+                rgb[p] = (x * 4) as u8;
+                rgb[p + 1] = (y * 5) as u8;
+                rgb[p + 2] = ((x + y) * 2) as u8;
+            }
+        }
+        let yuv_in = openh264::formats::YUVBuffer::from_rgb8_source(
+            openh264::formats::RgbSliceU8::new(&rgb, (W, H)),
+        );
+
+        let mut enc = openh264::encoder::Encoder::new().expect("openh264 encoder");
+        let bitstream = enc.encode(&yuv_in).expect("encode").to_vec();
+        let mut dec = openh264::decoder::Decoder::new().expect("openh264 decoder");
+        let decoded = dec.decode(&bitstream).expect("decode").expect("a picture");
+
+        let (w, h) = decoded.dimensions();
+        let mut reference = vec![0u8; w * h * 4];
+        decoded.write_rgba8(&mut reference);
+        let mut ours = vec![0u8; w * h * 4];
+        write_bgra8(&decoded, &mut ours);
+
+        for (i, (r, b)) in reference.chunks_exact(4).zip(ours.chunks_exact(4)).enumerate() {
+            assert_eq!(
+                [b[0], b[1], b[2], b[3]],
+                [r[2], r[1], r[0], 255],
+                "pixel {i}: BGRA {b:?} is not RGBA {r:?} with R and B swapped"
+            );
+        }
+    }
 }

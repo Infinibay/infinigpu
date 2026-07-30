@@ -31,7 +31,7 @@ code, stale docs, naming.
 independent passes that converged). They are kept separate and closed together, because each states a
 consequence the others do not.
 
-**Progress: 104/116 closed. ONE 🔴 is open: A112** — a guest client that shares its window buffer as a dma-buf on our render node renders invisible (reproduced and isolated on Firefox; `MOZ_DISABLE_DMABUF=1` makes it render correctly). Ten findings (A106–A115) were added on 2026-07-30 from a live GNOME session on the A5000 rather than from reading; A106 and A114 (each crashed the whole desktop), A110 (corrupted the picture) and A115 (silently dropped draw segments) are closed. A114 was found by backtrace, not by reading: apport keeps the raw core in /var/lib/apport/coredump/ even when the .crash is gone.
+**Progress: 105/116 closed. ONE 🔴 is open: A112** — Firefox's window renders invisible while every other client on the same stack is perfect. Its EGL half is fixed and validated (it now runs hardware WebRender on the A5000 where it used to get no GL context at all); what remains is that the compositor consumes its buffers and composites nothing. `LIBGL_ALWAYS_SOFTWARE=1` makes it render correctly, which is what proves the failure is ours — `MOZ_DISABLE_DMABUF=1` no longer changes anything and that earlier claim is withdrawn. Ten findings (A106–A115) were added on 2026-07-30 from a live GNOME session on the A5000 rather than from reading; A106 and A114 (each crashed the whole desktop), A110 (corrupted the picture) and A115 (silently dropped draw segments) are closed. A114 was found by backtrace, not by reading: apport keeps the raw core in /var/lib/apport/coredump/ even when the .crash is gone.
 
 
 | Component | Total | Closed | Open | 🔴 open |
@@ -41,7 +41,7 @@ consequence the others do not.
 | Wire ABI and ring | 6 | 5 | 1 | 0 |
 | Host device server (vfio-user PCI model) | 17 | 16 | 1 | 0 |
 | Host replay (Vulkan execution on the real GPU) | 22 | 16 | 6 | 0 |
-| Encode and viewer | 12 | 8 | 4 | 0 |
+| Encode and viewer | 12 | 9 | 3 | 0 |
 | Other crates | 5 | 4 | 1 | 0 |
 | Guest Windows IDD | 1 | 0 | 1 | 0 |
 | Deploy and packaging | 3 | 3 | 0 | 0 |
@@ -1333,7 +1333,7 @@ The per-client thread spawned by `Hub::register` only ever calls `ws.send(...)`;
 
 **Closed — EncoderSession has a Drop that runs the same idempotent reap as shutdown(); shutdown was the only reap path and is called from exactly one place, so any other way a session went away — a panic unwinding, the streamer being dropped at VM teardown — orphaned ffmpeg holding the GPU's encode session plus its two helper threads, one process per VM**
 
-### [ ] A057 — `crates/infinigpu-viewer/src/stream.rs:264` — 🔵 polish · effort medium
+### [x] A057 — `crates/infinigpu-viewer/src/stream.rs:264` — 🔵 polish · effort medium · CLOSED 2026-07-30
 
 Every decoded frame allocates a fresh `vec![0u8; w*h*4]` for the RGBA output, which `FrameSlot::put` then drops (freeing the previous one); `window.rs:705` runs a second full-frame pass converting RGBA→BGRA into `clean_frame`, and `composite_into_staging` (`window.rs:484`) copies that whole buffer a third time into the staging mapping.
 
@@ -1348,13 +1348,33 @@ buffer the instant its pixels are in `clean_frame`. `run_stream` takes the pool 
 headless path — a handful of frames, then exit — keeps plain per-frame allocation instead of carrying a
 recycler it does not need. Steady state allocates nothing.
 
-NOT DONE — folding the RGBA→BGRA swizzle so 1080p costs two full-frame passes instead of three. The
-obvious shape (swizzle straight into staging, skipping `clean_frame`) only works while NO cursor is
-active, because `clean_frame` is precisely the cursor-free reference that lets the sprite be re-blended
-at a moving pointer without smearing. That makes it a second code path which has to hand over correctly
-the moment a cursor sideband arrives mid-stream, and a divergent path is exactly the kind of thing this
-audit exists to stop being introduced casually. It wants doing deliberately, with the handover tested,
-not bolted onto the allocation fix.
+**Closed — the swizzle is folded into the colour conversion, and 1080p now costs TWO full-frame
+passes instead of three, with no second code path at all.**
+
+The shape this entry rejected was "swizzle straight into staging, skipping `clean_frame`", which
+only works while no cursor is active and therefore needs a divergent path with a mid-stream handover.
+That is not what was built. The channel order is decided ONE function earlier instead:
+`stream::write_bgra8` is openh264's own `write_rgba8` with the store order changed — same BT.601
+coefficients, same `mul_add`, same truncating `as u8` — so the decoder writes B,G,R,A directly and
+there is nothing left to swizzle. `clean_frame` keeps its exact role as the cursor-free reference and
+the cursor blend is untouched, so there is no handover to get wrong.
+
+The pass that walked 2 073 600 pixels to swap R and B is gone entirely, and with it the copy it
+performed: the renderer now `std::mem::swap`s the decoded buffer into `clean_frame` in three pointer
+writes and recycles the displaced one, so the frame pool this entry's first half introduced still
+circulates a single allocation. Remaining per-frame full-surface work: the YUV→BGRA conversion, and
+`composite_into_staging`.
+
+The gate is `bgra_conversion_matches_openh264_rgba_with_the_channels_swapped`, which encodes a
+chroma-rich picture, decodes it through the very decoder the viewer uses, and asserts our output is
+upstream's byte for byte with R and B exchanged. It runs on a real decoded frame rather than a
+synthetic YUV plane on purpose: a decoder's planes are stride-padded, and misreading that padding is
+the likeliest way this conversion goes wrong. Drifted arithmetic would otherwise show up as video
+that is merely "a bit off-colour", which nobody traces back to a converter.
+
+`write_ppm` in the headless client was corrected in the same change — PPM is RGB-ordered, so it now
+reverses the channels instead of writing the first three bytes verbatim, which would have saved every
+diagnostic image with red and blue swapped.
 
 ### [x] A058 — `crates/infinigpu-viewer/src/window.rs:168` — 🔵 polish · effort small
 

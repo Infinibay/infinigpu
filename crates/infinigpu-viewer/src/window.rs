@@ -754,23 +754,19 @@ impl VkViewer {
         // Ingest a new decoded frame into the persistent CLEAN (cursor-free) buffer, so the
         // cursor can be re-blended at the moving local pointer each draw without smearing.
         let mut need_composite = false;
-        if let Some(f) = new_frame {
+        if let Some(mut f) = new_frame {
             self.ensure_frame_image(f.width, f.height)?;
-            let px = (f.width * f.height) as usize;
-            self.clean_frame.resize(px * 4, 0);
-            // openh264 RGBA -> BGRA (swap R/B); alpha forced opaque.
-            for (s, d) in f.rgba.chunks_exact(4).zip(self.clean_frame.chunks_exact_mut(4)) {
-                d[0] = s[2];
-                d[1] = s[1];
-                d[2] = s[0];
-                d[3] = 255;
-            }
+            // TAKE the decoded buffer, do not copy it. The decoder now writes BGRA directly
+            // (`stream::write_bgra8`), which is exactly what `clean_frame` holds, so there is nothing
+            // left to transform — and a swap moves an 8 MiB frame in three pointer writes where the
+            // old channel-swapping loop read and wrote every one of its 2 073 600 pixels at up to
+            // 60 Hz. The buffer that was `clean_frame` goes back to the pool in its place, so the
+            // recycling this replaced still holds: one allocation circulates, nothing is freed.
+            std::mem::swap(&mut self.clean_frame, &mut f.bgra);
             self.clean_w = f.width;
             self.clean_h = f.height;
             need_composite = true;
-            // Every pixel is now in `clean_frame`; hand the 8 MiB decode buffer back so the next
-            // decode reuses it. Dropping it here instead would be a free + a fresh map per frame.
-            pool.recycle(f.rgba);
+            pool.recycle(f.bgra);
         }
 
         // Pull the latest cursor state; re-clone the sprite Arc only when its version changes.

@@ -23,7 +23,7 @@ pub fn run(url: &str, frames: usize, out: Option<&str>) -> Result<(), Box<dyn Er
         }
         // Count non-black pixels so we can assert real content flowed, not a blank frame.
         let nonblank = f
-            .rgba
+            .bgra
             .chunks_exact(4)
             .filter(|p| p[0] > 8 || p[1] > 8 || p[2] > 8)
             .count();
@@ -50,24 +50,27 @@ pub fn run(url: &str, frames: usize, out: Option<&str>) -> Result<(), Box<dyn Er
         return Err(format!("stream ended after {got}/{frames} frames").into());
     }
     let nonblank = last
-        .rgba
+        .bgra
         .chunks_exact(4)
         .filter(|p| p[0] > 8 || p[1] > 8 || p[2] > 8)
         .count();
     if nonblank == 0 {
         return Err("last frame is entirely black — decode produced no content".into());
     }
-    println!("OK — infiniPixel stream decoded to real RGBA frames.");
+    println!("OK — infiniPixel stream decoded to real BGRA frames.");
     Ok(())
 }
 
 fn write_ppm(path: &str, f: &DecodedFrame) -> Result<(), Box<dyn Error>> {
     let mut file = File::create(path)?;
     write!(file, "P6\n{} {}\n255\n", f.width, f.height)?;
-    // RGBA → RGB (drop alpha).
+    // BGRA → RGB. PPM is RGB-ordered, so the channels are reversed here rather than dropped:
+    // writing the first three bytes verbatim would silently save every image with red and blue
+    // swapped, which is exactly the kind of "it still produces a file" wrongness this tool exists
+    // to catch.
     let mut rgb = Vec::with_capacity((f.width * f.height * 3) as usize);
-    for px in f.rgba.chunks_exact(4) {
-        rgb.extend_from_slice(&px[0..3]);
+    for px in f.bgra.chunks_exact(4) {
+        rgb.extend_from_slice(&[px[2], px[1], px[0]]);
     }
     file.write_all(&rgb)?;
     Ok(())
