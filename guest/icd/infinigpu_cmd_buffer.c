@@ -487,8 +487,24 @@ infinigpu_capture_bindings(const struct infinigpu_cmd_buffer *cmd,
          continue;
       for (uint32_t i = 0; i < ds->texture_count && n < INFINIGPU_MAX_SET_TEXTURES; i++) {
          const struct infinigpu_desc_texture *t = &ds->textures[i];
-         if (!infinigpu_pipeline_declares_descriptor(pipe, s, t->binding))
+         if (!infinigpu_pipeline_declares_descriptor(pipe, s, t->binding)) {
+            /* Said out loud because a WRONG drop is invisible otherwise: the host seals a declared
+             * binding the wire did not carry with its 1x1 default, so a texture dropped in error does
+             * not fail — it renders flat, which is the exact "plausible wrong pixels" this audit
+             * exists to catch. Traces the pipeline's whole declared list so the two can be compared. */
+            if (igpu_trace_enabled()) {
+               char decl[256];
+               size_t at = 0;
+               const uint32_t n_decl = pipe ? pipe->decl_desc_count : 0u;
+               for (uint32_t d = 0; d < n_decl && at + 16 < sizeof decl; d++)
+                  at += (size_t)snprintf(decl + at, sizeof decl - at, "%s%u.%u",
+                                         at ? "," : "", pipe->decl_descs[d].set,
+                                         pipe->decl_descs[d].binding);
+               decl[at] = '\0';
+               IGPU_TRACE("drop tex set=%u bind=%u: pipeline declares [%s]", s, t->binding, decl);
+            }
             continue;
+         }
          snap->textures[n].image = t->image ? t->image->image : NULL;
          snap->textures[n].sampler = t->sampler;
          snap->textures[n].set = s;
