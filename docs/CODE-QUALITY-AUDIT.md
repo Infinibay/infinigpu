@@ -31,7 +31,7 @@ code, stale docs, naming.
 independent passes that converged). They are kept separate and closed together, because each states a
 consequence the others do not.
 
-**Progress: 87/109 closed.** No 🔴 remains open. Four findings (A106–A109) were added on 2026-07-30 from a live GNOME session on the A5000 rather than from reading; A106 was a 🔴 that crashed the desktop and is closed.
+**Progress: 88/111 closed.** No 🔴 remains open. Six findings (A106–A111) were added on 2026-07-30 from a live GNOME session on the A5000 rather than from reading — two of them 🔴 that the owner hit while testing (A106 crashed the whole desktop, A110 corrupted the picture), both closed.
 
 
 | Component | Total | Closed | Open | 🔴 open |
@@ -41,7 +41,7 @@ consequence the others do not.
 | Wire ABI and ring | 6 | 5 | 1 | 0 |
 | Host device server (vfio-user PCI model) | 17 | 16 | 1 | 0 |
 | Host replay (Vulkan execution on the real GPU) | 22 | 16 | 6 | 0 |
-| Encode and viewer | 10 | 7 | 3 | 0 |
+| Encode and viewer | 12 | 8 | 4 | 0 |
 | Other crates | 5 | 4 | 1 | 0 |
 | Guest Windows IDD | 1 | 0 | 1 | 0 |
 | Deploy and packaging | 3 | 3 | 0 | 0 |
@@ -1449,3 +1449,64 @@ objects to, not changing them.
 **Final code would be.** The KMS vblank path reports a monotonically increasing sequence with a
 timestamp on the same clock mutter reads (`CLOCK_MONOTONIC`), and the message is gone — verified by
 running a session and grepping the journal, since there is no unit test for a compositor's opinion.
+
+### [x] A110 — `client/infinipixel.html` — 🔴 risk · effort small
+
+The WebCodecs viewer configured its `VideoDecoder` **once, forever** (`configured = true` latched), never
+bounded its decode backlog, and never rebuilt the decoder after an error. The owner reported the desktop
+as "no muy bonito" with screenshots showing new text ghosted on top of old — two scroll positions of a
+terminal legible at once, while the wallpaper and dock behind them stayed clean.
+
+**Why it was not final.** The encoded stream is NOT what is wrong, and that had to be established before
+touching anything: a frame decoded straight off the wire is pixel-perfect, 423 consecutive frames hold
+their average luma inside 0.14/255, and the sequence numbers show no mid-chain loss — the two apparent
+"gaps" are the encoder restarting its session (seq → 0) and each is followed immediately by an IDR, so
+the server's `ClientQueue` drop-to-keyframe discipline is intact. The artifact was then **reproduced by
+construction**: delete three P-frames from that same perfect capture and the decode shows exactly the
+reported signature — moving content double-exposed, static content clean. So frames were being lost
+between the socket and the canvas, i.e. in the client.
+
+Two mechanisms, both in this file:
+
+- **No resync across encode sessions.** A live capture showed `frame_seq` resetting to 0 twice inside six
+  seconds, each with a new SPS and an IDR. The client kept feeding the new session's chunks to a decoder
+  still holding the old session's parameter sets and reference pictures. A decoder cannot report that —
+  it decodes deltas against the wrong picture and returns frames that look like a double exposure.
+- **No backlog bound.** The stream arrives at 70.6 fps while its own PTS timeline says 60 (A108), so the
+  decode queue grows without limit and the browser sheds work wherever it likes. For H.264 that means
+  losing a P-frame mid-chain, which is not a dropped frame — it is a corrupt picture that persists until
+  the next IDR, measured at 120 frames ≈ 1.7 s. The old code even computed the backlog to display it
+  (`frames - decoded`) and did nothing with it.
+
+**Closed.** `resetDecoder()` tears the decoder down and re-gates on a keyframe; it fires when `frame_seq`
+goes backwards (a new session), when `decode()` throws, and from the decoder's own error callback — the
+last of which previously froze the viewer permanently, since `configured` stayed latched and every later
+chunk went to a closed decoder. A `dropping` flag mirrors the SERVER's own rule exactly: once
+`decodeQueueSize` exceeds `MAX_DECODE_QUEUE`, shed whole runs and rejoin at a keyframe, so the decoder is
+never handed a delta whose reference we skipped. That trades a brief freeze — bounded by the IDR interval,
+see A111 — for a corrupt picture that outlives it. The stats line now reports the decoder's real backlog
+plus a shed count, instead of `frames - decoded`, which counted deliberately-shed chunks and made a
+healthy client that had just resynced look permanently behind.
+
+### [ ] A111 — `crates/infinigpu-pixel/src/lib.rs:812` — 🟡 provisional · effort medium
+
+`ClientQueue::push` documents its return value two ways in the same function. The doc comment says the
+caller "uses that only for observability — the client resyncs on its own at the next periodic IDR;
+forcing one would respawn ffmpeg on the vfio-user callback thread and stall the guest", while the
+`return true` at the overflow site says `// ask the producer to emit a fresh IDR now`.
+
+**Why it is not final.** The doc is the accurate one, and the consequence is a measured user-visible
+defect rather than a documentation nit: after a shed, `dropping` discards everything until the next
+**periodic** IDR, and the IDR interval measured live is 120 frames ≈ **1.7 s**. So every queue overflow
+freezes that viewer for up to 1.7 seconds and then snaps — which is the rhythm the owner reported as
+"parpadea mucho". The shed logic itself is right (delivering part of a backlog would desync the decoder
+anyway); the recovery latency is what is wrong, and the reason it is long is a real constraint that was
+worked around rather than solved: an IDR is requested by respawning ffmpeg, and respawning ffmpeg on the
+vfio-user callback thread caused the multi-second cursor freezes fixed earlier.
+
+**Final code would be.** An IDR that can be requested WITHOUT a respawn — ffmpeg's `-force_key_frames`
+expression driven over its control pipe, or the encoder moved behind the trait boundary the vendor-
+neutrality rule already calls for, where a `request_keyframe()` is a method and not a process lifecycle
+event. Then `push` returning `true` means what its call site says, recovery is one frame instead of 1.7
+seconds, and the two comments agree. Until then the doc comment should be the only one, and the periodic
+IDR interval should be chosen as a recovery-latency budget rather than inherited.

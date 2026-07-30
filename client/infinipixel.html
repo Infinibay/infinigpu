@@ -168,8 +168,21 @@ if (!('VideoDecoder' in window)) {
 }
 
 let decoder = null, configured = false;
-let bytes = 0, frames = 0, decoded = 0;
+let bytes = 0, frames = 0, decoded = 0, dropped = 0;
+// Resync state. `dropping` mirrors the SERVER's ClientQueue discipline exactly (infinigpu-pixel:
+// shed the backlog, re-admit only at a keyframe) — see the comment on decodeGate() below.
+let dropping = false, lastSeq = -1;
 const hex2 = (n) => n.toString(16).padStart(2, '0');
+
+// How deep the decoder's own queue may get before we stop feeding it deltas. WebCodecs decodes
+// asynchronously, so `decodeQueueSize` is the honest backlog; the page can only present at the
+// display's refresh rate, and the stream currently arrives FASTER than its own PTS timeline claims.
+// Left unbounded, the queue grows without limit and the browser starts shedding work wherever it
+// likes — which for H.264 means losing a P-frame mid-chain, and THAT is not a dropped frame, it is a
+// corrupted picture that persists until the next IDR (measured: 120 frames ≈ 1.7 s apart). The
+// double-exposure artifact this produces — new content ghosted on top of old, static areas clean —
+// is reproducible by deleting three P-frames from an otherwise perfect capture.
+const MAX_DECODE_QUEUE = 6;
 
 // Build the WebCodecs codec string from the SPS (profile/constraints/level).
 function codecFromSps(au) {
@@ -179,6 +192,22 @@ function codecFromSps(au) {
     }
   }
   return 'avc1.42e01e'; // baseline 3.0 fallback
+}
+
+/* Tear the decoder down so the next keyframe builds a fresh one.
+ *
+ * Called when the SERVER restarts its encode session, which it really does: a live capture showed
+ * frame_seq resetting to 0 twice inside six seconds, each time with a new SPS and an IDR. The old
+ * code latched `configured = true` forever and kept feeding the new session's chunks to a decoder
+ * still holding the previous session's parameter sets and reference pictures. A decoder cannot
+ * report that as an error — it decodes deltas against the wrong picture and returns frames. */
+function resetDecoder(why) {
+  if (!configured) return;
+  try { decoder.close(); } catch (e) { /* already closed by an error callback */ }
+  decoder = null;
+  configured = false;
+  dropping = false;
+  show('Resyncing (' + why + ')…');
 }
 
 function ensureDecoder(codecString) {
@@ -195,7 +224,13 @@ function ensureDecoder(codecString) {
       if (syncCursorCanvasSize()) drawCursor();
       decoded++;
     },
-    error: (e) => { dot.className = 'dot err'; show('Decoder error: ' + e.message); },
+    error: (e) => {
+      dot.className = 'dot err';
+      show('Decoder error: ' + e.message);
+      // The decoder is dead after an error callback; without this the stream stays frozen forever
+      // because `configured` was latched and every later chunk goes to a closed decoder.
+      resetDecoder('decoder error');
+    },
   });
   // Annex-B input (no description); optimize for low latency.
   decoder.configure({ codec: codecString, optimizeForLatency: true, hardwareAcceleration: 'prefer-hardware' });
@@ -214,11 +249,18 @@ ws.onmessage = (ev) => {
   if (magic !== MAGIC) return;         // defense in depth: never offset-parse a non-XIPI message
 
   const flags = u8[5];
+  const seq = dv.getUint32(8, true);
   const w = dv.getUint16(12, true), h = dv.getUint16(14, true);
   const pts = Number(dv.getBigUint64(16, true));
   const plen = dv.getUint32(24, true);
   const au = u8.subarray(HDR, HDR + plen);
   const key = (flags & 1) !== 0;
+
+  // A frame_seq that goes BACKWARDS is a new encode session, not a late frame: the server restarts
+  // its encoder and starts counting from 0 again. Rebuild the decoder rather than hand the new
+  // session's chunks to one that still holds the old session's parameter sets and references.
+  if (lastSeq >= 0 && seq < lastSeq) resetDecoder('stream restarted');
+  lastSeq = seq;
 
   if (!configured) {
     if (!key) return;             // must start on a keyframe
@@ -227,9 +269,29 @@ ws.onmessage = (ev) => {
     msg.hidden = true;
   }
   bytes += plen; frames++;
+
+  // BACKLOG DISCIPLINE — the same rule the server applies to its own send queue: once we are behind,
+  // drop whole runs and rejoin at a keyframe. Never hand the decoder a delta whose reference we
+  // skipped; that trades a brief freeze (bounded by the IDR interval) for a corrupt picture that
+  // outlives it.
+  if (dropping) {
+    if (!key) { dropped++; return; }
+    dropping = false;
+    msg.hidden = true;
+  } else if (!key && decoder.decodeQueueSize > MAX_DECODE_QUEUE) {
+    dropping = true;
+    dropped++;
+    return;
+  }
+
   try {
     decoder.decode(new EncodedVideoChunk({ type: key ? 'key' : 'delta', timestamp: pts, data: au }));
-  } catch (e) { console.error(e); }
+  } catch (e) {
+    // A decode that throws has left the decoder in an unknown state; carrying on would feed deltas
+    // to it anyway. Rebuild instead, and resync at the next keyframe.
+    console.error(e);
+    resetDecoder('decode error');
+  }
 };
 
 // Stats once per second.
@@ -237,8 +299,11 @@ let lastBytes = 0, lastDecoded = 0;
 setInterval(() => {
   el('fps').textContent = decoded - lastDecoded;
   el('kbps').textContent = Math.round((bytes - lastBytes) * 8 / 1000);
-  const q = frames - decoded;
-  el('latency').textContent = q <= 1 ? 'realtime' : q + ' q';
+  // The decoder's OWN backlog, not `frames - decoded` — that difference also counts every chunk we
+  // deliberately shed, so a healthy client that just resynced looked permanently behind.
+  const q = configured ? decoder.decodeQueueSize : 0;
+  el('latency').textContent =
+    (dropping ? 'resync' : q <= 1 ? 'realtime' : q + ' q') + (dropped ? ' · ' + dropped + ' shed' : '');
   lastBytes = bytes; lastDecoded = decoded;
 }, 1000);
 </script>
