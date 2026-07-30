@@ -31,7 +31,7 @@ code, stale docs, naming.
 independent passes that converged). They are kept separate and closed together, because each states a
 consequence the others do not.
 
-**Progress: 94/116 closed. ONE 🔴 is open: A112** — a guest client that shares its window buffer as a dma-buf on our render node renders invisible (reproduced and isolated on Firefox; `MOZ_DISABLE_DMABUF=1` makes it render correctly). Ten findings (A106–A115) were added on 2026-07-30 from a live GNOME session on the A5000 rather than from reading; A106 and A114 (each crashed the whole desktop), A110 (corrupted the picture) and A115 (silently dropped draw segments) are closed. A114 was found by backtrace, not by reading: apport keeps the raw core in /var/lib/apport/coredump/ even when the .crash is gone.
+**Progress: 95/116 closed. ONE 🔴 is open: A112** — a guest client that shares its window buffer as a dma-buf on our render node renders invisible (reproduced and isolated on Firefox; `MOZ_DISABLE_DMABUF=1` makes it render correctly). Ten findings (A106–A115) were added on 2026-07-30 from a live GNOME session on the A5000 rather than from reading; A106 and A114 (each crashed the whole desktop), A110 (corrupted the picture) and A115 (silently dropped draw segments) are closed. A114 was found by backtrace, not by reading: apport keeps the raw core in /var/lib/apport/coredump/ even when the .crash is gone.
 
 
 | Component | Total | Closed | Open | 🔴 open |
@@ -927,13 +927,29 @@ exist anywhere in the crate: uploads ride the frame's command buffer and the fra
 created, destroyed, and never submitted or waited on told the next reader the upload path
 synchronises somewhere it does not.
 
-### [ ] A035 — `crates/infinigpu-replay/src/lib.rs:3654` — 🟡 provisional · effort medium
+### [x] A035 — `crates/infinigpu-replay/src/lib.rs:3654` — 🟡 provisional · effort medium · CLOSED 2026-07-30
 
 `exportable_scanout_handles`, `exportable_buffer_handles`, `export_scanout_fd`, `export_frame_semaphore` (+ `destroy_exported_semaphore` and the `ExportedSurface` type) are ~180 lines of public API with zero callers anywhere in the workspace outside this file's tests — no encoder consumes an exported surface today.
 
 **Why it is not final.** This is capability groundwork for an encoder that does not exist yet, kept in the shipping library in case: `exportable_buffer_handles`' own doc says it exists because "Nothing in this crate probed the buffer case, so any plan that reached for one was reaching for an untested capability" — i.e. it answers a question for a design still being formed. Meanwhile `export_scanout_fd` hands out an OWNED fd with a leak-on-misuse contract and no `Drop`, and `export_frame_semaphore` hands out a `VkSemaphore` the caller must remember to destroy — live footguns with no user to justify them.
 
-**Final code would be.** Either the encoder hand-off lands and these get a real consumer (which is also what would validate the fd-ownership contract), or they move behind a feature gate / into the proof binaries. Nothing in the process that serves untrusted VMs exports a surface handle until something imports it.
+**What it is now.** `exportable_buffer_handles`, `export_scanout_fd`, `export_frame_semaphore`,
+`destroy_exported_semaphore` and `ExportedSurface` are behind a new `export-surface` Cargo feature,
+off by default, with `test` keeping the capability probes running. Nothing in the process that serves
+untrusted VMs hands out an owned fd or a caller-destroyed semaphore until something imports one; that
+importer is also what would finally validate the ownership contract these carry. Both configurations
+build clean under clippy and 57/57 GPU tests pass.
+
+**The finding was wrong about one of the six, and the correction matters.**
+`exportable_scanout_handles` is NOT dead: `build_sized_scratch` calls it on every scratch creation to
+choose the external-memory handle type the image is CREATED with — a build-time decision that differs
+by vendor (NVIDIA exports `opaque_fd` and refuses `dma_buf` for an OPTIMAL colour attachment; Mesa
+exports `dma_buf`). "No callers outside this file's tests" was true only because its caller lives in
+the same file. It is a live capability probe, not encoder groundwork, and gating it broke the build
+immediately. Two fields it feeds — `HostGpu::ext_sem_fd` and `SizedScratch::export_handle` — are kept
+unconditionally with the reason written at their declarations: one is a device capability recorded at
+creation, the other a property of an image that already exists and cannot be recovered later, so
+dropping it would mean the gated path could never be switched on for an image built while it was off.
 
 ### [ ] A036 — `crates/infinigpu-replay/src/lib.rs:3963` — 🟡 provisional · effort large
 

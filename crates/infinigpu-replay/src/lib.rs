@@ -1110,6 +1110,10 @@ pub struct HostGpu {
     /// — the encoder reading the frame where it already lives. `None` when the driver lacks the
     /// extension, which is a reason to copy the frame out, never to pretend an export happened.
     ext_mem_fd: Option<ash::khr::external_memory_fd::Device>,
+    // Read only by the `export-surface` API. Still PROBED unconditionally, because whether the
+    // extension loaded is part of the device's capability picture and the probe is one call at
+    // device creation — not something to make conditional and then have to re-derive.
+    #[cfg_attr(not(any(feature = "export-surface", test)), allow(dead_code))]
     ext_sem_fd: Option<ash::khr::external_semaphore_fd::Device>,
     /// The alignment a host pointer must satisfy to be imported (`minImportedHostPointerAlignment`,
     /// 4096 on NVIDIA); 0 when import is unsupported.
@@ -2376,7 +2380,8 @@ struct AuditKit {
 }
 
 /// A resident colour surface handed to a consumer outside this device — see
-/// [`HostGpu::export_scanout_fd`].
+/// `HostGpu::export_scanout_fd` (gated behind the `export-surface` feature, so this is a plain
+/// reference rather than an intra-doc link: the target is not compiled by default).
 ///
 /// `fd` is OWNED: close it, or every exported frame leaks a descriptor. Deliberately NOT a type with
 /// a `Drop` that closes it, because the consumer this exists for (CUDA's
@@ -2590,6 +2595,11 @@ struct SizedScratch {
     /// allocated exportable. Recorded rather than re-derived because the choice is the driver's and
     /// was made at build time: exporting with a handle type the allocation did not ask for is invalid
     /// usage, and on a host that may be NVIDIA (opaque_fd) or Mesa (dma_buf) the answer differs.
+    // Which external-memory handle type this scratch's image was CREATED with. Read only by the
+    // `export-surface` API, but recorded unconditionally: it is a property of an image that
+    // already exists and cannot be recovered afterwards, so dropping it would mean the gated path
+    // could never be switched on for an image built while it was off.
+    #[cfg_attr(not(any(feature = "export-surface", test)), allow(dead_code))]
     export_handle: vk::ExternalMemoryHandleTypeFlags,
     /// Whether `readback` actually mirrors the last frame written to `image`. False once a frame has
     /// been delivered straight into the guest's imported pages, which skips the readback entirely —
@@ -3953,6 +3963,11 @@ impl HostGpu {
     ///
     /// Returns the handle types that would work, in preference order, empty when none would. Callers
     /// must treat empty as "copy the frame out", never as a reason to fake an export.
+    // NOT gated, unlike its four neighbours: `build_sized_scratch` calls this on every scratch
+    // creation to pick the external-memory handle type the image is created with, which is a
+    // decision that must be made at build time and differs by vendor (NVIDIA exports opaque_fd
+    // and refuses dma_buf for an OPTIMAL colour attachment; Mesa exports dma_buf). It is a live
+    // capability probe, not encoder groundwork.
     pub fn exportable_scanout_handles(
         &self,
         format: vk::Format,
@@ -4007,6 +4022,13 @@ impl HostGpu {
     /// copy would land in when the consumer needs a linear, tightly-packed layout it can describe.
     /// Nothing in this crate probed the buffer case, so any plan that reached for one was reaching
     /// for an untested capability.
+    // GATED: no consumer imports an exported surface yet — the encoder hand-off this was built
+    // for does not exist. A process that serves untrusted VMs should not hand out an OWNED fd
+    // (leak-on-misuse, deliberately no Drop) or a VkSemaphore the caller must remember to
+    // destroy, when nothing is asking for either. Enable with the `export-surface` feature when
+    // the importer lands; that importer is also what would finally validate the fd-ownership
+    // contract these carry. `test` keeps the capability probes running meanwhile.
+    #[cfg(any(feature = "export-surface", test))]
     pub fn exportable_buffer_handles(
         &self,
         usage: vk::BufferUsageFlags,
@@ -4055,6 +4077,13 @@ impl HostGpu {
     /// descriptor per call. It is a reference to the memory, not a copy of it: the surface keeps
     /// being rendered into, so a consumer that reads it without waiting for the frame's completion
     /// reads a torn frame. That signal is a separate object — see [`Self::export_frame_semaphore`].
+    // GATED: no consumer imports an exported surface yet — the encoder hand-off this was built
+    // for does not exist. A process that serves untrusted VMs should not hand out an OWNED fd
+    // (leak-on-misuse, deliberately no Drop) or a VkSemaphore the caller must remember to
+    // destroy, when nothing is asking for either. Enable with the `export-surface` feature when
+    // the importer lands; that importer is also what would finally validate the fd-ownership
+    // contract these carry. `test` keeps the capability probes running meanwhile.
+    #[cfg(any(feature = "export-surface", test))]
     pub fn export_scanout_fd(
         &self,
         target: u64,
@@ -4099,6 +4128,13 @@ impl HostGpu {
     /// [`Self::export_scanout_fd`] — CUDA's `cuImportExternalSemaphore` takes it. The semaphore
     /// object itself stays owned here and is returned so the caller can pass it to
     /// `vkQueueSubmit`'s signal list; destroy it with [`Self::destroy_exported_semaphore`].
+    // GATED: no consumer imports an exported surface yet — the encoder hand-off this was built
+    // for does not exist. A process that serves untrusted VMs should not hand out an OWNED fd
+    // (leak-on-misuse, deliberately no Drop) or a VkSemaphore the caller must remember to
+    // destroy, when nothing is asking for either. Enable with the `export-surface` feature when
+    // the importer lands; that importer is also what would finally validate the fd-ownership
+    // contract these carry. `test` keeps the capability probes running meanwhile.
+    #[cfg(any(feature = "export-surface", test))]
     pub fn export_frame_semaphore(&self) -> Option<(vk::Semaphore, i32)> {
         let ext = self.ext_sem_fd.as_ref()?;
         let mut export = vk::ExportSemaphoreCreateInfo::default()
@@ -4125,6 +4161,13 @@ impl HostGpu {
     /// # Safety
     /// No submit may still be pending on `sem`, and the exported fd must already be closed (or owned
     /// by an importer that has finished with it).
+    // GATED: no consumer imports an exported surface yet — the encoder hand-off this was built
+    // for does not exist. A process that serves untrusted VMs should not hand out an OWNED fd
+    // (leak-on-misuse, deliberately no Drop) or a VkSemaphore the caller must remember to
+    // destroy, when nothing is asking for either. Enable with the `export-surface` feature when
+    // the importer lands; that importer is also what would finally validate the fd-ownership
+    // contract these carry. `test` keeps the capability probes running meanwhile.
+    #[cfg(any(feature = "export-surface", test))]
     pub unsafe fn destroy_exported_semaphore(&self, sem: vk::Semaphore) {
         self.device.destroy_semaphore(sem, None);
     }

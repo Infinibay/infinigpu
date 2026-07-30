@@ -8,6 +8,14 @@ repository.workspace = true
 authors.workspace = true
 rust-version.workspace = true
 
+[features]
+# The exportable-surface API (`HostGpu::export_scanout_fd` and friends). OFF by default: nothing
+# imports an exported surface yet, and those entry points hand out an OWNED fd with a leak-on-misuse
+# contract and a VkSemaphore the caller must destroy. A process serving untrusted VMs should not carry
+# live footguns with no user. Turn it on when the encoder hand-off that consumes them lands — that
+# consumer is also what would validate the ownership contract.
+export-surface = []
+
 [dependencies]
 infinigpu-hal = { path = "../infinigpu-hal" }
 ash = { workspace = true }
