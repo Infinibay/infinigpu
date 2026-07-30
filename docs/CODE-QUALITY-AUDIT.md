@@ -31,7 +31,7 @@ code, stale docs, naming.
 independent passes that converged). They are kept separate and closed together, because each states a
 consequence the others do not.
 
-**Progress: 95/116 closed. ONE 🔴 is open: A112** — a guest client that shares its window buffer as a dma-buf on our render node renders invisible (reproduced and isolated on Firefox; `MOZ_DISABLE_DMABUF=1` makes it render correctly). Ten findings (A106–A115) were added on 2026-07-30 from a live GNOME session on the A5000 rather than from reading; A106 and A114 (each crashed the whole desktop), A110 (corrupted the picture) and A115 (silently dropped draw segments) are closed. A114 was found by backtrace, not by reading: apport keeps the raw core in /var/lib/apport/coredump/ even when the .crash is gone.
+**Progress: 96/116 closed. ONE 🔴 is open: A112** — a guest client that shares its window buffer as a dma-buf on our render node renders invisible (reproduced and isolated on Firefox; `MOZ_DISABLE_DMABUF=1` makes it render correctly). Ten findings (A106–A115) were added on 2026-07-30 from a live GNOME session on the A5000 rather than from reading; A106 and A114 (each crashed the whole desktop), A110 (corrupted the picture) and A115 (silently dropped draw segments) are closed. A114 was found by backtrace, not by reading: apport keeps the raw core in /var/lib/apport/coredump/ even when the .crash is gone.
 
 
 | Component | Total | Closed | Open | 🔴 open |
@@ -1134,13 +1134,22 @@ Array lengths from guest `OpConstant`s are folded into `ReflectedRes::count` wit
 
 **Closed — ffmpeg's stderr is captured as a bounded tail instead of Stdio::null(), and an abnormal exit reports the status with that tail — the hardware-fallback path used to fire with no evidence at all of why NVENC refused**
 
-### [ ] A025 — `crates/infinigpu-pixel/src/lib.rs:894` — 🔵 polish · effort medium
+### [x] A025 — `crates/infinigpu-pixel/src/lib.rs:894` — 🔵 polish · effort medium · CLOSED 2026-07-30
 
 `Hub::broadcast` deep-clones the whole framed access unit once per connected client (`c.q.push(msg.clone(), ...)`), plus one more full clone into `st.last_keyframe` at line 881; `broadcast_control` does the same at line 945.
 
 **Why it is not final.** `msg` is a `Vec<u8>` holding header + the entire Annex-B access unit — a 1080p IDR is hundreds of KB to megabytes. Every broadcast therefore memcpys the AU N+1 times on the drain thread, per frame, for data that is immutable from the moment it is framed. The queue never mutates the bytes; only ownership is needed.
 
-**Final code would be.** `ClientQueue` stores `Arc<[u8]>` (or `Arc<Vec<u8>>`), `broadcast`/`broadcast_control` take the message once, wrap it in an `Arc`, and hand out `Arc::clone` per client and into `last_keyframe`/`PlaneCache`; the send thread does `ws.send(Message::Binary(bytes.as_ref().into()))` — or holds the `Arc` all the way into tungstenite's `Bytes`. Steady state becomes zero AU copies per frame.
+**What it is now.** `ClientQueue` holds `Arc<[u8]>`. `broadcast` and `broadcast_control` take the
+message once, share it with a single `Arc::from`, and hand out refcount bumps — per client, into
+`last_keyframe`, and into each `PlaneCache` entry. The late-join priming path clones the cached `Arc`s
+rather than the bytes. The N+1 deep copies per frame on the drain thread are gone.
+
+One copy remains, and it is worth being precise about rather than claiming zero: tungstenite's
+`Message::Binary` owns its payload on the pinned version, so the send thread does `msg.to_vec()`. That
+is one copy per client paid ON THAT CLIENT'S OWN THREAD, instead of N copies on the single drain thread
+every client's latency runs through — which is the property that actually mattered. Removing it needs
+tungstenite's `Bytes` payload, i.e. a dependency bump, and that is a separate decision from this one.
 
 ### [x] A026 — `crates/infinigpu-pixel/src/lib.rs:968` — 🔵 polish · effort small
 

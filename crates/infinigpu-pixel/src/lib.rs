@@ -816,7 +816,12 @@ struct ClientQueue {
 }
 
 struct ClientQueueInner {
-    items: VecDeque<Vec<u8>>,
+    // Framed messages, SHARED not owned. A framed access unit is immutable from the moment it is
+    // built — the queue never touches the bytes, only their ownership — and a 1080p IDR is
+    // hundreds of KB to megabytes. Holding `Vec<u8>` meant `Hub::broadcast` deep-copied the whole
+    // AU once per connected client plus once more into `last_keyframe`, on the drain thread, every
+    // frame. `Arc<[u8]>` makes that a refcount bump.
+    items: VecDeque<Arc<[u8]>>,
     closed: bool,
     /// After an overflow shed: skip every frame until the next keyframe re-establishes a
     /// contiguous, decodable run (mirrors the viewer's own keyframe-gated resync).
@@ -841,7 +846,7 @@ impl ClientQueue {
     /// just shed its backlog (overflow). The caller uses that only for observability — the
     /// client resyncs on its own at the next periodic IDR; forcing one would respawn ffmpeg on
     /// the vfio-user callback thread and stall the guest (see `Hub::broadcast`).
-    fn push(&self, msg: Vec<u8>, keyframe: bool) -> bool {
+    fn push(&self, msg: Arc<[u8]>, keyframe: bool) -> bool {
         let mut q = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if q.closed {
             return false;
@@ -880,7 +885,7 @@ impl ClientQueue {
     /// it bypasses the overflow-shed gate (a shed video backlog must never drop the cursor) and is
     /// not counted against the video `cap`. Plane control is low-rate and coalesced upstream (the
     /// device caps MOVE forwarding), so it cannot bloat the queue in practice.
-    fn push_control(&self, msg: Vec<u8>) {
+    fn push_control(&self, msg: Arc<[u8]>) {
         let mut q = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if q.closed {
             return;
@@ -890,7 +895,7 @@ impl ClientQueue {
     }
 
     /// Consumer (send thread): block for the next message; `None` once closed and drained.
-    fn pop(&self) -> Option<Vec<u8>> {
+    fn pop(&self) -> Option<Arc<[u8]>> {
         let mut q = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         loop {
             if let Some(m) = q.items.pop_front() {
@@ -927,9 +932,9 @@ struct Client {
 #[derive(Default, Clone)]
 struct PlaneCache {
     /// Last `DEFINE` (shape + dims + body) for this plane.
-    last_define: Option<Vec<u8>>,
+    last_define: Option<Arc<[u8]>>,
     /// Last `MOVE` (server position / visibility), latest-wins.
-    last_move: Option<Vec<u8>>,
+    last_move: Option<Arc<[u8]>>,
 }
 
 /// Client list + the last keyframe + per-plane sideband cache, under **one** lock so that priming
@@ -937,7 +942,7 @@ struct PlaneCache {
 #[derive(Default)]
 struct HubState {
     clients: Vec<Client>,
-    last_keyframe: Option<Vec<u8>>,
+    last_keyframe: Option<Arc<[u8]>>,
     /// Per-plane sideband cache keyed by `plane_id` (0 = cursor).
     planes: HashMap<u32, PlaneCache>,
 }
@@ -983,9 +988,12 @@ impl Hub {
     /// this AU is a keyframe, cache it for priming future clients — atomically with the
     /// send, so no joining client can straddle the store/send boundary.
     pub fn broadcast(&self, msg: Vec<u8>, keyframe: bool) {
+        // Taken by value and shared ONCE. Every `clone` below is a refcount bump, not a copy of
+        // the access unit — see `ClientQueueInner::items`.
+        let msg: Arc<[u8]> = Arc::from(msg.into_boxed_slice());
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         if keyframe {
-            st.last_keyframe = Some(msg.clone());
+            st.last_keyframe = Some(Arc::clone(&msg));
         }
         // Enqueue into each client's BOUNDED queue (non-blocking). A client whose send thread
         // has died (blocking `ws.send` failed) is evicted. A client that sheds its backlog
@@ -1026,6 +1034,8 @@ impl Hub {
     /// vfio-user callback thread (it only enqueues into each client's non-blocking queue). Dead
     /// clients are evicted here too, so a static screen (plane traffic only, no video) still reaps.
     pub fn broadcast_control(&self, plane_id: u32, op: u8, msg: Vec<u8>) {
+        // Shared once, exactly like `broadcast` — a cursor DEFINE carries a whole sprite bitmap.
+        let msg: Arc<[u8]> = Arc::from(msg.into_boxed_slice());
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         // Update the priming cache. DEFINE replaces the shape (and clears the stale move so a
         // reconnecting client doesn't get a position from a previous shape); MOVE is latest-wins;
@@ -1033,11 +1043,11 @@ impl Hub {
         match op {
             o if o == proto::plane::op::DEFINE => {
                 let e = st.planes.entry(plane_id).or_default();
-                e.last_define = Some(msg.clone());
+                e.last_define = Some(Arc::clone(&msg));
                 e.last_move = None;
             }
             o if o == proto::plane::op::MOVE => {
-                st.planes.entry(plane_id).or_default().last_move = Some(msg.clone());
+                st.planes.entry(plane_id).or_default().last_move = Some(Arc::clone(&msg));
             }
             o if o == proto::plane::op::DESTROY => {
                 st.planes.remove(&plane_id);
@@ -1049,7 +1059,7 @@ impl Hub {
                 c.q.close();
                 return false;
             }
-            c.q.push_control(msg.clone());
+            c.q.push_control(Arc::clone(&msg));
             true
         });
     }
@@ -1121,17 +1131,17 @@ impl Hub {
         // primed frame is a keyframe, so a later overflow shed can resync against it.
         {
             let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(k) = st.last_keyframe.clone() {
+            if let Some(k) = st.last_keyframe.as_ref().map(Arc::clone) {
                 let _ = q.push(k, true);
             }
             // Prime current plane state (cursor shape, then its last position) so a late/reconnecting
             // client shows the cursor immediately instead of waiting for the next shape change.
             for cache in st.planes.values() {
                 if let Some(def) = &cache.last_define {
-                    q.push_control(def.clone());
+                    q.push_control(Arc::clone(def));
                 }
                 if let Some(mv) = &cache.last_move {
-                    q.push_control(mv.clone());
+                    q.push_control(Arc::clone(mv));
                 }
             }
             st.clients.push(Client { q: Arc::clone(&q), alive: Arc::clone(&alive) });
@@ -1142,7 +1152,10 @@ impl Hub {
         log::info!("infiniPixel client connected: {peer}");
         thread::spawn(move || {
             while let Some(msg) = q.pop() {
-                if ws.send(tungstenite::Message::Binary(msg)).is_err() {
+                // The one remaining copy: tungstenite's `Binary` owns its payload on this version.
+                // It is now paid once per client ON THAT CLIENT'S OWN THREAD, instead of N times on
+                // the single drain thread that every client's latency runs through.
+                if ws.send(tungstenite::Message::Binary(msg.to_vec())).is_err() {
                     break;
                 }
                 // DRAIN THE PEER. This was a send-only endpoint: it never called `ws.read()`, so a
@@ -2239,12 +2252,12 @@ mod tests {
         // Overflow the bounded video queue → it sheds (drops the backlog, enters `dropping`).
         let mut shed = false;
         for _ in 0..(max_client_queue() + 1) {
-            shed |= q.push(vec![0xAA], false); // P-frames, never keyframes
+            shed |= q.push(Arc::from([0xAAu8].as_slice()), false); // P-frames, never keyframes
         }
         assert!(shed, "video queue must shed once it exceeds cap");
         // A cursor control message must still be delivered while the video backlog is shed.
-        q.push_control(vec![0xC0, 0xC1]);
-        assert_eq!(q.pop(), Some(vec![0xC0, 0xC1]));
+        q.push_control(Arc::from([0xC0u8, 0xC1].as_slice()));
+        assert_eq!(q.pop().as_deref(), Some([0xC0u8, 0xC1].as_slice()));
     }
 
     #[test]
