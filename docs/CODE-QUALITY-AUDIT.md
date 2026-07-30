@@ -1527,23 +1527,25 @@ cadence all derive from the same configured target, with a test that captures N 
 if the three disagree. The 251 ms outlier is a separate measurement — it wants the stall located
 (encoder respawn, WS backpressure, or a present that missed) before anything is changed.
 
-**Partial, and UNVERIFIED (2026-07-30).** The SPS half has a change but not a measurement.
+**MEASURED, and the finding's own premise was wrong (2026-07-30).**
 
-Root cause of the 25 fps: neither encoder emits VUI timing, and a parser handed H.264 without
-`timing_info_present_flag` falls back to a default — confirmed on a pre-change capture, where `ffprobe`
-reports `avg_frame_rate=25/1`. `-r` is passed on the INPUT side only and nothing writes the VUI. The fix
-is one parameter on a bitstream filter already in the pipeline for the AUDs:
-`h264_metadata=aud=insert:tick_rate={fps*2}` (field ticks, so `time_scale / (2 * num_units_in_tick)`
-gives `fps`). It is live in the running encoder — `pgrep -a ffmpeg` shows `tick_rate=120`, and ffmpeg
-started and streamed, so the option was accepted.
+**THE SPS NEVER SAID 25 fps.** A 303-frame capture under real motion (a GTK4 app launched via
+`dbus-run-session`, which is what actually animates an idle desktop) shows `tbr = 120` — and the
+pre-change capture shows `r_frame_rate=120/1` too, so it predates any change here. That 120 IS the VUI
+timing: `time_scale / num_units_in_tick`, which at 60 fps is 120. The `25 fps` in `ffprobe` output is
+**the raw H.264 demuxer's own default**, applied because an Annex-B stream on its own has no container
+to state a rate. Probing a bare elementary stream and reading its default back as the encoder's claim is
+what produced the third rate; there were only ever two.
 
-**It is not verified to have changed the SPS**, and it is recorded that way rather than claimed. Every
-capture taken afterwards contained ONE access unit: the relay primes a joining client with the cached
-keyframe and then sends nothing while the guest desktop is idle, and repeated attempts to animate it
-from the agent shell did not land (plain `gnome-terminal` delegates to the session's D-Bus-activated
-server and exits; only a `dbus-run-session` launch works, and that is what crashed the shell earlier).
-`ffprobe` on a one-frame stream reports its own default, which is also 25 — so the measurement cannot
-tell "unchanged" from "no data". Verifying this needs a multi-frame capture under real motion.
+So the third row of the table above is a measurement artifact and should not have been counted. The
+change that stands from this pass is smaller than it looked and is kept for a different reason:
+`h264_metadata=aud=insert:tick_rate={fps*2}` makes the SPS timing derive EXPLICITLY from the same
+`cfg.fps` the PTS step comes from, instead of implicitly from whatever the encoder chose. That is
+literally the "one rate, asserted in one place" this finding asks for — it just turns out the value was
+already right, so it pins a correct value rather than fixing a wrong one.
+
+Verified in the same capture: 12 keyframes in 303 frames — one every ~25 — which confirms A111's 0.5 s
+recovery budget is live end to end (`-g 30` at 60 fps).
 
 The DELIVERY half is untouched and is the larger one: the producer feeds frames faster than the
 configured rate (70.6 fps delivered against a 60 fps PTS step), so ffmpeg stamps 16666 µs apart while
