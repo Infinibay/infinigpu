@@ -31,13 +31,13 @@ code, stale docs, naming.
 independent passes that converged). They are kept separate and closed together, because each states a
 consequence the others do not.
 
-**Progress: 88/111 closed.** No 🔴 remains open. Six findings (A106–A111) were added on 2026-07-30 from a live GNOME session on the A5000 rather than from reading — two of them 🔴 that the owner hit while testing (A106 crashed the whole desktop, A110 corrupted the picture), both closed.
+**Progress: 88/112 closed. ONE 🔴 is open: A112** — a guest client that shares its window buffer as a dma-buf on our render node renders invisible (reproduced and isolated on Firefox; `MOZ_DISABLE_DMABUF=1` makes it render correctly). Seven findings (A106–A112) were added on 2026-07-30 from a live GNOME session on the A5000 rather than from reading; A106 (crashed the whole desktop) and A110 (corrupted the picture) are closed.
 
 
 | Component | Total | Closed | Open | 🔴 open |
 |---|---:|---:|---:|---:|
 | Guest ICD (the Vulkan driver inside the VM) | 30 | 22 | 8 | 0 |
-| Guest KMD (the DRM kernel module) | 14 | 12 | 2 | 0 |
+| Guest KMD (the DRM kernel module) | 15 | 12 | 3 | 1 |
 | Wire ABI and ring | 6 | 5 | 1 | 0 |
 | Host device server (vfio-user PCI model) | 17 | 16 | 1 | 0 |
 | Host replay (Vulkan execution on the real GPU) | 22 | 16 | 6 | 0 |
@@ -1510,3 +1510,47 @@ neutrality rule already calls for, where a `request_keyframe()` is a method and 
 event. Then `push` returning `true` means what its call site says, recovery is one frame instead of 1.7
 seconds, and the two comments agree. Until then the doc comment should be the only one, and the periodic
 IDR interval should be chosen as a recovery-latency budget rather than inherited.
+
+### [ ] A112 — `guest/linux/infinigpu.c:1709` (render node + PRIME) — 🔴 risk · effort large
+
+A guest client that shares its window buffer as a **dma-buf allocated on our render node** renders
+INVISIBLE: the compositor draws the window frame and its shadow, and the window's content area shows
+whatever is behind it.
+
+**Reproduced and isolated on a live desktop (2026-07-30).** Firefox on Wayland, in the GPU VM:
+
+| run | result |
+|---|---|
+| default | window invisible; main process holds **6 fds on `/dev/dri/render*`** |
+| `MOZ_DISABLE_DMABUF=1` | window renders **correctly** (tab bar, toolbar, URL bar, content); **zero** DRI fds |
+| `gfx.webrender.compositor=false` | no effect — the pref was ruled out by removing it and re-testing |
+
+Two facts narrow it sharply. First, Firefox's own log says `Renderer: Software WebRender`,
+`is_software: true` — it paints with the CPU and never asks our driver to render anything, so this is
+NOT a rendering bug; the only thing our stack does with that buffer is share and sample it. Second,
+disabling dma-buf changes exactly one thing: Firefox stops allocating through GBM on our render node
+and uses `wl_shm` instead. So the failing path is allocation-and-sharing, not drawing.
+
+That also explains the owner's second observation — *"es como si clonara lo que está detrás y de a
+momentos lo clona mal, pareciendo como si la ventana de atrás se moviera"*. An imported buffer that
+does not alias the pages the client wrote shows whatever those pages already held: zeros read as
+transparent black (the window vanishes), and recycled memory reads as a stale copy of the screen.
+
+**Why it is not final.** `driver_features` advertises `DRIVER_RENDER` and the driver takes
+`DRM_GEM_DMA_DRIVER_OPS`, so PRIME export/import callbacks exist and every ioctl SUCCEEDS — the client
+gets a buffer, the compositor gets a texture, nothing returns an error anywhere. This is the exact
+failure shape this audit exists to remove: an advertised capability whose implementation is not
+load-bearing, failing as a rendering RESULT with clean logs. It is filed 🔴 because advertising
+`DRIVER_RENDER` invites every Wayland client on the system down this path, and the whole desktop's
+application compatibility rests on it — Firefox is the reporter, not the special case.
+
+**Final code would be.** Establish first, with a minimal reproducer rather than a browser, whether the
+imported dma-buf aliases the exporter's pages at all: allocate a GBM BO on the render node, write a
+known pattern through its CPU mapping, import it in a second process and read it back. That single
+test says whether the defect is in import (different pages), in the ICD's texture path for an imported
+GEM object (the blob registration assumes buffers it allocated itself), or in coherency (the host
+samples before the guest's CPU writes land — the one-buffer-one-mapping rule in this repo's own
+coherency notes). Only then is the fix knowable. What is NOT acceptable as a fix is shipping
+`MOZ_DISABLE_DMABUF=1` in `guest/linux/install.sh`: that is a per-application workaround for a driver
+defect, it silently degrades every other client the same way without saying so, and the next
+application to hit this has no such knob.
