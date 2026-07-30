@@ -625,8 +625,20 @@ impl Encoder {
             );
         }
         // AUD before each AU so the reader can split cleanly; raw Annex-B on stdout.
+        //
+        // `tick_rate` WRITES THE VUI TIMING into the SPS, and it is not cosmetic. Neither encoder emits
+        // VUI timing on its own here, and a parser handed an H.264 stream without it falls back to a
+        // default — measured on a live 1080p desktop, the SPS read as **25 fps** while the PTS timeline
+        // stepped a clean 16666 µs (60 fps). A client has to reconcile the two and every way of doing so
+        // is visible. `h264_metadata`/`hevc_metadata` are already in the pipeline for the AUDs, so the
+        // fix is one parameter through a filter we are running regardless.
+        //
+        // The rate is `fps * 2` because VUI timing counts FIELD ticks: `time_scale / (2 *
+        // num_units_in_tick)` is the frame rate, so a tick rate of 2*fps with the default
+        // `num_units_in_tick` yields exactly `fps`.
+        let bsf = format!("{meta_bsf}:tick_rate={}", cfg.fps.saturating_mul(2).max(2));
         a.extend(
-            ["-bsf:v", meta_bsf, "-f", muxer, "-"]
+            ["-bsf:v", &bsf, "-f", muxer, "-"]
                 .into_iter()
                 .map(String::from),
         );

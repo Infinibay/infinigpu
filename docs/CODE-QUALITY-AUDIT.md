@@ -1527,6 +1527,29 @@ cadence all derive from the same configured target, with a test that captures N 
 if the three disagree. The 251 ms outlier is a separate measurement — it wants the stall located
 (encoder respawn, WS backpressure, or a present that missed) before anything is changed.
 
+**Partial, and UNVERIFIED (2026-07-30).** The SPS half has a change but not a measurement.
+
+Root cause of the 25 fps: neither encoder emits VUI timing, and a parser handed H.264 without
+`timing_info_present_flag` falls back to a default — confirmed on a pre-change capture, where `ffprobe`
+reports `avg_frame_rate=25/1`. `-r` is passed on the INPUT side only and nothing writes the VUI. The fix
+is one parameter on a bitstream filter already in the pipeline for the AUDs:
+`h264_metadata=aud=insert:tick_rate={fps*2}` (field ticks, so `time_scale / (2 * num_units_in_tick)`
+gives `fps`). It is live in the running encoder — `pgrep -a ffmpeg` shows `tick_rate=120`, and ffmpeg
+started and streamed, so the option was accepted.
+
+**It is not verified to have changed the SPS**, and it is recorded that way rather than claimed. Every
+capture taken afterwards contained ONE access unit: the relay primes a joining client with the cached
+keyframe and then sends nothing while the guest desktop is idle, and repeated attempts to animate it
+from the agent shell did not land (plain `gnome-terminal` delegates to the session's D-Bus-activated
+server and exits; only a `dbus-run-session` launch works, and that is what crashed the shell earlier).
+`ffprobe` on a one-frame stream reports its own default, which is also 25 — so the measurement cannot
+tell "unchanged" from "no data". Verifying this needs a multi-frame capture under real motion.
+
+The DELIVERY half is untouched and is the larger one: the producer feeds frames faster than the
+configured rate (70.6 fps delivered against a 60 fps PTS step), so ffmpeg stamps 16666 µs apart while
+emitting as fast as input arrives and the timeline runs slower than wall clock. That wants pacing or
+arrival-timestamping, and the 251 ms outlier still wants locating first.
+
 ### [ ] A109 — `guest/linux/infinigpu.c` (KMS vblank reporting) — 🟡 provisional · effort medium
 
 mutter logs `Invalid sequence for VSYNC frame info` against our KMS driver during a normal desktop
