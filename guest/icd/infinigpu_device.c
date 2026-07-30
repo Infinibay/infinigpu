@@ -76,6 +76,10 @@ infinigpu_CreateDevice(VkPhysicalDevice physicalDevice,
    /* vk_zalloc2 zeroed the struct, but 0 is a legal fd — spell the "none" state out. */
    device->signalled_fence_dmabuf_fd = -1;
    mtx_init(&device->signalled_fence_mtx, mtx_plain);
+   mtx_init(&device->fwd_scratch_mtx, mtx_plain);
+   device->fwd_scratch_bo = 0;
+   device->fwd_scratch_map = NULL;
+   device->fwd_scratch_size = 0;
    IGPU_TRACE("CreateDevice: vk_device_init OK");
 
    /* Direct-record command buffers (infinigpu_cmd_buffer.c). */
@@ -109,6 +113,14 @@ infinigpu_DestroyDevice(VkDevice _device,
    if (device->signalled_fence_bo)
       infinigpu_gem_unref(device->physical_device, device->signalled_fence_bo);
    mtx_destroy(&device->signalled_fence_mtx);
+
+   /* The forward path's cached scratch outlives every submit by design, so THIS is where it is
+      released — see `infinigpu_device::fwd_scratch_bo`. */
+   if (device->fwd_scratch_map)
+      infinigpu_dumb_unmap(device->fwd_scratch_map, device->fwd_scratch_size);
+   if (device->fwd_scratch_bo)
+      infinigpu_gem_close(device->physical_device->drm_fd, device->fwd_scratch_bo);
+   mtx_destroy(&device->fwd_scratch_mtx);
 
    vk_queue_finish(&device->queue.vk);
    vk_device_finish(&device->vk);

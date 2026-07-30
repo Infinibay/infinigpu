@@ -309,6 +309,26 @@ struct infinigpu_device {
    uint32_t signalled_fence_bo;     /* GEM handle; 0 = not created */
    int signalled_fence_dmabuf_fd;   /* dma-buf fd; -1 = not created */
 
+   /* CACHED SCRATCH for the sub-allocated-image forward path (infinigpu_sync.c).
+    *
+    * A sub-allocated colour image cannot be handed to the ioctl directly — the uAPI carries a bo_handle
+    * with no offset — so that path renders into a packed scratch BO and blits both ways. zink
+    * sub-allocates its colour images, so this is the COMMON path, and it used to allocate, mmap,
+    * munmap and gem_close a fresh dumb BO on EVERY segment: at ~8.7 segments per compositor pass that
+    * is ~8.7 kernel round trips per frame spent creating and destroying the same object.
+    *
+    * One BO per device, grown on demand and never shrunk — a compositor's segments are all against the
+    * same handful of surface sizes, so it settles immediately. Guarded by its own mutex rather than
+    * assuming submits are serialized: zink submits from a gallium driver thread, and nothing in this
+    * ICD promises there is only one.
+    *
+    * This is the INTERIM. The real fix is a `bo_offset` field in `drm_infinigpu_submit_forwarded` so
+    * the KMD patches `scanout_addr = dma_addr + bo_offset` and the whole detour — scratch and both
+    * blits — disappears. That is a uAPI + KMD change; this removes the allocator churn without one. */
+   mtx_t fwd_scratch_mtx;
+   uint32_t fwd_scratch_bo;         /* GEM handle; 0 = none cached */
+   void *fwd_scratch_map;           /* mmap of it, kept for the device's lifetime */
+   uint64_t fwd_scratch_size;       /* actual mapped bytes (page/stride-rounded) */
 };
 
 /* ---- VkDeviceMemory: a DRM dumb buffer + its persistent host mmap ---- */

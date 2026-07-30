@@ -10,6 +10,7 @@
  * draw + deferred copies, then signals every signal sync so WaitForFences returns.
  */
 
+#include <assert.h>
 #include "infinigpu_private.h"
 #include "infinigpu_forwarded.h"
 #include "infinigpu_abi.h"    /* VertexAttrWire / DrawCmdWire — the cmdlist encoder's arrays */
@@ -684,11 +685,39 @@ infinigpu_forward_to_image(struct infinigpu_device *dev, struct infinigpu_image 
                          (int)img->vk.format);
    const size_t rb = (size_t)width * tgt_bpp;          /* packed bytes per row, both directions */
    const uint64_t fb_bytes = (uint64_t)height * rb;
-   uint32_t sh = 0;
-   uint64_t ssz = 0;
-   if (infinigpu_dumb_alloc(drm_fd, fb_bytes, &sh, &ssz) != 0)
-      return IGPU_REFUSE(dev, VK_ERROR_OUT_OF_DEVICE_MEMORY, "scratch render BO alloc failed");
-   void *smap = infinigpu_dumb_map(drm_fd, sh, ssz);
+   /* Take the device's CACHED scratch, growing it if this segment needs more. Held for the whole
+    * submit so a concurrent submit cannot render into the same pixels — see
+    * `infinigpu_device::fwd_scratch_bo` for why the churn this replaces mattered. */
+   mtx_lock(&dev->fwd_scratch_mtx);
+   if (dev->fwd_scratch_size < fb_bytes) {
+      if (dev->fwd_scratch_map)
+         infinigpu_dumb_unmap(dev->fwd_scratch_map, dev->fwd_scratch_size);
+      if (dev->fwd_scratch_bo)
+         infinigpu_gem_close(drm_fd, dev->fwd_scratch_bo);
+      dev->fwd_scratch_map = NULL;
+      dev->fwd_scratch_bo = 0;
+      dev->fwd_scratch_size = 0;
+      uint32_t nh = 0;
+      uint64_t nsz = 0;
+      if (infinigpu_dumb_alloc(drm_fd, fb_bytes, &nh, &nsz) != 0) {
+         mtx_unlock(&dev->fwd_scratch_mtx);
+         return IGPU_REFUSE(dev, VK_ERROR_OUT_OF_DEVICE_MEMORY, "scratch render BO alloc failed");
+      }
+      void *nmap = infinigpu_dumb_map(drm_fd, nh, nsz);
+      if (!nmap) {
+         infinigpu_gem_close(drm_fd, nh);
+         mtx_unlock(&dev->fwd_scratch_mtx);
+         return IGPU_REFUSE(dev, VK_ERROR_OUT_OF_DEVICE_MEMORY, "scratch render BO map failed");
+      }
+      dev->fwd_scratch_bo = nh;
+      dev->fwd_scratch_map = nmap;
+      dev->fwd_scratch_size = nsz;
+   }
+   const uint32_t sh = dev->fwd_scratch_bo;
+   void *const smap = dev->fwd_scratch_map;
+   /* The grow-if-smaller above is the whole size contract, so this can only fire if that logic
+    * is broken — and the blits below would run past the mapping if it did. */
+   assert(dev->fwd_scratch_size >= fb_bytes);
 
    /* SEED THE SCRATCH when the payload LOADs. The host reads its preload from the BO it is told to
     * render into — which here is this freshly-allocated scratch, i.e. ZEROS — so a LOAD submit on a
@@ -729,9 +758,9 @@ infinigpu_forward_to_image(struct infinigpu_device *dev, struct infinigpu_image 
       for (uint32_t y = 0; y < height; y++)
          memcpy(dst + (uint64_t)y * img->row_pitch, src + (uint64_t)y * rb, rb);
    }
-   if (smap)
-      infinigpu_dumb_unmap(smap, ssz);
-   infinigpu_gem_close(drm_fd, sh);
+   /* The scratch is the DEVICE'S, not this submit's: it stays mapped and alive for reuse. Only the
+    * lock is released here. */
+   mtx_unlock(&dev->fwd_scratch_mtx);
    if (igpu_perf_on) {
       igpu_perf_scratch_ns += os_time_get_nano() - t_scratch2;
       igpu_perf_record(IGPU_PERF_SCRATCH, igpu_perf_scratch_ns);

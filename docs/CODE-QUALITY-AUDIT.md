@@ -427,7 +427,22 @@ Every forwarded submit against a sub-allocated image pays a full DRM dumb-BO all
 
 **Why it is not final.** Labelled `TODO(perf): add a bo_offset field to drm_infinigpu_submit_forwarded so the KMD can patch scanout_addr = dma_addr + mem_offset and the host writes straight to base+mem_offset — dropping the scratch BO + per-draw blit." zink sub-allocates its colour images, so this is the common path, not the edge case — the code even instruments it separately (IGPU_CNT_SCRATCH_PATH / IGPU_PERF_SCRATCH) because the cost was known to be significant.
 
-**Final code would be.** Add the `bo_offset` field to the SUBMIT_FORWARDED uAPI, have the KMD patch `scanout_addr = dma_addr + bo_offset`, and delete the whole scratch branch (lines 571-630) so both cases take the direct, zero-copy ioctl. Until then, at minimum cache one scratch BO per (device, w, h, format) instead of allocating and closing a GEM object on every segment — at ~8.7 segments per compositor pass that is ~8.7 alloc/mmap/munmap/close round trips plus two full-frame memcpys per frame.
+**Final code would be.** Add the `bo_offset` field to the SUBMIT_FORWARDED uAPI, have the KMD patch `scanout_addr = dma_addr + bo_offset`, and delete the whole scratch branch so both cases take the direct, zero-copy ioctl.
+
+**The stated interim landed (2026-07-30); the finding stays OPEN for the uAPI fix.** The scratch is now
+ONE BO per device (`infinigpu_device::fwd_scratch_bo`), grown on demand and never shrunk, mapped once
+and kept for the device's lifetime. A compositor's segments are all against the same handful of surface
+sizes, so it settles on the first frame: the ~8.7 alloc/mmap/munmap/gem_close round trips per pass drop
+to zero after that.
+
+Guarded by its own mutex rather than assuming submits are serialized — zink submits from a gallium
+driver thread and nothing in this ICD promises there is only one, so a shared scratch without a lock
+would let two submits render into the same pixels. Every exit path between lock and unlock releases it,
+and an assert pins the grow-if-smaller size contract the blits depend on.
+
+The two full-frame memcpys per segment are NOT removed by this; only the uAPI change removes them.
+Validated on the live desktop: session restarts clean, 209 frames flow, and a decoded frame shows dock,
+wallpaper, top bar and window content correct — no corruption from sharing one scratch across segments.
 
 ### [x] A090 — `guest/icd/infinigpu_sync.c:578` — 🔴 risk · effort medium
 
