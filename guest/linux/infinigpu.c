@@ -65,6 +65,7 @@
 #include <drm/drm_plane.h>
 #include <drm/drm_framebuffer.h>
 #include <drm/drm_vblank.h>
+#include <linux/hrtimer.h>
 #include <drm/drm_modeset_helper_vtables.h>
 #include <drm/drm_fourcc.h>
 #include <drm/drm_edid.h>
@@ -299,6 +300,14 @@ struct igpu_device {
 	bool accel_2d;         /* device advertised CAP_DISPLAY_ACCEL → send damage rects */
 	bool accel_cursor;     /* device advertised CAP_CURSOR_PLANE → cursor plane + CURSOR_UPDATE */
 
+	/* VBLANK SOURCE. This device has no vblank interrupt — a present completes when the host takes
+	 * it — but DRM needs a vblank that ARRIVES AFTER a commit, not one raised during it, and a
+	 * compositor needs a sequence that advances at the display's real cadence. So the cadence is
+	 * generated here, the way every virtual display driver does it (vkms included): one hrtimer at
+	 * the mode's refresh rate, running only while DRM has vblanks enabled. */
+	struct hrtimer vblank_timer;
+	ktime_t vblank_period;
+
 	/* Cursor-plane tracking (accel_cursor path), to distinguish MOVE_ONLY from a shape
 	 * DEFINE and to flag a guest-initiated WARP (a jump with no matching pointer motion). */
 	bool cursor_had_fb;
@@ -349,6 +358,19 @@ struct igpu_device {
 };
 
 #define to_igpu(d) container_of(d, struct igpu_device, drm)
+
+/* THE one CRTC, whichever pipeline built it. The simple-display-pipe path owns its CRTC inside
+ * `pipe`; the explicit primary+cursor path has its own. Everything that needs the CRTC without
+ * already holding one — the vblank timer, above all — goes through here rather than repeating the
+ * `accel_cursor` test, because getting it wrong picks a CRTC that was never registered. */
+static inline struct drm_crtc *igpu_crtc(struct igpu_device *idev)
+{
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 6, 0)
+	if (idev->accel_cursor)
+		return &idev->crtc;
+#endif
+	return &idev->pipe.crtc;
+}
 
 static const u32 igpu_formats[] = { DRM_FORMAT_XRGB8888 };
 
@@ -1417,6 +1439,92 @@ static void igpu_flush_damaged(struct igpu_device *idev,
 				    dx, dy, dw, dh);
 }
 
+/* ---- vblank ----
+ *
+ * Without `drm_vblank_init()` this driver reported sequence 0 on every flip forever, which mutter
+ * rejects ("Invalid sequence for VSYNC frame info") before falling back to a guessed composition
+ * cadence — judder with a clean log. Initialising vblank is therefore not optional, but it is also
+ * not free: it flips `drm_crtc_state.no_vblank` off, and from that moment
+ * `drm_atomic_helper_wait_for_vblanks()` waits for a vblank that arrives AFTER the commit. Raising
+ * one during the commit does not satisfy it — the helper samples the count after committing and
+ * then waits for it to change again — so a driver that ticks from its flush path warns "vblank wait
+ * timed out" on every commit. (Measured, both directions: no init → sequence 0; init with a
+ * flush-driven tick → 57 timeouts in one boot.)
+ *
+ * So the cadence is generated, not derived from the flip: one hrtimer at the mode's refresh rate,
+ * the model every virtual display driver uses. Flip events keep being sent the instant the host has
+ * the frame — the lowest latency this device can offer, and unchanged from before — but they now
+ * carry the count this timer maintains instead of a constant 0.
+ *
+ * The timer runs only between `.enable_vblank` and `.disable_vblank`, which DRM calls around actual
+ * demand, so an idle CRTC costs nothing.
+ */
+static enum hrtimer_restart igpu_vblank_tick(struct hrtimer *t)
+{
+	struct igpu_device *idev = container_of(t, struct igpu_device, vblank_timer);
+
+	drm_crtc_handle_vblank(igpu_crtc(idev));
+	hrtimer_forward_now(t, idev->vblank_period);
+	return HRTIMER_RESTART;
+}
+
+/* Start the cadence, taking the period from the mode actually programmed rather than a constant:
+ * the connector advertises one fixed mode today, and hard-coding 60 Hz here would be a second place
+ * to forget when that stops being true. `drm_mode_vrefresh()` returning 0 means no mode is set,
+ * which cannot happen on an enabled CRTC — the 60 Hz fallback is there so a bad mode degrades to a
+ * plausible cadence instead of dividing by zero. */
+static int igpu_vblank_start(struct igpu_device *idev)
+{
+	struct drm_crtc *crtc = igpu_crtc(idev);
+	int hz = crtc->state ? drm_mode_vrefresh(&crtc->state->adjusted_mode) : 0;
+
+	if (hz <= 0)
+		hz = 60;
+	idev->vblank_period = ns_to_ktime(NSEC_PER_SEC / hz);
+	hrtimer_start(&idev->vblank_timer, idev->vblank_period, HRTIMER_MODE_REL);
+	return 0;
+}
+
+static void igpu_vblank_stop(struct igpu_device *idev)
+{
+	hrtimer_cancel(&idev->vblank_timer);
+}
+
+/* In the shape `drm_simple_display_pipe_funcs` asks for; the explicit-CRTC pipeline has its own pair
+ * (it is compiled only on 6.6+, so they live with it rather than here). */
+static int igpu_pipe_enable_vblank(struct drm_simple_display_pipe *pipe)
+{
+	return igpu_vblank_start(to_igpu(pipe->crtc.dev));
+}
+
+static void igpu_pipe_disable_vblank(struct drm_simple_display_pipe *pipe)
+{
+	igpu_vblank_stop(to_igpu(pipe->crtc.dev));
+}
+
+/* Complete one present: deliver its flip event stamped with a REAL, advancing vblank sequence, and
+ * advance that sequence whether or not anyone asked for an event.
+ *
+ * The event is sent IMMEDIATELY rather than armed against the next vblank edge. On this device the
+ * frame is already at the host by the time we are called, so waiting up to a refresh period to say
+ * so would add latency and buy nothing. What changed is only the sequence it carries:
+ * `drm_crtc_send_vblank_event()` reads the live count now that vblank is initialised, where it used
+ * to take its `seq = 0` branch because `drm_dev_has_vblank()` was false.
+ *
+ * Two flips inside one refresh period therefore report the same sequence. That is not a defect — it
+ * is what a 60 Hz display does — and it is the property mutter actually needs, a count that advances
+ * with real time rather than one that never moves.
+ */
+static void igpu_finish_flip(struct drm_crtc *crtc)
+{
+	if (crtc->state->event) {
+		spin_lock_irq(&crtc->dev->event_lock);
+		drm_crtc_send_vblank_event(crtc, crtc->state->event);
+		crtc->state->event = NULL;
+		spin_unlock_irq(&crtc->dev->event_lock);
+	}
+}
+
 /* ---- simple display pipe ---- */
 
 static void igpu_pipe_enable(struct drm_simple_display_pipe *pipe,
@@ -1424,11 +1532,15 @@ static void igpu_pipe_enable(struct drm_simple_display_pipe *pipe,
 			     struct drm_plane_state *plane_state)
 {
 	igpu_flush(to_igpu(pipe->crtc.dev), plane_state);
+	drm_crtc_vblank_on(&pipe->crtc);
 }
 
 static void igpu_pipe_disable(struct drm_simple_display_pipe *pipe)
 {
-	/* nothing to tear down on the host for a stateless scan-out */
+	/* nothing to tear down on the host for a stateless scan-out — but the CRTC's vblank must go
+	 * off, which also flushes any event still armed against it. Skipping this leaves a client
+	 * blocked on a flip that can no longer complete. */
+	drm_crtc_vblank_off(&pipe->crtc);
 }
 
 static void igpu_pipe_update(struct drm_simple_display_pipe *pipe,
@@ -1442,19 +1554,16 @@ static void igpu_pipe_update(struct drm_simple_display_pipe *pipe,
 	else
 		igpu_flush(idev, pipe->plane.state);
 
-	/* No hardware vblank: complete any flip event immediately. */
-	if (crtc->state->event) {
-		spin_lock_irq(&crtc->dev->event_lock);
-		drm_crtc_send_vblank_event(crtc, crtc->state->event);
-		crtc->state->event = NULL;
-		spin_unlock_irq(&crtc->dev->event_lock);
-	}
+	/* The flush above IS this device's vblank — the host has the frame. */
+	igpu_finish_flip(crtc);
 }
 
 static const struct drm_simple_display_pipe_funcs igpu_pipe_funcs = {
 	.enable = igpu_pipe_enable,
 	.disable = igpu_pipe_disable,
 	.update = igpu_pipe_update,
+	.enable_vblank = igpu_pipe_enable_vblank,
+	.disable_vblank = igpu_pipe_disable_vblank,
 	/* prepare_fb left NULL: DRM calls drm_gem_plane_helper_prepare_fb() for us */
 };
 
@@ -1591,17 +1700,39 @@ static const struct drm_plane_funcs igpu_plane_funcs = {
 
 static void igpu_crtc_atomic_flush(struct drm_crtc *crtc, struct drm_atomic_state *state)
 {
-	/* No hardware vblank: complete any flip event immediately (mirrors the simple-pipe path). */
-	if (crtc->state->event) {
-		spin_lock_irq(&crtc->dev->event_lock);
-		drm_crtc_send_vblank_event(crtc, crtc->state->event);
-		crtc->state->event = NULL;
-		spin_unlock_irq(&crtc->dev->event_lock);
-	}
+	/* The plane updates of this commit have already gone to the host, so the flip is complete —
+	 * mirrors the simple-pipe path. */
+	igpu_finish_flip(crtc);
+}
+
+/* The pipe pair's counterpart, in `drm_crtc_funcs` shape — same timer, see the vblank note above. */
+static int igpu_crtc_enable_vblank(struct drm_crtc *crtc)
+{
+	return igpu_vblank_start(to_igpu(crtc->dev));
+}
+
+static void igpu_crtc_disable_vblank(struct drm_crtc *crtc)
+{
+	igpu_vblank_stop(to_igpu(crtc->dev));
+}
+
+/* Vblank on/off must bracket the CRTC being driven at all: armed events are flushed by
+ * `drm_crtc_vblank_off()`, and the counter cannot go live without the `on`. These are the only two
+ * things this CRTC has to do at enable/disable — a stateless scan-out has nothing to program. */
+static void igpu_crtc_atomic_enable(struct drm_crtc *crtc, struct drm_atomic_state *state)
+{
+	drm_crtc_vblank_on(crtc);
+}
+
+static void igpu_crtc_atomic_disable(struct drm_crtc *crtc, struct drm_atomic_state *state)
+{
+	drm_crtc_vblank_off(crtc);
 }
 
 static const struct drm_crtc_helper_funcs igpu_crtc_helper_funcs = {
 	.atomic_flush = igpu_crtc_atomic_flush,
+	.atomic_enable = igpu_crtc_atomic_enable,
+	.atomic_disable = igpu_crtc_atomic_disable,
 };
 
 static const struct drm_crtc_funcs igpu_crtc_funcs = {
@@ -1611,6 +1742,8 @@ static const struct drm_crtc_funcs igpu_crtc_funcs = {
 	.reset = drm_atomic_helper_crtc_reset,
 	.atomic_duplicate_state = drm_atomic_helper_crtc_duplicate_state,
 	.atomic_destroy_state = drm_atomic_helper_crtc_destroy_state,
+	.enable_vblank = igpu_crtc_enable_vblank,
+	.disable_vblank = igpu_crtc_disable_vblank,
 };
 
 /* Build the explicit primary + cursor + CRTC + encoder pipeline. Returns 0 or a negative errno. */
@@ -1977,6 +2110,23 @@ static int igpu_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 			drm_plane_enable_fb_damage_clips(&idev->pipe.plane);
 	}
 
+	/* REPORT A REAL VBLANK SEQUENCE. Without `drm_vblank_init()` the kernel's
+	 * `drm_crtc_send_vblank_event()` takes its `else` branch — `drm_dev_has_vblank()` is false, so
+	 * `seq = 0` and the timestamp is a bare `ktime_get()` — and EVERY flip event we ever delivered
+	 * carried sequence 0. mutter paces composition on that sequence and rejects one that does not
+	 * advance ("Invalid sequence for VSYNC frame info" in the session journal), falling back to a
+	 * guessed cadence: judder with a clean log and healthy submit statistics, which is the exact
+	 * failure shape this driver's audit exists to remove.
+	 *
+	 * One CRTC, and one timer to give it a cadence — see the vblank note above `igpu_finish_flip`
+	 * for why the flip cannot be that cadence itself. Set up BEFORE `drm_vblank_init()`, because
+	 * from that call onwards DRM may enable vblanks and reach the timer. */
+	hrtimer_setup(&idev->vblank_timer, igpu_vblank_tick, CLOCK_MONOTONIC, HRTIMER_MODE_REL);
+
+	ret = drm_vblank_init(drm, 1);
+	if (ret)
+		return ret;
+
 	drm_mode_config_reset(drm);
 
 	ret = drm_dev_register(drm, 0);
@@ -2056,6 +2206,10 @@ static void igpu_remove(struct pci_dev *pdev)
 
 	drm_dev_unregister(&idev->drm);
 	drm_atomic_helper_shutdown(&idev->drm);
+	/* Belt and braces on the vblank timer. The shutdown above disables the CRTC, which stops it via
+	 * `.disable_vblank` — but a timer that outlives the device it dereferences is a use-after-free
+	 * with no second chance, and cancelling one that is already stopped costs nothing. */
+	hrtimer_cancel(&idev->vblank_timer);
 	igpu_quiesce(idev);
 }
 

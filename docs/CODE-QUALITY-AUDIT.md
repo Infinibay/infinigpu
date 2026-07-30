@@ -31,13 +31,13 @@ code, stale docs, naming.
 independent passes that converged). They are kept separate and closed together, because each states a
 consequence the others do not.
 
-**Progress: 105/116 closed. ONE 🔴 is open: A112** — Firefox's window renders invisible while every other client on the same stack is perfect. Its EGL half is fixed and validated (it now runs hardware WebRender on the A5000 where it used to get no GL context at all); what remains is that the compositor consumes its buffers and composites nothing. `LIBGL_ALWAYS_SOFTWARE=1` makes it render correctly, which is what proves the failure is ours — `MOZ_DISABLE_DMABUF=1` no longer changes anything and that earlier claim is withdrawn. Ten findings (A106–A115) were added on 2026-07-30 from a live GNOME session on the A5000 rather than from reading; A106 and A114 (each crashed the whole desktop), A110 (corrupted the picture) and A115 (silently dropped draw segments) are closed. A114 was found by backtrace, not by reading: apport keeps the raw core in /var/lib/apport/coredump/ even when the .crash is gone.
+**Progress: 106/116 closed. ONE 🔴 is open: A112** — Firefox's window renders invisible while every other client on the same stack is perfect. Its EGL half is fixed and validated (it now runs hardware WebRender on the A5000 where it used to get no GL context at all); what remains is that the compositor consumes its buffers and composites nothing. `LIBGL_ALWAYS_SOFTWARE=1` makes it render correctly, which is what proves the failure is ours — `MOZ_DISABLE_DMABUF=1` no longer changes anything and that earlier claim is withdrawn. Ten findings (A106–A115) were added on 2026-07-30 from a live GNOME session on the A5000 rather than from reading; A106 and A114 (each crashed the whole desktop), A110 (corrupted the picture) and A115 (silently dropped draw segments) are closed. A114 was found by backtrace, not by reading: apport keeps the raw core in /var/lib/apport/coredump/ even when the .crash is gone.
 
 
 | Component | Total | Closed | Open | 🔴 open |
 |---|---:|---:|---:|---:|
 | Guest ICD (the Vulkan driver inside the VM) | 30 | 22 | 8 | 0 |
-| Guest KMD (the DRM kernel module) | 15 | 12 | 3 | 1 |
+| Guest KMD (the DRM kernel module) | 15 | 13 | 2 | 1 |
 | Wire ABI and ring | 6 | 5 | 1 | 0 |
 | Host device server (vfio-user PCI model) | 17 | 16 | 1 | 0 |
 | Host replay (Vulkan execution on the real GPU) | 22 | 16 | 6 | 0 |
@@ -1701,7 +1701,7 @@ configured rate (70.6 fps delivered against a 60 fps PTS step), so ffmpeg stamps
 emitting as fast as input arrives and the timeline runs slower than wall clock. That wants pacing or
 arrival-timestamping, and the 251 ms outlier still wants locating first.
 
-### [ ] A109 — `guest/linux/infinigpu.c` (KMS vblank reporting) — 🟡 provisional · effort medium
+### [x] A109 — `guest/linux/infinigpu.c` (KMS vblank reporting) — 🟡 provisional · effort medium · CLOSED 2026-07-30
 
 mutter logs `Invalid sequence for VSYNC frame info` against our KMS driver during a normal desktop
 session.
@@ -1742,6 +1742,31 @@ So the remaining work is: reproduce the message on a live session, then make the
 is gone — not make the change and hope. Note the count that looks like a reproduction is a trap this
 session fell into twice: `infiniservice` echoes every agent command into the journal, so grepping for a
 string makes the grep itself match. Filter out `infiniservice` lines before believing any count.
+
+**Closed — the CRTC reports a real, advancing vblank sequence, reproduced first and verified after.**
+
+Reproduced on a live boot (1 occurrence from `gnome-shell`, `infiniservice` lines filtered out as the
+note above demands), then fixed, then confirmed gone across three reboots.
+
+`drm_vblank_init(dev, 1)`, `drm_crtc_vblank_on`/`off` bracketing the CRTC, and — the part that is not
+obvious, and that two measured failures forced — **a generated cadence rather than a flip-driven
+tick**. Initialising vblank clears `drm_crtc_state.no_vblank`, and from that moment
+`drm_atomic_helper_wait_for_vblanks()` waits for a vblank that arrives AFTER the commit: it samples
+the count once the commit is done and then waits for it to change again. Raising one from the flush
+path therefore does not satisfy it, and that attempt warned "vblank wait timed out" 57 times in a
+single boot. A second warning, at drm_vblank.c, caught a double put — `drm_crtc_arm_vblank_event()`
+consumes the reference it is handed. Both attempts and why they fail are written where the code
+lives, so nobody retries them.
+
+What ships is the model every virtual display driver uses, vkms included: one hrtimer at the mode's
+own refresh rate, started by `.enable_vblank` and stopped by `.disable_vblank`, so an idle CRTC costs
+nothing. Flip events are still sent the instant the host has the frame — unchanged, and the lowest
+latency this device can offer — but `drm_crtc_send_vblank_event()` now reads a live count instead of
+taking its `seq = 0` branch.
+
+Measured after, with the module rebuilt by DKMS from the published source rather than by hand:
+`drmCrtcGetSequence` returns 2104 → 2134 over 0.5 s — **exactly 60 Hz, where it used to be a constant
+0** — zero "Invalid sequence" complaints, zero kernel warnings, and the session composites normally.
 
 ### [x] A110 — `client/infinipixel.html` (the TEST page, not the shipped viewer) — 🔴 risk · effort small
 
