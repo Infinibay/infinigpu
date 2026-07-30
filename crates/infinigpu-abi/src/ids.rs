@@ -365,7 +365,31 @@ pub const ABI_MAJOR: u16 = 0;
 /// `.customBorderColors` and `.customBorderColorWithoutFormat`, and `infinigpu_CreateSampler` folded
 /// every custom colour into opaque black. The 2-bit preset field gains a fourth value,
 /// [`crate::wire::border_color::CUSTOM`], meaning "read the floats".
-pub const ABI_MINOR: u16 = 33;
+/// v34 makes TRANSFORM FEEDBACK real. [`crate::wire::ForwardedCmdListTail`] grows `xfb_count`,
+/// `xfb_counter_count` and `xfb_indirect_count` (184 → 196 B), and three trailing arrays follow the
+/// `ColorAttachmentWire` records: the capture OUTPUT buffers, the COUNTER buffers, and the
+/// counter-driven draws. All three counts zero is a payload with no capture, which is what every
+/// payload before 0.34 meant; gate on `negotiated_minor >= 34` before sending a non-zero one.
+///
+/// **Why it had to be built rather than retracted.** `VK_EXT_transform_feedback` is advertised with
+/// `.transformFeedback = true` — it is what satisfies Mesa's `ver_3_0` gate and therefore what makes
+/// this driver's OpenGL ES 3.0 claim true — while all six of its command entrypoints were empty
+/// bodies. An app that streamed out vertices got untouched feedback buffers and a success return, and
+/// the query path then reported "primitives written = 0" as if that were a measurement rather than
+/// the absence of one. Retracting the extension was ruled out for the same reason lowering
+/// `maxColorAttachments` was in 0.32: ES 3.0 is on this stack's list.
+///
+/// **The buffers ride as `REGISTER_BLOB` res_ids**, like the 0.32 MRT extras, and for a sharper
+/// reason: capture is the first thing on this wire the host WRITES rather than reads. Reaching the
+/// guest's own pages (`ResourceTable` → `DmaTable::host_ptr`) is what makes the captured varyings
+/// visible without a return channel — the same zero-copy path scanout writeback already uses.
+///
+/// **`vkCmdDrawIndirectByteCountEXT` is forwarded whole**, in its own array, because its vertex count
+/// (`counterValue / vertexStride`) was written BY THE GPU and no correct CPU-side value exists at
+/// record time. It is a side array rather than three more words on [`crate::wire::DrawCmdWire`]
+/// because draws are the hot path and this is rare: a compositor frame carries hundreds of draws and
+/// would pay for a feature it never uses.
+pub const ABI_MINOR: u16 = 34;
 
 /// Packed `ABI_VERSION` register value (`major << 16 | minor`).
 pub const fn abi_version() -> u32 {
@@ -376,7 +400,7 @@ pub const fn abi_version() -> u32 {
 ///
 /// Every `negotiated_minor >= N` gate written in these docs needs one number to compare against, and
 /// this is it. It is not a courtesy: `ForwardedCmdListTail` has gone 100 → 120 → 128 → 132 → 136 →
-/// 144 → 184 bytes, `DrawCmdWire` 48 → 60 → 64 and `TextureDescWire` 20 → 28 → 32 → 36 → 52, all under
+/// 144 → 184 → 196 bytes, `DrawCmdWire` 48 → 60 → 64 and `TextureDescWire` 20 → 28 → 32 → 36 → 52, all under
 /// `ABI_MAJOR = 0`. Those are *layout* changes with no structural tell — a peer one minor behind
 /// carves `draw_count * 64` out of an array whose stride is 60, and the misparse continues silently
 /// into the SPIR-V blobs. There is no partial understanding to fall back on, which is why the window

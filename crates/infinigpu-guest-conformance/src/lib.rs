@@ -160,6 +160,16 @@ unsafe extern "C" {
         stencil_front: *const infinigpu_abi::wire::StencilFaceWire,
         stencil_back: *const infinigpu_abi::wire::StencilFaceWire,
         raster_flags2: u32,
+        // ABI 0.34 TRANSFORM FEEDBACK: the capture outputs, the counters and the counter-driven
+        // draws. Declared for the same reason every parameter above is — an argument the Rust side
+        // omits is read off an uninitialised stack slot, and the 0.33 bump proved that costs a
+        // SIGSEGV rather than a wrong number. NULL/0 ⇒ no capture, the pre-0.34 payload byte for byte.
+        xfb_out: *const infinigpu_abi::wire::XfbBufferWire,
+        xfb_out_count: u32,
+        xfb_counters: *const infinigpu_abi::wire::XfbBufferWire,
+        xfb_counter_count: u32,
+        xfb_indirect: *const infinigpu_abi::wire::XfbIndirectDrawWire,
+        xfb_indirect_count: u32,
     ) -> usize;
 
     // The EDS1 static-vs-dynamic state resolver the ICD's driver_submit uses to fold the app's
@@ -281,6 +291,13 @@ pub fn encode_forwarded_cmdlist(
     // ABI 0.33 `raster_flags2` — rasterizer discard + the 2-bit line mode. `0` ⇒ rasterization on and
     // the default line mode, again the pre-0.33 bytes.
     raster_flags2: u32,
+    // ABI 0.34 transform feedback: `(outputs, counters, counter-driven draws)`. All empty ⇒ no
+    // capture, which is the pre-0.34 wire byte for byte.
+    xfb: (
+        &[infinigpu_abi::wire::XfbBufferWire],
+        &[infinigpu_abi::wire::XfbBufferWire],
+        &[infinigpu_abi::wire::XfbIndirectDrawWire],
+    ),
 ) -> Vec<u8> {
     // The fixed header is counted EXACTLY (it was a hardcoded 128 B of slack, which the ABI 0.20 tail
     // growth 84 → 100 B silently overran — the encoder then returned 0 and every interop test failed
@@ -310,6 +327,10 @@ pub fn encode_forwarded_cmdlist(
         + std::mem::size_of_val(extras);
     // The stencil block lives INSIDE the tail (already counted above), so it adds nothing here — it
     // is named only so the next reader does not go looking for a missing term.
+    let cap = cap
+        + std::mem::size_of_val(xfb.0)
+        + std::mem::size_of_val(xfb.1)
+        + std::mem::size_of_val(xfb.2);
     let mut out = vec![0u8; cap];
     // ABI 0.14: the encoder takes an array of UBOs. This wrapper forwards a single UBO (the C ICD's
     // common case for these interop tests), so build a one-element array (empty ⇒ zero UBOs).
@@ -394,6 +415,13 @@ pub fn encode_forwarded_cmdlist(
             stencil.as_ref().map_or(std::ptr::null(), |(f, _)| f as *const _),
             stencil.as_ref().map_or(std::ptr::null(), |(_, b)| b as *const _),
             raster_flags2,
+            // ABI 0.34: an empty slice passes NULL/0, which the encoder treats as no capture.
+            if xfb.0.is_empty() { std::ptr::null() } else { xfb.0.as_ptr() },
+            xfb.0.len() as u32,
+            if xfb.1.is_empty() { std::ptr::null() } else { xfb.1.as_ptr() },
+            xfb.1.len() as u32,
+            if xfb.2.is_empty() { std::ptr::null() } else { xfb.2.as_ptr() },
+            xfb.2.len() as u32,
         )
     };
     assert!(n > 0, "C cmdlist encoder returned 0 (degenerate geometry or did not fit)");

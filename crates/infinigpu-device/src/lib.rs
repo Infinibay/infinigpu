@@ -543,6 +543,16 @@ pub struct OwnedForwardedDraw {
 /// `ResourceTable`, so it validates everything that is checkable from the record and leaves the
 /// address lookup to the backend method that owns the table.
 #[derive(Debug, Clone, Copy)]
+pub struct OwnedXfbBuffer {
+    /// `REGISTER_BLOB` id naming this buffer's guest pages. Never 0 — the decoder rejects it, because
+    /// capturing into "no resource" while reporting success is the exact bug ABI 0.34 closes.
+    pub res_id: u32,
+    /// Bytes of capture room the guest granted. Never 0.
+    pub size: u32,
+    /// The transform-feedback binding (output) or counter index (counter) the guest bound it at.
+    pub binding: u32,
+}
+
 pub struct OwnedExtraTarget {
     /// `REGISTER_BLOB` id naming this attachment's guest buffer. Never 0 — the decoder rejects it.
     pub res_id: u32,
@@ -618,6 +628,22 @@ pub struct OwnedGeometry {
     /// mode, the raster state `raster_flags` had no bits left for. `0` ⇒ rasterization on, default
     /// line mode.
     pub raster_flags2: u32,
+    /// Transform-feedback OUTPUT buffers as they arrived on the wire (ABI 0.34) — `res_id` + extent,
+    /// before resolution. [`InfinigpuBackend::resolve_xfb_buffers`] turns each into the matching
+    /// entry of [`Self::xfb_view`]; a submit whose buffers do not ALL resolve is dropped whole,
+    /// because a partially captured stream is a wrong answer, not a degraded one.
+    pub xfb: Vec<OwnedXfbBuffer>,
+    /// Transform-feedback COUNTER buffers as they arrived (ABI 0.34).
+    pub xfb_counters: Vec<OwnedXfbBuffer>,
+    /// The resolved form of [`Self::xfb`] — what the replayer captures into. Kept beside the wire
+    /// form rather than replacing it because the two answer different questions: the wire form says
+    /// WHICH guest resource, and only that can be re-resolved if the mapping changes; the view says
+    /// WHERE it is right now. Empty until resolution.
+    pub xfb_view: Vec<infinigpu_replay::XfbBuffer>,
+    /// The resolved form of [`Self::xfb_counters`].
+    pub xfb_counters_view: Vec<infinigpu_replay::XfbBuffer>,
+    /// Counter-driven draws (ABI 0.34), paired to `draws` by index.
+    pub xfb_indirect: Vec<infinigpu_replay::XfbIndirectDraw>,
     /// Per-channel colour write enable (ABI 0.17), already unpacked from
     /// `ForwardedCmdListTail::color_write_mask` into plain `VkColorComponentFlags` bits — so a
     /// pre-0.17 payload (field `0`, `SET` clear) arrives here as `RGBA`, the value the host used to
@@ -893,6 +919,11 @@ impl OwnedForwardedDraw {
                 raster_flags: g.raster_flags,
                 polygon_mode: g.polygon_mode,
                 input_flags: g.input_flags,
+                // ABI 0.34: the buffers are handed on already resolved to guest pages — a submit
+                // whose capture did not fully resolve never reaches here (it is dropped whole).
+                xfb: &g.xfb_view,
+                xfb_counters: &g.xfb_counters_view,
+                xfb_indirect: &g.xfb_indirect,
                 stencil_flags: g.stencil_flags,
                 stencil_front: g.stencil_front,
                 stencil_back: g.stencil_back,
@@ -1066,7 +1097,8 @@ const SPIRV_MAGIC: u32 = 0x0723_0203;
 /// off-VM conformance test can drive it with the guest encoder's bytes.
 pub fn decode_forwarded_cmdlist(payload: &[u8], max_bytes: usize) -> Option<OwnedForwardedDraw> {
     use infinigpu_abi::wire::{
-        color_att_flags, draw_flags, tex_format, ColorAttachmentWire, DrawCmdWire,
+        color_att_flags, draw_flags, tex_format, ColorAttachmentWire, DrawCmdWire, XfbBufferWire,
+        XfbIndirectDrawWire,
         ForwardedCmdListTail, TextureDescWire, VertexAttrWire, VulkanWorkload,
     };
     use zerocopy::FromBytes;
@@ -1185,10 +1217,28 @@ pub fn decode_forwarded_cmdlist(payload: &[u8], max_bytes: usize) -> Option<Owne
     // ABI 0.32: the extra colour attachments ride with the other fixed 4-aligned arrays, after the
     // texdescs — so a zero count leaves every later section at exactly the offset it had before MRT.
     let extras_bytes = extra_color_count.checked_mul(size_of::<ColorAttachmentWire>())?;
+    // ABI 0.34: the three transform-feedback arrays sit immediately after the attachments, in the
+    // order the tail names them. All zero leaves every later section at exactly the offset it had
+    // before 0.34, so a pre-0.34 payload parses byte for byte as it always did. Bounded HERE, at the
+    // trust boundary, against the count this driver ADVERTISES — a payload naming more streams than
+    // maxTransformFeedbackBuffers is a disagreement about the encoding, not a rounding error.
+    let xfb_count = tail.xfb_count as usize;
+    let xfb_ctr_count = tail.xfb_counter_count as usize;
+    let xfb_ind_count = tail.xfb_indirect_count as usize;
+    let max_xfb = infinigpu_abi::wire::MAX_XFB_BUFFERS as usize;
+    if xfb_count > max_xfb || xfb_ctr_count > max_xfb || xfb_ind_count > max_xfb {
+        return None;
+    }
+    let xfbo_bytes = xfb_count.checked_mul(size_of::<XfbBufferWire>())?;
+    let xfbc_bytes = xfb_ctr_count.checked_mul(size_of::<XfbBufferWire>())?;
+    let xfbi_bytes = xfb_ind_count.checked_mul(size_of::<XfbIndirectDrawWire>())?;
     let total = attrs_bytes
         .checked_add(draws_bytes)?
         .checked_add(texs_bytes)?
         .checked_add(extras_bytes)?
+        .checked_add(xfbo_bytes)?
+        .checked_add(xfbc_bytes)?
+        .checked_add(xfbi_bytes)?
         .checked_add(vlen)?
         .checked_add(flen)?
         .checked_add(vdata_len)?
@@ -1206,6 +1256,9 @@ pub fn decode_forwarded_cmdlist(payload: &[u8], max_bytes: usize) -> Option<Owne
     let (draws_b, r) = r.split_at(draws_bytes);
     let (texs_b, r) = r.split_at(texs_bytes);
     let (extras_b, r) = r.split_at(extras_bytes);
+    let (xfbo_b, r) = r.split_at(xfbo_bytes);
+    let (xfbc_b, r) = r.split_at(xfbc_bytes);
+    let (xfbi_b, r) = r.split_at(xfbi_bytes);
     let (vspirv_b, r) = r.split_at(vlen);
     let (fspirv_b, r) = r.split_at(flen);
     let (vdata_b, r) = r.split_at(vdata_len);
@@ -1248,6 +1301,10 @@ pub fn decode_forwarded_cmdlist(payload: &[u8], max_bytes: usize) -> Option<Owne
         let (d, next) = DrawCmdWire::read_from_prefix(db).ok()?;
         db = next;
         draws.push(DrawCmd {
+            // ABI 0.34: a counter-driven draw's count comes from device memory, not from here — the
+            // flag says so and the paired record says where. The cross-check that a flagged draw has
+            // a record (and no unflagged one does) runs after both arrays are decoded.
+            indirect_byte_count: d.draw_flags & draw_flags::INDIRECT_BYTE_COUNT != 0,
             count: d.count,
             instance_count: d.instance_count,
             first: d.first,
@@ -1578,6 +1635,59 @@ pub fn decode_forwarded_cmdlist(payload: &[u8], max_bytes: usize) -> Option<Owne
         return None;
     }
 
+    // ABI 0.34 TRANSFORM FEEDBACK — the capture outputs, the counters, and the counter-driven draws.
+    // Every guest word is checked HERE, at the trust boundary: a res_id of 0 is not a resource, a
+    // zero size is capture room that cannot hold anything, a zero vertex stride would make the host
+    // divide by zero, and an indirect record naming a draw or a counter that does not exist has
+    // nothing to bind to. Each is refused rather than clamped — the whole point of this feature is
+    // that a capture never silently produces the wrong answer.
+    let decode_xfb = |b: &[u8], n: usize| -> Option<Vec<OwnedXfbBuffer>> {
+        let mut out = Vec::with_capacity(n);
+        let mut rest = b;
+        for _ in 0..n {
+            let (w, next) = XfbBufferWire::read_from_prefix(rest).ok()?;
+            rest = next;
+            if w.res_id == 0 || w.size == 0 {
+                return None;
+            }
+            out.push(OwnedXfbBuffer { res_id: w.res_id, size: w.size, binding: w.binding });
+        }
+        Some(out)
+    };
+    let xfb_out = decode_xfb(xfbo_b, xfb_count)?;
+    let xfb_ctr = decode_xfb(xfbc_b, xfb_ctr_count)?;
+    let mut xfb_ind = Vec::with_capacity(xfb_ind_count);
+    {
+        let mut rest = xfbi_b;
+        for _ in 0..xfb_ind_count {
+            let (w, next) = XfbIndirectDrawWire::read_from_prefix(rest).ok()?;
+            rest = next;
+            if w.vertex_stride == 0
+                || w.draw_index as usize >= draw_count
+                || w.counter_index as usize >= xfb_ctr_count
+            {
+                return None;
+            }
+            xfb_ind.push(infinigpu_replay::XfbIndirectDraw {
+                draw_index: w.draw_index,
+                counter_index: w.counter_index,
+                counter_offset: w.counter_offset,
+                vertex_stride: w.vertex_stride,
+            });
+        }
+    }
+    // The pairing is checked BOTH ways: a draw flagged INDIRECT_BYTE_COUNT with no record would make
+    // the host fall back to a meaningless `count`, and a record naming an unflagged draw would bind
+    // parameters nothing reads. Neither is a shape this encoder produces, so either means the two
+    // sides disagree about the payload.
+    for (i, d) in draws.iter().enumerate() {
+        let flagged = d.indirect_byte_count;
+        let has_rec = xfb_ind.iter().any(|r| r.draw_index as usize == i);
+        if flagged != has_rec {
+            return None;
+        }
+    }
+
     // ABI 0.32 MRT — colour attachments 1..N, validated against the render target they share a
     // framebuffer with. The target's extent lives in the enclosing `VulkanWorkload`, which this
     // decoder skipped over to reach the tail; it is read back here because "same extent" is the one
@@ -1671,6 +1781,11 @@ pub fn decode_forwarded_cmdlist(payload: &[u8], max_bytes: usize) -> Option<Owne
             // and every 3-bit value is a legal VkStencilOp/VkCompareOp, so there is no out-of-range
             // case to fail closed on the way the polygon mode and the vertex formats have. The masks
             // are Vulkan's own full-width u32 and any value is meaningful.
+            xfb: xfb_out,
+            xfb_counters: xfb_ctr,
+            xfb_view: Vec::new(),
+            xfb_counters_view: Vec::new(),
+            xfb_indirect: xfb_ind,
             stencil_flags: tail.stencil_flags,
             stencil_front: tail.stencil_front,
             stencil_back: tail.stencil_back,
@@ -2819,6 +2934,44 @@ impl InfinigpuBackend {
     /// `resolve_resid_textures` maps the pitched span: a guest image allocated with the driver's
     /// alignment occupies its padding, and mapping only the packed length would leave the last rows
     /// outside the checked range.
+    /// Resolve every transform-feedback buffer's `res_id` into the guest pages the capture writes
+    /// (ABI 0.34). Returns false if ANY of them fails, and the caller then drops the whole submit.
+    ///
+    /// All-or-nothing on purpose, and more strictly so than the colour attachments: a capture is a
+    /// measurement the app will read back and act on, so a stream that silently did not happen is
+    /// worse than a frame that did not render. There is no partial answer worth delivering.
+    fn resolve_xfb_buffers(&self, fwd: &mut OwnedForwardedDraw) -> bool {
+        let Some(g) = fwd.geometry.as_mut() else { return true };
+        for (src, dst) in [
+            (&g.xfb, &mut g.xfb_view),
+            (&g.xfb_counters, &mut g.xfb_counters_view),
+        ] {
+            dst.clear();
+            dst.reserve(src.len());
+            for b in src {
+                let len = b.size as usize;
+                match self.map_resource_pixels(b.res_id, len) {
+                    Some(p) => dst.push(infinigpu_replay::XfbBuffer {
+                        guest: p,
+                        size: len,
+                        binding: b.binding,
+                    }),
+                    None => {
+                        log::warn!(
+                            "cmdlist: transform-feedback buffer res {} ({} bytes) unresolvable — \
+                             the whole submit is dropped rather than reporting a capture that did \
+                             not happen",
+                            b.res_id,
+                            len
+                        );
+                        return false;
+                    }
+                }
+            }
+        }
+        true
+    }
+
     fn resolve_extra_targets(&self, fwd: &mut OwnedForwardedDraw) -> bool {
         let mut all = true;
         for t in fwd.extra_targets.iter_mut() {
@@ -3224,6 +3377,17 @@ impl InfinigpuBackend {
                     self.ring_retired[ctx] = sc.seqno;
                     return;
                 }
+                // ABI 0.34: the same rule for a capture, and for a sharper reason — an app READS a
+                // capture back, so a stream that silently did not happen is worse than a frame that
+                // did not render.
+                if !self.resolve_xfb_buffers(&mut fwd) {
+                    log::warn!(
+                        "vulkan submit ctx={ctx}: batch segment {i} names an unresolvable \
+                         transform-feedback buffer — batch dropped"
+                    );
+                    self.ring_retired[ctx] = sc.seqno;
+                    return;
+                }
                 if i == 0 {
                     seg_first = pass_flags::first_in_pass(swl.op);
                     seg0_loads = sop == vk_op::FORWARDED_CMDLIST_LOAD;
@@ -3405,6 +3569,15 @@ impl InfinigpuBackend {
                 log::warn!(
                     "vulkan submit ctx={ctx}: cmdlist names an unresolvable colour attachment — \
                      dropped"
+                );
+                self.ring_retired[ctx] = sc.seqno;
+                return;
+            }
+            // ABI 0.34: see the batch arm.
+            if !self.resolve_xfb_buffers(&mut fwd) {
+                log::warn!(
+                    "vulkan submit ctx={ctx}: cmdlist names an unresolvable transform-feedback \
+                     buffer — dropped"
                 );
                 self.ring_retired[ctx] = sc.seqno;
                 return;
@@ -5859,6 +6032,11 @@ mod tests {
             stencil_front: Default::default(),
             stencil_back: Default::default(),
             raster_flags2: 0,
+            // ABI 0.34: no transform-feedback capture — a zero-filled 0.34 tail, which is what every
+            // payload before it meant.
+            xfb_count: 0,
+            xfb_counter_count: 0,
+            xfb_indirect_count: 0,
             vertex_spirv_len: vspv.len() as u32,
             fragment_spirv_len: fspv.len() as u32,
             vertex_entry_len: ve.len() as u32,

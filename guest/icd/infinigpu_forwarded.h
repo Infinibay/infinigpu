@@ -410,6 +410,11 @@
  * custom depth range is well-formed. Clear ⇒ the host uses (0.0, 1.0), which is what every
  * vk::Viewport it built hardcoded before this field existed. */
 #define INFINIGPU_DRAW_DEPTH_RANGE_SET 0x1u
+/* ABI 0.34: this draw's vertex count comes from a transform-feedback counter buffer
+ * (vkCmdDrawIndirectByteCountEXT / glDrawTransformFeedback), and DrawCmdWire::count is meaningless
+ * for it. The parameters ride the submit's XfbIndirectDrawWire array, which names the draw index —
+ * a host that finds the bit with no matching record must refuse rather than fall back to `count`. */
+#define INFINIGPU_DRAW_INDIRECT_BYTE_COUNT 0x2u
 
 /* Mirror of infinigpu_abi::wire::attr_flags (ABI 0.23 — VertexAttrWire.flags): which vertex-input
  * STREAM the attribute is fetched from. One bit today, 31 free.
@@ -466,6 +471,8 @@ struct DrawCmdWire;
 struct TextureDescWire;
 struct ColorAttachmentWire;
 struct StencilFaceWire;
+struct XfbBufferWire;
+struct XfbIndirectDrawWire;
 
 /*
  * Serialize a forwarded draw into `out` (capacity `cap` bytes). Layout (matches ForwardedDrawTail):
@@ -574,6 +581,13 @@ infinigpu_forwarded_set_pass_flags(uint8_t *payload, size_t n, bool first_in_pas
  * OpenGL 3.1 minimum for GL_MAX_DRAW_BUFFERS. */
 #define INFINIGPU_MAX_EXTRA_COLOR_ATT 7u
 
+/* ABI 0.34: how many transform-feedback buffers one payload may carry. Exactly the
+ * `maxTransformFeedbackBuffers = 4` the ICD advertises in infinigpu_physical_device.c — the two
+ * numbers are the same promise and must not drift, or a capture would silently lose a stream the
+ * driver said it would take. Counter buffers and counter-driven draws are bounded by the same value:
+ * a counter belongs to a buffer, and a draw reads one counter. */
+#define INFINIGPU_MAX_XFB_BUFFERS 4u
+
 size_t infinigpu_encode_forwarded_cmdlist(
     uint8_t *out, size_t cap,
     uint32_t width, uint32_t height, const float bg[4], uint64_t scanout_addr,
@@ -619,7 +633,16 @@ size_t infinigpu_encode_forwarded_cmdlist(
     const struct StencilFaceWire *stencil_front, const struct StencilFaceWire *stencil_back,
     /* ABI 0.33 — the raster_flags overflow word: rasterizer discard, the primitive-restart PIPELINE
      * bit, and the 2-bit line mode. 0 ⇒ rasterization on, restart off, default line mode. */
-    uint32_t raster_flags2);
+    uint32_t raster_flags2,
+    /* ABI 0.34 TRANSFORM FEEDBACK. Three trailing arrays, appended after the ColorAttachmentWire
+     * records: the capture OUTPUT buffers, the COUNTER buffers, and the counter-driven draws. All
+     * NULL/0 ⇒ no capture, which is what every payload before 0.34 meant, so the bytes are unchanged.
+     * The buffers are named by REGISTER_BLOB res_id — capture is the first thing on this wire the
+     * host WRITES, and reaching the guest's own pages is what makes the varyings visible without a
+     * return channel. */
+    const struct XfbBufferWire *xfb_out, uint32_t xfb_out_count,
+    const struct XfbBufferWire *xfb_counters, uint32_t xfb_counter_count,
+    const struct XfbIndirectDrawWire *xfb_indirect, uint32_t xfb_indirect_count);
 
 /* ---- ABI 0.24 SEGMENT BATCHING -------------------------------------------------------------- */
 

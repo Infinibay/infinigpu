@@ -271,6 +271,47 @@ pub struct DrawCmd {
     /// GTK4's GSK renderer draws every operation of a frame as `vkCmdDraw(6, n_ops, 0, op_index)` with
     /// the operation's geometry in per-instance attributes, so this IS the operation selector.
     pub first_instance: u32,
+    /// **This draw's VERTEX COUNT comes from a transform-feedback counter** (ABI 0.34), not from
+    /// [`Self::count`] — `vkCmdDrawIndirectByteCountEXT` / `glDrawTransformFeedback`. Its parameters
+    /// are in the submit's [`Geometry::xfb_indirect`] record naming this draw's index; `count` is 0
+    /// and MUST NOT be used.
+    ///
+    /// `false` is every draw before 0.34 and every ordinary draw after it.
+    pub indirect_byte_count: bool,
+}
+
+/// **One transform-feedback buffer** (ABI 0.34) — a capture OUTPUT buffer or a COUNTER — already
+/// resolved to the guest's own pages.
+///
+/// `guest` is a host-mapped address into the VM's RAM, exactly like an [`ExtraColorTarget`]'s
+/// `guest_pixels`: the decoder turns the wire's `res_id` into it, so nothing downstream re-derives
+/// which resource a capture belongs to. It is the DESTINATION — capture is the first thing this wire
+/// carries that the host writes rather than reads.
+#[derive(Debug, Clone, Copy)]
+pub struct XfbBuffer {
+    /// Host-mapped address of the guest's pages for this buffer. Valid for `size` bytes.
+    pub guest: usize,
+    /// Bytes available. A host MUST NOT capture past it — the guest sized the region and a shader
+    /// that streams out more must be truncated, not allowed to run into the next allocation.
+    pub size: usize,
+    /// The transform-feedback binding (for an output) or counter index (for a counter) the guest
+    /// bound this buffer at.
+    pub binding: u32,
+}
+
+/// **One counter-driven draw** (ABI 0.34) — `vkCmdDrawIndirectByteCountEXT`'s parameters, paired to
+/// its [`DrawCmd`] by index rather than by position.
+#[derive(Debug, Clone, Copy)]
+pub struct XfbIndirectDraw {
+    /// Index into [`Geometry::draws`] of the draw these belong to.
+    pub draw_index: u32,
+    /// Index into [`Geometry::xfb_counters`] of the buffer holding the byte count.
+    pub counter_index: u32,
+    /// Extra byte offset added before reading the counter — the guest's `counterOffset`.
+    pub counter_offset: u32,
+    /// Bytes per captured vertex; the count is `counterValue / vertexStride`. Never 0 (the guest ICD
+    /// refuses a zero stride, and the decoder rejects one that arrives anyway).
+    pub vertex_stride: u32,
 }
 
 /// Depth-test state for a forwarded mesh (Phase-2d). Applies to the whole draw list. When present
@@ -383,6 +424,21 @@ pub struct Geometry<'a> {
     /// into the pipeline (`primitiveRestartEnable` lives in the input-assembly state), so it is part of
     /// the [`PipelineKey`].
     pub input_flags: u32,
+    /// **Transform-feedback OUTPUT buffers** this submit captures into (ABI 0.34). Empty ⇒ no
+    /// capture, which is every payload before 0.34.
+    ///
+    /// Non-empty means the host MUST wrap this segment's draws in
+    /// `vkCmdBegin`/`EndTransformFeedbackEXT` and leave the varyings in these buffers' guest pages.
+    /// A host that cannot (no `VK_EXT_transform_feedback`) must REFUSE the submit: replaying it
+    /// uncaptured hands the guest an untouched buffer and a success return, which is the exact bug
+    /// ABI 0.34 exists to close.
+    pub xfb: &'a [XfbBuffer],
+    /// **Transform-feedback COUNTER buffers** (ABI 0.34) — each stream's byte cursor, seeded into
+    /// `vkCmdBeginTransformFeedbackEXT` and written back by `vkCmdEndTransformFeedbackEXT`. Empty is
+    /// legal and means every stream starts at offset 0.
+    pub xfb_counters: &'a [XfbBuffer],
+    /// **Counter-driven draws** (ABI 0.34), paired to [`Self::draws`] by index. Empty ⇒ none.
+    pub xfb_indirect: &'a [XfbIndirectDraw],
     /// [`infinigpu_abi::wire::stencil_flags`] bitfield (ABI 0.33) — the stencil test enable plus the
     /// residency bit. `0` ⇒ no stencil test, which is what every payload before 0.33 meant, so a
     /// bufferless or older draw builds a depth-only pass exactly as it did.
@@ -1168,6 +1224,11 @@ pub struct HostGpu {
     /// The alignment a host pointer must satisfy to be imported (`minImportedHostPointerAlignment`,
     /// 4096 on NVIDIA); 0 when import is unsupported.
     host_ptr_align: u64,
+    /// `VK_EXT_transform_feedback`'s command table (ABI 0.34), present iff the device supports it.
+    /// `None` is a reason to REFUSE a submit that asks for capture — replaying it without capturing
+    /// would hand the guest an untouched buffer and a success return, which is the exact bug ABI 0.34
+    /// exists to close.
+    ext_xfb: Option<ash::ext::transform_feedback::Device>,
     /// Whether `VK_EXT_line_rasterization` was enabled on this device (ABI 0.33). Recorded because
     /// the extension is what makes a chained `VkPipelineRasterizationLineStateCreateInfoEXT` legal:
     /// without it the guest's requested line mode degrades to the implementation default, which is
@@ -2121,6 +2182,26 @@ fn custom_border_of(s: &SamplerCfg) -> Option<vk::SamplerCustomBorderColorCreate
             // will be sampled against, and a sampler is not bound to one image anyway.
             .format(vk::Format::UNDEFINED),
     )
+}
+
+/// Live transform-feedback capture for one segment (ABI 0.34) — the GPU-side buffers the guest's
+/// output and counter buffers are captured into, held from `xfb_begin` until `xfb_writeback`.
+///
+/// The buffers are HOST_VISIBLE|HOST_COHERENT rather than device-local, and that is a deliberate
+/// choice rather than a shortcut. The alternative is importing the guest's own pages with
+/// `VK_EXT_external_memory_host` and capturing straight into them — genuinely zero-copy, and the rule
+/// this driver's data plane otherwise follows. It is not used HERE because an imported host pointer
+/// must be page-aligned (`minImportedHostPointerAlignment`, 4096 on the A5000) and a transform-feedback
+/// buffer is an ordinary sub-allocation at whatever offset the app chose; making that work means
+/// importing the containing page range and carrying an intra-page offset, i.e. a second path with its
+/// own edge cases, for a feature that runs on approximately no frames. A mapped copy of a few KiB
+/// after the fence is the honest trade, and it is stated here so the next reader does not mistake it
+/// for an oversight.
+struct XfbCapture {
+    /// `(buffer, memory, mapping, size, guest_dst)` per OUTPUT buffer, in `Geometry::xfb` order.
+    out: Vec<(vk::Buffer, vk::DeviceMemory, *mut u8, usize, usize)>,
+    /// The same per COUNTER buffer, in `Geometry::xfb_counters` order.
+    ctr: Vec<(vk::Buffer, vk::DeviceMemory, *mut u8, usize, usize)>,
 }
 
 /// Set the three DYNAMIC stencil values for a segment (ABI 0.33).
@@ -3943,6 +4024,11 @@ impl HostGpu {
         // structs are query-filled then reused verbatim as the enable chain (supported == enabled).
         let want_border = has_ext(ash::ext::custom_border_color::NAME);
         let want_line = has_ext(ash::ext::line_rasterization::NAME);
+        // ABI 0.34: VK_EXT_transform_feedback, the extension the guest ICD advertises to satisfy
+        // Mesa's ES 3.0 gate. Without it enabled HERE the guest's capture would have nowhere to
+        // replay: the forwarded model runs the app's pipeline on this device, so a feature the guest
+        // claims and this device did not enable is a claim that cannot be honoured.
+        let want_xfb = has_ext(ash::ext::transform_feedback::NAME);
         // Enable the sub-features directly (the A5000 supports them); avoids a second
         // get_physical_device_features2 query. create_device errors (not hangs) on an unsupported one.
         let mut fborder = vk::PhysicalDeviceCustomBorderColorFeaturesEXT::default()
@@ -3951,11 +4037,20 @@ impl HostGpu {
         let mut fline = vk::PhysicalDeviceLineRasterizationFeaturesEXT::default()
             .rectangular_lines(true)
             .bresenham_lines(true);
+        // `geometry_streams` is deliberately NOT enabled: it needs the core `geometryShader` feature
+        // and the ICD advertises maxTransformFeedbackStreams = 1, so no guest payload can name a
+        // stream above 0. Enabling a capability nothing can reach would only widen what this device
+        // promises.
+        let mut fxfb =
+            vk::PhysicalDeviceTransformFeedbackFeaturesEXT::default().transform_feedback(true);
         if want_border {
             enabled_exts.push(ash::ext::custom_border_color::NAME.as_ptr());
         }
         if want_line {
             enabled_exts.push(ash::ext::line_rasterization::NAME.as_ptr());
+        }
+        if want_xfb {
+            enabled_exts.push(ash::ext::transform_feedback::NAME.as_ptr());
         }
 
         let priorities = [1.0f32];
@@ -3972,6 +4067,9 @@ impl HostGpu {
         if want_line {
             features2 = features2.push_next(&mut fline);
         }
+        if want_xfb {
+            features2 = features2.push_next(&mut fxfb);
+        }
         let dci = vk::DeviceCreateInfo::default()
             .queue_create_infos(&qcis)
             .enabled_extension_names(&enabled_exts)
@@ -3982,6 +4080,11 @@ impl HostGpu {
 
         let external_fd =
             want_fd.then(|| ash::khr::external_memory_fd::Device::new(&instance, &device));
+        // ABI 0.34: the transform-feedback command table, kept as loaded entry points rather than a
+        // bool — a caller that has it cannot call the wrong device's functions by accident, and its
+        // absence is a reason to REFUSE a capture, never to replay one silently uncaptured.
+        let ext_xfb =
+            want_xfb.then(|| ash::ext::transform_feedback::Device::new(&instance, &device));
 
         // Fix D: build the host-pointer-import loader and read the required alignment.
         let (ext_mem_host, host_ptr_align) = if want_mem_host {
@@ -4095,6 +4198,7 @@ impl HostGpu {
                 .unwrap_or(0),
             ext_mem_host,
             host_ptr_align,
+            ext_xfb,
             line_raster_supported: want_line,
             depth_format,
             ext_mem_fd,
@@ -5377,6 +5481,234 @@ impl HostGpu {
                     }
                 }
                 Err(e)
+            }
+        }
+    }
+
+    /// Open a transform-feedback capture for this segment (ABI 0.34): create one mapped buffer per
+    /// guest output and counter buffer, seed the counters from the guest's current values, bind them
+    /// and record `vkCmdBeginTransformFeedbackEXT`. Returns `None` when the segment captures nothing.
+    ///
+    /// Must be called INSIDE the render pass and before the first draw — Vulkan scopes the bracket to
+    /// a render-pass instance.
+    ///
+    /// # Safety
+    /// `cmd` must be recording inside a render pass; the caller is in the same `unsafe` block as the
+    /// draws that follow.
+    unsafe fn xfb_begin(&self, cmd: vk::CommandBuffer, g: &Geometry<'_>) -> R<Option<XfbCapture>> {
+        if g.xfb.is_empty() && g.xfb_counters.is_empty() {
+            return Ok(None);
+        }
+        // Refuse rather than replay uncaptured. A guest that asked for capture and got a successful
+        // submit with an untouched buffer is the precise failure ABI 0.34 exists to end, and a host
+        // without the extension cannot do better by trying.
+        let Some(xfb) = self.ext_xfb.as_ref() else {
+            return Err("segment asks for transform-feedback capture but this device has no \
+                        VK_EXT_transform_feedback — refusing rather than replaying it uncaptured"
+                .into());
+        };
+        let mut cap = XfbCapture { out: Vec::new(), ctr: Vec::new() };
+        // Build BOTH lists before recording anything, so a failure half-way frees its own partials
+        // rather than leaving a command buffer referencing a buffer that was never made.
+        let build = |list: &mut Vec<(vk::Buffer, vk::DeviceMemory, *mut u8, usize, usize)>,
+                     src: &[XfbBuffer],
+                     usage: vk::BufferUsageFlags|
+         -> R<()> {
+            for b in src {
+                let (buf, mem, map) = self.make_mapped_buffer(b.size as u64, usage)?;
+                list.push((buf, mem, map, b.size, b.guest));
+            }
+            Ok(())
+        };
+        let made = (|| -> R<()> {
+            build(
+                &mut cap.out,
+                g.xfb,
+                vk::BufferUsageFlags::TRANSFORM_FEEDBACK_BUFFER_EXT,
+            )?;
+            build(
+                &mut cap.ctr,
+                g.xfb_counters,
+                vk::BufferUsageFlags::TRANSFORM_FEEDBACK_COUNTER_BUFFER_EXT,
+            )?;
+            Ok(())
+        })();
+        if let Err(e) = made {
+            self.xfb_destroy(&cap);
+            return Err(e);
+        }
+        // SEED each counter from the guest's current value. This is what makes capture RESUMABLE:
+        // glPauseTransformFeedback leaves a byte cursor in the counter and the next Begin must
+        // continue from it, not restart at 0 and overwrite what the first half captured.
+        //
+        // **THE VALUE IS CLAMPED, and that is a security bound, not tidiness.** The counter is the
+        // byte offset the GPU resumes writing at, it is read by the GPU rather than by this code, and
+        // it comes from guest memory the guest can write at any moment. Seeded verbatim, a counter of
+        // 0xFFFFFFFF makes the capture write that far past a buffer this host allocated — an
+        // out-of-bounds device write chosen by an untrusted VM, in a process serving other VMs. There
+        // is no way to bound-check a value the GPU dereferences later, so it is bounded HERE, where
+        // the copy happens: past the end of the matching output buffer becomes exactly the end, which
+        // means "already full, capture nothing more" — the fail-closed answer.
+        //
+        // A counter with no matching output buffer (a counter-driven draw whose capture happened in
+        // an earlier submit) has nothing to bound against, so it is clamped to that buffer's own
+        // size: it is only ever divided by a vertex stride to produce a draw count, and a count
+        // bounded by the bytes the guest granted is the most the capture could have written.
+        for (i, c) in cap.ctr.iter().enumerate() {
+            let limit = cap
+                .out
+                .iter()
+                .find(|o| g.xfb.iter().any(|b| b.binding == g.xfb_counters[i].binding && b.size == o.3))
+                .map(|o| o.3)
+                .unwrap_or(g.xfb_counters[i].size) as u32;
+            // SAFETY: `guest` is a host mapping of the VM's RAM the decoder range-validated to at
+            // least 4 bytes (a counter's size is fixed at 4 by the guest ICD and checked non-zero by
+            // the decoder), and it is read here as a plain u32.
+            let raw = unsafe { std::ptr::read_unaligned(g.xfb_counters[i].guest as *const u32) };
+            let seeded = raw.min(limit);
+            if seeded != raw {
+                log::warn!(
+                    "transform-feedback counter {} held {raw} for a {limit}-byte capture region — \
+                     clamped; a counter past its buffer would be an out-of-bounds device write",
+                    g.xfb_counters[i].binding
+                );
+            }
+            // SAFETY: `c.2` maps at least 4 bytes of HOST_COHERENT memory made just above.
+            unsafe { std::ptr::write_unaligned(c.2 as *mut u32, seeded) };
+        }
+        // ash 0.38 ships no safe wrappers for this extension — only the raw entry points — so the
+        // three commands go through `fp()`. The pointer/length pairs are built from the same Vecs the
+        // capture holds, so a length can never disagree with the array it describes.
+        let out_bufs: Vec<vk::Buffer> = cap.out.iter().map(|o| o.0).collect();
+        if !out_bufs.is_empty() {
+            let offsets = vec![0u64; out_bufs.len()];
+            let sizes: Vec<u64> = cap.out.iter().map(|o| o.3 as u64).collect();
+            // SAFETY: `cmd` is recording inside a render pass, the three arrays are the same length,
+            // and every buffer was created with TRANSFORM_FEEDBACK_BUFFER_EXT usage above.
+            unsafe {
+                (xfb.fp().cmd_bind_transform_feedback_buffers_ext)(
+                    cmd,
+                    0,
+                    out_bufs.len() as u32,
+                    out_bufs.as_ptr(),
+                    offsets.as_ptr(),
+                    sizes.as_ptr(),
+                )
+            };
+        }
+        let ctr_bufs: Vec<vk::Buffer> = cap.ctr.iter().map(|c| c.0).collect();
+        let ctr_offsets = vec![0u64; ctr_bufs.len()];
+        // A zero counter count is legal and means "every stream starts at 0"; Vulkan then requires
+        // NULL pointers, not dangling ones into an empty Vec.
+        let (cb, co) = if ctr_bufs.is_empty() {
+            (std::ptr::null(), std::ptr::null())
+        } else {
+            (ctr_bufs.as_ptr(), ctr_offsets.as_ptr())
+        };
+        // SAFETY: as above; the bracket is closed by `xfb_end` before the render pass ends.
+        unsafe {
+            (xfb.fp().cmd_begin_transform_feedback_ext)(cmd, 0, ctr_bufs.len() as u32, cb, co)
+        };
+        Ok(Some(cap))
+    }
+
+    /// Close the capture bracket (ABI 0.34). Must be called before `cmd_end_render_pass`, and always
+    /// once `xfb_begin` returned `Some` — an unclosed bracket is invalid usage, not a lost capture.
+    ///
+    /// # Safety
+    /// Same contract as [`Self::xfb_begin`].
+    unsafe fn xfb_end(&self, cmd: vk::CommandBuffer, cap: &XfbCapture) {
+        let Some(xfb) = self.ext_xfb.as_ref() else { return };
+        let ctr_bufs: Vec<vk::Buffer> = cap.ctr.iter().map(|c| c.0).collect();
+        let ctr_offsets = vec![0u64; ctr_bufs.len()];
+        let (cb, co) = if ctr_bufs.is_empty() {
+            (std::ptr::null(), std::ptr::null())
+        } else {
+            (ctr_bufs.as_ptr(), ctr_offsets.as_ptr())
+        };
+        // SAFETY: mirrors `xfb_begin` — same command buffer, same render pass, same arrays.
+        unsafe { (xfb.fp().cmd_end_transform_feedback_ext)(cmd, 0, ctr_bufs.len() as u32, cb, co) };
+    }
+
+    /// Copy the captured varyings and the final counter values into the guest's own pages, then
+    /// destroy the capture (ABI 0.34). Call AFTER the fence: the copy reads what the GPU wrote.
+    fn xfb_writeback(&self, cap: XfbCapture) {
+        for &(_, _, map, size, guest) in cap.out.iter().chain(cap.ctr.iter()) {
+            // SAFETY: `map` is `size` bytes of HOST_COHERENT memory this process mapped, `guest` is a
+            // host mapping of the VM's RAM the decoder range-validated to at least `size`, and the
+            // GPU work that wrote `map` is complete (the caller waited the fence). The two never
+            // overlap: one is device memory, the other is the guest's memfd.
+            unsafe { std::ptr::copy_nonoverlapping(map as *const u8, guest as *mut u8, size) };
+        }
+        self.xfb_destroy(&cap);
+    }
+
+    /// Free a capture's GPU objects. Separate from [`Self::xfb_writeback`] so the error paths in
+    /// `xfb_begin` — which have nothing to write back — can use it too.
+    fn xfb_destroy(&self, cap: &XfbCapture) {
+        let dev = &self.device;
+        for &(buf, mem, ..) in cap.out.iter().chain(cap.ctr.iter()) {
+            // SAFETY: both were made by `make_mapped_buffer` and no GPU work references them any
+            // more — either the fence has been waited, or nothing was ever recorded against them.
+            unsafe {
+                dev.destroy_buffer(buf, None);
+                dev.unmap_memory(mem);
+                dev.free_memory(mem, None);
+            }
+        }
+    }
+
+    /// A HOST_VISIBLE|HOST_COHERENT buffer of `size` bytes, mapped for the whole of its life. Used by
+    /// the transform-feedback capture; see [`XfbCapture`] for why capture uses host-visible memory.
+    fn make_mapped_buffer(
+        &self,
+        size: u64,
+        usage: vk::BufferUsageFlags,
+    ) -> R<(vk::Buffer, vk::DeviceMemory, *mut u8)> {
+        let dev = &self.device;
+        // SAFETY: ordinary Vulkan object creation; every partial is freed on the failing path below
+        // so a mid-way error leaks nothing.
+        unsafe {
+            let buf = dev.create_buffer(
+                &vk::BufferCreateInfo::default()
+                    .size(size.max(4))
+                    .usage(usage)
+                    .sharing_mode(vk::SharingMode::EXCLUSIVE),
+                None,
+            )?;
+            let req = dev.get_buffer_memory_requirements(buf);
+            let idx = match self.find_mem(
+                req.memory_type_bits,
+                vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
+            ) {
+                Ok(i) => i,
+                Err(e) => {
+                    dev.destroy_buffer(buf, None);
+                    return Err(e);
+                }
+            };
+            let mem = match dev.allocate_memory(
+                &vk::MemoryAllocateInfo::default().allocation_size(req.size).memory_type_index(idx),
+                None,
+            ) {
+                Ok(m) => m,
+                Err(e) => {
+                    dev.destroy_buffer(buf, None);
+                    return Err(e.into());
+                }
+            };
+            if let Err(e) = dev.bind_buffer_memory(buf, mem, 0) {
+                dev.destroy_buffer(buf, None);
+                dev.free_memory(mem, None);
+                return Err(e.into());
+            }
+            match dev.map_memory(mem, 0, req.size, vk::MemoryMapFlags::empty()) {
+                Ok(p) => Ok((buf, mem, p as *mut u8)),
+                Err(e) => {
+                    dev.destroy_buffer(buf, None);
+                    dev.free_memory(mem, None);
+                    Err(e.into())
+                }
             }
         }
     }
@@ -7689,7 +8021,7 @@ impl HostGpu {
             if !draw.extra_targets.is_empty() && !matches!(load, PassLoad::Resident) {
                 unsafe { self.stage_extra_seeds(ss, draw)? };
             }
-            self.record_forwarded_frame(
+            let xfb_cap = self.record_forwarded_frame(
                 ss,
                 render_pass,
                 framebuffer,
@@ -7720,6 +8052,12 @@ impl HostGpu {
             }
             t_submit = bd.map(|_| Instant::now());
             self.wait_fence(ss.fence)?;
+            // ABI 0.34: the varyings exist only in GPU memory until now. Written back HERE, after the
+            // fence and before anything else can observe the buffers, so the guest sees the capture
+            // as complete the moment the submit is.
+            if let Some(c) = xfb_cap {
+                self.xfb_writeback(c);
+            }
             self.retire_upload_staging();
             Ok(())
         })();
@@ -8094,6 +8432,11 @@ impl HostGpu {
 
         // One fallible block so a single cleanup arm covers every exit — a `?` here would leak the
         // pools/buffers already built (they have no Drop impl).
+        // ABI 0.34: every segment of a batch may open its own transform-feedback capture, and they
+        // all complete at the ONE fence this batch waits — so they accumulate here and are written
+        // back together below. Declared outside the fallible block so the cleanup arm can free them
+        // on a failure path too.
+        let mut xfb_caps: Vec<XfbCapture> = Vec::new();
         let build_and_submit: R<()> = (|| {
             self.begin_frame_cmd(ss)?;
             for (i, s) in segs.iter().enumerate() {
@@ -8165,7 +8508,9 @@ impl HostGpu {
                 if i == 0 && !s.draw.extra_targets.is_empty() {
                     unsafe { self.stage_extra_seeds(ss, &s.draw)? };
                 }
-                self.record_forwarded_segment(
+                // ABI 0.34: every segment of a batch may capture, so the captures accumulate and are
+                // written back together after the ONE fence this batch waits.
+                if let Some(c) = self.record_forwarded_segment(
                     ss,
                     render_pass,
                     framebuffer,
@@ -8179,7 +8524,9 @@ impl HostGpu {
                     &s.draw,
                     geoms[i].as_ref(),
                     descs[i].as_ref(),
-                )?;
+                )? {
+                    xfb_caps.push(c);
+                }
             }
             self.end_frame_cmd(
                 ss,
@@ -8202,9 +8549,21 @@ impl HostGpu {
             }
             t_submit = bd.map(|_| Instant::now());
             self.wait_fence(ss.fence)?;
+            // ABI 0.34: every segment's capture completes at this one fence. Written back HERE, in
+            // record order, so a batch behaves exactly like the same segments submitted one at a
+            // time — which is the contract batching is allowed to change nothing else about.
+            for c in xfb_caps.drain(..) {
+                self.xfb_writeback(c);
+            }
             self.retire_upload_staging();
             Ok(())
         })();
+        // A failure before the writeback leaves captures un-freed — they have no Drop impl — so the
+        // cleanup arm drains whatever is left. Freeing twice is impossible: the success path drained
+        // the Vec.
+        for c in xfb_caps.drain(..) {
+            self.xfb_destroy(&c);
+        }
         // The fence is no longer pending on any of these (on success it is signaled; on failure the
         // submit either never happened or the wait returned), so free them exactly once.
         for g in geoms.into_iter().flatten() {
@@ -10493,13 +10852,19 @@ impl HostGpu {
         descs: Option<&FrameDescriptors>,
         dst: vk::Buffer,
         dst_offset: u64,
-    ) -> R<()> {
+        // ABI 0.34: the segment's capture, if any — see `record_forwarded_segment`. The caller waits
+        // the fence, so it is the only place that may write it back.
+    ) -> R<Option<XfbCapture>> {
         self.begin_frame_cmd(ss)?;
-        self.record_forwarded_segment(
+        // ABI 0.34: the capture must survive until after the fence, and this helper's caller is what
+        // waits it — so it is handed back rather than dropped here, where the varyings are still only
+        // in GPU memory.
+        let cap = self.record_forwarded_segment(
             ss, render_pass, framebuffer, with_depth, pipeline, layout, width, height, bg, load,
             draw, geom, descs,
         )?;
-        self.end_frame_cmd(ss, width, height, write_back, dst, dst_offset)
+        self.end_frame_cmd(ss, width, height, write_back, dst, dst_offset)?;
+        Ok(cap)
     }
 
     /// Copy each LOADing ABI 0.32 extra attachment's CURRENT guest contents into its staging buffer,
@@ -10702,6 +11067,13 @@ impl HostGpu {
     /// Record ONE segment — texture uploads, the colour-image seed/barrier its `load` calls for, the
     /// render pass, and its draws — into an ALREADY-OPEN command buffer. Records no begin/end and no
     /// readback, so N of these compose into one submit (ABI 0.24 segment batching).
+    ///
+    /// Returns this segment's transform-feedback capture (ABI 0.34), or `None` when it captures
+    /// nothing. The caller must hold it until AFTER the fence and then call
+    /// [`Self::xfb_writeback`]: the varyings are in GPU memory until the work completes, and dropping
+    /// the value without writing back would leak the buffers as well as lose the capture. It is
+    /// returned rather than kept on the scratch because a BATCH records several segments into one
+    /// submit and each may capture — one field could only hold the last.
     #[allow(clippy::too_many_arguments)]
     fn record_forwarded_segment(
         &self,
@@ -10718,8 +11090,9 @@ impl HostGpu {
         draw: &ForwardedDraw,
         geom: Option<&GeometryGpu>,
         descs: Option<&FrameDescriptors>,
-    ) -> R<()> {
+    ) -> R<Option<XfbCapture>> {
         let dev = &self.device;
+        let mut xfb_cap: Option<XfbCapture> = None;
         unsafe {
             // Phase-2c: upload the texture BEFORE the render pass — transition UNDEFINED→TRANSFER_DST,
             // copy staging→image, transition TRANSFER_DST→SHADER_READ_ONLY so the fragment shader can
@@ -11227,7 +11600,11 @@ impl HostGpu {
                         }
                         None => false,
                     };
-                    for d in g.draws {
+                    // ABI 0.34: open the capture bracket before the first draw and inside the render
+                    // pass, which is the scope Vulkan gives it. `None` ⇒ this segment captures
+                    // nothing and everything below is byte-identical to the pre-0.34 path.
+                    xfb_cap = self.xfb_begin(ss.cmd, g)?;
+                    for (di, d) in g.draws.iter().enumerate() {
                         // ABI 0.22 per-draw DEPTH RANGE. Absent ⇒ `0.0..1.0`, which is both the GL/
                         // Vulkan default and what every payload before 0.22 meant, so an old guest
                         // renders bit-identically. It is deliberately independent of the `viewport[2]
@@ -11263,7 +11640,46 @@ impl HostGpu {
                         // ABI 0.23 `firstInstance` — this used to be a hardcoded `0`, which is why an
                         // instanced app's every instance fetched element 0 and why GSK's whole frame
                         // collapsed onto one operation. `0` still means exactly what it did.
-                        if indexed {
+                        // ABI 0.34: a counter-driven draw's vertex count lives in device memory the
+                        // GPU wrote, so it is issued as the real vkCmdDrawIndirectByteCountEXT rather
+                        // than resolved to a number here. `d.count` is 0 for such a draw and using it
+                        // would draw nothing while reporting success.
+                        if d.indirect_byte_count {
+                            let rec = g
+                                .xfb_indirect
+                                .iter()
+                                .find(|r| r.draw_index as usize == di)
+                                .ok_or_else(|| {
+                                    format!(
+                                        "draw {di} is flagged INDIRECT_BYTE_COUNT but the submit \
+                                         carries no matching record — refusing rather than falling \
+                                         back to a meaningless vertex count"
+                                    )
+                                })?;
+                            let ctr = xfb_cap
+                                .as_ref()
+                                .and_then(|c| c.ctr.get(rec.counter_index as usize))
+                                .ok_or_else(|| {
+                                    format!(
+                                        "draw {di} reads counter buffer {} which this submit did \
+                                         not carry",
+                                        rec.counter_index
+                                    )
+                                })?;
+                            let xfb = self.ext_xfb.as_ref().ok_or(
+                                "a counter-driven draw needs VK_EXT_transform_feedback, which this \
+                                 device does not have",
+                            )?;
+                            (xfb.fp().cmd_draw_indirect_byte_count_ext)(
+                                ss.cmd,
+                                inst,
+                                d.first_instance,
+                                ctr.0,
+                                rec.counter_offset as u64,
+                                0,
+                                rec.vertex_stride,
+                            );
+                        } else if indexed {
                             dev.cmd_draw_indexed(
                                 ss.cmd,
                                 d.count,
@@ -11283,9 +11699,14 @@ impl HostGpu {
                     dev.cmd_draw(ss.cmd, draw.vertex_count, 1, 0, 0);
                 }
             }
+            // ABI 0.34: close the bracket while still inside the render pass — an unclosed one is
+            // invalid usage, not merely a lost capture.
+            if let Some(c) = xfb_cap.as_ref() {
+                self.xfb_end(ss.cmd, c);
+            }
             dev.cmd_end_render_pass(ss.cmd);
         }
-        Ok(())
+        Ok(xfb_cap)
     }
 
     /// Fix D: import `[ptr, ptr+size)` (page-aligned host memory — e.g. the guest scanout in
@@ -14448,7 +14869,7 @@ mod tests {
             255, 0, /* row0: (255,0)   */ 0, 255, /* (0,255)   */
             255, 255, /* row1: (255,255) */ 0, 0, /* (0,0)     */
         ];
-        let draws = [DrawCmd { count: 6, instance_count: 1, first: 0, vertex_offset: 0, viewport: [0.0; 4], scissor: [0; 4], depth_range: None, first_instance: 0 }];
+        let draws = [DrawCmd { count: 6, instance_count: 1, first: 0, vertex_offset: 0, viewport: [0.0; 4], scissor: [0; 4], depth_range: None, first_instance: 0, indirect_byte_count: false }];
         let draw = ForwardedDraw {
             extra_targets: &[],
             vertex_spirv: &vs,
@@ -14675,6 +15096,111 @@ mod tests {
     /// glslang/glslc needed), forcing a single entry point named `main`. Lets these tests author
     /// real VBO-reading shaders offline, so the geometry path is exercised with actual meshes rather
     /// than only the built-in bufferless triangle.
+    /// Add transform-feedback capture decorations to a naga-emitted vertex module (ABI 0.34 tests).
+    ///
+    /// naga has no notion of transform feedback, and Vulkan will not capture from a pipeline whose
+    /// last pre-rasterization stage does not DECLARE what it streams out — attempting it is invalid
+    /// usage, and on the A5000 it is a lost device rather than an error return. zink emits these
+    /// decorations itself; this is the test's stand-in for that.
+    ///
+    /// Three edits, each into the section SPIR-V requires it in (capabilities, then execution modes,
+    /// then annotations — the module's logical layout is ordered and a misplaced instruction is as
+    /// invalid as a missing one):
+    ///   * `OpCapability TransformFeedback`
+    ///   * `OpExecutionMode <entry> Xfb`
+    ///   * `OpDecorate <builtin-position> XfbBuffer 0 / XfbStride <stride> / Offset 0`
+    ///
+    /// The variable to capture is found by its `BuiltIn Position` decoration rather than by position
+    /// in the module, so a naga version that reorders its output does not silently decorate the wrong
+    /// id and capture something else.
+    fn add_xfb_decorations(words: &[u32], stride: u32) -> Vec<u32> {
+        const OP_CAPABILITY: u16 = 17;
+        const OP_EXECUTION_MODE: u16 = 16;
+        const OP_ENTRY_POINT: u16 = 15;
+        const OP_DECORATE: u16 = 71;
+        const OP_MEMBER_DECORATE: u16 = 72;
+        const CAP_TRANSFORM_FEEDBACK: u32 = 53;
+        const EXEC_MODE_XFB: u32 = 11;
+        const DEC_BUILTIN: u32 = 11;
+        const DEC_OFFSET: u32 = 35;
+        const DEC_XFB_BUFFER: u32 = 36;
+        const DEC_XFB_STRIDE: u32 = 37;
+        const BUILTIN_POSITION: u32 = 0;
+
+        // Walk once to find the entry point's id and the id decorated BuiltIn Position.
+        let (mut entry, mut pos) = (None, None);
+        let mut i = 5;
+        while i < words.len() {
+            let len = (words[i] >> 16) as usize;
+            let op = (words[i] & 0xffff) as u16;
+            if len == 0 || i + len > words.len() {
+                break;
+            }
+            if op == OP_ENTRY_POINT && len >= 3 {
+                entry = Some(words[i + 2]);
+            }
+            if op == OP_DECORATE && len >= 4 && words[i + 2] == DEC_BUILTIN
+                && words[i + 3] == BUILTIN_POSITION
+            {
+                pos = Some(words[i + 1]);
+            }
+            i += len;
+        }
+        let (entry, pos) = match (entry, pos) {
+            (Some(e), Some(p)) => (e, p),
+            _ => panic!("naga module has no entry point or no BuiltIn Position to capture"),
+        };
+
+        // Insert each instruction at the END of the section SPIR-V requires it in. The boundaries
+        // are computed by scanning rather than assumed to be adjacent: naga emits NO OpExecutionMode
+        // at all for a vertex shader (they are only required for fragment and compute), so "after the
+        // last execution mode" has to fall back to "after the last entry point", which is where the
+        // section starts.
+        let inst = |op: u16, ops: &[u32]| -> Vec<u32> {
+            let mut v = vec![((ops.len() as u32 + 1) << 16) | op as u32];
+            v.extend_from_slice(ops);
+            v
+        };
+        let (mut cap_at, mut mode_at, mut dec_at) = (5usize, 5usize, 0usize);
+        let mut i = 5;
+        while i < words.len() {
+            let len = (words[i] >> 16) as usize;
+            let op = (words[i] & 0xffff) as u16;
+            if len == 0 || i + len > words.len() {
+                break;
+            }
+            match op {
+                OP_CAPABILITY => cap_at = i + len,
+                OP_ENTRY_POINT | OP_EXECUTION_MODE => mode_at = i + len,
+                OP_DECORATE | OP_MEMBER_DECORATE => dec_at = i + len,
+                _ => {}
+            }
+            i += len;
+        }
+        assert!(
+            dec_at > 0 && mode_at > 5,
+            "the module carries no annotations or no entry point — nothing this patcher can extend"
+        );
+        // Build the three insertions, then splice them in from the LAST offset backwards so an
+        // earlier splice cannot shift a later offset out from under it.
+        let mut out = words.to_vec();
+        let decs: Vec<u32> = inst(OP_DECORATE, &[pos, DEC_XFB_BUFFER, 0])
+            .into_iter()
+            .chain(inst(OP_DECORATE, &[pos, DEC_XFB_STRIDE, stride]))
+            .chain(inst(OP_DECORATE, &[pos, DEC_OFFSET, 0]))
+            .collect();
+        let mut splices = [
+            (dec_at, decs),
+            (mode_at, inst(OP_EXECUTION_MODE, &[entry, EXEC_MODE_XFB])),
+            (cap_at, inst(OP_CAPABILITY, &[CAP_TRANSFORM_FEEDBACK])),
+        ];
+        splices.sort_by(|a, b| b.0.cmp(&a.0));
+        for (at, ins) in splices {
+            out.splice(at..at, ins);
+        }
+        out
+    }
+
     fn compile_wgsl(src: &str, stage: naga::ShaderStage) -> Vec<u32> {
         let module = naga::front::wgsl::parse_str(src).expect("wgsl parse");
         let info = naga::valid::Validator::new(
@@ -14761,7 +15287,7 @@ fn main(@location(0) c: vec3<f32>) -> @location(0) vec4<f32> {
             [0.0, -0.6, 0.0, 0.0, 1.0],  // top-center   = blue
         ]);
         let attrs = mesh_attrs();
-        let draws = [DrawCmd { count: 3, instance_count: 1, first: 0, vertex_offset: 0, viewport: [0.0; 4], scissor: [0; 4], depth_range: None, first_instance: 0 }];
+        let draws = [DrawCmd { count: 3, instance_count: 1, first: 0, vertex_offset: 0, viewport: [0.0; 4], scissor: [0; 4], depth_range: None, first_instance: 0, indirect_byte_count: false }];
         let draw = ForwardedDraw {
             extra_targets: &[],
             vertex_spirv: &vs,
@@ -14886,9 +15412,9 @@ fn main(@location(0) c: vec3<f32>) -> @location(0) vec4<f32> {
         let hw = w as f32 / 2.0;
         let draws = [
             // Left half: red quad (vertices 0..3).
-            DrawCmd { count: 6, instance_count: 1, first: 0, vertex_offset: 0, viewport: [0.0, 0.0, hw, h as f32], scissor: [0; 4], depth_range: None, first_instance: 0 },
+            DrawCmd { count: 6, instance_count: 1, first: 0, vertex_offset: 0, viewport: [0.0, 0.0, hw, h as f32], scissor: [0; 4], depth_range: None, first_instance: 0, indirect_byte_count: false },
             // Right half: green quad (same 6 indices + vertex_offset 4 → vertices 4..7).
-            DrawCmd { count: 6, instance_count: 1, first: 0, vertex_offset: 4, viewport: [hw, 0.0, hw, h as f32], scissor: [0; 4], depth_range: None, first_instance: 0 },
+            DrawCmd { count: 6, instance_count: 1, first: 0, vertex_offset: 4, viewport: [hw, 0.0, hw, h as f32], scissor: [0; 4], depth_range: None, first_instance: 0, indirect_byte_count: false },
         ];
         let draw = ForwardedDraw {
             extra_targets: &[],
@@ -14983,8 +15509,8 @@ fn main(@location(0) c: vec3<f32>) -> @location(0) vec4<f32> {
         let verts: Vec<u8> = vv.iter().flat_map(|v| v.iter().flat_map(|f| f.to_le_bytes())).collect();
         // Draw NEAR (red) first, then FAR (green) — so painter's order (no depth) yields green.
         let draws = [
-            DrawCmd { count: 3, instance_count: 1, first: 0, vertex_offset: 0, viewport: [0.0; 4], scissor: [0; 4], depth_range: None, first_instance: 0 },
-            DrawCmd { count: 3, instance_count: 1, first: 3, vertex_offset: 0, viewport: [0.0; 4], scissor: [0; 4], depth_range: None, first_instance: 0 },
+            DrawCmd { count: 3, instance_count: 1, first: 0, vertex_offset: 0, viewport: [0.0; 4], scissor: [0; 4], depth_range: None, first_instance: 0, indirect_byte_count: false },
+            DrawCmd { count: 3, instance_count: 1, first: 3, vertex_offset: 0, viewport: [0.0; 4], scissor: [0; 4], depth_range: None, first_instance: 0, indirect_byte_count: false },
         ];
         let (w, h) = (128u32, 128u32);
         let bg = [0.0, 0.0, 0.0, 1.0];
@@ -15081,7 +15607,7 @@ fn main(@location(0) c: vec3<f32>) -> @location(0) vec4<f32> {
             [0.0, -0.25, 1.0, 1.0, 1.0],
         ]);
         let attrs = mesh_attrs();
-        let draws = [DrawCmd { count: 3, instance_count: 1, first: 0, vertex_offset: 0, viewport: [0.0; 4], scissor: [0; 4], depth_range: None, first_instance: 0 }];
+        let draws = [DrawCmd { count: 3, instance_count: 1, first: 0, vertex_offset: 0, viewport: [0.0; 4], scissor: [0; 4], depth_range: None, first_instance: 0, indirect_byte_count: false }];
         // Column-major mat4: columns are contiguous. Translation puts (tx,ty,tz) in the 4th column.
         let mat = |tx: f32, ty: f32| -> [u8; 64] {
             let m: [f32; 16] = [
@@ -15226,7 +15752,7 @@ fn main(@location(0) c: vec3<f32>) -> @location(0) vec4<f32> {
             255, 0, 0, 255, 0, 255, 0, 255, // row 0: red, green
             0, 0, 255, 255, 255, 255, 255, 255, // row 1: blue, white
         ];
-        let draws = [DrawCmd { count: 6, instance_count: 1, first: 0, vertex_offset: 0, viewport: [0.0; 4], scissor: [0; 4], depth_range: None, first_instance: 0 }];
+        let draws = [DrawCmd { count: 6, instance_count: 1, first: 0, vertex_offset: 0, viewport: [0.0; 4], scissor: [0; 4], depth_range: None, first_instance: 0, indirect_byte_count: false }];
         let draw = ForwardedDraw {
             extra_targets: &[],
             vertex_spirv: &vs,
@@ -15350,7 +15876,7 @@ fn main(@location(0) c: vec3<f32>) -> @location(0) vec4<f32> {
         let index_data: Vec<u8> = indices.iter().flat_map(|i| i.to_le_bytes()).collect();
         // One asymmetric texel, so any channel mix-up is legible.
         let tex_px: [u8; 4] = [200, 40, 10, 17];
-        let draws = [DrawCmd { count: 6, instance_count: 1, first: 0, vertex_offset: 0, viewport: [0.0; 4], scissor: [0; 4], depth_range: None, first_instance: 0 }];
+        let draws = [DrawCmd { count: 6, instance_count: 1, first: 0, vertex_offset: 0, viewport: [0.0; 4], scissor: [0; 4], depth_range: None, first_instance: 0, indirect_byte_count: false }];
 
         let sample_with = |swz: u32| -> [u8; 4] {
             let tex = [Texture {
@@ -15473,7 +15999,7 @@ fn main(@location(0) c: vec3<f32>) -> @location(0) vec4<f32> {
         let verts: Vec<u8> = quad.iter().flat_map(|v| v.iter().flat_map(|f| f.to_le_bytes())).collect();
         let indices: [u16; 6] = [0, 1, 2, 0, 2, 3];
         let index_data: Vec<u8> = indices.iter().flat_map(|i| i.to_le_bytes()).collect();
-        let draws = [DrawCmd { count: 6, instance_count: 1, first: 0, vertex_offset: 0, viewport: [0.0; 4], scissor: [0; 4], depth_range: None, first_instance: 0 }];
+        let draws = [DrawCmd { count: 6, instance_count: 1, first: 0, vertex_offset: 0, viewport: [0.0; 4], scissor: [0; 4], depth_range: None, first_instance: 0, indirect_byte_count: false }];
         let (w, h) = (64u32, 64u32);
         // What the target already holds when the segment starts: solid opaque blue.
         let preload: Vec<u8> = (0..(w * h) as usize).flat_map(|_| [0u8, 0, 255, 255]).collect();
@@ -15589,7 +16115,7 @@ fn main(@location(0) c: vec3<f32>) -> @location(0) vec4<f32> {
         let attrs = mesh_attrs();
         let indices: [u16; 6] = [0, 1, 2, 0, 2, 3];
         let index_data: Vec<u8> = indices.iter().flat_map(|i| i.to_le_bytes()).collect();
-        let draws = [DrawCmd { count: 6, instance_count: 1, first: 0, vertex_offset: 0, viewport: [0.0; 4], scissor: [0; 4], depth_range: None, first_instance: 0 }];
+        let draws = [DrawCmd { count: 6, instance_count: 1, first: 0, vertex_offset: 0, viewport: [0.0; 4], scissor: [0; 4], depth_range: None, first_instance: 0, indirect_byte_count: false }];
         // VkBlendFactor values verbatim, the way the wire carries them: CONSTANT_COLOR = 10,
         // CONSTANT_ALPHA = 12, ZERO = 0, VK_BLEND_OP_ADD = 0. This is the live capture from
         // blend-strings (`raster_flags = 0x401400ac`) reconstructed from its parts.
@@ -15723,7 +16249,7 @@ fn main(@location(0) c: vec3<f32>) -> @location(0) vec4<f32> {
             255, 0, 0, 255, /**/ 0, 255, 0, 255, //
             0, 0, 255, 255, /**/ 255, 255, 255, 255,
         ];
-        let draws = [DrawCmd { count: 6, instance_count: 1, first: 0, vertex_offset: 0, viewport: [0.0; 4], scissor: [0; 4], depth_range: None, first_instance: 0 }];
+        let draws = [DrawCmd { count: 6, instance_count: 1, first: 0, vertex_offset: 0, viewport: [0.0; 4], scissor: [0; 4], depth_range: None, first_instance: 0, indirect_byte_count: false }];
 
         let sample = |repeat_u: bool, repeat_v: bool| -> [u8; 4] {
             let tex = [Texture {
@@ -15855,7 +16381,7 @@ fn main(@location(0) c: vec3<f32>) -> @location(0) vec4<f32> {
         let verts: Vec<u8> = quad.iter().flat_map(|v| v.iter().flat_map(|f| f.to_le_bytes())).collect();
         let indices: [u16; 6] = [0, 1, 2, 0, 2, 3];
         let index_data: Vec<u8> = indices.iter().flat_map(|i| i.to_le_bytes()).collect();
-        let draws = [DrawCmd { count: 6, instance_count: 1, first: 0, vertex_offset: 0, viewport: [0.0; 4], scissor: [0; 4], depth_range: None, first_instance: 0 }];
+        let draws = [DrawCmd { count: 6, instance_count: 1, first: 0, vertex_offset: 0, viewport: [0.0; 4], scissor: [0; 4], depth_range: None, first_instance: 0, indirect_byte_count: false }];
 
         let sample = |tag: u32, texels: &[u16]| -> [u8; 4] {
             // The wire's own sizing authority, checked against what this test hands over — the exact
@@ -15981,7 +16507,7 @@ fn main(@location(0) c: vec3<f32>) -> @location(0) vec4<f32> {
         };
         let near_red = tri(0.3, [1.0, 0.0, 0.0]);
         let far_green = tri(0.7, [0.0, 1.0, 0.0]);
-        let draws = [DrawCmd { count: 3, instance_count: 1, first: 0, vertex_offset: 0, viewport: [0.0; 4], scissor: [0; 4], depth_range: None, first_instance: 0 }];
+        let draws = [DrawCmd { count: 3, instance_count: 1, first: 0, vertex_offset: 0, viewport: [0.0; 4], scissor: [0; 4], depth_range: None, first_instance: 0, indirect_byte_count: false }];
         let (w, h) = (64u32, 64u32);
 
         // One whole-pass submit into `target`, returning the frame it wrote back.
@@ -16128,9 +16654,9 @@ fn main(@location(0) c: vec3<f32>) -> @location(0) vec4<f32> {
             [-1.0, 1.0, 0.0, 0.0, 1.0, 0.0],
         ]);
         let tri_draws =
-            [DrawCmd { count: 3, instance_count: 1, first: 0, vertex_offset: 0, viewport: [0.0; 4], scissor: [0; 4], depth_range: None, first_instance: 0 }];
+            [DrawCmd { count: 3, instance_count: 1, first: 0, vertex_offset: 0, viewport: [0.0; 4], scissor: [0; 4], depth_range: None, first_instance: 0, indirect_byte_count: false }];
         let quad_draws =
-            [DrawCmd { count: 6, instance_count: 1, first: 0, vertex_offset: 0, viewport: [0.0; 4], scissor: [0; 4], depth_range: None, first_instance: 0 }];
+            [DrawCmd { count: 6, instance_count: 1, first: 0, vertex_offset: 0, viewport: [0.0; 4], scissor: [0; 4], depth_range: None, first_instance: 0, indirect_byte_count: false }];
         let (w, h) = (64u32, 64u32);
 
         // Both faces carry the same values: the geometry above is one winding, and Vulkan would apply
@@ -16244,6 +16770,142 @@ fn main(@location(0) c: vec3<f32>) -> @location(0) vec4<f32> {
         );
     }
 
+    /// **ABI 0.34 — transform feedback CAPTURES REAL VARYINGS onto the GPU and back into guest RAM.**
+    ///
+    /// This is the test A068 asked for by name: it asserts the captured bytes DIFFER from the
+    /// not-captured case, so it cannot be satisfied by a path that returns the buffer untouched —
+    /// which is exactly what the six empty entrypoints used to do while reporting success.
+    ///
+    /// The vertex shader is decorated with `xfb_buffer`/`xfb_offset`/`xfb_stride` (naga emits those
+    /// from a plain vertex output the way zink does), so the position of every vertex is streamed out.
+    /// The guest "buffer" is a plain host allocation standing in for the VM pages the decoder
+    /// normally resolves — the capture path writes through the same pointer either way.
+    ///
+    ///   * WITH capture — the buffer holds the three vertices' clip positions and the counter holds
+    ///     the byte count the GPU wrote.
+    ///   * WITHOUT — the same draw, no `xfb`/`xfb_counters`, and the buffer keeps the poison pattern
+    ///     it was filled with.
+    ///
+    /// A capture that silently did nothing leaves the two identical, which is the whole failure this
+    /// closes; asserting on a specific value would also pass if the host wrote a constant, so the
+    /// test checks the counter is a whole multiple of the stride AND that the bytes moved.
+    #[test]
+    #[ignore = "needs a Vulkan GPU"]
+    fn forwarded_transform_feedback_captures_varyings_on_gpu() {
+        let gpu = match HostGpu::open() {
+            Ok(g) => g,
+            Err(e) => {
+                eprintln!("skipping: no GPU ({e})");
+                return;
+            }
+        };
+        if gpu.ext_xfb.is_none() {
+            eprintln!("skipping: this device has no VK_EXT_transform_feedback");
+            return;
+        }
+        // One vec4 streamed out per vertex: 16 bytes of stride, three vertices, 48 bytes total.
+        const STRIDE: usize = 16;
+        const VERTS: usize = 3;
+        let vs = compile_wgsl(
+            "struct VOut { @builtin(position) pos: vec4<f32>, @location(0) color: vec3<f32> };\n\
+             @vertex fn main(@location(0) p: vec3<f32>, @location(1) c: vec3<f32>) -> VOut {\n\
+               return VOut(vec4<f32>(p, 1.0), c);\n}",
+            naga::ShaderStage::Vertex,
+        );
+        // The capture decorations naga cannot emit — see `add_xfb_decorations` for why the module is
+        // invalid to capture from without them.
+        let vs = add_xfb_decorations(&vs, STRIDE as u32);
+        let fs = compile_wgsl(MESH_FS, naga::ShaderStage::Fragment);
+        use infinigpu_abi::wire::vk_vformat as V;
+        let attrs = [
+            VertexAttr { location: 0, format: V::R32G32B32_SFLOAT, offset: 0, per_instance: false },
+            VertexAttr { location: 1, format: V::R32G32B32_SFLOAT, offset: 12, per_instance: false },
+        ];
+        let verts: Vec<u8> = [
+            [-0.6f32, 0.6, 0.0, 1.0, 0.0, 0.0],
+            [0.6, 0.6, 0.0, 0.0, 1.0, 0.0],
+            [0.0, -0.6, 0.0, 0.0, 0.0, 1.0],
+        ]
+        .iter()
+        .flat_map(|r| r.iter().flat_map(|f| f.to_le_bytes()))
+        .collect();
+        let draws =
+            [DrawCmd { count: 3, instance_count: 1, first: 0, vertex_offset: 0, viewport: [0.0; 4], scissor: [0; 4], depth_range: None, first_instance: 0, indirect_byte_count: false }];
+        let (w, h) = (64u32, 64u32);
+
+        // 0xA5 is a poison pattern, not a zero: "the host wrote nothing" and "the host wrote zeros"
+        // are different failures and must not look alike.
+        let run = |capture: bool| -> (Vec<u8>, u32) {
+            let mut out = vec![0xA5u8; STRIDE * VERTS];
+            // The counter starts at 0: a fresh glBeginTransformFeedback resumes from nothing. It is
+            // NOT poisoned like the output buffer — a counter is an OFFSET the GPU writes at, so a
+            // garbage value is an out-of-bounds write rather than a detectable "nothing happened",
+            // and the host clamps it for exactly that reason. Poison belongs where it can be read
+            // back, not where it is dereferenced.
+            let mut counter = [0u8; 4];
+            let xfb = [XfbBuffer { guest: out.as_mut_ptr() as usize, size: out.len(), binding: 0 }];
+            let ctr = [XfbBuffer { guest: counter.as_mut_ptr() as usize, size: 4, binding: 0 }];
+            let draw = ForwardedDraw {
+                extra_targets: &[],
+                vertex_spirv: &vs,
+                vertex_entry: c"main",
+                fragment_spirv: &fs,
+                fragment_entry: c"main",
+                vertex_count: 0,
+                topology: 0,
+                geometry: Some(Geometry {
+                    vertex_data: &verts,
+                    vertex_stride: 24,
+                    attrs: &attrs,
+                    draws: &draws,
+                    color_write_mask: 0xf,
+                    xfb: if capture { &xfb } else { &[] },
+                    xfb_counters: if capture { &ctr } else { &[] },
+                    ..Default::default()
+                }),
+            };
+            gpu.render_forwarded(w, h, [0.0, 0.0, 0.0, 1.0], &draw).expect("xfb render");
+            (out, u32::from_le_bytes(counter))
+        };
+
+        let (with_capture, written) = run(true);
+        let (without, _) = run(false);
+
+        assert_eq!(
+            without,
+            vec![0xA5u8; STRIDE * VERTS],
+            "the control must leave the buffer untouched — if it does not, this test is measuring \
+             something other than the capture"
+        );
+        assert_ne!(
+            with_capture, without,
+            "capture must CHANGE the buffer. Identical means the six transform-feedback entrypoints \
+             did nothing and the submit reported success anyway — the exact bug ABI 0.34 closes"
+        );
+        // The counter is the GPU's own answer to "how many bytes did I write", so it pins that the
+        // bytes came from the pipeline rather than from any host-side fill.
+        assert_eq!(
+            written as usize % STRIDE,
+            0,
+            "the counter must be a whole number of {STRIDE}-byte vertices, got {written}"
+        );
+        assert!(
+            written as usize >= STRIDE && written as usize <= STRIDE * VERTS,
+            "the counter must name between one and {VERTS} captured vertices, got {written}"
+        );
+        // And the capture is not a constant: the three vertices had different positions, so the
+        // three captured records must differ from each other.
+        assert_ne!(
+            &with_capture[0..STRIDE],
+            &with_capture[STRIDE..STRIDE * 2],
+            "two vertices with different positions must capture different bytes"
+        );
+        eprintln!(
+            "forwarded_transform_feedback_captures_varyings_on_gpu: OK \
+             ({written} bytes captured, control untouched)"
+        );
+    }
+
 
 
     /// **ABI 0.22 — the per-draw depth RANGE reaches the GPU and decides the depth test.** This is
@@ -16303,8 +16965,8 @@ fn main(@location(0) c: vec3<f32>) -> @location(0) vec4<f32> {
                 None => (None, None),
             };
             let draws = [
-                DrawCmd { count: 3, instance_count: 1, first: 0, vertex_offset: 0, viewport: [0.0; 4], scissor: [0; 4], depth_range: r0, first_instance: 0 },
-                DrawCmd { count: 3, instance_count: 1, first: 3, vertex_offset: 0, viewport: [0.0; 4], scissor: [0; 4], depth_range: r1, first_instance: 0 },
+                DrawCmd { count: 3, instance_count: 1, first: 0, vertex_offset: 0, viewport: [0.0; 4], scissor: [0; 4], depth_range: r0, first_instance: 0, indirect_byte_count: false },
+                DrawCmd { count: 3, instance_count: 1, first: 3, vertex_offset: 0, viewport: [0.0; 4], scissor: [0; 4], depth_range: r1, first_instance: 0, indirect_byte_count: false },
             ];
             let draw = ForwardedDraw {
                 extra_targets: &[],
@@ -16499,6 +17161,7 @@ fn main(@location(0) c: vec3<f32>) -> @location(0) vec4<f32> {
                 scissor: [0; 4],
                 depth_range: None,
                 first_instance,
+                indirect_byte_count: false,
             }])
         };
 
@@ -16548,6 +17211,7 @@ fn main(@location(0) c: vec3<f32>) -> @location(0) vec4<f32> {
             scissor: [0; 4],
             depth_range: None,
             first_instance: 0,
+            indirect_byte_count: false,
         }]);
         let expect = |col: [f32; 3]| -> [u8; 3] { [col[0] as u8 * 255, col[1] as u8 * 255, col[2] as u8 * 255] };
         for (i, (centre, col)) in QUADRANTS.iter().enumerate() {
@@ -16591,6 +17255,7 @@ fn main(@location(0) c: vec3<f32>) -> @location(0) vec4<f32> {
             scissor: [0; 4],
             depth_range: None,
             first_instance: 0,
+            indirect_byte_count: false,
         }];
         let flat = {
             let draw = ForwardedDraw {
@@ -16778,7 +17443,7 @@ fn main(@location(0) c: vec3<f32>) -> @location(0) vec4<f32> {
         let verts: Vec<u8> = quad.iter().flat_map(|v| v.iter().flat_map(|f| f.to_le_bytes())).collect();
         let indices: [u16; 6] = [0, 1, 2, 0, 2, 3];
         let index_data: Vec<u8> = indices.iter().flat_map(|i| i.to_le_bytes()).collect();
-        let draws = [DrawCmd { count: 6, instance_count: 1, first: 0, vertex_offset: 0, viewport: [0.0; 4], scissor: [0; 4], depth_range: None, first_instance: 0 }];
+        let draws = [DrawCmd { count: 6, instance_count: 1, first: 0, vertex_offset: 0, viewport: [0.0; 4], scissor: [0; 4], depth_range: None, first_instance: 0, indirect_byte_count: false }];
         let (w, h) = (128u32, 128u32);
         let bg = [0.0, 0.0, 0.0, 1.0];
         // Render a textured, indexed-quad frame over `px` (all other geometry identical across calls).
@@ -16912,7 +17577,7 @@ fn main(@location(0) c: vec3<f32>) -> @location(0) vec4<f32> {
         let verts: Vec<u8> = quad.iter().flat_map(|v| v.iter().flat_map(|f| f.to_le_bytes())).collect();
         let indices: [u16; 6] = [0, 1, 2, 0, 2, 3];
         let index_data: Vec<u8> = indices.iter().flat_map(|i| i.to_le_bytes()).collect();
-        let draws = [DrawCmd { count: 6, instance_count: 1, first: 0, vertex_offset: 0, viewport: [0.0; 4], scissor: [0; 4], depth_range: None, first_instance: 0 }];
+        let draws = [DrawCmd { count: 6, instance_count: 1, first: 0, vertex_offset: 0, viewport: [0.0; 4], scissor: [0; 4], depth_range: None, first_instance: 0, indirect_byte_count: false }];
         let (w, h) = (64u32, 64u32);
 
         // A 2x2 texture whose rows are padded to 4 texels — the shape of every accelerated client
@@ -17077,7 +17742,7 @@ fn main(@location(0) c: vec3<f32>) -> @location(0) vec4<f32> {
         let verts: Vec<u8> = quad.iter().flat_map(|v| v.iter().flat_map(|f| f.to_le_bytes())).collect();
         let indices: [u16; 6] = [0, 1, 2, 0, 2, 3];
         let index_data: Vec<u8> = indices.iter().flat_map(|i| i.to_le_bytes()).collect();
-        let draws = [DrawCmd { count: 6, instance_count: 1, first: 0, vertex_offset: 0, viewport: [0.0; 4], scissor: [0; 4], depth_range: None, first_instance: 0 }];
+        let draws = [DrawCmd { count: 6, instance_count: 1, first: 0, vertex_offset: 0, viewport: [0.0; 4], scissor: [0; 4], depth_range: None, first_instance: 0, indirect_byte_count: false }];
         let (w, h) = (64u32, 64u32);
         let render = || -> Frame {
             let textures = [Texture {
@@ -17254,7 +17919,7 @@ fn main(@location(0) c: vec3<f32>) -> @location(0) vec4<f32> {
         let verts: Vec<u8> = quad.iter().flat_map(|v| v.iter().flat_map(|f| f.to_le_bytes())).collect();
         let indices: [u16; 6] = [0, 1, 2, 0, 2, 3];
         let index_data: Vec<u8> = indices.iter().flat_map(|i| i.to_le_bytes()).collect();
-        let draws = [DrawCmd { count: 6, instance_count: 1, first: 0, vertex_offset: 0, viewport: [0.0; 4], scissor: [0; 4], depth_range: None, first_instance: 0 }];
+        let draws = [DrawCmd { count: 6, instance_count: 1, first: 0, vertex_offset: 0, viewport: [0.0; 4], scissor: [0; 4], depth_range: None, first_instance: 0, indirect_byte_count: false }];
         let (w, h) = (128u32, 128u32);
         let bg = [0.0, 0.0, 0.0, 1.0];
         // ONE identity for every frame below, exactly as a compositor window keeps one guest blob while
@@ -17383,7 +18048,7 @@ fn main(@location(0) c: vec3<f32>) -> @location(0) vec4<f32> {
         let tri: [[f32; 5]; 3] =
             [[0.0, -0.3, 1.0, 0.0, 0.0], [-0.3, 0.3, 1.0, 0.0, 0.0], [0.3, 0.3, 1.0, 0.0, 0.0]];
         let verts: Vec<u8> = tri.iter().flat_map(|v| v.iter().flat_map(|f| f.to_le_bytes())).collect();
-        let draws = [DrawCmd { count: 3, instance_count: 1, first: 0, vertex_offset: 0, viewport: [0.0; 4], scissor: [0; 4], depth_range: None, first_instance: 0 }];
+        let draws = [DrawCmd { count: 3, instance_count: 1, first: 0, vertex_offset: 0, viewport: [0.0; 4], scissor: [0; 4], depth_range: None, first_instance: 0, indirect_byte_count: false }];
         let (w, h) = (128u32, 128u32);
         let bg = [0.0, 0.0, 0.0, 1.0];
 
@@ -17478,7 +18143,7 @@ fn main(@location(0) c: vec3<f32>) -> @location(0) vec4<f32> {
         let tri: [[f32; 5]; 3] =
             [[0.0, -0.3, 1.0, 0.0, 0.0], [-0.3, 0.3, 1.0, 0.0, 0.0], [0.3, 0.3, 1.0, 0.0, 0.0]];
         let verts: Vec<u8> = tri.iter().flat_map(|v| v.iter().flat_map(|f| f.to_le_bytes())).collect();
-        let draws = [DrawCmd { count: 3, instance_count: 1, first: 0, vertex_offset: 0, viewport: [0.0; 4], scissor: [0; 4], depth_range: None, first_instance: 0 }];
+        let draws = [DrawCmd { count: 3, instance_count: 1, first: 0, vertex_offset: 0, viewport: [0.0; 4], scissor: [0; 4], depth_range: None, first_instance: 0, indirect_byte_count: false }];
         let (w, h) = (128u32, 128u32);
         let bg = [0.0, 0.0, 0.0, 1.0];
 
@@ -17574,7 +18239,7 @@ fn main(@location(0) c: vec3<f32>) -> @location(0) vec4<f32> {
         let tri: [[f32; 5]; 3] =
             [[0.0, -0.3, 1.0, 0.0, 0.0], [-0.3, 0.3, 1.0, 0.0, 0.0], [0.3, 0.3, 1.0, 0.0, 0.0]];
         let verts: Vec<u8> = tri.iter().flat_map(|v| v.iter().flat_map(|f| f.to_le_bytes())).collect();
-        let draws = [DrawCmd { count: 3, instance_count: 1, first: 0, vertex_offset: 0, viewport: [0.0; 4], scissor: [0; 4], depth_range: None, first_instance: 0 }];
+        let draws = [DrawCmd { count: 3, instance_count: 1, first: 0, vertex_offset: 0, viewport: [0.0; 4], scissor: [0; 4], depth_range: None, first_instance: 0, indirect_byte_count: false }];
         let (w, h) = (128u32, 128u32);
         let bg = [0.0, 0.0, 0.0, 1.0];
 
@@ -17687,7 +18352,7 @@ fn main(@location(0) c: vec3<f32>) -> @location(0) vec4<f32> {
             255, 0, 0, 255, 0, 255, 0, 255, // red, green
             0, 0, 255, 255, 255, 255, 255, 255, // blue, white
         ];
-        let draws = [DrawCmd { count: 6, instance_count: 1, first: 0, vertex_offset: 0, viewport: [0.0; 4], scissor: [0; 4], depth_range: None, first_instance: 0 }];
+        let draws = [DrawCmd { count: 6, instance_count: 1, first: 0, vertex_offset: 0, viewport: [0.0; 4], scissor: [0; 4], depth_range: None, first_instance: 0, indirect_byte_count: false }];
         let (w, h) = (128u32, 128u32);
         let bg = [0.0, 0.0, 0.0, 1.0];
 
@@ -17807,7 +18472,7 @@ fn main(@location(0) c: vec3<f32>) -> @location(0) vec4<f32> {
         let attrs = [VertexAttr { location: 0, format: V::R32G32_SFLOAT, offset: 0, per_instance: false }];
         let tri: [[f32; 2]; 3] = [[0.0, -0.6], [-0.6, 0.6], [0.6, 0.6]];
         let verts: Vec<u8> = tri.iter().flat_map(|v| v.iter().flat_map(|f| f.to_le_bytes())).collect();
-        let draws = [DrawCmd { count: 3, instance_count: 1, first: 0, vertex_offset: 0, viewport: [0.0; 4], scissor: [0; 4], depth_range: None, first_instance: 0 }];
+        let draws = [DrawCmd { count: 3, instance_count: 1, first: 0, vertex_offset: 0, viewport: [0.0; 4], scissor: [0; 4], depth_range: None, first_instance: 0, indirect_byte_count: false }];
         let (w, h) = (128u32, 128u32);
         let bg = [0.0, 0.0, 0.0, 1.0];
 
@@ -17890,7 +18555,7 @@ fn main(@location(0) c: vec3<f32>) -> @location(0) vec4<f32> {
         // A big centred triangle so the centre pixel is definitely covered.
         let tri: [[f32; 2]; 3] = [[0.0, -0.8], [-0.8, 0.8], [0.8, 0.8]];
         let verts: Vec<u8> = tri.iter().flat_map(|v| v.iter().flat_map(|f| f.to_le_bytes())).collect();
-        let draws = [DrawCmd { count: 3, instance_count: 1, first: 0, vertex_offset: 0, viewport: [0.0; 4], scissor: [0; 4], depth_range: None, first_instance: 0 }];
+        let draws = [DrawCmd { count: 3, instance_count: 1, first: 0, vertex_offset: 0, viewport: [0.0; 4], scissor: [0; 4], depth_range: None, first_instance: 0, indirect_byte_count: false }];
         let (w, h) = (64u32, 64u32);
         let bg = [1.0, 0.0, 0.0, 1.0]; // red background
 
@@ -17974,7 +18639,7 @@ fn main(@location(0) c: vec3<f32>) -> @location(0) vec4<f32> {
         let attrs = [VertexAttr { location: 0, format: V::R32G32_SFLOAT, offset: 0, per_instance: false }];
         let tri: [[f32; 2]; 3] = [[0.0, -0.8], [-0.8, 0.8], [0.8, 0.8]];
         let verts: Vec<u8> = tri.iter().flat_map(|v| v.iter().flat_map(|f| f.to_le_bytes())).collect();
-        let draws = [DrawCmd { count: 3, instance_count: 1, first: 0, vertex_offset: 0, viewport: [0.0; 4], scissor: [0; 4], depth_range: None, first_instance: 0 }];
+        let draws = [DrawCmd { count: 3, instance_count: 1, first: 0, vertex_offset: 0, viewport: [0.0; 4], scissor: [0; 4], depth_range: None, first_instance: 0, indirect_byte_count: false }];
         let (w, h) = (64u32, 64u32);
         let bg = [1.0, 0.0, 0.0, 1.0]; // red background
 
@@ -18063,7 +18728,7 @@ fn main(@location(0) c: vec3<f32>) -> @location(0) vec4<f32> {
         let attrs = [VertexAttr { location: 0, format: V::R32G32_SFLOAT, offset: 0, per_instance: false }];
         let tri: [[f32; 2]; 3] = [[0.0, -0.8], [-0.8, 0.8], [0.8, 0.8]];
         let verts: Vec<u8> = tri.iter().flat_map(|v| v.iter().flat_map(|f| f.to_le_bytes())).collect();
-        let draws = [DrawCmd { count: 3, instance_count: 1, first: 0, vertex_offset: 0, viewport: [0.0; 4], scissor: [0; 4], depth_range: None, first_instance: 0 }];
+        let draws = [DrawCmd { count: 3, instance_count: 1, first: 0, vertex_offset: 0, viewport: [0.0; 4], scissor: [0; 4], depth_range: None, first_instance: 0, indirect_byte_count: false }];
         let (w, h) = (64u32, 64u32);
         let bg = [1.0, 0.0, 0.0, 1.0]; // red background
 
@@ -18162,7 +18827,7 @@ fn main(@location(0) c: vec3<f32>) -> @location(0) vec4<f32> {
         let indices: [u16; 6] = [0, 1, 2, 0, 2, 3];
         let index_data: Vec<u8> = indices.iter().flat_map(|i| i.to_le_bytes()).collect();
         let red_px: [u8; 4] = [255, 0, 0, 255]; // 1×1 red texture
-        let draws = [DrawCmd { count: 6, instance_count: 1, first: 0, vertex_offset: 0, viewport: [0.0; 4], scissor: [0; 4], depth_range: None, first_instance: 0 }];
+        let draws = [DrawCmd { count: 6, instance_count: 1, first: 0, vertex_offset: 0, viewport: [0.0; 4], scissor: [0; 4], depth_range: None, first_instance: 0, indirect_byte_count: false }];
         let (w, h) = (64u32, 64u32);
         let bg = [0.0, 0.0, 0.0, 1.0];
 
@@ -18285,7 +18950,7 @@ fn main(@location(0) c: vec3<f32>) -> @location(0) vec4<f32> {
         let index_data: Vec<u8> = indices.iter().flat_map(|i| i.to_le_bytes()).collect();
         let red: [u8; 4] = [255, 0, 0, 255];
         let blue: [u8; 4] = [0, 0, 255, 255];
-        let draws = [DrawCmd { count: 6, instance_count: 1, first: 0, vertex_offset: 0, viewport: [0.0; 4], scissor: [0; 4], depth_range: None, first_instance: 0 }];
+        let draws = [DrawCmd { count: 6, instance_count: 1, first: 0, vertex_offset: 0, viewport: [0.0; 4], scissor: [0; 4], depth_range: None, first_instance: 0, indirect_byte_count: false }];
         let (w, h) = (64u32, 64u32);
         let bg = [0.0, 0.0, 0.0, 1.0];
         let nearest = SamplerCfg { linear: false, repeat: false, ..Default::default() };
@@ -18399,7 +19064,7 @@ fn main(@location(0) c: vec3<f32>) -> @location(0) vec4<f32> {
         let verts: Vec<u8> = quad.iter().flat_map(|v| v.iter().flat_map(|f| f.to_le_bytes())).collect();
         let indices: [u16; 6] = [0, 1, 2, 0, 2, 3];
         let index_data: Vec<u8> = indices.iter().flat_map(|i| i.to_le_bytes()).collect();
-        let draws = [DrawCmd { count: 6, instance_count: 1, first: 0, vertex_offset: 0, viewport: [0.0; 4], scissor: [0; 4], depth_range: None, first_instance: 0 }];
+        let draws = [DrawCmd { count: 6, instance_count: 1, first: 0, vertex_offset: 0, viewport: [0.0; 4], scissor: [0; 4], depth_range: None, first_instance: 0, indirect_byte_count: false }];
         let (w, h) = (64u32, 64u32);
         // Attachment 0 starts opaque blue and LOADs it; attachment 1 CLEARs to yellow.
         let preload: Vec<u8> = (0..(w * h) as usize).flat_map(|_| [0u8, 0, 255, 255]).collect();
@@ -18542,6 +19207,7 @@ fn main(@location(0) c: vec3<f32>) -> @location(0) vec4<f32> {
             scissor: [0; 4],
             depth_range: None,
             first_instance: 0,
+            indirect_byte_count: false,
         }];
         fn mk<'a>(
             vs: &'a [u32],
@@ -18734,6 +19400,7 @@ fn main(@location(0) c: vec3<f32>) -> @location(0) vec4<f32> {
             scissor: [0; 4],
             depth_range: None,
             first_instance: 0,
+            indirect_byte_count: false,
         }];
         fn mk2<'a>(
             vs: &'a [u32],
@@ -18885,6 +19552,7 @@ fn main(@location(0) c: vec3<f32>) -> @location(0) vec4<f32> {
             scissor: [0; 4],
             depth_range: None,
             first_instance: 0,
+            indirect_byte_count: false,
         }];
         let fixtures: Vec<(Vec<u8>, Vec<u8>)> = (0..N).map(|i| arena_band_fixture(i, N)).collect();
         let (w, h) = (128u32, 128u32);
@@ -19039,6 +19707,7 @@ fn main(@location(0) c: vec3<f32>) -> @location(0) vec4<f32> {
             scissor: [0; 4],
             depth_range: None,
             first_instance: 0,
+            indirect_byte_count: false,
         }];
         // Band `i` covers its own horizontal strip, samples its own 2x2 texture and tints it with its
         // own UBO — so texture, geometry and uniform all vary together, exactly as they do per segment
@@ -19233,6 +19902,7 @@ fn main(@location(0) c: vec3<f32>) -> @location(0) vec4<f32> {
             scissor: [0; 4],
             depth_range: None,
             first_instance: 0,
+            indirect_byte_count: false,
         }];
         let fixtures: Vec<(Vec<u8>, Vec<u8>)> = (0..N).map(|i| arena_band_fixture(i, N)).collect();
         // A `fn` rather than a closure: every borrow has to share ONE lifetime, which closure
@@ -19429,6 +20099,7 @@ fn main(@location(0) c: vec3<f32>) -> @location(0) vec4<f32> {
                 scissor: [0; 4],
                 depth_range: None,
                 first_instance: 0,
+                indirect_byte_count: false,
             }];
             let draw = ForwardedDraw {
                 extra_targets: &[],

@@ -869,6 +869,41 @@ struct ForwardedCmdListTail {
    * `0` ⇒ rasterization enabled, primitive restart off, default line mode — the pre-0.33 behaviour.
    */
   uint32_t raster_flags2;
+  /**
+   * **How many transform-feedback OUTPUT buffers this submit captures into** (ABI 0.34) — that
+   * many [`XfbBufferWire`] records follow the [`ColorAttachmentWire`] array. `0` ⇒ no capture,
+   * which is what every payload before 0.34 meant, so a zero-filled tail is unchanged.
+   *
+   * **Why it had to be built rather than retracted.** `VK_EXT_transform_feedback` is advertised
+   * with `.transformFeedback = true` — it is what satisfies Mesa's `ver_3_0` gate and therefore
+   * what makes this driver's OpenGL ES 3.0 claim true — while all six of its command entrypoints
+   * were empty bodies. An app that streams out vertices got untouched feedback buffers and a
+   * success return, and `infinigpu_query.c` then reported "primitives written = 0" as if it were a
+   * measurement. Advertise == implement.
+   */
+  uint32_t xfb_count;
+  /**
+   * **How many transform-feedback COUNTER buffers** (ABI 0.34) — that many further
+   * [`XfbBufferWire`] records follow the output ones, in `firstCounterBuffer` order.
+   *
+   * Counter buffers are what make capture RESUMABLE and what a counter-driven draw reads:
+   * `vkCmdBeginTransformFeedbackEXT` seeds each stream's write cursor from one, and
+   * `vkCmdEndTransformFeedbackEXT` writes the final byte count back into it. GL reaches them
+   * through `glPauseTransformFeedback`/`glResumeTransformFeedback` and `glDrawTransformFeedback`.
+   * `0` ⇒ the guest passed none, which Vulkan explicitly permits (capture then always starts at
+   * offset 0) and is the pre-0.34 meaning.
+   */
+  uint32_t xfb_counter_count;
+  /**
+   * **How many counter-driven draws** (ABI 0.34) — that many [`XfbIndirectDrawWire`] records
+   * follow the counter buffers. `0` ⇒ none, the pre-0.34 meaning.
+   *
+   * These ride a SIDE ARRAY rather than growing [`DrawCmdWire`] because they are rare and draws
+   * are not: a compositor frame carries hundreds of `DrawCmdWire`s and would pay the three extra
+   * words on every one of them for a feature almost nothing uses. The record names its own draw
+   * index, so the pairing is explicit rather than positional.
+   */
+  uint32_t xfb_indirect_count;
 };
 
 /**
@@ -1265,4 +1300,76 @@ struct ColorAttachmentWire {
    * cheaper than a clear it did not ask for — the rule [`depth_flags::LOAD`] already follows).
    */
   float clear[4];
+};
+
+/**
+ * **One transform-feedback buffer** (ABI 0.34) — an OUTPUT buffer the vertex stage captures into,
+ * or a COUNTER buffer holding a stream's byte cursor. 16 bytes, 4-aligned. Both kinds use this
+ * record; which array a record is in says which it is.
+ *
+ * The guest's pages are reached by `res_id`, exactly as an MRT extra attachment's are: the buffer is
+ * registered with `REGISTER_BLOB` and the host reads and WRITES its guest-backed pages directly
+ * (`ResourceTable::get(res_id).backing[0].addr` → `DmaTable::host_ptr`). That is what makes the
+ * captured varyings visible to the guest without a return channel on the wire — the same zero-copy
+ * path scanout writeback already uses, and the reason capture does not need the submit to reply.
+ */
+struct XfbBufferWire {
+  /**
+   * `REGISTER_BLOB` resource id of the guest buffer's backing pages. `0` is not a resource; a host
+   * MUST reject the submit rather than capture into nothing and report success.
+   */
+  uint32_t res_id;
+  /**
+   * Byte offset into that blob where this stream's region begins — the guest's
+   * `pOffsets[i]`/`pCounterBufferOffsets[i]`.
+   */
+  uint32_t offset;
+  /**
+   * Bytes available from `offset`. For an output buffer this is the guest's `pSizes[i]`, or the
+   * remainder of the buffer when it passed `VK_WHOLE_SIZE`; a host MUST NOT capture past it. For a
+   * counter buffer it is 4 — a counter is one `uint32`.
+   */
+  uint32_t size;
+  /**
+   * For an OUTPUT record, the transform-feedback binding the guest bound this buffer at
+   * (`firstBinding + i`). For a COUNTER record, the counter index (`firstCounterBuffer + i`).
+   */
+  uint32_t binding;
+};
+
+/**
+ * **One counter-driven draw** (ABI 0.34) — the wire form of `vkCmdDrawIndirectByteCountEXT`, i.e.
+ * GL's `glDrawTransformFeedback`: draw as many vertices as a previous capture actually wrote,
+ * without the CPU ever learning the number. 16 bytes, 4-aligned.
+ *
+ * **Why it cannot be resolved guest-side.** The vertex count is `counterValue / vertexStride`, and
+ * the counter was written BY THE GPU at the end of a previous capture. The guest ICD reads its
+ * indirect-draw parameters on the CPU at record time — correct for `vkCmdDrawIndirect`, whose buffer
+ * only a CPU can fill at GL 3.1 — but there is no correct CPU value here. So the whole draw is
+ * forwarded and the host, where the counter is live in device memory, issues the real
+ * `vkCmdDrawIndirectByteCountEXT`.
+ */
+struct XfbIndirectDrawWire {
+  /**
+   * Index into the submit's [`DrawCmdWire`] array of the draw these parameters belong to. The draw
+   * itself carries the instance count, first instance, viewport and scissor; only its VERTEX COUNT
+   * comes from here, and its [`draw_flags::INDIRECT_BYTE_COUNT`] bit says so.
+   */
+  uint32_t draw_index;
+  /**
+   * Index into this submit's COUNTER buffer array ([`ForwardedCmdListTail::xfb_counter_count`]) of
+   * the buffer holding the byte count.
+   */
+  uint32_t counter_index;
+  /**
+   * Additional byte offset added to the counter buffer's own `offset` before reading — the guest's
+   * `counterOffset`, which is separate from `counterBufferOffset` in Vulkan and means "skip this
+   * many bytes of already-consumed capture".
+   */
+  uint32_t counter_offset;
+  /**
+   * Bytes per captured vertex. The vertex count is `counterValue / vertexStride`; a zero stride
+   * would be a division by zero, so a host MUST reject it rather than guess.
+   */
+  uint32_t vertex_stride;
 };

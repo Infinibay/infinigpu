@@ -45,9 +45,14 @@
  *   PIPELINE_STATISTICS / GEOMETRY_SHADER_*     — zero. Exact, and exact for a structural
  *       reason: geometry shaders are GL 3.2, this driver forwards no geometry stage, so no
  *       geometry-shader primitive can exist.
- *   TRANSFORM_FEEDBACK_STREAM / written         — zero. Exact for the same kind of reason: this
- *       driver's transform-feedback commands are no-ops (infinigpu_cmd_buffer.c), so nothing is
- *       captured, and zero is what actually happened rather than a placeholder.
+ *   TRANSFORM_FEEDBACK_STREAM / written         — the assembled primitive count, same as `needed`.
+ *       ABI 0.34 made capture REAL, so the old answer here (a hardcoded zero, justified by the
+ *       commands being no-ops) became the wrong one the moment the varyings started landing: it
+ *       reported "nothing was captured" about a capture that happened. Written == needed is exact for
+ *       this driver's feature level — every primitive a draw assembles is captured, because the one
+ *       thing that could make the two differ is running out of buffer, and the guest ICD forwards the
+ *       buffer's own size so the host never captures past it. If a partial capture ever becomes
+ *       reachable, this has to read the host's counter instead of counting primitives.
  *   TRANSFORM_FEEDBACK_STREAM / needed          — the assembled primitive count, as above.
  *
  * The one type this cannot serve honestly is OCCLUSION, which is a rasterisation measurement
@@ -285,11 +290,18 @@ infinigpu_query_end(struct infinigpu_cmd_buffer *cmd, struct infinigpu_query_poo
       break;
    }
    case VK_QUERY_TYPE_TRANSFORM_FEEDBACK_STREAM_EXT:
-      out[0] = 0;        /* written: capture is a no-op in this driver, so genuinely none */
-      /* needed — the primitives that WOULD have been captured. Only stream 0 sees any: nothing here
-       * emits to a non-zero vertex stream (that takes a geometry shader, which this driver does not
-       * remote), so zero is the true answer for those rather than a stand-in. */
-      out[1] = cmd->query_stream == 0 ? prims : 0;
+      /* ABI 0.34: `written` == `needed`. This used to be a hardcoded 0 on the grounds that capture
+       * was a no-op — true then, and the wrong answer the moment the varyings started landing, since
+       * it reported "nothing was captured" about a capture that happened. The two counts can only
+       * diverge if a capture runs out of buffer, and they cannot here: the guest forwards each
+       * buffer's own size and the host never captures past it. If a partial capture becomes
+       * reachable, this must read the host's counter rather than counting primitives.
+       *
+       * Only stream 0 sees any: nothing here emits to a non-zero vertex stream (that takes a geometry
+       * shader, which this driver does not remote), so zero is the true answer for those rather than
+       * a stand-in. */
+      out[0] = cmd->query_stream == 0 ? prims : 0;
+      out[1] = out[0];
       break;
    case VK_QUERY_TYPE_OCCLUSION:
       /* Conservative: "something passed". See the header comment — this is the one type whose

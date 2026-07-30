@@ -117,7 +117,7 @@
  *
  * Raise this in lockstep with infinigpu_abi::ids::ABI_MIN_COMPAT_MINOR, which is the Rust side of
  * this same number and carries the reasoning for why the window is currently exact. */
-#define IGPU_ABI_MINOR_MIN   33u   /* stencil + raster_flags2 + custom border colour (ABI 0.33) */
+#define IGPU_ABI_MINOR_MIN   34u   /* transform-feedback capture on the wire (ABI 0.34) */
 #define GLOBAL_CTRL_ENABLE   0x1u
 
 /* wire enums (infinigpu-abi wire) */

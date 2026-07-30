@@ -70,7 +70,14 @@ _Static_assert(offsetof(struct ForwardedBatchTail, data_offset) == 4, "Forwarded
  * blend_constants[4], and to 128 B in 0.23 with the per-instance vertex stream instance_stride +
  * instance_data_len). The encoder in infinigpu_forwarded.c depends on these exact sizes so the
  * trailing sections land where the host decoder reads them. */
-_Static_assert(sizeof(struct ForwardedCmdListTail) == 184, "ForwardedCmdListTail size");
+_Static_assert(sizeof(struct ForwardedCmdListTail) == 196, "ForwardedCmdListTail size");
+/* ABI 0.34: the three transform-feedback counts (184 -> 196 B) and the two 16-byte trailing record
+ * types they size. Both are all-u32, so the payload stays 4-aligned through them. */
+_Static_assert(sizeof(struct XfbBufferWire) == 16, "XfbBufferWire size");
+_Static_assert(sizeof(struct XfbIndirectDrawWire) == 16, "XfbIndirectDrawWire size");
+_Static_assert(offsetof(struct ForwardedCmdListTail, xfb_count) == 184, "tail.xfb_count");
+_Static_assert(offsetof(struct ForwardedCmdListTail, xfb_counter_count) == 188, "tail.xfb_counter_count");
+_Static_assert(offsetof(struct ForwardedCmdListTail, xfb_indirect_count) == 192, "tail.xfb_indirect_count");
 /* ABI 0.33: stencil_flags + two StencilFaceWire faces + raster_flags2 (144 -> 184 B). The faces are
  * all-u32 so the tail stays padding-free and the trailing arrays stay 4-aligned. */
 _Static_assert(sizeof(struct StencilFaceWire) == 16, "StencilFaceWire size");

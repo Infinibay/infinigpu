@@ -97,7 +97,7 @@ mod layout_asserts {
     // raster_flags2, the overflow word for the states raster_flags had no bits left for). Its trailing
     // VertexAttrWire[]/DrawCmdWire[]/TextureDescWire[] arrays are 4-multiples so they stay 4-aligned,
     // and `[f32; 4]` is 4-aligned too, so appending it introduces no padding.
-    const _: () = assert!(size_of::<ForwardedCmdListTail>() == 184);
+    const _: () = assert!(size_of::<ForwardedCmdListTail>() == 196);
     const _: () = assert!(align_of::<ForwardedCmdListTail>() == 4);
     const _: () = assert!(offset_of!(ForwardedCmdListTail, push_const_len) == 48);
     const _: () = assert!(offset_of!(ForwardedCmdListTail, tex_count) == 52);
@@ -122,6 +122,15 @@ mod layout_asserts {
     const _: () = assert!(offset_of!(ForwardedCmdListTail, stencil_front) == 148); // 0.33
     const _: () = assert!(offset_of!(ForwardedCmdListTail, stencil_back) == 164); // 0.33
     const _: () = assert!(offset_of!(ForwardedCmdListTail, raster_flags2) == 180); // 0.33
+    const _: () = assert!(offset_of!(ForwardedCmdListTail, xfb_count) == 184); // 0.34
+    const _: () = assert!(offset_of!(ForwardedCmdListTail, xfb_counter_count) == 188); // 0.34
+    const _: () = assert!(offset_of!(ForwardedCmdListTail, xfb_indirect_count) == 192); // 0.34
+    // XfbBufferWire / XfbIndirectDrawWire (ABI 0.34): four u32 each, so both trailing arrays keep the
+    // payload 4-aligned exactly as the ColorAttachmentWire array before them does.
+    const _: () = assert!(size_of::<XfbBufferWire>() == 16);
+    const _: () = assert!(align_of::<XfbBufferWire>() == 4);
+    const _: () = assert!(size_of::<XfbIndirectDrawWire>() == 16);
+    const _: () = assert!(align_of::<XfbIndirectDrawWire>() == 4);
     // StencilFaceWire (ABI 0.33): four u32 — packed ops plus Vulkan's three full-width masks.
     const _: () = assert!(size_of::<StencilFaceWire>() == 16);
     const _: () = assert!(align_of::<StencilFaceWire>() == 4);
@@ -206,7 +215,7 @@ mod tests {
             abi_version(),
             (u32::from(ABI_MAJOR) << 16) | u32::from(ABI_MINOR)
         );
-        assert_eq!(abi_version(), 0x0000_0021); // 0.33
+        assert_eq!(abi_version(), 0x0000_0022); // 0.34
     }
 
     /// The compatibility window is exact in BOTH directions, and the reason it has to be is that
@@ -348,11 +357,12 @@ mod tests {
         // being misparsed as a 0.23 one (the arrays are carved by stride before every trailing blob).
         assert_eq!(size_of::<wire::VertexAttrWire>(), 16);
         assert_eq!(size_of::<wire::DrawCmdWire>(), 64);
-        // 184 since ABI 0.33 appended the stencil block + `raster_flags2` (144 in 0.32
+        // 196 since ABI 0.34 appended the three transform-feedback counts (184 in 0.33 with the
+        // stencil block + `raster_flags2`, 144 in 0.32
         // `extra_color_count`, 140 in 0.30 `input_flags`, 136 in 0.28 `polygon_mode`, 132 in 0.25
         // `raster_samples`); the 0.23 offsets above are unmoved, which is what keeps this test's
         // instance-stream assertions meaningful across the growth.
-        assert_eq!(size_of::<wire::ForwardedCmdListTail>(), 184);
+        assert_eq!(size_of::<wire::ForwardedCmdListTail>(), 196);
         assert_eq!(t.raster_samples, 0, "a zero-filled tail is single-sample, i.e. pre-0.25");
         assert_eq!(t.polygon_mode, 0, "a zero-filled tail is FILL, i.e. pre-0.28");
         assert_eq!(t.input_flags, 0, "a zero-filled tail restarts on nothing, i.e. pre-0.30");

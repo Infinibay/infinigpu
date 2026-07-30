@@ -38,6 +38,15 @@ infinigpu_cmd_reset_state(struct infinigpu_cmd_buffer *cmd)
    /* STENCIL RESIDENCY (ABI 0.33), same reasoning: no pass is open, so nothing wants stencil
     * preserved, and false ⇒ the host clears — the pre-0.33 behaviour and the fail-safe default. */
    cmd->stencil_load = false;
+   /* TRANSFORM FEEDBACK (ABI 0.34): no bracket open, no buffers bound, no counter-driven draws.
+    * Cleared per RECORDING rather than per bracket because a bind legitimately outlives one
+    * Begin/End pair, but nothing survives vkBeginCommandBuffer. */
+   cmd->xfb_active = false;
+   cmd->xfb_captured = false;
+   cmd->xfb_indirect_count = 0;
+   memset(cmd->xfb_buffers, 0, sizeof cmd->xfb_buffers);
+   memset(cmd->xfb_counters, 0, sizeof cmd->xfb_counters);
+   memset(cmd->xfb_indirect, 0, sizeof cmd->xfb_indirect);
    memset(cmd->dyn_blend_constants, 0, sizeof(cmd->dyn_blend_constants));
    cmd->draw_vertex_count = 0;
    cmd->draw_count = 0;
@@ -844,6 +853,12 @@ infinigpu_record_draw(struct infinigpu_cmd_buffer *cmd, uint32_t count,
       cmd->stencil_load = true;
    }
    struct infinigpu_draw *d = &cmd->draws[cmd->draw_count++];
+   /* ABI 0.34: a draw recorded inside a vkCmdBegin/EndTransformFeedbackEXT bracket CAPTURES. Latched
+    * at submit level because a bracket can open and close inside one segment, and the wire carries
+    * the capture per submit — a segment containing any captured draw must forward its buffers. */
+   if (cmd->xfb_active)
+      cmd->xfb_captured = true;
+   d->indirect_byte_count = false;
    d->count = count;
    d->instance_count = instance_count;
    d->first = first;
@@ -1977,44 +1992,220 @@ infinigpu_CmdUpdateBuffer(VkCommandBuffer commandBuffer, VkBuffer dstBuffer,
 }
 
 /* --- VK_EXT_transform_feedback command entrypoints ---------------------------------------------
- * We advertise VK_EXT_transform_feedback (infinigpu_physical_device.c) purely to satisfy the ES 3.0
- * version gate: zink turns have_EXT_transform_feedback into GL_EXT_transform_feedback, which Mesa's
- * compute_version_es2 REQUIRES for ver_3_0. The device extension carries these six command
- * entrypoints; they MUST be non-NULL or zink hits a NULL dispatch slot the instant it records any
- * transform-feedback (the exact SIGSEGV eglinfo triggered once the extension was advertised).
+ * We advertise VK_EXT_transform_feedback (infinigpu_physical_device.c) to satisfy the ES 3.0 version
+ * gate: zink turns have_EXT_transform_feedback into GL_EXT_transform_feedback, which Mesa's
+ * compute_version_es2 REQUIRES for ver_3_0.
  *
- * They are safe no-ops for now — the same "accept-as-no-op so the stream never NULL-derefs" contract
- * the dynamic-state stubs above use. Actual xfb capture (binding the counter/output buffers, wrapping
- * the draw in vkCmdBegin/EndTransformFeedbackEXT host-side, DMA-ing the varyings back like the SSBO
- * path already does) is a wire+replay follow-up. This is deliberate and low-risk for the desktop goal:
- * compositors (mutter/gnome-shell) and virtually all GL content never invoke transform feedback, so
- * the version unblocks with no regression; only an app that actually streams out vertices would see
- * empty feedback until the capture path is wired. Fail-safe, not fail-loud, matching the driver's
- * documented "advertise the cap, forward the state later" pattern (independentBlend, customBorderColor,
- * depthClipEnable). */
+ * ABI 0.34 MADE THAT ADVERTISEMENT TRUE. What was here was six empty bodies and a comment calling
+ * them "safe no-ops ... fail-safe, not fail-loud", on the grounds that compositors never stream out
+ * vertices. That reasoning covered the desktop and nothing else: an app that DID stream out got
+ * untouched feedback buffers plus a success return, and infinigpu_query.c reported "primitives
+ * written = 0" as if it were a measurement. Silence about a wrong answer is not fail-safe.
+ *
+ * The capture now rides the wire: the bound output and counter buffers go as REGISTER_BLOB res_ids
+ * (the same channel MRT's extra attachments use), the host wraps the segment's draws in
+ * vkCmdBegin/EndTransformFeedbackEXT, and the varyings land in the guest's OWN pages — capture is
+ * the first thing on this wire the host writes rather than reads, and reaching the guest pages
+ * directly is what makes the result visible without a return channel.
+ *
+ * The one thing that cannot be resolved here is vkCmdDrawIndirectByteCountEXT's vertex count: it is
+ * counterValue / vertexStride, and the counter was written BY THE GPU. So that draw is forwarded
+ * whole and the host, where the counter is live, issues the real command. */
+
+/* Resolve a VkBuffer into the memory identity a capture needs. The BUFFER POINTER is deliberately
+ * not retained — A114 proved a guest object named by a command buffer can be destroyed before submit
+ * — so what is recorded is the GEM handle + offset, which outlive the VkBuffer because the MEMORY
+ * does. Returns false for an unbound or NULL buffer, which the caller reports rather than captures
+ * into nothing. */
+static bool
+infinigpu_xfb_slot(struct infinigpu_xfb_buffer *slot, VkBuffer _buf, VkDeviceSize offset,
+                   VkDeviceSize size)
+{
+   VK_FROM_HANDLE(infinigpu_buffer, buf, _buf);
+   if (!buf || !buf->mem)
+      return false;
+   /* VK_WHOLE_SIZE means "to the end of the buffer" — resolve it HERE, where the buffer is still
+    * alive to answer, rather than sending a sentinel the host would have to interpret without it. */
+   const uint64_t avail = (buf->total_size > offset) ? (buf->total_size - offset) : 0;
+   const uint64_t want = (size == VK_WHOLE_SIZE) ? avail : size;
+   const uint64_t len = (want < avail) ? want : avail;
+   if (len == 0 || len > UINT32_MAX)
+      return false;
+   slot->gem_handle = buf->mem->gem_handle;
+   slot->mem_offset = (uint32_t)buf->offset;
+   slot->offset = (uint32_t)offset;
+   slot->size = (uint32_t)len;
+   slot->res_id = 0;   /* registered lazily at submit, then cached on the slot */
+   return true;
+}
+
 VKAPI_ATTR void VKAPI_CALL
 infinigpu_CmdBindTransformFeedbackBuffersEXT(VkCommandBuffer commandBuffer, uint32_t firstBinding,
                                              uint32_t bindingCount, const VkBuffer *pBuffers,
-                                             const VkDeviceSize *pOffsets, const VkDeviceSize *pSizes) { }
+                                             const VkDeviceSize *pOffsets, const VkDeviceSize *pSizes)
+{
+   VK_FROM_HANDLE(infinigpu_cmd_buffer, cmd, commandBuffer);
+   if (!pBuffers || !pOffsets)
+      return;
+   for (uint32_t i = 0; i < bindingCount; i++) {
+      const uint32_t b = firstBinding + i;
+      /* The bound count is what this driver ADVERTISES as maxTransformFeedbackBuffers, so a
+       * conformant app cannot exceed it. Refuse rather than drop: a capture missing one of its
+       * streams is a wrong answer, and the whole point of this work is not to give one silently. */
+      if (b >= INFINIGPU_MAX_XFB_BUFFERS) {
+         IGPU_TRACE("CmdBindTransformFeedbackBuffers: binding %u is beyond the advertised "
+                    "maxTransformFeedbackBuffers=%u — failing the submit", b,
+                    INFINIGPU_MAX_XFB_BUFFERS);
+         vk_command_buffer_set_error(&cmd->vk, VK_ERROR_UNKNOWN);
+         return;
+      }
+      const VkDeviceSize size = pSizes ? pSizes[i] : VK_WHOLE_SIZE;
+      if (!infinigpu_xfb_slot(&cmd->xfb_buffers[b], pBuffers[i], pOffsets[i], size)) {
+         IGPU_TRACE("CmdBindTransformFeedbackBuffers: binding %u has no bound memory — failing the "
+                    "submit rather than capturing nowhere", b);
+         vk_command_buffer_set_error(&cmd->vk, VK_ERROR_UNKNOWN);
+         return;
+      }
+   }
+}
 
+/* Open the capture bracket. The counter buffers are OPTIONAL in Vulkan (pCounterBuffers may be NULL,
+ * meaning "start every stream at offset 0"), and a NULL entry inside a non-NULL array is legal too —
+ * both are recorded as an empty slot rather than as an error. */
 VKAPI_ATTR void VKAPI_CALL
 infinigpu_CmdBeginTransformFeedbackEXT(VkCommandBuffer commandBuffer, uint32_t firstCounterBuffer,
                                        uint32_t counterBufferCount, const VkBuffer *pCounterBuffers,
-                                       const VkDeviceSize *pCounterBufferOffsets) { }
+                                       const VkDeviceSize *pCounterBufferOffsets)
+{
+   VK_FROM_HANDLE(infinigpu_cmd_buffer, cmd, commandBuffer);
+   cmd->xfb_active = true;
+   if (!pCounterBuffers)
+      return;
+   for (uint32_t i = 0; i < counterBufferCount; i++) {
+      const uint32_t c = firstCounterBuffer + i;
+      if (c >= INFINIGPU_MAX_XFB_BUFFERS)
+         break;
+      if (pCounterBuffers[i] == VK_NULL_HANDLE)
+         continue;
+      const VkDeviceSize off = pCounterBufferOffsets ? pCounterBufferOffsets[i] : 0;
+      /* A counter is one uint32. Sizing it exactly is what lets the host bounds-check the write it
+       * makes at End without trusting a length the guest chose. */
+      if (!infinigpu_xfb_slot(&cmd->xfb_counters[c], pCounterBuffers[i], off, 4)) {
+         IGPU_TRACE("CmdBeginTransformFeedback: counter %u has no bound memory — failing the submit",
+                    c);
+         vk_command_buffer_set_error(&cmd->vk, VK_ERROR_UNKNOWN);
+         return;
+      }
+   }
+}
 
+/* Close the bracket. The counter buffers named here are the ones the host writes the final byte
+ * count into; Vulkan allows a different set from Begin's, so they are merged into the same slots
+ * rather than replacing them — a slot named by either call must reach the host. */
 VKAPI_ATTR void VKAPI_CALL
 infinigpu_CmdEndTransformFeedbackEXT(VkCommandBuffer commandBuffer, uint32_t firstCounterBuffer,
                                      uint32_t counterBufferCount, const VkBuffer *pCounterBuffers,
-                                     const VkDeviceSize *pCounterBufferOffsets) { }
+                                     const VkDeviceSize *pCounterBufferOffsets)
+{
+   VK_FROM_HANDLE(infinigpu_cmd_buffer, cmd, commandBuffer);
+   if (pCounterBuffers) {
+      for (uint32_t i = 0; i < counterBufferCount; i++) {
+         const uint32_t c = firstCounterBuffer + i;
+         if (c >= INFINIGPU_MAX_XFB_BUFFERS || pCounterBuffers[i] == VK_NULL_HANDLE)
+            continue;
+         if (cmd->xfb_counters[c].gem_handle != 0)
+            continue;   /* already named at Begin — same buffer, keep the slot */
+         const VkDeviceSize off = pCounterBufferOffsets ? pCounterBufferOffsets[i] : 0;
+         if (!infinigpu_xfb_slot(&cmd->xfb_counters[c], pCounterBuffers[i], off, 4)) {
+            IGPU_TRACE("CmdEndTransformFeedback: counter %u has no bound memory — failing the submit",
+                       c);
+            vk_command_buffer_set_error(&cmd->vk, VK_ERROR_UNKNOWN);
+            return;
+         }
+      }
+   }
+   cmd->xfb_active = false;
+}
 
 /* The indexed-query pair (VK_EXT_transform_feedback xfb-stream queries) lives in infinigpu_query.c
  * with the rest of the query state, and shares the plain pair's recorder. */
 
-/* An xfb-counter-driven draw (glDrawTransformFeedback). Without the captured counter we cannot know
- * the vertex count, so this records nothing — the same fail-safe no-op. A real implementation reads
- * the counter buffer to derive vertexCount = counterValue / vertexStride and forwards a draw. */
+/* An xfb-counter-driven draw (glDrawTransformFeedback). ABI 0.34: no longer a no-op.
+ *
+ * The vertex count is counterValue / vertexStride and the counter was written by the GPU at the end
+ * of a previous capture, so no correct CPU-side value exists at record time — which is why this is
+ * forwarded whole instead of being resolved into an ordinary draw the way vkCmdDrawIndirect is. A
+ * DrawCmdWire is recorded with a zero count and the INDIRECT_BYTE_COUNT flag, and its real
+ * parameters ride the side array; the host issues the true vkCmdDrawIndirectByteCountEXT. */
 VKAPI_ATTR void VKAPI_CALL
 infinigpu_CmdDrawIndirectByteCountEXT(VkCommandBuffer commandBuffer, uint32_t instanceCount,
                                       uint32_t firstInstance, VkBuffer counterBuffer,
                                       VkDeviceSize counterBufferOffset, uint32_t counterOffset,
-                                      uint32_t vertexStride) { }
+                                      uint32_t vertexStride)
+{
+   VK_FROM_HANDLE(infinigpu_cmd_buffer, cmd, commandBuffer);
+   /* A zero stride would make the host divide by zero. It is a guest bug, not a wire ambiguity, so
+    * it fails here where the message can name the call. */
+   if (vertexStride == 0) {
+      IGPU_TRACE("CmdDrawIndirectByteCountEXT: vertexStride is 0 — the vertex count would be a "
+                 "division by zero; failing the submit");
+      vk_command_buffer_set_error(&cmd->vk, VK_ERROR_UNKNOWN);
+      return;
+   }
+   if (cmd->xfb_indirect_count >= INFINIGPU_MAX_XFB_BUFFERS) {
+      IGPU_TRACE("CmdDrawIndirectByteCountEXT: more than %u counter-driven draws in one recording — "
+                 "failing the submit", INFINIGPU_MAX_XFB_BUFFERS);
+      vk_command_buffer_set_error(&cmd->vk, VK_ERROR_UNKNOWN);
+      return;
+   }
+   /* The counter this draw reads has to reach the host as a counter buffer even if no
+    * Begin/EndTransformFeedback in THIS recording named it — the capture that filled it may have
+    * been a previous submit entirely, which is the normal glDrawTransformFeedback shape. Find its
+    * slot or claim a free one. */
+   struct infinigpu_xfb_buffer probe;
+   memset(&probe, 0, sizeof probe);
+   if (!infinigpu_xfb_slot(&probe, counterBuffer, counterBufferOffset, 4)) {
+      IGPU_TRACE("CmdDrawIndirectByteCountEXT: the counter buffer has no bound memory — failing the "
+                 "submit rather than drawing an arbitrary vertex count");
+      vk_command_buffer_set_error(&cmd->vk, VK_ERROR_UNKNOWN);
+      return;
+   }
+   uint32_t idx = UINT32_MAX;
+   for (uint32_t i = 0; i < INFINIGPU_MAX_XFB_BUFFERS; i++) {
+      if (cmd->xfb_counters[i].gem_handle == probe.gem_handle &&
+          cmd->xfb_counters[i].mem_offset == probe.mem_offset &&
+          cmd->xfb_counters[i].offset == probe.offset) {
+         idx = i;
+         break;
+      }
+   }
+   if (idx == UINT32_MAX) {
+      for (uint32_t i = 0; i < INFINIGPU_MAX_XFB_BUFFERS; i++) {
+         if (cmd->xfb_counters[i].gem_handle == 0) {
+            cmd->xfb_counters[i] = probe;
+            idx = i;
+            break;
+         }
+      }
+   }
+   if (idx == UINT32_MAX) {
+      IGPU_TRACE("CmdDrawIndirectByteCountEXT: no free counter slot (all %u in use) — failing the "
+                 "submit", INFINIGPU_MAX_XFB_BUFFERS);
+      vk_command_buffer_set_error(&cmd->vk, VK_ERROR_UNKNOWN);
+      return;
+   }
+   /* Record the draw itself with a zero vertex count: the count is the one thing that does NOT come
+    * from here. `infinigpu_record_draw` stamps the per-draw viewport/scissor/depth-range exactly as
+    * it does for any other draw, so a counter-driven draw is clipped and transformed like its
+    * neighbours. */
+   const uint32_t at = cmd->draw_count;
+   infinigpu_record_draw(cmd, 0, instanceCount, 0, firstInstance, 0, false);
+   if (cmd->draw_count == at)
+      return;   /* the recorder refused it (overflow) and has already failed the buffer */
+   cmd->draws[at].indirect_byte_count = true;
+   struct infinigpu_xfb_indirect *ind = &cmd->xfb_indirect[cmd->xfb_indirect_count++];
+   ind->draw_index = at;
+   ind->counter_index = idx;
+   ind->counter_offset = counterOffset;
+   ind->vertex_stride = vertexStride;
+}

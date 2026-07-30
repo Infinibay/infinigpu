@@ -1884,6 +1884,10 @@ infinigpu_replay_cmdlist(struct infinigpu_device *dev, struct infinigpu_cmd_buff
          draws[i].vp_max_depth = cmd->draws[i].depth_range[1];
          draws[i].draw_flags = INFINIGPU_DRAW_DEPTH_RANGE_SET;
       }
+      /* ABI 0.34: a counter-driven draw's vertex count is NOT in `count` — the flag says so, and the
+       * submit's XfbIndirectDrawWire array carries where it does come from. */
+      if (cmd->draws[i].indirect_byte_count)
+         draws[i].draw_flags |= INFINIGPU_DRAW_INDIRECT_BYTE_COUNT;
    }
 
    /* One line per occupied descriptor-set slot. This is how a human confirms from the journal alone that
@@ -2266,6 +2270,11 @@ infinigpu_replay_cmdlist(struct infinigpu_device *dev, struct infinigpu_cmd_buff
                        * built until further down; it is an upper bound on it, and `cap` is a
                        * worst case by contract. */
                       (size_t)cmd->extra_color_count * sizeof(struct ColorAttachmentWire) +
+                      /* ABI 0.34: the three transform-feedback arrays. Bounded by the advertised
+                       * maxTransformFeedbackBuffers rather than by a count computed below, for the
+                       * same reason the attachments above are — `cap` is a worst case by contract,
+                       * and a short one silently drops the tail of the payload. */
+                      3u * (size_t)INFINIGPU_MAX_XFB_BUFFERS * sizeof(struct XfbBufferWire) +
                       vlen + instlen + ilen + cmd->push_const_len + ubo_total_bytes + ssbo_len +
                       texpix_len;
    /* ABI 0.24: encode STRAIGHT INTO the open batch when this segment can join one, so batching costs
@@ -2490,6 +2499,82 @@ infinigpu_replay_cmdlist(struct infinigpu_device *dev, struct infinigpu_cmd_buff
                          att_refused, att_refusal);
    }
 
+   /* ABI 0.34 TRANSFORM FEEDBACK. Registered here, at submit, for the same reason the MRT extras are:
+    * REGISTER_BLOB needs a live GEM handle, and the res_id is cached on the slot so a capture that
+    * runs every frame registers once. A buffer that cannot be registered fails the submit — capturing
+    * into nothing while reporting success is the exact bug this whole feature closes.
+    *
+    * The arrays are built even when only a counter-driven DRAW needs them (no bracket in this
+    * recording), which is the ordinary glDrawTransformFeedback shape: the capture that filled the
+    * counter was a previous submit. */
+   struct XfbBufferWire xfb_out[INFINIGPU_MAX_XFB_BUFFERS];
+   struct XfbBufferWire xfb_ctr[INFINIGPU_MAX_XFB_BUFFERS];
+   struct XfbIndirectDrawWire xfb_ind[INFINIGPU_MAX_XFB_BUFFERS];
+   uint32_t xfb_out_count = 0, xfb_ctr_count = 0, xfb_ind_count = 0;
+   /* Counter slots are addressed BY INDEX from the indirect records, so the emitted array has to keep
+    * the slot numbering rather than compact it. This maps slot -> emitted position. */
+   uint32_t ctr_pos[INFINIGPU_MAX_XFB_BUFFERS];
+   for (uint32_t i = 0; i < INFINIGPU_MAX_XFB_BUFFERS; i++)
+      ctr_pos[i] = UINT32_MAX;
+   if (cmd->xfb_captured || cmd->xfb_indirect_count > 0) {
+      const int xfb_fd = dev->physical_device->drm_fd;
+      for (uint32_t i = 0; i < INFINIGPU_MAX_XFB_BUFFERS; i++) {
+         struct infinigpu_xfb_buffer *slots[2] = { &cmd->xfb_buffers[i], &cmd->xfb_counters[i] };
+         for (unsigned k = 0; k < 2; k++) {
+            struct infinigpu_xfb_buffer *b = slots[k];
+            if (b->gem_handle == 0)
+               continue;
+            /* Only forward the OUTPUT buffers when this segment actually captured; a bind that no
+             * draw used costs the host a bound buffer and a writeback for nothing. */
+            if (k == 0 && !cmd->xfb_captured)
+               continue;
+            if (b->res_id == 0) {
+               uint32_t got = 0;
+               if (infinigpu_register_blob(xfb_fd, b->gem_handle, b->mem_offset + b->offset,
+                                           b->size, &got) == 0)
+                  b->res_id = got;
+            }
+            if (b->res_id == 0) {
+               free(draws);
+               free(texpix);
+               free(packed);
+               free(packed_inst);
+               free(owned);
+               return IGPU_REFUSE(dev, VK_ERROR_UNKNOWN,
+                                  "transform-feedback %s buffer %u could not be registered as a host "
+                                  "blob — refusing the submit rather than capturing into nothing and "
+                                  "reporting success",
+                                  k == 0 ? "output" : "counter", i);
+            }
+            struct XfbBufferWire *w = (k == 0) ? &xfb_out[xfb_out_count] : &xfb_ctr[xfb_ctr_count];
+            w->res_id = b->res_id;
+            /* The blob already starts at the buffer's own offset, so the record's offset is 0 — the
+             * host reads the whole registered region. Keeping the split here rather than on the wire
+             * means the host never has to re-derive which of two offsets applies. */
+            w->offset = 0;
+            w->size = b->size;
+            w->binding = i;
+            if (k == 0) {
+               xfb_out_count++;
+            } else {
+               ctr_pos[i] = xfb_ctr_count++;
+            }
+         }
+      }
+      for (uint32_t i = 0; i < cmd->xfb_indirect_count; i++) {
+         const struct infinigpu_xfb_indirect *si = &cmd->xfb_indirect[i];
+         if (si->counter_index >= INFINIGPU_MAX_XFB_BUFFERS ||
+             ctr_pos[si->counter_index] == UINT32_MAX)
+            continue;   /* its counter was not forwarded; the draw's flag then has no record and the
+                         * host refuses the submit, which is the fail-closed answer */
+         xfb_ind[xfb_ind_count].draw_index = si->draw_index;
+         xfb_ind[xfb_ind_count].counter_index = ctr_pos[si->counter_index];
+         xfb_ind[xfb_ind_count].counter_offset = si->counter_offset;
+         xfb_ind[xfb_ind_count].vertex_stride = si->vertex_stride;
+         xfb_ind_count++;
+      }
+   }
+
    /* scanout_addr=0: the KMD overwrites it with the target BO's dma_addr. color_format from the
     * render-target image so an off-screen non-RGBA8 FBO (GLES3) is rendered in its own format. */
    IGPU_PERF_T0(t_ser);
@@ -2531,7 +2616,12 @@ infinigpu_replay_cmdlist(struct infinigpu_device *dev, struct infinigpu_cmd_buff
        * depth-only attachment exactly as it did before 0.33. */
       stencil_flags, stencil_on ? &sfront : NULL, stencil_on ? &sback : NULL,
       /* ABI 0.33: rasterizer discard + the primitive-restart PIPELINE bit + the line mode. */
-      raster_flags2);
+      raster_flags2,
+      /* ABI 0.34 TRANSFORM FEEDBACK: capture outputs, counters, and the counter-driven draws. All
+       * three empty ⇒ no capture, which is what every payload before 0.34 meant. */
+      xfb_out_count ? xfb_out : NULL, xfb_out_count,
+      xfb_ctr_count ? xfb_ctr : NULL, xfb_ctr_count,
+      xfb_ind_count ? xfb_ind : NULL, xfb_ind_count);
    if (igpu_perf_on) {
       perf_ser_ns = os_time_get_nano() - t_ser;
       igpu_perf_record(IGPU_PERF_SERIALIZE, perf_ser_ns);
@@ -2726,7 +2816,7 @@ infinigpu_forward_current_pass(struct infinigpu_device *dev,
          if (!payload)
             return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
 
-         /* scanout_addr=0: the KMD overwrites it with the target BO's dma_addr. color_format from the
+   /* scanout_addr=0: the KMD overwrites it with the target BO's dma_addr. color_format from the
           * render-target image (0=RGBA8 scanout default; non-zero = off-screen non-RGBA8 FBO). */
          const size_t n = infinigpu_encode_forwarded(
             payload, cap, width, height, bg, 0,

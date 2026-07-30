@@ -85,6 +85,12 @@ static inline bool igpu_trace_enabled(void)
    } \
    (res); })
 
+/* The wire header, for the bounds this driver's own arrays must agree with (ABI 0.34's
+ * INFINIGPU_MAX_XFB_BUFFERS is the advertised maxTransformFeedbackBuffers, and a second copy here
+ * could drift from the encoder's). The dependency is one-way: infinigpu_forwarded.h includes nothing
+ * from this header. */
+#include "infinigpu_forwarded.h"
+
 #include "c11/threads.h"
 #include "util/list.h"
 
@@ -169,7 +175,7 @@ static inline bool igpu_trace_enabled(void)
  * VkPhysicalDevice at all, which sends the app to llvmpipe instead of to a black window. Raise both
  * in lockstep with the Rust constants at every bump. */
 #define INFINIGPU_ABI_MAJOR            0u
-#define INFINIGPU_ABI_MINOR            33u
+#define INFINIGPU_ABI_MINOR            34u
 #define INFINIGPU_ABI_MIN_COMPAT_MINOR 32u
 
 #ifdef __cplusplus
@@ -412,6 +418,30 @@ struct infinigpu_decl_desc {
  * (a handful per stage); overflowing only costs the filter, never correctness — see
  * `infinigpu_pipeline::decl_complete`. */
 #define INFINIGPU_MAX_DECL_DESCS 96
+
+/* ONE TRANSFORM-FEEDBACK BUFFER the app bound (ABI 0.34) — an output buffer or a counter.
+ *
+ * The BUFFER POINTER is deliberately not kept: A114 proved that a guest object referenced from a
+ * command buffer can be destroyed before submit, so what is recorded is the memory identity the
+ * capture actually needs — the GEM handle and offset that `REGISTER_BLOB` turns into a res_id — plus
+ * the res_id itself once obtained. Those stay valid because the MEMORY outlives the VkBuffer. */
+struct infinigpu_xfb_buffer {
+   uint32_t gem_handle;   /* 0 ⇒ this slot is empty */
+   uint32_t mem_offset;   /* byte offset of the buffer's region inside that GEM object */
+   uint32_t offset;       /* the app's pOffsets[i], relative to the buffer */
+   uint32_t size;         /* the app's pSizes[i], or the remaining bytes for VK_WHOLE_SIZE */
+   uint32_t res_id;       /* REGISTER_BLOB id, cached across submits (0 ⇒ not registered yet) */
+};
+
+/* ONE COUNTER-DRIVEN DRAW recorded in this command buffer (ABI 0.34) — vkCmdDrawIndirectByteCountEXT.
+ * `draw_index` names which entry of `cmd->draws` it belongs to, so the pairing on the wire is
+ * explicit rather than positional. */
+struct infinigpu_xfb_indirect {
+   uint32_t draw_index;
+   uint32_t counter_index;
+   uint32_t counter_offset;
+   uint32_t vertex_stride;
+};
 
 /* ONE FACE'S STENCIL STATE (ABI 0.33) — the ICD-internal form of VkStencilOpState, held by both the
  * pipeline (its static state) and the command buffer (what vkCmdSetStencil* set).
@@ -887,6 +917,10 @@ struct infinigpu_draw {
     * Cogl enables GL_SCISSOR_TEST for every non-empty clip stack and its bounding box is correct even
     * when the region also needs stencil, so dropping it let clipped content bleed (item-6). */
    int32_t scissor[4];
+   /* ABI 0.34: this draw's VERTEX COUNT comes from a transform-feedback counter, not from `count` —
+    * vkCmdDrawIndirectByteCountEXT. Its parameters are in the command buffer's `xfb_indirect` array,
+    * which names this draw by index. `count` is 0 for such a draw and must not be used. */
+   bool indirect_byte_count;
 };
 
 /* A snapshot of ONE render pass's forward-relevant state, captured at CmdEndRendering. A command
@@ -1105,6 +1139,18 @@ struct infinigpu_cmd_buffer {
     * state a transform-feedback-only pass is expressed with, and the one state in this group whose
     * omission ADDED geometry rather than losing it. */
    VkBool32 dyn_raster_discard;
+   /* TRANSFORM FEEDBACK (ABI 0.34). `xfb_active` is the vkCmdBegin/EndTransformFeedbackEXT bracket:
+    * only draws recorded inside it capture, which is exactly the guest semantics and what decides
+    * whether this submit carries a capture at all. The buffers survive the bracket (Vulkan lets a
+    * bind outlive one Begin/End pair), so they are cleared per command buffer, not per bracket. */
+   bool xfb_active;
+   /* True once any draw in this recording was inside a bracket — the submit-level answer, because a
+    * segment is what the wire carries and a bracket may open and close inside one. */
+   bool xfb_captured;
+   struct infinigpu_xfb_buffer xfb_buffers[INFINIGPU_MAX_XFB_BUFFERS];
+   struct infinigpu_xfb_buffer xfb_counters[INFINIGPU_MAX_XFB_BUFFERS];
+   uint32_t xfb_indirect_count;
+   struct infinigpu_xfb_indirect xfb_indirect[INFINIGPU_MAX_XFB_BUFFERS];
    /* Active query (vkCmdBeginQuery..vkCmdEndQuery). NULL when none is open. The primitive tally
     * accumulates in infinigpu_record_draw, so it counts exactly the draws inside the pair. */
    struct infinigpu_query_pool *query_pool;

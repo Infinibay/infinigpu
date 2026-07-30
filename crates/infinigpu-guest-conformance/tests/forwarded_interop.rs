@@ -37,7 +37,7 @@ fn c_encoder_sets_render_target_color_format() {
         &draws, &[], &[], &[], 0, &[], 0, 0, 0, /*color_write_mask*/ 0, /*clear_rect*/ None,
         /*blend_constants*/ None,
         /*extras*/ &[],
-        /*stencil*/ None, /*raster_flags2*/ 0,
+        /*stencil*/ None, /*raster_flags2*/ 0, /*xfb*/ (&[], &[], &[]),
     );
     assert_eq!(cfmt(&p2), fmt, "cmdlist encoder must carry the render-target format");
     // A zero (default) tag stays zero — backward compatible with the pre-0.16 scanout path.
@@ -191,7 +191,7 @@ fn c_cmdlist_encoder_decodes_through_the_host_decoder() {
         // a swapped channel or a half-word slip is legible.
         Some([0.25, 0.5, 0.75, 1.0]),
         /*extras*/ &[],
-        /*stencil*/ None, /*raster_flags2*/ 0,
+        /*stencil*/ None, /*raster_flags2*/ 0, /*xfb*/ (&[], &[], &[]),
     );
 
     let o = decode_forwarded_cmdlist(&payload, CAP).expect("C-encoded cmdlist must decode");
@@ -277,7 +277,7 @@ fn c_cmdlist_encoder_no_clear_rect_is_absent() {
         &[], &draws, &[], &[], &[], 0, /*ssbo*/ &[], 0, /*tex_binding*/ 0, 0,
         /*color_write_mask*/ 0, /*clear_rect*/ None, /*blend_constants*/ None,
         /*extras*/ &[],
-        /*stencil*/ None, /*raster_flags2*/ 0,
+        /*stencil*/ None, /*raster_flags2*/ 0, /*xfb*/ (&[], &[], &[]),
     );
     let g = decode_forwarded_cmdlist(&payload, CAP).expect("decodes").geometry.expect("geometry");
     assert_eq!(g.clear_rect, None, "no rect clear ⇒ the load-op is the whole story (pre-0.20)");
@@ -340,7 +340,7 @@ fn c_cmdlist_encoder_carries_the_abi_021_fields() {
         // because (0,0,0,0) is a legal glBlendColor and not a sentinel.
         Some([0.0; 4]),
         /*extras*/ &[],
-        /*stencil*/ None, /*raster_flags2*/ 0,
+        /*stencil*/ None, /*raster_flags2*/ 0, /*xfb*/ (&[], &[], &[]),
     );
     let g = decode_forwarded_cmdlist(&payload, CAP).expect("decodes").geometry.expect("geometry");
 
@@ -380,7 +380,7 @@ fn c_cmdlist_encoder_carries_the_abi_021_fields() {
         &[], &draws, &texs_old, &texpix_old, &[], 0, &[], 0, 0, 0,
         /*color_write_mask*/ 0, /*clear_rect*/ None, /*blend_constants*/ None,
         /*extras*/ &[],
-        /*stencil*/ None, /*raster_flags2*/ 0,
+        /*stencil*/ None, /*raster_flags2*/ 0, /*xfb*/ (&[], &[], &[]),
     );
     let g = decode_forwarded_cmdlist(&payload, CAP).expect("decodes").geometry.expect("geometry");
     assert!(!g.depth.expect("depth").load, "no LOAD bit ⇒ clear depth, the pre-0.21 behaviour");
@@ -422,7 +422,7 @@ fn c_cmdlist_encoder_two_textures_decode() {
         &[], &draws, &texs, &texpix, &[], 0, /*ssbo*/ &[], 0, /*tex_binding*/ 0, 0,
         /*color_write_mask*/ 0, /*clear_rect*/ None, /*blend_constants*/ None,
         /*extras*/ &[],
-        /*stencil*/ None, /*raster_flags2*/ 0,
+        /*stencil*/ None, /*raster_flags2*/ 0, /*xfb*/ (&[], &[], &[]),
     );
     let o = decode_forwarded_cmdlist(&payload, CAP).expect("C two-texture cmdlist must decode");
     let g = o.geometry.expect("geometry");
@@ -485,7 +485,7 @@ fn c_cmdlist_encoder_pixels_by_resid_decode() {
         &[], &draws, &texs, &texpix, &[], 0, /*ssbo*/ &[], 0, /*tex_binding*/ 0, 0,
         /*color_write_mask*/ 0, /*clear_rect*/ None, /*blend_constants*/ None,
         /*extras*/ &[],
-        /*stencil*/ None, /*raster_flags2*/ 0,
+        /*stencil*/ None, /*raster_flags2*/ 0, /*xfb*/ (&[], &[], &[]),
     );
     let o = decode_forwarded_cmdlist(&payload, CAP).expect("C by-resid cmdlist must decode");
     let g = o.geometry.expect("geometry");
@@ -579,7 +579,7 @@ fn seg_payload(seed: u8, topology: u32) -> Vec<u8> {
         None,
         None,
         /*extras*/ &[],
-        /*stencil*/ None, /*raster_flags2*/ 0,
+        /*stencil*/ None, /*raster_flags2*/ 0, /*xfb*/ (&[], &[], &[]),
     )
 }
 
@@ -784,7 +784,7 @@ fn c_cmdlist_encoder_carries_the_extra_colour_attachments() {
         /*instance*/ 0, &[], &[], false, 0, 0, &[], &draws, &[], &[], &[], 0, /*ssbo*/ &[], 0,
         /*tex_binding*/ 0, 0, /*color_write_mask*/ 0, /*clear_rect*/ None,
         /*blend_constants*/ None, &extras,
-        /*stencil*/ None, /*raster_flags2*/ 0,
+        /*stencil*/ None, /*raster_flags2*/ 0, /*xfb*/ (&[], &[], &[]),
     );
     let owned = decode_forwarded_cmdlist(&payload, CAP).expect("MRT payload decodes");
     assert_eq!(owned.extra_targets.len(), 2, "both colour attachments survive the C→Rust trip");
@@ -829,7 +829,7 @@ fn c_cmdlist_encoder_without_extras_is_the_pre_032_payload() {
         /*instance*/ 0, &[], &[], false, 0, 0, &[], &draws, &[], &[], &[], 0, /*ssbo*/ &[], 0,
         /*tex_binding*/ 0, 0, /*color_write_mask*/ 0, /*clear_rect*/ None,
         /*blend_constants*/ None, /*extras*/ &[],
-        /*stencil*/ None, /*raster_flags2*/ 0,
+        /*stencil*/ None, /*raster_flags2*/ 0, /*xfb*/ (&[], &[], &[]),
     );
     let owned = decode_forwarded_cmdlist(&payload, CAP).expect("decodes");
     assert!(owned.extra_targets.is_empty(), "no records ⇒ a single-target pass");
@@ -876,7 +876,7 @@ fn host_decoder_rejects_malformed_extra_colour_attachments() {
             /*instance*/ 0, &[], &[], false, 0, 0, &[], &draws, &[], &[], &[], 0, /*ssbo*/ &[], 0,
             /*tex_binding*/ 0, 0, /*color_write_mask*/ 0, /*clear_rect*/ None,
             /*blend_constants*/ None, e,
-            /*stencil*/ None, /*raster_flags2*/ 0,
+            /*stencil*/ None, /*raster_flags2*/ 0, /*xfb*/ (&[], &[], &[]),
         )
     };
     assert!(decode_forwarded_cmdlist(&encode(&[good]), CAP).is_some(), "the baseline record decodes");
@@ -974,7 +974,7 @@ fn stencil_block_and_raster_flags2_round_trip_through_the_c_encoder() {
         /*instance*/ 0, &[], &[], false, 0, 0, &[], &draws, &[], &[], &[], 0, /*ssbo*/ &[], 0,
         /*tex_binding*/ 0, 0, /*color_write_mask*/ 0, /*clear_rect*/ None,
         /*blend_constants*/ None, /*extras*/ &[],
-        /*stencil*/ Some((front, back)), rf2,
+        /*stencil*/ Some((front, back)), rf2, /*xfb*/ (&[], &[], &[]),
     );
     let owned = decode_forwarded_cmdlist(&payload, CAP).expect("stencil payload decodes");
     let g = owned.geometry.as_ref().expect("the payload carries geometry");
@@ -1008,11 +1008,107 @@ fn stencil_block_and_raster_flags2_round_trip_through_the_c_encoder() {
         /*instance*/ 0, &[], &[], false, 0, 0, &[], &draws, &[], &[], &[], 0, /*ssbo*/ &[], 0,
         /*tex_binding*/ 0, 0, /*color_write_mask*/ 0, /*clear_rect*/ None,
         /*blend_constants*/ None, /*extras*/ &[],
-        /*stencil*/ None, /*raster_flags2*/ 0,
+        /*stencil*/ None, /*raster_flags2*/ 0, /*xfb*/ (&[], &[], &[]),
     );
     let plain = decode_forwarded_cmdlist(&plain, CAP).expect("plain payload decodes");
     let pg = plain.geometry.as_ref().expect("the payload carries geometry");
     assert_eq!(pg.stencil_flags, 0, "no stencil test ⇒ the host builds a depth-only attachment");
     assert_eq!(pg.stencil_front.ops, 0, "an unset face is all-KEEP, the only safe default");
     assert_eq!(pg.raster_flags2, 0, "rasterization on, default line mode — the pre-0.33 behaviour");
+}
+
+/// **ABI 0.34 — the transform-feedback arrays survive the C encoder byte for byte.**
+///
+/// The C-vs-Rust half of the capture work; the host-side GPU test proves the varyings actually land,
+/// and this proves the records that name where are laid out the way both sides read them. They are
+/// independent: a stride slip in the three trailing arrays would leave the GPU test passing on a
+/// payload this driver's own encoder can no longer produce.
+///
+/// Every field gets a distinct value, and the counter-driven draw is paired to draw 1 of 2 — so a
+/// record read at the wrong offset, or a pairing resolved positionally instead of by index, shows up
+/// as a specific wrong number rather than a plausible zero.
+#[test]
+fn transform_feedback_arrays_round_trip_through_the_c_encoder() {
+    use infinigpu_abi::wire::{
+        draw_flags, DrawCmdWire, VertexAttrWire, XfbBufferWire, XfbIndirectDrawWire,
+    };
+    let vspirv = [0x0723_0203u32, 0x0001_0000, 0, 1, 0];
+    let fspirv = [0x0723_0203u32, 0x0001_0000, 0, 2, 0];
+    let attrs = [VertexAttrWire { location: 0, format: 0, offset: 0, flags: 0 }];
+    let mk = |count: u32, flags: u32| DrawCmdWire {
+        count, instance_count: 1, first: 0, vertex_offset: 0,
+        vp_x: 0.0, vp_y: 0.0, vp_w: 0.0, vp_h: 0.0, sc_x: 0, sc_y: 0, sc_w: 0, sc_h: 0,
+        vp_min_depth: 0.0, vp_max_depth: 0.0, draw_flags: flags, first_instance: 0,
+    };
+    // Draw 0 is ordinary; draw 1 is counter-driven. A decoder that paired the record positionally
+    // would attach it to draw 0 and the cross-check would fire.
+    let draws = [mk(3, 0), mk(0, draw_flags::INDIRECT_BYTE_COUNT)];
+    let vertex_data = vec![0u8; 12];
+
+    let outs = [
+        XfbBufferWire { res_id: 11, offset: 0, size: 4096, binding: 0 },
+        XfbBufferWire { res_id: 12, offset: 0, size: 2048, binding: 1 },
+    ];
+    let ctrs = [XfbBufferWire { res_id: 21, offset: 0, size: 4, binding: 0 }];
+    let inds = [XfbIndirectDrawWire {
+        draw_index: 1,
+        counter_index: 0,
+        counter_offset: 8,
+        vertex_stride: 32,
+    }];
+
+    let payload = guest::encode_forwarded_cmdlist(
+        64, 64, [0.0; 4], 0, 0, &vspirv, &fspirv, c"m", c"m", 4, &attrs, &vertex_data,
+        /*instance*/ 0, &[], &[], false, 0, 0, &[], &draws, &[], &[], &[], 0, /*ssbo*/ &[], 0,
+        /*tex_binding*/ 0, 0, /*color_write_mask*/ 0, /*clear_rect*/ None,
+        /*blend_constants*/ None, /*extras*/ &[],
+        /*stencil*/ None, /*raster_flags2*/ 0, /*xfb*/ (&outs, &ctrs, &inds),
+    );
+    let owned = decode_forwarded_cmdlist(&payload, CAP).expect("xfb payload decodes");
+    let g = owned.geometry.as_ref().expect("the payload carries geometry");
+
+    assert_eq!(g.xfb.len(), 2, "both output buffers survive the C→Rust trip");
+    assert_eq!((g.xfb[0].res_id, g.xfb[0].size, g.xfb[0].binding), (11, 4096, 0));
+    // Read from an offset 16 bytes further in, so a stride slip lands this on the first record.
+    assert_eq!((g.xfb[1].res_id, g.xfb[1].size, g.xfb[1].binding), (12, 2048, 1));
+    assert_eq!(g.xfb_counters.len(), 1);
+    assert_eq!((g.xfb_counters[0].res_id, g.xfb_counters[0].size), (21, 4));
+    assert_eq!(g.xfb_indirect.len(), 1);
+    let ind = &g.xfb_indirect[0];
+    assert_eq!(ind.draw_index, 1, "the record names DRAW 1, not the first draw");
+    assert_eq!((ind.counter_index, ind.counter_offset, ind.vertex_stride), (0, 8, 32));
+    assert!(
+        g.draws[1].indirect_byte_count && !g.draws[0].indirect_byte_count,
+        "only the flagged draw reads a counter"
+    );
+
+    // A record naming a draw that does not exist has nothing to bind to, and the decoder must refuse
+    // the whole payload rather than replay a draw whose vertex count comes from nowhere.
+    let bad = [XfbIndirectDrawWire { draw_index: 9, ..inds[0] }];
+    let payload = guest::encode_forwarded_cmdlist(
+        64, 64, [0.0; 4], 0, 0, &vspirv, &fspirv, c"m", c"m", 4, &attrs, &vertex_data,
+        /*instance*/ 0, &[], &[], false, 0, 0, &[], &draws, &[], &[], &[], 0, /*ssbo*/ &[], 0,
+        /*tex_binding*/ 0, 0, /*color_write_mask*/ 0, /*clear_rect*/ None,
+        /*blend_constants*/ None, /*extras*/ &[],
+        /*stencil*/ None, /*raster_flags2*/ 0, /*xfb*/ (&outs, &ctrs, &bad),
+    );
+    assert!(
+        decode_forwarded_cmdlist(&payload, CAP).is_none(),
+        "a counter-driven record naming draw 9 of 2 must fail the decode closed"
+    );
+
+    // And the zero case is genuinely the pre-0.34 payload.
+    let plain = guest::encode_forwarded_cmdlist(
+        64, 64, [0.0; 4], 0, 0, &vspirv, &fspirv, c"m", c"m", 4, &attrs, &vertex_data,
+        /*instance*/ 0, &[], &[], false, 0, 0, &[], &[mk(3, 0)], &[], &[], &[], 0, /*ssbo*/ &[], 0,
+        /*tex_binding*/ 0, 0, /*color_write_mask*/ 0, /*clear_rect*/ None,
+        /*blend_constants*/ None, /*extras*/ &[],
+        /*stencil*/ None, /*raster_flags2*/ 0, /*xfb*/ (&[], &[], &[]),
+    );
+    let plain = decode_forwarded_cmdlist(&plain, CAP).expect("plain payload decodes");
+    let pg = plain.geometry.as_ref().expect("the payload carries geometry");
+    assert!(
+        pg.xfb.is_empty() && pg.xfb_counters.is_empty() && pg.xfb_indirect.is_empty(),
+        "no capture ⇒ the host renders exactly as it did before 0.34"
+    );
 }

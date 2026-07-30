@@ -18,7 +18,7 @@ include = [
   "SubmitCmd", "Fence", "SetScanoutBlob", "ResourceFlush", "ClearPresent",
   "ScanoutPresent", "ScanoutPresentDamaged", "CursorUpdate", "VulkanWorkload",
   "ForwardedDrawTail", "ForwardedCmdListTail", "ForwardedBatchTail", "VertexAttrWire", "DrawCmdWire",
-  "TextureDescWire", "ColorAttachmentWire",
+  "TextureDescWire", "ColorAttachmentWire", "XfbBufferWire", "XfbIndirectDrawWire",
 ]
 
 [parse]

@@ -25,11 +25,16 @@ _Static_assert(offsetof(struct VulkanWorkload, scanout_addr) == 32, "scanout_add
  * (polygon_mode), 140 B in 0.30 (input_flags — primitive restart) and 144 B in 0.32
  * (extra_color_count — the count of ColorAttachmentWire records carrying colour attachments 1..N) and
  * 184 B in 0.33 (stencil_flags + the two StencilFaceWire faces + raster_flags2, the overflow word for
- * the raster state raster_flags had no bits left for). DrawCmdWire grew to 48 B in 0.17 (the per-draw scissor), 60 B in 0.22 (the per-draw
+ * the raster state raster_flags had no bits left for) and 196 B in 0.34 (the three transform-feedback
+ * counts). DrawCmdWire grew to 48 B in 0.17 (the per-draw scissor), 60 B in 0.22 (the per-draw
  * depth range + its draw_flags marker) and 64 B in 0.23 (first_instance); VertexAttrWire to 16 B in 0.23
  * (the flags word naming the attribute's stream) — both arrays are memcpy'd wholesale, so their STRIDE
  * has to agree with the host or every trailing section shifts. */
-_Static_assert(sizeof(struct ForwardedCmdListTail) == 184, "ForwardedCmdListTail is 184 bytes");
+_Static_assert(sizeof(struct ForwardedCmdListTail) == 196, "ForwardedCmdListTail is 196 bytes");
+/* ABI 0.34: the transform-feedback record types are memcpy'd wholesale like every other trailing
+ * array, so their STRIDE has to agree with the host or the sections after them shift. */
+_Static_assert(sizeof(struct XfbBufferWire) == 16, "XfbBufferWire is 16 bytes");
+_Static_assert(sizeof(struct XfbIndirectDrawWire) == 16, "XfbIndirectDrawWire is 16 bytes");
 _Static_assert(sizeof(struct StencilFaceWire) == 16, "StencilFaceWire is 16 bytes");
 /* ABI 0.32: the extra colour attachments ride as a fixed-stride array copied wholesale, so its
  * stride is the only thing that has to agree with the host — assert it here too. */
@@ -137,7 +142,10 @@ size_t infinigpu_encode_forwarded_cmdlist(
     const struct ColorAttachmentWire *extras, uint32_t extra_count,
     uint32_t stencil_flags,
     const struct StencilFaceWire *stencil_front, const struct StencilFaceWire *stencil_back,
-    uint32_t raster_flags2)
+    uint32_t raster_flags2,
+    const struct XfbBufferWire *xfb_out, uint32_t xfb_out_count,
+    const struct XfbBufferWire *xfb_counters, uint32_t xfb_counter_count,
+    const struct XfbIndirectDrawWire *xfb_indirect, uint32_t xfb_indirect_count)
 {
 	const size_t vbytes = (size_t)vspirv_words * 4u;
 	const size_t fbytes = (size_t)fspirv_words * 4u;
@@ -150,6 +158,11 @@ size_t infinigpu_encode_forwarded_cmdlist(
 	 * the texdescs — so a zero count leaves every later section at exactly the offset it had before
 	 * MRT existed, which is what keeps a single-target payload byte-identical. */
 	const size_t extras_bytes = (size_t)extra_count * sizeof(struct ColorAttachmentWire);
+	/* ABI 0.34: the three transform-feedback arrays, all of 16-byte records so they keep the payload
+	 * 4-aligned exactly as the attachment array before them does. */
+	const size_t xfbo_bytes = (size_t)xfb_out_count * sizeof(struct XfbBufferWire);
+	const size_t xfbc_bytes = (size_t)xfb_counter_count * sizeof(struct XfbBufferWire);
+	const size_t xfbi_bytes = (size_t)xfb_indirect_count * sizeof(struct XfbIndirectDrawWire);
 
 	/* Self-describing UBO block (ABI 0.14): ubo_count records, each a 12-byte header (set, binding, len)
 	 * followed by `len` bytes. `ubo_bytes` is the total on-wire size (headers + data). */
@@ -174,9 +187,20 @@ size_t infinigpu_encode_forwarded_cmdlist(
 	 * this encoder cannot describe, and dropping the tail would silently lose a render target. */
 	if (extra_count > INFINIGPU_MAX_EXTRA_COLOR_ATT || (extra_count > 0u && extras == NULL))
 		return 0;
+	/* Same rule for the transform-feedback arrays: a count with no array is malformed, and a count
+	 * above what the driver ADVERTISES as maxTransformFeedbackBuffers is a payload this encoder
+	 * cannot describe. Refusing beats dropping the tail — a capture missing a stream is a wrong
+	 * answer delivered as a successful one. */
+	if (xfb_out_count > INFINIGPU_MAX_XFB_BUFFERS || xfb_counter_count > INFINIGPU_MAX_XFB_BUFFERS ||
+	    xfb_indirect_count > INFINIGPU_MAX_XFB_BUFFERS ||
+	    (xfb_out_count > 0u && xfb_out == NULL) ||
+	    (xfb_counter_count > 0u && xfb_counters == NULL) ||
+	    (xfb_indirect_count > 0u && xfb_indirect == NULL))
+		return 0;
 
 	const size_t total = sizeof(struct VulkanWorkload) + sizeof(struct ForwardedCmdListTail) +
-	                     attrs_bytes + draws_bytes + texs_bytes + extras_bytes + vbytes + fbytes +
+	                     attrs_bytes + draws_bytes + texs_bytes + extras_bytes +
+	                     xfbo_bytes + xfbc_bytes + xfbi_bytes + vbytes + fbytes +
 	                     (size_t)vertex_data_len + (size_t)instance_data_len +
 	                     (size_t)index_data_len + velen + felen +
 	                     (size_t)push_const_len + ubo_bytes + (size_t)ssbo_len + (size_t)texpix_len;
@@ -249,6 +273,10 @@ size_t infinigpu_encode_forwarded_cmdlist(
 	/* ABI 0.33: 0 ⇒ rasterization on, primitive restart off, default line mode — the pre-0.33 host
 	 * behaviour, so a caller that doesn't know the word is byte-identical to before. */
 	tail.raster_flags2 = raster_flags2;
+	/* ABI 0.34: all three zero ⇒ no capture, which is the pre-0.34 payload byte for byte. */
+	tail.xfb_count = xfb_out_count;
+	tail.xfb_counter_count = xfb_counter_count;
+	tail.xfb_indirect_count = xfb_indirect_count;
 	/* ABI 0.20 rect clear: NULL or a zero width ⇒ leave the four words zero, which is "no rect clear"
 	 * — the attachment's fate is the op word's load-op alone, exactly as before this field existed. */
 	if (clear_rect != NULL && clear_rect[2] > 0 && clear_rect[3] > 0) {
@@ -292,6 +320,20 @@ size_t infinigpu_encode_forwarded_cmdlist(
 	if (extras_bytes) {
 		memcpy(out + o, extras, extras_bytes);
 		o += extras_bytes;
+	}
+	/* ABI 0.34: the transform-feedback arrays follow the attachments, in the order the tail's three
+	 * counts name them — outputs, counters, counter-driven draws — and before the SPIR-V. */
+	if (xfbo_bytes) {
+		memcpy(out + o, xfb_out, xfbo_bytes);
+		o += xfbo_bytes;
+	}
+	if (xfbc_bytes) {
+		memcpy(out + o, xfb_counters, xfbc_bytes);
+		o += xfbc_bytes;
+	}
+	if (xfbi_bytes) {
+		memcpy(out + o, xfb_indirect, xfbi_bytes);
+		o += xfbi_bytes;
 	}
 	memcpy(out + o, vspirv, vbytes);
 	o += vbytes;

@@ -31,7 +31,7 @@ code, stale docs, naming.
 independent passes that converged). They are kept separate and closed together, because each states a
 consequence the others do not.
 
-**Progress: 101/116 closed. ONE 🔴 is open: A112** — a guest client that shares its window buffer as a dma-buf on our render node renders invisible (reproduced and isolated on Firefox; `MOZ_DISABLE_DMABUF=1` makes it render correctly). Ten findings (A106–A115) were added on 2026-07-30 from a live GNOME session on the A5000 rather than from reading; A106 and A114 (each crashed the whole desktop), A110 (corrupted the picture) and A115 (silently dropped draw segments) are closed. A114 was found by backtrace, not by reading: apport keeps the raw core in /var/lib/apport/coredump/ even when the .crash is gone.
+**Progress: 104/116 closed. ONE 🔴 is open: A112** — a guest client that shares its window buffer as a dma-buf on our render node renders invisible (reproduced and isolated on Firefox; `MOZ_DISABLE_DMABUF=1` makes it render correctly). Ten findings (A106–A115) were added on 2026-07-30 from a live GNOME session on the A5000 rather than from reading; A106 and A114 (each crashed the whole desktop), A110 (corrupted the picture) and A115 (silently dropped draw segments) are closed. A114 was found by backtrace, not by reading: apport keeps the raw core in /var/lib/apport/coredump/ even when the .crash is gone.
 
 
 | Component | Total | Closed | Open | 🔴 open |
@@ -223,7 +223,7 @@ their own reason at their definition, which is what this finding asked for over 
 
 **Closed — primitive restart implemented end to end (ABI 0.30): captured statically from pInputAssemblyState and dynamically from CmdSetPrimitiveRestartEnable under the EDS1 rule, carried in the new input_flags word, applied to the host's PipelineInputAssemblyStateCreateInfo and keyed into the pipeline cache — and, crucially, the guest index-span scan now skips the sentinel instead of counting it as a vertex reference and refusing the whole submit**
 
-### [ ] A068 — `guest/icd/infinigpu_cmd_buffer.c:1537` — 🟡 provisional · effort large
+### [x] A068 — `guest/icd/infinigpu_cmd_buffer.c:1537` — 🟡 provisional · effort large
 
 All six VK_EXT_transform_feedback command entrypoints are empty function bodies while the extension is advertised in infinigpu_physical_device.c to satisfy Mesa's ES 3.0 `ver_3_0` gate.
 
@@ -231,7 +231,42 @@ All six VK_EXT_transform_feedback command entrypoints are empty function bodies 
 
 **Final code would be.** Capture the bound counter/output buffers and the Begin/End bracket, forward them with the command list, and have infinigpu-replay wrap the draw in vkCmdBegin/EndTransformFeedbackEXT and DMA the varyings back the way the SSBO path already does — gated by a test that asserts the captured varyings DIFFER from the not-captured case, in the same shape as `forwarded_msaa_resolves_and_differs_from_single_sample_on_gpu`.
 
-### [ ] A069 — `guest/icd/infinigpu_cmd_buffer.c:1546` — 🟡 provisional · effort large
+
+**Closed (ABI 0.34) — the capture path shipped rather than the extension being retracted.** All six
+entrypoints are real. `vkCmdBindTransformFeedbackBuffersEXT` records each buffer's GEM handle +
+offset (not its `VkBuffer` — A114 proved a guest object named by a command buffer can be destroyed
+before submit); `Begin`/`End` bracket the capture and merge both calls' counter buffers; the buffers
+ride the wire as `REGISTER_BLOB` res_ids, which is what lets the host write the varyings into the
+guest's OWN pages with no return channel — the same zero-copy path scanout writeback uses.
+
+Host-side the segment's draws are wrapped in `vkCmdBegin`/`EndTransformFeedbackEXT`, the counters are
+seeded so a paused capture resumes instead of restarting, and the results are copied back after the
+one fence the submit waits. A submit that asks for capture on a device without
+`VK_EXT_transform_feedback` is REFUSED — replaying it uncaptured is the bug being closed.
+
+`vkCmdDrawIndirectByteCountEXT` is forwarded whole. Its vertex count is `counterValue / vertexStride`
+and the counter was written BY THE GPU, so no correct CPU-side value exists at record time; the draw
+carries a zero count plus `draw_flags::INDIRECT_BYTE_COUNT`, its parameters ride a side array (draws
+are the hot path and this is rare), and the host issues the real command where the counter is live.
+The decoder checks the pairing BOTH ways — a flagged draw with no record, or a record naming an
+unflagged draw, fails the submit closed.
+
+**A security bound found while building it.** The counter is the byte offset the GPU resumes writing
+at, it is read by the GPU rather than by host code, and it lives in guest memory. Seeded verbatim, a
+counter of `0xFFFFFFFF` makes the capture write that far past a host allocation — an out-of-bounds
+device write chosen by an untrusted VM in a process serving other VMs. It is clamped to the matching
+output buffer's size at the one place a bound can be applied: the seeding copy. This was not
+theoretical — the GPU test's poisoned counter lost the device on the A5000 before the clamp existed.
+
+`infinigpu_query.c`'s `numPrimitivesWritten` was corrected in the same change: a hardcoded `0`, right
+while capture was a no-op, became the wrong answer the moment the varyings started landing.
+
+Proven: `forwarded_transform_feedback_captures_varyings_on_gpu` captures 48 bytes (3 vertices x 16)
+on the A5000 and asserts the bytes DIFFER from the not-captured control — which is the test A068 asked
+for by name, and one a path that returns the buffer untouched cannot pass.
+`transform_feedback_arrays_round_trip_through_the_c_encoder` pins the three trailing arrays across the
+C encoder and checks that a record naming a draw that does not exist fails the decode closed.
+### [x] A069 — `guest/icd/infinigpu_cmd_buffer.c:1546` — 🟡 provisional · effort large
 
 All six VK_EXT_transform_feedback command entrypoints (CmdBindTransformFeedbackBuffersEXT, CmdBegin/EndTransformFeedbackEXT, CmdBegin/EndQueryIndexedEXT, CmdDrawIndirectByteCountEXT) have literally empty bodies `{ }`.
 
@@ -239,7 +274,12 @@ All six VK_EXT_transform_feedback command entrypoints (CmdBindTransformFeedbackB
 
 **Final code would be.** Record the bound counter/output buffers plus a begin/end marker in the command buffer, forward them in the command list, have the device server wrap the replayed draws in vkCmdBegin/EndTransformFeedbackEXT and DMA the varyings back over the same path the SSBO readback already uses. If that ships later, the correct interim is not an empty body — it is a body that raises vk_command_buffer_set_error(VK_ERROR_FEATURE_NOT_PRESENT) plus IGPU_UNIMPLEMENTED_ONCE, so the failure is visible instead of arriving as empty geometry.
 
-### [ ] A070 — `guest/icd/infinigpu_cmd_buffer.c:1547` — 🟡 provisional · effort large
+
+**Closed by A068** — the same defect from the second reader's angle. The entrypoints are
+implemented rather than made to fail loudly, which is the branch this finding named as preferable:
+the extension is what satisfies Mesa's ES 3.0 gate, so retracting it would have lowered an advertised
+level to close an advertise-vs-implement gap.
+### [x] A070 — `guest/icd/infinigpu_cmd_buffer.c:1547` — 🟡 provisional · effort large
 
 All six VK_EXT_transform_feedback command entrypoints (`CmdBindTransformFeedbackBuffersEXT`, `CmdBegin/EndTransformFeedbackEXT`, `CmdBegin/EndQueryIndexedEXT`, `CmdDrawIndirectByteCountEXT`) have empty bodies, while the extension is advertised in infinigpu_physical_device.c to satisfy Mesa's ver_3_0 gate.
 
@@ -247,6 +287,9 @@ All six VK_EXT_transform_feedback command entrypoints (`CmdBindTransformFeedback
 
 **Final code would be.** Either the capture path is implemented end to end (counter/output buffers on the wire, host-side Begin/EndTransformFeedbackEXT around the replayed draws, varyings DMA'd back through the existing SSBO readback), or the entrypoints call `IGPU_UNIMPLEMENTED_ONCE("transform feedback", ...)` so the degradation is announced instead of invisible.
 
+
+**Closed by A068** — the third independent report of the same gap. Both halves it offered are now
+moot: the capture path IS implemented end to end, so there is no degradation left to announce.
 ### [x] A071 — `guest/icd/infinigpu_cmd_buffer.c:1566` — 🔴 risk · effort small
 
 `infinigpu_CmdBeginQueryIndexedEXT` and `infinigpu_CmdEndQueryIndexedEXT` are empty bodies, justified by the comment "Query pools cannot be created at all (infinigpu_query.c refuses, on purpose and loudly)".
