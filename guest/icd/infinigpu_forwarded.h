@@ -90,6 +90,42 @@
 #define INFINIGPU_DEPTH_CMP_GREATER_OR_EQUAL 6u
 #define INFINIGPU_DEPTH_CMP_ALWAYS 7u
 
+/* Mirror of infinigpu_abi::wire::stencil_flags (ABI 0.33 — ForwardedCmdListTail.stencil_flags). TEST
+ * is also the "the rest of the stencil block is authoritative" bit: clear ⇒ the host ignores both
+ * StencilFaceWire faces and builds a depth-ONLY attachment, which is every pre-0.33 payload. */
+#define INFINIGPU_STENCIL_TEST 0x1u
+/* Stencil residency — LOAD what the host already holds for this target instead of clearing to 0. The
+ * stencil half of INFINIGPU_DEPTH_LOAD, and a SEPARATE bit because a Cogl clip writes stencil in one
+ * batch and tests it in a later one without caring about depth: the two aspects carry independent
+ * load-ops in the guest render pass, and folding them would make a depth-clearing pass silently
+ * discard a clip that is still live. */
+#define INFINIGPU_STENCIL_LOAD 0x2u
+
+/* Mirror of infinigpu_abi::wire::stencil_op — the VkStencilOp values verbatim, which is also
+ * glStencilOp's order, so a capture site forwards VkStencilOpState without a translation table that
+ * could drift. KEEP is 0, so a zero-filled face is "keep everything". */
+#define INFINIGPU_STENCIL_OP_KEEP 0u
+#define INFINIGPU_STENCIL_OP_MAX 7u
+/* Bit positions inside StencilFaceWire.ops: fail | pass << 3 | depth_fail << 6 | compare << 9. */
+#define INFINIGPU_STENCIL_PASS_SHIFT 3u
+#define INFINIGPU_STENCIL_DEPTH_FAIL_SHIFT 6u
+#define INFINIGPU_STENCIL_COMPARE_SHIFT 9u
+
+/* Mirror of infinigpu_abi::wire::raster_flags2 (ABI 0.33). The overflow word for rasterization state
+ * `raster_flags` has no bits left for — it has been full since 0.21 (4-29 blend equation, 30
+ * BLEND_CUSTOM, 31 DEPTH_CLAMP). Every field's zero is the value the host used before 0.33. */
+#define INFINIGPU_RASTER2_DISCARD 0x1u
+/* Bit 1 is deliberately unused: primitiveRestartEnable rides INFINIGPU_INPUT_PRIMITIVE_RESTART (ABI
+ * 0.30) and the host builds its input assembly from that, so a second channel could only disagree. */
+#define INFINIGPU_RASTER2_LINE_MODE_SHIFT 2u
+#define INFINIGPU_RASTER2_LINE_MODE_MASK 0x3u
+/* Mirror of infinigpu_abi::wire::line_mode. DEFAULT (0) is "chain no
+ * VkPipelineRasterizationLineStateCreateInfoEXT at all", i.e. the pre-0.33 behaviour. */
+#define INFINIGPU_LINE_MODE_DEFAULT 0u
+#define INFINIGPU_LINE_MODE_RECTANGULAR 1u
+#define INFINIGPU_LINE_MODE_BRESENHAM 2u
+#define INFINIGPU_LINE_MODE_RECTANGULAR_SMOOTH 3u
+
 /* Mirror of infinigpu_abi::wire::vk_vformat (vertex-attribute formats). */
 #define INFINIGPU_VFORMAT_R32_SFLOAT 0u
 #define INFINIGPU_VFORMAT_R32G32_SFLOAT 1u
@@ -235,6 +271,9 @@
 #define INFINIGPU_SAMPLER_BORDER_TRANSPARENT_BLACK 0u
 #define INFINIGPU_SAMPLER_BORDER_OPAQUE_BLACK 1u
 #define INFINIGPU_SAMPLER_BORDER_OPAQUE_WHITE 2u
+/* ABI 0.33: the colour is in TextureDescWire.border_color, not one of the presets above. Emitted only
+ * for a VkSamplerCustomBorderColorCreateInfoEXT whose colour is not one of the three. */
+#define INFINIGPU_SAMPLER_BORDER_CUSTOM 3u
 /* Texture-by-reference (ABI 0.14): pixels are NOT inline — reinterpret TextureDescWire.data_len as a
  * u32 res_id into the per-VM ResourceTable; the host reads the pixels from that blob's guest-backed
  * pages. This texture contributes 0 bytes to the trailing texpix region. Bit 5. Keep in sync with the
@@ -406,6 +445,19 @@
  * reason the blend constants are — a single bit's select is one line, and the pure resolver's
  * signature is pinned by the off-VM conformance crate. */
 #define INFINIGPU_DYN_PRIMITIVE_RESTART (1u << 7)
+/* ABI 0.33 stencil. Five separate bits rather than one because Vulkan gives each setter its own
+ * VK_DYNAMIC_STATE_*: an app may declare STENCIL_TEST_ENABLE and STENCIL_REFERENCE dynamic while
+ * leaving the ops and masks in the pipeline, and zink does exactly that shape for GL (glStencilFunc
+ * changes the reference and compare mask per draw; glStencilOp changes the ops). Resolved in
+ * infinigpu_sync.c for the same reason the blend constants are — the pure u32-in/u32-out resolver's
+ * signature is pinned by the off-VM conformance crate and a stencil block does not belong in it. */
+#define INFINIGPU_DYN_STENCIL_TEST (1u << 8)
+#define INFINIGPU_DYN_STENCIL_OP (1u << 9)
+#define INFINIGPU_DYN_STENCIL_COMPARE_MASK (1u << 10)
+#define INFINIGPU_DYN_STENCIL_WRITE_MASK (1u << 11)
+#define INFINIGPU_DYN_STENCIL_REFERENCE (1u << 12)
+/* ABI 0.33: VK_DYNAMIC_STATE_RASTERIZER_DISCARD_ENABLE. */
+#define INFINIGPU_DYN_RASTER_DISCARD (1u << 13)
 
 /* Wire structs whose bytes this encoder copies (defined in the generated infinigpu_abi.h). Only
  * pointers appear in the prototype, so a forward declaration keeps this header light. */
@@ -413,6 +465,7 @@ struct VertexAttrWire;
 struct DrawCmdWire;
 struct TextureDescWire;
 struct ColorAttachmentWire;
+struct StencilFaceWire;
 
 /*
  * Serialize a forwarded draw into `out` (capacity `cap` bytes). Layout (matches ForwardedDrawTail):
@@ -556,7 +609,17 @@ size_t infinigpu_encode_forwarded_cmdlist(
      * 1..N, in pColorAttachments order; NULL/0 ⇒ a single-target pass, which is what every payload
      * before 0.32 meant, so the bytes are unchanged. Attachment 0 is NOT here — it is the submit's
      * writeback target, named by `scanout_addr`/`width`/`height`/`color_format` above. */
-    const struct ColorAttachmentWire *extras, uint32_t extra_count);
+    const struct ColorAttachmentWire *extras, uint32_t extra_count,
+    /* ABI 0.33 STENCIL. `stencil_flags` is INFINIGPU_STENCIL_TEST (plus _LOAD for residency); the two
+     * faces are the wire's StencilFaceWire and may be NULL when the flags carry no TEST, in which case
+     * the block is zero-filled — the pre-0.33 payload byte for byte, and the host builds a depth-ONLY
+     * attachment exactly as it did. Wire-typed like every other array here so the encoder stays a pure
+     * byte layout with no knowledge of the ICD's internal state structs. */
+    uint32_t stencil_flags,
+    const struct StencilFaceWire *stencil_front, const struct StencilFaceWire *stencil_back,
+    /* ABI 0.33 — the raster_flags overflow word: rasterizer discard, the primitive-restart PIPELINE
+     * bit, and the 2-bit line mode. 0 ⇒ rasterization on, restart off, default line mode. */
+    uint32_t raster_flags2);
 
 /* ---- ABI 0.24 SEGMENT BATCHING -------------------------------------------------------------- */
 

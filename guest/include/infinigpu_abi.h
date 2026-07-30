@@ -444,6 +444,35 @@ struct ForwardedDrawTail {
 };
 
 /**
+ * **One face's stencil state** (ABI 0.33) — the wire form of `VkStencilOpState`, used twice by
+ * [`ForwardedCmdListTail`] (front and back). 16 bytes, 4-aligned.
+ *
+ * The masks are full `u32` because Vulkan's are: `compareMask`/`writeMask`/`reference` are 32-bit
+ * even though every stencil format in existence is 8-bit, and truncating them here would have been a
+ * guest-visible narrowing this driver has no business inventing. The host passes them through.
+ */
+struct StencilFaceWire {
+  /**
+   * The four ops packed 3 bits each: `failOp | passOp << 3 | depthFailOp << 6 | compareOp << 9`.
+   * The op values are [`stencil_op`], the compare value is [`depth_compare`] — the same enum
+   * Vulkan reuses for `VkStencilOpState::compareOp`, so there is nothing new to map.
+   */
+  uint32_t ops;
+  /**
+   * `VkStencilOpState::compareMask` — which bits of the stencil value take part in the test.
+   */
+  uint32_t compare_mask;
+  /**
+   * `VkStencilOpState::writeMask` — which bits a passing op may modify.
+   */
+  uint32_t write_mask;
+  /**
+   * `VkStencilOpState::reference` — the value the test compares against.
+   */
+  uint32_t reference;
+};
+
+/**
  * Trailing header for a [`vk_op::FORWARDED_CMDLIST`] draw (Phase-2b command list). Sits
  * immediately after the fixed [`VulkanWorkload`] and is followed, **in this exact order**, by:
  *   1. `attr_count` × [`VertexAttrWire`]  (16 B each, 4-aligned),
@@ -809,6 +838,37 @@ struct ForwardedCmdListTail {
    * carries 7 extras. A host MUST reject a larger count fail-closed.
    */
   uint32_t extra_color_count;
+  /**
+   * **Stencil state** (ABI 0.33) — see [`stencil_flags`]. `0` ⇒ the guest recorded no stencil test,
+   * which is what every payload before 0.33 meant, so a zero-filled tail is byte-for-byte the old
+   * behaviour and the host builds a depth-only attachment exactly as it did.
+   *
+   * **Why it had to reach the wire.** Stencil is how Cogl, Skia and Firefox implement NON-RECTANGULAR
+   * clipping: the clip is drawn into the stencil buffer and every subsequent draw is tested against
+   * it. The guest ICD's `CmdSetStencil*` entrypoints accepted the state and dropped it, so a
+   * stencil-clipped draw painted over the whole render target instead of inside its clip — a silent
+   * wrong pixel, not a missing feature. `scissor` covers only the rectangular subset of those clips.
+   */
+  uint32_t stencil_flags;
+  /**
+   * Front-face stencil ops and masks (ABI 0.33). Meaningful only when
+   * [`stencil_flags::TEST`] is set.
+   */
+  struct StencilFaceWire stencil_front;
+  /**
+   * Back-face stencil ops and masks (ABI 0.33). Vulkan keeps the two faces independent and so does
+   * this; a guest that sets `VK_STENCIL_FACE_FRONT_AND_BACK` sends the same values twice.
+   */
+  struct StencilFaceWire stencil_back;
+  /**
+   * **Late rasterization state that did not fit in [`raster_flags`]** (ABI 0.33) — see
+   * [`raster_flags2`]. That word has been full since 0.21 (bits 4–29 are the blend equation, 30 is
+   * `BLEND_CUSTOM`, 31 is `DEPTH_CLAMP`), so the three states below needed one of their own rather
+   * than a re-encoding that would have broken every field already on it.
+   *
+   * `0` ⇒ rasterization enabled, primitive restart off, default line mode — the pre-0.33 behaviour.
+   */
+  uint32_t raster_flags2;
 };
 
 /**
@@ -1115,6 +1175,25 @@ struct TextureDescWire {
    * repacking megabytes per frame.
    */
   uint32_t row_pitch;
+  /**
+   * **Custom border colour** as straight RGBA floats (ABI 0.33) — the guest sampler's
+   * `VkSamplerCustomBorderColorCreateInfoEXT::customBorderColor`. Meaningful only when the
+   * [`sampler_flags::border`] preset reads [`border_color::CUSTOM`]; ignored otherwise, so a
+   * zero-filled texdesc still decodes to the historical transparent-black preset.
+   *
+   * **Why it had to reach the wire.** The ICD advertises `VK_EXT_custom_border_color` with
+   * `.customBorderColors` AND `.customBorderColorWithoutFormat` true, while
+   * `infinigpu_CreateSampler` folded EVERY custom colour into opaque black. That is the
+   * advertise-without-honour shape this driver treats as its worst class of bug: an app that asks
+   * for a white or coloured border gets black at every clamped edge, silently. GL reaches it
+   * through `GL_TEXTURE_BORDER_COLOR`, which zink forwards verbatim for any value that is not one
+   * of the three standard presets.
+   *
+   * Four floats per texture descriptor is a real but negligible cost next to the vertex data,
+   * SPIR-V and UBO bytes in the same payload, and it buys an explicit per-texture value with no
+   * implicit indexing into a side array — the shape a trailing-array encoding would have forced.
+   */
+  float border_color[4];
 };
 
 /**

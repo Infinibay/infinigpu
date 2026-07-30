@@ -70,7 +70,15 @@ _Static_assert(offsetof(struct ForwardedBatchTail, data_offset) == 4, "Forwarded
  * blend_constants[4], and to 128 B in 0.23 with the per-instance vertex stream instance_stride +
  * instance_data_len). The encoder in infinigpu_forwarded.c depends on these exact sizes so the
  * trailing sections land where the host decoder reads them. */
-_Static_assert(sizeof(struct ForwardedCmdListTail) == 144, "ForwardedCmdListTail size");
+_Static_assert(sizeof(struct ForwardedCmdListTail) == 184, "ForwardedCmdListTail size");
+/* ABI 0.33: stencil_flags + two StencilFaceWire faces + raster_flags2 (144 -> 184 B). The faces are
+ * all-u32 so the tail stays padding-free and the trailing arrays stay 4-aligned. */
+_Static_assert(sizeof(struct StencilFaceWire) == 16, "StencilFaceWire size");
+_Static_assert(_Alignof(struct StencilFaceWire) == 4, "StencilFaceWire align");
+_Static_assert(offsetof(struct ForwardedCmdListTail, stencil_flags) == 144, "tail.stencil_flags");
+_Static_assert(offsetof(struct ForwardedCmdListTail, stencil_front) == 148, "tail.stencil_front");
+_Static_assert(offsetof(struct ForwardedCmdListTail, stencil_back) == 164, "tail.stencil_back");
+_Static_assert(offsetof(struct ForwardedCmdListTail, raster_flags2) == 180, "tail.raster_flags2");
 /* ABI 0.32 MULTIPLE RENDER TARGETS: the tail grew `extra_color_count` and a ColorAttachmentWire
  * array now follows the texdescs. The record is all-u32 plus a 4-aligned float quad, so it is
  * padding-free and keeps the fixed-array region 4-aligned. */
@@ -131,8 +139,9 @@ _Static_assert(offsetof(struct DrawCmdWire, draw_flags) == 56, "DrawCmdWire.draw
 _Static_assert(offsetof(struct DrawCmdWire, first_instance) == 60, "DrawCmdWire.first_instance offset");
 /* 0.16: + format (16→20 B); 0.19: + the guest-side (set, binding) the host routes the texture by
  * (20→28 B); 0.20: + the sampled view's component swizzle (28→32 B); 0.27: + the padded row stride
- * (32→36 B). The older prefix keeps every offset, so only the stride of the texdesc array moved. */
-_Static_assert(sizeof(struct TextureDescWire) == 36, "TextureDescWire size");
+ * (32→36 B); 0.33: + the custom border colour VK_EXT_custom_border_color needs (36→52 B). The older
+ * prefix keeps every offset, so only the stride of the texdesc array moved. */
+_Static_assert(sizeof(struct TextureDescWire) == 52, "TextureDescWire size");
 _Static_assert(offsetof(struct TextureDescWire, data_len) == 8, "TextureDescWire.data_len offset");
 _Static_assert(offsetof(struct TextureDescWire, sampler_flags) == 12, "TextureDescWire.sampler_flags offset");
 _Static_assert(offsetof(struct TextureDescWire, format) == 16, "TextureDescWire.format offset");
@@ -140,5 +149,6 @@ _Static_assert(offsetof(struct TextureDescWire, set) == 20, "TextureDescWire.set
 _Static_assert(offsetof(struct TextureDescWire, binding) == 24, "TextureDescWire.binding offset");
 _Static_assert(offsetof(struct TextureDescWire, swizzle) == 28, "TextureDescWire.swizzle offset");
 _Static_assert(offsetof(struct TextureDescWire, row_pitch) == 32, "TextureDescWire.row_pitch offset");
+_Static_assert(offsetof(struct TextureDescWire, border_color) == 36, "TextureDescWire.border_color offset");
 
 int main(void) { return 0; }

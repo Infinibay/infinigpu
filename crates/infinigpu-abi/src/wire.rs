@@ -1236,6 +1236,167 @@ pub struct ForwardedCmdListTail {
     /// GL 3.1 minimum for `GL_MAX_DRAW_BUFFERS` and therefore not negotiable downward, so the wire
     /// carries 7 extras. A host MUST reject a larger count fail-closed.
     pub extra_color_count: u32,
+    /// **Stencil state** (ABI 0.33) — see [`stencil_flags`]. `0` ⇒ the guest recorded no stencil test,
+    /// which is what every payload before 0.33 meant, so a zero-filled tail is byte-for-byte the old
+    /// behaviour and the host builds a depth-only attachment exactly as it did.
+    ///
+    /// **Why it had to reach the wire.** Stencil is how Cogl, Skia and Firefox implement NON-RECTANGULAR
+    /// clipping: the clip is drawn into the stencil buffer and every subsequent draw is tested against
+    /// it. The guest ICD's `CmdSetStencil*` entrypoints accepted the state and dropped it, so a
+    /// stencil-clipped draw painted over the whole render target instead of inside its clip — a silent
+    /// wrong pixel, not a missing feature. `scissor` covers only the rectangular subset of those clips.
+    pub stencil_flags: u32,
+    /// Front-face stencil ops and masks (ABI 0.33). Meaningful only when
+    /// [`stencil_flags::TEST`] is set.
+    pub stencil_front: StencilFaceWire,
+    /// Back-face stencil ops and masks (ABI 0.33). Vulkan keeps the two faces independent and so does
+    /// this; a guest that sets `VK_STENCIL_FACE_FRONT_AND_BACK` sends the same values twice.
+    pub stencil_back: StencilFaceWire,
+    /// **Late rasterization state that did not fit in [`raster_flags`]** (ABI 0.33) — see
+    /// [`raster_flags2`]. That word has been full since 0.21 (bits 4–29 are the blend equation, 30 is
+    /// `BLEND_CUSTOM`, 31 is `DEPTH_CLAMP`), so the three states below needed one of their own rather
+    /// than a re-encoding that would have broken every field already on it.
+    ///
+    /// `0` ⇒ rasterization enabled, primitive restart off, default line mode — the pre-0.33 behaviour.
+    pub raster_flags2: u32,
+}
+
+/// **One face's stencil state** (ABI 0.33) — the wire form of `VkStencilOpState`, used twice by
+/// [`ForwardedCmdListTail`] (front and back). 16 bytes, 4-aligned.
+///
+/// The masks are full `u32` because Vulkan's are: `compareMask`/`writeMask`/`reference` are 32-bit
+/// even though every stencil format in existence is 8-bit, and truncating them here would have been a
+/// guest-visible narrowing this driver has no business inventing. The host passes them through.
+#[derive(Debug, Clone, Copy, Default, FromBytes, IntoBytes, Immutable, KnownLayout)]
+#[repr(C)]
+pub struct StencilFaceWire {
+    /// The four ops packed 3 bits each: `failOp | passOp << 3 | depthFailOp << 6 | compareOp << 9`.
+    /// The op values are [`stencil_op`], the compare value is [`depth_compare`] — the same enum
+    /// Vulkan reuses for `VkStencilOpState::compareOp`, so there is nothing new to map.
+    pub ops: u32,
+    /// `VkStencilOpState::compareMask` — which bits of the stencil value take part in the test.
+    pub compare_mask: u32,
+    /// `VkStencilOpState::writeMask` — which bits a passing op may modify.
+    pub write_mask: u32,
+    /// `VkStencilOpState::reference` — the value the test compares against.
+    pub reference: u32,
+}
+
+/// Stencil ops on the wire (the three op sub-fields of [`StencilFaceWire::ops`]) — the `VkStencilOp`
+/// values verbatim, which is also GL's `glStencilOp` order. `KEEP` is 0, so a zero-filled
+/// [`StencilFaceWire`] is "keep everything", the only safe default.
+pub mod stencil_op {
+    /// Keep the current value.
+    pub const KEEP: u32 = 0;
+    /// Set the value to 0.
+    pub const ZERO: u32 = 1;
+    /// Set the value to `reference`.
+    pub const REPLACE: u32 = 2;
+    /// Increment, clamping at the maximum representable value.
+    pub const INCREMENT_AND_CLAMP: u32 = 3;
+    /// Decrement, clamping at 0.
+    pub const DECREMENT_AND_CLAMP: u32 = 4;
+    /// Bitwise invert.
+    pub const INVERT: u32 = 5;
+    /// Increment, wrapping to 0 past the maximum.
+    pub const INCREMENT_AND_WRAP: u32 = 6;
+    /// Decrement, wrapping to the maximum past 0.
+    pub const DECREMENT_AND_WRAP: u32 = 7;
+    /// Largest value this 3-bit field can hold, and the largest `VkStencilOp` — the two coincide, so a
+    /// host never has to reject an op it merely does not recognise.
+    pub const MAX: u32 = 7;
+}
+
+/// Bit layout of [`ForwardedCmdListTail::stencil_flags`] (ABI 0.33). A host attaches a
+/// depth+**stencil** format iff [`TEST`](self::stencil_flags::TEST) is set; without it the attachment
+/// stays depth-only and every pre-0.33 payload renders unchanged.
+pub mod stencil_flags {
+    /// Enable the stencil test. Also the "the rest of this block is authoritative" bit: clear ⇒ the
+    /// host ignores [`ForwardedCmdListTail::stencil_front`]/`stencil_back` entirely.
+    pub const TEST: u32 = 1 << 0;
+    /// **STENCIL RESIDENCY** — this submit's stencil must be `LOAD`ed from whatever the host already
+    /// holds for this target, not cleared to 0. The stencil half of
+    /// [`depth_flags::LOAD`](crate::wire::depth_flags::LOAD), and set from the same guest signal
+    /// (`pStencilAttachment->loadOp`, plus always for the second and later segments of one pass).
+    ///
+    /// It is a separate bit rather than a reuse of `depth_flags::LOAD` because a Cogl clip writes
+    /// stencil in one batch and tests it in a later one WITHOUT caring about depth: the two aspects
+    /// genuinely have independent load-ops in the guest render pass, and folding them would have made
+    /// a depth-clearing pass silently discard a clip that was still live.
+    ///
+    /// As with depth, a host honours it only while it still holds that target's image; otherwise it
+    /// clears, because loading an undefined stencil buffer is worse than the bug it fixes.
+    pub const LOAD: u32 = 1 << 1;
+    /// Extract the three op fields and the compare op of one face — `(fail, pass, depth_fail, compare)`.
+    pub const fn unpack_ops(ops: u32) -> (u32, u32, u32, u32) {
+        (ops & 0x7, (ops >> 3) & 0x7, (ops >> 6) & 0x7, (ops >> 9) & 0x7)
+    }
+    /// Every bit this build understands. A host rejects a payload carrying anything outside it: an
+    /// unknown bit means the encoder is describing stencil state this host cannot honour, and
+    /// rendering without it paints outside a clip — the exact silent wrongness the field exists to
+    /// prevent.
+    pub const KNOWN: u32 = TEST | LOAD;
+    /// Pack the three ops and the compare op into a [`StencilFaceWire::ops`] word.
+    pub const fn pack_ops(fail: u32, pass: u32, depth_fail: u32, compare: u32) -> u32 {
+        (fail & 0x7) | ((pass & 0x7) << 3) | ((depth_fail & 0x7) << 6) | ((compare & 0x7) << 9)
+    }
+}
+
+/// Bit layout of [`ForwardedCmdListTail::raster_flags2`] (ABI 0.33) — the overflow word for
+/// rasterization state that [`raster_flags`] has no room for. Every field's `0` is the value the host
+/// used before 0.33, so a zero-filled tail is unchanged.
+pub mod raster_flags2 {
+    /// `VkPipelineRasterizationStateCreateInfo::rasterizerDiscardEnable` /
+    /// `vkCmdSetRasterizerDiscardEnable(VK_TRUE)` — produce NO fragments at all.
+    ///
+    /// **This is not a cosmetic state.** Ignoring it rasterized geometry the app had explicitly asked
+    /// to be discarded, which is the exact opposite of what was requested. It is also how every
+    /// transform-feedback-only pass is expressed ("run the vertex stage, capture the varyings, draw
+    /// nothing"), so it must be honoured for that path to mean anything.
+    pub const RASTER_DISCARD: u32 = 1 << 0;
+    /// Bit 1 is deliberately UNUSED. `primitiveRestartEnable` belongs here by shape, but it has ridden
+    /// [`input_flags::PRIMITIVE_RESTART`](crate::wire::input_flags::PRIMITIVE_RESTART) since ABI 0.30
+    /// and the host already builds its input assembly from that — a second channel for the same fact
+    /// could only ever disagree with the first.
+    /// Bit offset of the [`line_mode`](crate::wire::line_mode) sub-field (bits 2–3).
+    pub const LINE_MODE_SHIFT: u32 = 2;
+    /// Mask (pre-shift applied) selecting the line-mode sub-field.
+    pub const LINE_MODE_MASK: u32 = 0x3 << 2;
+    /// Extract the [`line_mode`](crate::wire::line_mode) sub-field.
+    pub const fn line_mode(flags: u32) -> u32 {
+        (flags >> LINE_MODE_SHIFT) & 0x3
+    }
+    /// Every bit this build understands, including the whole 2-bit line-mode sub-field (all four of
+    /// its values are named). Bit 1 is NOT here — it is the deliberately unused slot above, so a
+    /// payload that sets it is rejected rather than silently ignored.
+    pub const KNOWN: u32 = RASTER_DISCARD | LINE_MODE_MASK;
+    /// Pack the whole word.
+    pub const fn pack(raster_discard: bool, line_mode: u32) -> u32 {
+        (raster_discard as u32) | ((line_mode & 0x3) << LINE_MODE_SHIFT)
+    }
+}
+
+/// Line rasterization mode on the wire (the `line_mode` sub-field of
+/// [`raster_flags2`](crate::wire::raster_flags2)) — our own small enum the host maps to
+/// `VkLineRasterizationModeEXT`. `DEFAULT` is 0, so a guest that sends `raster_flags2 == 0`
+/// rasterizes lines exactly as it did before 0.33.
+///
+/// The ICD advertises `VK_EXT_line_rasterization` with `.rectangularLines` and `.bresenhamLines`
+/// true, and those two are what GL needs: `bresenhamLines` is GL's aliased line, `rectangularLines`
+/// is the strict-rules parallelogram. Advertising them while capturing no mode meant every zink
+/// LINE pipeline rasterized in whatever mode the host implementation happened to default to.
+pub mod line_mode {
+    /// Implementation default — `VK_LINE_RASTERIZATION_MODE_DEFAULT_EXT`, i.e. no
+    /// `VkPipelineRasterizationLineStateCreateInfoEXT` chained at all.
+    pub const DEFAULT: u32 = 0;
+    /// `VK_LINE_RASTERIZATION_MODE_RECTANGULAR_EXT`.
+    pub const RECTANGULAR: u32 = 1;
+    /// `VK_LINE_RASTERIZATION_MODE_BRESENHAM_EXT` — GL's aliased line.
+    pub const BRESENHAM: u32 = 2;
+    /// `VK_LINE_RASTERIZATION_MODE_RECTANGULAR_SMOOTH_EXT`. Not advertised by the ICD today
+    /// (`.smoothLines` is false), so a host that sees it may treat it as `RECTANGULAR`; it has a value
+    /// here so the field never has to grow.
+    pub const RECTANGULAR_SMOOTH: u32 = 3;
 }
 
 /// **One colour attachment beyond attachment 0** (ABI 0.32) — `extra_color_count` of these follow
@@ -1435,6 +1596,43 @@ pub struct TextureDescWire {
     /// carrying it costs one `u32` and no copies: the host strides the read instead of the guest
     /// repacking megabytes per frame.
     pub row_pitch: u32,
+    /// **Custom border colour** as straight RGBA floats (ABI 0.33) — the guest sampler's
+    /// `VkSamplerCustomBorderColorCreateInfoEXT::customBorderColor`. Meaningful only when the
+    /// [`sampler_flags::border`] preset reads [`border_color::CUSTOM`]; ignored otherwise, so a
+    /// zero-filled texdesc still decodes to the historical transparent-black preset.
+    ///
+    /// **Why it had to reach the wire.** The ICD advertises `VK_EXT_custom_border_color` with
+    /// `.customBorderColors` AND `.customBorderColorWithoutFormat` true, while
+    /// `infinigpu_CreateSampler` folded EVERY custom colour into opaque black. That is the
+    /// advertise-without-honour shape this driver treats as its worst class of bug: an app that asks
+    /// for a white or coloured border gets black at every clamped edge, silently. GL reaches it
+    /// through `GL_TEXTURE_BORDER_COLOR`, which zink forwards verbatim for any value that is not one
+    /// of the three standard presets.
+    ///
+    /// Four floats per texture descriptor is a real but negligible cost next to the vertex data,
+    /// SPIR-V and UBO bytes in the same payload, and it buys an explicit per-texture value with no
+    /// implicit indexing into a side array — the shape a trailing-array encoding would have forced.
+    pub border_color: [f32; 4],
+}
+
+/// Border-colour preset on the wire (the 2-bit sub-field [`sampler_flags::border`] extracts).
+/// Meaningful only with [`sampler_flags::CLAMP_TO_BORDER`] (or its V-axis sibling).
+///
+/// The first three are the standard `VkBorderColor` FLOAT presets and need nothing else on the wire.
+/// [`CUSTOM`](self::border_color::CUSTOM) (ABI 0.33) says "read [`TextureDescWire::border_color`]
+/// instead", which is what makes `VK_EXT_custom_border_color` honest.
+pub mod border_color {
+    /// `(0,0,0,0)` — GL's default border, `VK_BORDER_COLOR_FLOAT_TRANSPARENT_BLACK`. Value `0`, so a
+    /// zero-filled sampler word means what it always meant.
+    pub const TRANSPARENT_BLACK: u32 = 0;
+    /// `(0,0,0,1)` — `VK_BORDER_COLOR_FLOAT_OPAQUE_BLACK`.
+    pub const OPAQUE_BLACK: u32 = 1;
+    /// `(1,1,1,1)` — `VK_BORDER_COLOR_FLOAT_OPAQUE_WHITE`.
+    pub const OPAQUE_WHITE: u32 = 2;
+    /// The colour is in [`TextureDescWire::border_color`] (ABI 0.33). A host below 0.33 never sees
+    /// this value: the guest only emits it when the negotiated minor allows it, and falls back to the
+    /// nearest preset otherwise.
+    pub const CUSTOM: u32 = 3;
 }
 
 /// Component swizzle for a sampled texture ([`TextureDescWire::swizzle`], ABI 0.20) — the guest's
@@ -1766,16 +1964,21 @@ pub mod sampler_flags {
     /// `CLAMP_TO_BORDER` (GL `CLAMP_TO_BORDER`) used to silently degrade to clamp-to-edge, so a shadow
     /// map / decal atlas that relies on a border colour bled the edge texel across the whole margin.
     pub const CLAMP_TO_BORDER: u32 = 1 << 2;
-    /// 2-bit border-colour preset (bits 3–4), meaningful only with [`CLAMP_TO_BORDER`]. The three
-    /// standard `VkBorderColor` FLOAT presets — no custom-border-colour EXT needed. Values below.
+    /// 2-bit border-colour preset (bits 3–4), meaningful only with [`CLAMP_TO_BORDER`]. Three standard
+    /// `VkBorderColor` FLOAT presets plus, since ABI 0.33,
+    /// [`CUSTOM`](crate::wire::border_color::CUSTOM) — see [`border_color`](crate::wire::border_color)
+    /// for the values, which the aliases below re-export unchanged.
     pub const BORDER_SHIFT: u32 = 3;
     pub const BORDER_MASK: u32 = 0x3;
     /// (0,0,0,0) — GL's default border, `VK_BORDER_COLOR_FLOAT_TRANSPARENT_BLACK`.
-    pub const BORDER_TRANSPARENT_BLACK: u32 = 0;
+    pub const BORDER_TRANSPARENT_BLACK: u32 = crate::wire::border_color::TRANSPARENT_BLACK;
     /// (0,0,0,1) — `VK_BORDER_COLOR_FLOAT_OPAQUE_BLACK`.
-    pub const BORDER_OPAQUE_BLACK: u32 = 1;
+    pub const BORDER_OPAQUE_BLACK: u32 = crate::wire::border_color::OPAQUE_BLACK;
     /// (1,1,1,1) — `VK_BORDER_COLOR_FLOAT_OPAQUE_WHITE`.
-    pub const BORDER_OPAQUE_WHITE: u32 = 2;
+    pub const BORDER_OPAQUE_WHITE: u32 = crate::wire::border_color::OPAQUE_WHITE;
+    /// The colour is in [`TextureDescWire::border_color`](crate::wire::TextureDescWire::border_color)
+    /// (ABI 0.33) rather than one of the presets.
+    pub const BORDER_CUSTOM: u32 = crate::wire::border_color::CUSTOM;
     /// Extract the border-colour preset (one of the `BORDER_*` values above).
     pub const fn border(flags: u32) -> u32 {
         (flags >> BORDER_SHIFT) & BORDER_MASK

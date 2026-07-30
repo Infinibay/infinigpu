@@ -339,7 +339,33 @@ pub const ABI_MAJOR: u16 = 0;
 /// is advertised (it is the cap that lifts zink off GL 1.5) and `glColorMaski` is core in GL 3.0,
 /// so carrying one shared equation for N targets would have been the same advertise-without-honour
 /// shape one level down.
-pub const ABI_MINOR: u16 = 32;
+/// v33 forwards the last of the fixed-function state the guest had been accepting and discarding.
+/// [`crate::wire::ForwardedCmdListTail`] grows `stencil_flags`, two 16-byte
+/// [`crate::wire::StencilFaceWire`] faces and `raster_flags2` (144 → 184 B), and
+/// [`crate::wire::TextureDescWire`] grows a four-float `border_color` (36 → 52 B). Both structs are
+/// in fixed-array regions, so gate on `negotiated_minor >= 33`; every new field's zero is the value
+/// the host used before, so the SHAPE is new but the meaning of a zero-filled payload is not.
+///
+/// **Stencil** is the substantial half. `vkCmdSetStencilTestEnable`/`Op`/`CompareMask`/`WriteMask`/
+/// `Reference` were empty bodies, and the host's `DEPTH_FORMAT` was `D32_SFLOAT` — a format with no
+/// stencil aspect — so there was nowhere for the state to land even if it had arrived. Stencil is how
+/// Cogl, Skia and Firefox express a NON-rectangular clip: the clip shape is drawn into the stencil
+/// buffer and every later draw is tested against it. Dropped, those draws paint over the whole
+/// target. The scissor covers only the rectangular subset, which is why the gap showed up as content
+/// spilling outside rounded corners rather than as nothing rendering. `stencil_flags::LOAD` is a
+/// separate bit from `depth_flags::LOAD` because a Cogl clip writes stencil in one batch and tests it
+/// in a later one without caring about depth — the two aspects genuinely carry independent load-ops.
+///
+/// **`raster_flags2`** exists because `raster_flags` has been full since 0.21 (bits 4–29 are the
+/// blend equation, 30 `BLEND_CUSTOM`, 31 `DEPTH_CLAMP`). It carries `rasterizerDiscardEnable` and a
+/// 2-bit line mode for the `VK_EXT_line_rasterization` the ICD advertises with `.rectangularLines` and
+/// `.bresenhamLines` true.
+///
+/// **`border_color`** closes the matching hole in `VK_EXT_custom_border_color`: the ICD advertises
+/// `.customBorderColors` and `.customBorderColorWithoutFormat`, and `infinigpu_CreateSampler` folded
+/// every custom colour into opaque black. The 2-bit preset field gains a fourth value,
+/// [`crate::wire::border_color::CUSTOM`], meaning "read the floats".
+pub const ABI_MINOR: u16 = 33;
 
 /// Packed `ABI_VERSION` register value (`major << 16 | minor`).
 pub const fn abi_version() -> u32 {
@@ -350,7 +376,7 @@ pub const fn abi_version() -> u32 {
 ///
 /// Every `negotiated_minor >= N` gate written in these docs needs one number to compare against, and
 /// this is it. It is not a courtesy: `ForwardedCmdListTail` has gone 100 → 120 → 128 → 132 → 136 →
-/// 140 bytes, `DrawCmdWire` 48 → 60 → 64 and `TextureDescWire` 20 → 28 → 32 → 36, all under
+/// 144 → 184 bytes, `DrawCmdWire` 48 → 60 → 64 and `TextureDescWire` 20 → 28 → 32 → 36 → 52, all under
 /// `ABI_MAJOR = 0`. Those are *layout* changes with no structural tell — a peer one minor behind
 /// carves `draw_count * 64` out of an array whose stride is 60, and the misparse continues silently
 /// into the SPIR-V blobs. There is no partial understanding to fall back on, which is why the window

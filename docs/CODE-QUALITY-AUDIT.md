@@ -31,7 +31,7 @@ code, stale docs, naming.
 independent passes that converged). They are kept separate and closed together, because each states a
 consequence the others do not.
 
-**Progress: 97/116 closed. ONE 🔴 is open: A112** — a guest client that shares its window buffer as a dma-buf on our render node renders invisible (reproduced and isolated on Firefox; `MOZ_DISABLE_DMABUF=1` makes it render correctly). Ten findings (A106–A115) were added on 2026-07-30 from a live GNOME session on the A5000 rather than from reading; A106 and A114 (each crashed the whole desktop), A110 (corrupted the picture) and A115 (silently dropped draw segments) are closed. A114 was found by backtrace, not by reading: apport keeps the raw core in /var/lib/apport/coredump/ even when the .crash is gone.
+**Progress: 101/116 closed. ONE 🔴 is open: A112** — a guest client that shares its window buffer as a dma-buf on our render node renders invisible (reproduced and isolated on Firefox; `MOZ_DISABLE_DMABUF=1` makes it render correctly). Ten findings (A106–A115) were added on 2026-07-30 from a live GNOME session on the A5000 rather than from reading; A106 and A114 (each crashed the whole desktop), A110 (corrupted the picture) and A115 (silently dropped draw segments) are closed. A114 was found by backtrace, not by reading: apport keeps the raw core in /var/lib/apport/coredump/ even when the .crash is gone.
 
 
 | Component | Total | Closed | Open | 🔴 open |
@@ -165,7 +165,7 @@ colours into two targets on the A5000 and asserts the per-attachment load-op and
 **Closed by A063** — the same defect seen from the recording side; the wire, the ICD and the host
 all carry N colour attachments now, so nothing is advertised that is not implemented.
 
-### [ ] A065 — `guest/icd/infinigpu_cmd_buffer.c:928` — 🟡 provisional · effort large
+### [x] A065 — `guest/icd/infinigpu_cmd_buffer.c:928` — 🟡 provisional · effort large
 
 Twelve core-1.3 dynamic-state setters — CmdSetStencilTestEnable/Op/CompareMask/WriteMask/Reference, CmdSetDepthBias/DepthBiasEnable, CmdSetDepthBounds/DepthBoundsTestEnable, CmdSetLineWidth, CmdSetRasterizerDiscardEnable, CmdSetPrimitiveRestartEnable — are empty bodies that accept and discard the state.
 
@@ -173,7 +173,35 @@ Twelve core-1.3 dynamic-state setters — CmdSetStencilTestEnable/Op/CompareMask
 
 **Final code would be.** At minimum, record rasterizerDiscardEnable and primitiveRestartEnable — both are single bits with room in ForwardedCmdListTail::raster_flags/depth_flags and the host already honours per-pipeline flags — and add a stencil block (test enable, op, compare/write mask, reference) to the tail so the host can build a real stencil attachment. Anything still not forwarded should call IGPU_UNIMPLEMENTED_ONCE on first use rather than returning silently.
 
-### [ ] A066 — `guest/icd/infinigpu_cmd_buffer.c:929` — 🟡 provisional · effort large
+
+**Closed (ABI 0.33).** The two states that were never benign now ride the wire and reach the GPU.
+`vkCmdSetStencilTestEnable`/`Op`/`CompareMask`/`WriteMask`/`Reference` record into the command buffer
+and each marks its own `INFINIGPU_DYN_STENCIL_*` bit, resolved per state at submit against the bound
+pipeline's `dynamic_mask` — per state, not as a block, because zink declares the reference and the
+compare mask dynamic on every pipeline while leaving the ops static. `vkCmdSetRasterizerDiscardEnable`
+records into `raster_flags2::RASTER_DISCARD`; `raster_flags` had no bits left since 0.21, hence the
+new word. Host-side the depth attachment is now a PROBED depth+stencil format (`D32_SFLOAT_S8_UINT`,
+falling back to `D24_UNORM_S8_UINT`) instead of the stencil-less `D32_SFLOAT`, `pDepthStencilState`
+carries the real enable and both faces' ops, the three mask/reference values are DYNAMIC state (so a
+nested clip stack does not fork the pipeline cache per nesting level), and `rasterizerDiscardEnable`
+is set from the wire.
+
+Proven, not asserted: `forwarded_stencil_clips_a_later_pass_on_gpu` writes a clip with
+`ALWAYS`/`REPLACE` in one submit and tests it with `EQUAL` in the next, on the A5000 — the centre
+turns green only when the clip survives the boundary, the corner must NOT (a green corner means the
+test was dropped and the draw painted the whole target), and the no-residency control leaves the
+centre red. `stencil_block_and_raster_flags2_round_trip_through_the_c_encoder` pins the bytes across
+the C encoder with distinct per-face values.
+
+`primitiveRestartEnable` is NOT part of this: it has ridden `input_flags` since ABI 0.30 and the host
+already builds its input assembly from it. A second channel for one fact could only ever disagree
+with the first, so `raster_flags2` bit 1 is deliberately left unused.
+
+What is still accepted-and-dropped — depth bias, depth bounds, line width — now says at each
+definition WHY it is inert here rather than being covered by one blanket "benign" claim: `.depthBounds`
+and `.wideLines` are advertised FALSE, so a conformant app never sets them, and nothing this driver
+renders draws the coplanar geometry polygon offset exists for.
+### [x] A066 — `guest/icd/infinigpu_cmd_buffer.c:929` — 🟡 provisional · effort large
 
 Twelve core-1.3 dynamic-state setters are empty bodies: stencil test-enable/op/compare-mask/write-mask/reference, depth-bias (+enable), depth-bounds (+test-enable), line width, and rasterizer-discard-enable.
 
@@ -181,6 +209,10 @@ Twelve core-1.3 dynamic-state setters are empty bodies: stencil test-enable/op/c
 
 **Final code would be.** At minimum rasterizer-discard and the stencil group ride the wire (stencil fits the existing `depth_flags`/`raster_flags` bitfield pattern and the host already builds a depth attachment it can widen to depth-stencil); anything still not remotable calls `IGPU_UNIMPLEMENTED_ONCE` with its consequence, the way occlusion queries and texel buffers already do.
 
+
+**Closed by A065** — the same two defects seen from the other reader's angle. The stencil group and
+rasterizer discard are on the wire and honoured by the host; the states that remain no-ops each state
+their own reason at their definition, which is what this finding asked for over the blanket claim.
 ### [x] A067 — `guest/icd/infinigpu_cmd_buffer.c:992` — 🔴 risk · effort medium
 
 `infinigpu_CmdSetPrimitiveRestartEnable` is an empty body, and primitive restart appears nowhere on the wire (`grep -rn primitive.restart crates/infinigpu-abi crates/infinigpu-replay` returns nothing), so the host always replays with restart disabled.
@@ -325,7 +357,7 @@ infinigpu_image_create sizes every image as `row_pitch * block_rows * arrayLayer
 
 **Closed — vkCreateImage now honours the answer GetPhysicalDeviceImageFormatProperties2 already gives — non-2D imageTypes are refused instead of returning SUCCESS with a one-Z-slice mapping — and extent.depth is in the size formula so the allocation is correct by construction rather than by the refusal remembering to be there; mipLevels > 1 is reported (level 0 is the only level backed)**
 
-### [ ] A082 — `guest/icd/infinigpu_physical_device.c:206` — 🟡 provisional · effort medium
+### [x] A082 — `guest/icd/infinigpu_physical_device.c:206` — 🟡 provisional · effort medium
 
 VK_EXT_custom_border_color, VK_EXT_line_rasterization and VK_EXT_depth_clip_enable are enumerated as supported with their features set true (.customBorderColors/.customBorderColorWithoutFormat/.rectangularLines/.bresenhamLines/.depthClipEnable at :705-716), but none of the state reaches the wire: infinigpu_CreateSampler never reads VkSamplerCustomBorderColorCreateInfoEXT (infinigpu_descriptor.c:134 folds every custom colour into opaque black) and no line-rasterization mode is captured anywhere.
 
@@ -333,6 +365,26 @@ VK_EXT_custom_border_color, VK_EXT_line_rasterization and VK_EXT_depth_clip_enab
 
 **Final code would be.** Follow the fillModeNonSolid precedent that is already in this file: add the four border-colour floats to the sampler wire (they fit where the 3-value border preset sits today) and a 2-bit line mode to raster_flags, capture them in infinigpu_CreateSampler / infinigpu_graphics_pipeline_init, and only then leave these features true. depthClipEnable is already half-done — infinigpu_pipeline.c:283 parses VkPipelineRasterizationDepthClipStateCreateInfoEXT into INFINIGPU_RASTER_DEPTH_CLAMP — so that one should have its stale 'wire follow-up' comment corrected rather than the code changed.
 
+
+**Closed (ABI 0.33).** Both halves, following the `fillModeNonSolid` precedent this finding names.
+
+`TextureDescWire` grew a four-float `border_color` (36 → 52 B) and the 2-bit preset field gained a
+fourth value, `border_color::CUSTOM`, meaning "read the floats". `infinigpu_CreateSampler` now reads
+the chained `VkSamplerCustomBorderColorCreateInfoEXT` instead of folding every custom colour into
+opaque black; an `INT_CUSTOM` colour converts to float (exact for every format this driver samples),
+and a CUSTOM border with no struct chained — a spec violation — falls back to opaque black and says
+so. Host-side `map_sampler_address` maps CUSTOM to `FLOAT_CUSTOM_EXT` and `custom_border_of` chains
+the create-info, but ONLY for a sampler that actually clamps to border with the CUSTOM preset, so
+every ordinary sampler builds exactly the create-info it built before.
+
+Line rasterization: a 2-bit `line_mode` in `raster_flags2`, captured in
+`infinigpu_graphics_pipeline_init` from `VkPipelineRasterizationLineStateCreateInfoEXT`. The host
+chains it only when the guest named a mode AND `VK_EXT_line_rasterization` is enabled on this device;
+`.smoothLines` is advertised FALSE, so a SMOOTH request degrades to its non-smooth base rather than
+asking the host for a capability we did not promise — the same clamp-DOWN rule `raster_samples` uses.
+
+`depthClipEnable` needed no code change, as this finding says: `infinigpu_pipeline.c` has parsed
+`VkPipelineRasterizationDepthClipStateCreateInfoEXT` into `INFINIGPU_RASTER_DEPTH_CLAMP` since 0.15.
 ### [x] A083 — `guest/icd/infinigpu_physical_device.c:423` — 🟡 provisional · effort large
 
 The limits block advertises `maxPerStageDescriptorSampledImages = 1024` and `maxDescriptorSetStorageBuffers = 1024` while the wire carries at most 8 textures (INFINIGPU_MAX_SET_TEXTURES) and exactly 1 SSBO; the excess is dropped without a diagnostic at infinigpu_cmd_buffer.c:303-307 (loop bounded by `n < INFINIGPU_MAX_SET_TEXTURES`) and at infinigpu_private.h:492 ("the first bound set holding one wins").
@@ -966,7 +1018,7 @@ unconditionally with the reason written at their declarations: one is a device c
 creation, the other a property of an image that already exists and cannot be recovered later, so
 dropping it would mean the gated path could never be switched on for an image built while it was off.
 
-### [ ] A036 — `crates/infinigpu-replay/src/lib.rs:3963` — 🟡 provisional · effort large
+### [x] A036 — `crates/infinigpu-replay/src/lib.rs:3963` — 🟡 provisional · effort large
 
 Every attachment `build_render_pass` creates sets `stencil_load_op`/`stencil_store_op` to `DONT_CARE` and `DEPTH_FORMAT` is `D32_SFLOAT`, which carries no stencil aspect — so the depth-residency machinery that the surrounding doc says exists to unblock stencil cannot in fact carry any stencil state.
 
@@ -974,6 +1026,25 @@ Every attachment `build_render_pass` creates sets `stencil_load_op`/`stencil_sto
 
 **Final code would be.** Either the follow-up lands — `DEPTH_FORMAT` becomes a `D32_SFLOAT_S8_UINT`/`D24_UNORM_S8_UINT` probe, the stencil ops mirror the depth ops through the same `depth_load` flag, `depth_key_of` folds the guest's stencil state, and the ABI grows the stencil fields `draw_flags` already reserves headroom for — or the residency doc at line 62 stops claiming stencil is unblocked and says only what is true (depth survives a segment boundary).
 
+
+**Closed (ABI 0.33) — the follow-up landed rather than the doc being retracted.** `DEPTH_FORMAT` is
+gone; the format is PROBED once per device from `DEPTH_STENCIL_CANDIDATES`
+(`D32_SFLOAT_S8_UINT` first, `D24_UNORM_S8_UINT` as the guaranteed fallback). `D32_SFLOAT_S8_UINT`
+leads specifically so buying stencil does not silently REGRESS depth precision — not a trade this
+driver gets to make on an app's behalf.
+
+One format serves every pass, whether or not that submit uses stencil: one scratch image, one view,
+one aspect mask (`depth_range()` now names DEPTH|STENCIL, which a combined-format attachment view
+must) and one residency story. Picking per submit would mean a pass that starts depth-only and later
+tests a clip could not reuse its own attachment. The cost is 8 bytes per pixel on a transient image
+that is never read back — 4 MiB at 1080p.
+
+The stencil ops mirror the depth ops through their OWN flag, not depth's: `stencil_flags::LOAD` is a
+separate wire bit and `stencil_load` a separate render-pass key field, because a Cogl clip is written
+in one batch and tested in later ones that routinely clear depth — folding the two load-ops would
+erase the clip on the first such batch. `depth_key_of` also had to learn that a stencil test needs
+the attachment even with no depth test at all; before, such a pass got no attachment and the ops
+would have had nowhere to land.
 ### [x] A037 — `crates/infinigpu-replay/src/lib.rs:5262` — 🟡 provisional · effort medium · CLOSED 2026-07-30
 
 `render_triangle_msaa` is ~380 lines that hand-roll an MSAA colour attachment, a single-sample resolve target, a two-attachment render pass with `resolve_attachments`, its own pipeline and its own readback — duplicating what `build_render_pass(format, with_depth, load, depth_load, samples)` (4109-4137) and `build_pipeline`'s `rasterization_samples` (4305) have done since ABI 0.25. It has no caller outside this file's own tests.

@@ -150,6 +150,16 @@ unsafe extern "C" {
         // stack slot. NULL/0 ⇒ a single-target pass, the pre-0.32 payload byte for byte.
         extras: *const infinigpu_abi::wire::ColorAttachmentWire,
         extra_count: u32,
+        // ABI 0.33 STENCIL + the raster_flags overflow word, declared for the same reason every
+        // parameter above is: the C definition takes them, and an argument the Rust side omits is
+        // read off an uninitialised stack slot. This crate exists precisely to catch that class of
+        // drift — the first run after the C signature grew and this did not SIGSEGV'd, which is the
+        // loud failure the whole fixture is designed to produce instead of a wrong picture.
+        // `0`/NULL ⇒ no stencil test and default rasterization, the pre-0.33 payload byte for byte.
+        stencil_flags: u32,
+        stencil_front: *const infinigpu_abi::wire::StencilFaceWire,
+        stencil_back: *const infinigpu_abi::wire::StencilFaceWire,
+        raster_flags2: u32,
     ) -> usize;
 
     // The EDS1 static-vs-dynamic state resolver the ICD's driver_submit uses to fold the app's
@@ -265,6 +275,12 @@ pub fn encode_forwarded_cmdlist(
     // which is the pre-0.32 wire byte for byte — attachment 0 is NOT in here, it is the submit's
     // writeback target named by `width`/`height`/`color_format`/`scanout_addr` above.
     extras: &[infinigpu_abi::wire::ColorAttachmentWire],
+    // ABI 0.33 STENCIL. `None` ⇒ no stencil test: the encoder leaves the whole 36-byte block zero and
+    // the host builds a depth-only attachment, which is the pre-0.33 wire byte for byte.
+    stencil: Option<(infinigpu_abi::wire::StencilFaceWire, infinigpu_abi::wire::StencilFaceWire)>,
+    // ABI 0.33 `raster_flags2` — rasterizer discard + the 2-bit line mode. `0` ⇒ rasterization on and
+    // the default line mode, again the pre-0.33 bytes.
+    raster_flags2: u32,
 ) -> Vec<u8> {
     // The fixed header is counted EXACTLY (it was a hardcoded 128 B of slack, which the ABI 0.20 tail
     // growth 84 → 100 B silently overran — the encoder then returned 0 and every interop test failed
@@ -292,6 +308,8 @@ pub fn encode_forwarded_cmdlist(
         // texdescs. Counted exactly, for the reason the header above is — slack is what let the 0.20
         // tail growth silently overrun this estimate.
         + std::mem::size_of_val(extras);
+    // The stencil block lives INSIDE the tail (already counted above), so it adds nothing here — it
+    // is named only so the next reader does not go looking for a missing term.
     let mut out = vec![0u8; cap];
     // ABI 0.14: the encoder takes an array of UBOs. This wrapper forwards a single UBO (the C ICD's
     // common case for these interop tests), so build a one-element array (empty ⇒ zero UBOs).
@@ -370,6 +388,12 @@ pub fn encode_forwarded_cmdlist(
             // treats as a single-target pass — the pre-0.32 bytes exactly.
             if extras.is_empty() { std::ptr::null() } else { extras.as_ptr() },
             extras.len() as u32,
+            // ABI 0.33 stencil. `None` leaves the flags word zero and passes NULL faces, so the
+            // encoder zero-fills the whole block — the pre-0.33 bytes exactly.
+            if stencil.is_some() { infinigpu_abi::wire::stencil_flags::TEST } else { 0 },
+            stencil.as_ref().map_or(std::ptr::null(), |(f, _)| f as *const _),
+            stencil.as_ref().map_or(std::ptr::null(), |(_, b)| b as *const _),
+            raster_flags2,
         )
     };
     assert!(n > 0, "C cmdlist encoder returned 0 (degenerate geometry or did not fit)");

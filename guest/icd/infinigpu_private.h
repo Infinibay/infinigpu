@@ -169,7 +169,7 @@ static inline bool igpu_trace_enabled(void)
  * VkPhysicalDevice at all, which sends the app to llvmpipe instead of to a black window. Raise both
  * in lockstep with the Rust constants at every bump. */
 #define INFINIGPU_ABI_MAJOR            0u
-#define INFINIGPU_ABI_MINOR            32u
+#define INFINIGPU_ABI_MINOR            33u
 #define INFINIGPU_ABI_MIN_COMPAT_MINOR 32u
 
 #ifdef __cplusplus
@@ -413,6 +413,28 @@ struct infinigpu_decl_desc {
  * `infinigpu_pipeline::decl_complete`. */
 #define INFINIGPU_MAX_DECL_DESCS 96
 
+/* ONE FACE'S STENCIL STATE (ABI 0.33) — the ICD-internal form of VkStencilOpState, held by both the
+ * pipeline (its static state) and the command buffer (what vkCmdSetStencil* set).
+ *
+ * The four ops are kept UNPACKED here and packed into the wire's `StencilFaceWire::ops` only at
+ * submit, because the dynamic setters update them independently: vkCmdSetStencilOp writes all four,
+ * while CompareMask/WriteMask/Reference each write one field of one or both faces. Packing early
+ * would mean a read-modify-write of a bitfield on every one of those calls for nothing.
+ *
+ * The values stored are the Vulkan enums verbatim: VkStencilOp 0..7 is exactly INFINIGPU_STENCIL_OP_*
+ * and VkCompareOp 0..7 is exactly INFINIGPU_DEPTH_CMP_*, which is the same coincidence `depth_flags`
+ * already relies on. The masks are full u32 because Vulkan's are — truncating them to the 8 bits every
+ * real stencil format has would be a guest-visible narrowing this driver has no business inventing. */
+struct infinigpu_stencil_face {
+   uint32_t fail_op;       /* VkStencilOp */
+   uint32_t pass_op;       /* VkStencilOp */
+   uint32_t depth_fail_op; /* VkStencilOp */
+   uint32_t compare_op;    /* VkCompareOp */
+   uint32_t compare_mask;
+   uint32_t write_mask;
+   uint32_t reference;
+};
+
 struct infinigpu_pipeline {
    struct vk_object_base base;
    VkPipelineBindPoint bind_point;
@@ -513,6 +535,25 @@ struct infinigpu_pipeline {
    /* VkPolygonMode for this pipeline (ABI 0.28), forwarded as ForwardedCmdListTail::polygon_mode.
     * FILL(0) unless the app asked for wireframe/points, which `fillModeNonSolid` now permits. */
    uint32_t polygon_mode;
+   /* ABI 0.33 STENCIL. `stencil_flags` is the wire's ForwardedCmdListTail.stencil_flags with its TEST
+    * bit set from pDepthStencilState->stencilTestEnable; the two faces are VkStencilOpState verbatim.
+    *
+    * Captured whenever a depth-stencil state exists, NOT gated on stencilTestEnable — the same reason
+    * `depth_flags` is: with EDS1 an app declares the enable DYNAMIC (its create-info boolean is then a
+    * spec-ignored placeholder) while leaving the ops and masks STATIC, so a dynamically-enabled stencil
+    * test would otherwise forward all-KEEP ops and a zero compare mask, i.e. a test that can never pass.
+    *
+    * Stencil is how Cogl, Skia and Firefox express a NON-rectangular clip: the shape is drawn into the
+    * stencil buffer and every later draw is tested against it. With this state dropped those draws
+    * painted over the whole render target — the scissor only covers the rectangular subset. */
+   uint32_t stencil_flags;
+   struct infinigpu_stencil_face stencil_front;
+   struct infinigpu_stencil_face stencil_back;
+   /* ABI 0.33 — the wire's ForwardedCmdListTail.raster_flags2. `raster_flags` has been full since ABI
+    * 0.21 (bits 4-29 are the blend equation, 30 BLEND_CUSTOM, 31 DEPTH_CLAMP), so rasterizerDiscard,
+    * the primitive-restart PIPELINE bit and the 2-bit line mode needed a word of their own rather than
+    * a re-encoding that would have moved every field already on it. */
+   uint32_t raster_flags2;
 };
 
 /* A dummy pipeline cache (we never cache — SPIR-V is forwarded, not compiled). */
@@ -545,6 +586,16 @@ struct infinigpu_sampler {
    bool repeat_v;          /* addressModeV == VK_SAMPLER_ADDRESS_MODE_REPEAT (ABI 0.21) */
    bool clamp_to_border_v; /* addressModeV == VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER (ABI 0.21) */
    uint32_t border;        /* INFINIGPU_SAMPLER_BORDER_* preset (ABI 0.15); one per sampler, not per axis */
+   /* CUSTOM BORDER COLOUR (ABI 0.33). Meaningful only when `border` is
+    * INFINIGPU_SAMPLER_BORDER_CUSTOM, which vkCreateSampler sets when the app chains a
+    * VkSamplerCustomBorderColorCreateInfoEXT whose colour is not one of the three standard presets.
+    *
+    * It had to be captured because the ICD ADVERTISES VK_EXT_custom_border_color with
+    * .customBorderColors and .customBorderColorWithoutFormat true, while every custom colour used to
+    * degrade to opaque black — an app that asked for a white or coloured border got black at every
+    * clamped edge with no diagnostic. GL reaches this through glTexParameterfv(GL_TEXTURE_BORDER_COLOR),
+    * which zink forwards verbatim for any value outside the presets. */
+   float border_color[4];
 };
 
 /* The most DYNAMIC bindings one set can hold, per what the device advertises:
@@ -905,6 +956,13 @@ struct infinigpu_render_pass {
    VkPrimitiveTopology dyn_topology;
    VkBool32 dyn_primitive_restart;
    float dyn_blend_constants[4];                 /* ABI 0.21 */
+   /* ABI 0.33 stencil + rasterizer discard. Snapshotted like every other dynamic state: the wire
+    * carries ONE stencil block per submit, so a glStencilFunc/glStencilOp change between two draws
+    * must split the segment or the later draws would test against the earlier value. */
+   VkBool32 dyn_stencil_test;
+   struct infinigpu_stencil_face dyn_stencil_front;
+   struct infinigpu_stencil_face dyn_stencil_back;
+   VkBool32 dyn_raster_discard;
    /* DEPTH RESIDENCY (ABI 0.21): this segment must LOAD the host's depth attachment rather than clear
     * it. True when the guest pass opened with pDepthAttachment->loadOp != CLEAR, and ALWAYS for a
     * pass's second and later segments — a pass's depth clear belongs to its first segment exactly like
@@ -912,6 +970,12 @@ struct infinigpu_render_pass {
     * Rides the wire as depth_flags::LOAD; the host honours it only while it still holds that target's
     * depth image, else it clears. */
    bool depth_load;
+   /* STENCIL RESIDENCY (ABI 0.33) — the stencil half of `depth_load`, and a SEPARATE field for the
+    * same reason its wire bit is separate from depth_flags::LOAD: a Cogl clip writes stencil in one
+    * batch and tests it in a later one without caring about depth, so the two aspects genuinely carry
+    * independent load-ops in the guest render pass. Folding them would make a depth-clearing pass
+    * silently discard a clip that is still live. */
+   bool stencil_load;
    uint32_t push_const_len;
    uint8_t push_const[INFINIGPU_MAX_PUSH_CONST];
    struct infinigpu_descriptor_set *bound_desc_sets[INFINIGPU_MAX_BOUND_SETS];
@@ -979,6 +1043,12 @@ struct infinigpu_cmd_buffer {
     * has consumed the clear — mirroring how `has_clear` is consumed by the first segment. Also the slot
     * infinigpu_load_pass copies the segment's value into for the submit encoder. */
    bool depth_load;
+   /* STENCIL RESIDENCY (ABI 0.33) — the stencil half of `depth_load`, and a SEPARATE field for the
+    * same reason its wire bit is separate from depth_flags::LOAD: a Cogl clip writes stencil in one
+    * batch and tests it in a later one without caring about depth, so the two aspects genuinely carry
+    * independent load-ops in the guest render pass. Folding them would make a depth-clearing pass
+    * silently discard a clip that is still live. */
+   bool stencil_load;
    /* The pass-position of the segment currently LOADED for submit (infinigpu_load_pass copies them out
     * of the recorded segment; infinigpu_forward_current_pass stamps them onto the wire). Both start
     * true so the no-recorded-pass fallback path — which never loads a segment — forwards its single
@@ -1022,6 +1092,19 @@ struct infinigpu_cmd_buffer {
    VkPrimitiveTopology dyn_topology;            /* vkCmdSetPrimitiveTopology */
    VkBool32 dyn_primitive_restart;              /* vkCmdSetPrimitiveRestartEnable (ABI 0.30) */
    float dyn_blend_constants[4];                /* vkCmdSetBlendConstants (ABI 0.21) */
+   /* ABI 0.33 stencil. The five setters are independent — TestEnable, Op (all four ops at once),
+    * CompareMask, WriteMask and Reference each carry their own VK_DYNAMIC_STATE_*, and zink declares
+    * the ones GL can change per draw — so each gets its own INFINIGPU_DYN_STENCIL_* bit rather than
+    * one lumped "stencil is dynamic" flag. Every setter but TestEnable also takes a VkStencilFaceFlags
+    * naming which face(s) it touches, which is why the two faces are stored separately here even
+    * though GL only ever drives both together. */
+   VkBool32 dyn_stencil_test;                   /* vkCmdSetStencilTestEnable */
+   struct infinigpu_stencil_face dyn_stencil_front;
+   struct infinigpu_stencil_face dyn_stencil_back;
+   /* ABI 0.33: vkCmdSetRasterizerDiscardEnable. VK_TRUE means "produce no fragments at all" — the
+    * state a transform-feedback-only pass is expressed with, and the one state in this group whose
+    * omission ADDED geometry rather than losing it. */
+   VkBool32 dyn_raster_discard;
    /* Active query (vkCmdBeginQuery..vkCmdEndQuery). NULL when none is open. The primitive tally
     * accumulates in infinigpu_record_draw, so it counts exactly the draws inside the pair. */
    struct infinigpu_query_pool *query_pool;

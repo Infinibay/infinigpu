@@ -23,11 +23,14 @@ _Static_assert(offsetof(struct VulkanWorkload, scanout_addr) == 32, "scanout_add
  * four blend_constants floats), 128 B in 0.23 (instance_stride + instance_data_len — the per-instance
  * vertex stream), 132 B in 0.25 (raster_samples — the MSAA count behind desktop GL 3.1), 136 B in 0.28
  * (polygon_mode), 140 B in 0.30 (input_flags — primitive restart) and 144 B in 0.32
- * (extra_color_count — the count of ColorAttachmentWire records carrying colour attachments 1..N). DrawCmdWire grew to 48 B in 0.17 (the per-draw scissor), 60 B in 0.22 (the per-draw
+ * (extra_color_count — the count of ColorAttachmentWire records carrying colour attachments 1..N) and
+ * 184 B in 0.33 (stencil_flags + the two StencilFaceWire faces + raster_flags2, the overflow word for
+ * the raster state raster_flags had no bits left for). DrawCmdWire grew to 48 B in 0.17 (the per-draw scissor), 60 B in 0.22 (the per-draw
  * depth range + its draw_flags marker) and 64 B in 0.23 (first_instance); VertexAttrWire to 16 B in 0.23
  * (the flags word naming the attribute's stream) — both arrays are memcpy'd wholesale, so their STRIDE
  * has to agree with the host or every trailing section shifts. */
-_Static_assert(sizeof(struct ForwardedCmdListTail) == 144, "ForwardedCmdListTail is 144 bytes");
+_Static_assert(sizeof(struct ForwardedCmdListTail) == 184, "ForwardedCmdListTail is 184 bytes");
+_Static_assert(sizeof(struct StencilFaceWire) == 16, "StencilFaceWire is 16 bytes");
 /* ABI 0.32: the extra colour attachments ride as a fixed-stride array copied wholesale, so its
  * stride is the only thing that has to agree with the host — assert it here too. */
 _Static_assert(sizeof(struct ColorAttachmentWire) == 48, "ColorAttachmentWire is 48 bytes");
@@ -35,10 +38,11 @@ _Static_assert(sizeof(struct VertexAttrWire) == 16, "VertexAttrWire is 16 bytes"
 _Static_assert(sizeof(struct DrawCmdWire) == 64, "DrawCmdWire is 64 bytes");
 /* TextureDescWire grew to 20 B in 0.16 (format), 28 B in 0.19 (the guest-side (set, binding) the host
  * routes the texture by), 32 B in 0.20 (the sampled view's component swizzle) and 36 B in 0.27 (the
- * padded row stride that lets an imported client window buffer be sampled at all), each appended after
+ * padded row stride that lets an imported client window buffer be sampled at all) and 52 B in 0.33
+ * (the custom border colour), each appended after
  * the previous last field. The array is memcpy'd wholesale below, so the stride is the only thing that
  * has to agree with the host — assert it. */
-_Static_assert(sizeof(struct TextureDescWire) == 36, "TextureDescWire is 36 bytes");
+_Static_assert(sizeof(struct TextureDescWire) == 52, "TextureDescWire is 52 bytes");
 /* ABI 0.24 batch header — the one struct added by segment batching. */
 _Static_assert(sizeof(struct ForwardedBatchTail) == 16, "ForwardedBatchTail is 16 bytes");
 _Static_assert(offsetof(struct ForwardedBatchTail, data_offset) == 4, "batch data_offset@4");
@@ -130,7 +134,10 @@ size_t infinigpu_encode_forwarded_cmdlist(
      * payload byte for byte; anything above POINT is clamped to FILL here so the wire only ever
      * carries a value the host agreed to, and the host still rejects out-of-range fail-closed. */
     uint32_t polygon_mode, uint32_t input_flags,
-    const struct ColorAttachmentWire *extras, uint32_t extra_count)
+    const struct ColorAttachmentWire *extras, uint32_t extra_count,
+    uint32_t stencil_flags,
+    const struct StencilFaceWire *stencil_front, const struct StencilFaceWire *stencil_back,
+    uint32_t raster_flags2)
 {
 	const size_t vbytes = (size_t)vspirv_words * 4u;
 	const size_t fbytes = (size_t)fspirv_words * 4u;
@@ -227,6 +234,21 @@ size_t infinigpu_encode_forwarded_cmdlist(
 	tail.color_write_mask = color_write_mask;
 	/* ABI 0.32: zero ⇒ single-target, i.e. every pre-0.32 payload. */
 	tail.extra_color_count = extra_count;
+	/* ABI 0.33 STENCIL. The faces are copied only when the TEST bit is set, so a payload with no
+	 * stencil test leaves the whole 36-byte block zero — which is the pre-0.33 shape's meaning and what
+	 * makes the host build a depth-only attachment unchanged. A caller that sets TEST without supplying
+	 * a face gets all-KEEP ops and zero masks, i.e. a test that changes nothing, rather than whatever
+	 * the stack held. */
+	tail.stencil_flags = stencil_flags;
+	if ((stencil_flags & INFINIGPU_STENCIL_TEST) != 0u) {
+		if (stencil_front != NULL)
+			tail.stencil_front = *stencil_front;
+		if (stencil_back != NULL)
+			tail.stencil_back = *stencil_back;
+	}
+	/* ABI 0.33: 0 ⇒ rasterization on, primitive restart off, default line mode — the pre-0.33 host
+	 * behaviour, so a caller that doesn't know the word is byte-identical to before. */
+	tail.raster_flags2 = raster_flags2;
 	/* ABI 0.20 rect clear: NULL or a zero width ⇒ leave the four words zero, which is "no rect clear"
 	 * — the attachment's fate is the op word's load-op alone, exactly as before this field existed. */
 	if (clear_rect != NULL && clear_rect[2] > 0 && clear_rect[3] > 0) {

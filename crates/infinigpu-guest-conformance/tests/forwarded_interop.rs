@@ -37,6 +37,7 @@ fn c_encoder_sets_render_target_color_format() {
         &draws, &[], &[], &[], 0, &[], 0, 0, 0, /*color_write_mask*/ 0, /*clear_rect*/ None,
         /*blend_constants*/ None,
         /*extras*/ &[],
+        /*stencil*/ None, /*raster_flags2*/ 0,
     );
     assert_eq!(cfmt(&p2), fmt, "cmdlist encoder must carry the render-target format");
     // A zero (default) tag stays zero — backward compatible with the pre-0.16 scanout path.
@@ -140,6 +141,8 @@ fn c_cmdlist_encoder_decodes_through_the_host_decoder() {
         binding: 1,
         swizzle: 0,
         row_pitch: 0,
+        // ABI 0.33: no CUSTOM border colour — the preset in `sampler_flags` is authoritative.
+        border_color: [0.0; 4],
     }];
     // A UBO at binding 0 composing with the texture at image@1 / sampler@2 (tex_binding=1) — exercises
     // the Phase-2c UBO byte blob (after push-const, before texpix) + the binding-composition fields.
@@ -188,6 +191,7 @@ fn c_cmdlist_encoder_decodes_through_the_host_decoder() {
         // a swapped channel or a half-word slip is legible.
         Some([0.25, 0.5, 0.75, 1.0]),
         /*extras*/ &[],
+        /*stencil*/ None, /*raster_flags2*/ 0,
     );
 
     let o = decode_forwarded_cmdlist(&payload, CAP).expect("C-encoded cmdlist must decode");
@@ -273,6 +277,7 @@ fn c_cmdlist_encoder_no_clear_rect_is_absent() {
         &[], &draws, &[], &[], &[], 0, /*ssbo*/ &[], 0, /*tex_binding*/ 0, 0,
         /*color_write_mask*/ 0, /*clear_rect*/ None, /*blend_constants*/ None,
         /*extras*/ &[],
+        /*stencil*/ None, /*raster_flags2*/ 0,
     );
     let g = decode_forwarded_cmdlist(&payload, CAP).expect("decodes").geometry.expect("geometry");
     assert_eq!(g.clear_rect, None, "no rect clear ⇒ the load-op is the whole story (pre-0.20)");
@@ -320,6 +325,8 @@ fn c_cmdlist_encoder_carries_the_abi_021_fields() {
         binding: 3,
         swizzle: 0,
         row_pitch: 0,
+        // ABI 0.33: no CUSTOM border colour — the preset in `sampler_flags` is authoritative.
+        border_color: [0.0; 4],
     }];
     // GAP 4: depth test + write + LOAD — the pass opened with a depth loadOp that is not CLEAR, so the
     // host must preserve whatever depth it already holds for this target.
@@ -333,6 +340,7 @@ fn c_cmdlist_encoder_carries_the_abi_021_fields() {
         // because (0,0,0,0) is a legal glBlendColor and not a sentinel.
         Some([0.0; 4]),
         /*extras*/ &[],
+        /*stencil*/ None, /*raster_flags2*/ 0,
     );
     let g = decode_forwarded_cmdlist(&payload, CAP).expect("decodes").geometry.expect("geometry");
 
@@ -362,6 +370,8 @@ fn c_cmdlist_encoder_carries_the_abi_021_fields() {
         binding: 0,
         swizzle: 0,
         row_pitch: 0,
+        // ABI 0.33: no CUSTOM border colour — the preset in `sampler_flags` is authoritative.
+        border_color: [0.0; 4],
     }];
     let texpix_old = vec![1u8; 8];
     let payload = guest::encode_forwarded_cmdlist(
@@ -370,6 +380,7 @@ fn c_cmdlist_encoder_carries_the_abi_021_fields() {
         &[], &draws, &texs_old, &texpix_old, &[], 0, &[], 0, 0, 0,
         /*color_write_mask*/ 0, /*clear_rect*/ None, /*blend_constants*/ None,
         /*extras*/ &[],
+        /*stencil*/ None, /*raster_flags2*/ 0,
     );
     let g = decode_forwarded_cmdlist(&payload, CAP).expect("decodes").geometry.expect("geometry");
     assert!(!g.depth.expect("depth").load, "no LOAD bit ⇒ clear depth, the pre-0.21 behaviour");
@@ -403,14 +414,15 @@ fn c_cmdlist_encoder_two_textures_decode() {
     // decode from texture 0's tail bytes — the exact class of slip that put a 48x48 icon on the GNOME
     // wallpaper quad, only now it would be caught here instead of on screen.
     let texs = [
-        TextureDescWire { width: 1, height: 1, data_len: 4, sampler_flags: sampler_flags::DESC_IDENTITY, format: tex_format::RGBA8_UNORM, set: 2, binding: 128, swizzle: 0, row_pitch: 0 },
-        TextureDescWire { width: 2, height: 1, data_len: 8, sampler_flags: sampler_flags::LINEAR | sampler_flags::DESC_IDENTITY, format: tex_format::RGBA8_UNORM, set: 2, binding: 129, swizzle: 0, row_pitch: 0 },
+        TextureDescWire { width: 1, height: 1, data_len: 4, sampler_flags: sampler_flags::DESC_IDENTITY, format: tex_format::RGBA8_UNORM, set: 2, binding: 128, swizzle: 0, row_pitch: 0, border_color: [0.0; 4] },
+        TextureDescWire { width: 2, height: 1, data_len: 8, sampler_flags: sampler_flags::LINEAR | sampler_flags::DESC_IDENTITY, format: tex_format::RGBA8_UNORM, set: 2, binding: 129, swizzle: 0, row_pitch: 0, border_color: [0.0; 4] },
     ];
     let payload = guest::encode_forwarded_cmdlist(
         64, 64, [0.0; 4], 0, 0, &vspirv, &fspirv, c"m", c"m", 8, &attrs, &vertex_data, /*instance*/ 0, &[], &[], false, 0, 0,
         &[], &draws, &texs, &texpix, &[], 0, /*ssbo*/ &[], 0, /*tex_binding*/ 0, 0,
         /*color_write_mask*/ 0, /*clear_rect*/ None, /*blend_constants*/ None,
         /*extras*/ &[],
+        /*stencil*/ None, /*raster_flags2*/ 0,
     );
     let o = decode_forwarded_cmdlist(&payload, CAP).expect("C two-texture cmdlist must decode");
     let g = o.geometry.expect("geometry");
@@ -463,14 +475,17 @@ fn c_cmdlist_encoder_pixels_by_resid_decode() {
             binding: 7,
             swizzle: 0,
             row_pitch: 0,
+            // ABI 0.33: no CUSTOM border colour — the preset in `sampler_flags` is authoritative.
+            border_color: [0.0; 4],
         },
-        TextureDescWire { width: 2, height: 1, data_len: 8, sampler_flags: sampler_flags::REPEAT, format: tex_format::RGBA8_UNORM, set: 0, binding: 0, swizzle: 0, row_pitch: 0 },
+        TextureDescWire { width: 2, height: 1, data_len: 8, sampler_flags: sampler_flags::REPEAT, format: tex_format::RGBA8_UNORM, set: 0, binding: 0, swizzle: 0, row_pitch: 0, border_color: [0.0; 4] },
     ];
     let payload = guest::encode_forwarded_cmdlist(
         64, 64, [0.0; 4], 0, 0, &vspirv, &fspirv, c"m", c"m", 8, &attrs, &vertex_data, /*instance*/ 0, &[], &[], false, 0, 0,
         &[], &draws, &texs, &texpix, &[], 0, /*ssbo*/ &[], 0, /*tex_binding*/ 0, 0,
         /*color_write_mask*/ 0, /*clear_rect*/ None, /*blend_constants*/ None,
         /*extras*/ &[],
+        /*stencil*/ None, /*raster_flags2*/ 0,
     );
     let o = decode_forwarded_cmdlist(&payload, CAP).expect("C by-resid cmdlist must decode");
     let g = o.geometry.expect("geometry");
@@ -564,6 +579,7 @@ fn seg_payload(seed: u8, topology: u32) -> Vec<u8> {
         None,
         None,
         /*extras*/ &[],
+        /*stencil*/ None, /*raster_flags2*/ 0,
     )
 }
 
@@ -768,6 +784,7 @@ fn c_cmdlist_encoder_carries_the_extra_colour_attachments() {
         /*instance*/ 0, &[], &[], false, 0, 0, &[], &draws, &[], &[], &[], 0, /*ssbo*/ &[], 0,
         /*tex_binding*/ 0, 0, /*color_write_mask*/ 0, /*clear_rect*/ None,
         /*blend_constants*/ None, &extras,
+        /*stencil*/ None, /*raster_flags2*/ 0,
     );
     let owned = decode_forwarded_cmdlist(&payload, CAP).expect("MRT payload decodes");
     assert_eq!(owned.extra_targets.len(), 2, "both colour attachments survive the C→Rust trip");
@@ -812,6 +829,7 @@ fn c_cmdlist_encoder_without_extras_is_the_pre_032_payload() {
         /*instance*/ 0, &[], &[], false, 0, 0, &[], &draws, &[], &[], &[], 0, /*ssbo*/ &[], 0,
         /*tex_binding*/ 0, 0, /*color_write_mask*/ 0, /*clear_rect*/ None,
         /*blend_constants*/ None, /*extras*/ &[],
+        /*stencil*/ None, /*raster_flags2*/ 0,
     );
     let owned = decode_forwarded_cmdlist(&payload, CAP).expect("decodes");
     assert!(owned.extra_targets.is_empty(), "no records ⇒ a single-target pass");
@@ -858,6 +876,7 @@ fn host_decoder_rejects_malformed_extra_colour_attachments() {
             /*instance*/ 0, &[], &[], false, 0, 0, &[], &draws, &[], &[], &[], 0, /*ssbo*/ &[], 0,
             /*tex_binding*/ 0, 0, /*color_write_mask*/ 0, /*clear_rect*/ None,
             /*blend_constants*/ None, e,
+            /*stencil*/ None, /*raster_flags2*/ 0,
         )
     };
     assert!(decode_forwarded_cmdlist(&encode(&[good]), CAP).is_some(), "the baseline record decodes");
@@ -897,4 +916,103 @@ fn host_decoder_rejects_malformed_extra_colour_attachments() {
     let many = vec![good; (infinigpu_abi::wire::MAX_EXTRA_COLOR_ATT + 1) as usize];
     let over = std::panic::catch_unwind(|| encode(&many));
     assert!(over.is_err(), "the C encoder refuses more extras than maxColorAttachments allows");
+}
+
+/// **ABI 0.33 — the stencil block and `raster_flags2` survive the C encoder byte for byte.**
+///
+/// This is the C-vs-Rust half of the stencil work; the host-side GPU test proves the state changes
+/// pixels, and this proves the bytes that carry it are laid out the way both sides read them. The
+/// two halves are independent: a struct-stride slip would leave the GPU test passing on a payload
+/// this driver's own encoder can no longer produce.
+///
+/// Every field is given a DISTINCT value — including different values for the two faces, which GL
+/// never does but Vulkan permits — so a swap, a truncation or a misaligned read shows up as a
+/// specific wrong number rather than as a plausible zero.
+#[test]
+fn stencil_block_and_raster_flags2_round_trip_through_the_c_encoder() {
+    use infinigpu_abi::wire::{
+        depth_compare, raster_flags2, stencil_flags, stencil_op, DrawCmdWire, StencilFaceWire,
+        VertexAttrWire,
+    };
+    let vspirv = [0x0723_0203u32, 0x0001_0000, 0, 1, 0];
+    let fspirv = [0x0723_0203u32, 0x0001_0000, 0, 2, 0];
+    let attrs = [VertexAttrWire { location: 0, format: 0, offset: 0, flags: 0 }];
+    let draws = [DrawCmdWire {
+        count: 3, instance_count: 1, first: 0, vertex_offset: 0,
+        vp_x: 0.0, vp_y: 0.0, vp_w: 0.0, vp_h: 0.0, sc_x: 0, sc_y: 0, sc_w: 0, sc_h: 0,
+        vp_min_depth: 0.0, vp_max_depth: 0.0, draw_flags: 0, first_instance: 0 }];
+    let vertex_data = vec![0u8; 12];
+
+    let front = StencilFaceWire {
+        ops: stencil_flags::pack_ops(
+            stencil_op::ZERO,
+            stencil_op::REPLACE,
+            stencil_op::INVERT,
+            depth_compare::GREATER,
+        ),
+        compare_mask: 0xAB,
+        write_mask: 0xCD,
+        reference: 3,
+    };
+    let back = StencilFaceWire {
+        ops: stencil_flags::pack_ops(
+            stencil_op::INCREMENT_AND_WRAP,
+            stencil_op::KEEP,
+            stencil_op::DECREMENT_AND_CLAMP,
+            depth_compare::NOT_EQUAL,
+        ),
+        compare_mask: 0x12,
+        write_mask: 0x34,
+        reference: 7,
+    };
+    // BRESENHAM is GL's aliased line, and rasterizer discard is the state whose omission ADDED
+    // geometry — both in one word so a shift error in either shows here.
+    let rf2 = raster_flags2::pack(/*raster_discard*/ true, infinigpu_abi::wire::line_mode::BRESENHAM);
+
+    let payload = guest::encode_forwarded_cmdlist(
+        64, 64, [0.0; 4], 0, 0, &vspirv, &fspirv, c"m", c"m", 4, &attrs, &vertex_data,
+        /*instance*/ 0, &[], &[], false, 0, 0, &[], &draws, &[], &[], &[], 0, /*ssbo*/ &[], 0,
+        /*tex_binding*/ 0, 0, /*color_write_mask*/ 0, /*clear_rect*/ None,
+        /*blend_constants*/ None, /*extras*/ &[],
+        /*stencil*/ Some((front, back)), rf2,
+    );
+    let owned = decode_forwarded_cmdlist(&payload, CAP).expect("stencil payload decodes");
+    let g = owned.geometry.as_ref().expect("the payload carries geometry");
+
+    assert_eq!(g.stencil_flags, stencil_flags::TEST, "the TEST bit is what makes the block live");
+    assert_eq!(g.stencil_front.ops, front.ops, "front ops");
+    assert_eq!(g.stencil_front.compare_mask, 0xAB);
+    assert_eq!(g.stencil_front.write_mask, 0xCD);
+    assert_eq!(g.stencil_front.reference, 3);
+    // The faces are read from DIFFERENT offsets 16 bytes apart, so a stride slip lands one on the
+    // other — which is why they carry values that cannot be confused.
+    assert_eq!(g.stencil_back.ops, back.ops, "back ops");
+    assert_eq!(g.stencil_back.compare_mask, 0x12);
+    assert_eq!(g.stencil_back.write_mask, 0x34);
+    assert_eq!(g.stencil_back.reference, 7);
+    assert_eq!(g.raster_flags2, rf2, "raster_flags2 crosses whole");
+    assert_ne!(
+        g.raster_flags2 & raster_flags2::RASTER_DISCARD,
+        0,
+        "rasterizer discard must survive — dropping it rasterizes geometry the app discarded"
+    );
+    assert_eq!(
+        raster_flags2::line_mode(g.raster_flags2),
+        infinigpu_abi::wire::line_mode::BRESENHAM,
+        "the line mode sub-field must not shift"
+    );
+
+    // And the zero case is genuinely the pre-0.33 payload: no stencil block, no raster state.
+    let plain = guest::encode_forwarded_cmdlist(
+        64, 64, [0.0; 4], 0, 0, &vspirv, &fspirv, c"m", c"m", 4, &attrs, &vertex_data,
+        /*instance*/ 0, &[], &[], false, 0, 0, &[], &draws, &[], &[], &[], 0, /*ssbo*/ &[], 0,
+        /*tex_binding*/ 0, 0, /*color_write_mask*/ 0, /*clear_rect*/ None,
+        /*blend_constants*/ None, /*extras*/ &[],
+        /*stencil*/ None, /*raster_flags2*/ 0,
+    );
+    let plain = decode_forwarded_cmdlist(&plain, CAP).expect("plain payload decodes");
+    let pg = plain.geometry.as_ref().expect("the payload carries geometry");
+    assert_eq!(pg.stencil_flags, 0, "no stencil test ⇒ the host builds a depth-only attachment");
+    assert_eq!(pg.stencil_front.ops, 0, "an unset face is all-KEEP, the only safe default");
+    assert_eq!(pg.raster_flags2, 0, "rasterization on, default line mode — the pre-0.33 behaviour");
 }

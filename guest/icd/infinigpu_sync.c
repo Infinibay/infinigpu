@@ -1336,6 +1336,37 @@ infinigpu_batch_commit(struct infinigpu_batch *b, size_t n, bool last_in_pass)
  * encoder. The bound pipeline captured a non-zero vertex stride, so the app reads a vertex buffer;
  * we GATHER every attribute (across all bindings zink split them into) into one interleaved buffer,
  * build the attr/draw wire arrays, and encode — plus a bound descriptor set's sampled texture (Phase-2c). */
+/* Resolve one face's stencil state into its wire form (ABI 0.33), applying the EDS1 rule per state.
+ *
+ * `dyn_live` is `pipeline->dynamic_mask & cmd->dyn_set_mask` — the states the pipeline declared
+ * dynamic AND the app actually set. Each of the four groups is selected independently because Vulkan
+ * gives each its own VK_DYNAMIC_STATE_*, and zink drives them unevenly: it declares STENCIL_REFERENCE
+ * and STENCIL_COMPARE_MASK on every pipeline (glStencilFunc changes both per draw) while leaving the
+ * ops in the pipeline unless glStencilOp is in play. Selecting them as one block would let a
+ * never-set dynamic value overwrite a real static one.
+ *
+ * The four ops are packed here rather than at capture because the dynamic setters update them
+ * independently — packing early would cost a read-modify-write on every vkCmdSetStencil* call. */
+static void
+infinigpu_resolve_stencil_face(struct StencilFaceWire *out,
+                               const struct infinigpu_stencil_face *stat,
+                               const struct infinigpu_stencil_face *dyn,
+                               uint32_t dyn_live)
+{
+   const struct infinigpu_stencil_face *ops = (dyn_live & INFINIGPU_DYN_STENCIL_OP) ? dyn : stat;
+   out->ops = (ops->fail_op & INFINIGPU_STENCIL_OP_MAX)
+              | ((ops->pass_op & INFINIGPU_STENCIL_OP_MAX) << INFINIGPU_STENCIL_PASS_SHIFT)
+              | ((ops->depth_fail_op & INFINIGPU_STENCIL_OP_MAX)
+                 << INFINIGPU_STENCIL_DEPTH_FAIL_SHIFT)
+              | ((ops->compare_op & INFINIGPU_DEPTH_CMP_ALWAYS) << INFINIGPU_STENCIL_COMPARE_SHIFT);
+   out->compare_mask =
+      (dyn_live & INFINIGPU_DYN_STENCIL_COMPARE_MASK) ? dyn->compare_mask : stat->compare_mask;
+   out->write_mask =
+      (dyn_live & INFINIGPU_DYN_STENCIL_WRITE_MASK) ? dyn->write_mask : stat->write_mask;
+   out->reference =
+      (dyn_live & INFINIGPU_DYN_STENCIL_REFERENCE) ? dyn->reference : stat->reference;
+}
+
 static VkResult
 infinigpu_replay_cmdlist(struct infinigpu_device *dev, struct infinigpu_cmd_buffer *cmd,
                          struct infinigpu_pipeline *p,
@@ -2096,10 +2127,17 @@ infinigpu_replay_cmdlist(struct infinigpu_device *dev, struct infinigpu_cmd_buff
                      texs[i].sampler_flags |= INFINIGPU_SAMPLER_CLAMP_TO_BORDER_V;
                   /* One border colour per sampler in Vulkan, so the preset rides once and serves
                    * whichever axes clamp to border. */
-                  if (smp->clamp_to_border || smp->clamp_to_border_v)
+                  if (smp->clamp_to_border || smp->clamp_to_border_v) {
                      texs[i].sampler_flags |=
                         (smp->border & INFINIGPU_SAMPLER_BORDER_MASK)
                         << INFINIGPU_SAMPLER_BORDER_SHIFT;
+                     /* ABI 0.33: the CUSTOM preset says the colour is in these four floats rather than
+                      * one of the three standard values. Copied only for CUSTOM so the field stays
+                      * zero — and therefore ignorable — for every ordinary sampler. */
+                     if (smp->border == INFINIGPU_SAMPLER_BORDER_CUSTOM)
+                        memcpy(texs[i].border_color, smp->border_color,
+                               sizeof texs[i].border_color);
+                  }
                }
                /* The (set, binding) now ON THE WIRE — the host binds the texture there, so it has to be
                 * readable from the journal to tell "the guest bound the wrong texture" apart from "the
@@ -2310,6 +2348,41 @@ infinigpu_replay_cmdlist(struct infinigpu_device *dev, struct infinigpu_cmd_buff
    if (depth_flags != 0 && cmd->depth_load)
       depth_flags |= INFINIGPU_DEPTH_LOAD;
 
+   /* ABI 0.33 STENCIL, resolved here for the same reason the blend constants are: the pure
+    * infinigpu_resolve_forwarded_state is a u32-in/u32-out function whose signature the off-VM
+    * conformance crate pins, and a seven-word-per-face block does not belong in it.
+    *
+    * Each of the five stencil states resolves INDEPENDENTLY — Vulkan gives each its own
+    * VK_DYNAMIC_STATE_*, and zink uses them unevenly (STENCIL_REFERENCE and STENCIL_COMPARE_MASK on
+    * every pipeline, because glStencilFunc changes both per draw; the ops only when glStencilOp is in
+    * play). Resolving them as one block would let a never-set dynamic value overwrite a real static
+    * one, which is the failure mode the per-state EDS rule exists to prevent. */
+   const uint32_t dyn_live = p->dynamic_mask & cmd->dyn_set_mask;
+   const bool stencil_on = (dyn_live & INFINIGPU_DYN_STENCIL_TEST)
+                              ? (cmd->dyn_stencil_test != VK_FALSE)
+                              : ((p->stencil_flags & INFINIGPU_STENCIL_TEST) != 0u);
+   struct StencilFaceWire sfront, sback;
+   uint32_t stencil_flags = 0;
+   if (stencil_on) {
+      stencil_flags = INFINIGPU_STENCIL_TEST;
+      infinigpu_resolve_stencil_face(&sfront, &p->stencil_front, &cmd->dyn_stencil_front, dyn_live);
+      infinigpu_resolve_stencil_face(&sback, &p->stencil_back, &cmd->dyn_stencil_back, dyn_live);
+      /* STENCIL RESIDENCY, applied after the resolve exactly as INFINIGPU_DEPTH_LOAD is: it is PASS
+       * state, not pipeline state. Gated on the test being on because the host builds no stencil
+       * aspect without it, so asking it to preserve one would be meaningless. */
+      if (cmd->stencil_load)
+         stencil_flags |= INFINIGPU_STENCIL_LOAD;
+   }
+
+   /* ABI 0.33 raster_flags2. Only rasterizer-discard has a core dynamic state; the line mode is EDS3's
+    * VK_DYNAMIC_STATE_LINE_RASTERIZATION_MODE_EXT, which this driver does not advertise, so the
+    * pipeline's captured value is authoritative for the whole segment. */
+   uint32_t raster_flags2 = p->raster_flags2 & INFINIGPU_RASTER2_LINE_MODE_MASK
+                                                  << INFINIGPU_RASTER2_LINE_MODE_SHIFT;
+   if ((dyn_live & INFINIGPU_DYN_RASTER_DISCARD) ? (cmd->dyn_raster_discard != VK_FALSE)
+                                                 : ((p->raster_flags2 & INFINIGPU_RASTER2_DISCARD) != 0u))
+      raster_flags2 |= INFINIGPU_RASTER2_DISCARD;
+
    /* ABI 0.20 RECT CLEAR. A clear that covers less than the whole render target cannot ride the
     * load-op (which is all-or-nothing), so it goes on the wire as a rect the host replays with a real
     * vkCmdClearAttachments inside the render pass — and the payload MUST be the LOAD variant, or the
@@ -2453,7 +2526,12 @@ infinigpu_replay_cmdlist(struct infinigpu_device *dev, struct infinigpu_cmd_buff
       p->raster_samples, p->polygon_mode, input_flags,
       /* ABI 0.32: colour attachments 1..N. 0 ⇒ single-target, which is what every payload before
        * 0.32 meant, so those bytes are unchanged. */
-      extra_count ? extras : NULL, extra_count);
+      extra_count ? extras : NULL, extra_count,
+      /* ABI 0.33 STENCIL. 0 ⇒ no stencil test, so the whole block stays zero and the host builds a
+       * depth-only attachment exactly as it did before 0.33. */
+      stencil_flags, stencil_on ? &sfront : NULL, stencil_on ? &sback : NULL,
+      /* ABI 0.33: rasterizer discard + the primitive-restart PIPELINE bit + the line mode. */
+      raster_flags2);
    if (igpu_perf_on) {
       perf_ser_ns = os_time_get_nano() - t_ser;
       igpu_perf_record(IGPU_PERF_SERIALIZE, perf_ser_ns);
@@ -2747,6 +2825,12 @@ infinigpu_load_pass(struct infinigpu_cmd_buffer *cmd, const struct infinigpu_ren
     * preserved?", not the command buffer's latched one — segments of one pass differ (the first clears,
     * the rest load), and passes in one command buffer differ too. */
    cmd->depth_load = p->depth_load;
+   /* ABI 0.33: the same for stencil — this segment's own answer, not the latched one. */
+   cmd->stencil_load = p->stencil_load;
+   cmd->dyn_stencil_test = p->dyn_stencil_test;
+   cmd->dyn_stencil_front = p->dyn_stencil_front;
+   cmd->dyn_stencil_back = p->dyn_stencil_back;
+   cmd->dyn_raster_discard = p->dyn_raster_discard;
    cmd->push_const_len = p->push_const_len;
    memcpy(cmd->push_const, p->push_const, sizeof(cmd->push_const));
    memcpy(cmd->bound_desc_sets, p->bound_desc_sets, sizeof(cmd->bound_desc_sets));

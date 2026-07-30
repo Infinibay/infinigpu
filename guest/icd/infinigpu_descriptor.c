@@ -133,8 +133,13 @@ infinigpu_CreateSampler(VkDevice _device, const VkSamplerCreateInfo *pCreateInfo
    /* The wire carries linear-vs-nearest + PER-AXIS repeat/clamp-edge/clamp-border addressing (see
     * sampler_flags). CLAMP_TO_BORDER (ABI 0.15) also carries a border-colour PRESET: map the app's
     * VkBorderColor to one of the three standard FLOAT presets (transparent/opaque black, opaque white).
-    * A custom float/int border colour degrades to opaque-black — the safest neutral (never bleeds the
-    * edge texel).
+    *
+    * ABI 0.33: a CUSTOM border colour is now carried verbatim instead of degrading. It used to collapse
+    * to opaque black while the ICD advertised VK_EXT_custom_border_color with .customBorderColors and
+    * .customBorderColorWithoutFormat true — an app that asked for a white or coloured border got black
+    * at every clamped edge with no diagnostic, which is this driver's worst class of bug (advertise
+    * without honour). GL reaches it through glTexParameterfv(GL_TEXTURE_BORDER_COLOR), and zink
+    * forwards any value outside the three presets this way.
     *
     * ABI 0.21: addressModeV is captured SEPARATELY. This used to read addressModeU alone and the wire
     * had one repeat bit for the whole sampler, so a (GL_REPEAT, GL_CLAMP_TO_EDGE) sampler — which
@@ -166,7 +171,34 @@ infinigpu_CreateSampler(VkDevice _device, const VkSamplerCreateInfo *pCreateInfo
       case VK_BORDER_COLOR_INT_TRANSPARENT_BLACK:
          s->border = INFINIGPU_SAMPLER_BORDER_TRANSPARENT_BLACK;
          break;
-      default: /* FLOAT/INT_OPAQUE_BLACK and any custom-border-colour EXT value */
+      case VK_BORDER_COLOR_FLOAT_CUSTOM_EXT:
+      case VK_BORDER_COLOR_INT_CUSTOM_EXT: {
+         /* The colour is in a chained VkSamplerCustomBorderColorCreateInfoEXT. Its absence is a spec
+          * violation (the struct is REQUIRED for a CUSTOM border colour), so fall back to the same
+          * opaque black the pre-0.33 path used rather than sending an uninitialised quad. */
+         const VkSamplerCustomBorderColorCreateInfoEXT *cbc = vk_find_struct_const(
+            pCreateInfo->pNext, SAMPLER_CUSTOM_BORDER_COLOR_CREATE_INFO_EXT);
+         if (!cbc) {
+            IGPU_TRACE("CreateSampler: CUSTOM border colour with no "
+                       "VkSamplerCustomBorderColorCreateInfoEXT chained — using opaque black");
+            s->border = INFINIGPU_SAMPLER_BORDER_OPAQUE_BLACK;
+            break;
+         }
+         /* The wire carries floats, so an INT_CUSTOM colour is converted here rather than growing the
+          * texdesc a second quad. That is exact for the only images this driver samples: every format
+          * in `tex_format` is UNORM, SNORM, FLOAT or an 8/16/32-bit integer, and an integer border for
+          * an integer texture is a small whole number that a f32 represents without loss up to 2^24 —
+          * far above any value a GL_TEXTURE_BORDER_COLOR carries. */
+         if (pCreateInfo->borderColor == VK_BORDER_COLOR_INT_CUSTOM_EXT) {
+            for (unsigned i = 0; i < 4; i++)
+               s->border_color[i] = (float)cbc->customBorderColor.int32[i];
+         } else {
+            memcpy(s->border_color, cbc->customBorderColor.float32, sizeof s->border_color);
+         }
+         s->border = INFINIGPU_SAMPLER_BORDER_CUSTOM;
+         break;
+      }
+      default: /* FLOAT/INT_OPAQUE_BLACK */
          s->border = INFINIGPU_SAMPLER_BORDER_OPAQUE_BLACK;
          break;
       }

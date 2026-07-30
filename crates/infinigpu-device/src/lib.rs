@@ -607,6 +607,17 @@ pub struct OwnedGeometry {
     /// [`infinigpu_abi::wire::input_flags`] bitfield (ABI 0.30) — primitive restart, for now. `0` ⇒ the
     /// pre-0.30 defaults, so a zero-filled tail assembles primitives exactly as it always did.
     pub input_flags: u32,
+    /// [`infinigpu_abi::wire::stencil_flags`] (ABI 0.33). `0` ⇒ no stencil test, which is every
+    /// payload before 0.33, so the host builds a depth-ONLY attachment exactly as it did.
+    pub stencil_flags: u32,
+    /// Front/back `VkStencilOpState` on the wire (ABI 0.33). Meaningful only when `stencil_flags`
+    /// carries `TEST`; zero-filled otherwise.
+    pub stencil_front: infinigpu_abi::wire::StencilFaceWire,
+    pub stencil_back: infinigpu_abi::wire::StencilFaceWire,
+    /// [`infinigpu_abi::wire::raster_flags2`] (ABI 0.33) — rasterizer discard and the 2-bit line
+    /// mode, the raster state `raster_flags` had no bits left for. `0` ⇒ rasterization on, default
+    /// line mode.
+    pub raster_flags2: u32,
     /// Per-channel colour write enable (ABI 0.17), already unpacked from
     /// `ForwardedCmdListTail::color_write_mask` into plain `VkColorComponentFlags` bits — so a
     /// pre-0.17 payload (field `0`, `SET` clear) arrives here as `RGBA`, the value the host used to
@@ -669,6 +680,10 @@ pub struct OwnedTexture {
     pub repeat_v: bool,
     /// Clamp-to-border addressing on the **V (t)** axis (ABI 0.21); overrides `repeat_v`.
     pub clamp_to_border_v: bool,
+    /// CUSTOM border colour as straight RGBA floats (ABI 0.33). Meaningful only when [`Self::border`]
+    /// reads [`infinigpu_abi::wire::border_color::CUSTOM`] — the fourth preset value, which says the
+    /// colour is here rather than one of the three standard ones.
+    pub border_color: [f32; 4],
     /// The descriptor `(set, binding)` the GUEST bound this texture at (ABI 0.19), present iff the
     /// texdesc set [`sampler_flags::DESC_IDENTITY`](infinigpu_abi::wire::sampler_flags::DESC_IDENTITY). `None` ⇒ no identity on the wire, and the host
     /// keeps the pre-0.19 positional routing. A zero pair can't stand in for "absent" — `set 0,
@@ -780,6 +795,7 @@ impl OwnedForwardedDraw {
                         // shared mode the wire used to mean).
                         repeat_v: t.repeat_v,
                         clamp_to_border_v: t.clamp_to_border_v,
+                        border_color: t.border_color,
                     },
                     // ABI 0.19: carry the guest's descriptor identity through to the replayer, which
                     // binds by it instead of by this vector's index.
@@ -877,6 +893,10 @@ impl OwnedForwardedDraw {
                 raster_flags: g.raster_flags,
                 polygon_mode: g.polygon_mode,
                 input_flags: g.input_flags,
+                stencil_flags: g.stencil_flags,
+                stencil_front: g.stencil_front,
+                stencil_back: g.stencil_back,
+                raster_flags2: g.raster_flags2,
                 color_write_mask: g.color_write_mask,
                 clear_rect: g.clear_rect,
                 blend_constants: g.blend_constants,
@@ -1452,6 +1472,10 @@ pub fn decode_forwarded_cmdlist(payload: &[u8], max_bytes: usize) -> Option<Owne
                 repeat: td.sampler_flags & SF::REPEAT != 0,
                 clamp_to_border: td.sampler_flags & SF::CLAMP_TO_BORDER != 0,
                 border: SF::border(td.sampler_flags) as u8,
+                // ABI 0.33: carried through verbatim. Any float is a legal border colour — including
+                // NaN and values outside [0,1], which a float render target may legitimately clamp
+                // to — so there is nothing to range-check, exactly as with the blend constants.
+                border_color: td.border_color,
                 // ABI 0.21 per-axis wrap. `SF::wrap_v` resolves the compatibility rule in ONE place:
                 // with the `WRAP_V` marker set the V bits are authoritative, without it V mirrors U —
                 // which is what the single REPEAT/CLAMP_TO_BORDER pair meant for every axis before.
@@ -1527,6 +1551,16 @@ pub fn decode_forwarded_cmdlist(payload: &[u8], max_bytes: usize) -> Option<Owne
     // assembling primitives the old way regardless is the silent-wrong-picture outcome the fail-closed
     // rule exists to prevent.
     if tail.input_flags & !infinigpu_abi::wire::input_flags::KNOWN != 0 {
+        return None;
+    }
+    // ABI 0.33: the same rule for both new state words. An unknown bit means the encoder is describing
+    // state this host has no idea how to honour, and rendering "the old way regardless" is exactly the
+    // silent-wrong-picture outcome these fields exist to prevent — a dropped rasterizer-discard draws
+    // geometry the app asked to be discarded, and a dropped stencil bit paints outside a clip.
+    if tail.stencil_flags & !infinigpu_abi::wire::stencil_flags::KNOWN != 0 {
+        return None;
+    }
+    if tail.raster_flags2 & !infinigpu_abi::wire::raster_flags2::KNOWN != 0 {
         return None;
     }
     // A003: the topology and every attribute format are bounded HERE, at the trust boundary, rather
@@ -1633,6 +1667,14 @@ pub fn decode_forwarded_cmdlist(payload: &[u8], max_bytes: usize) -> Option<Owne
             // exists to prevent. `0` (FILL) is any pre-0.28 zero-filled tail.
             polygon_mode: tail.polygon_mode,
             input_flags: tail.input_flags,
+            // ABI 0.33 STENCIL. Carried through verbatim: the ops were masked to 3 bits by the guest
+            // and every 3-bit value is a legal VkStencilOp/VkCompareOp, so there is no out-of-range
+            // case to fail closed on the way the polygon mode and the vertex formats have. The masks
+            // are Vulkan's own full-width u32 and any value is meaningful.
+            stencil_flags: tail.stencil_flags,
+            stencil_front: tail.stencil_front,
+            stencil_back: tail.stencil_back,
+            raster_flags2: tail.raster_flags2,
             // ABI 0.17: unpack once here so everything downstream sees plain VkColorComponentFlags.
             // `SET` clear (a pre-0.17 guest, or any zero-filled tail) ⇒ RGBA — the mask the host's
             // build_pipeline hardcoded, so an older payload renders identically.
@@ -5811,6 +5853,12 @@ mod tests {
             // ABI 0.28: FILL, the mode every pre-0.28 payload implied.
             polygon_mode: 0,
             input_flags: 0,
+            // ABI 0.33: no stencil test and no rasterizer discard — a zero-filled 0.33 tail, which is
+            // byte-for-byte what every payload before it meant.
+            stencil_flags: 0,
+            stencil_front: Default::default(),
+            stencil_back: Default::default(),
+            raster_flags2: 0,
             vertex_spirv_len: vspv.len() as u32,
             fragment_spirv_len: fspv.len() as u32,
             vertex_entry_len: ve.len() as u32,
@@ -5928,6 +5976,8 @@ mod tests {
             binding: 1,
             swizzle: 0,
             row_pitch: 0,
+            // ABI 0.33: no CUSTOM border colour — the preset in `sampler_flags` is authoritative.
+            border_color: [0.0; 4],
         }];
         // A 64-byte UBO at binding 0 composing with the texture at image@1 / sampler@2 (tex_binding=1).
         let ubo: Vec<u8> = (0u8..64).collect();
@@ -6212,6 +6262,7 @@ mod tests {
             binding: 1,
             swizzle: 0,
             row_pitch: 0,
+            border_color: [0.0; 4],
         };
         let build = |texs: &[TextureDescWire]| {
             let payload = encode_forwarded_cmdlist(
@@ -6286,8 +6337,8 @@ mod tests {
         // decoder must report `None` for it rather than reading (set 0, binding 0) out of the zero
         // words. That distinction is the whole reason absence is a FLAG and not a zero pair.
         let texs = [
-            TextureDescWire { width: 1, height: 1, data_len: 4, sampler_flags: sampler_flags::LINEAR | sampler_flags::DESC_IDENTITY, format: tex_format::RGBA8_UNORM, set: 2, binding: 129, swizzle: 0, row_pitch: 0 },
-            TextureDescWire { width: 2, height: 1, data_len: 8, sampler_flags: 0, format: tex_format::RGBA8_UNORM, set: 0, binding: 0, swizzle: 0, row_pitch: 0 },
+            TextureDescWire { width: 1, height: 1, data_len: 4, sampler_flags: sampler_flags::LINEAR | sampler_flags::DESC_IDENTITY, format: tex_format::RGBA8_UNORM, set: 2, binding: 129, swizzle: 0, row_pitch: 0, border_color: [0.0; 4] },
+            TextureDescWire { width: 2, height: 1, data_len: 8, sampler_flags: 0, format: tex_format::RGBA8_UNORM, set: 0, binding: 0, swizzle: 0, row_pitch: 0, border_color: [0.0; 4] },
         ];
         let payload = encode_forwarded_cmdlist(
             8, 8, [0.0; 4], 0, &vspirv, &fspirv, c"m", c"m", 8, &attrs, &vdata, &[], false, 0, 0, &[],
@@ -6344,6 +6395,7 @@ mod tests {
             width: 1, height: 1, data_len: 4,
             sampler_flags: sampler_flags::DESC_IDENTITY,
             format: tex_format::RGBA8_UNORM, set: 2, binding: 128, swizzle, row_pitch: 0,
+            border_color: [0.0; 4],
         };
         let texs = [mk(void_alpha), mk(tex_swizzle::IDENTITY)];
         let payload = encode_forwarded_cmdlist(
@@ -6464,6 +6516,7 @@ mod tests {
             binding: 128,
             swizzle: 0,
             row_pitch: PITCH,
+            border_color: [0.0; 4],
         }];
         let payload = encode_forwarded_cmdlist(
             8, 8, [0.0; 4], 0, &vspirv, &fspirv, c"m", c"m", 8, &attrs, &vdata, &[], false, 0, 0, &[],
@@ -6563,6 +6616,8 @@ mod tests {
             binding: 0,
             swizzle: 0,
             row_pitch: 0,
+            // ABI 0.33: no CUSTOM border colour — the preset in `sampler_flags` is authoritative.
+            border_color: [0.0; 4],
         }];
 
         const GUEST_BASE: u64 = 0xD000_0000;

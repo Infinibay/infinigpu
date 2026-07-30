@@ -304,6 +304,29 @@ infinigpu_pipeline_free_stages(struct infinigpu_device *dev,
    p->stage_count = 0;
 }
 
+/* Copy one VkStencilOpState into the ICD's internal face (ABI 0.33).
+ *
+ * The Vulkan enums go across verbatim: VkStencilOp 0..7 is exactly the wire's stencil_op and
+ * VkCompareOp 0..7 exactly its depth_compare, which is the same value-identity `depth_flags` and the
+ * CULL field already rely on. They are masked to 3 bits on the way in rather than at pack time so an
+ * out-of-range value (there is none in Vulkan today, and MAX == 7 is the largest the field can hold)
+ * can never smear into a neighbouring sub-field.
+ *
+ * The three masks are copied at Vulkan's full width. Every stencil format in existence is 8-bit, but
+ * narrowing them here would be a guest-visible truncation this driver has no business inventing —
+ * the host passes them to vkCmdSetStencil*Mask, which takes u32. */
+static void
+infinigpu_capture_stencil_face(struct infinigpu_stencil_face *dst, const VkStencilOpState *src)
+{
+   dst->fail_op = (uint32_t)src->failOp & INFINIGPU_STENCIL_OP_MAX;
+   dst->pass_op = (uint32_t)src->passOp & INFINIGPU_STENCIL_OP_MAX;
+   dst->depth_fail_op = (uint32_t)src->depthFailOp & INFINIGPU_STENCIL_OP_MAX;
+   dst->compare_op = (uint32_t)src->compareOp & INFINIGPU_DEPTH_CMP_ALWAYS;
+   dst->compare_mask = src->compareMask;
+   dst->write_mask = src->writeMask;
+   dst->reference = src->reference;
+}
+
 /* Pack one colour attachment's blend equation into the wire's `raster_flags` blend sub-fields.
  *
  * VkBlendFactor (0–18) and the basic VkBlendOp (ADD/SUB/RSUB/MIN/MAX = 0–4) are stored directly,
@@ -433,6 +456,19 @@ infinigpu_graphics_pipeline_init(struct infinigpu_device *dev,
          df |= INFINIGPU_DEPTH_WRITE;
       df |= ((uint32_t)ds->depthCompareOp & 0x7u) << INFINIGPU_DEPTH_COMPARE_SHIFT;
       p->depth_flags = df;
+
+      /* ABI 0.33 STENCIL, captured from the same create-info and for the same reason `depth_flags` is
+       * captured ungated: with EDS1 the enable can be DYNAMIC (its boolean here is then a spec-ignored
+       * placeholder) while the ops and masks stay STATIC, so recording them only when
+       * stencilTestEnable happens to be set would forward all-KEEP ops and a zero compare mask to a
+       * dynamically-enabled test — a test that can never pass.
+       *
+       * VkStencilOp 0..7 is INFINIGPU_STENCIL_OP_* and VkCompareOp 0..7 is INFINIGPU_DEPTH_CMP_*, the
+       * same value-identity `depth_flags` already relies on, so `front`/`back` copy across without a
+       * translation table. The masks are Vulkan's full u32 and are not narrowed. */
+      p->stencil_flags = ds->stencilTestEnable ? INFINIGPU_STENCIL_TEST : 0u;
+      infinigpu_capture_stencil_face(&p->stencil_front, &ds->front);
+      infinigpu_capture_stencil_face(&p->stencil_back, &ds->back);
    }
 
    /* ABI 0.25: the rasterization sample count. Vulkan requires every attachment in the subpass to agree
@@ -486,7 +522,41 @@ infinigpu_graphics_pipeline_init(struct infinigpu_device *dev,
          depth_clamp = true;
       if (depth_clamp)
          rf |= INFINIGPU_RASTER_DEPTH_CLAMP;
+
+      /* ABI 0.33 — the overflow word. `raster_flags` has been full since 0.21, so these three go in
+       * `raster_flags2` instead of a re-encoding that would have moved every field already on it.
+       *
+       * rasterizerDiscardEnable is the one state in this whole group whose omission ADDED geometry
+       * rather than losing it: the app said "produce no fragments" and the host rasterized anyway. */
+      if (rs->rasterizerDiscardEnable == VK_TRUE)
+         p->raster_flags2 |= INFINIGPU_RASTER2_DISCARD;
+
+      /* VK_EXT_line_rasterization. The extension is ADVERTISED with .rectangularLines and
+       * .bresenhamLines true while no mode reached the wire, so every zink LINE pipeline rasterized in
+       * whatever mode the host implementation defaulted to. Only the modes the ICD actually advertises
+       * are forwarded: .smoothLines is false, so a SMOOTH request degrades to its non-smooth base
+       * rather than asking the host for a capability we did not promise (the fail-safe direction, and
+       * the same clamp-down rule raster_samples uses). Absent chain ⇒ DEFAULT ⇒ pre-0.33 behaviour. */
+      const VkPipelineRasterizationLineStateCreateInfoEXT *line = vk_find_struct_const(
+         rs->pNext, PIPELINE_RASTERIZATION_LINE_STATE_CREATE_INFO_EXT);
+      if (line) {
+         uint32_t lm = INFINIGPU_LINE_MODE_DEFAULT;
+         switch (line->lineRasterizationMode) {
+         case VK_LINE_RASTERIZATION_MODE_RECTANGULAR_EXT:
+         case VK_LINE_RASTERIZATION_MODE_RECTANGULAR_SMOOTH_EXT:
+            lm = INFINIGPU_LINE_MODE_RECTANGULAR;
+            break;
+         case VK_LINE_RASTERIZATION_MODE_BRESENHAM_EXT:
+            lm = INFINIGPU_LINE_MODE_BRESENHAM;
+            break;
+         default:
+            break;
+         }
+         p->raster_flags2 |= (lm & INFINIGPU_RASTER2_LINE_MODE_MASK)
+                             << INFINIGPU_RASTER2_LINE_MODE_SHIFT;
+      }
    }
+
    const VkPipelineColorBlendStateCreateInfo *cb = ci->pColorBlendState;
    /* ABI 0.17: forward attachment 0's colorWriteMask. The host hardcoded RGBA, so a pipeline that
     * writes NO channel still painted its geometry — and Cogl builds its clip stack exactly that way:
@@ -569,6 +639,28 @@ infinigpu_graphics_pipeline_init(struct infinigpu_device *dev,
           * without this bit the static capture — usually zeroes — would win on every GL app. */
          case VK_DYNAMIC_STATE_BLEND_CONSTANTS:
             p->dynamic_mask |= INFINIGPU_DYN_BLEND_CONSTANTS;
+            break;
+         /* ABI 0.33. Each stencil setter has its own dynamic state, and zink uses them unevenly: it
+          * declares STENCIL_REFERENCE and STENCIL_COMPARE_MASK on every pipeline (glStencilFunc is a
+          * per-draw change in GL) while leaving the ops static unless glStencilOp is in play. Lumping
+          * them under one bit would let a static op table be overwritten by never-set dynamic values. */
+         case VK_DYNAMIC_STATE_STENCIL_TEST_ENABLE:
+            p->dynamic_mask |= INFINIGPU_DYN_STENCIL_TEST;
+            break;
+         case VK_DYNAMIC_STATE_STENCIL_OP:
+            p->dynamic_mask |= INFINIGPU_DYN_STENCIL_OP;
+            break;
+         case VK_DYNAMIC_STATE_STENCIL_COMPARE_MASK:
+            p->dynamic_mask |= INFINIGPU_DYN_STENCIL_COMPARE_MASK;
+            break;
+         case VK_DYNAMIC_STATE_STENCIL_WRITE_MASK:
+            p->dynamic_mask |= INFINIGPU_DYN_STENCIL_WRITE_MASK;
+            break;
+         case VK_DYNAMIC_STATE_STENCIL_REFERENCE:
+            p->dynamic_mask |= INFINIGPU_DYN_STENCIL_REFERENCE;
+            break;
+         case VK_DYNAMIC_STATE_RASTERIZER_DISCARD_ENABLE:
+            p->dynamic_mask |= INFINIGPU_DYN_RASTER_DISCARD;
             break;
          default:
             break; /* viewport/scissor/others handled elsewhere or ignored (full-frame) */

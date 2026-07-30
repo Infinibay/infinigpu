@@ -35,6 +35,9 @@ infinigpu_cmd_reset_state(struct infinigpu_cmd_buffer *cmd)
     * depth_flags::LOAD stays clear ⇒ the host clears depth, which is the pre-0.21 behaviour and the
     * fail-safe default for every path that never opens a render pass. */
    cmd->depth_load = false;
+   /* STENCIL RESIDENCY (ABI 0.33), same reasoning: no pass is open, so nothing wants stencil
+    * preserved, and false ⇒ the host clears — the pre-0.33 behaviour and the fail-safe default. */
+   cmd->stencil_load = false;
    memset(cmd->dyn_blend_constants, 0, sizeof(cmd->dyn_blend_constants));
    cmd->draw_vertex_count = 0;
    cmd->draw_count = 0;
@@ -310,6 +313,13 @@ infinigpu_CmdBeginRendering(VkCommandBuffer commandBuffer,
    cmd->depth_load = pRenderingInfo->pDepthAttachment != NULL &&
                      pRenderingInfo->pDepthAttachment->imageView != VK_NULL_HANDLE &&
                      pRenderingInfo->pDepthAttachment->loadOp != VK_ATTACHMENT_LOAD_OP_CLEAR;
+   /* STENCIL RESIDENCY (ABI 0.33), read from pStencilAttachment on the same rule — and read
+    * SEPARATELY, because that is the whole point: Cogl draws a clip shape into the stencil buffer in
+    * one batch and tests every later batch against it, and those later batches routinely clear depth
+    * while needing the stencil intact. Reusing depth's answer would erase the clip. */
+   cmd->stencil_load = pRenderingInfo->pStencilAttachment != NULL &&
+                       pRenderingInfo->pStencilAttachment->imageView != VK_NULL_HANDLE &&
+                       pRenderingInfo->pStencilAttachment->loadOp != VK_ATTACHMENT_LOAD_OP_CLEAR;
 
    /* ATTACHMENT 0 is special, and stays special (ABI 0.32). It is the one target the SUBMIT PATH can
     * name: the ioctl carries a single `bo_handle`, the KMD patches a single `scanout_addr`, and the
@@ -615,10 +625,15 @@ infinigpu_capture_state(const struct infinigpu_cmd_buffer *cmd, struct infinigpu
    p->dyn_topology = cmd->dyn_topology;
    p->dyn_primitive_restart = cmd->dyn_primitive_restart;
    memcpy(p->dyn_blend_constants, cmd->dyn_blend_constants, sizeof(p->dyn_blend_constants));
+   p->dyn_stencil_test = cmd->dyn_stencil_test;
+   p->dyn_stencil_front = cmd->dyn_stencil_front;
+   p->dyn_stencil_back = cmd->dyn_stencil_back;
+   p->dyn_raster_discard = cmd->dyn_raster_discard;
    /* DEPTH RESIDENCY (ABI 0.21): whether THIS segment must preserve the depth attachment. Latched true
     * for a pass's second and later segments by infinigpu_record_draw, so a pass whose loadOp cleared
     * depth clears it exactly once — on its first segment. */
    p->depth_load = cmd->depth_load;
+   p->stencil_load = cmd->stencil_load;
    p->push_const_len = cmd->push_const_len;
    memcpy(p->push_const, cmd->push_const, sizeof(p->push_const));
    memcpy(p->bound_desc_sets, cmd->bound_desc_sets, sizeof(p->bound_desc_sets));
@@ -671,7 +686,16 @@ infinigpu_state_differs(const struct infinigpu_cmd_buffer *cmd,
        cmd->dyn_front_face != p->dyn_front_face || cmd->dyn_depth_test != p->dyn_depth_test ||
        cmd->dyn_depth_write != p->dyn_depth_write ||
        cmd->dyn_depth_compare != p->dyn_depth_compare || cmd->dyn_topology != p->dyn_topology ||
-       cmd->dyn_primitive_restart != p->dyn_primitive_restart)
+       cmd->dyn_primitive_restart != p->dyn_primitive_restart ||
+       cmd->dyn_stencil_test != p->dyn_stencil_test ||
+       cmd->dyn_raster_discard != p->dyn_raster_discard)
+      return true;
+   /* ABI 0.33: one stencil block per submit, so an app that changes the compare mask, the reference or
+    * the ops between two draws — which is exactly what a nested clip stack does — must split the
+    * segment, or the later draws would test against the earlier clip. memcmp is exact: the struct is
+    * seven u32 with no padding. */
+   if (memcmp(&cmd->dyn_stencil_front, &p->dyn_stencil_front, sizeof(p->dyn_stencil_front)) != 0 ||
+       memcmp(&cmd->dyn_stencil_back, &p->dyn_stencil_back, sizeof(p->dyn_stencil_back)) != 0)
       return true;
    /* ABI 0.21: the wire carries ONE set of blend constants per submit, so a glBlendColor change between
     * two draws has to split the segment — otherwise the later draws would blend with the earlier
@@ -815,6 +839,9 @@ infinigpu_record_draw(struct infinigpu_cmd_buffer *cmd, uint32_t count,
        * the earlier segments of this same pass just wrote. `capture_state` already copied this
        * segment's value, so latching it here only affects the segments that follow. */
       cmd->depth_load = true;
+      /* ...and the same for stencil: a pass's stencil clear belongs to its first segment, or a later
+       * one would wipe the clip the earlier segments just wrote. */
+      cmd->stencil_load = true;
    }
    struct infinigpu_draw *d = &cmd->draws[cmd->draw_count++];
    d->count = count;
@@ -1143,40 +1170,126 @@ infinigpu_CmdSetScissorWithCount(VkCommandBuffer commandBuffer, uint32_t scissor
 
 /* Remaining core-1.3 dynamic-state setters (EDS1/EDS2 + base). A general GL/zink pipeline reports the
  * device as 1.3 and drives these dynamically, so an unimplemented slot is a call through a NULL
- * dispatch pointer (SIGSEGV) the moment zink records a draw. We already CAPTURE the states our
- * forwarded-draw path remotes (cull/front-face/depth test·write·compare/topology/viewport/scissor). The
- * rest are states this driver does not yet remote — stencil, depth-bias, depth-bounds, blend constants,
- * line width, rasterizer-discard/primitive-restart enables. Accept them as no-ops: the host renders
- * opaque geometry to the full target, so for content that doesn't depend on these they are benign, and
- * they keep zink's dynamic-state stream from hitting a NULL entrypoint. Forwarding any of them
- * faithfully (e.g. stencil) is follow-up work in the wire + replay. */
+ * dispatch pointer (SIGSEGV) the moment zink records a draw.
+ *
+ * ABI 0.33 CLOSED THE STENCIL AND RASTERIZER-DISCARD HALF OF THIS BLOCK. What used to be here was a
+ * comment claiming the whole set was "benign" no-ops; two of them never were. Stencil is how Cogl,
+ * Skia and Firefox express a NON-rectangular clip — the shape is drawn into the stencil buffer and
+ * every later draw is tested against it — so dropping it made those draws paint over the whole render
+ * target, and the scissor covers only the rectangular subset. rasterizerDiscardEnable(VK_TRUE) means
+ * "produce no fragments at all", so ignoring it rasterized geometry the app had explicitly asked to be
+ * discarded. Both were silent wrong pixels, not missing features, and both now ride the wire.
+ *
+ * What is still accepted-and-dropped below is genuinely state the RESULT does not depend on at this
+ * driver's feature level: depth-bias (no polygon-offset path — nothing here draws coplanar geometry
+ * that needs it), depth-bounds (.depthBounds is advertised FALSE, so a conformant app never sets it),
+ * and line width (.wideLines is advertised FALSE, so the only legal width is 1.0 and the host's
+ * default already IS 1.0). Each says so at its own definition; none of them is a capability this ICD
+ * claims to have. */
+/* Resolve a VkStencilFaceFlags into the command buffer's face slots (ABI 0.33). Returns how many of
+ * `out` were filled — 0 for an empty mask, which is legal and means the call changes nothing. */
+static uint32_t
+infinigpu_stencil_faces(struct infinigpu_cmd_buffer *cmd, VkStencilFaceFlags faceMask,
+                        struct infinigpu_stencil_face *out[2])
+{
+   uint32_t n = 0;
+   if (faceMask & VK_STENCIL_FACE_FRONT_BIT)
+      out[n++] = &cmd->dyn_stencil_front;
+   if (faceMask & VK_STENCIL_FACE_BACK_BIT)
+      out[n++] = &cmd->dyn_stencil_back;
+   return n;
+}
+
+/* .depthBounds is advertised FALSE (infinigpu_physical_device.c), so a conformant app never enables
+ * the depth-bounds test and this can only ever be called with VK_FALSE — which is the host's own
+ * default. Accepting it is what keeps zink's dynamic-state stream off a NULL entrypoint. */
 VKAPI_ATTR void VKAPI_CALL
 infinigpu_CmdSetDepthBoundsTestEnable(VkCommandBuffer commandBuffer, VkBool32 depthBoundsTestEnable) { }
 
+/* ABI 0.33 stencil. Each setter records into the command buffer and marks its own INFINIGPU_DYN_*
+ * bit; the submit resolver takes a dynamic value only where the bound pipeline ALSO declared that
+ * state dynamic, exactly as cull/front-face/depth already work. */
 VKAPI_ATTR void VKAPI_CALL
-infinigpu_CmdSetStencilTestEnable(VkCommandBuffer commandBuffer, VkBool32 stencilTestEnable) { }
+infinigpu_CmdSetStencilTestEnable(VkCommandBuffer commandBuffer, VkBool32 stencilTestEnable)
+{
+   VK_FROM_HANDLE(infinigpu_cmd_buffer, cmd, commandBuffer);
+   cmd->dyn_stencil_test = stencilTestEnable;
+   cmd->dyn_set_mask |= INFINIGPU_DYN_STENCIL_TEST;
+}
 
+/* faceMask selects which face(s) the value applies to. GL only ever drives both together
+ * (glStencilOp has no face argument; glStencilOpSeparate exists but zink still emits FRONT_AND_BACK
+ * for the common path), but Vulkan lets them differ and this honours that — writing only the named
+ * face leaves the other's captured state intact, which is the whole point of the parameter. */
 VKAPI_ATTR void VKAPI_CALL
 infinigpu_CmdSetStencilOp(VkCommandBuffer commandBuffer, VkStencilFaceFlags faceMask,
                           VkStencilOp failOp, VkStencilOp passOp, VkStencilOp depthFailOp,
-                          VkCompareOp compareOp) { }
+                          VkCompareOp compareOp)
+{
+   VK_FROM_HANDLE(infinigpu_cmd_buffer, cmd, commandBuffer);
+   struct infinigpu_stencil_face *faces[2];
+   const uint32_t n = infinigpu_stencil_faces(cmd, faceMask, faces);
+   for (uint32_t i = 0; i < n; i++) {
+      faces[i]->fail_op = (uint32_t)failOp & INFINIGPU_STENCIL_OP_MAX;
+      faces[i]->pass_op = (uint32_t)passOp & INFINIGPU_STENCIL_OP_MAX;
+      faces[i]->depth_fail_op = (uint32_t)depthFailOp & INFINIGPU_STENCIL_OP_MAX;
+      faces[i]->compare_op = (uint32_t)compareOp & INFINIGPU_DEPTH_CMP_ALWAYS;
+   }
+   if (n)
+      cmd->dyn_set_mask |= INFINIGPU_DYN_STENCIL_OP;
+}
 
 VKAPI_ATTR void VKAPI_CALL
 infinigpu_CmdSetStencilCompareMask(VkCommandBuffer commandBuffer, VkStencilFaceFlags faceMask,
-                                   uint32_t compareMask) { }
+                                   uint32_t compareMask)
+{
+   VK_FROM_HANDLE(infinigpu_cmd_buffer, cmd, commandBuffer);
+   struct infinigpu_stencil_face *faces[2];
+   const uint32_t n = infinigpu_stencil_faces(cmd, faceMask, faces);
+   for (uint32_t i = 0; i < n; i++)
+      faces[i]->compare_mask = compareMask;
+   if (n)
+      cmd->dyn_set_mask |= INFINIGPU_DYN_STENCIL_COMPARE_MASK;
+}
 
 VKAPI_ATTR void VKAPI_CALL
 infinigpu_CmdSetStencilWriteMask(VkCommandBuffer commandBuffer, VkStencilFaceFlags faceMask,
-                                 uint32_t writeMask) { }
+                                 uint32_t writeMask)
+{
+   VK_FROM_HANDLE(infinigpu_cmd_buffer, cmd, commandBuffer);
+   struct infinigpu_stencil_face *faces[2];
+   const uint32_t n = infinigpu_stencil_faces(cmd, faceMask, faces);
+   for (uint32_t i = 0; i < n; i++)
+      faces[i]->write_mask = writeMask;
+   if (n)
+      cmd->dyn_set_mask |= INFINIGPU_DYN_STENCIL_WRITE_MASK;
+}
 
 VKAPI_ATTR void VKAPI_CALL
 infinigpu_CmdSetStencilReference(VkCommandBuffer commandBuffer, VkStencilFaceFlags faceMask,
-                                 uint32_t reference) { }
+                                 uint32_t reference)
+{
+   VK_FROM_HANDLE(infinigpu_cmd_buffer, cmd, commandBuffer);
+   struct infinigpu_stencil_face *faces[2];
+   const uint32_t n = infinigpu_stencil_faces(cmd, faceMask, faces);
+   for (uint32_t i = 0; i < n; i++)
+      faces[i]->reference = reference;
+   if (n)
+      cmd->dyn_set_mask |= INFINIGPU_DYN_STENCIL_REFERENCE;
+}
 
+/* Depth bias (glPolygonOffset). Accepted and dropped: the wire has no bias field and nothing this
+ * driver renders needs one — polygon offset exists to separate COPLANAR geometry (decals, wireframe
+ * over solid, shadow-map acne), and neither a compositor nor a 2D toolkit draws that. It is dropped
+ * rather than refused because zink calls it unconditionally on any pipeline that declares the state,
+ * including ones that then draw nothing coplanar. If a real user appears, the fields go in
+ * raster_flags2's spare bits plus three floats, the same shape as the 0.21 blend constants. */
 VKAPI_ATTR void VKAPI_CALL
 infinigpu_CmdSetDepthBias(VkCommandBuffer commandBuffer, float depthBiasConstantFactor,
                           float depthBiasClamp, float depthBiasSlopeFactor) { }
 
+/* Paired with CmdSetDepthBoundsTestEnable above: .depthBounds is advertised FALSE, so the range these
+ * values would bound is never tested against. */
 VKAPI_ATTR void VKAPI_CALL
 infinigpu_CmdSetDepthBounds(VkCommandBuffer commandBuffer, float minDepthBounds,
                             float maxDepthBounds) { }
@@ -1203,13 +1316,25 @@ infinigpu_CmdSetBlendConstants(VkCommandBuffer commandBuffer, const float blendC
    cmd->dyn_set_mask |= INFINIGPU_DYN_BLEND_CONSTANTS;
 }
 
+/* .wideLines is advertised FALSE, so the only width a conformant app may set is 1.0 — which is the
+ * host's default and Vulkan's required minimum. Honouring a value we do not accept would mean
+ * advertising wideLines, and that is a capability decision, not a plumbing one. */
 VKAPI_ATTR void VKAPI_CALL
 infinigpu_CmdSetLineWidth(VkCommandBuffer commandBuffer, float lineWidth) { }
 
+/* ABI 0.33 — no longer a no-op. VK_TRUE means "produce no fragments at all", so an empty body here
+ * did not lose a feature: it RASTERIZED geometry the app had explicitly asked to be discarded, over
+ * whatever the target already held. It is also how a vertex-stage-only pass is expressed. */
 VKAPI_ATTR void VKAPI_CALL
 infinigpu_CmdSetRasterizerDiscardEnable(VkCommandBuffer commandBuffer,
-                                        VkBool32 rasterizerDiscardEnable) { }
+                                        VkBool32 rasterizerDiscardEnable)
+{
+   VK_FROM_HANDLE(infinigpu_cmd_buffer, cmd, commandBuffer);
+   cmd->dyn_raster_discard = rasterizerDiscardEnable;
+   cmd->dyn_set_mask |= INFINIGPU_DYN_RASTER_DISCARD;
+}
 
+/* Paired with CmdSetDepthBias above — the enable for a bias this driver does not carry. */
 VKAPI_ATTR void VKAPI_CALL
 infinigpu_CmdSetDepthBiasEnable(VkCommandBuffer commandBuffer, VkBool32 depthBiasEnable) { }
 

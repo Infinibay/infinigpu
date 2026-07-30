@@ -310,6 +310,11 @@ impl DepthState {
 /// `vertex_stride` + `attrs` layout, an optional index buffer, and an ordered list of draws. Borrows
 /// the CPU-side bytes; the host uploads them to a GPU buffer just before the draw. This is the
 /// "make a real mesh render" payload (Phase-2b) — everything the fixed built-in triangle path lacks.
+/// `Default` is a genuinely EMPTY mesh — no vertices, no draws, no state — which is the shape every
+/// test fixture below starts from and then overrides. It exists so that growing this struct (the wire
+/// has added a field to it at nearly every ABI bump) stops rewriting thirty-seven fixtures that never
+/// cared about the new field, and so a fixture states only what it actually exercises.
+#[derive(Default)]
 pub struct Geometry<'a> {
     /// Interleaved vertex bytes (binding 0). Empty is invalid when the draw list is non-empty.
     pub vertex_data: &'a [u8],
@@ -378,6 +383,23 @@ pub struct Geometry<'a> {
     /// into the pipeline (`primitiveRestartEnable` lives in the input-assembly state), so it is part of
     /// the [`PipelineKey`].
     pub input_flags: u32,
+    /// [`infinigpu_abi::wire::stencil_flags`] bitfield (ABI 0.33) — the stencil test enable plus the
+    /// residency bit. `0` ⇒ no stencil test, which is what every payload before 0.33 meant, so a
+    /// bufferless or older draw builds a depth-only pass exactly as it did.
+    ///
+    /// Baked into the pipeline (the enable and the ops are pipeline state), so it is part of the
+    /// [`PipelineKey`]; the masks and the reference are set DYNAMICALLY, so they are not.
+    pub stencil_flags: u32,
+    /// Front-face `VkStencilOpState` on the wire (ABI 0.33). Meaningful only when
+    /// [`Self::stencil_flags`] carries `TEST`.
+    pub stencil_front: infinigpu_abi::wire::StencilFaceWire,
+    /// Back-face `VkStencilOpState` (ABI 0.33). Vulkan keeps the two faces independent and so does
+    /// this; a guest that set `VK_STENCIL_FACE_FRONT_AND_BACK` sends the same values twice.
+    pub stencil_back: infinigpu_abi::wire::StencilFaceWire,
+    /// [`infinigpu_abi::wire::raster_flags2`] bitfield (ABI 0.33) — rasterizer discard and the 2-bit
+    /// line mode, the state [`Self::raster_flags`] ran out of bits for in 0.21. `0` ⇒ rasterization
+    /// on, default line mode. Baked into the pipeline, so it is part of the [`PipelineKey`].
+    pub raster_flags2: u32,
     /// [`infinigpu_abi::wire::raster_flags`] bitfield: cull mode, front-face winding, alpha-blend
     /// enable. `0` ⇒ cull NONE / front-face CCW / blend off — the state `build_pipeline` hardcoded
     /// before this field, so a bufferless or older draw is unchanged. Baked into the pipeline (keyed
@@ -500,6 +522,15 @@ pub struct SamplerCfg {
     pub repeat_v: bool,
     /// Clamp-to-border addressing on **V (t)** (ABI 0.21) — overrides `repeat_v`.
     pub clamp_to_border_v: bool,
+    /// CUSTOM border colour as straight RGBA floats (ABI 0.33). Meaningful only when [`Self::border`]
+    /// reads [`infinigpu_abi::wire::border_color::CUSTOM`]; ignored otherwise, so a zero-filled cfg
+    /// still means the historical transparent-black preset.
+    ///
+    /// It exists because the guest ICD advertises `VK_EXT_custom_border_color` with
+    /// `.customBorderColors` and `.customBorderColorWithoutFormat` true while every custom colour used
+    /// to be folded into opaque black on the way to the wire — an app asking for a white or coloured
+    /// border got black at every clamped edge, silently.
+    pub border_color: [f32; 4],
 }
 
 impl SamplerCfg {
@@ -794,10 +825,25 @@ fn map_vformat(f: u32) -> vk::Format {
     }
 }
 
-/// The depth attachment format used for forwarded meshes (Phase-2d). `D32_SFLOAT` is required to be
-/// supported as a depth attachment by every Vulkan implementation, so no format-support query is
-/// needed.
-const DEPTH_FORMAT: vk::Format = vk::Format::D32_SFLOAT;
+/// Candidate depth+**stencil** attachment formats, best first (ABI 0.33).
+///
+/// The depth attachment used to be a hardcoded `D32_SFLOAT`, which carries no stencil aspect at all —
+/// so the residency machinery that exists to let a Cogl clip survive a segment boundary had nothing
+/// to carry. Now that the guest forwards stencil state, the attachment has to be able to hold it.
+///
+/// Vulkan guarantees at least ONE of `D24_UNORM_S8_UINT` / `D32_SFLOAT_S8_UINT` is supported as a
+/// depth-stencil attachment, so the probe below can always answer. `D32_SFLOAT_S8_UINT` leads because
+/// it keeps the full float depth precision the old `D32_SFLOAT` had — falling to `D24_UNORM_S8_UINT`
+/// would be a silent precision REGRESSION on depth to buy stencil, which is not a trade this driver
+/// gets to make on an app's behalf.
+///
+/// The format is probed once per device and used for EVERY depth attachment, whether or not that
+/// submit uses stencil. One format means one scratch image, one view, one aspect mask and one
+/// residency story; picking per submit would mean a pass that starts depth-only and later tests a
+/// clip could not reuse its own attachment. The cost is 8 bytes per pixel instead of 4 on a transient
+/// image that is never read back — 4 MiB at 1080p.
+const DEPTH_STENCIL_CANDIDATES: [vk::Format; 2] =
+    [vk::Format::D32_SFLOAT_S8_UINT, vk::Format::D24_UNORM_S8_UINT];
 
 /// Wire `depth_compare` u32 → `VkCompareOp`. Unknown values fall back to `LESS_OR_EQUAL` (the
 /// conventional default for a `[0,1]`, 1.0-cleared depth buffer): a fail-safe that still does
@@ -990,11 +1036,15 @@ fn map_address_mode(repeat: bool, clamp_to_border: bool) -> vk::SamplerAddressMo
 fn map_sampler_address(
     s: &SamplerCfg,
 ) -> (vk::SamplerAddressMode, vk::SamplerAddressMode, vk::BorderColor) {
-    use infinigpu_abi::wire::sampler_flags as SF;
+    use infinigpu_abi::wire::border_color as BC;
     let border = if s.clamp_to_border || s.clamp_to_border_v {
         match s.border as u32 {
-            SF::BORDER_OPAQUE_WHITE => vk::BorderColor::FLOAT_OPAQUE_WHITE,
-            SF::BORDER_OPAQUE_BLACK => vk::BorderColor::FLOAT_OPAQUE_BLACK,
+            BC::OPAQUE_WHITE => vk::BorderColor::FLOAT_OPAQUE_WHITE,
+            BC::OPAQUE_BLACK => vk::BorderColor::FLOAT_OPAQUE_BLACK,
+            // ABI 0.33: the colour is in `border_color` and arrives through a chained
+            // VkSamplerCustomBorderColorCreateInfoEXT — see `custom_border_of`, which is what decides
+            // whether that chain is built. `FLOAT_CUSTOM_EXT` is the enum value that says so.
+            BC::CUSTOM => vk::BorderColor::FLOAT_CUSTOM_EXT,
             _ => vk::BorderColor::FLOAT_TRANSPARENT_BLACK,
         }
     } else {
@@ -1118,6 +1168,15 @@ pub struct HostGpu {
     /// The alignment a host pointer must satisfy to be imported (`minImportedHostPointerAlignment`,
     /// 4096 on NVIDIA); 0 when import is unsupported.
     host_ptr_align: u64,
+    /// Whether `VK_EXT_line_rasterization` was enabled on this device (ABI 0.33). Recorded because
+    /// the extension is what makes a chained `VkPipelineRasterizationLineStateCreateInfoEXT` legal:
+    /// without it the guest's requested line mode degrades to the implementation default, which is
+    /// what `line_mode::DEFAULT` asks for anyway.
+    line_raster_supported: bool,
+    /// The depth+stencil format this device actually supports as an attachment (ABI 0.33) — probed
+    /// once at device creation from [`DEPTH_STENCIL_CANDIDATES`]. See that constant for why it is one
+    /// format for every pass rather than a per-submit choice.
+    depth_format: vk::Format,
     /// Fix D: imported guest scanout buffers, keyed by `(host_ptr, size)`. Stable per VM boot (the
     /// scanout address rarely changes), so an import is reused across frames. Invalidated via
     /// [`Self::forget_guest_import`] when the device unmaps that guest RAM (else the import dangles).
@@ -1653,7 +1712,31 @@ struct PipelineKey {
     /// a pipeline and the second would silently get the first's equation — which is the whole reason
     /// those two words ride the wire per attachment.
     extra_targets_hash: u64,
+    /// ABI 0.33 STENCIL, as `(stencil_flags & TEST) | front.ops << 1 | back.ops << 13`. The enable
+    /// and the four ops per face are baked into `pDepthStencilState`, so two draws that differ only
+    /// in how they touch the stencil buffer — a clip being WRITTEN versus a clip being TESTED, which
+    /// is exactly the pair Cogl emits — must not share a cached pipeline.
+    ///
+    /// The compare mask, write mask and reference are deliberately NOT here: they are set as DYNAMIC
+    /// state, so a nested clip stack that changes only its reference per level reuses one pipeline
+    /// instead of minting one per nesting level. `stencil_flags::LOAD` is not here either — it is
+    /// render-pass state (the load-op), and the render-pass cache keys it separately.
+    stencil_key: u32,
+    /// ABI 0.33 `raster_flags2` — rasterizer discard and the line mode, both baked into
+    /// `pRasterizationState`. `0` is what every pre-0.33 key hashed to implicitly. The residency bits
+    /// of the other new word do not belong here for the reason given above.
+    raster_flags2: u32,
 }
+
+/// Identity of a cached `VkRenderPass`: `(colour format, has depth, colour LOADs, depth LOADs,
+/// stencil LOADs, sample count, extra-attachment hash)`.
+///
+/// It is deliberately NOT [`PipelineKey`]: two render passes that differ only in load/store ops and
+/// attachment layouts are *render-pass compatible* per the Vulkan spec, so one compiled pipeline is
+/// valid with all of them — only the cheap render-pass object is duplicated. Every field here is one
+/// that changes the ATTACHMENT DESCRIPTIONS, which is what makes two passes genuinely different
+/// objects.
+type RenderPassKey = (i32, bool, bool, bool, bool, u32, u64);
 
 /// Hash the ABI 0.32 attachment set for [`PipelineKey::extra_targets_hash`]. `0` for an empty set,
 /// so a single-target pipeline keys exactly as it did before MRT existed.
@@ -1983,12 +2066,124 @@ fn desc_sig_of(draw: &ForwardedDraw) -> Option<DescriptorSig> {
 /// Pack a `ForwardedDraw`'s depth state into the [`PipelineKey`] `depth_key` field. Returns
 /// `(with_depth_attachment, depth_key)`. `0` when no depth attachment is needed.
 fn depth_key_of(draw: &ForwardedDraw) -> (bool, u32) {
+    // ABI 0.33: a stencil test needs the SAME attachment (the format is depth+stencil), so a submit
+    // that tests stencil without touching depth must still get one built. Before this, `with_depth`
+    // was the only gate and such a pass had no attachment at all — the stencil ops would have had
+    // nowhere to land.
+    let stencil = stencil_test_of(draw);
     match draw.geometry.as_ref().and_then(|g| g.depth) {
         Some(d) if d.test || d.write => {
             let key = 1 | ((d.test as u32) << 1) | ((d.write as u32) << 2) | ((d.compare & 0x7) << 4);
             (true, key)
         }
-        _ => (false, 0),
+        _ => (stencil, 0),
+    }
+}
+
+/// Whether this draw enables the STENCIL test (ABI 0.33). A bufferless or pre-0.33 draw carries no
+/// `stencil_flags` word and tests nothing, which is what every payload before 0.33 meant.
+fn stencil_test_of(draw: &ForwardedDraw) -> bool {
+    draw.geometry
+        .as_ref()
+        .is_some_and(|g| g.stencil_flags & infinigpu_abi::wire::stencil_flags::TEST != 0)
+}
+
+/// The pipeline-relevant part of a draw's stencil state (ABI 0.33) — the enable plus both faces' op
+/// words. `0` for any draw with no stencil test, which is every payload before 0.33.
+///
+/// The masks and the reference are excluded on purpose: they are dynamic state, so leaving them out
+/// is what keeps a nested clip stack on ONE cached pipeline. Each `ops` word is 12 bits, so the two
+/// faces and the enable bit fit a u32 with room to spare.
+fn stencil_key_of(draw: &ForwardedDraw) -> u32 {
+    let Some(g) = draw.geometry.as_ref() else { return 0 };
+    if g.stencil_flags & infinigpu_abi::wire::stencil_flags::TEST == 0 {
+        return 0;
+    }
+    1 | ((g.stencil_front.ops & 0xfff) << 1) | ((g.stencil_back.ops & 0xfff) << 13)
+}
+
+/// The custom border colour to chain onto a `VkSamplerCreateInfo`, or `None` (ABI 0.33).
+///
+/// `Some` only when the sampler actually clamps to border AND the guest named the CUSTOM preset, so
+/// an ordinary sampler builds exactly the create-info it built before 0.33 — no chained struct, no
+/// dependency on `VK_EXT_custom_border_color` being present.
+fn custom_border_of(s: &SamplerCfg) -> Option<vk::SamplerCustomBorderColorCreateInfoEXT<'static>> {
+    if !(s.clamp_to_border || s.clamp_to_border_v)
+        || s.border as u32 != infinigpu_abi::wire::border_color::CUSTOM
+    {
+        return None;
+    }
+    Some(
+        vk::SamplerCustomBorderColorCreateInfoEXT::default()
+            .custom_border_color(vk::ClearColorValue { float32: s.border_color })
+            // `customBorderColorWithoutFormat` is enabled on this device, so UNDEFINED is legal and is
+            // the honest answer: the wire carries the colour as floats without saying which image it
+            // will be sampled against, and a sampler is not bound to one image anyway.
+            .format(vk::Format::UNDEFINED),
+    )
+}
+
+/// Set the three DYNAMIC stencil values for a segment (ABI 0.33).
+///
+/// Called on every record path that binds a pipeline built by `build_pipeline`, because that pipeline
+/// declares `STENCIL_COMPARE_MASK`/`WRITE_MASK`/`REFERENCE` dynamic UNCONDITIONALLY — and an unset
+/// dynamic state is undefined, not zero. A segment with no stencil test still sets them (to the
+/// zero-filled wire block); they are simply never read.
+///
+/// Front and back are set separately rather than through `FRONT_AND_BACK` so a guest that gave the
+/// two faces different values keeps them.
+///
+/// # Safety
+/// `cmd` must be a command buffer in the recording state with a compatible pipeline about to be
+/// bound; the caller is inside the same `unsafe` block that records the draws.
+unsafe fn set_stencil_dynamic(dev: &ash::Device, cmd: vk::CommandBuffer, draw: &ForwardedDraw) {
+    let (front, back) = match draw.geometry.as_ref() {
+        Some(g) => (g.stencil_front, g.stencil_back),
+        None => Default::default(),
+    };
+    for (face, f) in [
+        (vk::StencilFaceFlags::FRONT, front),
+        (vk::StencilFaceFlags::BACK, back),
+    ] {
+        dev.cmd_set_stencil_compare_mask(cmd, face, f.compare_mask);
+        dev.cmd_set_stencil_write_mask(cmd, face, f.write_mask);
+        dev.cmd_set_stencil_reference(cmd, face, f.reference);
+    }
+}
+
+/// Whether this draw asks for the stencil aspect to be PRESERVED across the segment boundary rather
+/// than cleared (ABI 0.33). Only meaningful together with [`stencil_test_of`].
+fn stencil_load_of(draw: &ForwardedDraw) -> bool {
+    draw.geometry
+        .as_ref()
+        .is_some_and(|g| g.stencil_flags & infinigpu_abi::wire::stencil_flags::LOAD != 0)
+}
+
+/// One face's wire state → `VkStencilOpState`, with the masks and reference left at zero: those three
+/// are set DYNAMICALLY (`vkCmdSetStencilCompareMask`/`WriteMask`/`Reference`) so that a clip stack
+/// changing only its reference value does not mint a new pipeline for every nesting level.
+fn map_stencil_face(f: &infinigpu_abi::wire::StencilFaceWire) -> vk::StencilOpState {
+    let (fail, pass, depth_fail, compare) = infinigpu_abi::wire::stencil_flags::unpack_ops(f.ops);
+    vk::StencilOpState::default()
+        .fail_op(map_stencil_op(fail))
+        .pass_op(map_stencil_op(pass))
+        .depth_fail_op(map_stencil_op(depth_fail))
+        .compare_op(map_compare(compare))
+}
+
+/// Wire `stencil_op` u32 → `VkStencilOp`. The wire values ARE the Vulkan ones and the 3-bit field
+/// cannot hold anything else, so every input is named; the catch-all keeps the match total.
+fn map_stencil_op(op: u32) -> vk::StencilOp {
+    use infinigpu_abi::wire::stencil_op as S;
+    match op {
+        S::ZERO => vk::StencilOp::ZERO,
+        S::REPLACE => vk::StencilOp::REPLACE,
+        S::INCREMENT_AND_CLAMP => vk::StencilOp::INCREMENT_AND_CLAMP,
+        S::DECREMENT_AND_CLAMP => vk::StencilOp::DECREMENT_AND_CLAMP,
+        S::INVERT => vk::StencilOp::INVERT,
+        S::INCREMENT_AND_WRAP => vk::StencilOp::INCREMENT_AND_WRAP,
+        S::DECREMENT_AND_WRAP => vk::StencilOp::DECREMENT_AND_WRAP,
+        _ => vk::StencilOp::KEEP,
     }
 }
 
@@ -2199,7 +2394,7 @@ struct GpuObjCache {
     /// none — so every single-target entry keys exactly as it did, and a two-target pass can never
     /// collide with a one-target pass whose other five words match (they are different render
     /// passes, and a framebuffer built against the wrong one has the wrong attachment count).
-    render_passes: HashMap<(i32, bool, bool, bool, u32, u64), vk::RenderPass>,
+    render_passes: HashMap<RenderPassKey, vk::RenderPass>,
     pipelines: HashMap<PipelineKey, CachedPipeline>,
     /// Reflected descriptor signatures, keyed by `(vs hash, fs hash)`.
     ///
@@ -3800,6 +3995,23 @@ impl HostGpu {
         } else {
             (None, 0)
         };
+        // ABI 0.33: pick the depth+stencil attachment format ONCE, here, rather than per submit —
+        // see DEPTH_STENCIL_CANDIDATES for why one format serves every pass. Vulkan guarantees at
+        // least one of the two candidates is supported as a depth-stencil attachment, so the
+        // `unwrap_or` arm is unreachable on a conformant driver; it names the first candidate rather
+        // than erroring because a device that fails this promise would fail at image creation with a
+        // far more legible message than a startup refusal.
+        let depth_format = DEPTH_STENCIL_CANDIDATES
+            .into_iter()
+            .find(|&f| {
+                let props =
+                    unsafe { instance.get_physical_device_format_properties(physical, f) };
+                props
+                    .optimal_tiling_features
+                    .contains(vk::FormatFeatureFlags::DEPTH_STENCIL_ATTACHMENT)
+            })
+            .unwrap_or(DEPTH_STENCIL_CANDIDATES[0]);
+
         // The export side of the interop, kept as loaded entry points rather than a bool so a caller
         // that has one cannot call the other's functions by accident.
         let ext_mem_fd =
@@ -3883,6 +4095,8 @@ impl HostGpu {
                 .unwrap_or(0),
             ext_mem_host,
             host_ptr_align,
+            line_raster_supported: want_line,
+            depth_format,
             ext_mem_fd,
             ext_sem_fd,
             guest_imports: Mutex::new(HashMap::new()),
@@ -4322,6 +4536,9 @@ impl HostGpu {
         with_depth: bool,
         load: bool,
         depth_load: bool,
+        // ABI 0.33: whether this segment must PRESERVE the stencil aspect rather than clear it.
+        // Independent of `depth_load` — see the load-op block below.
+        stencil_load: bool,
         samples: u32,
         // ABI 0.32 MRT: the formats of colour attachments 1..N, in attachment order. Empty ⇒ the
         // single-target pass, and the arrays below then hold exactly what they held before MRT.
@@ -4344,13 +4561,31 @@ impl HostGpu {
         // either way depth had to be wiped, so the depth test never saw the previous pass's geometry.
         // Two attachments in one render pass are free to have different load-ops; `rp_key` already
         // carries both flags, so the four combinations each get their own (cheap) render-pass object.
-        let (depth_load_op, depth_initial) = if depth_load {
-            (
-                vk::AttachmentLoadOp::LOAD,
-                vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
-            )
+        let depth_load_op = if depth_load {
+            vk::AttachmentLoadOp::LOAD
         } else {
-            (vk::AttachmentLoadOp::CLEAR, vk::ImageLayout::UNDEFINED)
+            vk::AttachmentLoadOp::CLEAR
+        };
+        // ABI 0.33 STENCIL RESIDENCY, decided INDEPENDENTLY of depth's — which is the entire point of
+        // the separate wire bit. Cogl draws a clip shape into the stencil buffer in one batch and
+        // tests every later batch against it, and those later batches routinely clear depth; folding
+        // the two load-ops would erase the clip on the first depth-clearing segment.
+        //
+        // CLEAR (not DONT_CARE) when the guest did not ask to preserve: the attachment now really has
+        // a stencil aspect, so leaving it undefined would let a later app that starts using stencil
+        // test against whatever the previous frame left. STORE always, for the same reason depth
+        // stores — the next segment of this guest pass LOADs this very image.
+        let stencil_load_op = if stencil_load {
+            vk::AttachmentLoadOp::LOAD
+        } else {
+            vk::AttachmentLoadOp::CLEAR
+        };
+        // The initial layout covers BOTH aspects, so preserving either one requires it. UNDEFINED is
+        // only correct when neither is being loaded.
+        let depth_initial = if depth_load || stencil_load {
+            vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL
+        } else {
+            vk::ImageLayout::UNDEFINED
         };
         let color = vk::AttachmentDescription::default()
             .format(format)
@@ -4407,12 +4642,12 @@ impl HostGpu {
         // for a multisampled framebuffer with depth). Transient either way — never resolved, never
         // read back.
         let depth = vk::AttachmentDescription::default()
-            .format(DEPTH_FORMAT)
+            .format(self.depth_format)
             .samples(sample_flags)
             .load_op(depth_load_op)
             .store_op(vk::AttachmentStoreOp::STORE)
-            .stencil_load_op(vk::AttachmentLoadOp::DONT_CARE)
-            .stencil_store_op(vk::AttachmentStoreOp::DONT_CARE)
+            .stencil_load_op(stencil_load_op)
+            .stencil_store_op(vk::AttachmentStoreOp::STORE)
             .initial_layout(depth_initial)
             .final_layout(vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL);
         let color_ref = [vk::AttachmentReference::default()
@@ -4679,10 +4914,19 @@ impl HostGpu {
         // draws of one frame, and a baked constant would have to join `PipelineKey` — forking the
         // pipeline cache per constant colour for no benefit. Declaring it on a pipeline that does not
         // blend costs nothing (an unused dynamic state is ignored) and keeps ONE pipeline shape.
+        //
+        // ABI 0.33 adds the three stencil VALUES on the same reasoning and for a sharper case: a
+        // nested clip stack changes only its reference (and often its compare mask) per nesting
+        // level, so baking them would fork the pipeline cache once per level of nesting on a
+        // compositor that re-clips constantly. The OPS and the enable stay baked — those are what
+        // distinguish writing a clip from testing one, and they belong in `PipelineKey`.
         let dyn_states = [
             vk::DynamicState::VIEWPORT,
             vk::DynamicState::SCISSOR,
             vk::DynamicState::BLEND_CONSTANTS,
+            vk::DynamicState::STENCIL_COMPARE_MASK,
+            vk::DynamicState::STENCIL_WRITE_MASK,
+            vk::DynamicState::STENCIL_REFERENCE,
         ];
         let dynamic_state =
             vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&dyn_states);
@@ -4695,7 +4939,28 @@ impl HostGpu {
         // (clip defaults to `!clamp` without VK_EXT_depth_clip_enable), so geometry past near/far is kept
         // and clamped. Requires the core `depthClamp` feature, which the host enables (full A5000 set).
         let depth_clamp = rf & infinigpu_abi::wire::raster_flags::DEPTH_CLAMP != 0;
-        let raster = vk::PipelineRasterizationStateCreateInfo::default()
+        // ABI 0.33: the raster_flags overflow word. RASTERIZER DISCARD is the one state here whose
+        // omission ADDED geometry — the guest said "produce no fragments" and this rasterized anyway.
+        let rf2 = draw.geometry.as_ref().map(|g| g.raster_flags2).unwrap_or(0);
+        let rasterizer_discard = rf2 & infinigpu_abi::wire::raster_flags2::RASTER_DISCARD != 0;
+        // The line mode is chained only when the guest named one AND this device has
+        // VK_EXT_line_rasterization: an absent extension means the implementation default, which is
+        // exactly what `DEFAULT` asks for anyway, so degrading is honest rather than a silent drop of
+        // something we promised. `smoothLines` is not advertised by the ICD, so SMOOTH never arrives.
+        let line_mode = match infinigpu_abi::wire::raster_flags2::line_mode(rf2) {
+            infinigpu_abi::wire::line_mode::RECTANGULAR
+            | infinigpu_abi::wire::line_mode::RECTANGULAR_SMOOTH => {
+                Some(vk::LineRasterizationModeEXT::RECTANGULAR)
+            }
+            infinigpu_abi::wire::line_mode::BRESENHAM => {
+                Some(vk::LineRasterizationModeEXT::BRESENHAM)
+            }
+            _ => None,
+        }
+        .filter(|_| self.line_raster_supported);
+        let mut line_state = vk::PipelineRasterizationLineStateCreateInfoEXT::default()
+            .line_rasterization_mode(line_mode.unwrap_or(vk::LineRasterizationModeEXT::DEFAULT));
+        let mut raster = vk::PipelineRasterizationStateCreateInfo::default()
             // ABI 0.28. FILL unless the guest asked otherwise, which is every pre-0.28 payload and
             // the overwhelming majority of draws; LINE/POINT are what make the ICD's advertised
             // `fillModeNonSolid` true rather than a claim.
@@ -4707,7 +4972,13 @@ impl HostGpu {
             } else {
                 vk::FrontFace::COUNTER_CLOCKWISE
             })
+            .rasterizer_discard_enable(rasterizer_discard)
+            // `wideLines` is not advertised by the ICD, so 1.0 is the only width a conformant guest
+            // may ask for and the only one this is ever set to.
             .line_width(1.0);
+        if line_mode.is_some() {
+            raster = raster.push_next(&mut line_state);
+        }
         let multisample = vk::PipelineMultisampleStateCreateInfo::default()
             .rasterization_samples(vk_sample_flags(samples));
         // Blending. When `BLEND` is set the guest may also pack the FULL equation (ABI 0.15,
@@ -4808,21 +5079,34 @@ impl HostGpu {
             );
         }
         let blend = vk::PipelineColorBlendStateCreateInfo::default().attachments(&blend_attach);
-        // Phase-2d depth-stencil state: present iff the mesh requested a depth attachment (test or
-        // write). The pipeline's depth config MUST agree with the render pass's attachment presence.
-        let depth_state = draw
-            .geometry
-            .as_ref()
-            .and_then(|g| g.depth)
-            .filter(|d| d.attachment_needed())
-            .map(|d| {
-                vk::PipelineDepthStencilStateCreateInfo::default()
-                    .depth_test_enable(d.test)
-                    .depth_write_enable(d.write)
-                    .depth_compare_op(map_compare(d.compare))
-                    .depth_bounds_test_enable(false)
-                    .stencil_test_enable(false)
-            });
+        // Phase-2d depth-stencil state: present iff this segment needs the attachment at all — a depth
+        // test/write, OR (ABI 0.33) a stencil test, since both aspects live in the one attachment.
+        // The pipeline's config MUST agree with the render pass's attachment presence.
+        //
+        // ABI 0.33: `stencil_test_enable(false)` was the last place the state could still be dropped
+        // after the wire started carrying it. The ops and the compare op are baked in (they are
+        // pipeline state and part of the key); the compare mask, write mask and reference are set
+        // DYNAMICALLY, so a clip stack that changes only its reference per nesting level reuses one
+        // cached pipeline instead of minting one per level.
+        let stencil_on = stencil_test_of(draw);
+        let depth = draw.geometry.as_ref().and_then(|g| g.depth);
+        let depth_needed = depth.is_some_and(|d| d.attachment_needed());
+        let depth_state = (depth_needed || stencil_on).then(|| {
+            let mut ds = vk::PipelineDepthStencilStateCreateInfo::default()
+                .depth_test_enable(depth.is_some_and(|d| d.test))
+                .depth_write_enable(depth.is_some_and(|d| d.write))
+                .depth_compare_op(map_compare(depth.map(|d| d.compare).unwrap_or(0)))
+                .depth_bounds_test_enable(false)
+                .stencil_test_enable(stencil_on);
+            if stencil_on {
+                if let Some(g) = draw.geometry.as_ref() {
+                    ds = ds
+                        .front(map_stencil_face(&g.stencil_front))
+                        .back(map_stencil_face(&g.stencil_back));
+                }
+            }
+            ds
+        });
         let mut pipeline_ci = vk::GraphicsPipelineCreateInfo::default()
             .stages(&stages)
             .vertex_input_state(&vertex_input)
@@ -4893,8 +5177,8 @@ impl HostGpu {
     /// differ only in load/store ops (and attachment layouts) are *render-pass compatible* per the
     /// Vulkan spec, so one compiled pipeline is valid with all of them and the expensive object stays
     /// shared — only the cheap render-pass object is duplicated.
-    // Eight, and each one is an independent axis of the pipeline this returns. Bundling them into a
-    // struct would only move the same eight fields one level away from the cache lookup that reads
+    // Nine, and each one is an independent axis of the pipeline this returns. Bundling them into a
+    // struct would only move the same nine fields one level away from the cache lookup that reads
     // them, which is the opposite of what makes this function readable.
     #[allow(clippy::too_many_arguments)]
     fn pipeline_for(
@@ -4909,6 +5193,9 @@ impl HostGpu {
         sig: Option<&DescriptorSig>,
         load: bool,
         depth_load: bool,
+        // ABI 0.33: whether this segment may PRESERVE the stencil aspect — already resolved by the
+        // caller against what the host still holds, exactly as `depth_load` is.
+        stencil_load: bool,
     ) -> R<(vk::RenderPass, vk::Pipeline, vk::PipelineLayout)> {
         let dev = &self.device;
         let topology = map_topology(draw.topology);
@@ -4926,6 +5213,7 @@ impl HostGpu {
                 with_depth,
                 load,
                 depth_load,
+                stencil_load,
                 samples,
                 &extra_formats,
                 &extra_loads,
@@ -4969,6 +5257,8 @@ impl HostGpu {
             input_flags: draw.geometry.as_ref().map(|g| g.input_flags).unwrap_or(0),
             color_write_mask: color_write_mask_of(draw),
             extra_targets_hash: extra_targets_hash(draw.extra_targets),
+            stencil_key: stencil_key_of(draw),
+            raster_flags2: draw.geometry.as_ref().map(|g| g.raster_flags2).unwrap_or(0),
         };
         let mut cache = self.obj_cache.lock().unwrap_or_else(|e| e.into_inner());
         // Fail-closed bound before inserting anything new.
@@ -4995,7 +5285,18 @@ impl HostGpu {
             }
             if extra_formats.is_empty() { 0 } else { h.finish() | 1 }
         };
-        let rp_key = (format.as_raw(), with_depth, load, depth_load, samples, rp_extras);
+        // ABI 0.33: `stencil_load` is part of the render-pass identity too — it changes the stencil
+        // load-op and, with depth clearing, the initial layout, so two segments that differ only in it
+        // are NOT the same render pass.
+        let rp_key = (
+            format.as_raw(),
+            with_depth,
+            load,
+            depth_load,
+            stencil_load,
+            samples,
+            rp_extras,
+        );
         let rp = match cache.render_passes.get(&rp_key) {
             Some(&rp) => rp,
             None => {
@@ -5004,6 +5305,7 @@ impl HostGpu {
                     with_depth,
                     load,
                     depth_load,
+                    stencil_load,
                     samples,
                     &extra_formats,
                     &extra_loads,
@@ -7194,6 +7496,17 @@ impl HostGpu {
             let cache = self.scratch_cache.lock().unwrap_or_else(|e| e.into_inner());
             cache.get(&sk).is_some_and(|ss| ss.depth_valid)
         };
+        // ABI 0.33: the same two questions for the STENCIL aspect, asked separately — which is the
+        // whole reason the wire bit is separate. A Cogl clip is written into stencil in one batch and
+        // tested in later ones that clear depth, so answering "load stencil?" with depth's answer
+        // would erase the clip on the first such batch. The residency gate is the same image
+        // (`depth_valid` covers the one attachment that now carries both aspects): loading an
+        // undefined stencil buffer would be worse than the clear it replaces.
+        let stencil_wants_load = load == PassLoad::Resident || stencil_load_of(draw);
+        let stencil_load = stencil_wants_load && with_depth && {
+            let cache = self.scratch_cache.lock().unwrap_or_else(|e| e.into_inner());
+            cache.get(&sk).is_some_and(|ss| ss.depth_valid)
+        };
         let (render_pass, pipeline, layout) = self.pipeline_for(
             &mut throwaway,
             draw,
@@ -7202,6 +7515,7 @@ impl HostGpu {
             sig.as_ref(),
             load.color_loads(),
             depth_load,
+            stencil_load,
         )?;
         let tick = self.scratch_tick.fetch_add(1, Ordering::Relaxed);
 
@@ -7623,6 +7937,10 @@ impl HostGpu {
         struct SegPlan {
             with_depth: bool,
             depth_load: bool,
+            /// ABI 0.33: the STENCIL aspect's own answer, tracked separately from depth's for the
+            /// same reason its wire bit is separate — a Cogl clip lives in stencil across segments
+            /// that clear depth.
+            stencil_load: bool,
         }
         let mut plans: Vec<SegPlan> = Vec::with_capacity(segs.len());
         for (i, s) in segs.iter().enumerate() {
@@ -7631,10 +7949,14 @@ impl HostGpu {
             let depth_wants_load = seg_load == PassLoad::Resident
                 || s.draw.geometry.as_ref().and_then(|g| g.depth).is_some_and(|d| d.load);
             let depth_load = depth_wants_load && with_depth && depth_valid_now;
+            // The residency gate is the same image — one attachment now carries both aspects — so
+            // `depth_valid_now` answers for stencil too; only the guest's WISH differs.
+            let stencil_wants_load = seg_load == PassLoad::Resident || stencil_load_of(&s.draw);
+            let stencil_load = stencil_wants_load && with_depth && depth_valid_now;
             if with_depth {
                 depth_valid_now = true;
             }
-            plans.push(SegPlan { with_depth, depth_load });
+            plans.push(SegPlan { with_depth, depth_load, stencil_load });
         }
 
         // NOTHING may be freed between the first record and the fence. Both GPU-resource caches this
@@ -7668,6 +7990,7 @@ impl HostGpu {
                 sigs[i].as_ref(),
                 seg_load.color_loads(),
                 plans[i].depth_load,
+                plans[i].stencil_load,
             )?);
         }
 
@@ -9085,16 +9408,20 @@ impl HostGpu {
                 // real content, not a corner case). W mirrors U — see `map_sampler_address`: these
                 // images are 2D-only, so no sampler here ever evaluates an R coordinate.
                 let (addr_u, addr_v, border_color) = map_sampler_address(&tex.sampler);
-                sampler = dev.create_sampler(
-                    &vk::SamplerCreateInfo::default()
-                        .mag_filter(mag_filter)
-                        .min_filter(min_filter)
-                        .address_mode_u(addr_u)
-                        .address_mode_v(addr_v)
-                        .address_mode_w(addr_u)
-                        .border_color(border_color),
-                    None,
-                )?;
+                // ABI 0.33: chained only for a CUSTOM border colour, so every ordinary sampler builds
+                // the create-info it built before 0.33.
+                let mut custom = custom_border_of(&tex.sampler);
+                let mut sci = vk::SamplerCreateInfo::default()
+                    .mag_filter(mag_filter)
+                    .min_filter(min_filter)
+                    .address_mode_u(addr_u)
+                    .address_mode_v(addr_v)
+                    .address_mode_w(addr_u)
+                    .border_color(border_color);
+                if let Some(c) = custom.as_mut() {
+                    sci = sci.push_next(c);
+                }
+                sampler = dev.create_sampler(&sci, None)?;
 
                 let bytes = (ireq.size as usize).max(tex.rgba.len());
                 Ok(PendingTexUpload {
@@ -9548,16 +9875,20 @@ impl HostGpu {
                 // real content, not a corner case). W mirrors U — see `map_sampler_address`: these
                 // images are 2D-only, so no sampler here ever evaluates an R coordinate.
                 let (addr_u, addr_v, border_color) = map_sampler_address(&tex.sampler);
-                sampler = dev.create_sampler(
-                    &vk::SamplerCreateInfo::default()
-                        .mag_filter(mag_filter)
-                        .min_filter(min_filter)
-                        .address_mode_u(addr_u)
-                        .address_mode_v(addr_v)
-                        .address_mode_w(addr_u)
-                        .border_color(border_color),
-                    None,
-                )?;
+                // ABI 0.33: chained only for a CUSTOM border colour, so every ordinary sampler builds
+                // the create-info it built before 0.33.
+                let mut custom = custom_border_of(&tex.sampler);
+                let mut sci = vk::SamplerCreateInfo::default()
+                    .mag_filter(mag_filter)
+                    .min_filter(min_filter)
+                    .address_mode_u(addr_u)
+                    .address_mode_v(addr_v)
+                    .address_mode_w(addr_u)
+                    .border_color(border_color);
+                if let Some(c) = custom.as_mut() {
+                    sci = sci.push_next(c);
+                }
+                sampler = dev.create_sampler(&sci, None)?;
 
                 // Write into the slot the shaders declared — one COMBINED_IMAGE_SAMPLER (zink) or the
                 // SAMPLED_IMAGE + SAMPLER pair — sharing the resident cache's write path.
@@ -10845,6 +11176,10 @@ impl HostGpu {
             // equation — CONSTANT_COLOR included — since ABI 0.15, while the constants themselves rode
             // nowhere, so every CONSTANT_* factor multiplied by the never-written (0,0,0,0).
             dev.cmd_set_blend_constants(ss.cmd, &blend_constants_of(draw));
+            // ABI 0.33: the pipeline declares the three stencil values dynamic unconditionally, so
+            // they must be set before the first draw whether or not this segment tests stencil — an
+            // unset dynamic state is undefined, not zero.
+            set_stencil_dynamic(dev, ss.cmd, draw);
             // Full-frame scissor up front: it is what the bufferless path and any draw that forwards
             // no clip rect (`scissor[2] == 0`) render under, and the pipeline declares SCISSOR dynamic
             // so it must be set before the first draw either way.
@@ -11122,7 +11457,7 @@ impl HostGpu {
         // Never a LOAD segment either: this DMAs straight into guest RAM, so there is no host image
         // to seed — the device routes LOAD-op cmdlists to the one-copy present path instead.
         let (render_pass, pipeline, layout) =
-            self.pipeline_for(&mut throwaway, draw, format, 1, None, false, false)?;
+            self.pipeline_for(&mut throwaway, draw, format, 1, None, false, false, false)?;
 
         // Import (cached) — do it first so a failure returns before we touch the render scratch.
         let dst = {
@@ -11789,7 +12124,7 @@ impl HostGpu {
                 dev.create_image(
                     &vk::ImageCreateInfo::default()
                         .image_type(vk::ImageType::TYPE_2D)
-                        .format(DEPTH_FORMAT)
+                        .format(self.depth_format)
                         .extent(vk::Extent3D { width, height, depth: 1 })
                         .mip_levels(1)
                         .array_layers(1)
@@ -11823,7 +12158,7 @@ impl HostGpu {
                         &vk::ImageViewCreateInfo::default()
                             .image(dimg)
                             .view_type(vk::ImageViewType::TYPE_2D)
-                            .format(DEPTH_FORMAT)
+                            .format(self.depth_format)
                             .subresource_range(depth_range()),
                         None,
                     )
@@ -11997,7 +12332,7 @@ impl HostGpu {
             .into());
         }
         let (render_pass, pipeline, _layout) =
-            self.pipeline_for(&mut sc, draw, format, 1, sig.as_ref(), false, false)?;
+            self.pipeline_for(&mut sc, draw, format, 1, sig.as_ref(), false, false, false)?;
 
         // ---- framebuffer (per-frame; binds this frame's view to the render pass) ----
         let views = [view];
@@ -12123,6 +12458,7 @@ impl HostGpu {
             // uncached path has to set them too or the state would be undefined at the draw. A
             // bufferless draw carries no forwarded blend state, so this is `[0; 4]` in practice.
             dev.cmd_set_blend_constants(cmd, &blend_constants_of(draw));
+            set_stencil_dynamic(dev, cmd, draw);
             // Dynamic viewport+scissor for this frame's size (Fix A: keeps the pipeline itself
             // resolution-independent so it is reused across differently-sized submits).
             dev.cmd_set_viewport(
@@ -12338,10 +12674,15 @@ fn color_range() -> vk::ImageSubresourceRange {
         .layer_count(1)
 }
 
-/// Subresource range for a depth attachment view (Phase-2d) — the DEPTH aspect of `DEPTH_FORMAT`.
+/// Subresource range for the depth attachment view (Phase-2d) — both aspects of the probed
+/// depth+stencil format (ABI 0.33).
+///
+/// STENCIL joined DEPTH here when the attachment gained a stencil aspect: a view of a combined format
+/// used as a depth-stencil ATTACHMENT must name both aspects, and naming only DEPTH would make every
+/// stencil op write nowhere while reporting success.
 fn depth_range() -> vk::ImageSubresourceRange {
     vk::ImageSubresourceRange::default()
-        .aspect_mask(vk::ImageAspectFlags::DEPTH)
+        .aspect_mask(vk::ImageAspectFlags::DEPTH | vk::ImageAspectFlags::STENCIL)
         .base_mip_level(0)
         .level_count(1)
         .base_array_layer(0)
@@ -14147,6 +14488,7 @@ mod tests {
                 blend_constants: [0.0; 4],
                 instance_data: &[],
                 instance_stride: 0,
+                ..Default::default()
             }),
         };
         let (w, h) = (128u32, 128u32);
@@ -14449,6 +14791,7 @@ fn main(@location(0) c: vec3<f32>) -> @location(0) vec4<f32> {
                 blend_constants: [0.0; 4],
                 instance_data: &[],
                 instance_stride: 0,
+                ..Default::default()
             }),
         };
         let (w, h) = (256u32, 256u32);
@@ -14576,6 +14919,7 @@ fn main(@location(0) c: vec3<f32>) -> @location(0) vec4<f32> {
                 blend_constants: [0.0; 4],
                 instance_data: &[],
                 instance_stride: 0,
+                ..Default::default()
             }),
         };
         let bg = [0.0, 0.0, 0.0, 1.0];
@@ -14675,6 +15019,7 @@ fn main(@location(0) c: vec3<f32>) -> @location(0) vec4<f32> {
                     blend_constants: [0.0; 4],
                     instance_data: &[],
                     instance_stride: 0,
+                    ..Default::default()
                 }),
             };
             gpu.render_forwarded(w, h, bg, &draw).expect("depth render").pixel(w / 2, h / 2)
@@ -14801,6 +15146,7 @@ fn main(@location(0) c: vec3<f32>) -> @location(0) vec4<f32> {
                     blend_constants: [0.0; 4],
                     instance_data: &[],
                     instance_stride: 0,
+                    ..Default::default()
                 }),
             };
             gpu.render_forwarded(w, h, bg, &draw).expect("transform render")
@@ -14920,6 +15266,7 @@ fn main(@location(0) c: vec3<f32>) -> @location(0) vec4<f32> {
                 blend_constants: [0.0; 4],
                 instance_data: &[],
                 instance_stride: 0,
+                ..Default::default()
             }),
         };
         let (w, h) = (128u32, 128u32);
@@ -15046,6 +15393,7 @@ fn main(@location(0) c: vec3<f32>) -> @location(0) vec4<f32> {
                     blend_constants: [0.0; 4],
                     instance_data: &[],
                     instance_stride: 0,
+                    ..Default::default()
                 }),
             };
             let f = gpu.render_forwarded(64, 64, [0.0, 0.0, 0.0, 1.0], &draw).expect("swizzled render");
@@ -15162,6 +15510,7 @@ fn main(@location(0) c: vec3<f32>) -> @location(0) vec4<f32> {
                     blend_constants: [0.0; 4],
                     instance_data: &[],
                     instance_stride: 0,
+                    ..Default::default()
                 }),
             };
             let mut out = Vec::new();
@@ -15278,6 +15627,7 @@ fn main(@location(0) c: vec3<f32>) -> @location(0) vec4<f32> {
                     blend_constants: constants,
                     instance_data: &[],
                     instance_stride: 0,
+                    ..Default::default()
                 }),
             };
             gpu.render_forwarded(64, 64, [0.0, 0.0, 0.0, 1.0], &draw)
@@ -15391,6 +15741,7 @@ fn main(@location(0) c: vec3<f32>) -> @location(0) vec4<f32> {
                     border: 0,
                     repeat_v,
                     clamp_to_border_v: false,
+                    ..Default::default()
                 },
                 desc_id: None,
                 swizzle: vk::ComponentMapping::default(),
@@ -15426,6 +15777,7 @@ fn main(@location(0) c: vec3<f32>) -> @location(0) vec4<f32> {
                     blend_constants: [0.0; 4],
                     instance_data: &[],
                     instance_stride: 0,
+                    ..Default::default()
                 }),
             };
             gpu.render_forwarded(64, 64, [0.0, 0.0, 0.0, 1.0], &draw)
@@ -15551,6 +15903,7 @@ fn main(@location(0) c: vec3<f32>) -> @location(0) vec4<f32> {
                     blend_constants: [0.0; 4],
                     instance_data: &[],
                     instance_stride: 0,
+                    ..Default::default()
                 }),
             };
             gpu.render_forwarded(64, 64, [0.0, 0.0, 0.0, 1.0], &draw)
@@ -15667,6 +16020,7 @@ fn main(@location(0) c: vec3<f32>) -> @location(0) vec4<f32> {
                     blend_constants: [0.0; 4],
                     instance_data: &[],
                     instance_stride: 0,
+                    ..Default::default()
                 }),
             };
             let mut out = Vec::new();
@@ -15710,6 +16064,183 @@ fn main(@location(0) c: vec3<f32>) -> @location(0) vec4<f32> {
         eprintln!(
             "forwarded_depth_survives_a_pass_boundary_on_gpu: OK \
              (LOAD ⇒ red survives, CLEAR ⇒ green wins — the pre-0.21 depth-test failure)"
+        );
+    }
+
+    /// **ABI 0.33 — a STENCIL CLIP is written in one pass and honoured in the next.** This is the
+    /// mechanism behind every non-rectangular clip Cogl, Skia and Firefox draw, reduced to two
+    /// submits, and it is what the guest ICD's five empty `vkCmdSetStencil*` bodies used to throw
+    /// away.
+    ///
+    ///   * submit 1 — stencil `ALWAYS`/`REPLACE` with reference 1, drawing a RED triangle over the
+    ///     centre. It leaves stencil = 1 exactly where the triangle covered.
+    ///   * submit 2 — stencil `EQUAL` reference 1 with a zero write mask, drawing a FULL-SCREEN GREEN
+    ///     quad over submit 1's colour.
+    ///
+    /// With the clip honoured the quad survives ONLY inside the triangle: the centre turns green and
+    /// the corner keeps submit 1's background. The control re-runs submit 2 without stencil residency
+    /// — stencil is cleared to 0, nothing equals 1 — and the centre stays RED.
+    ///
+    /// Three things fail this test if any of them regresses, which is why it is one test and not
+    /// three: dropping the stencil STATE paints the quad everywhere (the corner goes green), dropping
+    /// the REFERENCE or the compare op makes the test uniformly pass or fail (the centre and the
+    /// corner agree), and dropping RESIDENCY collapses it onto the control (the centre stays red).
+    #[test]
+    #[ignore = "needs a Vulkan GPU"]
+    fn forwarded_stencil_clips_a_later_pass_on_gpu() {
+        use infinigpu_abi::wire::{depth_compare, stencil_flags, stencil_op, StencilFaceWire};
+        let gpu = match HostGpu::open() {
+            Ok(g) => g,
+            Err(e) => {
+                eprintln!("skipping: no GPU ({e})");
+                return;
+            }
+        };
+        let vs = compile_wgsl(
+            "struct VOut { @builtin(position) pos: vec4<f32>, @location(0) color: vec3<f32> };\n\
+             @vertex fn main(@location(0) p: vec3<f32>, @location(1) c: vec3<f32>) -> VOut {\n\
+               return VOut(vec4<f32>(p, 1.0), c);\n}",
+            naga::ShaderStage::Vertex,
+        );
+        let fs = compile_wgsl(MESH_FS, naga::ShaderStage::Fragment);
+        use infinigpu_abi::wire::vk_vformat as V;
+        let attrs = [
+            VertexAttr { location: 0, format: V::R32G32B32_SFLOAT, offset: 0, per_instance: false },
+            VertexAttr { location: 1, format: V::R32G32B32_SFLOAT, offset: 12, per_instance: false },
+        ];
+        let vtx = |v: &[[f32; 6]]| -> Vec<u8> {
+            v.iter().flat_map(|r| r.iter().flat_map(|f| f.to_le_bytes())).collect()
+        };
+        // A triangle around the centre — small enough that the corner probe is well outside it.
+        let clip_tri = vtx(&[
+            [-0.5, 0.5, 0.0, 1.0, 0.0, 0.0],
+            [0.5, 0.5, 0.0, 1.0, 0.0, 0.0],
+            [0.0, -0.5, 0.0, 1.0, 0.0, 0.0],
+        ]);
+        // A full-screen quad, so every probe is covered by GEOMETRY and only the stencil test can
+        // decide the difference between them.
+        let full_quad = vtx(&[
+            [-1.0, -1.0, 0.0, 0.0, 1.0, 0.0],
+            [1.0, -1.0, 0.0, 0.0, 1.0, 0.0],
+            [1.0, 1.0, 0.0, 0.0, 1.0, 0.0],
+            [-1.0, -1.0, 0.0, 0.0, 1.0, 0.0],
+            [1.0, 1.0, 0.0, 0.0, 1.0, 0.0],
+            [-1.0, 1.0, 0.0, 0.0, 1.0, 0.0],
+        ]);
+        let tri_draws =
+            [DrawCmd { count: 3, instance_count: 1, first: 0, vertex_offset: 0, viewport: [0.0; 4], scissor: [0; 4], depth_range: None, first_instance: 0 }];
+        let quad_draws =
+            [DrawCmd { count: 6, instance_count: 1, first: 0, vertex_offset: 0, viewport: [0.0; 4], scissor: [0; 4], depth_range: None, first_instance: 0 }];
+        let (w, h) = (64u32, 64u32);
+
+        // Both faces carry the same values: the geometry above is one winding, and Vulkan would apply
+        // the back face to nothing here — sending them apart would only make the test depend on which
+        // way the triangles happen to wind.
+        let face = |pass_op: u32, compare: u32, write_mask: u32| StencilFaceWire {
+            ops: stencil_flags::pack_ops(stencil_op::KEEP, pass_op, stencil_op::KEEP, compare),
+            compare_mask: 0xff,
+            write_mask,
+            reference: 1,
+        };
+
+        let pass = |verts: &[u8],
+                    draws: &[DrawCmd],
+                    face: StencilFaceWire,
+                    stencil_load: bool,
+                    load: PassLoad<'_>,
+                    target: u64|
+         -> Vec<u8> {
+            let draw = ForwardedDraw {
+                extra_targets: &[],
+                vertex_spirv: &vs,
+                vertex_entry: c"main",
+                fragment_spirv: &fs,
+                fragment_entry: c"main",
+                vertex_count: 0,
+                topology: 0,
+                geometry: Some(Geometry {
+                    vertex_data: verts,
+                    vertex_stride: 24,
+                    attrs: &attrs,
+                    draws,
+                    // No depth at all: the attachment exists here ONLY because stencil asked for it,
+                    // which is the case `depth_key_of` had to learn about — a stencil-only pass used
+                    // to get no attachment and the ops would have had nowhere to land.
+                    depth: None,
+                    stencil_flags: stencil_flags::TEST
+                        | if stencil_load { stencil_flags::LOAD } else { 0 },
+                    stencil_front: face,
+                    stencil_back: face,
+                    color_write_mask: 0xf,
+                    ..Default::default()
+                }),
+            };
+            let mut out = Vec::new();
+            gpu.render_forwarded_present(
+                w, h, [0.0, 0.0, 0.0, 1.0], load, /*color_tag*/ 0, /*samples*/ 1, target,
+                /*write_back*/ true, &draw,
+                |px| { out.extend_from_slice(px); true },
+            )
+            .expect("stencil-clip render");
+            out
+        };
+        let at = |f: &[u8], x: u32, y: u32| {
+            let o = ((y * w) + x) as usize * 4;
+            (f[o], f[o + 1], f[o + 2])
+        };
+
+        // Each scenario gets its OWN guest target so the two runs cannot share a stencil image — the
+        // resource whose persistence is half of what is under test.
+        for (stencil_load, target, want_centre, why) in [
+            (
+                true,
+                0x33_0000u64,
+                (0u8, 255u8, 0u8),
+                "stencil LOADed across the pass boundary ⇒ the quad survives inside the clip",
+            ),
+            (
+                false,
+                0x33_1000u64,
+                (255u8, 0u8, 0u8),
+                "stencil CLEARED at the second pass (the pre-0.33 behaviour) ⇒ nothing equals 1 and \
+                 the red triangle survives untouched",
+            ),
+        ] {
+            // Pass 1 always clears stencil and stamps 1 under the red triangle.
+            let first = pass(
+                &clip_tri,
+                &tri_draws,
+                face(stencil_op::REPLACE, depth_compare::ALWAYS, 0xff),
+                /*stencil_load*/ false,
+                PassLoad::Clear,
+                target,
+            );
+            assert_eq!(at(&first, w / 2, h / 2), (255, 0, 0), "pass 1 must render the red triangle");
+            // Pass 2 draws the green quad over pass 1's colour. Only the STENCIL treatment varies.
+            let second = pass(
+                &full_quad,
+                &quad_draws,
+                face(stencil_op::KEEP, depth_compare::EQUAL, 0),
+                stencil_load,
+                PassLoad::Preload(&first),
+                target,
+            );
+            let centre = at(&second, w / 2, h / 2);
+            assert_eq!(centre, want_centre, "{why} — got {centre:?}");
+            // The corner is outside the clip in BOTH scenarios, and the quad covers it geometrically
+            // in both — so a green corner means the stencil test was not applied at all, which is the
+            // failure the whole feature exists to prevent.
+            let corner = at(&second, 2, 2);
+            assert_ne!(
+                corner,
+                (0, 255, 0),
+                "the quad must NOT survive outside the clip — a green corner means the stencil test \
+                 was dropped and the draw painted the whole target"
+            );
+        }
+        eprintln!(
+            "forwarded_stencil_clips_a_later_pass_on_gpu: OK \
+             (LOAD ⇒ the clip survives the boundary, CLEAR ⇒ the pre-0.33 all-or-nothing)"
         );
     }
 
@@ -15809,6 +16340,7 @@ fn main(@location(0) c: vec3<f32>) -> @location(0) vec4<f32> {
                     blend_constants: [0.0; 4],
                     instance_data: &[],
                     instance_stride: 0,
+                    ..Default::default()
                 }),
             };
             gpu.render_forwarded(w, h, [0.0, 0.0, 0.0, 1.0], &draw)
@@ -15952,6 +16484,7 @@ fn main(@location(0) c: vec3<f32>) -> @location(0) vec4<f32> {
                     color_write_mask: 0xf,
                     clear_rect: None,
                     blend_constants: [0.0; 4],
+                    ..Default::default()
                 }),
             };
             gpu.render_forwarded(w, h, [0.0, 0.0, 0.0, 1.0], &draw).expect("instanced render")
@@ -16089,6 +16622,7 @@ fn main(@location(0) c: vec3<f32>) -> @location(0) vec4<f32> {
                     color_write_mask: 0xf,
                     clear_rect: None,
                     blend_constants: [0.0; 4],
+                    ..Default::default()
                 }),
             };
             gpu.render_forwarded(w, h, [0.0, 0.0, 0.0, 1.0], &draw).expect("flattened render")
@@ -16188,6 +16722,7 @@ fn main(@location(0) c: vec3<f32>) -> @location(0) vec4<f32> {
             blend_constants: [0.0; 4],
             instance_data: &[],
             instance_stride: 0,
+            ..Default::default()
         };
         let mut m3 = HashMemo::default();
         assert_eq!(
@@ -16290,6 +16825,7 @@ fn main(@location(0) c: vec3<f32>) -> @location(0) vec4<f32> {
                     blend_constants: [0.0; 4],
                     instance_data: &[],
                     instance_stride: 0,
+                    ..Default::default()
                 }),
             };
             gpu.render_forwarded(w, h, bg, &draw).expect("textured render")
@@ -16431,6 +16967,7 @@ fn main(@location(0) c: vec3<f32>) -> @location(0) vec4<f32> {
                     blend_constants: [0.0; 4],
                     instance_data: &[],
                     instance_stride: 0,
+                    ..Default::default()
                 }),
             };
             gpu.render_forwarded(w, h, [0.0, 0.0, 0.0, 1.0], &draw).expect("padded texture render")
@@ -16583,6 +17120,7 @@ fn main(@location(0) c: vec3<f32>) -> @location(0) vec4<f32> {
                     blend_constants: [0.0; 4],
                     instance_data: &[],
                     instance_stride: 0,
+                    ..Default::default()
                 }),
             };
             gpu.render_forwarded(w, h, [0.0, 0.0, 0.0, 1.0], &draw).expect("textured render")
@@ -16764,6 +17302,7 @@ fn main(@location(0) c: vec3<f32>) -> @location(0) vec4<f32> {
                     blend_constants: [0.0; 4],
                     instance_data: &[],
                     instance_stride: 0,
+                    ..Default::default()
                 }),
             };
             gpu.render_forwarded(w, h, bg, &draw).expect("textured render")
@@ -16879,6 +17418,7 @@ fn main(@location(0) c: vec3<f32>) -> @location(0) vec4<f32> {
                     blend_constants: [0.0; 4],
                     instance_data: &[],
                     instance_stride: 0,
+                    ..Default::default()
                 }),
             };
             let frame = gpu.render_forwarded(w, h, bg, &draw).expect("uniform render");
@@ -16973,6 +17513,7 @@ fn main(@location(0) c: vec3<f32>) -> @location(0) vec4<f32> {
                     blend_constants: [0.0; 4],
                     instance_data: &[],
                     instance_stride: 0,
+                    ..Default::default()
                 }),
             };
             let frame = gpu.render_forwarded(w, h, bg, &draw).expect("storage render");
@@ -17070,6 +17611,7 @@ fn main(@location(0) c: vec3<f32>) -> @location(0) vec4<f32> {
                     blend_constants: [0.0; 4],
                     instance_data: &[],
                     instance_stride: 0,
+                    ..Default::default()
                 }),
             };
             let frame = gpu.render_forwarded(w, h, bg, &draw).expect("compose render");
@@ -17190,6 +17732,7 @@ fn main(@location(0) c: vec3<f32>) -> @location(0) vec4<f32> {
                     blend_constants: [0.0; 4],
                     instance_data: &[],
                     instance_stride: 0,
+                    ..Default::default()
                 }),
             };
             gpu.render_forwarded(w, h, bg, &draw).expect("composed render")
@@ -17298,6 +17841,7 @@ fn main(@location(0) c: vec3<f32>) -> @location(0) vec4<f32> {
                     blend_constants: [0.0; 4],
                     instance_data: &[],
                     instance_stride: 0,
+                    ..Default::default()
                 }),
             };
             let frame = gpu.render_forwarded(w, h, bg, &draw).expect("cull render");
@@ -17380,6 +17924,7 @@ fn main(@location(0) c: vec3<f32>) -> @location(0) vec4<f32> {
                     blend_constants: [0.0; 4],
                     instance_data: &[],
                     instance_stride: 0,
+                    ..Default::default()
                 }),
             };
             let frame = gpu.render_forwarded(w, h, bg, &draw).expect("blend render");
@@ -17474,6 +18019,7 @@ fn main(@location(0) c: vec3<f32>) -> @location(0) vec4<f32> {
                 blend_constants: [0.0; 4],
                 instance_data: &[],
                 instance_stride: 0,
+                ..Default::default()
             }),
         };
         let frame = gpu.render_forwarded(w, h, bg, &draw).expect("additive blend render");
@@ -17551,6 +18097,7 @@ fn main(@location(0) c: vec3<f32>) -> @location(0) vec4<f32> {
                     blend_constants: [0.0; 4],
                     instance_data: &[],
                     instance_stride: 0,
+                    ..Default::default()
                 }),
             };
             let frame = gpu.render_forwarded(w, h, bg, &draw).expect("depth-clamp render");
@@ -17649,6 +18196,7 @@ fn main(@location(0) c: vec3<f32>) -> @location(0) vec4<f32> {
                     blend_constants: [0.0; 4],
                     instance_data: &[],
                     instance_stride: 0,
+                    ..Default::default()
                 }),
             };
             let frame = gpu.render_forwarded(w, h, bg, &draw).expect("border render");
@@ -17671,6 +18219,7 @@ fn main(@location(0) c: vec3<f32>) -> @location(0) vec4<f32> {
             border: sampler_flags::BORDER_OPAQUE_WHITE as u8,
             repeat_v: false,
             clamp_to_border_v: true,
+            ..Default::default()
         };
         let (edge_corner, _edge_centre) = sample(edge);
         let (border_corner, border_centre) = sample(border);
@@ -17773,6 +18322,7 @@ fn main(@location(0) c: vec3<f32>) -> @location(0) vec4<f32> {
                 blend_constants: [0.0; 4],
                 instance_data: &[],
                 instance_stride: 0,
+                ..Default::default()
             }),
         };
         let frame = gpu.render_forwarded(w, h, bg, &draw).expect("two-texture render");
@@ -17898,6 +18448,7 @@ fn main(@location(0) c: vec3<f32>) -> @location(0) vec4<f32> {
                     blend_constants: [0.0; 4],
                     instance_data: &[],
                     instance_stride: 0,
+                    ..Default::default()
                 }),
             };
             let mut att0 = Vec::new();
@@ -18028,6 +18579,7 @@ fn main(@location(0) c: vec3<f32>) -> @location(0) vec4<f32> {
                 blend_constants: [0.0; 4],
                 instance_data: &[],
                 instance_stride: 0,
+                ..Default::default()
             }),
         }
         }
@@ -18219,6 +18771,7 @@ fn main(@location(0) c: vec3<f32>) -> @location(0) vec4<f32> {
                     blend_constants: [0.0; 4],
                     instance_data: &[],
                     instance_stride: 0,
+                    ..Default::default()
                 }),
             }
         }
@@ -18390,6 +18943,7 @@ fn main(@location(0) c: vec3<f32>) -> @location(0) vec4<f32> {
                             blend_constants: [0.0; 4],
                             instance_data: &[],
                             instance_stride: 0,
+                            ..Default::default()
                         }),
                     },
                 })
@@ -18578,6 +19132,7 @@ fn main(@location(0) c: vec3<f32>) -> @location(0) vec4<f32> {
                             blend_constants: [0.0; 4],
                             instance_data: &[],
                             instance_stride: 0,
+                            ..Default::default()
                         }),
                     },
                 })
@@ -18722,6 +19277,7 @@ fn main(@location(0) c: vec3<f32>) -> @location(0) vec4<f32> {
                     blend_constants: [0.0; 4],
                     instance_data: &[],
                     instance_stride: 0,
+                    ..Default::default()
                 }),
             }
         }
@@ -18903,6 +19459,7 @@ fn main(@location(0) c: vec3<f32>) -> @location(0) vec4<f32> {
                     blend_constants: [0.0; 4],
                     instance_data: &[],
                     instance_stride: 0,
+                    ..Default::default()
                 }),
             };
             let mut out = Vec::new();

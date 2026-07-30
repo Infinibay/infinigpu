@@ -93,10 +93,11 @@ mod layout_asserts {
     // `ubo_count` self-describing [binding][len][bytes] records; 0.17 color_write_mask; 0.20 the
     // rect-clear clear_x/y/w/h; 0.21 blend_flags + the four blend_constants floats; 0.23
     // instance_stride + instance_data_len, the per-instance vertex stream; 0.25 raster_samples, the
-    // MSAA count behind desktop GL 3.1). Its trailing
+    // MSAA count behind desktop GL 3.1; 0.33 stencil_flags + the two 16-byte StencilFaceWire faces +
+    // raster_flags2, the overflow word for the states raster_flags had no bits left for). Its trailing
     // VertexAttrWire[]/DrawCmdWire[]/TextureDescWire[] arrays are 4-multiples so they stay 4-aligned,
     // and `[f32; 4]` is 4-aligned too, so appending it introduces no padding.
-    const _: () = assert!(size_of::<ForwardedCmdListTail>() == 144);
+    const _: () = assert!(size_of::<ForwardedCmdListTail>() == 184);
     const _: () = assert!(align_of::<ForwardedCmdListTail>() == 4);
     const _: () = assert!(offset_of!(ForwardedCmdListTail, push_const_len) == 48);
     const _: () = assert!(offset_of!(ForwardedCmdListTail, tex_count) == 52);
@@ -117,6 +118,17 @@ mod layout_asserts {
     const _: () = assert!(offset_of!(ForwardedCmdListTail, polygon_mode) == 132); // 0.28
     const _: () = assert!(offset_of!(ForwardedCmdListTail, input_flags) == 136); // 0.30
     const _: () = assert!(offset_of!(ForwardedCmdListTail, extra_color_count) == 140); // 0.32
+    const _: () = assert!(offset_of!(ForwardedCmdListTail, stencil_flags) == 144); // 0.33
+    const _: () = assert!(offset_of!(ForwardedCmdListTail, stencil_front) == 148); // 0.33
+    const _: () = assert!(offset_of!(ForwardedCmdListTail, stencil_back) == 164); // 0.33
+    const _: () = assert!(offset_of!(ForwardedCmdListTail, raster_flags2) == 180); // 0.33
+    // StencilFaceWire (ABI 0.33): four u32 — packed ops plus Vulkan's three full-width masks.
+    const _: () = assert!(size_of::<StencilFaceWire>() == 16);
+    const _: () = assert!(align_of::<StencilFaceWire>() == 4);
+    const _: () = assert!(offset_of!(StencilFaceWire, ops) == 0);
+    const _: () = assert!(offset_of!(StencilFaceWire, compare_mask) == 4);
+    const _: () = assert!(offset_of!(StencilFaceWire, write_mask) == 8);
+    const _: () = assert!(offset_of!(StencilFaceWire, reference) == 12);
     // ColorAttachmentWire (ABI 0.32): the per-attachment record for colour targets 1..N-1. All-u32
     // plus a 4-aligned `[f32; 4]`, so it is padding-free and keeps the fixed-array region 4-aligned.
     const _: () = assert!(size_of::<ColorAttachmentWire>() == 48);
@@ -131,13 +143,14 @@ mod layout_asserts {
     // TextureDescWire: 20 B through ABI 0.18, 28 B in 0.19 (the guest-side (set, binding) the host
     // routes the texture by), 32 B since 0.20 (the sampled-view component swizzle) — each appended
     // after the previous last field so the older prefix keeps every offset.
-    const _: () = assert!(size_of::<TextureDescWire>() == 36); // 0.16 format; 0.19 set/binding; 0.20 swizzle; 0.27 row_pitch
+    const _: () = assert!(size_of::<TextureDescWire>() == 52); // 0.16 format; 0.19 set/binding; 0.20 swizzle; 0.27 row_pitch; 0.33 border_color
     const _: () = assert!(align_of::<TextureDescWire>() == 4);
     const _: () = assert!(offset_of!(TextureDescWire, format) == 16);
     const _: () = assert!(offset_of!(TextureDescWire, set) == 20); // 0.19
     const _: () = assert!(offset_of!(TextureDescWire, binding) == 24); // 0.19
     const _: () = assert!(offset_of!(TextureDescWire, swizzle) == 28); // 0.20
     const _: () = assert!(offset_of!(TextureDescWire, row_pitch) == 32); // 0.27
+    const _: () = assert!(offset_of!(TextureDescWire, border_color) == 36); // 0.33
     // VertexAttrWire: 12 B through ABI 0.22, 16 B since 0.23 (the `flags` word that says which
     // vertex-input STREAM the attribute reads — per-vertex binding 0 or per-instance binding 1).
     const _: () = assert!(size_of::<VertexAttrWire>() == 16);
@@ -193,7 +206,7 @@ mod tests {
             abi_version(),
             (u32::from(ABI_MAJOR) << 16) | u32::from(ABI_MINOR)
         );
-        assert_eq!(abi_version(), 0x0000_0020); // 0.32
+        assert_eq!(abi_version(), 0x0000_0021); // 0.33
     }
 
     /// The compatibility window is exact in BOTH directions, and the reason it has to be is that
@@ -335,10 +348,11 @@ mod tests {
         // being misparsed as a 0.23 one (the arrays are carved by stride before every trailing blob).
         assert_eq!(size_of::<wire::VertexAttrWire>(), 16);
         assert_eq!(size_of::<wire::DrawCmdWire>(), 64);
-        // 144 since ABI 0.32 appended `extra_color_count` (140 in 0.30 `input_flags`, 136 in 0.28
-        // `polygon_mode`, 132 in 0.25 `raster_samples`); the 0.23 offsets above are unmoved, which is
-        // what keeps this test's instance-stream assertions meaningful across the growth.
-        assert_eq!(size_of::<wire::ForwardedCmdListTail>(), 144);
+        // 184 since ABI 0.33 appended the stencil block + `raster_flags2` (144 in 0.32
+        // `extra_color_count`, 140 in 0.30 `input_flags`, 136 in 0.28 `polygon_mode`, 132 in 0.25
+        // `raster_samples`); the 0.23 offsets above are unmoved, which is what keeps this test's
+        // instance-stream assertions meaningful across the growth.
+        assert_eq!(size_of::<wire::ForwardedCmdListTail>(), 184);
         assert_eq!(t.raster_samples, 0, "a zero-filled tail is single-sample, i.e. pre-0.25");
         assert_eq!(t.polygon_mode, 0, "a zero-filled tail is FILL, i.e. pre-0.28");
         assert_eq!(t.input_flags, 0, "a zero-filled tail restarts on nothing, i.e. pre-0.30");
@@ -498,6 +512,7 @@ mod tests {
             binding: 0,
             swizzle: wire::tex_swizzle::IDENTITY,
             row_pitch: 0,
+            border_color: [0.0; 4],
         };
         assert_eq!(zero.sampler_flags & SF::DESC_IDENTITY, 0, "absent field ⇒ positional routing");
         // ABI 0.27. Unlike the identity pair above, a zero pitch IS the historical meaning ("rows are
