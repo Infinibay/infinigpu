@@ -2102,11 +2102,28 @@ job). Removed again immediately: it is a diagnostic, and shipping it would be ex
 global workaround this audit exists to remove.
 
 So the defect is that **when the compositor repaints only PART of its buffer, the untouched part does
-not come back correctly**. That is the `PassLoad` decision: a partial repaint must resume from what
-THAT buffer previously held, and something is resuming from something else. Two candidates worth
-separating before touching code, because they demand different fixes — the host surface for that
-target no longer holds that buffer's prior frame (eviction, or a rotation wider than the cache), or
-the guest ICD asks for `Resident` where it should ask to be seeded from the buffer's guest pages.
+not come back correctly**.
+
+**NARROWED AGAIN, to BUFFER AGE.** `COGL_DEBUG=disable-buffer-age` — which leaves clipped redraws
+fully enabled and disables only the "how old is this buffer?" query mutter uses to decide how far
+back to repaint — makes the rows contiguous on its own (1312…1334, not one gap). So the clip is not
+the problem; what the compositor is told about a RECYCLED BUFFER is. Mutter renders into a buffer of
+age N and repaints only what changed in the last N frames, trusting that buffer still holds frame
+N−N. On this stack it does not.
+
+**The number that makes it concrete.** The device log's scanout addresses show mutter cycling through
+**five to six distinct scanout targets** in steady state (`0x102000000`, `0x105400000`, `0x103e00000`,
+`0x105200000`, `0x100d00000`, `0x105800000`, …), and **61 distinct targets** across the session.
+`MAX_RESIDENT_SCRATCH` is 16 — and that cache is shared with EVERY render target, not just scanouts,
+so a busy frame can evict a scanout surface that mutter still believes it can resume from. A target
+whose surface was evicted is re-seeded from its guest pages, which are only correct if every frame
+rendered into that buffer was also written back there.
+
+That is the pair to establish next, and they want separating because they demand different fixes:
+whether a scanout surface is being evicted mid-rotation, and whether a frame sourced from the
+resident image (`INFINIGPU_PRESENT_HINT=1`, live) still writes that frame back into the buffer's own
+guest pages — because if it does not, the re-seed after an eviction restores an older frame, which is
+exactly the picture above. Both are answerable by counting, not by reading.
 
 **Two things ruled out on the way, so nobody re-runs them.** The damage-area render-pass narrowing is
 NOT involved: `INFINIGPU_DAMAGE_AREA` defaults off and is unset in the running device, so the render
