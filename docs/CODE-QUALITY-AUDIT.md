@@ -1594,8 +1594,22 @@ vfio-user callback thread caused the multi-second cursor freezes fixed earlier.
 expression driven over its control pipe, or the encoder moved behind the trait boundary the vendor-
 neutrality rule already calls for, where a `request_keyframe()` is a method and not a process lifecycle
 event. Then `push` returning `true` means what its call site says, recovery is one frame instead of 1.7
-seconds, and the two comments agree. Until then the doc comment should be the only one, and the periodic
-IDR interval should be chosen as a recovery-latency budget rather than inherited.
+seconds, and the two comments agree.
+
+**The stated interim landed in full (2026-07-30); the finding stays OPEN for the real fix.** The GOP is
+no longer `fps * 2` inherited from an encoder default — `idr_interval_secs()` makes it a declared
+recovery-latency budget, 0.5 s by default and tunable with `INFINIPIXEL_IDR_SECS`, so the worst-case
+freeze after a shed drops from ~1.7 s to ~0.5 s. The trade is written down where the constant lives: an
+IDR is several times a P-frame, so a shorter interval spends bandwidth continuously to bound a latency
+paid only on overflow, and half a second is where a snap reads as a hitch rather than a hang. The
+contradictory `// ask the producer to emit a fresh IDR now` at the `return true` is gone, replaced by
+what actually happens and why nothing acts on it.
+
+What is NOT done is the part that removes the trade entirely: on-demand IDR. It is blocked on the same
+constraint the finding names — the only way to ask this encoder for one is to respawn ffmpeg, and
+respawning on the vfio-user callback thread is what caused the multi-second cursor freezes fixed
+earlier — so it properly belongs with moving the encoder behind the vendor-neutral trait, where
+`request_keyframe()` is a method rather than a process lifecycle event.
 
 ### [ ] A112 — `guest/linux/infinigpu.c:1709` (render node + PRIME) — 🔴 risk · effort large
 

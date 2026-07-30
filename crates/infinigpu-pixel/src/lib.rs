@@ -564,7 +564,9 @@ impl Encoder {
     }
 
     fn ffmpeg_args(cfg: &EncoderConfig, hardware: bool) -> Vec<String> {
-        let gop = (cfg.fps * 2).max(2); // periodic IDR every ~2s (unless intra-refresh)
+        // GOP length in FRAMES, derived from the recovery-latency budget — see `idr_interval_secs`.
+        // At least 2 so the encoder always has a P-frame between IDRs.
+        let gop = ((cfg.fps as f32 * idr_interval_secs()).round() as u32).max(2);
         // Per-codec: NVENC encoder, software fallback, the AUD-insert metadata bsf, the
         // software params key, and the raw-bitstream muxer.
         let (nvenc, sw_enc, meta_bsf, sw_params_key, muxer) = match cfg.codec {
@@ -774,6 +776,32 @@ fn max_client_queue() -> usize {
         .unwrap_or(8)
 }
 
+/// Seconds between periodic IDRs — and therefore the WORST-CASE freeze a viewer sees after
+/// [`ClientQueue::push`] sheds its backlog.
+///
+/// This is a RECOVERY-LATENCY BUDGET, not an encoder default. It used to be `fps * 2` with the comment
+/// "periodic IDR every ~2s", inherited rather than chosen, and the consequence was measured on a live
+/// desktop: a shed discards every frame until the next periodic IDR, so each overflow froze the picture
+/// for up to ~1.7 s and then snapped. That rhythm is what the owner reported as "parpadea mucho".
+///
+/// It cannot be fixed by shedding differently — delivering part of a backlog desyncs openh264 until the
+/// next IDR regardless. The real fix is an IDR requestable on demand, which this encoder cannot do:
+/// asking ffmpeg for one means respawning it, and respawning on the vfio-user callback thread is what
+/// caused the multi-second cursor freezes fixed earlier. So the interval IS the recovery latency, and
+/// half a second is the budget: four times faster to recover, at the cost of more IDRs in the stream.
+///
+/// The trade is real and worth stating. An IDR is several times the size of a P-frame, so a shorter
+/// interval spends bandwidth continuously to bound a latency that is only paid on overflow. Half a
+/// second sits where a snap reads as a hitch rather than as a hang; tune it with the env var if a
+/// deployment values steady bitrate over recovery speed.
+fn idr_interval_secs() -> f32 {
+    std::env::var("INFINIPIXEL_IDR_SECS")
+        .ok()
+        .and_then(|v| v.parse::<f32>().ok())
+        .filter(|&s| s.is_finite() && s > 0.0 && s <= 10.0)
+        .unwrap_or(0.5)
+}
+
 /// A **bounded, drop-to-keyframe** per-client send queue. Unlike a plain unbounded mpsc
 /// (the previous design), a slow viewer cannot accumulate unbounded standing latency: when
 /// the backlog exceeds `max_client_queue()` the whole queue is dropped and the client is
@@ -836,7 +864,13 @@ impl ClientQueue {
             // keyframe. Bounds standing latency at `cap` frames.
             q.items.clear();
             q.dropping = true;
-            return true; // ask the producer to emit a fresh IDR now
+            // Reports the shed; does NOT request an IDR. This used to say "ask the producer to emit a
+            // fresh IDR now", which the doc comment above already contradicted — and the doc was the
+            // accurate one. Nothing acts on it beyond counting, because the only way to force an IDR
+            // here is respawning ffmpeg on the vfio-user callback thread, which is what caused the
+            // multi-second cursor freezes fixed earlier. Recovery is bounded by the periodic IDR
+            // interval instead, which is now a stated budget rather than an inherited default.
+            return true;
         }
         self.cv.notify_one();
         false
