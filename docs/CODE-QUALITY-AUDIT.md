@@ -1577,13 +1577,45 @@ allocation on it fails. Those are two different paths and only one of them works
 is the next step**, and it has to come before this line is touched again. (Validated by reverting:
 the desktop returned immediately, 192 frames in 4 s under an animating client.)
 
-**Final code would be.** The render node able to serve an allocation — an allocation ioctl in the KMD
-(`drm_gem_dma_create` behind a `DRM_INFINIGPU_CREATE_BO`) AND the userspace that calls it, a Mesa
-driver registered for `1b36:0110`, which is also what makes `driver (null)` go away. Both halves or
-neither: adding only the ioctl changes nothing, because GBM would still not know to call it. What is
-NOT acceptable is shipping `MOZ_DISABLE_DMABUF=1` in `guest/linux/install.sh` — a per-application
-workaround for a driver defect, which silently degrades every other client the same way without
-saying so, and the next application to hit this has no such knob.
+**NO MESA DRIVER IS NEEDED — the first measurement was taken in the wrong environment.** The GBM probe
+above ran in a root shell, which does not get `/etc/environment.d`, so it ran WITHOUT
+`MESA_LOADER_DRIVER_OVERRIDE=zink`. Re-run with the override the desktop session actually uses:
+
+```
+                          without override        with MESA_LOADER_DRIVER_OVERRIDE=zink
+/dev/dri/renderD128       bo NULL                 bo OK | dma-buf fd 8
+/dev/dri/card0            bo OK                   bo OK | dma-buf fd 11
+```
+
+So GBM allocation AND dma-buf export already work on our render node, served by zink over the Vulkan
+ICD we ship. `driver (null)` is Mesa's *loader* line, not a verdict: pointed at zink it resolves. The
+weeks-long project this finding seemed to imply — a gallium/DRI driver registered for `1b36:0110` —
+is not the work. That also retroactively explains why removing `DRIVER_RENDER` broke mutter: the node
+is not dead weight, it is a working allocation path for anything whose loader is configured.
+
+**WHAT ACTUALLY BLOCKS FIREFOX, measured with the session's real environment.** Launched with
+gnome-shell's own environ (so the zink override reaches the snap — verified inside `/proc/PID/environ`:
+`MESA_LOADER_DRIVER_OVERRIDE=zink`, `VK_DRIVER_FILES=…`), Firefox holds 6 fds on `/dev/dri/render*`,
+gnome-shell survives, and Firefox logs exactly one graphics error:
+
+```
+[GFX1-]: Failed to create EGLContext!: 0x3009
+```
+
+`0x3009` is `EGL_BAD_MATCH`. WebRender never initialises after it — the log has no `Renderer:` line at
+all — so the window has no content and never appears. Every earlier run in this investigation used a
+minimal root environment and therefore fell back to Software WebRender, which is why they showed a
+*painted-but-empty* window instead: two different failure modes that look alike from outside.
+
+**Final code would be.** The EGLConfig/context attributes Firefox asks for, honoured. `EGL_BAD_MATCH`
+on `eglCreateContext` means the requested client API and version are not available for the chosen
+config — and we advertise GL 3.1 core / GLES 3.0 (measured), which is the floor, not the ceiling a
+2026 browser asks for. This lands squarely on the owner's standing ruling: close the gap by RAISING
+what the ICD implements, never by lowering what it advertises. The first step is capturing which
+attribute list is being rejected (an `EGL_LOG_LEVEL=debug` run, or a minimal eglCreateContext probe
+walking versions), because that names the exact capability to build. What is NOT acceptable is
+shipping `MOZ_DISABLE_DMABUF=1` in `guest/linux/install.sh` — a per-application workaround that
+silently degrades every other client, and the next application to hit this has no such knob.
 
 
 ### [ ] A113 — render path (glyph/damage blending) — 🟡 provisional · effort medium
