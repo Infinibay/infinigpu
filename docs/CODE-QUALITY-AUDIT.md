@@ -1991,14 +1991,22 @@ samples it; the sample is cropped; the two live in different processes and diffe
 **So the next step is instrumentation, not another probe.** What is left is specific to the LIVE
 compositor — the state mutter is in when it composites this particular window, which no standalone
 program reproduces. Concretely: dump, from the host, the image mutter binds for the Firefox surface
-at composite time and compare it against the guest pages Firefox committed. Two things make that the
-right cut. Firefox re-attaches the SAME `wl_buffer` for the lifetime of the window (visible in the
-trace: `attach(wl_buffer@85)` over and over for minutes), which no passing control does — every other
-client hands over a fresh buffer per frame — so it is the one client whose content changes UNDER a
-stable identity, and identity is exactly what the resident-texture cache keys on. And the host
-already carries the machinery to answer it: `ResidentTexture::content` is the stamp that decides
-whether a same-identity lookup re-uploads, so the question "did mutter's texture for this window ever
-refresh after the first, empty, upload?" is one instrumented counter away.
+at composite time and compare it against the guest pages Firefox committed.
+
+One thing that stands out and should be checked FIRST because it is nearly free: Firefox re-attaches
+the SAME `wl_buffer` for the lifetime of the window (`attach(wl_buffer@85)` over and over for
+minutes), which no passing control does — every other client hands over a fresh buffer per frame — so
+it is the one client whose content changes under a STABLE IDENTITY, and identity is what the
+resident-texture cache keys on. `ResidentTexture::content` is the stamp that decides whether a
+same-identity lookup re-uploads, so "did mutter's texture for this window ever refresh after the
+first, empty, upload?" is one counter away.
+
+**That said, the obvious form of that theory is already disproved, so do not stop at it.** Forcing
+every client to reallocate — `gsettings set org.gnome.desktop.interface text-scaling-factor 1.25`,
+which reconfigures and resizes every window — did NOT make the Firefox window appear. A cache frozen
+on a stale identity would have been broken by exactly that. (The same run did clear A113's ghosting
+in the Nautilus sidebar, which is a datum for that entry: the ghosting survives ordinary damage and
+dies on a full reallocation.)
 
 **Do not re-test what is listed in the table.** Each row cost a live run, and re-deriving them is how
 this entry accumulated three withdrawn theories already.
