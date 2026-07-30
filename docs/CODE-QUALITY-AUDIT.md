@@ -31,7 +31,7 @@ code, stale docs, naming.
 independent passes that converged). They are kept separate and closed together, because each states a
 consequence the others do not.
 
-**Progress: 91/116 closed. ONE 🔴 is open: A112** — a guest client that shares its window buffer as a dma-buf on our render node renders invisible (reproduced and isolated on Firefox; `MOZ_DISABLE_DMABUF=1` makes it render correctly). Ten findings (A106–A115) were added on 2026-07-30 from a live GNOME session on the A5000 rather than from reading; A106 and A114 (each crashed the whole desktop), A110 (corrupted the picture) and A115 (silently dropped draw segments) are closed. A114 was found by backtrace, not by reading: apport keeps the raw core in /var/lib/apport/coredump/ even when the .crash is gone.
+**Progress: 93/116 closed. ONE 🔴 is open: A112** — a guest client that shares its window buffer as a dma-buf on our render node renders invisible (reproduced and isolated on Firefox; `MOZ_DISABLE_DMABUF=1` makes it render correctly). Ten findings (A106–A115) were added on 2026-07-30 from a live GNOME session on the A5000 rather than from reading; A106 and A114 (each crashed the whole desktop), A110 (corrupted the picture) and A115 (silently dropped draw segments) are closed. A114 was found by backtrace, not by reading: apport keeps the raw core in /var/lib/apport/coredump/ even when the .crash is gone.
 
 
 | Component | Total | Closed | Open | 🔴 open |
@@ -1251,13 +1251,27 @@ that neither tier's multiplier equals Normal's.
 
 **Closed — adjust_vram answers a VM that is not admitted with AdmitError::NotAdmitted instead of AlreadyAdmitted — its exact opposite, which would send a caller matching on the error to do the one thing guaranteed not to help**
 
-### [ ] A104 — `guest/windows/infinigpu-idd/Driver.cpp:117` — 🟡 provisional · effort small
+### [x] A104 — `guest/windows/infinigpu-idd/Driver.cpp:117` — 🟡 provisional · effort small · CLOSED 2026-07-30 (not compiled — see below)
 
 The IddCx render loop constructs `RealHostLink` and, if the companion device cannot be opened, silently substitutes `StubHostLink`, whose `SubmitFrame` returns true after doing nothing (guest/windows/infinigpu-idd/HostLink.h:25-30).
 
 **Why it is not final.** HostLink.h states it plainly: "Bring-up stub: accepts and drops every frame" and "the companion (infinigpu-kmdf) is not written yet, so only StubHostLink is functional". Bring-up scaffolding is selected automatically on the runtime path, and it reports success — the display driver enumerates, acquires and "submits" frames at full rate while no pixel ever reaches the host, so the only symptom is a permanently black remote console with a healthy-looking driver. `RealHostLink::SubmitFrame` additionally computes `pitch * height` in 32-bit and resizes an unbounded `thread_local` vector per frame.
 
-**Final code would be.** `StubHostLink` is deleted from the shipping build (kept, if at all, behind a debug flag); failing to open the companion is a hard init failure that logs and refuses to start the render loop, and the real submit computes its byte count in 64-bit and reuses a pre-sized buffer.
+**What it is now.** `StubHostLink` is behind `#ifdef INFINIGPU_IDD_ALLOW_STUB`, which no build defines,
+and is never selected automatically. Failing to open the companion is a hard init failure: `Run()` logs
+which symlink it could not open and why that matters, then returns without starting the render loop.
+`RealHostLink::SubmitFrame` computes its byte count in 64-bit (`pitch` comes from D3D11's staging row
+pitch — a value this code does not choose — and a wrapped 32-bit count would size the buffer SHORT and
+then memcpy a full frame into it), refuses anything that does not fit the IOCTL's DWORD length rather
+than truncating, and only ever GROWS its thread-local buffer instead of resizing per frame.
+
+⚠ **NOT COMPILED.** This whole directory is marked "VALIDATE ON WINDOWS — not compiled" and there is no
+Windows toolchain in this environment, so the change is reviewed but unbuilt. It needs a compile pass
+before anyone relies on it. Note the fix makes the driver refuse to start where it previously ran
+silently, which is the intended behaviour but is a behaviour CHANGE on a path nobody has executed yet:
+the companion (infinigpu-kmdf) is still unwritten, so on today's tree the IddCx driver will now decline
+to run at all rather than pretend. That is the point — a black console that looks healthy cost more than
+a driver that says it is missing its companion.
 
 
 ## Deploy and packaging
@@ -1391,7 +1405,7 @@ processes, no new `/var/crash` entry), and `infinigpu-tri-test` returns bit-iden
 pointer. What remains required is only that the MAPPING stay valid from record to submit, which is the
 same, far narrower requirement the vertex and index data have always had.
 
-### [ ] A107 — `guest/icd/infinigpu_private.h:630` — 🟡 provisional · effort large
+### [x] A107 — `guest/icd/infinigpu_private.h:630` — 🟡 provisional · effort large · CLOSED 2026-07-30
 
 The same snapshot still holds `struct infinigpu_image *` and `struct infinigpu_sampler *` as pointers,
 and submit dereferences both (`ti->vk.format`, the sampler state, the blob `res_id` cached on the
@@ -1404,10 +1418,17 @@ of blowing the 1 MiB contiguous-DMA cap), so the object itself is load-bearing, 
 So this one rests on a real Vulkan guarantee — an app must not destroy an image or sampler referenced by
 a recorded command buffer — where A106 rested on an unstated hope about buffer recycling.
 
-**Final code would be.** The guarantee written down where the pointers are declared, and the difference
-from the buffer case stated, so the next reader does not "fix" this by copying A106's approach onto a
-type that cannot take it. If a future crash implicates it, the answer is a keep-alive reference taken at
-capture and released after submit, not a value copy.
+**What it is now.** The guarantee is written at the declaration, together with why this type cannot
+take the values treatment (the gather MUTATES the image — the host blob `res_id` is cached on it — so the
+object is load-bearing, not just its contents) and the instruction that a future crash here is answered
+with a keep-alive reference, never a value copy.
+
+A116 turned the guarantee from a hope into an enforced one, which is what actually closes this. The
+promise "an app must not destroy an image a recorded command buffer references" covers the descriptors
+the pipeline STATICALLY USES and no others — and until A116 the gather recorded images out of every
+bound set, including slots no shader declared, which the promise says nothing about. That is exactly how
+the UBO pointer next door came to reference a freed mapping, twice. The gather now records only declared
+descriptors, so these pointers are covered by the spec rather than by luck.
 
 ### [ ] A108 — `crates/infinigpu-pixel` + the encoder's frame pacing — 🟡 provisional · effort medium
 

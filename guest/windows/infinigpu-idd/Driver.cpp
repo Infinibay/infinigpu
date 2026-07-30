@@ -110,12 +110,19 @@ private:
     void Run() {
         if (!InitDevice()) return;
 
-        // A real link once the companion exists; the stub keeps the loop observable now.
-        std::unique_ptr<HostLink> link;
-        {
-            auto real = std::make_unique<RealHostLink>();
-            link = real->ok() ? std::unique_ptr<HostLink>(std::move(real))
-                              : std::unique_ptr<HostLink>(std::make_unique<StubHostLink>());
+        // The companion is a HARD precondition, not something to degrade around. This used to fall
+        // back to StubHostLink, which accepts every frame and drops it: the driver enumerated, the
+        // desktop composited, the loop ran at full rate, every call returned success — and the remote
+        // console stayed black with no error anywhere. Refusing to start says the one true thing
+        // ("no companion") in a place someone will find it, instead of hiding it behind a healthy
+        // frame counter.
+        auto link = std::make_unique<RealHostLink>();
+        if (!link->ok()) {
+            OutputDebugStringW(L"[infinigpu-idd] the KMDF companion (" INFINIGPU_COMPANION_SYMLINK
+                               L") could not be opened — refusing to start the render loop, because "
+                               L"capturing frames with nowhere to send them renders a black console "
+                               L"that looks like a working driver.\n");
+            return;
         }
 
         std::vector<uint8_t> frame;

@@ -673,6 +673,23 @@ struct infinigpu_descriptor_set {
  * wallpaper's full-screen quad came to sample the 512x512 icon atlas (a magnified Firefox icon over the
  * whole screen). A segment therefore snapshots VALUES here: the images/buffers the sets pointed at when
  * the segment opened, in the exact order submit forwards them. */
+/* WHY THESE TWO ARE POINTERS WHEN `struct infinigpu_snap_ubo` IS VALUES. Do not "fix" this by copying
+ * that type's approach onto it — the two rest on different things and only one of them can hold values.
+ *
+ * An image CANNOT be resolved to bytes, because the gather deliberately MUTATES it at submit: the host
+ * blob `res_id` is cached on the image, and that cache is what lets an 8 MiB window texture ride by
+ * reference instead of blowing the 1 MiB contiguous-DMA cap. The object itself is load-bearing, not
+ * just its contents.
+ *
+ * What makes holding it safe is a real Vulkan guarantee rather than a hope about allocator behaviour:
+ * an app must not destroy an image or sampler a recorded command buffer references, and since A116 the
+ * gather only ever records descriptors the bound pipeline's SPIR-V DECLARES — which is exactly the set
+ * the spec makes that promise about. Before A116 this rested on the promise applying to descriptors
+ * nothing declared, which it does not, and that is precisely how the UBO pointer next door came to
+ * reference a freed mapping twice.
+ *
+ * If a crash ever does implicate these, the answer is a keep-alive reference taken at capture and
+ * released after submit — NOT a value copy. */
 struct infinigpu_bound_texture {
    struct infinigpu_image *image;      /* the view's image, resolved at capture; NULL ⇒ image-less slot */
    struct infinigpu_sampler *sampler;  /* NULL ⇒ the host's default sampler state */
