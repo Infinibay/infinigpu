@@ -2127,13 +2127,37 @@ where it could measure at all, the resident image and guest memory were byte-ide
 scanout surface re-seeds from pages that hold that buffer's own last frame, which is exactly what the
 compositor expects, and eviction alone therefore does not explain the picture.
 
-What is left is the age ITSELF. Mesa derives it from its own `color_buffers` bookkeeping, which is
-only right if buffers are released back to the GBM surface at the moment the flip that used them
-actually retires. That is our KMS driver's job, and it is the same bookkeeping A109 found reporting a
-constant vblank sequence — worth re-measuring now that the sequence is real. The measurement to take
-is the age Mesa hands the compositor versus how many frames ago that buffer was genuinely last
-presented; if they disagree, the compositor is repainting a window of the wrong width and everything
-above follows.
+**THE AGE IS NOT LYING, AND PARTIAL REPAINT ITSELF IS SOUND.** Two probes were written to test the
+contract directly on this stack rather than reason about it, and both pass:
+
+- *Is a buffer of age N the frame drawn N swaps ago?* Stamp every frame with its own index, and
+  before drawing frame `i` read back what the buffer about to be drawn into already holds; it must
+  equal `i - age`. Driven with a real rotation (swap → lock front → release after two more frames).
+  **37 of 37 agreed**, with two frames correctly reported age 0.
+- *Does the untouched part of a RECYCLED buffer survive a partial repaint?* The surface is eight
+  stripes, frame `i` damages stripe `i mod 8`, a buffer reported age 0 is repainted in full and a
+  buffer of age N gets exactly the last N stripes — the compositor's own rule. Then every stripe is
+  read back and none may carry a stamp older than one cycle. **44 frames checked, zero stale
+  stripes**, and identically so with `GBM_BO_USE_SCANOUT` and on `card0` rather than the render node.
+
+So EGL_BUFFER_AGE_EXT, the age bookkeeping, and preservation across recycling are all correct in
+isolation. Whatever breaks needs the real KMS present, which those probes cannot drive (the session
+holds DRM master).
+
+**And the 2D damage path already guards the obvious version of this.** `present_scanout_damaged`
+forces a full rebuild whenever the scanout address differs from the last present's
+(`let need_full = full_damage || !same_buffer || …`), and its comment names this very failure —
+"patching B's damage over A's content is the buffer-age bug". Since mutter rotates a different buffer
+almost every frame, that guard fires constantly and the merged surface is rebuilt in full. It is not
+the leak.
+
+**What that leaves** is the forwarded/3D half: the resident host surface a present is captured from.
+It is keyed per scanout address, so buffers cannot mix — but `MAX_RESIDENT_SCRATCH` is 16 and shared
+with EVERY render target, while the desktop alone cycles 5–6 scanouts, so a scanout scratch can be
+evicted mid-rotation. The two things to count next, in the device rather than in a probe: how often a
+scanout key is evicted while still in the rotation, and whether the present closure
+(`dma.write(scanout_addr, px)`) really runs on every frame that renders into that buffer — because
+an eviction is only harmless if the buffer's guest pages hold its own last frame.
 
 **Two things ruled out on the way, so nobody re-runs them.** The damage-area render-pass narrowing is
 NOT involved: `INFINIGPU_DAMAGE_AREA` defaults off and is unset in the running device, so the render
