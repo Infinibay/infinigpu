@@ -1515,9 +1515,35 @@ the exact failure shape this audit was written to remove. It is also cheap to be
 message is a mutter-side complaint, so the first step is establishing which of our vblank fields it
 objects to, not changing them.
 
-**Final code would be.** The KMS vblank path reports a monotonically increasing sequence with a
-timestamp on the same clock mutter reads (`CLOCK_MONOTONIC`), and the message is gone — verified by
-running a session and grepping the journal, since there is no unit test for a compositor's opinion.
+**The field is identified (2026-07-30). The finding stays OPEN because the change is not safe to make
+blind.**
+
+The driver never calls `drm_vblank_init()`. `infinigpu.c:1448` and `:1597` hand flips straight to
+`drm_crtc_send_vblank_event()`, whose kernel implementation is:
+
+```c
+if (drm_dev_has_vblank(dev)) seq = drm_vblank_count_and_time(dev, pipe, &now);
+else                       { seq = 0; now = ktime_get(); }
+```
+
+`drm_dev_has_vblank()` is false without `drm_vblank_init()`, so **every flip reports sequence 0**. A
+sequence that never increases is precisely what mutter's frame clock rejects — this is the field, and it
+is established from the kernel's own code plus ours rather than from a log line, which is stronger than
+the finding asked for. The timestamp is `ktime_get()`, i.e. already `CLOCK_MONOTONIC`, so the timestamp
+half is fine.
+
+**Why it is not being changed yet.** The fix is not a one-liner: `drm_vblank_init(dev, 1)`, then
+`drm_crtc_vblank_on`/`off` around CRTC enable/disable, `drm_crtc_arm_vblank_event()` in place of
+`send_vblank_event`, and a `drm_crtc_handle_vblank()` driven from the point the flip actually completes
+(the doorbell round-trip, which IS the flip sync here). Get any of that wrong and flip events stop being
+delivered, which hangs the compositor — in the one VM that is also the owner's test bed. And the symptom
+could not be reproduced on the current session to verify against: the message is absent from this boot's
+journal, and a full-journal search across boots does not complete inside the agent's command channel.
+
+So the remaining work is: reproduce the message on a live session, then make the change and confirm it
+is gone — not make the change and hope. Note the count that looks like a reproduction is a trap this
+session fell into twice: `infiniservice` echoes every agent command into the journal, so grepping for a
+string makes the grep itself match. Filter out `infiniservice` lines before believing any count.
 
 ### [x] A110 — `client/infinipixel.html` (the TEST page, not the shipped viewer) — 🔴 risk · effort small
 
