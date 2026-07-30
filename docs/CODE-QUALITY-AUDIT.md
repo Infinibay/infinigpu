@@ -31,7 +31,7 @@ code, stale docs, naming.
 independent passes that converged). They are kept separate and closed together, because each states a
 consequence the others do not.
 
-**Progress: 88/113 closed. ONE 🔴 is open: A112** — a guest client that shares its window buffer as a dma-buf on our render node renders invisible (reproduced and isolated on Firefox; `MOZ_DISABLE_DMABUF=1` makes it render correctly). Eight findings (A106–A113) were added on 2026-07-30 from a live GNOME session on the A5000 rather than from reading; A106 (crashed the whole desktop) and A110 (corrupted the picture) are closed.
+**Progress: 90/115 closed. ONE 🔴 is open: A112** — a guest client that shares its window buffer as a dma-buf on our render node renders invisible (reproduced and isolated on Firefox; `MOZ_DISABLE_DMABUF=1` makes it render correctly). Ten findings (A106–A115) were added on 2026-07-30 from a live GNOME session on the A5000 rather than from reading; A106 and A114 (each crashed the whole desktop), A110 (corrupted the picture) and A115 (silently dropped draw segments) are closed. A114 was found by backtrace, not by reading: apport keeps the raw core in /var/lib/apport/coredump/ even when the .crash is gone.
 
 
 | Component | Total | Closed | Open | 🔴 open |
@@ -1638,3 +1638,50 @@ known-good reference rather than by eye: render the same two-pass overlap (opaqu
 partial repaint of the same rect) on the A5000 through our path and through a control, and compare
 pixels. The audit's existing MSAA/blend GPU tests are the place it belongs, so a regression shows up
 as a failing assert instead of as a screenshot someone happens to look at.
+
+### [x] A114 — `guest/icd/infinigpu_cmd_buffer.c:522` (descriptor capture) — 🔴 crash · effort medium · CLOSED 2026-07-30
+
+The record-time capture dereferenced `struct infinigpu_buffer *` out of a bound descriptor set. It
+crashed a live GNOME session: `memcpy(dst, src=0x3e800000933, 16)` at `infinigpu_forwarded.c:311`,
+inside the encoder's UBO block. This is A106's sibling one level up — A106 moved that dereference off
+the SUBMIT path and this one stayed on the CAPTURE path.
+
+**Why it was not final.** The comment stated the premise out loud: *"the buffer object is alive at
+this point by construction (we are reading the set it is bound in)"*. A descriptor set does not OWN
+what it names. `vkDestroyBuffer` is legal while a set still holds a descriptor pointing at that
+buffer, provided no submitted command uses that binding — and zink relies on it, leaving stale
+descriptors in bindings the bound pipeline never reads. The capture walks EVERY ubo of EVERY bound
+set, so it dereferenced exactly those. The core is unambiguous about which object died: `set`,
+`binding` and `len` all came out clean (`hdr = {0, 4, 16}`), so the set was intact and only the buffer
+under it was gone — freed, its heap chunk reused, `map` reading back as two unrelated u32s. Every
+validity check passed on that garbage, for the reason A106 already records: a check can only test the
+CONTENTS of a struct it was handed, never whether it is still a buffer.
+
+**What it is now.** The resolve happens at `vkUpdateDescriptorSets`, the one moment Vulkan REQUIRES
+the buffer to exist and be bound to memory (VUID-VkDescriptorBufferInfo-buffer-02998). What it yields
+stays valid too: `map` is a persistent mapping of the VkDeviceMemory taken at BindBufferMemory, not a
+transient `vkMapMemory`, so the pointer lives exactly as long as the descriptor may legally be used.
+`struct infinigpu_desc_ubo` holds `base`/`avail`/`range` — values — and the set holds
+`ssbo_base`/`ssbo_avail`/`ssbo_range` in place of the buffer pointer. Capture became
+`infinigpu_slice_resolved`: pure arithmetic that applies the dynamic bind offset and clamps, touching
+no foreign object. No path in the ICD dereferences a descriptor's buffer after the write that made
+it. The dead `infinigpu_desc_ubo::set` field (never written, never read) went with it.
+
+### [x] A115 — `guest/icd/infinigpu_sync.c:2164` (payload reservation) — 🟠 silent-drop · effort small · CLOSED 2026-07-30
+
+Found while reading the A114 crash frame. The segment's `cap` — the worst-case payload size the batch
+is reserved against — under-counted the wire in two places, and the encoder refuses outright
+(`total > cap` ⇒ return 0) rather than overrunning. A refused segment is a draw that never reaches
+the GPU: for a compositor, a window that stops repainting, with no error anywhere.
+
+**Why it was not final.** The UBO term counted `8u + len` per record with the comment *"wire record =
+[binding u32][len u32] + bytes"* — but the header grew to three words in ABI 0.31 (`hdr[3] = {set,
+binding, len}`), so `cap` came out 4 bytes short PER UBO. Separately the ABI 0.32 extra colour
+attachments were on the wire but absent from `cap` entirely. Both were masked by a 256-byte slack
+constant, which is exactly what makes this class of bug surface late and at random: 32 UBOs plus a
+few MRT targets is where the slack runs out.
+
+**What it is now.** `12u + len` per UBO record, matching `infinigpu_encode_forwarded_cmdlist`'s own
+`ubo_bytes`, and `cmd->extra_color_count * sizeof(struct ColorAttachmentWire)` added to `cap` — the
+pass's attachment count is an upper bound on the encoded `extra_count`, which is not built until
+further down, and `cap` is a worst case by contract.

@@ -371,8 +371,8 @@ infinigpu_AllocateDescriptorSets(VkDevice _device,
       set->pool = pool;
       set->texture_count = 0;
       set->ubo_count = 0;
-      set->ssbo_buffer = NULL;
-      set->ssbo_offset = 0;
+      set->ssbo_base = NULL;
+      set->ssbo_avail = 0;
       set->ssbo_range = 0;
       set->ssbo_binding = 0;
       set->ssbo_dynamic = false;
@@ -433,12 +433,41 @@ infinigpu_ubo_slot(struct infinigpu_descriptor_set *set, uint32_t binding)
    if (set->ubo_count >= INFINIGPU_MAX_SET_UBOS)
       return NULL;
    struct infinigpu_desc_ubo *u = &set->ubos[set->ubo_count++];
-   u->buffer = NULL;
-   u->offset = 0;
+   u->base = NULL;
+   u->avail = 0;
    u->range = 0;
    u->binding = binding;
    u->dynamic = false;
    return u;
+}
+
+/* Resolve a buffer descriptor to the guest bytes it names, HERE — the one moment the spec guarantees
+ * the buffer both exists and has memory bound (VUID-VkDescriptorBufferInfo-buffer-02998). No later
+ * path may dereference it: a set outlives the buffers it names, and `struct infinigpu_desc_ubo`
+ * carries the crash that proves it.
+ *
+ * Returns false when the write names no readable bytes, which every caller treats as "leave the slot
+ * as it was" rather than recording a half-resolved descriptor. */
+static bool
+infinigpu_resolve_desc_buffer(const VkDescriptorBufferInfo *buf, const uint8_t **base_out,
+                              uint32_t *avail_out, uint32_t *range_out)
+{
+   *base_out = NULL;
+   *avail_out = 0;
+   *range_out = 0;
+   const struct infinigpu_buffer *b = infinigpu_buffer_from_handle(buf->buffer);
+   if (!b || !b->map || buf->offset >= b->total_size)
+      return false;
+   /* b->map already includes the BindBufferMemory bind offset, so add ONLY the write's offset —
+    * never double-count. */
+   const uint64_t avail = b->total_size - buf->offset;
+   *base_out = (const uint8_t *)b->map + buf->offset;
+   *avail_out = (avail > UINT32_MAX) ? UINT32_MAX : (uint32_t)avail;
+   /* VK_WHOLE_SIZE and an explicit range reaching the end of the buffer mean the same thing to every
+    * reader downstream, and both spell themselves 0 ⇒ "all of avail". A range WIDER than the buffer is
+    * a non-conformant app: it clamps against `avail` at capture, and is never forwarded verbatim. */
+   *range_out = (buf->range == VK_WHOLE_SIZE || buf->range > UINT32_MAX) ? 0u : (uint32_t)buf->range;
+   return true;
 }
 
 /* Name a descriptor type for the one-shot reports below. Only the types this ICD can be handed are
@@ -538,11 +567,15 @@ infinigpu_apply_descriptor(struct infinigpu_descriptor_set *set, VkDescriptorTyp
        * form differs only in where the final offset comes from: this write supplies the base, and
        * CmdBindDescriptorSets adds the per-bind offset on top (see infinigpu_desc_ubo::dynamic). */
       if (buf && buf->buffer) {
+         const uint8_t *base;
+         uint32_t avail, range;
+         if (!infinigpu_resolve_desc_buffer(buf, &base, &avail, &range))
+            break;
          struct infinigpu_desc_ubo *u = infinigpu_ubo_slot(set, dstBinding);
          if (u) {
-            u->buffer = infinigpu_buffer_from_handle(buf->buffer);
-            u->offset = buf->offset;
-            u->range = buf->range;
+            u->base = base;
+            u->avail = avail;
+            u->range = range;
             u->dynamic = type == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC;
          }
       }
@@ -560,14 +593,18 @@ infinigpu_apply_descriptor(struct infinigpu_descriptor_set *set, VkDescriptorTyp
        * A DIFFERENT binding is a second storage buffer the wire cannot carry: dropped, and said out
        * loud, because last-wins would make which SSBO the shader sees depend on update order. */
       if (buf && buf->buffer) {
-         if (set->ssbo_buffer && set->ssbo_binding != dstBinding) {
+         if (set->ssbo_base && set->ssbo_binding != dstBinding) {
             IGPU_UNIMPLEMENTED_ONCE("more than one STORAGE_BUFFER in a descriptor set",
                                     "the shader reads the first one bound; the rest are ignored");
             break;
          }
-         set->ssbo_buffer = infinigpu_buffer_from_handle(buf->buffer);
-         set->ssbo_offset = buf->offset;
-         set->ssbo_range = buf->range;
+         const uint8_t *base;
+         uint32_t avail, range;
+         if (!infinigpu_resolve_desc_buffer(buf, &base, &avail, &range))
+            break;
+         set->ssbo_base = base;
+         set->ssbo_avail = avail;
+         set->ssbo_range = range;
          set->ssbo_binding = dstBinding;
          set->ssbo_dynamic = type == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC;
       }

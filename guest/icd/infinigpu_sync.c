@@ -1834,7 +1834,7 @@ infinigpu_replay_cmdlist(struct infinigpu_device *dev, struct infinigpu_cmd_buff
       const struct infinigpu_descriptor_set *sds = cmd->bound_desc_sets[s];
       if (sds)
          IGPU_TRACE("cmdlist sets: [%u] tex=%u ubo=%u ssbo=%d", s, sds->texture_count,
-                    sds->ubo_count, sds->ssbo_buffer ? 1 : 0);
+                    sds->ubo_count, sds->ssbo_base ? 1 : 0);
    }
 
    /* Phase-2c multi-texture: forward the sampled images bound across EVERY bound descriptor set. A
@@ -2161,7 +2161,12 @@ infinigpu_replay_cmdlist(struct infinigpu_device *dev, struct infinigpu_cmd_buff
          IGPU_TRACE("ubo%u bind=%u len=%u f=[%.4f %.4f %.4f %.4f]", i, du->binding,
                     (unsigned)du->len, f[0], f[1], f[2], f[3]);
       }
-      ubo_total_bytes += 8u + (size_t)du->len;  /* wire record = [binding u32][len u32] + bytes */
+      /* wire record = [set u32][binding u32][len u32] + bytes. The header grew to three words in ABI
+       * 0.31 and this reservation kept counting two, so `cap` came out 4 bytes short PER UBO. The
+       * encoder computes the same total honestly and refuses outright when it exceeds `cap`, so the
+       * shortfall never overran anything — it silently DROPPED whole draw segments once the 256-byte
+       * slack below stopped absorbing it, which for a compositor is a window that stops repainting. */
+      ubo_total_bytes += 12u + (size_t)du->len;
    }
 
    /* Phase-2c storage buffer (SSBO): STORAGE_BUFFER, read-only — the host never writes it back. Like
@@ -2187,6 +2192,13 @@ infinigpu_replay_cmdlist(struct infinigpu_device *dev, struct infinigpu_cmd_buff
                       (size_t)p->attr_count * sizeof(struct VertexAttrWire) +
                       (size_t)cmd->draw_count * sizeof(struct DrawCmdWire) +
                       (size_t)tex_count * sizeof(struct TextureDescWire) +
+                      /* ABI 0.32: the extra colour attachments are on the wire too. Omitting them left
+                       * `cap` short by one ColorAttachmentWire per extra target — the same silent-drop
+                       * hazard as the UBO header above, and MRT is what made it reachable. Counted off
+                       * the pass's attachments rather than the encoded `extra_count`, which is not
+                       * built until further down; it is an upper bound on it, and `cap` is a
+                       * worst case by contract. */
+                      (size_t)cmd->extra_color_count * sizeof(struct ColorAttachmentWire) +
                       vlen + instlen + ilen + cmd->push_const_len + ubo_total_bytes + ssbo_len +
                       texpix_len;
    /* ABI 0.24: encode STRAIGHT INTO the open batch when this segment can join one, so batching costs

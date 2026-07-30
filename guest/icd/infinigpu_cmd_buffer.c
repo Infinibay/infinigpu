@@ -417,33 +417,35 @@ infinigpu_CmdBeginRendering(VkCommandBuffer commandBuffer,
    }
 }
 
-/* Resolve one bound buffer range to the guest bytes it names, or NULL when it names none.
+/* Slice an ALREADY-RESOLVED descriptor range down to the bytes this bind actually names, or NULL when
+ * it names none. Shared by the UBO and SSBO walks, which differ only in their wire cap.
  *
- * This is the validity logic the submit-time gather used to run, moved to capture — where `buf` is
- * still reachable from a live descriptor set, so the checks below test a real buffer instead of
- * whatever the allocator left in a recycled one (see `struct infinigpu_snap_ubo`). Shared by the UBO
- * and SSBO walks, which differ only in their wire cap.
+ * Pure arithmetic on values `base`/`avail`/`range` that vkUpdateDescriptorSets resolved while the
+ * buffer was guaranteed alive. Nothing here dereferences a buffer, an image or a descriptor — that is
+ * the whole point, and `struct infinigpu_desc_ubo` records the two crashes that made it one.
+ *
+ * `dyn_off` is the per-bind offset a DYNAMIC descriptor adds on top of the write's base; it is zero
+ * for every static binding, so this is the identity for a layout with no dynamic descriptors. An
+ * offset that runs off the end of the buffer yields no bytes rather than a wild pointer.
  *
  * The clamp is not cosmetic: a non-conformant app can bind an explicit range that overruns the buffer,
- * and forwarding it verbatim would read past the guest's own mapping. VK_WHOLE_SIZE is already exactly
- * the available bytes. */
+ * and forwarding it verbatim would read past the guest's own mapping. */
 static const uint8_t *
-infinigpu_resolve_bound_range(const struct infinigpu_buffer *buf, uint64_t offset, uint64_t range,
-                              uint32_t max_bytes, uint32_t *len_out)
+infinigpu_slice_resolved(const uint8_t *base, uint32_t avail, uint32_t range, uint32_t dyn_off,
+                         uint32_t max_bytes, uint32_t *len_out)
 {
    *len_out = 0;
-   if (!buf || !buf->map || offset >= buf->total_size)
+   if (!base || dyn_off >= avail)
       return NULL;
-   const uint64_t avail = buf->total_size - offset;
-   uint64_t len = (range == VK_WHOLE_SIZE) ? avail : range;
-   if (len > avail)
-      len = avail;
-   if (len == 0 || len > max_bytes)
+   const uint32_t left = avail - dyn_off;
+   /* range == 0 spells VK_WHOLE_SIZE — everything from here to the end of the buffer. */
+   uint32_t len = (range == 0u) ? left : range;
+   if (len > left)
+      len = left;
+   if (len == 0u || len > max_bytes)
       return NULL;
-   *len_out = (uint32_t)len;
-   /* buf->map already includes the BindBufferMemory bind offset, so add ONLY the write offset —
-    * never double-count. */
-   return (const uint8_t *)buf->map + offset;
+   *len_out = len;
+   return base + dyn_off;
 }
 
 /* Resolve the currently bound descriptor sets into VALUES: the images/buffers they point at RIGHT NOW,
@@ -501,12 +503,10 @@ infinigpu_capture_bindings(const struct infinigpu_cmd_buffer *cmd,
    }
    snap->texture_count = n;
 
-   /* UBOs: flattened in (set index, slot) order, the same walk the gather did, and RESOLVED TO BYTES
-    * here — the buffer object is alive at this point by construction (we are reading the set it is
-    * bound in), which is exactly what stopped being true by submit time. See
-    * `struct infinigpu_snap_ubo` for the crash that made this a values-only snapshot. A slot that
-    * cannot yield bytes is dropped rather than recorded: submit skipped it anyway, and "can it yield
-    * bytes" is only answerable while the buffer is known to exist. */
+   /* UBOs: flattened in (set index, slot) order, the same walk the gather did, and sliced to BYTES
+    * here from what the descriptor write already resolved. A slot that cannot yield bytes is dropped
+    * rather than recorded: submit skipped it anyway, and dropping it keeps the snapshot's contract
+    * that every entry it carries is directly copyable. */
    for (uint32_t s = 0; s < INFINIGPU_MAX_BOUND_SETS && snap->ubo_count < INFINIGPU_MAX_SET_UBOS; s++) {
       const struct infinigpu_descriptor_set *ds = cmd->bound_desc_sets[s];
       if (!ds)
@@ -514,13 +514,11 @@ infinigpu_capture_bindings(const struct infinigpu_cmd_buffer *cmd,
       for (uint32_t i = 0; i < ds->ubo_count && snap->ubo_count < INFINIGPU_MAX_SET_UBOS; i++) {
          const struct infinigpu_desc_ubo *src = &ds->ubos[i];
          /* A DYNAMIC uniform buffer reads at the write's base PLUS the offset its bind supplied —
-          * that is the whole point of the type, and it is resolved here because the offset belongs to
-          * the bind while the base belongs to the set. Zero for a static binding, so this is the
-          * identity for every layout that has no dynamic descriptors. */
-         const uint64_t offset = src->offset + cmd->bound_dyn_ubo_off[s][i];
+          * that is the whole point of the type, and it is applied here because the offset belongs to
+          * the bind while the base belongs to the set. */
          uint32_t len;
-         const uint8_t *data = infinigpu_resolve_bound_range(src->buffer, offset, src->range,
-                                                             65536u, &len);
+         const uint8_t *data = infinigpu_slice_resolved(src->base, src->avail, src->range,
+                                                        cmd->bound_dyn_ubo_off[s][i], 65536u, &len);
          if (!data)
             continue;
          struct infinigpu_snap_ubo *u = &snap->ubos[snap->ubo_count++];
@@ -533,19 +531,18 @@ infinigpu_capture_bindings(const struct infinigpu_cmd_buffer *cmd,
       }
    }
 
-   /* SSBO: the wire carries exactly one, so the first bound set holding one wins. Resolved here for the
+   /* SSBO: the wire carries exactly one, so the first bound set holding one wins. Sliced here for the
     * same reason as the UBOs. A set whose SSBO turns out unusable no longer lets a later set's take its
     * place — that was already true when the resolve moved to record time, and it stays true. */
    for (uint32_t s = 0; s < INFINIGPU_MAX_BOUND_SETS; s++) {
       const struct infinigpu_descriptor_set *ds = cmd->bound_desc_sets[s];
-      if (!ds || !ds->ssbo_buffer)
+      if (!ds || !ds->ssbo_base)
          continue;
       /* Matches the host's MAX_SSBO_BYTES; maxStorageBufferRange is >= 128 MiB, so this is the wire's
        * cap and not the API's. Same per-bind dynamic offset the UBOs get above. */
-      snap->ssbo_data = infinigpu_resolve_bound_range(ds->ssbo_buffer,
-                                                      ds->ssbo_offset + cmd->bound_dyn_ssbo_off[s],
-                                                      ds->ssbo_range, 16u * 1024u * 1024u,
-                                                      &snap->ssbo_len);
+      snap->ssbo_data = infinigpu_slice_resolved(ds->ssbo_base, ds->ssbo_avail, ds->ssbo_range,
+                                                 cmd->bound_dyn_ssbo_off[s], 16u * 1024u * 1024u,
+                                                 &snap->ssbo_len);
       snap->ssbo_binding = snap->ssbo_data ? ds->ssbo_binding : 0u;
       break;
    }
@@ -1245,7 +1242,7 @@ infinigpu_CmdBindDescriptorSets(VkCommandBuffer commandBuffer,
          if (!in_range)
             continue;
          if (dyn->ssbo) {
-            if (set->ssbo_buffer && set->ssbo_dynamic && set->ssbo_binding == dyn->binding)
+            if (set->ssbo_base && set->ssbo_dynamic && set->ssbo_binding == dyn->binding)
                cmd->bound_dyn_ssbo_off[s] = off;
          } else {
             for (uint32_t k = 0; k < set->ubo_count; k++) {

@@ -534,18 +534,31 @@ struct infinigpu_descriptor_pool {
  * block), so 16 per stage and 32 combined clear it with the headroom that makes the gate safe rather
  * than exact. */
 #define INFINIGPU_MAX_SET_UBOS 32
+/* One uniform buffer as a DESCRIPTOR SET holds it: the bytes, already resolved.
+ *
+ * WHY THIS HOLDS NO `struct infinigpu_buffer *`. A descriptor set does not OWN what it names.
+ * vkDestroyBuffer is legal while a set still holds a descriptor pointing at that buffer, provided no
+ * submitted command uses that binding — and zink relies on it, leaving stale descriptors in bindings
+ * the bound pipeline never reads. The record-time gather walks EVERY ubo of EVERY bound set, so it
+ * dereferenced exactly those. That crashed a live GNOME session a second time, with the same shape as
+ * the submit-time crash below one level up: `memcpy(dst, src=0x3e800000933, 16)` inside the encoder,
+ * the buffer object long freed and its heap chunk reused, so `map` read back as two unrelated u32s.
+ * The core is unambiguous about which object died — `set`, `binding` and `len` all came out clean, so
+ * the descriptor set was intact and only the buffer under it was gone.
+ *
+ * The resolve therefore happens at vkUpdateDescriptorSets, the one moment Vulkan REQUIRES the buffer
+ * to exist and be bound to memory (VUID-VkDescriptorBufferInfo-buffer-02998). What it yields stays
+ * valid too: `map` is a persistent mapping of the VkDeviceMemory taken at BindBufferMemory, not a
+ * transient vkMapMemory, so the pointer lives exactly as long as the descriptor may legally be used.
+ * Everything downstream is then pure arithmetic — no path dereferences a foreign object again. */
 struct infinigpu_desc_ubo {
-   struct infinigpu_buffer *buffer;
-   uint64_t offset;
-   uint64_t range;
+   const uint8_t *base;   /* map + the write's offset; NULL ⇒ this slot yields no bytes */
+   uint32_t avail;        /* bytes from `base` to the end of the buffer (saturated at UINT32_MAX) */
+   /* What the write asked for. 0 spells VK_WHOLE_SIZE — "to the end of `avail`" — which is
+    * unambiguous because a real VkDescriptorBufferInfo::range may never be 0. */
+   uint32_t range;
    uint32_t binding;
-   /* WHICH SET this slot was bound at. Meaningful in a snapshot (where slots from several sets are
-    * flattened into one array) and unused in a descriptor set's own table, where it is implicit.
-    * Forwarded since ABI 0.31: without it the host received a binding NUMBER and routed it to the
-    * lowest set declaring that binding, so zink's push set and material set — which both use binding
-    * 0 — collapsed onto one and a draw read another draw's matrices. */
-   uint32_t set;
-   /* UNIFORM_BUFFER_DYNAMIC: `offset` is the write's base and the per-bind offset from
+   /* UNIFORM_BUFFER_DYNAMIC: `base` is the write's base and the per-bind offset from
     * CmdBindDescriptorSets is added on top at capture time. False for the plain UNIFORM_BUFFER. */
    bool dynamic;
 };
@@ -601,15 +614,16 @@ struct infinigpu_descriptor_set {
    struct infinigpu_desc_texture textures[INFINIGPU_MAX_SET_TEXTURES];
    uint32_t texture_count;
    /* Phase-2c uniform buffers bound here (ubo_count == 0 ⇒ none). Each is keyed by its dstBinding so a
-    * VS-UBO (MVP@0) and an FS-UBO (colour@4) both survive; `range == VK_WHOLE_SIZE` ⇒ resolve to
-    * total_size - offset at submit. All are forwarded (ABI 0.14 multi-UBO). */
+    * VS-UBO (MVP@0) and an FS-UBO (colour@4) both survive. All are forwarded (ABI 0.14 multi-UBO).
+    * Held as resolved bytes, never as a buffer reference — see `struct infinigpu_desc_ubo`. */
    struct infinigpu_desc_ubo ubos[INFINIGPU_MAX_SET_UBOS];
    uint32_t ubo_count;
-   /* Phase-2c read-only storage buffer bound here (NULL ⇒ none). Composes with the UBO + textures in the
-    * same set at a distinct binding. Same clamp/resolve rules as the UBO; forwarded as bytes (no writeback). */
-   struct infinigpu_buffer *ssbo_buffer;
-   uint64_t ssbo_offset;
-   uint64_t ssbo_range;
+   /* Phase-2c read-only storage buffer bound here (ssbo_base == NULL ⇒ none). Composes with the UBO +
+    * textures in the same set at a distinct binding. Resolved at write time and clamped at capture on
+    * the same rules as the UBOs above; forwarded as bytes (no writeback). */
+   const uint8_t *ssbo_base;
+   uint32_t ssbo_avail;
+   uint32_t ssbo_range;                   /* 0 ⇒ VK_WHOLE_SIZE, as for a UBO */
    uint32_t ssbo_binding;                 /* dstBinding the SSBO was written at */
    bool ssbo_dynamic;                     /* STORAGE_BUFFER_DYNAMIC — see infinigpu_desc_ubo::dynamic */
    /* The layout this set was allocated with, referenced for the set's lifetime. Read at bind time for
