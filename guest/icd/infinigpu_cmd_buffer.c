@@ -460,6 +460,14 @@ infinigpu_capture_bindings(const struct infinigpu_cmd_buffer *cmd,
 {
    memset(snap, 0, sizeof(*snap));
 
+   /* THE FILTER EVERY WALK BELOW APPLIES. Only slots the bound pipeline's SPIR-V declares a
+    * descriptor at are gathered — see `infinigpu_pipeline::decl_descs`. This is a crash fix: a bound
+    * set legally holds descriptors naming resources the app has already destroyed, at bindings no
+    * pipeline reads, and touching those is a use-after-free that killed a live GNOME session twice.
+    * It also removes, by construction, the class of bug where a slot left over from an earlier
+    * pipeline was forwarded and sampled as if it belonged to this draw. */
+   const struct infinigpu_pipeline *pipe = cmd->bound_pipeline;
+
    /* Textures: gather each set's image slots in set order (so the cap drops the same tail the gather
     * always dropped), then insertion-sort by (set, binding) — N <= 8. Since ABI 0.19 the (set, binding)
     * captured here RIDES THE WIRE (TextureDescWire.set/.binding + DESC_IDENTITY) and the host binds each
@@ -479,6 +487,8 @@ infinigpu_capture_bindings(const struct infinigpu_cmd_buffer *cmd,
          continue;
       for (uint32_t i = 0; i < ds->texture_count && n < INFINIGPU_MAX_SET_TEXTURES; i++) {
          const struct infinigpu_desc_texture *t = &ds->textures[i];
+         if (!infinigpu_pipeline_declares_descriptor(pipe, s, t->binding))
+            continue;
          snap->textures[n].image = t->image ? t->image->image : NULL;
          snap->textures[n].sampler = t->sampler;
          snap->textures[n].set = s;
@@ -513,6 +523,8 @@ infinigpu_capture_bindings(const struct infinigpu_cmd_buffer *cmd,
          continue;
       for (uint32_t i = 0; i < ds->ubo_count && snap->ubo_count < INFINIGPU_MAX_SET_UBOS; i++) {
          const struct infinigpu_desc_ubo *src = &ds->ubos[i];
+         if (!infinigpu_pipeline_declares_descriptor(pipe, s, src->binding))
+            continue;
          /* A DYNAMIC uniform buffer reads at the write's base PLUS the offset its bind supplied —
           * that is the whole point of the type, and it is applied here because the offset belongs to
           * the bind while the base belongs to the set. */
@@ -537,6 +549,8 @@ infinigpu_capture_bindings(const struct infinigpu_cmd_buffer *cmd,
    for (uint32_t s = 0; s < INFINIGPU_MAX_BOUND_SETS; s++) {
       const struct infinigpu_descriptor_set *ds = cmd->bound_desc_sets[s];
       if (!ds || !ds->ssbo_base)
+         continue;
+      if (!infinigpu_pipeline_declares_descriptor(pipe, s, ds->ssbo_binding))
          continue;
       /* Matches the host's MAX_SSBO_BYTES; maxStorageBufferRange is >= 128 MiB, so this is the wire's
        * cap and not the API's. Same per-bind dynamic offset the UBOs get above. */

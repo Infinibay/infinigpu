@@ -111,6 +111,129 @@ infinigpu_DestroyShaderModule(VkDevice _device, VkShaderModule _module,
    vk_object_free(device, pAllocator, m);
 }
 
+/* ---- SPIR-V descriptor reflection ------------------------------------------------------------
+ *
+ * Collect every `(set, binding)` a module declares a descriptor at. See
+ * `infinigpu_pipeline::decl_descs` for WHY the gather needs this — in short, reading a bound slot
+ * this shader never declared means dereferencing memory Vulkan never promised was alive, and that
+ * crashed a live desktop twice.
+ *
+ * The parse is the minimum that answers the question and nothing more: SPIR-V's decoration section
+ * is a flat list, so one linear pass over the instruction stream collects `OpDecorate <id>
+ * DescriptorSet n` and `OpDecorate <id> Binding n`, and an id carrying BOTH is a descriptor. No type
+ * or storage-class analysis is needed — those two decorations are legal together on nothing else.
+ *
+ * Returns false if the stream is not walkable (bad magic, truncated, a zero-length instruction that
+ * would spin forever) or if the id table overflows. The caller then keeps the unfiltered gather
+ * rather than silently forwarding a shader's descriptors minus the ones that did not fit.
+ */
+#define IGPU_SPV_MAGIC          0x07230203u
+#define IGPU_SPV_OP_DECORATE    71u
+#define IGPU_SPV_DEC_BINDING    33u
+#define IGPU_SPV_DEC_DESC_SET   34u
+/* Ids seen carrying a descriptor decoration, while the two halves are still being matched up. */
+#define IGPU_SPV_MAX_IDS        (INFINIGPU_MAX_DECL_DESCS * 2u)
+
+struct infinigpu_spv_slot {
+   uint32_t id;
+   uint32_t set;
+   uint32_t binding;
+   bool has_set;
+   bool has_binding;
+};
+
+static struct infinigpu_spv_slot *
+infinigpu_spv_slot_for(struct infinigpu_spv_slot *slots, uint32_t *count, uint32_t id)
+{
+   for (uint32_t i = 0; i < *count; i++)
+      if (slots[i].id == id)
+         return &slots[i];
+   if (*count >= IGPU_SPV_MAX_IDS)
+      return NULL;
+   struct infinigpu_spv_slot *s = &slots[(*count)++];
+   s->id = id;
+   s->set = 0;
+   s->binding = 0;
+   s->has_set = false;
+   s->has_binding = false;
+   return s;
+}
+
+static bool
+infinigpu_spv_reflect_descriptors(const uint32_t *words, size_t word_count,
+                                  struct infinigpu_decl_desc *out, uint32_t *out_count,
+                                  uint32_t out_cap)
+{
+   /* Header is 5 words: magic, version, generator, id bound, schema. */
+   if (words == NULL || word_count < 5 || words[0] != IGPU_SPV_MAGIC)
+      return false;
+
+   struct infinigpu_spv_slot slots[IGPU_SPV_MAX_IDS];
+   uint32_t slot_count = 0;
+
+   for (size_t w = 5; w < word_count;) {
+      const uint32_t len = words[w] >> 16;
+      const uint32_t op = words[w] & 0xffffu;
+      /* A zero word count is malformed and would loop forever; a run past the end means the module
+       * was truncated. Either way the reflection is not trustworthy. */
+      if (len == 0 || w + len > word_count)
+         return false;
+      /* OpDecorate: [target id][decoration][literals…] — a descriptor decoration carries exactly one
+       * literal, so the instruction is 4 words. */
+      if (op == IGPU_SPV_OP_DECORATE && len >= 4) {
+         const uint32_t target = words[w + 1];
+         const uint32_t dec = words[w + 2];
+         if (dec == IGPU_SPV_DEC_DESC_SET || dec == IGPU_SPV_DEC_BINDING) {
+            struct infinigpu_spv_slot *s = infinigpu_spv_slot_for(slots, &slot_count, target);
+            if (s == NULL)
+               return false;
+            if (dec == IGPU_SPV_DEC_DESC_SET) {
+               s->set = words[w + 3];
+               s->has_set = true;
+            } else {
+               s->binding = words[w + 3];
+               s->has_binding = true;
+            }
+         }
+      }
+      w += len;
+   }
+
+   for (uint32_t i = 0; i < slot_count; i++) {
+      if (!slots[i].has_set || !slots[i].has_binding)
+         continue;
+      /* Two stages declaring the same descriptor is one descriptor, not two. */
+      bool dup = false;
+      for (uint32_t j = 0; j < *out_count; j++)
+         if (out[j].set == slots[i].set && out[j].binding == slots[i].binding) {
+            dup = true;
+            break;
+         }
+      if (dup)
+         continue;
+      if (*out_count >= out_cap)
+         return false;
+      out[*out_count].set = slots[i].set;
+      out[(*out_count)++].binding = slots[i].binding;
+   }
+   return true;
+}
+
+/* True iff the pipeline's shaders declare a descriptor at `(set, binding)`. A pipeline whose
+ * reflection failed answers TRUE for everything: the filter is off, which is the pre-fix behaviour
+ * and is reported once by the code that cleared `decl_complete`. */
+bool
+infinigpu_pipeline_declares_descriptor(const struct infinigpu_pipeline *p, uint32_t set,
+                                       uint32_t binding)
+{
+   if (p == NULL || !p->decl_complete)
+      return true;
+   for (uint32_t i = 0; i < p->decl_desc_count; i++)
+      if (p->decl_descs[i].set == set && p->decl_descs[i].binding == binding)
+         return true;
+   return false;
+}
+
 static VkResult
 infinigpu_pipeline_add_stage(struct infinigpu_device *dev,
                              struct infinigpu_pipeline *p,
@@ -153,6 +276,20 @@ infinigpu_pipeline_add_stage(struct infinigpu_device *dev,
    }
    dst->stage = s->stage;
    p->stage_count++;
+
+   /* Reflect this stage's declared descriptors into the pipeline's merged set. One stage that cannot
+    * be parsed disables the filter for the WHOLE pipeline — a partial list would drop descriptors the
+    * unparsed stage really does read, which is silently-wrong pixels rather than a crash. */
+   if (p->decl_complete &&
+       !infinigpu_spv_reflect_descriptors(dst->spirv, spirv_size / 4u, p->decl_descs,
+                                          &p->decl_desc_count, INFINIGPU_MAX_DECL_DESCS)) {
+      p->decl_complete = false;
+      p->decl_desc_count = 0;
+      IGPU_UNIMPLEMENTED_ONCE(
+         "a shader module whose descriptor decorations could not be reflected",
+         "this pipeline forwards EVERY descriptor bound in every set, which can read a resource the "
+         "app already destroyed at a binding no shader declares");
+   }
    return VK_SUCCESS;
 }
 
@@ -209,6 +346,11 @@ infinigpu_graphics_pipeline_init(struct infinigpu_device *dev,
                                  struct infinigpu_pipeline *p)
 {
    p->bind_point = VK_PIPELINE_BIND_POINT_GRAPHICS;
+   /* Descriptor reflection starts empty and TRUSTED; each stage adds to it, and any stage that fails
+    * to parse clears the flag. Set here rather than relying on the object's zeroed allocation,
+    * because zero means "not complete" and would leave the filter off for every pipeline. */
+   p->decl_desc_count = 0;
+   p->decl_complete = true;
    /* Minimal path: a normal graphics pipeline has non-NULL input assembly and a
     * fixed (non-dynamic) topology. */
    p->topology = ci->pInputAssemblyState

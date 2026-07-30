@@ -31,7 +31,7 @@ code, stale docs, naming.
 independent passes that converged). They are kept separate and closed together, because each states a
 consequence the others do not.
 
-**Progress: 90/115 closed. ONE 🔴 is open: A112** — a guest client that shares its window buffer as a dma-buf on our render node renders invisible (reproduced and isolated on Firefox; `MOZ_DISABLE_DMABUF=1` makes it render correctly). Ten findings (A106–A115) were added on 2026-07-30 from a live GNOME session on the A5000 rather than from reading; A106 and A114 (each crashed the whole desktop), A110 (corrupted the picture) and A115 (silently dropped draw segments) are closed. A114 was found by backtrace, not by reading: apport keeps the raw core in /var/lib/apport/coredump/ even when the .crash is gone.
+**Progress: 91/116 closed. ONE 🔴 is open: A112** — a guest client that shares its window buffer as a dma-buf on our render node renders invisible (reproduced and isolated on Firefox; `MOZ_DISABLE_DMABUF=1` makes it render correctly). Ten findings (A106–A115) were added on 2026-07-30 from a live GNOME session on the A5000 rather than from reading; A106 and A114 (each crashed the whole desktop), A110 (corrupted the picture) and A115 (silently dropped draw segments) are closed. A114 was found by backtrace, not by reading: apport keeps the raw core in /var/lib/apport/coredump/ even when the .crash is gone.
 
 
 | Component | Total | Closed | Open | 🔴 open |
@@ -1656,12 +1656,29 @@ partial repaint of the same rect) on the A5000 through our path and through a co
 pixels. The audit's existing MSAA/blend GPU tests are the place it belongs, so a regression shows up
 as a failing assert instead of as a screenshot someone happens to look at.
 
-### [x] A114 — `guest/icd/infinigpu_cmd_buffer.c:522` (descriptor capture) — 🔴 crash · effort medium · CLOSED 2026-07-30
+### [x] A114 — `guest/icd/infinigpu_cmd_buffer.c:522` (descriptor capture) — 🟠 hardening · effort medium · CLOSED 2026-07-30 · **ROOT CAUSE CORRECTED, see A116**
 
 The record-time capture dereferenced `struct infinigpu_buffer *` out of a bound descriptor set. It
 crashed a live GNOME session: `memcpy(dst, src=0x3e800000933, 16)` at `infinigpu_forwarded.c:311`,
 inside the encoder's UBO block. This is A106's sibling one level up — A106 moved that dereference off
 the SUBMIT path and this one stayed on the CAPTURE path.
+
+**CORRECTION, same day.** The root cause written below is WRONG and the crash it claims to close
+recurred with this fix deployed (12:02:38, same site, line numbers matching the patched build). The
+error was mine and it was a misread of the evidence: I took `$_siginfo._sifields._sigfault.si_addr`
+from the core as the faulting address. The signal arrives via `raise()` — apport re-raising after the
+handler — so that siginfo is a KILL siginfo and those words are `si_pid`/`si_uid`. Both crashes read
+`0x3e8_xxxxxxxx`: `0x3e8` = 1000 = the uid, and the low half = 2355 and 17133 = each run's own
+gnome-shell PID. It was never a pointer. **When a core's crash frame is `raise`, read the faulting
+operands out of the REGISTERS at the memcpy frame, not out of siginfo.**
+
+The registers say something different and A116 acts on it: destination in bounds, source a perfectly
+plausible address that `x/4xb` reports as `Cannot access memory` — an UNMAPPED page, not garbage. The
+memory was freed, not the struct recycled.
+
+What survives of this entry: resolving at `vkUpdateDescriptorSets` is still the right place, because
+it stops the capture dereferencing a foreign object at all, and the values it records are cheaper to
+carry. It is hardening, not the fix.
 
 **Why it was not final.** The comment stated the premise out loud: *"the buffer object is alive at
 this point by construction (we are reading the set it is bound in)"*. A descriptor set does not OWN
@@ -1702,3 +1719,34 @@ few MRT targets is where the slack runs out.
 `ubo_bytes`, and `cmd->extra_color_count * sizeof(struct ColorAttachmentWire)` added to `cap` — the
 pass's attachment count is an upper bound on the encoded `extra_count`, which is not built until
 further down, and `cap` is a worst case by contract.
+
+
+### [x] A116 — `guest/icd/infinigpu_cmd_buffer.c` (the descriptor gather) — 🔴 crash · effort medium · CLOSED 2026-07-30
+
+The gather forwarded EVERY descriptor of EVERY bound set. Two live GNOME sessions died on it, both as
+`memcpy` in the encoder's UBO block (`infinigpu_forwarded.c:311`) reading a source address the core
+reports as unmapped. A114 moved *where* the pointer is taken; this removes the reason we hold a
+pointer to that slot at all.
+
+**Why it was not final.** Vulkan guarantees a descriptor is valid only where a draw STATICALLY USES
+it. Destroying a buffer while a bound set still names it, at a binding no pipeline reads, is legal —
+and zink relies on it: it writes sets out of a pool and leaves earlier pipelines' slots behind. The
+gather had no way to tell those apart from the real ones, so it read them, and when the owning
+suballocation had been freed the whole mapping was gone. Reproducing it took a while precisely because
+it depends on an unrelated allocation dying at the right moment; ten stress cycles missed it, and
+launching one GTK4 app under its own D-Bus session hit it in about fourteen seconds.
+
+**What it is now.** The pipeline reflects its SPIR-V at creation — one linear pass collecting
+`OpDecorate <id> DescriptorSet` / `Binding`, the two decorations that appear together on nothing but a
+descriptor — into `infinigpu_pipeline::decl_descs`. All three walks (textures, UBOs, SSBO) skip any
+`(set, binding)` the bound pipeline does not declare. DECLARED is a superset of statically-used, since
+SPIR-V below 1.4 does not list descriptors in `OpEntryPoint` and proving "used" needs a reachability
+walk; the gap is harmless here, because what made the gather unsafe was reading slots the shader knows
+nothing about, and a declared-but-unread slot is one zink populated for this very pipeline. A module
+that cannot be parsed clears `decl_complete`, which restores the unfiltered gather and says so once —
+the filter is never partially applied, because dropping a descriptor an unparsed stage really reads
+would trade a crash for silently wrong pixels.
+
+This is also the structural answer to A107: the images and samplers the snapshot holds by pointer are
+now only ever ones the shader declares, so the same use-after-free is no longer reachable through them
+either.

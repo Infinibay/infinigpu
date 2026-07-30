@@ -382,6 +382,17 @@ struct infinigpu_vertex_attr {
    uint32_t size;
 };
 
+/* One `(set, binding)` a pipeline's SPIR-V actually DECLARES a descriptor at. */
+struct infinigpu_decl_desc {
+   uint32_t set;
+   uint32_t binding;
+};
+
+/* How many declared descriptor slots a pipeline may carry. Comfortably above anything zink emits
+ * (a handful per stage); overflowing only costs the filter, never correctness — see
+ * `infinigpu_pipeline::decl_complete`. */
+#define INFINIGPU_MAX_DECL_DESCS 96
+
 struct infinigpu_pipeline {
    struct vk_object_base base;
    VkPipelineBindPoint bind_point;
@@ -391,6 +402,27 @@ struct infinigpu_pipeline {
    bool primitive_restart;
    uint32_t stage_count;
    struct infinigpu_pipeline_stage stages[INFINIGPU_MAX_STAGES];
+   /* Every `(set, binding)` this pipeline's stages DECLARE a descriptor at, reflected out of the
+    * SPIR-V at creation. The record-time gather forwards ONLY these.
+    *
+    * WHY THIS EXISTS — it is a crash fix, not an optimisation. The gather used to walk every
+    * descriptor of every bound set, because it had no way to know which ones the shader reads. Vulkan
+    * guarantees validity for the descriptors a draw STATICALLY USES and for nothing else: destroying a
+    * buffer while a bound set still names it at a binding no pipeline reads is legal, and zink does it
+    * constantly (it writes sets from a pool and leaves earlier pipelines' slots behind). Reading those
+    * slots meant dereferencing freed memory. It killed a live GNOME session twice, both times as
+    * `memcpy` in the encoder's UBO block reading a source address that the core shows UNMAPPED.
+    *
+    * DECLARED is a SUPERSET of statically-used: SPIR-V before 1.4 does not list descriptors in
+    * OpEntryPoint, so proving "used" needs a reachability walk of the function bodies. The gap does not
+    * matter here, because what made the old gather unsafe was reading slots this shader knows NOTHING
+    * about — a declared-but-unread slot is still one zink populated for this very pipeline. */
+   struct infinigpu_decl_desc decl_descs[INFINIGPU_MAX_DECL_DESCS];
+   uint32_t decl_desc_count;
+   /* False ⇒ the reflection did not complete (malformed SPIR-V, or more slots than the array holds),
+    * so the filter cannot be trusted and the gather falls back to taking everything. Said out loud
+    * once when it happens: that fallback is the pre-fix behaviour, crash risk included. */
+   bool decl_complete;
 
    /* Phase-2b vertex-input capture. `vertex_stride` is binding 0's stride and gates the vertex path
     * (0 ⇒ the pipeline reads no vertex buffer, so submit uses the bufferless FORWARDED path). Attributes
@@ -1096,6 +1128,13 @@ extern const struct vk_command_buffer_ops infinigpu_cmd_buffer_ops;
  * no-render-pass fallback, which has no captured segment to load. */
 void infinigpu_capture_bindings(const struct infinigpu_cmd_buffer *cmd,
                                 struct infinigpu_desc_snapshot *snap);
+
+/* infinigpu_pipeline.c — does this pipeline's SPIR-V declare a descriptor at `(set, binding)`?
+ * The gather forwards only slots that answer yes; see `infinigpu_pipeline::decl_descs` for why
+ * reading the others is a use-after-free. A pipeline whose reflection failed answers yes to
+ * everything, restoring the unfiltered gather. */
+bool infinigpu_pipeline_declares_descriptor(const struct infinigpu_pipeline *p, uint32_t set,
+                                            uint32_t binding);
 
 /* The driver's CPU binary sync type (infinigpu_sync.c). */
 extern const struct vk_sync_type infinigpu_sync_type;
