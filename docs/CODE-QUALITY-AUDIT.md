@@ -1153,7 +1153,22 @@ Every decoded frame allocates a fresh `vec![0u8; w*h*4]` for the RGBA output, wh
 
 **Why it is not final.** That is an 8 MB map/fault/free cycle plus three full-surface passes per 1080p frame at up to 60 Hz — the exact cost the server side of this same repo went to lengths to eliminate (`Mailbox`'s `free` pool, `MAX_FREE_FRAMES`, and the `mailbox_recycles_frame_buffers_instead_of_reallocating` test, whose comment states it is "the allocator churn — not the copy — that produced the tens-of-milliseconds outliers"). The client path never got the same treatment.
 
-**Final code would be.** `FrameSlot` returns the displaced `DecodedFrame`'s buffer to a bounded free list the decode thread borrows from (mirroring `Mailbox::take_buf`/`recycle`), so steady state is zero allocations; and the RGBA→BGRA swizzle is folded into the single pass that already writes `clean_frame` (or the sprite blend writes straight into staging when no cursor is active), removing one of the three full-frame passes.
+**Half of it is done (2026-07-30); the finding stays OPEN because the other half is not.**
+
+DONE — the allocator churn, which is the part the server-side measurement actually blamed. `FrameSlot`
+now owns a bounded free list (`MAX_FREE_FRAMES = 3`) with `take_buf`/`recycle`, mirroring `Mailbox`.
+Both ends feed it: `put` reclaims the frame it displaces, and the render loop hands back the decode
+buffer the instant its pixels are in `clean_frame`. `run_stream` takes the pool as a parameter, so the
+headless path — a handful of frames, then exit — keeps plain per-frame allocation instead of carrying a
+recycler it does not need. Steady state allocates nothing.
+
+NOT DONE — folding the RGBA→BGRA swizzle so 1080p costs two full-frame passes instead of three. The
+obvious shape (swizzle straight into staging, skipping `clean_frame`) only works while NO cursor is
+active, because `clean_frame` is precisely the cursor-free reference that lets the sprite be re-blended
+at a moving pointer without smearing. That makes it a second code path which has to hand over correctly
+the moment a cursor sideband arrives mid-stream, and a divergent path is exactly the kind of thing this
+audit exists to stop being introduced casually. It wants doing deliberately, with the handover tested,
+not bolted onto the allocation fix.
 
 ### [x] A058 — `crates/infinigpu-viewer/src/window.rs:168` — 🔵 polish · effort small
 

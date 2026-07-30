@@ -26,25 +26,67 @@ pub struct DecodedFrame {
     pub keyframe: bool,
 }
 
+/// How many spare frame buffers the slot keeps. Two covers the steady state — one in flight to the
+/// renderer, one being decoded into — and the third absorbs a hiccup without the pool thrashing.
+/// Bounded on purpose: an unbounded pool is a leak with a friendlier name, and at 1080p each entry is
+/// 8 MiB.
+const MAX_FREE_FRAMES: usize = 3;
+
 /// Latest-frame-wins hand-off from the network/decode thread to the render loop: the
 /// producer overwrites, the consumer takes. Decode jitter never stalls presentation and
 /// intermediate frames are dropped when the display can't keep up (display is lossy).
 #[derive(Default)]
 pub struct FrameSlot {
     inner: Mutex<Option<DecodedFrame>>,
+    /// Spare RGBA allocations, handed back to the decode thread instead of freed.
+    ///
+    /// A 1080p frame is 8 MiB, and allocating one per decode means an 8 MiB map/fault/free cycle at up
+    /// to 60 Hz. The SERVER side of this repo already went to lengths to eliminate exactly that
+    /// (`Mailbox::take_buf`/`recycle`, whose test comment records that it was "the allocator churn —
+    /// not the copy — that produced the tens-of-milliseconds outliers"); the client path never got the
+    /// same treatment. This is that treatment: in steady state the decode thread reuses a buffer the
+    /// renderer just finished with, and nothing is allocated at all.
+    free: Mutex<Vec<Vec<u8>>>,
 }
 
 impl FrameSlot {
     pub fn new() -> Arc<Self> {
         Arc::new(FrameSlot::default())
     }
-    /// Publish the newest decoded frame, dropping any not-yet-consumed one.
+    /// Publish the newest decoded frame, dropping any not-yet-consumed one — and reclaiming that
+    /// dropped frame's buffer, which is the whole point of dropping it here rather than letting it fall
+    /// out of scope.
     pub fn put(&self, f: DecodedFrame) {
-        *self.inner.lock().unwrap_or_else(|e| e.into_inner()) = Some(f);
+        let displaced = self.inner.lock().unwrap_or_else(|e| e.into_inner()).replace(f);
+        if let Some(old) = displaced {
+            self.recycle(old.rgba);
+        }
     }
     /// Take the latest frame if one arrived since the last call.
     pub fn take(&self) -> Option<DecodedFrame> {
         self.inner.lock().unwrap_or_else(|e| e.into_inner()).take()
+    }
+    /// A buffer of exactly `len` bytes, reusing a spare when one fits. The contents are NOT cleared:
+    /// every caller overwrites the whole buffer from the decoder before publishing it, and zeroing
+    /// 8 MiB per frame is the cost this pool exists to avoid.
+    pub fn take_buf(&self, len: usize) -> Vec<u8> {
+        let mut free = self.free.lock().unwrap_or_else(|e| e.into_inner());
+        match free.pop() {
+            Some(mut b) => {
+                b.clear();
+                b.resize(len, 0);
+                b
+            }
+            None => vec![0u8; len],
+        }
+    }
+    /// Hand a finished buffer back. Dropped once the pool is full, so a resolution change cannot leave
+    /// the old, larger allocations parked forever.
+    pub fn recycle(&self, buf: Vec<u8>) {
+        let mut free = self.free.lock().unwrap_or_else(|e| e.into_inner());
+        if free.len() < MAX_FREE_FRAMES {
+            free.push(buf);
+        }
     }
 }
 
@@ -130,6 +172,10 @@ pub fn run_stream(
     url: &str,
     input_rx: Option<Receiver<String>>,
     cursor: Option<Arc<CursorSlot>>,
+    // Where each frame's RGBA allocation comes from. `Some` hands decoding the renderer's recycled
+    // buffers (see `FrameSlot::take_buf`) so the steady state allocates nothing; `None` allocates per
+    // frame, which is what the headless path — a handful of frames, then exit — actually wants.
+    pool: Option<Arc<FrameSlot>>,
     mut on_frame: impl FnMut(DecodedFrame) -> bool,
     mut on_cursor: impl FnMut(),
 ) -> Result<(), Box<dyn Error>> {
@@ -268,7 +314,10 @@ pub fn run_stream(
                 synced = true;
                 let (w, h) = yuv.dimensions();
                 log::debug!("decoded frame seq={} {w}x{h} key={}", hdr.frame_seq, hdr.is_keyframe());
-                let mut rgba = vec![0u8; w * h * 4];
+                let mut rgba = match &pool {
+                    Some(p) => p.take_buf(w * h * 4),
+                    None => vec![0u8; w * h * 4],
+                };
                 yuv.write_rgba8(&mut rgba);
                 let frame = DecodedFrame {
                     rgba,

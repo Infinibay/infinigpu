@@ -139,6 +139,10 @@ impl ApplicationHandler for App {
                     &url,
                     input_rx,
                     Some(cursor_slot),
+                    // Decode straight into buffers the renderer has finished with — see
+                    // `FrameSlot::take_buf`. Same slot the frames are published to, so the pool is
+                    // fed by `put`'s displaced frames and by the render loop's spent ones.
+                    Some(Arc::clone(&slot)),
                     |f| {
                         slot.put(f);
                         proxy.request_redraw(); // wake the render loop
@@ -181,7 +185,7 @@ impl ApplicationHandler for App {
                         self.os_cursor_hidden = want_hidden;
                     }
                     let frame = self.slot.take();
-                    match vk.draw(frame) {
+                    match vk.draw(frame, &self.slot) {
                         // A swapchain that went out of date (or came back suboptimal) has to be
                         // rebuilt and re-presented, and under ControlFlow::Wait no event would
                         // arrive to make that happen — so this is the one case that re-arms itself.
@@ -720,7 +724,10 @@ impl VkViewer {
     /// Returns whether the caller must schedule ANOTHER draw immediately. That is true only when the
     /// swapchain needs rebuilding (out-of-date, suboptimal, or a zero extent): the loop parks when
     /// idle, so a draw that ends with `self.dirty` set would otherwise never be retried.
-    fn draw(&mut self, new_frame: Option<DecodedFrame>) -> R<bool> {
+    /// `pool` takes the consumed frame's RGBA allocation back once its pixels have been swizzled into
+    /// `clean_frame`, so the decode thread reuses it instead of the allocator seeing an 8 MiB free and
+    /// a fresh 8 MiB map on every frame.
+    fn draw(&mut self, new_frame: Option<DecodedFrame>, pool: &FrameSlot) -> R<bool> {
         if self.dirty {
             self.recreate_swapchain()?;
         }
@@ -761,6 +768,9 @@ impl VkViewer {
             self.clean_w = f.width;
             self.clean_h = f.height;
             need_composite = true;
+            // Every pixel is now in `clean_frame`; hand the 8 MiB decode buffer back so the next
+            // decode reuses it. Dropping it here instead would be a free + a fresh map per frame.
+            pool.recycle(f.rgba);
         }
 
         // Pull the latest cursor state; re-clone the sprite Arc only when its version changes.
