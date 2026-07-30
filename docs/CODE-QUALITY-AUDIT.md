@@ -31,7 +31,7 @@ code, stale docs, naming.
 independent passes that converged). They are kept separate and closed together, because each states a
 consequence the others do not.
 
-**Progress: 88/112 closed. ONE 🔴 is open: A112** — a guest client that shares its window buffer as a dma-buf on our render node renders invisible (reproduced and isolated on Firefox; `MOZ_DISABLE_DMABUF=1` makes it render correctly). Seven findings (A106–A112) were added on 2026-07-30 from a live GNOME session on the A5000 rather than from reading; A106 (crashed the whole desktop) and A110 (corrupted the picture) are closed.
+**Progress: 88/113 closed. ONE 🔴 is open: A112** — a guest client that shares its window buffer as a dma-buf on our render node renders invisible (reproduced and isolated on Firefox; `MOZ_DISABLE_DMABUF=1` makes it render correctly). Eight findings (A106–A113) were added on 2026-07-30 from a live GNOME session on the A5000 rather than from reading; A106 (crashed the whole desktop) and A110 (corrupted the picture) are closed.
 
 
 | Component | Total | Closed | Open | 🔴 open |
@@ -1544,13 +1544,65 @@ load-bearing, failing as a rendering RESULT with clean logs. It is filed 🔴 be
 `DRIVER_RENDER` invites every Wayland client on the system down this path, and the whole desktop's
 application compatibility rests on it — Firefox is the reporter, not the special case.
 
-**Final code would be.** Establish first, with a minimal reproducer rather than a browser, whether the
-imported dma-buf aliases the exporter's pages at all: allocate a GBM BO on the render node, write a
-known pattern through its CPU mapping, import it in a second process and read it back. That single
-test says whether the defect is in import (different pages), in the ICD's texture path for an imported
-GEM object (the blob registration assumes buffers it allocated itself), or in coherency (the host
-samples before the guest's CPU writes land — the one-buffer-one-mapping rule in this repo's own
-coherency notes). Only then is the fix knowable. What is NOT acceptable as a fix is shipping
-`MOZ_DISABLE_DMABUF=1` in `guest/linux/install.sh`: that is a per-application workaround for a driver
-defect, it silently degrades every other client the same way without saying so, and the next
-application to hit this has no such knob.
+**ROOT CAUSE FOUND (the reproducer was run).** It is not a PRIME/coherency defect. A client cannot
+allocate on our render node AT ALL. Measured in the guest with GBM directly:
+
+```
+/dev/dri/renderD128 -> gbm_create_device OK | gbm_bo_create NULL
+/dev/dri/card0      -> gbm_create_device OK | gbm_bo_create OK
+KMS: DRM_IOCTL_MODE_CREATE_DUMB failed: Permission denied
+pci id for fd 4: 1b36:0110, driver (null)
+```
+
+Two things compose into that NULL. Mesa cannot map our PCI ID to a DRI driver (`driver (null)`), so
+GBM falls back to its generic dumb-buffer path; and the DRM core forbids `DRM_IOCTL_MODE_CREATE_DUMB`
+to render clients — `drm_ioctl.c` defines it without `DRM_RENDER_ALLOW`, which is kernel policy a
+driver cannot override. The ioctl table on the render node has no allocation entry of its own, so
+there is nothing left to try. And because `gbm_create_device` SUCCEEDS, the client has no way to
+detect the gap until the allocation silently returns NULL — which is how an application ends up
+presenting a window it never filled.
+
+**AND THE OBVIOUS FIX IS WRONG — this was tried and reverted, do not repeat it.** Dropping
+`DRIVER_RENDER` so the node is not advertised (the audit's own "do not advertise what nothing
+implements" rule) makes the compositor unable to scan out:
+
+```
+Failed to ensure KMS FB ID on /dev/dri/card0: drmModeAddFB failed: No such file or directory
+```
+
+repeated per frame, with the display frozen on the last pre-session framebuffer while the session
+itself stayed healthy — autologin fine, gnome-shell holding five fds on card0, no other error. So
+mutter's own scanout buffers depend on the render node existing even though a client's dmabuf
+allocation on it fails. Those are two different paths and only one of them works; **establishing why
+is the next step**, and it has to come before this line is touched again. (Validated by reverting:
+the desktop returned immediately, 192 frames in 4 s under an animating client.)
+
+**Final code would be.** The render node able to serve an allocation — an allocation ioctl in the KMD
+(`drm_gem_dma_create` behind a `DRM_INFINIGPU_CREATE_BO`) AND the userspace that calls it, a Mesa
+driver registered for `1b36:0110`, which is also what makes `driver (null)` go away. Both halves or
+neither: adding only the ioctl changes nothing, because GBM would still not know to call it. What is
+NOT acceptable is shipping `MOZ_DISABLE_DMABUF=1` in `guest/linux/install.sh` — a per-application
+workaround for a driver defect, which silently degrades every other client the same way without
+saying so, and the next application to hit this has no such knob.
+
+
+### [ ] A113 — render path (glyph/damage blending) — 🟡 provisional · effort medium
+
+Repainted rows of a terminal come out BRIGHTER than the rest: sharp-edged rectangular bands, aligned
+to the text rows that were just redrawn, sitting over otherwise-correct output.
+
+**Why it is not final.** The owner supplied the bisect that makes this actionable: *"en Firefox, que
+asumo usa otra librería a la de gnome-shell, no parpadea"*. Firefox's own log says
+`Renderer: Software WebRender`, `is_software: true` — it rasterises on the CPU and never touches our
+driver. gnome-shell and the GTK terminal render through zink onto the A5000. So the split is not
+between font libraries, it is between CPU-rendered and GPU-rendered clients, and only ours glitches.
+The rectangular, damage-aligned shape says a repainted region is being composited with the wrong
+blend — a region blended twice, or a coverage value applied as colour. `dualSrcBlend` is NOT the
+cause: it is nowhere in the ICD, so it is reported false and subpixel-coverage blending is not being
+requested of us.
+
+**Final code would be.** The blend state a damaged region is composited with, established against a
+known-good reference rather than by eye: render the same two-pass overlap (opaque fill, then a
+partial repaint of the same rect) on the A5000 through our path and through a control, and compare
+pixels. The audit's existing MSAA/blend GPU tests are the place it belongs, so a regression shows up
+as a failing assert instead of as a screenshot someone happens to look at.

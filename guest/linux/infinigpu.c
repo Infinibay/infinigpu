@@ -1694,9 +1694,13 @@ static const struct drm_mode_config_funcs igpu_mode_config_funcs = {
 
 DEFINE_DRM_GEM_DMA_FOPS(igpu_fops);
 
-/* Render-node ioctls (DRIVER_RENDER). SUBMIT3D replays a Vulkan workload on the host GPU — the
- * guest half of the own-remoting 3D datapath. DRM_RENDER_ALLOW lets an unprivileged render-node
- * client (/dev/dri/renderD128) call it, not just the card node's DRM master. */
+/* Driver ioctls. SUBMIT3D replays a Vulkan workload on the host GPU — the guest half of the
+ * own-remoting 3D datapath.
+ *
+ * DRM_RENDER_ALLOW is kept on every one of them even though no render node is exposed today (see
+ * the DRIVER_RENDER note on igpu_drm_driver). On the primary node it restricts nothing — it is the
+ * permission a render-node client WOULD need — so leaving it in place means the day the render node
+ * comes back, the ioctls are already callable without a second, easily-forgotten edit. */
 static const struct drm_ioctl_desc igpu_ioctls[] = {
 	DRM_IOCTL_DEF_DRV(INFINIGPU_SUBMIT3D, igpu_ioctl_submit3d, DRM_RENDER_ALLOW),
 	DRM_IOCTL_DEF_DRV(INFINIGPU_SUBMIT_FORWARDED, igpu_ioctl_submit_forwarded, DRM_RENDER_ALLOW),
@@ -1705,6 +1709,41 @@ static const struct drm_ioctl_desc igpu_ioctls[] = {
 	DRM_IOCTL_DEF_DRV(INFINIGPU_GET_PARAM, igpu_ioctl_get_param, DRM_RENDER_ALLOW),
 };
 
+/* DRIVER_RENDER IS LOAD-BEARING FOR THE COMPOSITOR. Do not remove it — that was tried, measured, and
+ * reverted on 2026-07-30; this note exists so the next person does not spend the afternoon again.
+ *
+ * The temptation is real. The render node this flag creates (/dev/dri/renderD128) cannot serve an
+ * allocation, and that breaks Wayland clients (tracker A112). Measured in the guest:
+ *
+ *     /dev/dri/renderD128 -> gbm_create_device OK | gbm_bo_create NULL
+ *     /dev/dri/card0      -> gbm_create_device OK | gbm_bo_create OK
+ *     KMS: DRM_IOCTL_MODE_CREATE_DUMB failed: Permission denied
+ *     pci id for fd 4: 1b36:0110, driver (null)
+ *
+ * Two things compose into that NULL: Mesa cannot map our PCI ID to a DRI driver, so GBM falls back
+ * to the generic dumb-buffer path; and the DRM core forbids DRM_IOCTL_MODE_CREATE_DUMB to render
+ * clients (drm_ioctl.c defines it without DRM_RENDER_ALLOW — kernel policy, which a driver cannot
+ * override). The ioctl table above has no allocation entry, so a client that follows the standard
+ * zwp_linux_dmabuf path — which is what the compositor points it at — gets a device it cannot
+ * allocate on, and `gbm_create_device` SUCCEEDING means it finds out only when the allocation
+ * silently returns NULL. Firefox rendered an empty window that way, showing whatever was behind it.
+ *
+ * DROPPING THE FLAG IS NOT THE FIX. With it removed, gnome-shell cannot scan out at all:
+ *
+ *     Failed to ensure KMS FB ID on /dev/dri/card0: drmModeAddFB failed: No such file or directory
+ *
+ * repeated for every frame, and the display froze on the last pre-session framebuffer while the
+ * session itself stayed healthy (autologin fine, gnome-shell holding card0, no other errors). So
+ * mutter's own scanout buffers depend on this node existing, even though a client's dmabuf
+ * allocation on it fails — the two are not the same path, and only one of them works. Understanding
+ * that difference is the open work in A112; it is the thing to establish BEFORE touching this line
+ * again.
+ *
+ * The real end state stays what A112 says: make the render node allocable — an allocation ioctl here
+ * (drm_gem_dma_create behind a DRM_INFINIGPU_CREATE_BO) AND the userspace that calls it, a Mesa
+ * driver registered for 1b36:0110, which is also what makes `driver (null)` above go away. Both
+ * halves, or neither.
+ */
 static const struct drm_driver igpu_drm_driver = {
 	.driver_features = DRIVER_MODESET | DRIVER_ATOMIC | DRIVER_GEM | DRIVER_RENDER,
 	.fops = &igpu_fops,
