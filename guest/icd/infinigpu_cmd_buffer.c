@@ -417,6 +417,35 @@ infinigpu_CmdBeginRendering(VkCommandBuffer commandBuffer,
    }
 }
 
+/* Resolve one bound buffer range to the guest bytes it names, or NULL when it names none.
+ *
+ * This is the validity logic the submit-time gather used to run, moved to capture — where `buf` is
+ * still reachable from a live descriptor set, so the checks below test a real buffer instead of
+ * whatever the allocator left in a recycled one (see `struct infinigpu_snap_ubo`). Shared by the UBO
+ * and SSBO walks, which differ only in their wire cap.
+ *
+ * The clamp is not cosmetic: a non-conformant app can bind an explicit range that overruns the buffer,
+ * and forwarding it verbatim would read past the guest's own mapping. VK_WHOLE_SIZE is already exactly
+ * the available bytes. */
+static const uint8_t *
+infinigpu_resolve_bound_range(const struct infinigpu_buffer *buf, uint64_t offset, uint64_t range,
+                              uint32_t max_bytes, uint32_t *len_out)
+{
+   *len_out = 0;
+   if (!buf || !buf->map || offset >= buf->total_size)
+      return NULL;
+   const uint64_t avail = buf->total_size - offset;
+   uint64_t len = (range == VK_WHOLE_SIZE) ? avail : range;
+   if (len > avail)
+      len = avail;
+   if (len == 0 || len > max_bytes)
+      return NULL;
+   *len_out = (uint32_t)len;
+   /* buf->map already includes the BindBufferMemory bind offset, so add ONLY the write offset —
+    * never double-count. */
+   return (const uint8_t *)buf->map + offset;
+}
+
 /* Resolve the currently bound descriptor sets into VALUES: the images/buffers they point at RIGHT NOW,
  * in the exact order the submit-time gather (infinigpu_sync.c) forwards them. Capturing the set
  * POINTERS is not enough — zink rewrites and recycles set objects between the record and the submit,
@@ -472,45 +501,52 @@ infinigpu_capture_bindings(const struct infinigpu_cmd_buffer *cmd,
    }
    snap->texture_count = n;
 
-   /* UBOs: flattened in (set index, slot) order, the same walk the gather did. Slots are copied
-    * field-by-field (never a struct assignment — that would carry the source's padding into a buffer
-    * we need to memcmp) and verbatim, INCLUDING an unwritten slot: submit still applies the same
-    * map/offset/range validity, so an unusable one is skipped exactly where it always was. */
+   /* UBOs: flattened in (set index, slot) order, the same walk the gather did, and RESOLVED TO BYTES
+    * here — the buffer object is alive at this point by construction (we are reading the set it is
+    * bound in), which is exactly what stopped being true by submit time. See
+    * `struct infinigpu_snap_ubo` for the crash that made this a values-only snapshot. A slot that
+    * cannot yield bytes is dropped rather than recorded: submit skipped it anyway, and "can it yield
+    * bytes" is only answerable while the buffer is known to exist. */
    for (uint32_t s = 0; s < INFINIGPU_MAX_BOUND_SETS && snap->ubo_count < INFINIGPU_MAX_SET_UBOS; s++) {
       const struct infinigpu_descriptor_set *ds = cmd->bound_desc_sets[s];
       if (!ds)
          continue;
       for (uint32_t i = 0; i < ds->ubo_count && snap->ubo_count < INFINIGPU_MAX_SET_UBOS; i++) {
-         struct infinigpu_desc_ubo *u = &snap->ubos[snap->ubo_count++];
-         u->buffer = ds->ubos[i].buffer;
+         const struct infinigpu_desc_ubo *src = &ds->ubos[i];
          /* A DYNAMIC uniform buffer reads at the write's base PLUS the offset its bind supplied —
           * that is the whole point of the type, and it is resolved here because the offset belongs to
           * the bind while the base belongs to the set. Zero for a static binding, so this is the
-          * identity for every layout that has no dynamic descriptors. The submit-time gather already
-          * drops an offset past the buffer's end, so a bogus one degrades exactly as an OOB write
-          * offset always has. */
-         u->offset = ds->ubos[i].offset + cmd->bound_dyn_ubo_off[s][i];
-         u->range = ds->ubos[i].range;
-         u->binding = ds->ubos[i].binding;
+          * identity for every layout that has no dynamic descriptors. */
+         const uint64_t offset = src->offset + cmd->bound_dyn_ubo_off[s][i];
+         uint32_t len;
+         const uint8_t *data = infinigpu_resolve_bound_range(src->buffer, offset, src->range,
+                                                             65536u, &len);
+         if (!data)
+            continue;
+         struct infinigpu_snap_ubo *u = &snap->ubos[snap->ubo_count++];
+         u->data = data;
+         u->len = len;
+         u->binding = src->binding;
          /* The set index the flatten is walking — the one piece of the identity the flattened array
           * would otherwise destroy, and the one the host needs to route by (ABI 0.31). */
          u->set = s;
-         u->dynamic = ds->ubos[i].dynamic;
       }
    }
 
-   /* SSBO: the wire carries exactly one, so the first bound set holding one wins (submit validates it,
-    * as it did before — a set whose SSBO turns out unusable no longer lets a later set's take its
-    * place, which is the price of resolving at record time). */
+   /* SSBO: the wire carries exactly one, so the first bound set holding one wins. Resolved here for the
+    * same reason as the UBOs. A set whose SSBO turns out unusable no longer lets a later set's take its
+    * place — that was already true when the resolve moved to record time, and it stays true. */
    for (uint32_t s = 0; s < INFINIGPU_MAX_BOUND_SETS; s++) {
       const struct infinigpu_descriptor_set *ds = cmd->bound_desc_sets[s];
       if (!ds || !ds->ssbo_buffer)
          continue;
-      snap->ssbo_buffer = ds->ssbo_buffer;
-      /* Same per-bind dynamic offset the UBOs get above. */
-      snap->ssbo_offset = ds->ssbo_offset + cmd->bound_dyn_ssbo_off[s];
-      snap->ssbo_range = ds->ssbo_range;
-      snap->ssbo_binding = ds->ssbo_binding;
+      /* Matches the host's MAX_SSBO_BYTES; maxStorageBufferRange is >= 128 MiB, so this is the wire's
+       * cap and not the API's. Same per-bind dynamic offset the UBOs get above. */
+      snap->ssbo_data = infinigpu_resolve_bound_range(ds->ssbo_buffer,
+                                                      ds->ssbo_offset + cmd->bound_dyn_ssbo_off[s],
+                                                      ds->ssbo_range, 16u * 1024u * 1024u,
+                                                      &snap->ssbo_len);
+      snap->ssbo_binding = snap->ssbo_data ? ds->ssbo_binding : 0u;
       break;
    }
 }

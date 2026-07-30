@@ -102,14 +102,43 @@ echo ">> device binary published → ${OUT}/bin/infinigpu-device"
 # we ship SOURCE (kernel-version-independent), not a prebuilt .ko. Only runs when the
 # shared infinibay_base volume is mounted (INFINIBAY_BASE_DIR layout).
 GD_BASE="${INFINIBAY_BASE_DIR:-/opt/infinibay}/gpu-driver/linux"
+VW_BASE="${INFINIBAY_BASE_DIR:-/opt/infinibay}/gpu-viewer/linux"
 if [ -d "${INFINIBAY_BASE_DIR:-/opt/infinibay}" ]; then
-  mkdir -p "${GD_BASE}"
+  # THE HOST ARTIFACTS ARE REQUIRED, NOT OPTIONAL.
+  #
+  # Two of the things staged here are built on the HOST, not in this container, and this script only
+  # publishes them: the Vulkan ICD (a compiled Mesa-tree artifact — see the roadmap's item 12 ruling
+  # that provisioning belongs at the host build, not in Dockerfile.builder) and the native viewer
+  # (links the desktop's own windowing/GL stack). `guest/icd/build.sh` + `stage-icd.sh` and
+  # `cargo build --release -p infinigpu-viewer` produce them; `iby gpu build` runs both before
+  # invoking this script, so on the supported path they are always present.
+  #
+  # Both used to be MISSING-IS-FINE: a note on stdout and the bundle shipped anyway. That published a
+  # guest bundle with a kernel module and no Vulkan driver — i.e. a "GPU VM" with no GPU — and the
+  # failure surfaced in-guest hours later with nothing pointing back here. Absence is now fatal
+  # BEFORE anything is written, because an operator who has to be told twice has already deployed.
+  need=()
+  [ -f "${SRC}/target/icd/libvulkan_infinigpu.so" ] || need+=("target/icd/libvulkan_infinigpu.so")
+  [ -f "${SRC}/target/icd/infinigpu_icd.json" ]     || need+=("target/icd/infinigpu_icd.json")
+  [ -f "${SRC}/guest/icd/infinigpu_tri_test.c" ]    || need+=("guest/icd/infinigpu_tri_test.c")
+  [ -f "${SRC}/guest/icd/infinigpu_tri_spv.h" ]     || need+=("guest/icd/infinigpu_tri_spv.h")
+  [ -x "${SRC}/target/release/infinigpu-viewer" ]   || need+=("target/release/infinigpu-viewer")
+  if [ "${#need[@]}" -ne 0 ]; then
+    echo "!! host-built artifacts missing from the mounted source tree — refusing to publish a partial bundle:"
+    for f in "${need[@]}"; do echo "   - ${f}"; done
+    echo "!! produce them on the host, then re-run:"
+    echo "     bash guest/icd/stage-icd.sh                     # ICD + manifest"
+    echo "     cargo build --release -p infinigpu-viewer       # desktop viewer"
+    echo "!! or run \`iby gpu build\`, which performs both steps for you."
+    exit 1
+  fi
+
+  mkdir -p "${GD_BASE}" "${VW_BASE}"
   # Assemble the guest bundle: the DKMS kernel-module SOURCE (built in-guest on first
   # boot) PLUS the prebuilt Vulkan ICD (libvulkan_infinigpu.so + manifest) and the
-  # validation app. The ICD is a compiled Mesa-tree artifact — NOT in-guest buildable —
-  # so it ships prebuilt, reused from the host build under /src (mirrors the viewer at
-  # target/release/infinigpu-viewer; produce it with guest/icd/build.sh + stage-icd.sh).
+  # validation app.
   STAGE="$(mktemp -d)"
+  trap 'rm -rf "${STAGE}"' EXIT
   cp "${SRC}/guest/linux/infinigpu.c" "${SRC}/guest/linux/Makefile" \
      "${SRC}/guest/linux/dkms.conf" "${SRC}/guest/linux/install.sh" "${STAGE}/"
   # The render-node uAPI header infinigpu.c includes ("infinigpu_drm.h") lives in
@@ -117,28 +146,23 @@ if [ -d "${INFINIBAY_BASE_DIR:-/opt/infinibay}" ]; then
   # .c (the quote-include then resolves it locally). Without it the in-guest DKMS build
   # fails `fatal error: infinigpu_drm.h: No such file or directory` and the .ko never loads.
   cp "${SRC}/guest/include/infinigpu_drm.h" "${STAGE}/"
-  if [ -f "${SRC}/target/icd/libvulkan_infinigpu.so" ] && [ -f "${SRC}/target/icd/infinigpu_icd.json" ]; then
-    cp "${SRC}/target/icd/libvulkan_infinigpu.so" "${SRC}/target/icd/infinigpu_icd.json" "${STAGE}/"
-    cp "${SRC}/guest/icd/infinigpu_tri_test.c" "${SRC}/guest/icd/infinigpu_tri_spv.h" "${STAGE}/" 2>/dev/null || true
-    echo ">> including prebuilt Vulkan ICD (+ validation app) in the guest bundle"
-  else
-    echo ">> (no prebuilt ICD at ${SRC}/target/icd — guest gets the DRM module only; run guest/icd/build.sh + stage-icd.sh)"
-  fi
-  tar -czf "${GD_BASE}/source.tar.gz" -C "${STAGE}" .
-  rm -rf "${STAGE}"
+  cp "${SRC}/target/icd/libvulkan_infinigpu.so" "${SRC}/target/icd/infinigpu_icd.json" "${STAGE}/"
+  cp "${SRC}/guest/icd/infinigpu_tri_test.c" "${SRC}/guest/icd/infinigpu_tri_spv.h" "${STAGE}/"
+  echo ">> including prebuilt Vulkan ICD (+ validation app) in the guest bundle"
+
+  # PUBLISH ATOMICALLY. ${GD_BASE} is a SERVE path: the backend streams it to a booting GPU VM at
+  # GET /gpu-driver/linux/source. Writing the tarball in place means a guest that starts downloading
+  # mid-build gets a truncated archive and fails `tar xzf` with no useful error. The temp file lives
+  # in the destination directory so the rename is same-filesystem, hence atomic (a /tmp staging file
+  # would make `mv` a copy, reintroducing the torn read).
+  tar -czf "${GD_BASE}/.source.tar.gz.new" -C "${STAGE}" .
+  mv -f "${GD_BASE}/.source.tar.gz.new" "${GD_BASE}/source.tar.gz"
   echo ">> staged Linux guest bundle → ${GD_BASE}/source.tar.gz"
 
-  # Stage the native viewer (desktop client) for the Settings download. Reuse a
-  # host-built binary if one is present under the mounted source tree; the
-  # in-container cross-build is a follow-up. Non-fatal — viewer download 404s until staged.
-  VW_BASE="${INFINIBAY_BASE_DIR:-/opt/infinibay}/gpu-viewer/linux"
-  if [ -x "${SRC}/target/release/infinigpu-viewer" ]; then
-    mkdir -p "${VW_BASE}"
-    install -m 0755 "${SRC}/target/release/infinigpu-viewer" "${VW_BASE}/infinigpu-viewer"
-    echo ">> staged Linux viewer (host build) → ${VW_BASE}/infinigpu-viewer"
-  else
-    echo ">> (no host-built infinigpu-viewer at ${SRC}/target/release; viewer download will 404 until built)"
-  fi
+  # The native viewer (desktop client) for the Settings download — same serve path, same rule.
+  install -m0755 -T "${SRC}/target/release/infinigpu-viewer" "${VW_BASE}/.infinigpu-viewer.new"
+  mv -f "${VW_BASE}/.infinigpu-viewer.new" "${VW_BASE}/infinigpu-viewer"
+  echo ">> staged Linux viewer (host build) → ${VW_BASE}/infinigpu-viewer"
 else
   echo ">> (infinibay_base not mounted; skipped staging the guest driver + viewer)"
 fi

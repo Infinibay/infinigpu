@@ -550,6 +550,30 @@ struct infinigpu_desc_ubo {
    bool dynamic;
 };
 
+/* One uniform buffer as a SEGMENT SNAPSHOT holds it: the bytes, already resolved.
+ *
+ * WHY THIS IS NOT `struct infinigpu_desc_ubo`. That type is a REFERENCE — a `struct infinigpu_buffer *`
+ * plus an offset/range to be interpreted later. A snapshot that stored one dereferenced that pointer at
+ * SUBMIT time, milliseconds after capture, to read `->map` and `->total_size`. It crashed a live GNOME
+ * session: `memcpy(dst, src=0xd901, 16)` in the gather, because the buffer object had been recycled in
+ * between and its `map` field now held whatever the allocator left there. `map` was non-NULL and
+ * `total_size` compared greater than the offset, so every validity check the gather performs passed on
+ * garbage — the checks can only test the CONTENTS of a struct they have already been handed, never
+ * whether it is still a buffer.
+ *
+ * The fix is the invariant the snapshot was introduced for and already applies to textures (which hold
+ * a resolved VkImage + swizzle, not a `struct infinigpu_image_view *`): a snapshot holds VALUES. The
+ * validity/clamp logic moves to capture, where the set and the buffer are both live by construction,
+ * and submit consumes a plain pointer+length it does not have to trust. What remains is the mapping
+ * itself staying valid from record to submit — the same, far narrower requirement the vertex and index
+ * data have always had. */
+struct infinigpu_snap_ubo {
+   const uint8_t *data;   /* buffer->map + write offset, already range-checked */
+   uint32_t len;          /* clamped to the bytes actually mapped past that offset; never 0 */
+   uint32_t binding;
+   uint32_t set;
+};
+
 /* One sampled texture bound in a descriptor set: its image + sampler + the dstBinding the sampled image
  * was written at (image@binding, sampler@binding+1). A real material shader binds several. */
 /* How many sampled textures ONE forwarded draw carries, across every bound set.
@@ -627,14 +651,16 @@ struct infinigpu_desc_snapshot {
    struct infinigpu_bound_texture textures[INFINIGPU_MAX_SET_TEXTURES];
    uint32_t texture_count;
    /* The uniform buffers across every bound set, flattened in (set index, slot) order — the order the
-    * gather walked them in. Slots are copied verbatim (an unwritten one has buffer == NULL); submit
-    * applies the same map/offset/range validity it always did. */
-   struct infinigpu_desc_ubo ubos[INFINIGPU_MAX_SET_UBOS];
+    * gather walked them in. RESOLVED TO BYTES here, not to a buffer reference: see
+    * `struct infinigpu_snap_ubo`. An unusable slot is dropped at capture rather than carried and
+    * skipped at submit, because after the resolve "unusable" is decidable exactly where the buffer is
+    * still known to be alive. The forwarded count is unchanged — submit skipped those slots anyway. */
+   struct infinigpu_snap_ubo ubos[INFINIGPU_MAX_SET_UBOS];
    uint32_t ubo_count;
-   /* The wire carries exactly ONE storage buffer, so the first bound set holding one wins. */
-   struct infinigpu_buffer *ssbo_buffer;
-   uint64_t ssbo_offset;
-   uint64_t ssbo_range;
+   /* The wire carries exactly ONE storage buffer, so the first bound set holding one wins. Resolved to
+    * bytes for the same reason as the UBOs above; `ssbo_len == 0` ⇒ none usable. */
+   const uint8_t *ssbo_data;
+   uint32_t ssbo_len;
    uint32_t ssbo_binding;
 };
 

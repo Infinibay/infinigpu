@@ -2136,28 +2136,20 @@ infinigpu_replay_cmdlist(struct infinigpu_device *dev, struct infinigpu_cmd_buff
     * the same binding number no longer collide on the host. The snapshot is capped at
     * INFINIGPU_MAX_SET_UBOS, so an overflowing bind drops the tail exactly as before. */
    struct ForwardedUbo ubos[INFINIGPU_MAX_SET_UBOS];
-   uint32_t ubo_count = 0;
+   uint32_t ubo_count = cmd->desc_snap.ubo_count;
    size_t ubo_total_bytes = 0;
-   for (uint32_t i = 0; i < cmd->desc_snap.ubo_count; i++) {
-      const struct infinigpu_desc_ubo *du = &cmd->desc_snap.ubos[i];
-      if (!du->buffer || !du->buffer->map || du->offset >= du->buffer->total_size)
-         continue;
-      /* Clamp the range to the bytes actually mapped past the write offset (a non-conformant app can
-       * bind an explicit range that overruns the buffer → an OOB read of the guest's own memory).
-       * VK_WHOLE_SIZE is already exactly the available bytes. */
-      uint64_t uavail = du->buffer->total_size - du->offset;
-      uint64_t range = (du->range == VK_WHOLE_SIZE) ? uavail : du->range;
-      if (range > uavail)
-         range = uavail;
-      if (range == 0 || range > 65536)
-         continue;
-      ubos[ubo_count].data = (const uint8_t *)du->buffer->map + du->offset;
-      ubos[ubo_count].len = (uint32_t)range;
-      ubos[ubo_count].binding = du->binding;
-      /* ABI 0.31: forward the SET too. The comment above used to end "the wire has no set index, so
-       * two sets that bind a uniform block at the SAME binding number still collide on the host" —
-       * this is that wire change. */
-      ubos[ubo_count].set = du->set;
+   for (uint32_t i = 0; i < ubo_count; i++) {
+      const struct infinigpu_snap_ubo *du = &cmd->desc_snap.ubos[i];
+      /* Already resolved and clamped at capture time — the map/offset/range validity that used to live
+       * here moved to infinigpu_resolve_bound_range, because it can only be answered while the buffer
+       * is still alive. Nothing here dereferences a descriptor or a buffer object. */
+      ubos[i].data = du->data;
+      ubos[i].len = du->len;
+      ubos[i].binding = du->binding;
+      /* ABI 0.31: forward the SET too — without it the host received a binding NUMBER and routed it to
+       * the lowest set declaring that binding, so zink's push set and material set (both binding 0)
+       * collapsed onto one and a draw read another draw's matrices. */
+      ubos[i].set = du->set;
       /* A draw whose shader DERIVES its texture coordinates (glamor's composite computes them from
        * the vertex position and a uniform transform, so the pipeline declares a single vec2
        * attribute) lives or dies by this block: a uniform that arrives zeroed collapses every
@@ -2165,37 +2157,20 @@ infinigpu_replay_cmdlist(struct infinigpu_device *dev, struct infinigpu_cmd_buff
        * floats are enough to tell a plausible transform from a block of zeros. */
       if (igpu_trace_enabled()) {
          float f[4] = { 0 };
-         memcpy(f, ubos[ubo_count].data, MIN2((size_t)range, sizeof f));
-         IGPU_TRACE("ubo%u bind=%u len=%u f=[%.4f %.4f %.4f %.4f]", ubo_count, du->binding,
-                    (unsigned)range, f[0], f[1], f[2], f[3]);
+         memcpy(f, du->data, MIN2((size_t)du->len, sizeof f));
+         IGPU_TRACE("ubo%u bind=%u len=%u f=[%.4f %.4f %.4f %.4f]", i, du->binding,
+                    (unsigned)du->len, f[0], f[1], f[2], f[3]);
       }
-      ubo_count++;
-      ubo_total_bytes += 8u + (size_t)range;  /* wire record = [binding u32][len u32] + bytes */
+      ubo_total_bytes += 8u + (size_t)du->len;  /* wire record = [binding u32][len u32] + bytes */
    }
 
-   /* Phase-2c storage buffer (SSBO): identical to the UBO capture but STORAGE_BUFFER and a far larger
-    * cap (matches host MAX_SSBO_BYTES = 16 MiB; maxStorageBufferRange is >= 128 MiB). Read-only — the
-    * host never writes it back. Same OOB-read clamp as the UBO (an app's explicit range may overrun).
+   /* Phase-2c storage buffer (SSBO): STORAGE_BUFFER, read-only — the host never writes it back. Like
+    * the UBOs, resolved and clamped at capture time (16 MiB cap, matching the host's MAX_SSBO_BYTES).
     * The wire carries exactly ONE storage buffer; the snapshot already picked the first bound set that
     * had one, so a second one bound in a later set is dropped rather than silently replacing it. */
-   const uint8_t *ssbo = NULL;
-   uint32_t ssbo_len = 0;
-   uint32_t ssbo_binding = 0;
-   {
-      const struct infinigpu_desc_snapshot *snap = &cmd->desc_snap;
-      if (snap->ssbo_buffer && snap->ssbo_buffer->map &&
-          snap->ssbo_offset < snap->ssbo_buffer->total_size) {
-         uint64_t savail = snap->ssbo_buffer->total_size - snap->ssbo_offset;
-         uint64_t range = (snap->ssbo_range == VK_WHOLE_SIZE) ? savail : snap->ssbo_range;
-         if (range > savail)
-            range = savail;
-         if (range > 0 && range <= (16u * 1024u * 1024u)) {
-            ssbo = (const uint8_t *)snap->ssbo_buffer->map + snap->ssbo_offset;
-            ssbo_len = (uint32_t)range;
-            ssbo_binding = snap->ssbo_binding;
-         }
-      }
-   }
+   const uint8_t *ssbo = cmd->desc_snap.ssbo_data;
+   const uint32_t ssbo_len = cmd->desc_snap.ssbo_len;
+   const uint32_t ssbo_binding = cmd->desc_snap.ssbo_binding;
 
    /* Payload COMPOSITION (ABI 0.24 instrumentation). `payload_bytes` alone cannot say whether a
     * ~400 KiB segment is geometry, indices or uniforms, and the batch byte budget is a decision about

@@ -305,6 +305,24 @@ PROFCONF
   # was dropped would keep forcing mutter onto gles2 forever — and this script is documented as safe
   # to re-run, which is worth nothing if re-running does not undo what it used to write.
   rm -f "$ENVD/95-infinigpu-cogl-driver.conf"
+  # LEAVE THE GUEST IN A NON-DEBUG STATE.
+  #
+  # INFINIGPU_DEBUG and INFINIGPU_ICD_PERF are diagnostic opt-ins the ICD reads from the environment.
+  # A live-debugging session drops them into /etc/environment.d, where systemd picks them up for
+  # EVERY user session — so they outlive the investigation, silently, and the next person sees a
+  # desktop where every GL app floods its stderr. That is not only noise: IGPU_TRACE's own comment
+  # measures it as a frame-rate tax (a 1080p GNOME frame is ~20 passes of several draws, one fprintf
+  # each, all into the session journal), and infinigpu_perf flushes a histogram block every N submits
+  # on top of that. An install must therefore CLEAR them, for the same reason it clears the old
+  # COGL_DRIVER pin: this script is documented as safe to re-run, and a re-run that leaves a
+  # hand-placed debug flag in place has not restored a known state.
+  #
+  # To re-enable deliberately, write the flag where it belongs to ONE investigation — the shell you
+  # are testing from (`INFINIGPU_DEBUG=1 INFINIGPU_ICD_PERF=1 <app>`), not the whole machine.
+  for stale_dbg in 91-infinigpu-debug 92-infinigpu-debug 96-infinigpu-icd-perf; do
+    [ -e "$ENVD/$stale_dbg.conf" ] && log "[OK] cleared leftover debug drop-in $stale_dbg.conf (was taxing every GL app)"
+    rm -f "$ENVD/$stale_dbg.conf"
+  done
   log "[OK] OpenGL default → zink→infinigpu (A5000); llvmpipe is no longer the default GL path"
   log "[OK] Cogl backend auto-selected (gl3 at GL >= 3.1); no COGL_DRIVER pin is written"
 
@@ -320,7 +338,12 @@ PROFCONF
     fi
   fi
 else
-  log "[INFO] no Vulkan ICD in bundle — DRM display only, no guest Vulkan"
+  # NOT a supported configuration. deploy/build-into.sh refuses to publish a bundle without the ICD
+  # (it exits 1 naming the missing files), so reaching here means the bundle was hand-assembled or
+  # truncated in transit. Saying "[INFO] DRM display only" made a broken deploy read like a mode —
+  # the VM came up with a display and no GPU, and the log gave no reason to look at the bundle.
+  log "[WARN] no Vulkan ICD in this bundle — the guest gets a DRM display and NO GPU."
+  log "[WARN] the bundle is incomplete: re-run \`iby gpu build\` on the host and reinstall."
 fi
 
 log "=== done (module builds + loads on next boot as the guest's DRM display) ==="

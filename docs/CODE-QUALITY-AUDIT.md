@@ -31,17 +31,17 @@ code, stale docs, naming.
 independent passes that converged). They are kept separate and closed together, because each states a
 consequence the others do not.
 
-**Progress: 85/105 closed.** No 🔴 remains open: A063 (multiple render targets) was the last one, and it was BUILT — the alternative the owner ruled out was to retract `maxColorAttachments`.
+**Progress: 87/109 closed.** No 🔴 remains open. Four findings (A106–A109) were added on 2026-07-30 from a live GNOME session on the A5000 rather than from reading; A106 was a 🔴 that crashed the desktop and is closed.
 
 
 | Component | Total | Closed | Open | 🔴 open |
 |---|---:|---:|---:|---:|
-| Guest ICD (the Vulkan driver inside the VM) | 28 | 21 | 7 | 0 |
-| Guest KMD (the DRM kernel module) | 13 | 12 | 1 | 0 |
+| Guest ICD (the Vulkan driver inside the VM) | 30 | 22 | 8 | 0 |
+| Guest KMD (the DRM kernel module) | 14 | 12 | 2 | 0 |
 | Wire ABI and ring | 6 | 5 | 1 | 0 |
 | Host device server (vfio-user PCI model) | 17 | 16 | 1 | 0 |
 | Host replay (Vulkan execution on the real GPU) | 22 | 16 | 6 | 0 |
-| Encode and viewer | 9 | 7 | 2 | 0 |
+| Encode and viewer | 10 | 7 | 3 | 0 |
 | Other crates | 5 | 4 | 1 | 0 |
 | Guest Windows IDD | 1 | 0 | 1 | 0 |
 | Deploy and packaging | 3 | 3 | 0 | 0 |
@@ -1292,7 +1292,7 @@ everything outside `bin/` is data and copied in place, while each executable and
 goes through a temp name + `patchelf` + `mv -f`, so a running VM keeps its old inode and the next spawn
 gets the new one.
 
-### [ ] A062 — `deploy/build-into.sh:85` — 🟡 provisional · effort medium
+### [x] A062 — `deploy/build-into.sh:85` — 🟡 provisional · effort medium
 
 The guest driver bundle is tarred and published to the path the backend serves (`${GD_BASE}/source.tar.gz`, line 92) unconditionally, whether or not the prebuilt Vulkan ICD was found at `${SRC}/target/icd/`; a missing ICD only prints a note (line 90) and the build still exits 0.
 
@@ -1303,6 +1303,29 @@ The guest driver bundle is tarred and published to the path the backend serves (
 
 ## Cross-cutting (build hygiene)
 
+**Closed — `build-into.sh` is a publisher, and a publisher that cannot publish a whole artifact fails.**
+Both host-built inputs (the Vulkan ICD + manifest + validation app, and the native viewer) are now
+checked BEFORE anything is written, and their absence exits 1 naming the missing paths and the two
+commands that produce them. The note-and-ship-anyway branch is gone, so a guest bundle can no longer
+reach the serve path with a kernel module and no Vulkan driver.
+
+Two things came with it, because they are the same rule:
+
+- **The manual step is now performed by the pipeline.** The tracker's other option — build the ICD
+  inside `Dockerfile.builder` — contradicts a settled decision (roadmap item 12: *"The ICD is a **host**
+  artifact bundled by `deploy/build-into.sh` (not built inside the Docker builder), so provisioning
+  belongs at the host build"*). So the sequencing moved to where sequencing lives: `iby gpu build` runs
+  `guest/icd/stage-icd.sh` and `cargo build --release -p infinigpu-viewer` before invoking the
+  container builder, each with its own actionable error. Forgetting the out-of-band step is no longer
+  possible, which is what makes the new hard failure reasonable rather than obstructive.
+- **The publish is atomic.** `${GD_BASE}` is a SERVE path — the backend streams it to a booting GPU VM
+  at `GET /gpu-driver/linux/source`. `tar -czf` straight into it meant a guest that started downloading
+  mid-build got a truncated archive and failed `tar xzf` with no useful error. The tarball and the
+  viewer are now written to a temp name IN THE DESTINATION DIRECTORY (same filesystem, so the rename is
+  atomic) and `mv -f`'d into place. Also `guest/linux/install.sh` no longer reports a bundle with no ICD
+  as `[INFO] DRM display only` — that made a broken deploy read like a supported mode while the VM came
+  up with a display and no GPU; it is now a `[WARN]` that names the cause and the fix.
+
 ### [x] A105 — `crates/` (workspace-wide) — 🔵 polish · effort medium
 
 `cargo clippy --workspace --all-targets` reported 153 warnings and `cargo doc --workspace --no-deps` another 33, so neither tool could be used as a gate: a warning introduced by the next change would arrive into a screenful of pre-existing ones and be invisible.
@@ -1312,3 +1335,117 @@ The guest driver bundle is tarred and published to the path the backend serves (
 **Final code would be.** Both commands clean, so both can gate. The auto-fixable lints applied; the ones that are a genuine judgment call (`too_many_arguments` on two functions whose arguments have no natural grouping) carry an `#[allow]` with the reasoning written next to it, not a bare suppression. Prose that markdown would misread is rewrapped or fenced rather than indented to satisfy the linter — clippy's own suggestion for the `+ ` case was to indent 70 lines of prose under a phantom bullet, which would have made the rendering worse while making the warning go away.
 
 **Closed — cargo clippy --workspace --all-targets and cargo doc --workspace --no-deps both report ZERO warnings, so both are usable as gates now. Fixed rather than suppressed: four doc lines starting with '+ ' (markdown bullets that swallowed the ABI changelog and a layout diagram), the diagram and the input-protocol shape fenced as code, real lists separated from the prose paragraphs that follow them, 33 intra-doc links qualified (crate::wire::X inside nested modules, infinigpu_abi::wire::X across crates) and one that named a method that never existed (HostGpu::audit_capture → the private image_capture, in code font). The judgment calls are documented where they are made: two #[allow(clippy::too_many_arguments)] with the reasoning, and one #![allow(rustdoc::private_intra_doc_links)] per crate saying these docs are internal engineering documentation whose most useful cross-references point at private items**
+
+## Found while validating the live desktop (2026-07-30)
+
+These four came out of a live GNOME session on the A5000, not from reading. They are recorded here
+because three of them are exactly the shape this audit exists to remove — a documented invariant that
+was applied to one type and not to the one next to it, and two numbers that disagree with each other
+while every log stays clean.
+
+### [x] A106 — `guest/icd/infinigpu_private.h:644` + `infinigpu_sync.c:2141` — 🔴 risk · effort medium
+
+The segment descriptor snapshot stored uniform and storage buffers as REFERENCES — a
+`struct infinigpu_buffer *` plus offset/range — and the submit-time gather dereferenced that pointer,
+milliseconds later, to read `->map` and `->total_size`.
+
+**Why it was not final.** The snapshot type exists precisely to stop this. Its own comment says so:
+*"Capturing the set POINTERS is not enough — zink rewrites and recycles set objects between the record
+and the submit, so a segment that only holds pointers gathers whatever those sets were rebuilt into
+later"*, and the texture slots follow it (they resolve the view down to an image + a packed swizzle at
+capture). The buffer slots did not. The invariant was stated once and implemented for half the fields.
+
+It crashed a live desktop. Launching Firefox in a GNOME session on the A5000 killed `gnome-shell` with
+`SIGSEGV` (`org.gnome.Shell@ubuntu.service: Main process exited, code=dumped, status=11/SEGV`), taking
+the whole session back to the greeter. The backtrace names the line:
+
+```
+#6  memcpy (__dest=0x78a6ce4f69b0, __src=0xd901, __len=16)
+#7  infinigpu_replay_cmdlist (...) at infinigpu_sync.c:2168
+#8  infinigpu_forward_current_pass (...)
+#11 infinigpu_queue_submit (...)
+```
+
+`__src=0xd901` is not an address, it is a leftover value: the buffer object had been recycled between
+capture and submit, and its `map` field now held whatever the allocator left there. Every validity
+check the gather performs — `map != NULL`, `offset < total_size`, the range clamp — passed, because
+those checks can only test the CONTENTS of a struct they have already been handed, never whether it is
+still a buffer. `INFINIGPU_DEBUG` decided only WHICH read faulted first (the four-float trace at 2168
+rather than the encoder's copy of the whole block); it was not the cause.
+
+**Closed — the snapshot holds values for buffers too.** New `struct infinigpu_snap_ubo` carries
+`{data, len, binding, set}`; the map/offset/range validity and the OOB clamp moved into
+`infinigpu_resolve_bound_range()`, called from `infinigpu_capture_bindings` where the buffer is
+reachable from a live descriptor set by construction. Submit now consumes a pointer and a length it
+does not have to trust — it dereferences no descriptor and no buffer object. The SSBO got the same
+treatment (`ssbo_data` / `ssbo_len` replace `ssbo_buffer` / `ssbo_offset` / `ssbo_range`). A slot that
+cannot yield bytes is dropped at capture instead of carried and skipped at submit, because after the
+resolve "unusable" is only decidable where the buffer still exists; the forwarded count is unchanged,
+since submit skipped those slots anyway. `memcmp`-ability is preserved: the fields are assigned
+individually into a `memset`-zeroed snapshot, and `data`/`len` are deterministic functions of the same
+inputs the old identity fields were, so `infinigpu_state_differs` splits segments exactly where it did.
+
+Validated live: `gnome-shell` now survives launching Firefox (same pid before and after, 13 Firefox
+processes, no new `/var/crash` entry), and `infinigpu-tri-test` returns bit-identical pixel counts
+(11858 lit / 53678 background) — the UBO path renders the same, it just no longer trusts a stale
+pointer. What remains required is only that the MAPPING stay valid from record to submit, which is the
+same, far narrower requirement the vertex and index data have always had.
+
+### [ ] A107 — `guest/icd/infinigpu_private.h:630` — 🟡 provisional · effort large
+
+The same snapshot still holds `struct infinigpu_image *` and `struct infinigpu_sampler *` as pointers,
+and submit dereferences both (`ti->vk.format`, the sampler state, the blob `res_id` cached on the
+image).
+
+**Why it is not final.** It is the residual half of A106's class, and it is NOT closable the same way.
+Images cannot be resolved to values: the gather deliberately MUTATES the image at submit (the host blob
+`res_id` is cached on it, which is what lets an 8 MiB window texture be forwarded by reference instead
+of blowing the 1 MiB contiguous-DMA cap), so the object itself is load-bearing, not just its contents.
+So this one rests on a real Vulkan guarantee — an app must not destroy an image or sampler referenced by
+a recorded command buffer — where A106 rested on an unstated hope about buffer recycling.
+
+**Final code would be.** The guarantee written down where the pointers are declared, and the difference
+from the buffer case stated, so the next reader does not "fix" this by copying A106's approach onto a
+type that cannot take it. If a future crash implicates it, the answer is a keep-alive reference taken at
+capture and released after submit, not a value copy.
+
+### [ ] A108 — `crates/infinigpu-pixel` + the encoder's frame pacing — 🟡 provisional · effort medium
+
+The console stream advertises three different frame rates at once. Measured on a live 1080p desktop
+(424 access units captured from `ws://…:6120` over 6.00 s):
+
+| what | value |
+|---|---|
+| delivery (wall clock) | **70.6 fps** |
+| the stream's own PTS timeline | **60.0 fps** (p50 step 16666 µs) |
+| the SPS's declared frame rate | **25 fps** |
+
+**Why it is not final.** Any client has to reconcile them and every way of doing so is visible. Pacing
+on PTS means dropping ~10 frames a second; rendering on arrival runs 17.6 % fast and then has to
+correct; trusting the SPS gives 25 fps against a 71 fps arrival rate. Inter-arrival was p50 13 ms,
+p95 17 ms, p99 30 ms and **max 251 ms** — a quarter-second stall inside a six-second window — and the
+sequence numbers show 2 gaps, i.e. frames dropped server-side. Content is NOT the problem: per-frame
+average luma across the same 423 decoded frames stayed within 62.06–62.20 (range 0.14/255, max
+frame-to-frame step 0.13), so the encoded pixels are steady and any flicker a viewer shows is
+introduced downstream of the encoder.
+
+**Final code would be.** One rate, asserted in one place: the SPS timing, the PTS step and the emission
+cadence all derive from the same configured target, with a test that captures N access units and fails
+if the three disagree. The 251 ms outlier is a separate measurement — it wants the stall located
+(encoder respawn, WS backpressure, or a present that missed) before anything is changed.
+
+### [ ] A109 — `guest/linux/infinigpu.c` (KMS vblank reporting) — 🟡 provisional · effort medium
+
+mutter logs `Invalid sequence for VSYNC frame info` against our KMS driver during a normal desktop
+session.
+
+**Why it is not final.** mutter's frame clock paces composition on the vblank sequence and timestamp it
+reads back from the driver; a sequence it rejects means it falls back to a guessed cadence, which is a
+plausible cause of visible judder that leaves every log clean and every submit-level statistic healthy —
+the exact failure shape this audit was written to remove. It is also cheap to be wrong about: the
+message is a mutter-side complaint, so the first step is establishing which of our vblank fields it
+objects to, not changing them.
+
+**Final code would be.** The KMS vblank path reports a monotonically increasing sequence with a
+timestamp on the same clock mutter reads (`CLOCK_MONOTONIC`), and the message is gone — verified by
+running a session and grepping the journal, since there is no unit test for a compositor's opinion.
