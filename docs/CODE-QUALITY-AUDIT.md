@@ -2078,6 +2078,48 @@ partial repaint of the same rect) on the A5000 through our path and through a co
 pixels. The audit's existing MSAA/blend GPU tests are the place it belongs, so a regression shows up
 as a failing assert instead of as a screenshot someone happens to look at.
 
+**ISOLATED TO THE CLIPPED-REDRAW PATH, and it is not a blend problem (2026-07-30).** The entry above
+reasoned from "brighter bands" toward a blend defect. With a reproducer that names the pixels instead
+of describing them — a terminal printing numbered lines — what is actually on screen is sharper and
+different: rows from TWO scroll positions at once, with a run simply missing. One captured frame reads
+
+```
+linea 1130 … linea 1131  linea 1132  linea 1141  linea 1142 …
+```
+
+so rows 1133–1140 were never repainted and still carry older content. Nothing is blended wrongly;
+some rows are STALE.
+
+**It is not the stream.** Losing P-frames produces the same look (that is A110's signature), so the
+last IDR was extracted from the capture and decoded IN ISOLATION — one access unit, no reference
+chain to inherit anything from. It shows the same broken row sequence (4645–4655 then 4672–4683). The
+host composited that frame.
+
+**It is the compositor's PARTIAL repaint.** Setting `CLUTTER_PAINT=disable-clipped-redraws` — which
+makes mutter repaint whole stage frames instead of only damaged clips, and nothing else — makes the
+rows contiguous (1285…1306, with only the newest line differing, which is a live scroll doing its
+job). Removed again immediately: it is a diagnostic, and shipping it would be exactly the kind of
+global workaround this audit exists to remove.
+
+So the defect is that **when the compositor repaints only PART of its buffer, the untouched part does
+not come back correctly**. That is the `PassLoad` decision: a partial repaint must resume from what
+THAT buffer previously held, and something is resuming from something else. Two candidates worth
+separating before touching code, because they demand different fixes — the host surface for that
+target no longer holds that buffer's prior frame (eviction, or a rotation wider than the cache), or
+the guest ICD asks for `Resident` where it should ask to be seeded from the buffer's guest pages.
+
+**Two things ruled out on the way, so nobody re-runs them.** The damage-area render-pass narrowing is
+NOT involved: `INFINIGPU_DAMAGE_AREA` defaults off and is unset in the running device, so the render
+area is always full frame. And the present source is NOT stale: with `INFINIGPU_PRESENT_VERIFY=30`
+live, 700 audits gave `hit=677 exact=634`, and every one of the 43 non-exact audits carries
+`valid=false` — the surface held no finished render, so nothing was compared. "Not measured", not
+"diverged".
+
+**A SECOND, SEPARATE DEFECT is visible in the same captures and does NOT respond to the redraw
+change**: the window's titlebar comes out doubled, with a fan of diagonal streaks across the title and
+the three window buttons rendered as white blobs. It survives forcing full redraws, so it is not the
+stale-region problem and should not be folded into it.
+
 ### [x] A114 — `guest/icd/infinigpu_cmd_buffer.c:522` (descriptor capture) — 🟠 hardening · effort medium · CLOSED 2026-07-30 · **ROOT CAUSE CORRECTED, see A116**
 
 The record-time capture dereferenced `struct infinigpu_buffer *` out of a bound descriptor set. It
