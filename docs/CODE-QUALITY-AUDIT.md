@@ -1450,7 +1450,24 @@ objects to, not changing them.
 timestamp on the same clock mutter reads (`CLOCK_MONOTONIC`), and the message is gone — verified by
 running a session and grepping the journal, since there is no unit test for a compositor's opinion.
 
-### [x] A110 — `client/infinipixel.html` — 🔴 risk · effort small
+### [x] A110 — `client/infinipixel.html` (the TEST page, not the shipped viewer) — 🔴 risk · effort small
+
+**Scope, stated up front because it was reported wrongly once.** `client/infinipixel.html` is a
+dev/reference page referenced only by `scripts/infinipixel-test.sh`, `scripts/guest-kms-pixel-test.sh`
+and the docs. It is not served by the app and no user ever runs it: `GpuStreamPanel.jsx` contains no
+`VideoDecoder`, no `<video>` and no canvas — it shows the ws:// URL and a download button. The ONLY
+viewer users get is the native `crates/infinigpu-viewer`, and this finding never touched it.
+
+That is not a gap in the native viewer, and the difference is structural rather than accidental. The
+loss this fixes is CLIENT-SIDE: WebCodecs decodes asynchronously, so an overlong `decodeQueueSize`
+sheds frames inside the browser. The native viewer decodes synchronously with openh264 and has no such
+queue, the transport is TCP so nothing is lost in flight, and the server's `ClientQueue` is bounded
+**drop-to-keyframe** (infinigpu-pixel/src/lib.rs:777-825 — a `dropping` flag skips every frame until
+the next keyframe, explicitly "never drop an arbitrary mid-GOP P-frame"). A mid-chain gap therefore
+cannot reach the native viewer. Its one latent weakness is that it detects lost sync only from an
+openh264 error and never compares `frame_seq` against the previous one — worth adding as a loud
+assertion if the server's guarantee ever regresses, but it is defence against a condition the protocol
+prevents, not an open defect.
 
 The WebCodecs viewer configured its `VideoDecoder` **once, forever** (`configured = true` latched), never
 bounded its decode backlog, and never rebuilt the decoder after an error. The owner reported the desktop
