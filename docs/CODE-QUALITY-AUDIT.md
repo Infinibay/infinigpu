@@ -1921,6 +1921,88 @@ walking versions), because that names the exact capability to build. What is NOT
 shipping `MOZ_DISABLE_DMABUF=1` in `guest/linux/install.sh` — a per-application workaround that
 silently degrades every other client, and the next application to hit this has no such knob.
 
+**THE EGL REJECTION IS FIXED AND VALIDATED (commit `cead9cb`, 2026-07-30).** The probe named the
+capability: `EGL_CONTEXT_OPENGL_ROBUST_ACCESS_EXT` was rejected with BAD_CONFIG while
+`EGL_EXT_create_context_robustness` was advertised, and Firefox requests robust access on every
+context whenever that extension is present. The gate is `robustBufferAccess && robustImageAccess2`
+(zink_screen.c → `disp->RobustBufferAccess` in egl_dri2.c); both were reported false, core
+robustBufferAccess despite the host already REFUSING a device that does not report it. The host now
+enables VK_EXT_robustness2 (and refuses to open without it, since the guest ICD advertises the pair
+unconditionally) and the ICD reports all three truthfully. Measured after: `GLES3 + robust access
+(EXT) ok`, and Firefox initialises HARDWARE WebRender —
+`Renderer: zink Vulkan 1.3(infinigpu (A5000 remote))`, `is_software: false`, GLES 3.0 — where before
+it had no GL context at all.
+
+**THE WINDOW IS STILL NOT VISIBLE, and today's controls move the blame decisively.** Every claim
+below is a measurement taken on the live desktop the same afternoon, captured off the console stream.
+
+| control | result |
+|---|---|
+| Nautilus (GTK4/GSK on zink → our ICD) | window renders **perfectly** — full content, correct colour |
+| `es2gears_wayland` (plain EGL/Wayland window, our ICD) | window renders **perfectly**, animating |
+| dma-buf probe, CLIENT half: allocate a GBM bo → EGLImage → FBO → clear → `gbm_bo_map` | **passes** — `glReadPixels` red AND 0/65536 zero pixels in the shared mapping |
+| dma-buf probe, COMPOSITOR half: CPU-fill a bo → import as EGLImage → sample a CROPPED sub-rect onto another buffer | **passes** — sampled blue, opaque |
+| dma-buf probe, CROSS-PROCESS: one process GL-renders a bo and keeps submitting, another receives the fd over SCM_RIGHTS and samples it | **passes** — reader got the writer's green |
+| Firefox, hardware WebRender (our ICD) | toplevel mapped, **invisible** |
+| Firefox, `MOZ_DISABLE_DMABUF=1` + hardware WebRender | **invisible** — so dma-buf is NOT the variable |
+| Firefox, `LIBGL_ALWAYS_SOFTWARE=1` (off our driver entirely) | window renders **perfectly**, full chrome |
+
+Three things follow, and each retires an earlier theory in this entry.
+
+*It is our stack.* The only difference between the last two rows is whether Firefox's GL goes through
+this driver. Everything else — same compositor, same session, same window manager, same snap.
+
+*It is not the dma-buf sharing path, and it is not PRIME.* The probe renders into a buffer the client
+allocated on our render node and reads the result back out of the pages a compositor would import;
+every pixel is there. `MOZ_DISABLE_DMABUF=1` no longer changes the outcome either — it only appeared
+to fix things earlier because it ALSO forced Software WebRender, which is the variable that actually
+matters. The "allocation-and-sharing, not drawing" conclusion above is therefore withdrawn.
+
+*It is not the EGL/WSI window path.* `es2gears_wayland` is that path with nothing else in it.
+
+*And the window is genuinely mapped* — this is not a client that failed to come up. From
+`WAYLAND_DEBUG=1`: `xdg_wm_base.get_xdg_surface` → `get_toplevel` → `set_title("Mozilla Firefox")`,
+`set_app_id("firefox_firefox")`, `set_maximized`; mutter replies `configure(1853, 1048)`; Firefox
+`ack_configure`s all three configures, attaches, damages the full 1853×1048 and commits — and mutter
+sends **`wl_buffer.release()`**, so it consumed the buffer. The client keeps committing at 60 Hz with
+frame callbacks being answered for the lifetime of the window. Protocol-wise nothing is missing.
+
+**Final code would be.** What mutter samples for that surface, established at the host. The shape
+that is left — compositor imports the client's buffer, gets a texture, composites it, and the result
+is fully transparent — is the same family as the open item in the GNOME-on-GPU work ("one texture
+family samples NOISE") and as A113's damage-aligned ghosting: a buffer whose host-side texture does
+not carry what the client wrote. The next step is to name WHICH import it is, by dumping the host
+texture mutter binds for the Firefox surface and comparing it against the guest pages the client
+committed, rather than by reasoning from the protocol trace — the trace is now known to be clean, so
+the answer is not in it.
+
+The compositor half of the probe was written specifically to test the `wp_viewport` crop — Firefox's
+content buffer is 1905×1100 while its surface is 1853×1048, and none of the passing controls set a
+viewport, so mutter samples a sub-rectangle of the texture for this window and for no other. It
+samples correctly. That suspicion is therefore retired too, and with it the last theory that lives
+purely in the buffer plumbing.
+
+Cross-process was the last mechanism left, and it passes too: a writer process GL-renders a bo and
+keeps submitting while a reader receives the fd over `SCM_RIGHTS`, imports it and samples it — the
+reader gets the writer's pixels. **Every mechanism this failure could be built from has now been
+isolated and each one works.** Client renders into a shared bo; compositor imports a foreign bo and
+samples it; the sample is cropped; the two live in different processes and different GPU contexts.
+
+**So the next step is instrumentation, not another probe.** What is left is specific to the LIVE
+compositor — the state mutter is in when it composites this particular window, which no standalone
+program reproduces. Concretely: dump, from the host, the image mutter binds for the Firefox surface
+at composite time and compare it against the guest pages Firefox committed. Two things make that the
+right cut. Firefox re-attaches the SAME `wl_buffer` for the lifetime of the window (visible in the
+trace: `attach(wl_buffer@85)` over and over for minutes), which no passing control does — every other
+client hands over a fresh buffer per frame — so it is the one client whose content changes UNDER a
+stable identity, and identity is exactly what the resident-texture cache keys on. And the host
+already carries the machinery to answer it: `ResidentTexture::content` is the stamp that decides
+whether a same-identity lookup re-uploads, so the question "did mutter's texture for this window ever
+refresh after the first, empty, upload?" is one instrumented counter away.
+
+**Do not re-test what is listed in the table.** Each row cost a live run, and re-deriving them is how
+this entry accumulated three withdrawn theories already.
+
 
 ### [ ] A113 — render path (glyph/damage blending) — 🟡 provisional · effort medium
 
