@@ -2197,6 +2197,18 @@ struct GpuObjCache {
     /// passes, and a framebuffer built against the wrong one has the wrong attachment count).
     render_passes: HashMap<(i32, bool, bool, bool, u32, u64), vk::RenderPass>,
     pipelines: HashMap<PipelineKey, CachedPipeline>,
+    /// Reflected descriptor signatures, keyed by `(vs hash, fs hash)`.
+    ///
+    /// `desc_sig_of` is a pure function of the two SPIR-V blobs, and it used to run once per SEGMENT
+    /// per submit — each call walking both whole modules and building six `HashMap`s plus two `Vec`s.
+    /// A live batch of ~8 segments therefore walked the words 32 times per frame (two reflects and two
+    /// hashes each) to produce a signature byte-identical to the previous frame's, because the guest
+    /// re-sends the full SPIR-V every frame. That is the same redundancy `GeomCache`, `TexCache` and
+    /// the pipeline cache were each built to remove, on the one input left out.
+    ///
+    /// It lives HERE rather than in its own field so it is emptied by the same `clear` that destroys
+    /// the shader modules these hashes name — one lifetime, not two that can drift apart.
+    desc_sigs: HashMap<(u64, u64), Option<DescriptorSig>>,
     /// Cumulative pipeline-cache hit/miss counts (Phase-2 instrumentation): the hit rate quantifies
     /// Fix A's effect — in steady state it should approach 100%.
     hits: u64,
@@ -2221,8 +2233,17 @@ impl GpuObjCache {
         for (_, rp) in self.render_passes.drain() {
             dev.destroy_render_pass(rp, None);
         }
+        // Owns no GPU object; dropped here so the memo cannot outlive the shader modules its keys
+        // name and start answering for a hash that has been reused by a different module.
+        self.desc_sigs.clear();
     }
 }
+
+/// Bound on the reflected-signature memo. A compositor frame uses a handful of distinct shader pairs
+/// and a session accumulates tens; evict-all past this, matching how the other bounded caches here
+/// behave. The entries are small (a `Vec<ReflectedRes>` each) and hold no GPU object, so the bound is
+/// about keeping a long session's map from growing without limit, not about pressure.
+const MAX_DESC_SIGS: usize = 256;
 
 /// Bound on the cached zero-copy guest-scanout imports — a handful of swapchain buffers in normal
 /// use; evict-all past this. (It bounded the scratch cache too until PASS RESIDENCY gave that one its
@@ -4786,6 +4807,33 @@ impl HostGpu {
                 Err(e.into())
             }
         }
+    }
+
+    /// [`desc_sig_of`], memoized on the two SPIR-V blobs' content hashes.
+    ///
+    /// The reflection is a pure function of those blobs, and the guest re-sends them verbatim every
+    /// frame, so in steady state this walks no SPIR-V at all — where the direct call walked both whole
+    /// modules once per segment per submit. The memo lives in [`GpuObjCache`] so the same `clear` that
+    /// destroys the shader modules these hashes name empties it too.
+    ///
+    /// Hashing still costs one pass over each blob. That is unavoidable here and cheap next to the
+    /// reflection (no allocation, no map building), and `pipeline_for` needs the same two hashes a few
+    /// lines later anyway.
+    fn desc_sig_for(&self, draw: &ForwardedDraw) -> Option<DescriptorSig> {
+        let key = (hash_spirv(draw.vertex_spirv), hash_spirv(draw.fragment_spirv));
+        let mut cache = self.obj_cache.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(hit) = cache.desc_sigs.get(&key) {
+            return hit.clone();
+        }
+        // Computed with the lock held. The alternative — drop it, reflect, retake — lets two threads
+        // reflect the same pair concurrently, and this is a submit-path lock the same threads already
+        // serialize on for the pipeline cache immediately afterwards.
+        let sig = desc_sig_of(draw);
+        if cache.desc_sigs.len() >= MAX_DESC_SIGS {
+            cache.desc_sigs.clear();
+        }
+        cache.desc_sigs.insert(key, sig.clone());
+        sig
     }
 
     /// Fix A: resolve the (render pass, pipeline) for `draw`. When caching is enabled the
@@ -7398,7 +7446,7 @@ impl HostGpu {
         let mut throwaway = RenderScratch::new(dev);
         // Reflect the draw's descriptor signature ONCE per submit and share it between the pipeline
         // layout and the descriptor-set build below — the two MUST agree on the layout.
-        let sig = desc_sig_of(draw);
+        let sig = self.desc_sig_for(draw);
         // PASS RESIDENCY: `target` leads the scratch key. See [`ScratchKey`] — in short, sharing one
         // scratch between two same-size targets was safe only while EVERY submit fully re-seeded the
         // colour image, and `PassLoad::Resident` is precisely the submit that does not. Keying by the
@@ -7898,7 +7946,7 @@ impl HostGpu {
         // pipeline path (which stores the per-submit modules in it); they must outlive the fence, so
         // they are kept in a Vec rather than dropped per segment.
         let mut throwaways: Vec<RenderScratch> = Vec::with_capacity(segs.len());
-        let sigs: Vec<Option<DescriptorSig>> = segs.iter().map(|s| desc_sig_of(&s.draw)).collect();
+        let sigs: Vec<Option<DescriptorSig>> = segs.iter().map(|s| self.desc_sig_for(&s.draw)).collect();
         let mut pipes: Vec<(vk::RenderPass, vk::Pipeline, vk::PipelineLayout)> =
             Vec::with_capacity(segs.len());
         for (i, s) in segs.iter().enumerate() {
@@ -12222,7 +12270,7 @@ impl HostGpu {
         // Always the CLEAR variant: this path has no readback buffer to seed the image from and keeps
         // nothing between submits, so it never serves a LOAD segment of either flavour
         // (`render_forwarded_present` rejects one here, and `pass_resident` reports false for it).
-        let sig = desc_sig_of(draw);
+        let sig = self.desc_sig_for(draw);
         // **A draw that declares resources cannot come down this route, and refusing it is not
         // pedantry — it is the difference between a dropped frame and a dead process.** The layout is
         // built from the signature, so a draw whose shaders declare a UBO or a sampler produces a

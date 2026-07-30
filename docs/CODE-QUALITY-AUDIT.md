@@ -31,7 +31,7 @@ code, stale docs, naming.
 independent passes that converged). They are kept separate and closed together, because each states a
 consequence the others do not.
 
-**Progress: 93/116 closed. ONE 🔴 is open: A112** — a guest client that shares its window buffer as a dma-buf on our render node renders invisible (reproduced and isolated on Firefox; `MOZ_DISABLE_DMABUF=1` makes it render correctly). Ten findings (A106–A115) were added on 2026-07-30 from a live GNOME session on the A5000 rather than from reading; A106 and A114 (each crashed the whole desktop), A110 (corrupted the picture) and A115 (silently dropped draw segments) are closed. A114 was found by backtrace, not by reading: apport keeps the raw core in /var/lib/apport/coredump/ even when the .crash is gone.
+**Progress: 94/116 closed. ONE 🔴 is open: A112** — a guest client that shares its window buffer as a dma-buf on our render node renders invisible (reproduced and isolated on Firefox; `MOZ_DISABLE_DMABUF=1` makes it render correctly). Ten findings (A106–A115) were added on 2026-07-30 from a live GNOME session on the A5000 rather than from reading; A106 and A114 (each crashed the whole desktop), A110 (corrupted the picture) and A115 (silently dropped draw segments) are closed. A114 was found by backtrace, not by reading: apport keeps the raw core in /var/lib/apport/coredump/ even when the .crash is gone.
 
 
 | Component | Total | Closed | Open | 🔴 open |
@@ -863,13 +863,30 @@ borrows it, so a submit allocates nothing here — it used to build one `Vec` pe
 tests that built uniform blocks inline now hoist them next to the fixtures they borrow, which is the
 same lifetime rule the texture views already followed.
 
-### [ ] A031 — `crates/infinigpu-replay/src/lib.rs:1755` — 🔵 polish · effort medium
+### [x] A031 — `crates/infinigpu-replay/src/lib.rs:1755` — 🔵 polish · effort medium · CLOSED 2026-07-30
 
 `desc_sig_of` runs `spirv_reflect::reflect` over BOTH forwarded SPIR-V blobs on every call, and it is called once per segment per submit (line 7428 for a batch, 6954 for a single segment). Each `reflect` walks the whole module and builds six fresh `HashMap`s plus two `Vec`s; the guest ICD re-sends the full SPIR-V every frame, so nothing is reused.
 
 **Why it is not final.** The result is a pure function of the two blobs and is already keyed elsewhere by content: `pipeline_for` computes `hash_spirv(vs)`/`hash_spirv(fs)` ten lines later (4459-4460) and uses them to memoize the far more expensive pipeline. A live batch of ~8 segments therefore walks the SPIR-V words 32 times per frame (2 reflects + 2 hashes per segment) and allocates ~48 HashMaps, to produce a `DescriptorSig` that is byte-identical to the previous frame's in steady state — the same redundancy `GpuObjCache`, `GeomCache`, `TexCache` and `HashMemo` were each built to remove, on the one input that was left out.
 
-**Final code would be.** Hoist `hash_spirv` for both stages to the top of the submit path, and add a `Mutex<HashMap<(u64, u64), Option<DescriptorSig>>>` memo on `HostGpu` keyed by that pair — bounded and evict-all at a cap, and cleared by the same `GpuObjCache::clear` that already drops the shader modules those hashes name. `pipeline_for` then takes the pre-computed hashes instead of recomputing them, so the words are walked at most twice per NEW shader pair and zero times in steady state.
+**What it is now.** `HostGpu::desc_sig_for` keys the reflection by `(hash_spirv(vs), hash_spirv(fs))`
+against a `desc_sigs` map bounded at `MAX_DESC_SIGS = 256` (evict-all, like the other bounded caches
+here). All three call sites go through it. In steady state no SPIR-V is reflected at all, where before
+a batch of ~8 segments walked both whole modules once per segment per submit and built ~48 HashMaps
+to reproduce the previous frame's answer byte for byte.
+
+The memo lives INSIDE `GpuObjCache` rather than in its own field, so the same `clear` that destroys the
+shader modules these hashes name empties it too — one lifetime instead of two that can drift apart and
+let a stale entry answer for a hash a different module has since taken.
+
+The reflection is computed with the cache lock held. Dropping it to reflect and retaking would let two
+threads reflect the same pair concurrently, and this is a submit-path lock those same threads serialize
+on for the pipeline cache a few lines later regardless.
+
+`pipeline_for` still computes its own hashes; hoisting them is the remaining sliver and it is not worth
+threading two more parameters through for one FNV pass over each blob, which allocates nothing. Validated
+on the A5000: 57/57 GPU tests pass, including `render_forwarded_colors_are_correct_and_deterministic`
+and the zero-copy ones.
 
 ### [x] A032 — `crates/infinigpu-replay/src/lib.rs:1761` — 🔴 risk · effort small
 
