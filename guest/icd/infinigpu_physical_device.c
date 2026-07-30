@@ -665,11 +665,25 @@ infinigpu_get_features(struct vk_features *f)
       .fullDrawIndexUint32 = true,
       .timelineSemaphore   = true,
       .imagelessFramebuffer = true,
-      /* VK_EXT_robustness2 nullDescriptor: hard-required by Mesa 26.0.3 zink screen
-       * creation (zink_screen.c:3459). Only nullDescriptor is demanded — leave
-       * robustBufferAccess2/robustImageAccess2 false (honest: the wire does not
-       * enforce the tightened robustness2 bounds). See the EXT_robustness2 note on
-       * the extension table. */
+      /* VK_EXT_robustness2. nullDescriptor is hard-required by Mesa zink screen creation
+       * (zink_screen.c); the other two are what make robust GL contexts possible at all.
+       *
+       * They WERE false, with the note "the wire does not enforce the tightened robustness2 bounds".
+       * That reasoning was about the wire, and the wire is not what enforces them — the HOST DEVICE
+       * is. Every forwarded shader is replayed there, so an out-of-range access is bounded by the
+       * features that device enabled; `HostGpu::open` now enables VK_EXT_robustness2 with
+       * robustBufferAccess2 + robustImageAccess2 precisely so this pair can be advertised truthfully.
+       * The wire carries no bounds of its own either way, before or after.
+       *
+       * WHAT IT UNBLOCKS (A112). zink gates the gallium robust-buffer-access-behavior cap on core
+       * robustBufferAccess AND robustImageAccess2 (zink_screen.c); Mesa's EGL turns that cap into
+       * `disp->RobustBufferAccess`, and without it eglCreateContext REJECTS
+       * EGL_CONTEXT_OPENGL_ROBUST_ACCESS_EXT with BAD_CONFIG while still advertising
+       * EGL_EXT_create_context_robustness. Firefox asks for robust access on every context whenever
+       * that extension is present, so it got no GL context, no WebRender, and a window with nothing
+       * in it. Measured in the guest with an eglCreateContext probe, not inferred. */
+      .robustBufferAccess2 = true,
+      .robustImageAccess2  = true,
       .nullDescriptor      = true,
 
       /* Backs the VK_EXT_extended_dynamic_state string above (zink reads the feature bit as well as
@@ -710,6 +724,34 @@ infinigpu_get_features(struct vk_features *f)
        * Line WIDTH is NOT promised: wideLines stays false, so the only legal width is 1.0 and no
        * channel is needed for it. */
       .fillModeNonSolid    = true,
+
+      /* robustBufferAccess — TRUE because the guarantee is genuinely delivered, and leaving it false
+       * was a dishonesty in the OTHER direction from the usual one: this driver fulfils the promise
+       * and does not say so, which costs real applications their GL context.
+       *
+       * What it promises is that a shader read or write outside a bound buffer's range is
+       * BOUNDS-CHECKED — it returns zeros or is discarded rather than being undefined behaviour. Every
+       * forwarded draw is replayed on the host's real device, and that device is REQUIRED to report
+       * and enable robustBufferAccess before this driver will use it at all: `HostGpu::open` refuses
+       * a physical device that does not (crates/infinigpu-replay/src/lib.rs), because forwarded draw
+       * parameters come off an untrusted wire and this feature is what stops an out-of-range one from
+       * being undefined behaviour on a GPU shared between VMs. So the bound check is not merely
+       * possible here, it is load-bearing and already on.
+       *
+       * WHAT IT UNBLOCKS (A112). zink turns this into the gallium robust-buffer-access cap, st/mesa
+       * turns that into GL_KHR_robustness, and Mesa's EGL needs it to honour
+       * EGL_CONTEXT_OPENGL_ROBUST_ACCESS_EXT. Without it the EGL extension string still advertised
+       * EGL_EXT_create_context_robustness while eglCreateContext with robust access returned
+       * BAD_CONFIG — measured in the guest — and Firefox, which requests robust access on EVERY
+       * context whenever the extension is present, got no GL context, no WebRender, and an invisible
+       * window. The extension string is Mesa's, not ours, so the honest fix is to make the capability
+       * true rather than to stop advertising something we do not control.
+       *
+       * The robustness2 sub-features above promise the TIGHTENED form of the same rule (an
+       * out-of-range access must return zero rather than any value within the buffer), and they are
+       * true for the same reason and by the same mechanism: the host device enables
+       * VK_EXT_robustness2 and refuses to open without it. */
+      .robustBufferAccess  = true,
 
       /* independentBlend: THE single cap that lifts zink→infinigpu off GL 1.5. zink maps it to the
        * gallium `blend_equation_separate` cap (zink_screen.c: caps->blend_equation_separate =

@@ -4029,6 +4029,42 @@ impl HostGpu {
         // replay: the forwarded model runs the app's pipeline on this device, so a feature the guest
         // claims and this device did not enable is a claim that cannot be honoured.
         let want_xfb = has_ext(ash::ext::transform_feedback::NAME);
+        // **VK_EXT_robustness2 IS REQUIRED, so it is checked rather than gated.** The guest ICD is a
+        // fixed binary that advertises robustBufferAccess2 + robustImageAccess2 unconditionally — it
+        // has no channel to learn what this host device turned out to support — so if this device
+        // does not enable them the guest is left promising a bound it never gets. Same reasoning as
+        // the robustBufferAccess check above, and the same resolution: refuse loudly instead of
+        // running a stack whose advertised guarantee is false.
+        //
+        // Why the guest advertises them at all (A112): zink gates the gallium
+        // `robust_buffer_access_behavior` cap on core robustBufferAccess AND robustImageAccess2
+        // (zink_screen.c), Mesa's EGL turns that cap into `disp->RobustBufferAccess`, and
+        // eglCreateContext rejects EGL_CONTEXT_OPENGL_ROBUST_ACCESS_EXT with BAD_CONFIG without it.
+        // Firefox requests robust access on EVERY context whenever the extension is advertised, so
+        // that rejection is why its window came up invisible — measured in the guest, not inferred.
+        //
+        // Vendor-neutral: an EXT (promoted to KHR in Vulkan 1.4) that every desktop Vulkan driver of
+        // the last several years reports — NVIDIA, RADV, ANV alike — so requiring it narrows nothing
+        // this stack can otherwise run on, and no vendor library is involved.
+        if !has_ext(ash::ext::robustness2::NAME) {
+            return Err("physical device does not support VK_EXT_robustness2, which the guest ICD \
+                        advertises unconditionally (robustBufferAccess2 + robustImageAccess2)"
+                .into());
+        }
+        // Query before enabling: the extension being present does not mean both sub-features are.
+        // Enabling an unreported one fails create_device with a bare ERROR_FEATURE_NOT_PRESENT, which
+        // says nothing about which feature or why it mattered.
+        let mut robust2_supported = vk::PhysicalDeviceRobustness2FeaturesEXT::default();
+        let mut robust2_probe =
+            vk::PhysicalDeviceFeatures2::default().push_next(&mut robust2_supported);
+        unsafe { instance.get_physical_device_features2(physical, &mut robust2_probe) };
+        if robust2_supported.robust_buffer_access2 != vk::TRUE
+            || robust2_supported.robust_image_access2 != vk::TRUE
+        {
+            return Err("physical device reports VK_EXT_robustness2 but not both of \
+                        robustBufferAccess2/robustImageAccess2, which the guest ICD advertises"
+                .into());
+        }
         // Enable the sub-features directly (the A5000 supports them); avoids a second
         // get_physical_device_features2 query. create_device errors (not hangs) on an unsupported one.
         let mut fborder = vk::PhysicalDeviceCustomBorderColorFeaturesEXT::default()
@@ -4043,6 +4079,17 @@ impl HostGpu {
         // promises.
         let mut fxfb =
             vk::PhysicalDeviceTransformFeedbackFeaturesEXT::default().transform_feedback(true);
+        // Both tightened rules, not just the one zink reads: robustBufferAccess2 makes an
+        // out-of-range BUFFER access return zero rather than any value inside the buffer, and
+        // robustImageAccess2 does the same for images. Enabling only the image half would leave the
+        // guest able to advertise a guarantee for images that its buffers do not get, and this
+        // driver's rule is that an advertised capability is one the stack actually enforces.
+        // `nullDescriptor` is NOT enabled here: the guest advertises it for zink's screen-creation
+        // check, and it describes what a descriptor set may contain rather than anything this device
+        // has to do differently.
+        let mut frobust2 = vk::PhysicalDeviceRobustness2FeaturesEXT::default()
+            .robust_buffer_access2(true)
+            .robust_image_access2(true);
         if want_border {
             enabled_exts.push(ash::ext::custom_border_color::NAME.as_ptr());
         }
@@ -4052,6 +4099,7 @@ impl HostGpu {
         if want_xfb {
             enabled_exts.push(ash::ext::transform_feedback::NAME.as_ptr());
         }
+        enabled_exts.push(ash::ext::robustness2::NAME.as_ptr());
 
         let priorities = [1.0f32];
         let qci = vk::DeviceQueueCreateInfo::default()
@@ -4070,6 +4118,7 @@ impl HostGpu {
         if want_xfb {
             features2 = features2.push_next(&mut fxfb);
         }
+        features2 = features2.push_next(&mut frobust2);
         let dci = vk::DeviceCreateInfo::default()
             .queue_create_infos(&qcis)
             .enabled_extension_names(&enabled_exts)
