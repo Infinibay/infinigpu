@@ -5762,22 +5762,25 @@ impl HostGpu {
         let (frame, _) = self.render_triangle_inner(width, height, bg, draw, false, format)?;
         Ok(frame)
     }
-
     /// Item 9 (GLES3, the `MaxSamples ≥ 4` gate): render the built-in triangle into a **multisampled**
-    /// color attachment (`samples` per pixel), let the GPU **resolve** it into a single-sample image in
+    /// colour attachment (`samples` per pixel), let the GPU **resolve** it into a single-sample image in
     /// the same subpass, and read that back. This is the missing host capability behind Mesa's `ver_3_0`
     /// gate — zink advertises `GL_MAX_SAMPLES`/`GL_MAX_COLOR_TEXTURE_SAMPLES` from the Vulkan sample-count
-    /// support the ICD reports, and GL 3.0 / GLES 3.0 require ≥4. Proves the A5000 does MSAA rasterization +
-    /// fixed-function resolve through our host executor (not just single-sample). Returns the *resolved*
-    /// (single-sample) frame; anti-aliased edges show as intermediate colours between `bg` and the
-    /// triangle. Errors if the device's `framebufferColorSampleCounts` lacks `samples`.
+    /// support the ICD reports, and GL 3.0 / GLES 3.0 require ≥4. Returns the *resolved* (single-sample)
+    /// frame; anti-aliased edges show as intermediate colours between `bg` and the triangle.
     ///
-    /// Self-contained on purpose: MSAA + a resolve attachment don't fit the cached single-sample
-    /// `build_render_pass`/`build_pipeline`/`pipeline_for` hot-path, and threading them through would risk
-    /// that shared path for zero steady-state benefit (MSAA render targets are created on demand, not per
-    /// frame). Cleanup reuses [`RenderScratch`]'s generic slots: the **resolve** image in `image`/`view`
-    /// (the readback source) and the **MSAA** image in `depth_image`/`depth_view` (freed identically on
-    /// drop — see the `Drop` impl, which destroys every handle by type, not by role).
+    /// A THIN WRAPPER over the shipping executor, deliberately. It used to be ~380 lines that hand-rolled
+    /// the MSAA attachment, the resolve target, the two-attachment render pass, its own pipeline and its
+    /// own readback, justified by a doc claiming "MSAA + a resolve attachment don't fit the cached
+    /// single-sample hot-path, and threading them through would risk that shared path for zero
+    /// steady-state benefit". That stopped being true when the shared path WAS threaded through for
+    /// exactly this: `build_render_pass` took `samples`, `build_pipeline` got `rasterization_samples`,
+    /// `SizedScratch` grew `msaa_image`/`msaa_view` and `ScratchKey` grew `samples` — all in ABI 0.25.
+    /// What remained was a second, unvalidated implementation of the resolve rules living in the
+    /// production library, and a test that proved IT rather than the code that actually renders frames.
+    ///
+    /// Errors if the device's `framebufferColorSampleCounts` lacks `samples`; that check now happens
+    /// inside the shared path's `effective_samples`, which is the one place that decides it.
     pub fn render_triangle_msaa(
         &self,
         width: u32,
@@ -5785,364 +5788,22 @@ impl HostGpu {
         bg: [f32; 4],
         samples: vk::SampleCountFlags,
     ) -> R<Frame> {
-        let dev = &self.device;
-        if width == 0 || height == 0 {
-            return Err("render_triangle_msaa: zero extent".into());
-        }
-        // Fail-closed: the resolve requires the device to support `samples` for a color attachment.
-        let limits = unsafe {
-            self.instance
-                .get_physical_device_properties(self.physical)
-                .limits
-        };
-        if !limits.framebuffer_color_sample_counts.contains(samples) {
-            return Err(format!(
-                "device does not support {:?} framebuffer color samples (supported: {:?})",
-                samples, limits.framebuffer_color_sample_counts
-            )
-            .into());
-        }
-        let format = vk::Format::R8G8B8A8_UNORM;
-        let bpp = format_bpp(format);
-        // RAII cleanup: every handle registers into `sc` as created, so any early `?` frees it all on
-        // the long-lived, tenant-shared VkDevice (same discipline as render_clear_format).
-        let mut sc = RenderScratch::new(dev);
-
-        // ---- MSAA color image (samples > 1), stored in the depth_* slots for generic teardown ----
-        let msaa_img = unsafe {
-            dev.create_image(
-                &vk::ImageCreateInfo::default()
-                    .image_type(vk::ImageType::TYPE_2D)
-                    .format(format)
-                    .extent(vk::Extent3D { width, height, depth: 1 })
-                    .mip_levels(1)
-                    .array_layers(1)
-                    .samples(samples)
-                    .tiling(vk::ImageTiling::OPTIMAL)
-                    .usage(vk::ImageUsageFlags::COLOR_ATTACHMENT)
-                    .initial_layout(vk::ImageLayout::UNDEFINED),
-                None,
-            )?
-        };
-        sc.depth_image = msaa_img;
-        let msaa_req = unsafe { dev.get_image_memory_requirements(msaa_img) };
-        let msaa_mem = unsafe {
-            dev.allocate_memory(
-                &vk::MemoryAllocateInfo::default()
-                    .allocation_size(msaa_req.size)
-                    .memory_type_index(
-                        self.find_mem(msaa_req.memory_type_bits, vk::MemoryPropertyFlags::DEVICE_LOCAL)?,
-                    ),
-                None,
-            )?
-        };
-        sc.depth_mem = msaa_mem;
-        unsafe { dev.bind_image_memory(msaa_img, msaa_mem, 0)? };
-        let msaa_view = unsafe {
-            dev.create_image_view(
-                &vk::ImageViewCreateInfo::default()
-                    .image(msaa_img)
-                    .view_type(vk::ImageViewType::TYPE_2D)
-                    .format(format)
-                    .subresource_range(color_range()),
-                None,
-            )?
-        };
-        sc.depth_view = msaa_view;
-
-        // ---- resolve target (single-sample, TRANSFER_SRC), stored in the color image slots ----
-        let resolve_img = unsafe {
-            dev.create_image(
-                &vk::ImageCreateInfo::default()
-                    .image_type(vk::ImageType::TYPE_2D)
-                    .format(format)
-                    .extent(vk::Extent3D { width, height, depth: 1 })
-                    .mip_levels(1)
-                    .array_layers(1)
-                    .samples(vk::SampleCountFlags::TYPE_1)
-                    .tiling(vk::ImageTiling::OPTIMAL)
-                    .usage(vk::ImageUsageFlags::COLOR_ATTACHMENT | vk::ImageUsageFlags::TRANSFER_SRC)
-                    .initial_layout(vk::ImageLayout::UNDEFINED),
-                None,
-            )?
-        };
-        sc.image = resolve_img;
-        let res_req = unsafe { dev.get_image_memory_requirements(resolve_img) };
-        let res_mem = unsafe {
-            dev.allocate_memory(
-                &vk::MemoryAllocateInfo::default()
-                    .allocation_size(res_req.size)
-                    .memory_type_index(
-                        self.find_mem(res_req.memory_type_bits, vk::MemoryPropertyFlags::DEVICE_LOCAL)?,
-                    ),
-                None,
-            )?
-        };
-        sc.img_mem = res_mem;
-        unsafe { dev.bind_image_memory(resolve_img, res_mem, 0)? };
-        let resolve_view = unsafe {
-            dev.create_image_view(
-                &vk::ImageViewCreateInfo::default()
-                    .image(resolve_img)
-                    .view_type(vk::ImageViewType::TYPE_2D)
-                    .format(format)
-                    .subresource_range(color_range()),
-                None,
-            )?
-        };
-        sc.view = resolve_view;
-
-        // ---- render pass: MSAA color (attach 0) resolved into the single-sample target (attach 1) ----
-        let msaa_attach = vk::AttachmentDescription::default()
-            .format(format)
-            .samples(samples)
-            .load_op(vk::AttachmentLoadOp::CLEAR)
-            .store_op(vk::AttachmentStoreOp::DONT_CARE) // only the resolve is kept
-            .stencil_load_op(vk::AttachmentLoadOp::DONT_CARE)
-            .stencil_store_op(vk::AttachmentStoreOp::DONT_CARE)
-            .initial_layout(vk::ImageLayout::UNDEFINED)
-            .final_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL);
-        let resolve_attach = vk::AttachmentDescription::default()
-            .format(format)
-            .samples(vk::SampleCountFlags::TYPE_1)
-            .load_op(vk::AttachmentLoadOp::DONT_CARE)
-            .store_op(vk::AttachmentStoreOp::STORE)
-            .stencil_load_op(vk::AttachmentLoadOp::DONT_CARE)
-            .stencil_store_op(vk::AttachmentStoreOp::DONT_CARE)
-            .initial_layout(vk::ImageLayout::UNDEFINED)
-            .final_layout(vk::ImageLayout::TRANSFER_SRC_OPTIMAL);
-        let attachs = [msaa_attach, resolve_attach];
-        let color_ref = [vk::AttachmentReference::default()
-            .attachment(0)
-            .layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)];
-        let resolve_ref = [vk::AttachmentReference::default()
-            .attachment(1)
-            .layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)];
-        let subpass = [vk::SubpassDescription::default()
-            .pipeline_bind_point(vk::PipelineBindPoint::GRAPHICS)
-            .color_attachments(&color_ref)
-            .resolve_attachments(&resolve_ref)];
-        // Order the resolve write before the buffer copy that reads it.
-        let dep = [vk::SubpassDependency::default()
-            .src_subpass(0)
-            .dst_subpass(vk::SUBPASS_EXTERNAL)
-            .src_stage_mask(vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT)
-            .dst_stage_mask(vk::PipelineStageFlags::TRANSFER)
-            .src_access_mask(vk::AccessFlags::COLOR_ATTACHMENT_WRITE)
-            .dst_access_mask(vk::AccessFlags::TRANSFER_READ)];
-        let render_pass = unsafe {
-            dev.create_render_pass(
-                &vk::RenderPassCreateInfo::default()
-                    .attachments(&attachs)
-                    .subpasses(&subpass)
-                    .dependencies(&dep),
-                None,
-            )?
-        };
-        sc.render_pass = render_pass;
-
-        // framebuffer: [msaa (0), resolve (1)] — order matches the attachment indices above.
-        let fb_views = [msaa_view, resolve_view];
-        let framebuffer = unsafe {
-            dev.create_framebuffer(
-                &vk::FramebufferCreateInfo::default()
-                    .render_pass(render_pass)
-                    .attachments(&fb_views)
-                    .width(width)
-                    .height(height)
-                    .layers(1),
-                None,
-            )?
-        };
-        sc.framebuffer = framebuffer;
-
-        // ---- pipeline: the built-in triangle, but rasterizing at `samples` per pixel ----
-        let draw = ForwardedDraw::builtin_triangle();
-        let vs = unsafe {
-            dev.create_shader_module(
-                &vk::ShaderModuleCreateInfo::default().code(draw.vertex_spirv),
-                None,
-            )?
-        };
-        sc.vs_module = vs;
-        // vs_main and fs_main live in the same SPIR-V blob → one module drives both stages.
-        let layout = unsafe {
-            dev.create_pipeline_layout(&vk::PipelineLayoutCreateInfo::default(), None)?
-        };
-        sc.layout = layout;
-        let stages = [
-            vk::PipelineShaderStageCreateInfo::default()
-                .stage(vk::ShaderStageFlags::VERTEX)
-                .module(vs)
-                .name(draw.vertex_entry),
-            vk::PipelineShaderStageCreateInfo::default()
-                .stage(vk::ShaderStageFlags::FRAGMENT)
-                .module(vs)
-                .name(draw.fragment_entry),
-        ];
-        let vertex_input = vk::PipelineVertexInputStateCreateInfo::default();
-        let input_asm = vk::PipelineInputAssemblyStateCreateInfo::default()
-            .topology(vk::PrimitiveTopology::TRIANGLE_LIST);
-        let viewport_state = vk::PipelineViewportStateCreateInfo::default()
-            .viewport_count(1)
-            .scissor_count(1);
-        let dyn_states = [vk::DynamicState::VIEWPORT, vk::DynamicState::SCISSOR];
-        let dynamic_state =
-            vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&dyn_states);
-        let raster = vk::PipelineRasterizationStateCreateInfo::default()
-            .polygon_mode(vk::PolygonMode::FILL)
-            .cull_mode(vk::CullModeFlags::NONE)
-            .front_face(vk::FrontFace::COUNTER_CLOCKWISE)
-            .line_width(1.0);
-        let multisample = vk::PipelineMultisampleStateCreateInfo::default()
-            .rasterization_samples(samples);
-        // RGBA on purpose, not an oversight: this is a self-test path driving the BUILT-IN shaders,
-        // so there is no guest pipeline whose colorWriteMask (ABI 0.17) could apply.
-        let blend_attach = [vk::PipelineColorBlendAttachmentState::default()
-            .color_write_mask(vk::ColorComponentFlags::RGBA)
-            .blend_enable(false)];
-        let blend = vk::PipelineColorBlendStateCreateInfo::default().attachments(&blend_attach);
-        let pipeline_ci = vk::GraphicsPipelineCreateInfo::default()
-            .stages(&stages)
-            .vertex_input_state(&vertex_input)
-            .input_assembly_state(&input_asm)
-            .viewport_state(&viewport_state)
-            .dynamic_state(&dynamic_state)
-            .rasterization_state(&raster)
-            .multisample_state(&multisample)
-            .color_blend_state(&blend)
-            .layout(layout)
-            .render_pass(render_pass)
-            .subpass(0);
-        let pipeline = match unsafe {
-            dev.create_graphics_pipelines(self.pipeline_cache, &[pipeline_ci], None)
-        } {
-            Ok(p) => p[0],
-            Err((_, e)) => return Err(e.into()),
-        };
-        sc.pipeline = pipeline;
-
-        // ---- host-visible readback buffer (sized for the single-sample resolve target) ----
-        let size = width as u64 * height as u64 * bpp as u64;
-        let buffer = unsafe {
-            dev.create_buffer(
-                &vk::BufferCreateInfo::default()
-                    .size(size)
-                    .usage(vk::BufferUsageFlags::TRANSFER_DST)
-                    .sharing_mode(vk::SharingMode::EXCLUSIVE),
-                None,
-            )?
-        };
-        sc.readback = buffer;
-        let buf_req = unsafe { dev.get_buffer_memory_requirements(buffer) };
-        let (rb_type, _coherent) = self.find_readback_mem(buf_req.memory_type_bits)?;
-        let buf_mem = unsafe {
-            dev.allocate_memory(
-                &vk::MemoryAllocateInfo::default()
-                    .allocation_size(buf_req.size)
-                    .memory_type_index(rb_type),
-                None,
-            )?
-        };
-        sc.rb_mem = buf_mem;
-        unsafe { dev.bind_buffer_memory(buffer, buf_mem, 0)? };
-
-        // ---- record + submit ----
-        let pool = unsafe {
-            dev.create_command_pool(
-                &vk::CommandPoolCreateInfo::default().queue_family_index(self.queue_family),
-                None,
-            )?
-        };
-        sc.pool = pool;
-        let cmd = unsafe {
-            dev.allocate_command_buffers(
-                &vk::CommandBufferAllocateInfo::default()
-                    .command_pool(pool)
-                    .level(vk::CommandBufferLevel::PRIMARY)
-                    .command_buffer_count(1),
-            )?[0]
-        };
-        unsafe {
-            dev.begin_command_buffer(
-                cmd,
-                &vk::CommandBufferBeginInfo::default()
-                    .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
-            )?;
-            // clear value 0 = the MSAA color; index 1 (resolve, DONT_CARE) is unused but kept aligned.
-            let clears = [
-                vk::ClearValue { color: vk::ClearColorValue { float32: bg } },
-                vk::ClearValue { color: vk::ClearColorValue { float32: bg } },
-            ];
-            dev.cmd_begin_render_pass(
-                cmd,
-                &vk::RenderPassBeginInfo::default()
-                    .render_pass(render_pass)
-                    .framebuffer(framebuffer)
-                    .render_area(vk::Rect2D {
-                        offset: vk::Offset2D { x: 0, y: 0 },
-                        extent: vk::Extent2D { width, height },
-                    })
-                    .clear_values(&clears),
-                vk::SubpassContents::INLINE,
-            );
-            dev.cmd_set_viewport(
-                cmd,
-                0,
-                &[vk::Viewport {
-                    x: 0.0,
-                    y: 0.0,
-                    width: width as f32,
-                    height: height as f32,
-                    min_depth: 0.0,
-                    max_depth: 1.0,
-                }],
-            );
-            dev.cmd_set_scissor(
-                cmd,
-                0,
-                &[vk::Rect2D {
-                    offset: vk::Offset2D { x: 0, y: 0 },
-                    extent: vk::Extent2D { width, height },
-                }],
-            );
-            dev.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::GRAPHICS, pipeline);
-            dev.cmd_draw(cmd, draw.vertex_count, 1, 0, 0);
-            dev.cmd_end_render_pass(cmd); // subpass end auto-resolves MSAA -> resolve_img
-
-            // resolve_img is now TRANSFER_SRC_OPTIMAL; copy it into the readback buffer.
-            let region = vk::BufferImageCopy::default()
-                .image_subresource(
-                    vk::ImageSubresourceLayers::default()
-                        .aspect_mask(vk::ImageAspectFlags::COLOR)
-                        .mip_level(0)
-                        .base_array_layer(0)
-                        .layer_count(1),
-                )
-                .image_extent(vk::Extent3D { width, height, depth: 1 });
-            dev.cmd_copy_image_to_buffer(
-                cmd,
-                resolve_img,
-                vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
-                buffer,
-                &[region],
-            );
-            dev.end_command_buffer(cmd)?;
-        }
-
-        let fence = unsafe { dev.create_fence(&vk::FenceCreateInfo::default(), None)? };
-        sc.fence = fence;
-        let cmds = [cmd];
-        let submit = [vk::SubmitInfo::default().command_buffers(&cmds)];
-        unsafe { dev.queue_submit(self.queue, &submit, fence)? };
-        self.wait_fence(fence)?;
-
-        let rgba = unsafe {
-            let ptr = dev.map_memory(buf_mem, 0, size, vk::MemoryMapFlags::empty())? as *const u8;
-            let out = std::slice::from_raw_parts(ptr, size as usize).to_vec();
-            dev.unmap_memory(buf_mem);
-            out
-        };
+        let mut rgba = Vec::new();
+        self.render_forwarded_present(
+            width,
+            height,
+            bg,
+            PassLoad::Clear,
+            /*color_tag: RGBA8 scanout*/ 0,
+            samples.as_raw(),
+            /*target*/ 0,
+            /*write_back*/ true,
+            &ForwardedDraw::builtin_triangle(),
+            |px| {
+                rgba.extend_from_slice(px);
+                true
+            },
+        )?;
         Ok(Frame { width, height, rgba })
     }
 

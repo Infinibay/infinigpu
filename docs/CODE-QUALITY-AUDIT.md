@@ -31,7 +31,7 @@ code, stale docs, naming.
 independent passes that converged). They are kept separate and closed together, because each states a
 consequence the others do not.
 
-**Progress: 96/116 closed. ONE 🔴 is open: A112** — a guest client that shares its window buffer as a dma-buf on our render node renders invisible (reproduced and isolated on Firefox; `MOZ_DISABLE_DMABUF=1` makes it render correctly). Ten findings (A106–A115) were added on 2026-07-30 from a live GNOME session on the A5000 rather than from reading; A106 and A114 (each crashed the whole desktop), A110 (corrupted the picture) and A115 (silently dropped draw segments) are closed. A114 was found by backtrace, not by reading: apport keeps the raw core in /var/lib/apport/coredump/ even when the .crash is gone.
+**Progress: 97/116 closed. ONE 🔴 is open: A112** — a guest client that shares its window buffer as a dma-buf on our render node renders invisible (reproduced and isolated on Firefox; `MOZ_DISABLE_DMABUF=1` makes it render correctly). Ten findings (A106–A115) were added on 2026-07-30 from a live GNOME session on the A5000 rather than from reading; A106 and A114 (each crashed the whole desktop), A110 (corrupted the picture) and A115 (silently dropped draw segments) are closed. A114 was found by backtrace, not by reading: apport keeps the raw core in /var/lib/apport/coredump/ even when the .crash is gone.
 
 
 | Component | Total | Closed | Open | 🔴 open |
@@ -959,13 +959,28 @@ Every attachment `build_render_pass` creates sets `stencil_load_op`/`stencil_sto
 
 **Final code would be.** Either the follow-up lands — `DEPTH_FORMAT` becomes a `D32_SFLOAT_S8_UINT`/`D24_UNORM_S8_UINT` probe, the stencil ops mirror the depth ops through the same `depth_load` flag, `depth_key_of` folds the guest's stencil state, and the ABI grows the stencil fields `draw_flags` already reserves headroom for — or the residency doc at line 62 stops claiming stencil is unblocked and says only what is true (depth survives a segment boundary).
 
-### [ ] A037 — `crates/infinigpu-replay/src/lib.rs:5262` — 🟡 provisional · effort medium
+### [x] A037 — `crates/infinigpu-replay/src/lib.rs:5262` — 🟡 provisional · effort medium · CLOSED 2026-07-30
 
 `render_triangle_msaa` is ~380 lines that hand-roll an MSAA colour attachment, a single-sample resolve target, a two-attachment render pass with `resolve_attachments`, its own pipeline and its own readback — duplicating what `build_render_pass(format, with_depth, load, depth_load, samples)` (4109-4137) and `build_pipeline`'s `rasterization_samples` (4305) have done since ABI 0.25. It has no caller outside this file's own tests.
 
 **Why it is not final.** Its own doc justifies the duplication with a claim that is now false: "MSAA + a resolve attachment don't fit the cached single-sample `build_render_pass`/`build_pipeline`/`pipeline_for` hot-path, and threading them through would risk that shared path for zero steady-state benefit". The shared path was subsequently threaded through for exactly this, `SizedScratch` grew `msaa_image`/`msaa_view`, and `ScratchKey` grew `samples`. What is left is a second, unvalidated implementation of the resolve rules shipping in the production library (as are `render_to_sampled_texture`, `render_clear_format` and `convert_present_export`, none of which has a non-test caller either).
 
-**Final code would be.** `render_triangle_msaa` reduced to a thin wrapper that drives the real executor — `render_forwarded_present_into` with `samples` and `PassLoad::Clear` over `ForwardedDraw::builtin_triangle()` — so the test proves the shipping MSAA path rather than a parallel one. The other proof-only entry points either move behind `#[cfg(test)]`/a `proofs` feature or get the same treatment.
+**What it is now.** `render_triangle_msaa` is a ~20-line wrapper over `render_forwarded_present` with
+`samples` and `PassLoad::Clear` over `ForwardedDraw::builtin_triangle()`. 402 lines of parallel resolve
+implementation are gone, and `render_triangle_msaa_on_gpu` — which keeps its background/bright/blend
+pixel classification unchanged — now proves the code that actually renders frames. Validated on the
+A5000: 57/57 GPU tests pass, including that test and
+`forwarded_msaa_resolves_and_differs_from_single_sample_on_gpu` alongside it.
+
+The device sample-count check the old body did by hand is not lost: it lives in the shared path's
+`effective_samples`, which is the single place that decides it — one implementation of the rule instead
+of two that could disagree.
+
+The other proof-only entry points (`render_to_sampled_texture`, `render_clear_format`,
+`convert_present_export`) are NOT addressed here. They differ from this one: they exercise capabilities
+the shipping executor has no path for at all (render-to-sampled-texture as a two-pass FBO chain,
+export-handle probing), so they are proofs of a capability rather than duplicates of a shipping code
+path, and gating them is a different decision — the same one A035 just took for the export API.
 
 ### [x] A038 — `crates/infinigpu-replay/src/lib.rs:6780` — 🔴 risk · effort small
 
