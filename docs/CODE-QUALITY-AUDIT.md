@@ -2119,11 +2119,21 @@ so a busy frame can evict a scanout surface that mutter still believes it can re
 whose surface was evicted is re-seeded from its guest pages, which are only correct if every frame
 rendered into that buffer was also written back there.
 
-That is the pair to establish next, and they want separating because they demand different fixes:
-whether a scanout surface is being evicted mid-rotation, and whether a frame sourced from the
-resident image (`INFINIGPU_PRESENT_HINT=1`, live) still writes that frame back into the buffer's own
-guest pages — because if it does not, the re-seed after an eviction restores an older frame, which is
-exactly the picture above. Both are answerable by counting, not by reading.
+**The write-back half is already answered — do not chase it.** A frame sourced from the resident image
+DOES still reach the buffer's own guest pages: `write_back` is `seg_last` (the segment that closes the
+pass) and the present closure runs `dma.write(scanout_addr, px)` unconditionally for a non-zero
+scanout, so every frame lands in the pages of the buffer it was rendered for. The live audit agrees —
+where it could measure at all, the resident image and guest memory were byte-identical. So an evicted
+scanout surface re-seeds from pages that hold that buffer's own last frame, which is exactly what the
+compositor expects, and eviction alone therefore does not explain the picture.
+
+What is left is the age ITSELF. Mesa derives it from its own `color_buffers` bookkeeping, which is
+only right if buffers are released back to the GBM surface at the moment the flip that used them
+actually retires. That is our KMS driver's job, and it is the same bookkeeping A109 found reporting a
+constant vblank sequence — worth re-measuring now that the sequence is real. The measurement to take
+is the age Mesa hands the compositor versus how many frames ago that buffer was genuinely last
+presented; if they disagree, the compositor is repainting a window of the wrong width and everything
+above follows.
 
 **Two things ruled out on the way, so nobody re-runs them.** The damage-area render-pass narrowing is
 NOT involved: `INFINIGPU_DAMAGE_AREA` defaults off and is unset in the running device, so the render
