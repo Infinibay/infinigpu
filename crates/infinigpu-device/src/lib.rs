@@ -1083,6 +1083,27 @@ pub fn decode_forwarded(payload: &[u8], max_bytes: usize) -> Option<OwnedForward
 /// decoders as a cheap defense-in-depth gate before the driver's compiler sees the blob.
 const SPIRV_MAGIC: u32 = 0x0723_0203;
 
+/// The clear colour one forwarded segment renders with — the ONE place that decides it, because it
+/// used to be decided twice (single-segment path and batch path) and the two are easy to drift apart.
+///
+/// `wire_bg` is the segment's `VulkanWorkload::bg` as the guest sent it. Under a CLEAR-op segment that
+/// is the load-op's colour and is used as-is. Under LOAD it is *not* the load-op's colour — the load-op
+/// keeps the target's pixels — so it is flattened to transparent black, which keeps the frame sane if
+/// the preload read fails and the segment degrades to a clear-and-draw.
+///
+/// **Unless the segment carries a RECT clear (ABI 0.20), where `bg` is that rect's colour.** A rect
+/// clear can only ride a LOAD segment — the load-op is all-or-nothing, so a clear covering less than
+/// the render area cannot ride it — so flattening unconditionally painted EVERY rect clear transparent
+/// black: zink's `clear_in_rp`, `zink_clear_texture_dynamic`'s sub-box clear, and every clear-only
+/// segment. The rule the flattening came from was true before 0.20 and has been wrong since.
+pub fn segment_clear_color(is_load: bool, has_rect_clear: bool, wire_bg: [f32; 4]) -> [f32; 4] {
+    if is_load && !has_rect_clear {
+        [0.0; 4]
+    } else {
+        wire_bg
+    }
+}
+
 /// Decode a [`ForwardedCmdListTail`](infinigpu_abi::wire::ForwardedCmdListTail) + its trailing
 /// sections (attributes, draws, two SPIR-V blobs, vertex/index data, two entry names) that follow
 /// the fixed [`VulkanWorkload`](infinigpu_abi::wire::VulkanWorkload) in a `vk_op::FORWARDED_CMDLIST` payload. This is the Phase-2b path:
@@ -3392,9 +3413,13 @@ impl InfinigpuBackend {
         // current pixels, hands them over as the color image's preload, and the pass loads them. Zero-
         // copy is off for it because that DMAs straight into guest RAM with no host image to seed.
         let is_load = op == vk_op::FORWARDED_CMDLIST_LOAD;
-        // The color clear value is IGNORED under LOAD; keep it transparent black anyway so the frame
-        // is still sane if the preload read fails and the segment degrades to a clear-and-draw.
-        let bg = if is_load { [0.0f32; 4] } else { bg };
+        // See `segment_clear_color` — one rule, both paths. The rect is read straight off the tail
+        // here because the payload is not decoded until much further down.
+        let has_rect_clear = infinigpu_abi::wire::ForwardedCmdListTail::read_from_prefix(
+            payload.get(size_of::<VulkanWorkload>()..).unwrap_or_default(),
+        )
+        .is_ok_and(|(t, _)| t.clear_w != 0 && t.clear_h != 0);
+        let bg = segment_clear_color(is_load, has_rect_clear, bg);
         // Zero-copy is off for a LOAD segment (it DMAs straight into guest RAM with no host image to
         // seed) and — PASS RESIDENCY — for any segment that does not close its pass: it leaves nothing
         // host-resident for the next segment to draw onto, which is the whole point of keeping one.
@@ -3482,9 +3507,13 @@ impl InfinigpuBackend {
                 if i + 1 == subs.len() {
                     seg_last = pass_flags::last_in_pass(swl.op);
                 }
-                // A LOAD segment's clear value is ignored; keep it transparent black so a degraded
-                // clear-and-draw is still sane, exactly as the single-segment path does.
-                bgs.push(if sop == vk_op::FORWARDED_CMDLIST_LOAD { [0.0f32; 4] } else { swl.bg });
+                // See `segment_clear_color` — one rule, both paths. Here the segment is already
+                // decoded, so the rect comes off the decoded geometry rather than the raw tail.
+                bgs.push(segment_clear_color(
+                    sop == vk_op::FORWARDED_CMDLIST_LOAD,
+                    fwd.geometry.as_ref().and_then(|g| g.clear_rect).is_some(),
+                    swl.bg,
+                ));
                 fwds.push(fwd);
             }
             count_first = seg_first;
@@ -6207,6 +6236,29 @@ mod tests {
         p.extend_from_slice(ssbo);
         p.extend_from_slice(texpix);
         p
+    }
+
+    /// A rect clear keeps its colour; a LOAD segment without one does not.
+    ///
+    /// The second half is the old rule and stays: under LOAD the load-op keeps the target's pixels, so
+    /// its clear value means nothing and is flattened so a degraded clear-and-draw is still sane. The
+    /// first half is what was missing — `bg` is also the RECT clear's colour (ABI 0.20), a rect clear
+    /// only ever rides a LOAD segment, and flattening it painted every one of them transparent black.
+    #[test]
+    fn a_rect_clear_keeps_its_colour_under_load() {
+        const RED: [f32; 4] = [1.0, 0.0, 0.0, 1.0];
+        assert_eq!(segment_clear_color(true, true, RED), RED, "rect clear keeps its colour");
+        assert_eq!(
+            segment_clear_color(true, false, RED),
+            [0.0; 4],
+            "a LOAD segment with no rect has no clear to colour"
+        );
+        assert_eq!(
+            segment_clear_color(false, false, RED),
+            RED,
+            "a CLEAR-op segment's load-op colour is used as sent"
+        );
+        assert_eq!(segment_clear_color(false, true, RED), RED, "…and so is a rect's");
     }
 
     /// Build a CLEAR-ONLY segment: a command list with a rect clear and nothing else. Everything that
