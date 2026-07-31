@@ -209,7 +209,7 @@ impl SharedGpu {
     /// `guest_dst` must come from a bounds-checked [`DmaTable::host_ptr`] and stay mapped until the
     /// next `forget_all_guest_imports` — see [`infinigpu_replay::HostGpu::render_forwarded_present_into`].
     #[allow(clippy::too_many_arguments)]
-    pub fn render_forwarded_present_into<F: FnOnce(&[u8]) -> bool>(
+    pub fn render_forwarded_present_into(
         &self,
         width: u32,
         height: u32,
@@ -222,7 +222,7 @@ impl SharedGpu {
         write_back: bool,
         guest_dst: Option<(usize, usize)>,
         draw: &ForwardedDraw,
-        present: F,
+        present: &mut dyn FnMut(&[u8]) -> bool,
     ) -> Option<PresentStats> {
         let mut g = self.gpu.lock().unwrap_or_else(|e| e.into_inner());
         if g.is_none() {
@@ -259,7 +259,7 @@ impl SharedGpu {
     /// (scratch cache off, a target the batch path cannot serve), so a caller sees one uniform
     /// failure mode. `guest_dst` carries the same meaning and the same safety contract as there.
     #[allow(clippy::too_many_arguments)]
-    pub fn render_forwarded_batch_present_into<F: FnOnce(&[u8]) -> bool>(
+    pub fn render_forwarded_batch_present_into(
         &self,
         width: u32,
         height: u32,
@@ -271,7 +271,7 @@ impl SharedGpu {
         write_back: bool,
         guest_dst: Option<(usize, usize)>,
         segs: &[infinigpu_replay::BatchSegment<'_>],
-        present: F,
+        present: &mut dyn FnMut(&[u8]) -> bool,
     ) -> Option<PresentStats> {
         let mut g = self.gpu.lock().unwrap_or_else(|e| e.into_inner());
         if g.is_none() {
@@ -3590,7 +3590,7 @@ impl InfinigpuBackend {
                     seg_last,
                     guest_dst,
                     &segs,
-                    |px| {
+                    &mut |px: &[u8]| {
                         if scanout_addr == 0 {
                             return true;
                         }
@@ -3848,7 +3848,7 @@ impl InfinigpuBackend {
                         // `last_in_pass` gates the write-back: only the segment that CLOSES the guest
                         // render pass reads the frame off the device and DMAs it into guest RAM. Unset
                         // flags mean "last", so a pre-0.18 guest writes back every submit as before.
-                        gpu_p.render_forwarded_present_into(w, h, bg, load, cfmt_tag, samples_p, scanout_addr, last_in_pass, guest_dst, &fwd.as_draw(&tv, &ev, &uv), |px| {
+                        gpu_p.render_forwarded_present_into(w, h, bg, load, cfmt_tag, samples_p, scanout_addr, last_in_pass, guest_dst, &fwd.as_draw(&tv, &ev, &uv), &mut |px: &[u8]| {
                             if scanout_addr == 0 {
                                 return true;
                             }

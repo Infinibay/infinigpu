@@ -6791,7 +6791,7 @@ impl HostGpu {
             /*target*/ 0,
             /*write_back*/ true,
             &ForwardedDraw::builtin_triangle(),
-            |px| {
+            &mut |px: &[u8]| {
                 rgba.extend_from_slice(px);
                 true
             },
@@ -7508,7 +7508,7 @@ impl HostGpu {
     /// That is the point of residency — one guest render pass, one write-back, instead of one per
     /// state change.
     #[allow(clippy::too_many_arguments)]
-    pub fn render_forwarded_present<F: FnOnce(&[u8]) -> bool>(
+    pub fn render_forwarded_present(
         &self,
         width: u32,
         height: u32,
@@ -7520,7 +7520,7 @@ impl HostGpu {
         target: u64,
         write_back: bool,
         draw: &ForwardedDraw,
-        present: F,
+        present: &mut dyn FnMut(&[u8]) -> bool,
     ) -> R<PresentStats> {
         self.render_forwarded_present_into(
             width, height, bg, load, color_tag, samples, target, write_back, None, draw, present,
@@ -7547,7 +7547,7 @@ impl HostGpu {
     /// the same contract [`PassLoad::GuestPages`] carries, and the reason both are only ever handed a
     /// pointer that came out of a bounds-checked `DmaTable::host_ptr`.
     #[allow(clippy::too_many_arguments)]
-    pub fn render_forwarded_present_into<F: FnOnce(&[u8]) -> bool>(
+    pub fn render_forwarded_present_into(
         &self,
         width: u32,
         height: u32,
@@ -7559,7 +7559,7 @@ impl HostGpu {
         write_back: bool,
         guest_dst: Option<(usize, usize)>,
         draw: &ForwardedDraw,
-        present: F,
+        present: &mut dyn FnMut(&[u8]) -> bool,
     ) -> R<PresentStats> {
         if self.scratch_enabled {
             return self.render_forwarded_cached_present(
@@ -8117,7 +8117,7 @@ impl HostGpu {
     /// image→buffer readback, the cache invalidate and `present` are all skipped. One guest render
     /// pass ⇒ one write-back, instead of one per state change.
     #[allow(clippy::too_many_arguments)]
-    fn render_forwarded_cached_present<F: FnOnce(&[u8]) -> bool>(
+    fn render_forwarded_cached_present(
         &self,
         width: u32,
         height: u32,
@@ -8131,7 +8131,7 @@ impl HostGpu {
         // The caller's mapping of the guest scanout, when the frame may be written straight into it.
         guest_dst: Option<(usize, usize)>,
         draw: &ForwardedDraw,
-        present: F,
+        present: &mut dyn FnMut(&[u8]) -> bool,
     ) -> R<PresentStats> {
         // Render in the guest's OWN 4-byte channel order. `color_tag` is the wire tex_format tag of
         // the render target (0 = RGBA8, 14/15 = BGRA8); rendering a BGRA8 target as RGBA8 swaps R and
@@ -8546,7 +8546,7 @@ impl HostGpu {
     /// this exactly (no scratch cache, no segments). The caller then replays the segments one at a
     /// time through [`Self::render_forwarded_present`], which is what they would have been anyway.
     #[allow(clippy::too_many_arguments)]
-    pub fn render_forwarded_batch_present<F: FnOnce(&[u8]) -> bool>(
+    pub fn render_forwarded_batch_present(
         &self,
         width: u32,
         height: u32,
@@ -8559,7 +8559,7 @@ impl HostGpu {
         target: u64,
         write_back: bool,
         segs: &[BatchSegment<'_>],
-        present: F,
+        present: &mut dyn FnMut(&[u8]) -> bool,
     ) -> R<PresentStats> {
         self.render_forwarded_batch_present_into(
             width, height, load, color_tag, samples, target, write_back, None, segs, present,
@@ -8570,7 +8570,7 @@ impl HostGpu {
     /// [`Self::render_forwarded_present_into`] — see there for what `guest_dst` means, what it saves,
     /// and the safety contract it carries.
     #[allow(clippy::too_many_arguments)]
-    pub fn render_forwarded_batch_present_into<F: FnOnce(&[u8]) -> bool>(
+    pub fn render_forwarded_batch_present_into(
         &self,
         width: u32,
         height: u32,
@@ -8581,7 +8581,7 @@ impl HostGpu {
         write_back: bool,
         guest_dst: Option<(usize, usize)>,
         segs: &[BatchSegment<'_>],
-        present: F,
+        present: &mut dyn FnMut(&[u8]) -> bool,
     ) -> R<PresentStats> {
         if segs.is_empty() {
             return Err("render_forwarded_batch_present: empty batch".into());
@@ -9057,7 +9057,7 @@ impl HostGpu {
             // buffer; there is no guest mapping to write into.
             None,
             draw,
-            |px| {
+            &mut |px: &[u8]| {
                 rgba = px.to_vec();
                 true
             },
@@ -14215,7 +14215,7 @@ mod tests {
                 target,
                 true,
                 &ForwardedDraw::builtin_triangle(),
-                |px| {
+                &mut |px: &[u8]| {
                     out[..px.len()].copy_from_slice(px);
                     true
                 },
@@ -14340,7 +14340,7 @@ mod tests {
         // the render completed — so render first, and to an addressable target.
         gpu.render_forwarded_present(
             w, h, [0.02, 0.02, 0.03, 1.0], PassLoad::Clear, 0, 1, TARGET, true,
-            &ForwardedDraw::builtin_triangle(), |_| true,
+            &ForwardedDraw::builtin_triangle(), &mut |_: &[u8]| true,
         )
         .expect("render");
 
@@ -14510,7 +14510,7 @@ mod tests {
         const TARGET: u64 = 0x7_0000_0000;
         gpu.render_forwarded_present(
             w, h, [0.02, 0.02, 0.03, 1.0], PassLoad::Clear, 0, 1, TARGET, true,
-            &ForwardedDraw::builtin_triangle(), |_| true,
+            &ForwardedDraw::builtin_triangle(), &mut |_: &[u8]| true,
         )
         .expect("render");
         let Some(ex) = gpu.export_scanout_fd(TARGET, w, h) else {
@@ -14673,7 +14673,7 @@ mod tests {
             true,
             None,
             &ForwardedDraw::builtin_triangle(),
-            |px| {
+            &mut |px: &[u8]| {
                 reference[..px.len()].copy_from_slice(px);
                 true
             },
@@ -14693,7 +14693,7 @@ mod tests {
             true,
             Some((b as usize, size)),
             &ForwardedDraw::builtin_triangle(),
-            |_| {
+            &mut |_: &[u8]| {
                 called = true;
                 true
             },
@@ -14770,7 +14770,7 @@ mod tests {
                 true,
                 Some((guest as usize, size)),
                 &ForwardedDraw::builtin_triangle(),
-                |_| panic!("the present callback ran — this test needs the zero-copy write-back"),
+                &mut |_: &[u8]| panic!("the present callback ran — this test needs the zero-copy write-back"),
             )
             .expect("render");
         };
@@ -14896,7 +14896,7 @@ mod tests {
             true,
             Some((buf as usize, size)),
             &ForwardedDraw::builtin_triangle(),
-            |_| panic!("the present callback ran — this test needs the ZERO-COPY write-back"),
+            &mut |_: &[u8]| panic!("the present callback ran — this test needs the ZERO-COPY write-back"),
         )
         .expect("zero-copy render");
 
@@ -14994,7 +14994,7 @@ mod tests {
                 true,
                 dst,
                 &ForwardedDraw::builtin_triangle(),
-                |px| {
+                &mut |px: &[u8]| {
                     called = true;
                     out.clear();
                     out.extend_from_slice(px);
@@ -15078,14 +15078,14 @@ mod tests {
         // Distinct target addresses so the two runs cannot share a scratch for any reason other than
         // the sample count (which is itself part of the scratch key).
         let mut one = Vec::new();
-        gpu.render_forwarded_present(w, h, bg, PassLoad::Clear, 0, 1, 0xE100, true, &draw, |px| {
+        gpu.render_forwarded_present(w, h, bg, PassLoad::Clear, 0, 1, 0xE100, true, &draw, &mut |px: &[u8]| {
             one.extend_from_slice(px);
             true
         })
         .expect("1x forwarded render");
 
         let mut four = Vec::new();
-        gpu.render_forwarded_present(w, h, bg, PassLoad::Clear, 0, 4, 0xE200, true, &draw, |px| {
+        gpu.render_forwarded_present(w, h, bg, PassLoad::Clear, 0, 4, 0xE200, true, &draw, &mut |px: &[u8]| {
             four.extend_from_slice(px);
             true
         })
@@ -16721,7 +16721,7 @@ fn main(@location(0) c: vec3<f32>) -> @location(0) vec4<f32> {
                 w, h, /*bg (the clear colour)*/ [1.0, 0.0, 0.0, 1.0],
                 PassLoad::Preload(&preload),
                 /*color_tag*/ 0, /*samples*/ 1, target, /*write_back*/ true, &draw,
-                |px| { out.extend_from_slice(px); true },
+                &mut |px: &[u8]| { out.extend_from_slice(px); true },
             )
             .expect("rect-clear render");
             out
@@ -17234,7 +17234,7 @@ fn main(@location(0) c: vec3<f32>) -> @location(0) vec4<f32> {
             gpu.render_forwarded_present(
                 w, h, [0.0, 0.0, 0.0, 1.0], load, /*color_tag*/ 0, /*samples*/ 1, target,
                 /*write_back*/ true, &draw,
-                |px| { out.extend_from_slice(px); true },
+                &mut |px: &[u8]| { out.extend_from_slice(px); true },
             )
             .expect("depth-residency render");
             out
@@ -17387,7 +17387,7 @@ fn main(@location(0) c: vec3<f32>) -> @location(0) vec4<f32> {
             gpu.render_forwarded_present(
                 w, h, [0.0, 0.0, 0.0, 1.0], load, /*color_tag*/ 0, /*samples*/ 1, target,
                 /*write_back*/ true, &draw,
-                |px| { out.extend_from_slice(px); true },
+                &mut |px: &[u8]| { out.extend_from_slice(px); true },
             )
             .expect("stencil-clip render");
             out
@@ -19822,7 +19822,7 @@ fn main(@location(0) c: vec3<f32>) -> @location(0) vec4<f32> {
                 w, h, /*bg*/ [0.0, 0.0, 0.0, 1.0],
                 PassLoad::Preload(&preload),
                 /*color_tag*/ 0, /*samples*/ 1, target, /*write_back*/ true, &draw,
-                |px| { att0.extend_from_slice(px); true },
+                &mut |px: &[u8]| { att0.extend_from_slice(px); true },
             )
             .expect("MRT render");
             (att0, extra_pixels)
@@ -19969,7 +19969,7 @@ fn main(@location(0) c: vec3<f32>) -> @location(0) vec4<f32> {
             };
             let last = i + 1 == bands.len();
             let d = mk(&vs, &fs, &attrs, &draws, verts);
-            gpu.render_forwarded_present(w, h, bg, load, 0, 1, seq_target, last, &d, |px| {
+            gpu.render_forwarded_present(w, h, bg, load, 0, 1, seq_target, last, &d, &mut |px: &[u8]| {
                 if last {
                     sequential.extend_from_slice(px);
                 }
@@ -19994,7 +19994,7 @@ fn main(@location(0) c: vec3<f32>) -> @location(0) vec4<f32> {
             0xB100, // a DIFFERENT target, so this run cannot inherit run A's resident surface
             true,
             &segs,
-            |px| {
+            &mut |px: &[u8]| {
                 batched.extend_from_slice(px);
                 true
             },
@@ -20154,7 +20154,7 @@ fn main(@location(0) c: vec3<f32>) -> @location(0) vec4<f32> {
             let load = if i == 0 { PassLoad::Clear } else { PassLoad::Resident };
             let last = i + 1 == N;
             let d = mk2(&vs, &fs, &attrs, &draws, verts);
-            gpu.render_forwarded_present(w, h, bg, load, 0, 1, seq_target, last, &d, |px| {
+            gpu.render_forwarded_present(w, h, bg, load, 0, 1, seq_target, last, &d, &mut |px: &[u8]| {
                 if last {
                     sequential.extend_from_slice(px);
                 }
@@ -20168,7 +20168,7 @@ fn main(@location(0) c: vec3<f32>) -> @location(0) vec4<f32> {
             .map(|v| BatchSegment { bg, draw: mk2(&vs, &fs, &attrs, &draws, v) })
             .collect();
         let mut batched = Vec::new();
-        gpu.render_forwarded_batch_present(w, h, PassLoad::Clear, 0, 1, 0xC100, true, &segs, |px| {
+        gpu.render_forwarded_batch_present(w, h, PassLoad::Clear, 0, 1, 0xC100, true, &segs, &mut |px: &[u8]| {
             batched.extend_from_slice(px);
             true
         })
@@ -20321,7 +20321,7 @@ fn main(@location(0) c: vec3<f32>) -> @location(0) vec4<f32> {
                 })
                 .collect();
             let mut out = Vec::new();
-            gpu.render_forwarded_batch_present(w, h, PassLoad::Clear, 0, 1, target, true, &segs, |px| {
+            gpu.render_forwarded_batch_present(w, h, PassLoad::Clear, 0, 1, target, true, &segs, &mut |px: &[u8]| {
                 out.extend_from_slice(px);
                 true
             })
@@ -20512,7 +20512,7 @@ fn main(@location(0) c: vec3<f32>) -> @location(0) vec4<f32> {
                 })
                 .collect();
             let mut out = Vec::new();
-            gpu.render_forwarded_batch_present(w, h, PassLoad::Clear, 0, 1, target, true, &segs, |px| {
+            gpu.render_forwarded_batch_present(w, h, PassLoad::Clear, 0, 1, target, true, &segs, &mut |px: &[u8]| {
                 out.extend_from_slice(px);
                 true
             })
@@ -20671,7 +20671,7 @@ fn main(@location(0) c: vec3<f32>) -> @location(0) vec4<f32> {
             let load = if i == 0 { PassLoad::Clear } else { PassLoad::Resident };
             let last = i + 1 == N;
             let d = mk(&vs, &fs, &attrs, &draws, verts, ubo);
-            gpu.render_forwarded_present(w, h, bg, load, 0, 1, 0xD200, last, &d, |px| {
+            gpu.render_forwarded_present(w, h, bg, load, 0, 1, 0xD200, last, &d, &mut |px: &[u8]| {
                 if last {
                     sequential.extend_from_slice(px);
                 }
@@ -20688,7 +20688,7 @@ fn main(@location(0) c: vec3<f32>) -> @location(0) vec4<f32> {
             })
             .collect();
         let mut batched = Vec::new();
-        gpu.render_forwarded_batch_present(w, h, PassLoad::Clear, 0, 1, 0xD300, true, &segs, |px| {
+        gpu.render_forwarded_batch_present(w, h, PassLoad::Clear, 0, 1, 0xD300, true, &segs, &mut |px: &[u8]| {
             batched.extend_from_slice(px);
             true
         })
@@ -20843,7 +20843,7 @@ fn main(@location(0) c: vec3<f32>) -> @location(0) vec4<f32> {
             let mut out = Vec::new();
             gpu.render_forwarded_present(
                 w, h, [0.0, 0.0, 0.0, 1.0], PassLoad::Clear, 0, 1, target, true, &draw,
-                |px| { out.extend_from_slice(px); true },
+                &mut |px: &[u8]| { out.extend_from_slice(px); true },
             )
             .expect("indexed render");
             out

@@ -106,7 +106,7 @@ fn main() {
     // holds and keeps holding — the bare-metal floor for this much rendering.
     let native = |_: &mut Vec<u8>| -> bool {
         gpu.render_forwarded_batch_present(
-            w, h, PassLoad::Resident, 0, 1, TARGET, false, &batch, |_| true,
+            w, h, PassLoad::Resident, 0, 1, TARGET, false, &batch, &mut |_: &[u8]| true,
         )
         .is_ok()
     };
@@ -121,7 +121,7 @@ fn main() {
             TARGET,
             true,
             &batch,
-            |px| {
+            &mut |px: &[u8]| {
                 dst[..px.len()].copy_from_slice(px);
                 true
             },
@@ -139,7 +139,7 @@ fn main() {
             TARGET,
             true,
             &batch,
-            |px| {
+            &mut |px: &[u8]| {
                 dst[..px.len()].copy_from_slice(px);
                 true
             },
@@ -193,7 +193,7 @@ fn main() {
             // Never called: the GPU delivered the frame itself. Left as a hard failure rather than a
             // no-op so a silent regression to the copy path shows up as a failed run, not as a
             // number that quietly went back up.
-            |_| panic!("bench_compositor: the present callback ran on the zero-copy path"),
+            &mut |_: &[u8]| panic!("bench_compositor: the present callback ran on the zero-copy path"),
         )
         .is_ok()
     };

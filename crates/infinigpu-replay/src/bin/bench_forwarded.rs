@@ -88,7 +88,7 @@ fn main() {
                     0,
                     true,
                     &draw,
-                    |px| {
+                    &mut |px: &[u8]| {
                         scanout[..px.len()].copy_from_slice(px);
                         true
                     },
