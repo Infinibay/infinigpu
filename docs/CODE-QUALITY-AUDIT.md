@@ -2151,13 +2151,40 @@ forces a full rebuild whenever the scanout address differs from the last present
 almost every frame, that guard fires constantly and the merged surface is rebuilt in full. It is not
 the leak.
 
-**What that leaves** is the forwarded/3D half: the resident host surface a present is captured from.
-It is keyed per scanout address, so buffers cannot mix — but `MAX_RESIDENT_SCRATCH` is 16 and shared
-with EVERY render target, while the desktop alone cycles 5–6 scanouts, so a scanout scratch can be
-evicted mid-rotation. The two things to count next, in the device rather than in a probe: how often a
-scanout key is evicted while still in the rotation, and whether the present closure
-(`dma.write(scanout_addr, px)`) really runs on every frame that renders into that buffer — because
-an eviction is only harmless if the buffer's guest pages hold its own last frame.
+**ONE CONTRIBUTING CAUSE FOUND AND FIXED: the resident cache was evicting exactly what it exists to
+hold.** The device already logs this and nobody had read it. `[PRESENT-VRAM] miss #2400 — present
+wants 0x100300000 1920x1080 …, res_before=false; host holds 16 resident surface(s): [(…,63,26,…),
+(…,74,26,…), (…,11,26,…), (…,60,60,…), (…,6,6,…), (…,1,7,…), (…,36,38,…), …]`. The cache sat pinned
+at its 16-entry cap holding GNOME's glyph atlases, shadows and icons, while the 1080p scanouts the
+present needs were gone — **2400 presents that wanted a resident scanout and did not find one**.
+
+The cause is the eviction rule, not the size. Victims were chosen by pure recency, and a compositor
+frame touches dozens of tiny offscreen targets between two uses of the SAME scanout, so the scanouts
+were permanently the oldest entries and permanently the victims. The byte budget was never close to
+binding (six 1080p scanouts are ~150 MiB of 512 MiB); the COUNT was, and recency spent those slots on
+the cheapest possible entries.
+
+Fixed by making the two bounds pick opposite victims, which is what they actually want
+(`pick_scratch_victim`): **bytes binding → least-recently-used**, because memory has to be freed and
+the oldest large entry is the right loss; **count binding → cheapest to rebuild**, oldest first among
+equals, because a slot is a slot and giving up a 6×6 atlas costs a trivial re-seed where giving up a
+1080p scanout costs an 8 MiB preload. Gated by
+`a_tiny_surface_is_given_up_before_a_scanout_when_slots_are_what_bind`, which reproduces the measured
+shape — scanouts oldest, tiny surfaces newest, no byte pressure — and would have failed on the old
+rule.
+
+Measured live after the change, same desktop and same scrolling workload: **misses collapse from
+2400 to the 120-frame cold start** (`host holds 0 resident surface(s)`, which is simply the cache
+warming), and the present audit goes from `hit=677/700 exact=634/700` to `hit=110/114 exact=110/114`
+— every hit exact.
+
+**A113 STAYS OPEN: the picture improved a lot and is not clean.** Before, one keyframe lost 1133–1140
+and another lost 4656–4671; after, the same reproducer gives 1563–1573 and 1581–1592 — a single
+seven-row gap instead of several larger ones. So the eviction was a contributing cause and not the
+whole of it. What remains to establish is whether the residue has the same shape (a scanout resuming
+from something that is not its own last frame) or a different one, and the honest next step is to
+instrument the LOAD decision itself: for each forwarded segment into a scanout target, record whether
+it resumed from the resident surface or from guest pages, and which frame that source actually held.
 
 **Two things ruled out on the way, so nobody re-runs them.** The damage-area render-pass narrowing is
 NOT involved: `INFINIGPU_DAMAGE_AREA` defaults off and is unset in the running device, so the render

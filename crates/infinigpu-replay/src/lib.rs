@@ -2545,6 +2545,43 @@ const MAX_RESIDENT_SCRATCH: usize = 16;
 /// eviction only costs the evicted target its next preload.
 const MAX_RESIDENT_BYTES: u64 = 512 * 1024 * 1024;
 
+/// What one resident surface really costs: ~3x its frame — colour image + readback buffer + an
+/// optional depth attachment.
+fn scratch_cost(size: u64) -> u64 {
+    size.saturating_mul(3)
+}
+
+/// Choose which resident surface to give up, given every entry's `(key, size, last_used)`.
+///
+/// **The two bounds want opposite victims, and getting that backwards is a measured defect, not a
+/// nicety.** Pure least-recently-used was the rule for both, and on a live GNOME session it inverted
+/// the cache: a compositor frame touches dozens of tiny offscreen targets — glyph atlases, shadows,
+/// icons, 6x6 and 60x60 and 74x26 surfaces — between two uses of the SAME 1080p scanout, so the
+/// scanouts were always the oldest entries and always the victims. The device log shows the result:
+/// the cache pinned at its 16-entry cap holding mostly tiny surfaces, and 2400 presents that wanted a
+/// 1920x1080 scanout finding it not resident. The byte budget was never close to binding (six 1080p
+/// scanouts are ~150 MiB of 512 MiB); the COUNT was, and pure recency spent those slots on the
+/// cheapest possible entries.
+///
+///   * **Bytes binding** → evict least-recently-used. Memory has to be freed, and the oldest entry is
+///     the one least likely to be wanted again; its size is what makes the eviction worth anything.
+///   * **Count binding** → evict the entry that is CHEAPEST TO REBUILD, oldest first among equals.
+///     A slot is a slot: giving up a 6x6 atlas costs a trivial re-seed, giving up a 1080p scanout
+///     costs an 8 MiB preload on its next LOAD. Freeing the slot is the goal, so free the cheap one.
+///
+/// Eviction is never a correctness question either way — it costs the evicted target one preload —
+/// so this is purely about not throwing away the expensive entries the cache exists to hold.
+fn pick_scratch_victim(
+    entries: impl Iterator<Item = (ScratchKey, u64, u64)>,
+    over_bytes: bool,
+) -> Option<ScratchKey> {
+    if over_bytes {
+        entries.min_by_key(|(_, _, last_used)| *last_used).map(|(k, _, _)| k)
+    } else {
+        entries.min_by_key(|(_, size, last_used)| (*size, *last_used)).map(|(k, _, _)| k)
+    }
+}
+
 /// Key of a cached [`SizedScratch`] — `(target, width, height, format)`.
 ///
 /// **`target` leads, and that is the whole correctness story of PASS RESIDENCY.** Before residency
@@ -7735,17 +7772,18 @@ impl HostGpu {
     /// would break residency for every target at once. Eviction is always safe — it costs the evicted
     /// target a preload on its next LOAD segment, never a wrong frame.
     fn make_room_for_scratch(&self, cache: &mut HashMap<ScratchKey, SizedScratch>, incoming: u64) {
-        // ~3x the frame: colour image + readback buffer + a possible depth attachment.
-        let cost = |sz: u64| sz.saturating_mul(3);
         loop {
-            let bytes: u64 = cache.values().map(|ss| cost(ss.size)).sum();
-            if cache.len() < MAX_RESIDENT_SCRATCH
-                && bytes.saturating_add(cost(incoming)) <= MAX_RESIDENT_BYTES
-            {
+            let bytes: u64 = cache.values().map(|ss| scratch_cost(ss.size)).sum();
+            let over_bytes =
+                bytes.saturating_add(scratch_cost(incoming)) > MAX_RESIDENT_BYTES;
+            let over_count = cache.len() >= MAX_RESIDENT_SCRATCH;
+            if !over_bytes && !over_count {
                 return;
             }
-            let Some(victim) = cache.iter().min_by_key(|(_, ss)| ss.last_used).map(|(k, _)| *k)
-            else {
+            let Some(victim) = pick_scratch_victim(
+                cache.iter().map(|(k, ss)| (*k, ss.size, ss.last_used)),
+                over_bytes,
+            ) else {
                 return; // empty and still over budget: a single surface larger than the cap — keep it
             };
             match cache.remove(&victim) {
@@ -13170,6 +13208,48 @@ fn cstr_from_arr(buf: &[c_char]) -> &CStr {
 
 #[cfg(test)]
 mod tests {
+    /// A compositor's tiny offscreen targets must not evict the scanouts the cache exists for.
+    ///
+    /// Reproduces the shape measured on a live GNOME session: a handful of 1080p scanouts in
+    /// rotation plus a stream of small surfaces (glyph atlases, shadows, icons) touched far more
+    /// recently. Under the old pure-LRU rule every scanout was the oldest entry and therefore the
+    /// victim, and the device logged 2400 presents that wanted a resident 1080p scanout and did not
+    /// find one. Byte pressure is deliberately absent here, because it was absent there too — the
+    /// COUNT is what binds, and that is exactly the case that used to pick the worst victim.
+    #[test]
+    fn a_tiny_surface_is_given_up_before_a_scanout_when_slots_are_what_bind() {
+        const FRAME_1080P: u64 = 1920 * 1080 * 4;
+        // (key, size, last_used) — the scanouts are OLDEST, which is what made pure LRU wrong.
+        let mut entries: Vec<(super::ScratchKey, u64, u64)> = vec![
+            (super::scratch_key(0x1000_0000, 1920, 1080, ash::vk::Format::B8G8R8A8_UNORM, 1), FRAME_1080P, 1),
+            (super::scratch_key(0x2000_0000, 1920, 1080, ash::vk::Format::B8G8R8A8_UNORM, 1), FRAME_1080P, 2),
+        ];
+        for i in 0..8u64 {
+            entries.push((
+                super::scratch_key(0x3000_0000 + i, 60, 60, ash::vk::Format::R8G8B8A8_UNORM, 1),
+                60 * 60 * 4,
+                100 + i, // touched much more recently than either scanout
+            ));
+        }
+
+        let victim = super::pick_scratch_victim(entries.iter().copied(), /*over_bytes*/ false)
+            .expect("a victim");
+        let (_, size, _) = entries.iter().find(|(k, _, _)| *k == victim).unwrap();
+        assert_eq!(*size, 60 * 60 * 4, "a slot-bound eviction must give up the CHEAPEST entry to \
+             rebuild, not the oldest — the scanouts are the oldest by construction here and are \
+             exactly what the cache is for");
+
+        // The other bound still wants the other victim: when memory is what binds, freeing bytes is
+        // the point and the least-recently-used entry is the right one to lose.
+        let victim = super::pick_scratch_victim(entries.iter().copied(), /*over_bytes*/ true)
+            .expect("a victim");
+        assert_eq!(
+            victim,
+            super::scratch_key(0x1000_0000, 1920, 1080, ash::vk::Format::B8G8R8A8_UNORM, 1),
+            "a byte-bound eviction must still be least-recently-used"
+        );
+    }
+
     use super::*;
 
     /// ABI 0.19 texture routing. This is the item-6 desktop-background bug in miniature, and it is
