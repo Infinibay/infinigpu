@@ -1463,7 +1463,44 @@ offers two end states — move the real operations onto the traits so the device
 `Box<dyn GpuBackend>`, or delete the two one-method traits and keep only the capability TYPES the
 crate really provides. Both are defensible and they are opposite; picking one is a design call about
 where the vendor-neutrality boundary lives, and this stack already has an owner rule in that area.
-Noted rather than decided. See the question raised at the end of the 2026-07-31 session.
+**RULED (2026-07-31, owner): move the OPERATIONS onto the traits** — the device holds a
+`Box<dyn GpuBackend>` / `Box<dyn MediaEncoder>` chosen at open, which is what makes a second vendor a
+backend rather than a rewrite, and gives `MediaEncoder::request_keyframe()` a home (A111's real fix).
+
+**Step 1 landed: the entry points are OBJECT-SAFE.** `render_forwarded_present_into` and
+`render_forwarded_batch_present_into` were generic over `F: FnOnce(&[u8]) -> bool`, and a generic
+method cannot sit on a `dyn` trait — that was the actual blocker, not the trait's shape. The whole
+present chain now takes `&mut dyn FnMut(&[u8]) -> bool` (five functions in replay, two wrappers in
+the device). No behaviour change: the callback is still called at most once on the copy path and not
+at all on the zero-copy path.
+
+**The surface the trait must carry is measured, not guessed** — it is exactly what the device calls
+on `HostGpu` today:
+
+```
+caps, device_name, driver_id
+render_clear, render_clear_present, render_triangle,
+render_forwarded, render_forwarded_format,
+render_forwarded_present_into, render_forwarded_batch_present_into,
+render_forwarded_zerocopy (unsafe)
+supports_zerocopy_scanout, import_align, scanout_resident, resident_scanout_keys,
+pass_resident, verify_scanout
+forget_resident_targets, forget_resident_depth, forget_all_guest_imports
+cache_stats, tex_cache_stats
+```
+
+**Step 2 is blocked on a dependency direction, and that is the finding's real cost.** Those
+signatures speak in `ForwardedDraw`, `Geometry`, `Texture`, `UniformBlock`, `PassLoad`,
+`BatchSegment`, `Frame`, `PresentStats`, `VerifyReport`, `SpecConsts` and `ash::vk` types — all of
+which live in **infinigpu-replay**, which DEPENDS on infinigpu-hal. A trait in hal cannot name them
+without inverting that edge. So the operations can only move onto the trait once the VOCABULARY moves
+into hal alongside it, which also means hal gains an `ash` dependency and stops being the "no GPU
+deps, pure trait + capability definitions" crate its own manifest describes.
+
+That is a real architectural step, not a mechanical one, and it is why the trait ended up carrying
+`caps()` alone: the crate boundary was drawn before the vocabulary existed. Doing it in one pass is
+what closes this finding; doing it halfway would leave the tree unbuildable, so step 1 stopped at the
+last point where everything compiles and all 141 tests pass.
 
 ### [x] A023 — `crates/infinigpu-nvml/src/lib.rs:74` — 🔴 risk · effort small
 
