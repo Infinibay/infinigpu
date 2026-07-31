@@ -348,10 +348,10 @@ PROFCONF
     SHARE=/usr/local/share/infinigpu; mkdir -p "$SHARE"
     cp -f "$SRC_DIR/infinigpu_suballoc_test.c" "$SHARE/" 2>/dev/null || true
     if command -v cc >/dev/null 2>&1 && \
-       cc -O2 -o /usr/local/bin/infinigpu-suballoc-test "$SHARE/infinigpu_suballoc_test.c" -lvulkan 2>>"$LOG"; then
+       cc -O2 -o /usr/local/bin/infinigpu-suballoc-test "$SHARE/infinigpu_suballoc_test.c" -I"$SHARE" -lvulkan 2>>"$LOG"; then
       log "[OK] built sub-allocation regression app — after the GPU attaches, run: infinigpu-suballoc-test"
     else
-      log "[INFO] sub-allocation app source in $SHARE (build: cc -O2 -o sub $SHARE/infinigpu_suballoc_test.c -lvulkan)"
+      log "[INFO] sub-allocation app source in $SHARE (build: cc -O2 -o sub $SHARE/infinigpu_suballoc_test.c -I$SHARE -lvulkan)"
     fi
   fi
 else

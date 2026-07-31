@@ -31,7 +31,7 @@ code, stale docs, naming.
 independent passes that converged). They are kept separate and closed together, because each states a
 consequence the others do not.
 
-**Progress: 111/119 closed. TWO 🔴 are open: A112 and A119** — Firefox's window renders invisible while every other client on the same stack is perfect. Its EGL half is fixed and validated (it now runs hardware WebRender on the A5000 where it used to get no GL context at all); what remains is that the compositor consumes its buffers and composites nothing. `LIBGL_ALWAYS_SOFTWARE=1` makes it render correctly, which is what proves the failure is ours — `MOZ_DISABLE_DMABUF=1` no longer changes anything and that earlier claim is withdrawn. Ten findings (A106–A115) were added on 2026-07-30 from a live GNOME session on the A5000 rather than from reading; A106 and A114 (each crashed the whole desktop), A110 (corrupted the picture) and A115 (silently dropped draw segments) are closed. A114 was found by backtrace, not by reading: apport keeps the raw core in /var/lib/apport/coredump/ even when the .crash is gone. A117 and A118 were both added on 2026-07-31, chasing one symptom — every GTK4 window's titlebar and buttons draw with no background. A117 (descriptor arrays past element 0 were dropped) is built, deployed and validated; it was a real defect but not this one. A118 is: `VkSpecializationInfo` is not forwarded anywhere in the stack, so GSK's shaders — which ship one module per op and specialize it per pipeline — all run as the default variant. A118 is built too, and confirmed arriving with the host's own `[SPEC]` line — and the titlebar was STILL unchanged. Both were real, core-Vulkan gaps worth closing; neither was the cause of the picture. A119 now carries the symptom together with everything these two passes ruled out, so the next pass starts where this one ended instead of re-deriving it.
+**Progress: 112/119 closed. TWO 🔴 are open: A112 and A119** — Firefox's window renders invisible while every other client on the same stack is perfect. Its EGL half is fixed and validated (it now runs hardware WebRender on the A5000 where it used to get no GL context at all); what remains is that the compositor consumes its buffers and composites nothing. `LIBGL_ALWAYS_SOFTWARE=1` makes it render correctly, which is what proves the failure is ours — `MOZ_DISABLE_DMABUF=1` no longer changes anything and that earlier claim is withdrawn. Ten findings (A106–A115) were added on 2026-07-30 from a live GNOME session on the A5000 rather than from reading; A106 and A114 (each crashed the whole desktop), A110 (corrupted the picture) and A115 (silently dropped draw segments) are closed. A114 was found by backtrace, not by reading: apport keeps the raw core in /var/lib/apport/coredump/ even when the .crash is gone. A117 and A118 were both added on 2026-07-31, chasing one symptom — every GTK4 window's titlebar and buttons draw with no background. A117 (descriptor arrays past element 0 were dropped) is built, deployed and validated; it was a real defect but not this one. A118 is: `VkSpecializationInfo` is not forwarded anywhere in the stack, so GSK's shaders — which ship one module per op and specialize it per pipeline — all run as the default variant. A118 is built too, and confirmed arriving with the host's own `[SPEC]` line — and the titlebar was STILL unchanged. Both were real, core-Vulkan gaps worth closing; neither was the cause of the picture. A119 now carries the symptom together with everything these two passes ruled out, so the next pass starts where this one ended instead of re-deriving it.
 
 
 | Component | Total | Closed | Open | 🔴 open |
@@ -516,7 +516,7 @@ infinigpu_run_upload (and its mirror infinigpu_run_copy at :275) memcpy `block_r
 
 **Closed — run_copy/run_upload/run_image_copy bound BOTH ends of every strided walk against the recorded map_size with a saturating end-offset helper, and skip the region with a trace instead of reading or writing unrelated guest memory — the same rule CmdCopyBuffer2 already applied; the run_copy trace digest is bounded to the walk too**
 
-### [ ] A089 — `guest/icd/infinigpu_sync.c:536` — 🔵 polish · effort large
+### [x] A089 — `guest/icd/infinigpu_sync.c:536` — 🔵 polish · effort large
 
 Every forwarded submit against a sub-allocated image pays a full DRM dumb-BO alloc + mmap + (optional) seed blit + ioctl + full-frame CPU blit back + munmap + gem_close, once per segment.
 
@@ -538,6 +538,47 @@ and an assert pins the grow-if-smaller size contract the blits depend on.
 The two full-frame memcpys per segment are NOT removed by this; only the uAPI change removes them.
 Validated on the live desktop: session restarts clean, 209 frames flow, and a decoded frame shows dock,
 wallpaper, top bar and window content correct — no corruption from sharing one scratch across segments.
+
+**Closed — the uAPI carries `bo_offset`, and a sub-allocated colour image now renders into its own
+pixels.** `drm_infinigpu_submit_forwarded` grew a `__u64 bo_offset` (24 B → 32 B, pinned by
+`BUILD_BUG_ON` on both the size and the new field's offset); the KMD checks the render fits in the
+object FROM that offset and patches `scanout_addr = dma_addr + bo_offset`. The bound is written as
+`bo_offset > size || need > size - bo_offset` rather than as a sum, because both operands are u64
+under userspace control and the sum is exactly what would wrap — the whole reason the KMD overwrites
+these fields in the first place is that a hostile guest must not be able to make the host DMA past
+the target. On a LOAD the host now preloads from the address it is about to render into, i.e. the
+image's own pixels, so the SEED blit disappears along with the writeback blit.
+
+**Gated, because a grown ioctl is silently compatible in the DANGEROUS direction.** DRM copies
+whatever userspace sends and an older module simply never reads the tail, so a newer ICD against an
+older module would get its render placed at the buffer's base — pixels in the wrong place AND the
+neighbouring sub-allocation clobbered — with no error anywhere. That pairing is not hypothetical: the
+guest module is DKMS-built in-guest and survives an ICD reinstall. `INFINIGPU_PARAM_SUBMIT_BO_OFFSET`
+answers it, the -EINVAL an older module returns for an unknown param being itself the answer, and the
+ICD reads it once at enumeration. Any failure means no, and no means the old detour.
+
+**The detour stays, for the two cases that genuinely need a repack** — a target whose rows are not
+packed, and that older module. `infinigpu_image_renders_direct` is now the one predicate for both,
+which also LIFTED the batching exclusion: it was spelled `mem_offset != 0` only because a
+sub-allocated image had no direct path, so a compositor's sub-allocated surfaces now batch like any
+other segment.
+
+**What this does NOT buy, stated plainly.** The finding's premise — "zink sub-allocates its colour
+images, so this is the common path" — stopped being true when the ICD started advertising
+`VK_KHR_dedicated_allocation` to force `ZINK_ALLOC_NO_SUBALLOC`; the ICD's own instrumentation says
+the live compositor takes the scratch path for 0 of ~7000 segments. So this is not a frame-time win
+on today's desktop. What it removes is a `TODO(perf)` that named its own fix, and a CONSTRAINT: the
+dedicated-allocation advertisement was load-bearing for correctness and is now only a preference, and
+any client that does sub-allocate is fast rather than merely survivable.
+
+**Validated live on the A5000, and the first version of the test was WRONG.** `infinigpu_suballoc_test`
+ships in the guest bundle: it binds a 256×256 image at offset 262144 of a 524288 B allocation, stamps
+the whole allocation with a sentinel, renders twice with different colours, and checks the image's own
+corners AND that every byte below its offset is untouched. Its first version cleared without drawing
+and passed on a path that never left the guest — the profiler said `cpu_clear`, not `ioctl` — which
+would have passed on a driver ignoring `bo_offset` entirely. With a real draw the counters read
+`direct_path 2 · ioctls 2 · scratch_path 0`, the pixels are right and the neighbour is intact. The
+live desktop after the module reload renders wallpaper, dock, top bar and clock correctly.
 
 ### [x] A090 — `guest/icd/infinigpu_sync.c:578` — 🔴 risk · effort medium
 

@@ -19,12 +19,17 @@
  *            if `bo_offset` is silently ignored (an older kernel module against a newer ICD), which
  *            otherwise looks like "some other window went corrupt" somewhere else entirely.
  *
+ * The pass CLEARS AND DRAWS. A clear-only pass never reaches the host — the ICD realises it as a
+ * guest-side memset, which puts the pixels at the right address by construction and would pass on a
+ * driver that ignores `bo_offset` completely. So the centre pixel is checked for the triangle, and a
+ * uniform surface fails.
+ *
  * A guest whose kernel module predates the field takes the scratch detour instead. That is CORRECT
  * and the test still passes — the point is that the picture is right on both paths, not which path
  * ran. `INFINIGPU_TRACE=1` names the one that did.
  *
  * Build in-guest (needs the Vulkan loader + the infinigpu ICD installed):
- *   cc -O2 -o infinigpu_suballoc_test infinigpu_suballoc_test.c -lvulkan
+ *   cc -O2 -o infinigpu_suballoc_test infinigpu_suballoc_test.c -I. -lvulkan
  *   VK_DRIVER_FILES=/usr/share/vulkan/icd.d/infinigpu_icd.x86_64.json ./infinigpu_suballoc_test
  */
 #include <stdint.h>
@@ -32,6 +37,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <vulkan/vulkan.h>
+#include "infinigpu_tri_spv.h"
 
 #define W 256
 #define H 256
@@ -39,12 +45,16 @@
 #define CK(e) do{ VkResult _r=(e); if(_r){ fprintf(stderr,"FAIL %s=%d L%d\n",#e,_r,__LINE__); return 2; } }while(0)
 
 static VkDevice dev; static VkQueue queue; static VkCommandBuffer cmd; static VkFence fence;
-static VkImageView view; static VkDeviceMemory mem; static VkImage image;
+static VkImageView view; static VkDeviceMemory mem; static VkImage image; static VkPipeline pipeline;
 static VkSubresourceLayout sl; static VkDeviceSize img_offset;
 
-/* A CLEAR-only pass: no vertex data, no shaders, nothing that could fail for an unrelated reason.
- * The question here is only WHERE the host's write-back lands, so the payload is the simplest one
- * that produces a whole known frame. */
+/* Clear, THEN DRAW. The draw is not decoration — without it this test measures nothing.
+ *
+ * A clear-only pass never reaches the host at all: the ICD realises it as a guest-side memset (the
+ * profiler names it `cpu_clear`), which lands the pixels at the image's own address by construction
+ * and would report "neighbour intact · pixels ok" on a driver that ignores `bo_offset` entirely.
+ * The first version of this test did exactly that and passed for the wrong reason. A real draw forces
+ * a SUBMIT_FORWARDED, which is the only thing that can put a write in the wrong place. */
 static int render(float r, float g, float b)
 {
    vkResetCommandBuffer(cmd, 0);
@@ -62,7 +72,13 @@ static int render(float r, float g, float b)
                          .layerCount = 1,
                          .colorAttachmentCount = 1,
                          .pColorAttachments = &color};
+   VkViewport vp = {0, 0, W, H, 0, 1};
+   VkRect2D sc = {{0, 0}, {W, H}};
    vkCmdBeginRendering(cmd, &ri);
+   vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
+   vkCmdSetViewport(cmd, 0, 1, &vp);
+   vkCmdSetScissor(cmd, 0, 1, &sc);
+   vkCmdDraw(cmd, 3, 1, 0, 0);
    vkCmdEndRendering(cmd);
    CK(vkEndCommandBuffer(cmd));
    vkResetFences(dev, 1, &fence);
@@ -136,6 +152,42 @@ int main(void)
    VkImageSubresource sub = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0};
    vkGetImageSubresourceLayout(dev, image, &sub, &sl);
 
+   /* The same built-in triangle the other in-guest apps use: a real graphics pipeline, so the pass is
+    * forwarded and replayed on the host rather than short-circuited in the guest. */
+   VkShaderModuleCreateInfo sm = {.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
+                                  .codeSize = sizeof(infinigpu_tri_spv), .pCode = infinigpu_tri_spv};
+   VkShaderModule mod; CK(vkCreateShaderModule(dev, &sm, NULL, &mod));
+   VkPipelineLayoutCreateInfo plc = {.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
+   VkPipelineLayout lay; CK(vkCreatePipelineLayout(dev, &plc, NULL, &lay));
+   VkPipelineShaderStageCreateInfo st[2] = {
+      {.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .stage = VK_SHADER_STAGE_VERTEX_BIT,
+       .module = mod, .pName = "vs_main"},
+      {.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .stage = VK_SHADER_STAGE_FRAGMENT_BIT,
+       .module = mod, .pName = "fs_main"}};
+   VkPipelineVertexInputStateCreateInfo vin = {.sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO};
+   VkPipelineInputAssemblyStateCreateInfo ia = {.sType = VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO,
+                                                .topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST};
+   VkViewport pvp = {0, 0, W, H, 0, 1}; VkRect2D psc = {{0, 0}, {W, H}};
+   VkPipelineViewportStateCreateInfo vps = {.sType = VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO,
+                                            .viewportCount = 1, .pViewports = &pvp, .scissorCount = 1,
+                                            .pScissors = &psc};
+   VkPipelineRasterizationStateCreateInfo rs = {.sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO,
+                                                .polygonMode = VK_POLYGON_MODE_FILL, .cullMode = VK_CULL_MODE_NONE,
+                                                .frontFace = VK_FRONT_FACE_COUNTER_CLOCKWISE, .lineWidth = 1};
+   VkPipelineMultisampleStateCreateInfo msi = {.sType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO,
+                                               .rasterizationSamples = VK_SAMPLE_COUNT_1_BIT};
+   VkPipelineColorBlendAttachmentState cba = {.colorWriteMask = 0xf};
+   VkPipelineColorBlendStateCreateInfo cb = {.sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO,
+                                             .attachmentCount = 1, .pAttachments = &cba};
+   VkPipelineRenderingCreateInfo prc = {.sType = VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO,
+                                        .colorAttachmentCount = 1, .pColorAttachmentFormats = &fmt};
+   VkGraphicsPipelineCreateInfo gpc = {.sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO, .pNext = &prc,
+                                       .stageCount = 2, .pStages = st, .pVertexInputState = &vin,
+                                       .pInputAssemblyState = &ia, .pViewportState = &vps,
+                                       .pRasterizationState = &rs, .pMultisampleState = &msi,
+                                       .pColorBlendState = &cb, .layout = lay};
+   CK(vkCreateGraphicsPipelines(dev, VK_NULL_HANDLE, 1, &gpc, NULL, &pipeline));
+
    VkCommandPoolCreateInfo cpc = {.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,
                                   .flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT, .queueFamilyIndex = 0};
    VkCommandPool pool; CK(vkCreateCommandPool(dev, &cpc, NULL, &pool));
@@ -160,16 +212,29 @@ int main(void)
       CK(vkMapMemory(dev, mem, 0, VK_WHOLE_SIZE, 0, &ptr));
       const uint8_t *base = (const uint8_t *)ptr;
 
-      /* PIXELS: four corners and the centre of the image's OWN region. */
+      /* PIXELS: the four corners, which the triangle does not cover, must be the clear colour — in
+       * the image's OWN region. */
       int px_bad = 0;
-      const int xs[5] = {2, W - 3, 2, W - 3, W / 2}, ys[5] = {2, 2, H - 3, H - 3, H / 2};
-      for (int i = 0; i < 5; i++) {
+      const int xs[4] = {2, W - 3, 2, W - 3}, ys[4] = {2, 2, H - 3, H - 3};
+      for (int i = 0; i < 4; i++) {
          const uint8_t *p = base + img_offset + sl.offset + (uint64_t)ys[i] * sl.rowPitch + (uint64_t)xs[i] * 4;
          if (abs((int)p[0] - want[pass][0]) > 2 || abs((int)p[1] - want[pass][1]) > 2 ||
              abs((int)p[2] - want[pass][2]) > 2) {
-            printf("  pass %d: pixel (%d,%d) = [%d %d %d], wanted [%d %d %d]%s\n", pass, xs[i], ys[i],
+            printf("  pass %d: corner (%d,%d) = [%d %d %d], wanted [%d %d %d]%s\n", pass, xs[i], ys[i],
                    p[0], p[1], p[2], want[pass][0], want[pass][1], want[pass][2],
                    (p[0] == SENTINEL && p[1] == SENTINEL) ? "  (still the sentinel — nothing was written here)" : "");
+            px_bad++;
+         }
+      }
+      /* And the CENTRE must NOT be the clear colour: the triangle covers it. This is what proves a
+       * host replay actually happened — a guest-side clear would leave the whole surface uniform, and
+       * a uniform surface would satisfy every corner check above while testing nothing. */
+      {
+         const uint8_t *c = base + img_offset + sl.offset + (uint64_t)(H / 2) * sl.rowPitch + (uint64_t)(W / 2) * 4;
+         if (abs((int)c[0] - want[pass][0]) <= 2 && abs((int)c[1] - want[pass][1]) <= 2 &&
+             abs((int)c[2] - want[pass][2]) <= 2) {
+            printf("  pass %d: centre = [%d %d %d] = the clear colour — the triangle never drew, so "
+                   "this pass never reached the host\n", pass, c[0], c[1], c[2]);
             px_bad++;
          }
       }
