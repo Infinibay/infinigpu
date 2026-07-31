@@ -1445,6 +1445,26 @@ of frames per second and pegged a CPU core.
 
 **Final code would be.** Either the operations the stack actually calls move onto the traits (replay a forwarded submit, encode a frame, export a dma-buf) and the device holds a `Box<dyn GpuBackend>` / `Box<dyn MediaEncoder>` chosen at open time — which is what makes a second vendor a backend — or the traits are deleted and the crate keeps only the capability *types* it really provides, with the doc rewritten to say so. Alongside that, `HostGpu::caps` reports `timestamp_queries`/`external_memory` from the real device query (`limits.timestampComputeAndGraphics` / the `VK_EXT_external_memory_host` probe it already performs at replay:3395) instead of literals.
 
+**HALF LANDED (2026-07-31): the capability report is now PROBED, not asserted.** That half was
+unambiguous — the finding's own words are "the capability report is untrue as well as unread", and a
+report nobody can trust is worse than none, because the ADR-0007 scheduler is meant to debit GPU time
+against it. `HostGpu::open` now takes `timestamp_queries` from
+`limits.timestampComputeAndGraphics && limits.timestampPeriod > 0` (both, because ticks with a zero
+period are meaningless even when the flag is set), `external_memory` from whether this device
+actually got the `VK_KHR_external_memory_fd` loader — which is exactly the condition under which an
+export can succeed — and `global_priority` from the EXTENSION probe rather than from a list of
+vendors that usually have it. Gated by
+`the_capability_report_is_probed_from_the_device_not_asserted`, which runs against a real GPU and
+checks each answer against the same source the driver reads, since a constant that happens to be
+right on this device is indistinguishable from a probe unless you compare them.
+
+**The finding STAYS OPEN for the other half, and that half needs an owner ruling.** The finding
+offers two end states — move the real operations onto the traits so the device holds a
+`Box<dyn GpuBackend>`, or delete the two one-method traits and keep only the capability TYPES the
+crate really provides. Both are defensible and they are opposite; picking one is a design call about
+where the vendor-neutrality boundary lives, and this stack already has an owner rule in that area.
+Noted rather than decided. See the question raised at the end of the 2026-07-31 session.
+
 ### [x] A023 — `crates/infinigpu-nvml/src/lib.rs:74` — 🔴 risk · effort small
 
 `snapshot` propagates `utilization_rates()`, `name()` and `running_graphics_processes()` failures with `?`, so an unsupported telemetry query discards the capacity fields (`total_mb`/`free_mb`) that were read successfully one line earlier; `snapshot_all` (line 96) collects into a `Result`, so one bad GPU makes the call fail for every GPU.

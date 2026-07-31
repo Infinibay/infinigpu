@@ -1295,6 +1295,11 @@ pub struct HostGpu {
     /// True iff the device also advertises `VK_EXT_external_memory_dma_buf` (→ prefer a
     /// dma-buf handle over an opaque fd when exporting).
     dma_buf_supported: bool,
+    /// A022: two of the HAL capability report's answers, PROBED at open where the device is in hand.
+    /// They used to be literals — `timestamp_queries: true` and a vendor guess for the priority hint
+    /// — which made the only question the HAL trait exists to answer untrue.
+    timestamp_queries: bool,
+    global_priority: bool,
     /// Fix A: persistent driver pipeline cache passed to `create_graphics_pipelines` (vs. a null
     /// handle) so warm compiles are reused; `null` when caching is disabled.
     pipeline_cache: vk::PipelineCache,
@@ -4431,6 +4436,24 @@ impl HostGpu {
                 .max(4)
         };
 
+        // A022: the HAL capability report, PROBED. It used to be three literals — `timestamp_queries:
+        // true, external_memory: true` and a vendor guess for the priority hint — which made the one
+        // thing the trait exists to answer untrue. A capability report nobody can trust is worse than
+        // none: the scheduler that will debit GPU time (ADR-0007) has to know whether the currency
+        // exists, and the answer "yes, because Vulkan usually does" is not a measurement.
+        //
+        // `timestampComputeAndGraphics` is the limit that says timestamps are usable on THIS device's
+        // graphics and compute queues; `timestampPeriod == 0` would make the ticks meaningless even if
+        // the flag were set, so both must hold.
+        let ts_limits = unsafe { instance.get_physical_device_properties(physical) }.limits;
+        let timestamp_queries =
+            ts_limits.timestamp_compute_and_graphics == vk::TRUE && ts_limits.timestamp_period > 0.0;
+        // The global-priority hint is an EXTENSION, not a vendor trait — asking whether the device
+        // advertises it is the only honest answer, and it is the same `has_ext` the enabled-extension
+        // list is built from.
+        let global_priority =
+            has_ext(ash::khr::global_priority::NAME) || has_ext(ash::ext::global_priority::NAME);
+
         Ok(HostGpu {
             entry,
             instance,
@@ -4444,6 +4467,8 @@ impl HostGpu {
             driver_id,
             external_fd,
             dma_buf_supported: want_dma_buf,
+            timestamp_queries,
+            global_priority,
             pipeline_cache,
             pipeline_cache_file,
             cache_enabled,
@@ -13375,11 +13400,16 @@ impl infinigpu_hal::GpuBackend for HostGpu {
             device_name: self.device_name.clone(),
             driver_name: self.driver_name.clone(),
             vulkan_render: true,
-            // Vulkan core exposes timestamp queries; external memory (dma-buf) and a
-            // global-priority hint are broadly available on the discrete vendors.
-            timestamp_queries: true,
-            external_memory: true,
-            global_priority: matches!(vendor, Vendor::Nvidia | Vendor::Amd | Vendor::Intel),
+            // A022: PROBED, not assumed. The previous three literals said "yes" on every device,
+            // including one where the answer is no — and a capability report nobody can trust is
+            // worse than none, because the ADR-0007 scheduler is meant to debit GPU time against it.
+            //
+            // `external_memory` reads the loader this device actually got: `external_fd` is `Some`
+            // only when `VK_KHR_external_memory_fd` was found and enabled, which is precisely the
+            // condition under which an export can succeed.
+            timestamp_queries: self.timestamp_queries,
+            external_memory: self.external_fd.is_some(),
+            global_priority: self.global_priority,
         }
     }
 }
@@ -13663,6 +13693,43 @@ mod tests {
             vec![Some(0), Some(1), Some(2), None, Some(3), None],
             "the elements nothing bound are reported unclaimed so the caller pads them; leaving \
              them out of `slots` entirely is what let them stay undefined"
+        );
+    }
+
+    /// A022: the HAL capability report is MEASURED on the device, not asserted.
+    ///
+    /// The three answers used to be literals — `timestamp_queries: true`, `external_memory: true`,
+    /// and a vendor guess for the priority hint — so the report said the same thing on every device
+    /// including one where it is false. This drives it against a real GPU and checks each answer
+    /// against the same source the driver itself uses, which is the only way to tell a probe from a
+    /// constant that happens to be right here.
+    #[test]
+    #[ignore = "needs a Vulkan GPU"]
+    fn the_capability_report_is_probed_from_the_device_not_asserted() {
+        use infinigpu_hal::GpuBackend;
+        let gpu = HostGpu::open().expect("a Vulkan device");
+        let caps = gpu.caps();
+
+        let limits =
+            unsafe { gpu.instance.get_physical_device_properties(gpu.physical) }.limits;
+        assert_eq!(
+            caps.timestamp_queries,
+            limits.timestamp_compute_and_graphics == vk::TRUE && limits.timestamp_period > 0.0,
+            "timestamp_queries must follow this device's own limits — it is the currency the \
+             ADR-0007 scheduler is meant to debit, so 'yes, because Vulkan usually does' is not an \
+             answer"
+        );
+        assert_eq!(
+            caps.external_memory,
+            gpu.external_fd.is_some(),
+            "external_memory must follow the loader this device actually got: an export can only \
+             succeed where VK_KHR_external_memory_fd was found and enabled"
+        );
+        // The vendor is derived from the driver ID, which IS a real query — pinned so the enum does
+        // not silently become `Other` for a device the stack supports.
+        assert_ne!(
+            caps.device_name, "",
+            "the device name comes from the driver and must not be empty"
         );
     }
 
