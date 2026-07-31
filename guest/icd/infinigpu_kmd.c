@@ -105,8 +105,8 @@ infinigpu_dmabuf_map(int dmabuf_fd, uint64_t size)
 }
 
 int
-infinigpu_submit_forwarded(int fd, uint32_t bo_handle, uint32_t width, uint32_t height,
-                           const void *payload, uint32_t payload_len)
+infinigpu_submit_forwarded(int fd, uint32_t bo_handle, uint64_t bo_offset, uint32_t width,
+                           uint32_t height, const void *payload, uint32_t payload_len)
 {
    struct drm_infinigpu_submit_forwarded args;
 
@@ -116,6 +116,7 @@ infinigpu_submit_forwarded(int fd, uint32_t bo_handle, uint32_t width, uint32_t 
    args.height = height;
    args.payload_len = payload_len;
    args.payload_ptr = (uint64_t)(uintptr_t)payload;
+   args.bo_offset = bo_offset;
 
    if (drmIoctl(fd, DRM_IOCTL_INFINIGPU_SUBMIT_FORWARDED, &args) != 0)
       return -errno;
@@ -147,6 +148,24 @@ infinigpu_unregister_blob(int fd, uint32_t res_id)
    memset(&args, 0, sizeof(args));
    args.res_id = res_id;
    drmIoctl(fd, DRM_IOCTL_INFINIGPU_UNREGISTER_BLOB, &args);
+}
+
+bool
+infinigpu_kmd_honours_bo_offset(int fd)
+{
+   struct drm_infinigpu_get_param args;
+
+   memset(&args, 0, sizeof(args));
+   args.param = INFINIGPU_PARAM_SUBMIT_BO_OFFSET;
+
+   /* Any failure means NO. -EINVAL is the expected one — a driver that predates the field answers it
+    * for an unknown param — and treating every other errno the same way is deliberate: the cost of
+    * guessing wrong in this direction is a render written at the buffer's base, which puts the pixels
+    * where the image is not AND clobbers whatever sub-allocation sits at offset 0. The cost of
+    * guessing wrong in the safe direction is the scratch detour, i.e. slower and correct. */
+   if (drmIoctl(fd, DRM_IOCTL_INFINIGPU_GET_PARAM, &args) != 0)
+      return false;
+   return args.value == 1;
 }
 
 int

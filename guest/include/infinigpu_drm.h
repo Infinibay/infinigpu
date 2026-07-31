@@ -48,10 +48,22 @@ struct drm_infinigpu_submit3d {
  * followed by a ForwardedDrawTail (24B) and the guest app's own vertex+fragment SPIR-V and
  * entry-point names — exactly what guest/icd/infinigpu_forwarded.c emits. The driver wraps it
  * as a SUBMIT_CMD{VULKAN_VENUSLIKE} on the command ring, patching the workload's scanout_addr to
- * `bo_handle`'s DMA address (the host DMA-writes the rendered R8G8B8A8 there — so bo must be
- * ≥ width*height*4). The body is too large for the ring's inline payload slot, so it travels
- * out-of-line (PAYLOAD_ABS). Blocks until the host has replayed the draw. Write-only: the result
- * lands in `bo_handle`, not the args.
+ * `bo_handle`'s DMA address PLUS `bo_offset` (the host DMA-writes the rendered pixels there — so the
+ * buffer must hold width*height*bytes_per_pixel from that offset on). The body is too large for the
+ * ring's inline payload slot, so it travels out-of-line (PAYLOAD_ABS). Blocks until the host has
+ * replayed the draw. Write-only: the result lands in `bo_handle`, not the args.
+ *
+ * `bo_offset` is what makes a SUB-ALLOCATED colour image renderable directly. zink binds its colour
+ * images at an offset inside a shared VkDeviceMemory, and without an offset field the ICD had to
+ * render into a private packed scratch BO and CPU-blit the frame both ways — two full-frame memcpys
+ * per segment, on the common path, purely to compensate for a missing 8 bytes here. The kernel
+ * validates `bo_offset + width*height*bpp <= buffer size` before it patches, so an offset cannot
+ * make the host write past the buffer any more than a bad geometry could.
+ *
+ * Userspace must NOT assume the field is honoured: an older driver ignores trailing bytes it does
+ * not know about, and would then write at the buffer's base — the pixels in the wrong place AND the
+ * neighbouring sub-allocation clobbered. Gate on INFINIGPU_PARAM_SUBMIT_BO_OFFSET, which answers
+ * -EINVAL on exactly those drivers.
  */
 struct drm_infinigpu_submit_forwarded {
 	__u32 bo_handle;    /* target color image (GEM/dumb); host DMA-writes the render here */
@@ -59,6 +71,7 @@ struct drm_infinigpu_submit_forwarded {
 	__u32 height;
 	__u32 payload_len;  /* bytes at payload_ptr (VulkanWorkload + ForwardedDrawTail + SPIR-V blobs) */
 	__u64 payload_ptr;  /* userspace pointer to the forwarded body (guest/icd/infinigpu_forwarded.c) */
+	__u64 bo_offset;    /* byte offset into bo_handle where the rendered pixels land (0 = base) */
 };
 
 #define DRM_INFINIGPU_SUBMIT_FORWARDED 0x01
@@ -117,6 +130,14 @@ struct drm_infinigpu_unregister_blob {
  */
 #define INFINIGPU_PARAM_ABI_VERSION      0x01  /* host wire version: major << 16 | minor */
 #define INFINIGPU_PARAM_ABI_MIN_VERSION  0x02  /* oldest version this driver will bind to */
+/*
+ * 1 iff DRM_IOCTL_INFINIGPU_SUBMIT_FORWARDED honours `bo_offset`. This param exists because the
+ * ioctl grew a field and a grown ioctl is SILENTLY compatible in the dangerous direction: DRM copies
+ * whatever userspace sends and an older driver simply never reads the tail, so a newer ICD would get
+ * its render placed at the buffer's base with no error to notice. The -EINVAL an older driver
+ * returns for an unknown param is the version answer.
+ */
+#define INFINIGPU_PARAM_SUBMIT_BO_OFFSET 0x03  /* 1 = SUBMIT_FORWARDED honours bo_offset */
 
 struct drm_infinigpu_get_param {
 	__u32 param;       /* INFINIGPU_PARAM_* */

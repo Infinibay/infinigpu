@@ -1004,12 +1004,23 @@ static int igpu_ioctl_submit_forwarded(struct drm_device *dev, void *data, struc
 		goto out;
 	}
 	need = (u64)args->width * args->height * bpp;
-	if (obj->size < need) {
-		ret = -EINVAL;   /* result buffer too small for the requested geometry */
+	/* THE SUB-BUFFER BOUND. `bo_offset` lets a sub-allocated colour image be rendered into
+	 * DIRECTLY, which is the whole point of the field — but it also lets userspace name where in the
+	 * buffer the host's DMA lands, so it is checked with the same care as the geometry: the render
+	 * must fit ENTIRELY inside the object from that offset on. Written as a subtraction against
+	 * `obj->size` rather than as `bo_offset + need <= obj->size` because both operands are u64 under
+	 * userspace control and the sum is what would wrap. An offset equal to the size leaves zero bytes
+	 * and is refused by the same comparison, since `need` is non-zero (width, height and bpp all are).
+	 *
+	 * `dma_addr + bo_offset` cannot wrap for an offset this check passed: the buffer occupies
+	 * [dma_addr, dma_addr + obj->size) in the device's address space by construction. */
+	if (args->bo_offset > obj->size || need > obj->size - args->bo_offset) {
+		ret = -EINVAL;   /* result buffer too small for the requested geometry at this offset */
 		goto out;
 	}
 
-	wl->scanout_addr = dma_obj->dma_addr;   /* host DMA-writes the render here (validated size) */
+	/* Host DMA-writes the render here — a validated size at a validated offset. */
+	wl->scanout_addr = dma_obj->dma_addr + args->bo_offset;
 
 	ret = igpu_submit_forwarded(idev, staging_dma, total_len, &submitted_seqno);
 
@@ -1253,6 +1264,9 @@ static int igpu_ioctl_get_param(struct drm_device *dev, void *data, struct drm_f
 		return 0;
 	case INFINIGPU_PARAM_ABI_MIN_VERSION:
 		args->value = ((u64)IGPU_ABI_MAJOR << 16) | IGPU_ABI_MINOR_MIN;
+		return 0;
+	case INFINIGPU_PARAM_SUBMIT_BO_OFFSET:
+		args->value = 1;
 		return 0;
 	default:
 		return -EINVAL;
@@ -1963,8 +1977,9 @@ static int igpu_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 	BUILD_BUG_ON(sizeof(struct igpu_vulkan_workload) != 40);
 	BUILD_BUG_ON(offsetof(struct igpu_vulkan_workload, scanout_addr) != 32);
 	/* Forwarded-submit uAPI: the naturally-packed args (4×u32 + u64) the ICD passes. */
-	BUILD_BUG_ON(sizeof(struct drm_infinigpu_submit_forwarded) != 24);
+	BUILD_BUG_ON(sizeof(struct drm_infinigpu_submit_forwarded) != 32);
 	BUILD_BUG_ON(offsetof(struct drm_infinigpu_submit_forwarded, payload_ptr) != 16);
+	BUILD_BUG_ON(offsetof(struct drm_infinigpu_submit_forwarded, bo_offset) != 24);
 	/* The 3D SUBMIT_CMD body (header + workload) must fit one ring payload slot. */
 	BUILD_BUG_ON(sizeof(struct igpu_submit_cmd) + sizeof(struct igpu_vulkan_workload) > IGPU_RING2_PSTRIDE);
 	BUILD_BUG_ON((IGPU_RING2_CAP & (IGPU_RING2_CAP - 1)) != 0); /* power of two */

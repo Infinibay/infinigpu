@@ -121,6 +121,7 @@ if [ -d "${INFINIBAY_BASE_DIR:-/opt/infinibay}" ]; then
   [ -f "${SRC}/target/icd/libvulkan_infinigpu.so" ] || need+=("target/icd/libvulkan_infinigpu.so")
   [ -f "${SRC}/target/icd/infinigpu_icd.json" ]     || need+=("target/icd/infinigpu_icd.json")
   [ -f "${SRC}/guest/icd/infinigpu_tri_test.c" ]    || need+=("guest/icd/infinigpu_tri_test.c")
+  [ -f "${SRC}/guest/icd/infinigpu_suballoc_test.c" ] || need+=("guest/icd/infinigpu_suballoc_test.c")
   [ -f "${SRC}/guest/icd/infinigpu_tri_spv.h" ]     || need+=("guest/icd/infinigpu_tri_spv.h")
   [ -x "${SRC}/target/release/infinigpu-viewer" ]   || need+=("target/release/infinigpu-viewer")
   if [ "${#need[@]}" -ne 0 ]; then
@@ -147,8 +148,9 @@ if [ -d "${INFINIBAY_BASE_DIR:-/opt/infinibay}" ]; then
   # fails `fatal error: infinigpu_drm.h: No such file or directory` and the .ko never loads.
   cp "${SRC}/guest/include/infinigpu_drm.h" "${STAGE}/"
   cp "${SRC}/target/icd/libvulkan_infinigpu.so" "${SRC}/target/icd/infinigpu_icd.json" "${STAGE}/"
-  cp "${SRC}/guest/icd/infinigpu_tri_test.c" "${SRC}/guest/icd/infinigpu_tri_spv.h" "${STAGE}/"
-  echo ">> including prebuilt Vulkan ICD (+ validation app) in the guest bundle"
+  cp "${SRC}/guest/icd/infinigpu_tri_test.c" "${SRC}/guest/icd/infinigpu_tri_spv.h" \
+     "${SRC}/guest/icd/infinigpu_suballoc_test.c" "${STAGE}/"
+  echo ">> including prebuilt Vulkan ICD (+ validation apps) in the guest bundle"
 
   # PUBLISH ATOMICALLY. ${GD_BASE} is a SERVE path: the backend streams it to a booting GPU VM at
   # GET /gpu-driver/linux/source. Writing the tarball in place means a guest that starts downloading

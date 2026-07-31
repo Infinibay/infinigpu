@@ -243,13 +243,18 @@ const struct vk_device_extension_table infinigpu_device_extensions = {
     * without this line infinigpu_GetImageMemoryRequirements2's requiresDedicatedAllocation = true was
     * INERT for every zink image — read (get_image_memory_requirement) and then thrown away.
     *
-    * Why it matters here: an image bound at mem_offset != 0 cannot use the direct forward path (the
-    * SUBMIT_FORWARDED uAPI DMA-writes to the BO BASE — there is no sub-BO offset field). Every such
-    * submit allocates a fresh dumb scratch BO, forwards into it, and CPU-blits the whole result over
-    * the image's rows (infinigpu_forward_to_image). Worse under pass residency: the KMD patches
-    * scanout_addr to that freshly ZEROED scratch, so the host's LOAD preload reads zeros and the blit
-    * overwrites the segments the pass had already drawn. NO_SUBALLOC puts every zink image at offset
-    * 0, which deletes the scratch BO + per-segment alloc/mmap/memcpy entirely.
+    * Why it mattered here, and what changed: an image bound at mem_offset != 0 USED TO BE
+    * unrenderable directly, because SUBMIT_FORWARDED DMA-wrote to the BO base and carried no sub-BO
+    * offset. Every such submit allocated a scratch BO, forwarded into it, and CPU-blitted the result
+    * over the image's rows — and worse under pass residency, the KMD pointed scanout_addr at that
+    * ZEROED scratch, so the host's LOAD preload read zeros and the blit overwrote the segments the
+    * pass had already drawn. Forcing NO_SUBALLOC was how that was avoided.
+    *
+    * The uAPI now carries `bo_offset` (A089), so a sub-allocated image renders into its own pixels
+    * and none of the above applies. This line STAYS, because the extension is genuinely implemented
+    * and zink asking for a dedicated allocation should get one — but it is no longer load-bearing for
+    * correctness, and an image that does end up sub-allocated (another client, an older path) is now
+    * fast rather than merely survivable.
     *
     * ADVERTISE == IMPLEMENT (this repo's hard rule): VK_KHR_dedicated_allocation adds NO entrypoints
     * — nothing can dispatch through a NULL slot. It adds exactly two structs, and we service both:
@@ -1027,6 +1032,9 @@ infinigpu_enumerate_physical_devices(struct vk_instance *vk_instance)
    }
 
    pdev->negotiated_minor = negotiated_minor;
+   /* Ask the KERNEL what it supports, once, while the node is open. Smoke mode has no node. */
+   pdev->kmd_bo_offset = fd >= 0 && !smoke && infinigpu_kmd_honours_bo_offset(fd);
+   IGPU_TRACE("enumerate: kernel bo_offset support = %d", (int)pdev->kmd_bo_offset);
    list_addtail(&pdev->vk.link, &instance->vk.physical_devices.list);
    IGPU_TRACE("enumerate: device added, returning VK_SUCCESS");
    return VK_SUCCESS;

@@ -337,6 +337,23 @@ PROFCONF
       log "[INFO] validation app source in $SHARE (build: cc -O2 -o tri $SHARE/infinigpu_tri_test.c -I$SHARE -lvulkan)"
     fi
   fi
+
+  # The A089 regression app: a colour image bound at a NON-ZERO offset inside a shared
+  # VkDeviceMemory must render into its own pixels and leave its neighbour alone. It ships as a
+  # separate binary rather than folded into the tri test because it answers a different question
+  # (WHERE the write-back lands, not whether the GPU drew) and because it is the one check that
+  # catches an ICD paired with a kernel module too old to honour SUBMIT_FORWARDED's bo_offset —
+  # a pairing this very install can produce, since DKMS rebuilds in-guest and the ICD arrives prebuilt.
+  if [ -f "$SRC_DIR/infinigpu_suballoc_test.c" ]; then
+    SHARE=/usr/local/share/infinigpu; mkdir -p "$SHARE"
+    cp -f "$SRC_DIR/infinigpu_suballoc_test.c" "$SHARE/" 2>/dev/null || true
+    if command -v cc >/dev/null 2>&1 && \
+       cc -O2 -o /usr/local/bin/infinigpu-suballoc-test "$SHARE/infinigpu_suballoc_test.c" -lvulkan 2>>"$LOG"; then
+      log "[OK] built sub-allocation regression app — after the GPU attaches, run: infinigpu-suballoc-test"
+    else
+      log "[INFO] sub-allocation app source in $SHARE (build: cc -O2 -o sub $SHARE/infinigpu_suballoc_test.c -lvulkan)"
+    fi
+  fi
 else
   # NOT a supported configuration. deploy/build-into.sh refuses to publish a bundle without the ICD
   # (it exits 1 naming the missing files), so reaching here means the bundle was hand-assembled or

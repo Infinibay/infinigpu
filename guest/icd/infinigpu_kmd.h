@@ -15,6 +15,7 @@
 #ifndef INFINIGPU_KMD_H
 #define INFINIGPU_KMD_H
 
+#include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
 
@@ -58,10 +59,19 @@ void *infinigpu_dmabuf_map(int dmabuf_fd, uint64_t size);
 
 /* Issue DRM_IOCTL_INFINIGPU_SUBMIT_FORWARDED: replay `payload` (a forwarded-draw
  * body from infinigpu_encode_forwarded — VulkanWorkload + ForwardedDrawTail +
- * SPIR-V) on the host GPU, DMA-writing the width*height R8G8B8A8 result into
- * `bo_handle`. Blocks until the host retires. Returns 0 or a negative errno. */
-int infinigpu_submit_forwarded(int fd, uint32_t bo_handle, uint32_t width, uint32_t height,
-                               const void *payload, uint32_t payload_len);
+ * SPIR-V) on the host GPU, DMA-writing the width*height result into `bo_handle`
+ * at `bo_offset`. Blocks until the host retires. Returns 0 or a negative errno.
+ *
+ * Pass a non-zero `bo_offset` ONLY when infinigpu_kmd_honours_bo_offset() said yes:
+ * a driver that predates the field ignores it and writes at the base instead. */
+int infinigpu_submit_forwarded(int fd, uint32_t bo_handle, uint64_t bo_offset, uint32_t width,
+                               uint32_t height, const void *payload, uint32_t payload_len);
+
+/* Whether this kernel driver honours SUBMIT_FORWARDED's `bo_offset`
+ * (INFINIGPU_PARAM_SUBMIT_BO_OFFSET). Read once per device at enumeration — the answer cannot change
+ * while the node is open — and false on any error, because the failure mode of assuming yes wrongly
+ * is a render placed at the buffer's base over a neighbouring sub-allocation. */
+bool infinigpu_kmd_honours_bo_offset(int fd);
 
 /* Register a GEM buffer's backing [offset, offset+size) as a host blob and return its res_id (via
  * DRM_IOCTL_INFINIGPU_REGISTER_BLOB). Lets a forwarded submit reference a sampled texture by res_id

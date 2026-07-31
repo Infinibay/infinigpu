@@ -611,32 +611,54 @@ infinigpu_wire_topology(VkPrimitiveTopology t)
    }
 }
 
+/* Can the host DMA its render straight into THIS image's pixels?
+ *
+ * Two conditions, and they are about different things. The row stride must be PACKED, because the
+ * host writes width*height*bpp contiguous bytes and has no notion of a stride — a strided target
+ * would get every row after the first placed wrong. And a SUB-ALLOCATED image (bound at an offset
+ * inside a shared VkDeviceMemory, which is what zink does) needs a kernel that honours
+ * SUBMIT_FORWARDED's `bo_offset`; without one the render lands at the buffer's base, which is both
+ * the wrong place and on top of whatever neighbour sits there.
+ *
+ * When this answers false the caller takes the packed-scratch detour, which is correct for both
+ * cases and costs two full-frame memcpys per segment. */
+static bool
+infinigpu_image_renders_direct(const struct infinigpu_device *dev,
+                               const struct infinigpu_image *img, uint32_t width)
+{
+   const uint32_t bpp = vk_format_get_blocksize(img->vk.format);
+   return bpp != 0 && (uint64_t)img->row_pitch == (uint64_t)width * bpp &&
+          (img->mem_offset == 0 || dev->physical_device->kmd_bo_offset);
+}
+
 /* Forward an encoded draw payload to the host so the A5000 renders it into `img`'s pixels.
  *
- * The SUBMIT_FORWARDED uAPI DMA-writes the rendered RGBA8 to the target BO's BASE (the KMD patches
- * scanout_addr = the gem's dma_addr; there is NO sub-BO offset field). But zink sub-allocates: it
- * binds a colour image at img->mem_offset INSIDE a shared VkDeviceMemory whose base holds OTHER
- * resources. Rendering to the base would (a) land the pixels where the image ISN'T — the readback
- * then reads base+mem_offset and sees all zeros (the observed "black render"), and (b) clobber the
- * neighbour resource sitting at offset 0. So when the image is sub-allocated, render into a PRIVATE
- * scratch BO (offset 0) and CPU-blit the tightly-packed result into the image's real, row_pitch-
- * strided rows. A dedicated allocation (mem_offset == 0) keeps the direct, zero-copy path — and is
- * exactly the case the coherency regression test exercises, so that path is unchanged.
+ * SUBMIT_FORWARDED DMA-writes the rendered pixels to `bo_handle` + `bo_offset` (the KMD patches
+ * scanout_addr = the gem's dma_addr + the offset, after checking the render fits from there). That
+ * offset is what lets a SUB-ALLOCATED colour image — zink binds its colour images inside a shared
+ * VkDeviceMemory at img->mem_offset — be rendered into directly, pixels landing exactly where the
+ * image is.
  *
- * TODO(perf): add a bo_offset field to drm_infinigpu_submit_forwarded so the KMD can patch
- * scanout_addr = dma_addr + mem_offset and the host writes straight to base+mem_offset — dropping the
- * scratch BO + per-draw blit. That is a uAPI+KMD change (needs a guest module reload/reboot). */
+ * It did not always exist, and the detour it replaced is still here for the two cases that still
+ * need it: a kernel module too old to honour the field (the module is DKMS-built inside the guest
+ * and survives an ICD reinstall, so old-module/new-ICD is a real pairing, gated on
+ * INFINIGPU_PARAM_SUBMIT_BO_OFFSET), and a target whose rows are not packed. Those render into a
+ * PRIVATE scratch BO at offset 0 and CPU-blit the tightly-packed result into the image's real,
+ * row_pitch-strided rows — correct, and two full-frame memcpys per segment more expensive, which is
+ * precisely the cost `bo_offset` removes. */
 static VkResult
 infinigpu_forward_to_image(struct infinigpu_device *dev, struct infinigpu_image *img,
                            uint32_t width, uint32_t height, const uint8_t *payload, uint32_t n)
 {
    const int drm_fd = dev->physical_device->drm_fd;
 
-   if (img->mem_offset == 0) {
+   if (infinigpu_image_renders_direct(dev, img, width)) {
       IGPU_PERF_COUNT(IGPU_CNT_DIRECT_PATH, 1);
       IGPU_PERF_T0(t_ioctl);
-      const int ret = infinigpu_submit_forwarded(drm_fd, img->mem->gem_handle, width, height,
-                                                 payload, n);
+      /* The LOAD case needs nothing extra here: the host preloads from the very address it is about
+       * to render into, which is now the image's own pixels rather than a scratch full of zeros. */
+      const int ret = infinigpu_submit_forwarded(drm_fd, img->mem->gem_handle, img->mem_offset,
+                                                 width, height, payload, n);
       IGPU_PERF_ADD(IGPU_PERF_IOCTL, t_ioctl);
       if (ret != 0) {
          /* Print the target's FORMAT and both size figures, not just the errno. The KMD's -EINVAL is
@@ -657,9 +679,11 @@ infinigpu_forward_to_image(struct infinigpu_device *dev, struct infinigpu_image 
       return VK_SUCCESS;
    }
 
-   /* Sub-allocated image: a whole extra framebuffer round trip (scratch BO + two row-blit loops)
-    * wraps the ioctl. Timed separately from IGPU_PERF_IOCTL so the detour's cost is attributable —
-    * it is pure guest CPU + kernel, nothing to do with the GPU. */
+   /* THE DETOUR: a whole extra framebuffer round trip (scratch BO + two row-blit loops) wraps the
+    * ioctl. Reached only when the direct path cannot be taken — a strided target, or a kernel module
+    * too old to honour `bo_offset`. Timed separately from IGPU_PERF_IOCTL so its cost is
+    * attributable — it is pure guest CPU + kernel, nothing to do with the GPU, and on a matched
+    * ICD/module pair the counter should read zero. */
    IGPU_PERF_COUNT(IGPU_CNT_SCRATCH_PATH, 1);
    IGPU_PERF_T0(t_scratch);
    uint64_t igpu_perf_scratch_ns = 0;
@@ -745,7 +769,7 @@ infinigpu_forward_to_image(struct infinigpu_device *dev, struct infinigpu_image 
    if (igpu_perf_on)
       igpu_perf_scratch_ns += os_time_get_nano() - t_scratch;
    IGPU_PERF_T0(t_ioctl2);
-   const int ret = infinigpu_submit_forwarded(drm_fd, sh, width, height, payload, n);
+   const int ret = infinigpu_submit_forwarded(drm_fd, sh, 0, width, height, payload, n);
    IGPU_PERF_ADD(IGPU_PERF_IOCTL, t_ioctl2);
    IGPU_PERF_T0(t_scratch2);
    /* Same `row_pitch >= rb` guard as the seed loop above. It was missing here, and this is the
@@ -1258,18 +1282,20 @@ infinigpu_batch_flush(struct infinigpu_device *dev, struct infinigpu_batch *b)
  * reach the host. The caller aborts the submit instead, which is what every other host-side failure
  * in this file already does.
  *
- * A sub-allocated image (`mem_offset != 0`) is deliberately EXCLUDED: that path renders into a
- * private scratch BO and CPU-blits, and it decides whether to pre-seed the scratch by reading the
- * payload's leading op word — which for a batch is the batch op, not a segment's LOAD op. Rather than
- * teach that detour to parse a batch, keep it on the single-segment wire it was written for. The live
- * compositor takes it for 0 of ~7000 segments. */
+ * The excluded image is the one that takes the SCRATCH DETOUR, not the sub-allocated one. That
+ * detour decides whether to pre-seed the scratch by reading the payload's leading op word — which for
+ * a batch is the batch op, not a segment's LOAD op — so it only works on the single-segment wire it
+ * was written for. The exclusion used to be spelled `mem_offset != 0`, which was the same set only
+ * because a sub-allocated image had no way to be rendered into directly; `bo_offset` gave it one, and
+ * with it a compositor's sub-allocated surfaces batch like any other. What stays excluded is a
+ * strided target or an old kernel module — exactly `!infinigpu_image_renders_direct`. */
 static uint8_t *
 infinigpu_batch_reserve(struct infinigpu_device *dev, struct infinigpu_batch *b,
                         struct infinigpu_image *img, uint32_t width, uint32_t height, size_t cap,
                         VkResult *err)
 {
    *err = VK_SUCCESS;
-   if (!b->enabled || img->mem_offset != 0) {
+   if (!b->enabled || !infinigpu_image_renders_direct(dev, img, width)) {
       /* This segment ships alone — but anything ALREADY batched has to reach the host first, or a
        * segment recorded later would overtake segments recorded earlier. The eager flush at
        * `last_in_pass` normally means the batch is empty here, so this costs nothing in practice; it
