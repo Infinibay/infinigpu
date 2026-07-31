@@ -1076,6 +1076,91 @@ fn format_block_bytes(format: vk::Format) -> u32 {
 /// `row_pitch / block_bytes * 4`. Returns `0` if the pitch is not a whole number of texels — the
 /// decoder rejects that case up front, so reaching it here would mean an in-process caller built an
 /// unrepresentable layout, and falling back to packed is the conservative read.
+/// The rectangle a batch's write-back may narrow to: the union of its segments' render areas, or
+/// `None` if ANY segment rendered full-frame.
+///
+/// `None` is not "no damage" — it is "do not narrow". One full-frame segment in the batch means
+/// pixels changed outside every other segment's rectangle, so the union of the narrow ones is not a
+/// bound on what the frame touched. Treating an empty iterator the same way is deliberate for the
+/// same reason: a batch that recorded no segment narrowed nothing, and guessing a zero-area copy
+/// from it would publish a frame with nothing in it.
+fn union_damage(areas: impl IntoIterator<Item = Option<vk::Rect2D>>) -> Option<vk::Rect2D> {
+    let mut acc: Option<vk::Rect2D> = None;
+    let mut any = false;
+    for a in areas {
+        any = true;
+        let a = a?;
+        acc = Some(match acc {
+            None => a,
+            Some(u) => {
+                let x0 = u.offset.x.min(a.offset.x);
+                let y0 = u.offset.y.min(a.offset.y);
+                let x1 = (u.offset.x + u.extent.width as i32).max(a.offset.x + a.extent.width as i32);
+                let y1 =
+                    (u.offset.y + u.extent.height as i32).max(a.offset.y + a.extent.height as i32);
+                vk::Rect2D {
+                    offset: vk::Offset2D { x: x0, y: y0 },
+                    extent: vk::Extent2D {
+                        width: (x1 - x0).max(0) as u32,
+                        height: (y1 - y0).max(0) as u32,
+                    },
+                }
+            }
+        });
+    }
+    if any {
+        acc
+    } else {
+        None
+    }
+}
+
+/// The `VkBufferImageCopy` that writes a colour surface back into the guest's tightly-packed
+/// destination, narrowed to `area`.
+///
+/// **The other half of the damage narrowing.** `segment_render_area` already restricts what is
+/// RENDERED to the union of the segment's scissors and clear rect; this restricts what is COPIED
+/// BACK to the same rectangle. Leaving the copy at full frame made a narrowed pass still pay the
+/// traversal the narrowing exists to avoid — quantified in this crate as "a full-frame device
+/// readback + a full-frame DMA write into guest RAM, ~8.3 MB each at 1080p" — against a live
+/// desktop's damage rectangle that is routinely a few hundred pixels square.
+///
+/// **Why the untouched region is already correct in the destination.** The narrowed pass LOADED the
+/// surface from these same guest pages, so everything outside `area` is byte-identical to what is
+/// already there: the skipped copy would write the bytes back over themselves. That equivalence is
+/// what makes this safe, and it is why the two halves must be gated TOGETHER — narrowing the copy
+/// while the pass still renders full-frame would drop real pixels.
+///
+/// `row_length` is the FULL surface width, not the damage width: with `buffer_row_length` left at 0
+/// Vulkan packs rows tightly to `image_extent.width`, so a narrowed extent would land every row at
+/// the wrong destination offset. `buffer_offset` then addresses the rectangle's top-left texel.
+fn writeback_region(
+    area: vk::Rect2D,
+    surface_width: u32,
+    surface_height: u32,
+    dst_offset: u64,
+    bpp: u32,
+) -> vk::BufferImageCopy {
+    let x = (area.offset.x.max(0) as u32).min(surface_width);
+    let y = (area.offset.y.max(0) as u32).min(surface_height);
+    let w = area.extent.width.min(surface_width - x);
+    let h = area.extent.height.min(surface_height - y);
+    let start = dst_offset + (y as u64 * surface_width as u64 + x as u64) * bpp as u64;
+    vk::BufferImageCopy::default()
+        .buffer_offset(start)
+        .buffer_row_length(surface_width)
+        .buffer_image_height(surface_height)
+        .image_subresource(
+            vk::ImageSubresourceLayers::default()
+                .aspect_mask(vk::ImageAspectFlags::COLOR)
+                .mip_level(0)
+                .base_array_layer(0)
+                .layer_count(1),
+        )
+        .image_offset(vk::Offset3D { x: x as i32, y: y as i32, z: 0 })
+        .image_extent(vk::Extent3D { width: w, height: h, depth: 1 })
+}
+
 fn buffer_row_length_for(format: vk::Format, row_pitch: u32) -> u32 {
     if row_pitch == 0 {
         return 0;
@@ -8686,6 +8771,10 @@ impl HostGpu {
         // back together below. Declared outside the fallible block so the cleanup arm can free them
         // on a failure path too.
         let mut xfb_caps: Vec<XfbCapture> = Vec::new();
+        // A044: what each segment narrowed its render area to, for the write-back to narrow to the
+        // same union. Collected as the segments are recorded rather than re-derived afterwards, so
+        // it cannot drift from the rule that was actually applied.
+        let mut seg_damage: Vec<Option<vk::Rect2D>> = Vec::with_capacity(segs.len());
         let build_and_submit: R<()> = (|| {
             self.begin_frame_cmd(ss)?;
             for (i, s) in segs.iter().enumerate() {
@@ -8776,6 +8865,13 @@ impl HostGpu {
                 )? {
                     xfb_caps.push(c);
                 }
+                // Record what THIS segment narrowed to, by the same rule `record_forwarded_segment`
+                // just applied — `None` means it rendered full-frame, which makes the whole batch's
+                // copy full-frame (see `union_damage`).
+                seg_damage.push(
+                    (self.damage_area_enabled && seg_load != PassLoad::Clear)
+                        .then(|| segment_render_area(&s.draw, width, height)),
+                );
             }
             self.end_frame_cmd(
                 ss,
@@ -8784,6 +8880,7 @@ impl HostGpu {
                 write_back,
                 wb.map_or(ss.readback, |(b, _)| b),
                 wb.map_or(0, |(_, o)| o),
+                union_damage(seg_damage),
             )?;
             t_record = bd.map(|_| Instant::now());
             unsafe {
@@ -11118,7 +11215,12 @@ impl HostGpu {
             ss, render_pass, framebuffer, with_depth, pipeline, layout, width, height, bg, load,
             draw, geom, descs,
         )?;
-        self.end_frame_cmd(ss, width, height, write_back, dst, dst_offset)?;
+        // The same rule `record_forwarded_segment` applies to the RENDER area, applied to the copy:
+        // narrow only under LOAD and only when the feature is on, so the two halves can never
+        // disagree about what this pass touched.
+        let damage = (self.damage_area_enabled && load != PassLoad::Clear)
+            .then(|| segment_render_area(draw, width, height));
+        self.end_frame_cmd(ss, width, height, write_back, dst, dst_offset, damage)?;
         Ok(cap)
     }
 
@@ -11215,6 +11317,11 @@ impl HostGpu {
         write_back: bool,
         dst: vk::Buffer,
         dst_offset: u64,
+        // The batch's damage rectangle — the union of its segments' `segment_render_area`s — or
+        // `None` for the whole surface. `Some` only when `damage_area_enabled` narrowed the RENDER
+        // areas too: the untouched destination bytes are correct precisely because the pass loaded
+        // them from there, and that only holds when both halves narrow together.
+        damage: Option<vk::Rect2D>,
     ) -> R<()> {
         let dev = &self.device;
         unsafe {
@@ -11272,16 +11379,29 @@ impl HostGpu {
                 }
             }
             if write_back {
-                let region = vk::BufferImageCopy::default()
-                    .buffer_offset(dst_offset)
-                    .image_subresource(
-                        vk::ImageSubresourceLayers::default()
-                            .aspect_mask(vk::ImageAspectFlags::COLOR)
-                            .mip_level(0)
-                            .base_array_layer(0)
-                            .layer_count(1),
-                    )
-                    .image_extent(vk::Extent3D { width, height, depth: 1 });
+                let region = match damage {
+                    // Narrowed to the damage rectangle — see `writeback_region` for why the rest of
+                    // the destination is already correct. `format_bpp` cannot be 0 here: the surface
+                    // was built with this format, and `build_sized_scratch` refuses a format it has
+                    // no texel size for, so an unknown one never reaches a write-back.
+                    Some(area) if format_bpp(ss.format) != 0 => writeback_region(
+                        area,
+                        width,
+                        height,
+                        dst_offset,
+                        format_bpp(ss.format) as u32,
+                    ),
+                    _ => vk::BufferImageCopy::default()
+                        .buffer_offset(dst_offset)
+                        .image_subresource(
+                            vk::ImageSubresourceLayers::default()
+                                .aspect_mask(vk::ImageAspectFlags::COLOR)
+                                .mip_level(0)
+                                .base_array_layer(0)
+                                .layer_count(1),
+                        )
+                        .image_extent(vk::Extent3D { width, height, depth: 1 }),
+                };
                 dev.cmd_copy_image_to_buffer(
                     ss.cmd,
                     ss.image,
@@ -13543,6 +13663,90 @@ mod tests {
             vec![Some(0), Some(1), Some(2), None, Some(3), None],
             "the elements nothing bound are reported unclaimed so the caller pads them; leaving \
              them out of `slots` entirely is what let them stay undefined"
+        );
+    }
+
+    /// A044: the write-back copy narrows to the damage rectangle, and addresses it correctly.
+    ///
+    /// The arithmetic is the whole risk. A narrowed `image_extent` with `buffer_row_length` left at
+    /// its default packs each row tightly to the DAMAGE width, so every row after the first lands at
+    /// the wrong destination offset and the frame comes out sheared — a corruption that looks like a
+    /// rendering bug and traces back to a copy descriptor. So the row length must be the SURFACE
+    /// width and the offset must address the rectangle's top-left texel.
+    #[test]
+    fn the_writeback_narrows_to_the_damage_rect_and_addresses_it_by_surface_stride() {
+        let area = vk::Rect2D {
+            offset: vk::Offset2D { x: 64, y: 32 },
+            extent: vk::Extent2D { width: 200, height: 100 },
+        };
+        let r = writeback_region(area, 1920, 1080, 0, 4);
+        assert_eq!(r.image_offset, vk::Offset3D { x: 64, y: 32, z: 0 });
+        assert_eq!(r.image_extent, vk::Extent3D { width: 200, height: 100, depth: 1 });
+        assert_eq!(
+            r.buffer_row_length, 1920,
+            "rows must stride by the SURFACE width; the default 0 would pack them at 200 and shear \
+             the frame"
+        );
+        assert_eq!(r.buffer_image_height, 1080);
+        assert_eq!(
+            r.buffer_offset,
+            (32 * 1920 + 64) * 4,
+            "the offset addresses the rectangle's top-left texel in the destination"
+        );
+
+        // A dst_offset (the guest scanout's base inside a shared buffer) is added, not replaced.
+        let r = writeback_region(area, 1920, 1080, 4096, 4);
+        assert_eq!(r.buffer_offset, 4096 + (32 * 1920 + 64) * 4);
+
+        // A rectangle running past the surface is clamped rather than copied out of bounds — a
+        // scissor is guest-supplied and `segment_render_area` folds several of them together.
+        let over = vk::Rect2D {
+            offset: vk::Offset2D { x: 1900, y: 1070 },
+            extent: vk::Extent2D { width: 400, height: 400 },
+        };
+        let r = writeback_region(over, 1920, 1080, 0, 4);
+        assert_eq!(r.image_extent, vk::Extent3D { width: 20, height: 10, depth: 1 });
+
+        // The full-surface rectangle produces the full-surface copy, so turning the feature on does
+        // not change a frame that damaged everything.
+        let full = vk::Rect2D {
+            offset: vk::Offset2D { x: 0, y: 0 },
+            extent: vk::Extent2D { width: 1920, height: 1080 },
+        };
+        let r = writeback_region(full, 1920, 1080, 0, 4);
+        assert_eq!(r.buffer_offset, 0);
+        assert_eq!(r.image_extent, vk::Extent3D { width: 1920, height: 1080, depth: 1 });
+    }
+
+    /// A044: one full-frame segment in a batch forces the whole batch's copy back to full frame.
+    ///
+    /// This is the rule that keeps the narrowing SAFE. The untouched destination bytes are correct
+    /// only because the pass loaded them from there; a segment that rendered full-frame (a CLEAR, or
+    /// narrowing switched off) broke that equivalence for everything outside the others' rectangles,
+    /// so the union of the narrow ones is no longer a bound on what changed.
+    #[test]
+    fn one_full_frame_segment_widens_the_whole_batch_back_to_full_frame() {
+        let r = |x, y, w, h| vk::Rect2D {
+            offset: vk::Offset2D { x, y },
+            extent: vk::Extent2D { width: w, height: h },
+        };
+        let u = union_damage([Some(r(10, 10, 20, 20)), Some(r(100, 50, 30, 10))]).unwrap();
+        assert_eq!(u.offset, vk::Offset2D { x: 10, y: 10 });
+        assert_eq!(
+            u.extent,
+            vk::Extent2D { width: 120, height: 50 },
+            "the union spans both rectangles: x 10..130, y 10..60"
+        );
+
+        assert!(
+            union_damage([Some(r(10, 10, 20, 20)), None]).is_none(),
+            "a full-frame segment makes the batch full-frame, wherever it sits in the list"
+        );
+        assert!(union_damage([None, Some(r(10, 10, 20, 20))]).is_none());
+        assert!(
+            union_damage(std::iter::empty()).is_none(),
+            "a batch that recorded no segment narrowed nothing — a zero-area copy would publish an \
+             empty frame"
         );
     }
 
