@@ -31,7 +31,7 @@ code, stale docs, naming.
 independent passes that converged). They are kept separate and closed together, because each states a
 consequence the others do not.
 
-**Progress: 108/118 closed. TWO 🔴 are open: A112 and A118** — Firefox's window renders invisible while every other client on the same stack is perfect. Its EGL half is fixed and validated (it now runs hardware WebRender on the A5000 where it used to get no GL context at all); what remains is that the compositor consumes its buffers and composites nothing. `LIBGL_ALWAYS_SOFTWARE=1` makes it render correctly, which is what proves the failure is ours — `MOZ_DISABLE_DMABUF=1` no longer changes anything and that earlier claim is withdrawn. Ten findings (A106–A115) were added on 2026-07-30 from a live GNOME session on the A5000 rather than from reading; A106 and A114 (each crashed the whole desktop), A110 (corrupted the picture) and A115 (silently dropped draw segments) are closed. A114 was found by backtrace, not by reading: apport keeps the raw core in /var/lib/apport/coredump/ even when the .crash is gone. A117 and A118 were both added on 2026-07-31, chasing one symptom — every GTK4 window's titlebar and buttons draw with no background. A117 (descriptor arrays past element 0 were dropped) is built, deployed and validated; it was a real defect but not this one. A118 is: `VkSpecializationInfo` is not forwarded anywhere in the stack, so GSK's shaders — which ship one module per op and specialize it per pipeline — all run as the default variant. A118 is the one to build next, and A112 should be re-measured against it rather than investigated further first.
+**Progress: 109/119 closed. TWO 🔴 are open: A112 and A119** — Firefox's window renders invisible while every other client on the same stack is perfect. Its EGL half is fixed and validated (it now runs hardware WebRender on the A5000 where it used to get no GL context at all); what remains is that the compositor consumes its buffers and composites nothing. `LIBGL_ALWAYS_SOFTWARE=1` makes it render correctly, which is what proves the failure is ours — `MOZ_DISABLE_DMABUF=1` no longer changes anything and that earlier claim is withdrawn. Ten findings (A106–A115) were added on 2026-07-30 from a live GNOME session on the A5000 rather than from reading; A106 and A114 (each crashed the whole desktop), A110 (corrupted the picture) and A115 (silently dropped draw segments) are closed. A114 was found by backtrace, not by reading: apport keeps the raw core in /var/lib/apport/coredump/ even when the .crash is gone. A117 and A118 were both added on 2026-07-31, chasing one symptom — every GTK4 window's titlebar and buttons draw with no background. A117 (descriptor arrays past element 0 were dropped) is built, deployed and validated; it was a real defect but not this one. A118 is: `VkSpecializationInfo` is not forwarded anywhere in the stack, so GSK's shaders — which ship one module per op and specialize it per pipeline — all run as the default variant. A118 is built too, and confirmed arriving with the host's own `[SPEC]` line — and the titlebar was STILL unchanged. Both were real, core-Vulkan gaps worth closing; neither was the cause of the picture. A119 now carries the symptom together with everything these two passes ruled out, so the next pass starts where this one ended instead of re-deriving it.
 
 
 | Component | Total | Closed | Open | 🔴 open |
@@ -2426,7 +2426,7 @@ around SPECIALIZATION CONSTANTS this stack does not forward. Both were real; onl
 of the picture. Recorded rather than quietly reassigned, because "the fix I made did not fix the
 thing I was looking at" is exactly the fact a later reader needs.
 
-### [ ] A118 — `guest/icd/infinigpu_pipeline.c` + the forwarded-SPIR-V wire — 🔴 silent-wrong-pixels · effort large
+### [x] A118 — `guest/icd/infinigpu_pipeline.c` + the forwarded-SPIR-V wire — 🔴 silent-wrong-pixels · effort large · CLOSED 2026-07-31
 
 **`VkSpecializationInfo` is not forwarded, anywhere.** `grep -rn Specialization` over the guest ICD,
 the wire ABI and the host replay returns NOTHING. The ICD never reads
@@ -2490,3 +2490,81 @@ carried today:
 **This is very likely the same root cause as A112.** Firefox's window renders invisible on this stack
 while `LIBGL_ALWAYS_SOFTWARE=1` makes it correct — and zink specializes its shaders too. A118 should
 be built and A112 re-measured against it before A112 is investigated any further.
+
+**BUILT AND VALIDATED END TO END (ABI 0.36, commits 9f4112a + the `[SPEC]` log).** Everything above
+landed as described. The proof that it ARRIVES, from the deployed build under a live GTK4 app:
+
+```
+[SPEC] vs=[(0, 0, 4), (1, 4, 4), (2, 8, 4)] fs=[(0, 0, 4), (1, 4, 4), (2, 8, 4)] data=24B
+```
+
+That is exactly GSK's three constants — SpecId 0, 1 and 2, four bytes each — reaching
+`VkSpecializationInfo` on both stages, through the guest ICD's capture, the wire, the host's decode
+and the pipeline build. Before this the host compiled all eight of that frame's pipelines with
+defaults and said nothing.
+
+`the_same_spirv_with_different_constants_is_a_different_pipeline` gates the half a picture cannot
+show: the constants are consumed at COMPILE time, so `vs_hash`/`fs_hash` are identical between
+variants and without `spec_hash` the pipeline cache would serve the second variant the first one's
+code — a wrong-pixels bug whose outcome depends on draw order.
+
+**And, as with A117, the symptom it was found through is STILL NOT FIXED.** The headerbar's green
+background does not draw, with the specialization live and confirmed arriving. So the finding was
+real, core Vulkan, and worth building — but it is not the cause of the picture either. **See A119**,
+which carries everything these two passes have now ruled out.
+
+### [ ] A119 — the rounded-rect / border fill draws nothing — 🔴 wrong-pixels · effort large
+
+**Every GTK4 window's titlebar and every button draws with NO background**, while the plain-rect fill
+beside it in the same frame is perfect. Measured, not eyeballed: a probe whose CSS sets the window
+body to opaque red and the headerbar to opaque green composites the body at **(232, 0, 1)** — correct
+red through the H.264 round trip — and the headerbar at the WALLPAPER, with the title text and the
+three window buttons drawn on top of it. So the fill never ran; it is not an alpha or a blend
+problem, and the glyphs and icons in the same region are fine.
+
+**This finding exists to carry what is already RULED OUT**, because two full passes were spent
+finding real defects that turned out not to be this one. Do not re-investigate:
+
+- **Not the compositor, the stream or the encoder.** `GSK_RENDERER=cairo` renders the same window
+  correctly through the same mutter, the same infiniPixel stream and the same capture.
+- **Not glyph rendering.** Text renders pixel-perfect at 14, 24 and 48 px in the same window, and the
+  titlebar's own title and window-control icons draw — it is only the FILL underneath them missing.
+- **Not the vertex attributes.** Measured live under `INFINIGPU_DEBUG=1`: the ICD captures all 9
+  locations of `gskgpuborder.vert`, including the three that a `mat3x4 in_outline` spans, with the
+  right formats, offsets, stride and instance rate (`cap attr0..3 … attr_off=0/16/32/48 stride=64
+  rate=instance`).
+- **Not descriptor arrays** (A117). Built, deployed, validated — the host now routes all three
+  elements of GSK's `sampler2D[3]` to their own descriptors — and the titlebar was unchanged.
+- **Not specialization constants** (A118). Built, deployed, and confirmed ARRIVING with the host's own
+  `[SPEC] vs=[(0,0,4),(1,4,4),(2,8,4)] fs=[…] data=24B` — and the titlebar was unchanged.
+- **Not the descriptor-set layout or the sampler padding.** The host reports every declared slot
+  claimed or padded, with no `UNMATCHED`/`collided`/`anonymous` counts.
+
+**What separates the two cases, from GSK's shipped SPIR-V** (extracted from `libgtk-4.so.1`):
+
+```
+gskgpucolor.vert         inputs = [(0, in_rect), (1, in_color)]                    <- DRAWS
+gskgpuroundedcolor.vert  inputs = [(0, in_outline), (3, in_color)]                 <- DRAWS NOTHING
+gskgpuborder.vert        inputs = [(0, in_outline), (3..8, colors/widths/offset)]  <- DRAWS NOTHING
+```
+
+The failing pair is exactly the shaders whose vertex input is a MULTI-LOCATION attribute — an
+`in_outline` spanning locations 0, 1 and 2 — and whose fragment shader derives coverage from a
+rounded-rect SDF rather than filling the primitive.
+
+**Where to look next, in order.**
+1. **Does the draw reach the GPU at all?** Instrument the host to dump the per-segment draw list for
+   the app's own pipelines and check a rounded-colour draw is recorded, not dropped upstream — that
+   splits "the fill ran and produced nothing" from "the fill never ran", which every measurement so
+   far leaves open.
+2. **If it runs: read back what the shader received.** The `in_outline` rows arrive as three separate
+   attributes; a self-contained host test that feeds a known `mat3x4` through the same repack the
+   ICD does and reads the interpolated value back would settle whether the three rows land in the
+   right order — the packing is CORRECT per the trace above, but the trace shows what was CAPTURED,
+   not what the shader read.
+3. **The fragment side.** `gskgpuroundedcolor.frag` computes coverage with derivatives (`fwidth`) for
+   antialiasing. A degenerate derivative — which is what a wrong `_pos` varying would produce — gives
+   coverage 0 everywhere, i.e. exactly this picture.
+
+**A112 (invisible Firefox) may still be the same defect** and should be re-measured once this is
+understood, rather than investigated separately.
