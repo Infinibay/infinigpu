@@ -31,7 +31,7 @@ code, stale docs, naming.
 independent passes that converged). They are kept separate and closed together, because each states a
 consequence the others do not.
 
-**Progress: 107/117 closed. TWO 🔴 are open: A112 and A117** — Firefox's window renders invisible while every other client on the same stack is perfect. Its EGL half is fixed and validated (it now runs hardware WebRender on the A5000 where it used to get no GL context at all); what remains is that the compositor consumes its buffers and composites nothing. `LIBGL_ALWAYS_SOFTWARE=1` makes it render correctly, which is what proves the failure is ours — `MOZ_DISABLE_DMABUF=1` no longer changes anything and that earlier claim is withdrawn. Ten findings (A106–A115) were added on 2026-07-30 from a live GNOME session on the A5000 rather than from reading; A106 and A114 (each crashed the whole desktop), A110 (corrupted the picture) and A115 (silently dropped draw segments) are closed. A114 was found by backtrace, not by reading: apport keeps the raw core in /var/lib/apport/coredump/ even when the .crash is gone. A117 was added on 2026-07-31 and is the larger of the two: every GTK4 app renders its window decorations as a blank white bar, because GSK's Vulkan backend binds descriptor ARRAYS and the wire carries only element 0.
+**Progress: 108/118 closed. TWO 🔴 are open: A112 and A118** — Firefox's window renders invisible while every other client on the same stack is perfect. Its EGL half is fixed and validated (it now runs hardware WebRender on the A5000 where it used to get no GL context at all); what remains is that the compositor consumes its buffers and composites nothing. `LIBGL_ALWAYS_SOFTWARE=1` makes it render correctly, which is what proves the failure is ours — `MOZ_DISABLE_DMABUF=1` no longer changes anything and that earlier claim is withdrawn. Ten findings (A106–A115) were added on 2026-07-30 from a live GNOME session on the A5000 rather than from reading; A106 and A114 (each crashed the whole desktop), A110 (corrupted the picture) and A115 (silently dropped draw segments) are closed. A114 was found by backtrace, not by reading: apport keeps the raw core in /var/lib/apport/coredump/ even when the .crash is gone. A117 and A118 were both added on 2026-07-31, chasing one symptom — every GTK4 window's titlebar and buttons draw with no background. A117 (descriptor arrays past element 0 were dropped) is built, deployed and validated; it was a real defect but not this one. A118 is: `VkSpecializationInfo` is not forwarded anywhere in the stack, so GSK's shaders — which ship one module per op and specialize it per pipeline — all run as the default variant. A118 is the one to build next, and A112 should be re-measured against it rather than investigated further first.
 
 
 | Component | Total | Closed | Open | 🔴 open |
@@ -2341,7 +2341,7 @@ This is also the structural answer to A107: the images and samplers the snapshot
 now only ever ones the shader declares, so the same use-after-free is no longer reachable through them
 either.
 
-### [ ] A117 — `guest/icd/infinigpu_descriptor.c:669` + `TextureDescWire` — 🔴 wrong-pixels · effort large
+### [x] A117 — `guest/icd/infinigpu_descriptor.c:669` + `TextureDescWire` — 🔴 wrong-pixels · effort large · CLOSED 2026-07-31
 
 **Every GTK4 app's window decorations render as a blank white bar.** No title text, no window
 buttons, wrong background colour. Found live on the GPU VM on 2026-07-31 with a GTK4 window whose
@@ -2401,3 +2401,92 @@ when it looks stable.
 - Any element of a declared array the guest did NOT bind is written as a NULL descriptor rather than
   left undefined — `nullDescriptor` is exactly the robustness2 feature for this, and reading zeros is
   defined behaviour where reading an unwritten slot is not.
+
+**BUILT AND VALIDATED ON THE LIVE DESKTOP (ABI 0.35, commit 460a434).** Everything above landed as
+described, with one improvement on the last bullet: an unbound element does not need a NULL
+descriptor, because expanding the reflected `count` into one SLOT PER ELEMENT puts each element
+through the padding path the host already had — so it gets the same 1x1-white write a declared-but-
+unbound binding has always got. Defined, and consistent with the existing convention rather than a
+second one beside it.
+
+Proof it works, from the deployed build under a live GTK4 app:
+- The ICD's report is GONE. That run emits no `[infinigpu]` line at all, where every previous one
+  emitted `descriptor arrays … only the first element of each write reaches the shader`.
+- The host now routes all three: `[DESC] … the shaders declare 6 and the wire's 3 forwarded
+  texture(s) claimed 3 of them`. Six declared slots is the two `sampler2D[3]` arrays expanded; the
+  three claimed are set 0's elements 0, 1 and 2, each landing on its own descriptor. Before, those
+  three textures had one slot between them and two of the six descriptors were never written.
+- Gated by `a_sampler_array_is_one_slot_per_element_and_each_element_routes_to_its_own` (the routing)
+  and `c_encoder_carries_a_descriptor_array_element_per_texture` (the C encoder's 56-byte stride, via
+  the real guest encoder rather than a hand-built payload).
+
+**The visible symptom this finding was FOUND through is NOT fixed by it, and that is now understood:
+see A118.** The blank titlebar was never the descriptor array — it is that GSK's shaders are built
+around SPECIALIZATION CONSTANTS this stack does not forward. Both were real; only one was the cause
+of the picture. Recorded rather than quietly reassigned, because "the fix I made did not fix the
+thing I was looking at" is exactly the fact a later reader needs.
+
+### [ ] A118 — `guest/icd/infinigpu_pipeline.c` + the forwarded-SPIR-V wire — 🔴 silent-wrong-pixels · effort large
+
+**`VkSpecializationInfo` is not forwarded, anywhere.** `grep -rn Specialization` over the guest ICD,
+the wire ABI and the host replay returns NOTHING. The ICD never reads
+`VkPipelineShaderStageCreateInfo::pSpecializationInfo`, the wire has no field for it, and the host
+compiles every module with its DEFAULT constant values — silently, with no report.
+
+Specialization constants are core Vulkan 1.0. This is not a limit that was announced; it is a
+parameter the driver accepts and discards, which makes it the audit's worst class: the app gets
+`VK_SUCCESS`, a pipeline, and a picture — just not the one it asked for.
+
+**Found by bisecting a real symptom to a real shader.** Every GTK4 window's titlebar and every button
+draws with NO BACKGROUND: on a probe whose CSS sets the window body to opaque red and the headerbar to
+opaque green, the body composites solid red (232,0,1 through the H.264 round trip — correct) and the
+headerbar composites the WALLPAPER, with the title text and the window buttons drawn on top of it. So
+this is not the glyphs (they render pixel-perfect at 14, 24 and 48 px), not the compositor, and not
+alpha in general — one class of fill draws and another does not.
+
+Reading GSK's shipped SPIR-V says which class and why:
+
+```
+gskgpucolor.vert         inputs = [(0, in_rect), (1, in_color)]                    <- DRAWS
+gskgpuroundedcolor.vert  inputs = [(0, in_outline), (3, in_color)]                 <- DRAWS NOTHING
+gskgpuborder.vert        inputs = [(0, in_outline), (3..8, colors/widths/offset)]  <- DRAWS NOTHING
+```
+
+and — the actual cause — **every one of the 21 GSK fragment shaders and their vertex shaders is
+built around three specialization constants**:
+
+```
+GSK_FLAGS       SpecId 0     (carries the CLIP MODE: none / rect / rounded)
+GSK_COLOR_STATES SpecId 1    (the colour-space conversion the op needs)
+GSK_VARIATION   SpecId 2     (which variant of the op this pipeline is)
+```
+
+GSK ships ONE module per op and specializes it per pipeline — that is the whole design. With the
+specialization dropped, every pipeline is the default variant: the rounded-clip coverage that the
+headerbar's background depends on is not the code that runs, so the fill produces nothing while the
+plain-rect fill in the same frame is unaffected. It also means every colour-state conversion in the
+toolkit is running as whatever `GSK_COLOR_STATES = 0` means rather than what the op asked for.
+
+The vertex attributes were checked first and are NOT the problem: the ICD captures all 9 locations
+including the three a `mat3x4` `in_outline` spans, with the right formats, offsets and instance rate
+(`cap attr0..3 … attr_off=0/16/32/48 stride=64 rate=instance`, measured live under `INFINIGPU_DEBUG=1`).
+
+**Final code would be.** Carry the specialization data per stage, exactly as the SPIR-V blobs are
+carried today:
+- `ForwardedCmdListTail` grows `vs_spec_count` / `fs_spec_count` and a trailing array of
+  `SpecConstWire { id: u32, offset: u32, size: u32 }` per stage plus the raw data blob, with the ABI
+  bumped in the four places the window requires. The entries are the app's `pMapEntries` verbatim and
+  the blob is its `pData`, so the host rebuilds a `VkSpecializationInfo` byte-for-byte.
+- The ICD copies both at `vkCreateGraphicsPipelines`, where the app's memory is live — the same rule
+  the descriptor writes follow, and for the same reason: a pointer captured there and read at submit
+  is a use-after-free waiting to happen.
+- The host's `PipelineKey` must include the specialization data's hash. Two pipelines from the SAME
+  SPIR-V with different constants are different pipelines, and a cache keyed on the module alone
+  would hand the second one the first one's compiled code — a wrong-pixels bug that would look
+  exactly like this finding and be much harder to see, because it would depend on draw order.
+- An app that supplies a `pSpecializationInfo` this wire cannot carry (too many entries, too large a
+  blob) must be REPORTED, not silently defaulted.
+
+**This is very likely the same root cause as A112.** Firefox's window renders invisible on this stack
+while `LIBGL_ALWAYS_SOFTWARE=1` makes it correct — and zink specializes its shaders too. A118 should
+be built and A112 re-measured against it before A112 is investigated any further.
