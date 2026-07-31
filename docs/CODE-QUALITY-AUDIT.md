@@ -2770,3 +2770,51 @@ makes the remaining work REPRODUCIBLE OFF THE DESKTOP: we now hold GTK's SPIR-V 
 `libgtk-4.so.1` with `gresource`), the exact instance bytes, the exact specialization values and the
 exact push-constant block. A host-side test that replays that one draw and reads the pixels back is
 the next step, and it turns this from a screenshot into an assert.
+
+**THAT TEST NOW EXISTS, AND THE HOST IS EXONERATED (2026-07-31).**
+`gsk_rounded_color_covers_its_rect_like_the_plain_one` replays GTK's own
+`gskgpuroundedcolor` — the real shipped SPIR-V, `GSK_FLAGS=0 / GSK_COLOR_STATES=4 /
+GSK_VARIATION=0`, the live `raster_flags = 0x41c20e1c` (cull NONE, FRONT_FACE_CW, blend ON with
+ONE / ONE_MINUS_SRC_ALPHA), the same three forwarded textures the live path sends, and one instance
+element carrying the rect and an opaque colour — against `gskgpucolor` given the SAME rect and colour
+as the control. Corner radii are zero, which makes the two fills mathematically identical. Result:
+**plain 9280/9280, rounded 9280/9280.** The shader pair, the specialization, the multi-location
+`mat3x4` vertex input, the multi-location `_outline` varying, the blend equation and the descriptor
+padding are all EXONERATED — every one of them was a live suspect, and none of them is it. GTK's
+shaders are not vendored (they are LGPL and belong to whatever GTK is installed); point
+`INFINIGPU_GSK_SPV_DIR` at a `gresource extract`'d directory or the test skips.
+
+**So the defect is upstream of the host, and per-draw capture says where.**
+`INFINIGPU_LOG_DRAWS=1` logs every replayed draw with its rect, colour, viewport and scissor — the
+per-pipeline `[VIN]` line fires only on a cache MISS, so the draw at issue, which reuses a pipeline
+compiled for an earlier one, never appeared there. That was the reason two passes read the wrong
+bytes: `firstInstance` is NON-ZERO on the live desktop (GSK uses it as the index of the operation
+being drawn), so the "correct data" measured earlier was element 0 — a different operation entirely.
+
+With the right element, the failing frame reads:
+
+```
+[DRAW] gskgpucolor        6v @62  sc=[  0,12, 29,400]  el=[ 14, 12, 15, 15,   0,1,0,1]   green corner
+[DRAW] gskgpucolor        6v @84  sc=[799,12, 29,400]  el=[799, 12, 15, 15,   0,1,0,1]   green corner
+[DRAW] gskgpuroundedcolor 6v @11  sc=[ 29,12,770,400]  el=[711, 18, 24, 24, …, 0.2,0.2,0.2,0.1]  button
+[DRAW] gskgpuborder      48v @0   sc=[ 29,12,770,400]  el=[ 14, 12,800, 37, …, 0.7,0.7,0.7,1.0]  border
+[DRAW] gskgpuglyph        6v ×11  sc=[ 29,12,770,400]  el=[373, 27,  7,  9, …]                   title text
+```
+
+**There is no fill for the headerbar's MIDDLE anywhere in the frame.** The probe's green appears
+exactly twice, as two 15×15 CORNER boxes scissored to the 29-pixel strips at either edge; the
+770-pixel middle between them is drawn by nothing. The window body's red is the same shape of
+absence — `gskgpuroundedcolor` with the body rect appears only under the two side scissors, never
+under the middle one — and yet the body IS red on screen. So a wide interior fill is not reaching the
+host AS A DRAW at all; it arrives some other way (a pass clear, or a segment not on this path), and
+that other way works for the body and not for the titlebar.
+
+Ruled out along the way, each with a measurement rather than an argument:
+- **Not partial redraw / damage.** `GSK_DEBUG=full-redraw` leaves the picture identical.
+- **Not the guest ICD dropping it.** A full `INFINIGPU_DEBUG=1` trace of the probe contains zero
+  refusals, drops, fallbacks or failures.
+- **Not the host replay.** See the test above.
+
+**Next: find how a wide interior fill IS expressed.** Log each segment's clear colour and load op
+next to its draws — the body proves the mechanism works, so the question is what differs for the
+titlebar, and one line per segment answers it.

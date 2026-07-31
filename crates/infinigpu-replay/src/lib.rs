@@ -5604,14 +5604,30 @@ impl HostGpu {
         // FIRST element is enough: every instance in a segment shares the layout, and a rect of zeros
         // is unmistakable next to one with real coordinates.
         if let Some(g) = draw.geometry.as_ref() {
+            // THE ELEMENT THE DRAW ACTUALLY READS, not element 0. `firstInstance` is non-zero on the
+            // live desktop (GSK uses it as the index of the operation being drawn), so element 0 is
+            // whatever the frame's FIRST op happened to be — reading it and calling the data correct
+            // was measuring the wrong bytes. `have` says whether the forwarded stream is even long
+            // enough to contain it: a draw that indexes past the end fetches undefined data, which for
+            // a rect means a degenerate one and for a fill means no pixels.
+            let base = g
+                .draws
+                .first()
+                .map(|d| d.first_instance as usize * g.instance_stride as usize)
+                .unwrap_or(0);
             let inst_f32: Vec<f32> = g
                 .instance_data
+                .get(base..)
+                .unwrap_or(&[])
                 .chunks_exact(4)
                 .take((g.instance_stride as usize / 4).min(16))
                 .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
                 .collect();
+            let have = g.instance_stride != 0
+                && g.instance_data.len() >= base + g.instance_stride as usize;
             log::info!(
-                "[VIN] vs={:016x} attrs={:?} vstride={} istride={} draws={} first={:?} inst0={:.1?}",
+                "[VIN] vs={:016x} attrs={:?} vstride={} istride={} idata={}B elems={} draws={} \
+                 first={:?} in-range={} inst[first_instance]={:.1?}",
                 hash_spirv(draw.vertex_spirv),
                 g.attrs
                     .iter()
@@ -5619,10 +5635,29 @@ impl HostGpu {
                     .collect::<Vec<_>>(),
                 g.vertex_stride,
                 g.instance_stride,
+                g.instance_data.len(),
+                if g.instance_stride != 0 { g.instance_data.len() / g.instance_stride as usize } else { 0 },
                 g.draws.len(),
-                g.draws.first().map(|d| (d.count, d.instance_count, d.first, d.vertex_offset)),
+                g.draws.first().map(|d| (d.count, d.instance_count, d.first, d.first_instance)),
+                have,
                 inst_f32,
             );
+            // THE PER-DRAW RECT AND THE TARGET. A host-side replay of A119's draw fills correctly
+            // with the captured shaders, specialization, vertex data, blend equation and descriptors —
+            // so what is left is the frame around it: the viewport and scissor the guest set for this
+            // very draw, and the attachment it renders into. A scissor is the one piece of state that
+            // can discard a geometrically correct, correctly shaded draw and leave no other trace.
+            if let Some(d) = g.draws.first() {
+                log::info!(
+                    "[RECT] viewport={:?} scissor={:?} depth_range={:?} first_instance={}                      target={:?} samples={}",
+                    d.viewport,
+                    d.scissor,
+                    d.depth_range,
+                    d.first_instance,
+                    format,
+                    samples,
+                );
+            }
             // The GLOBALS. GSK puts its mvp, clip bounds and scale in push constants, and every one of
             // its shaders reads them — so a zeroed or short block collapses the quad or clips it away
             // while the per-instance data above still looks perfect.
@@ -5633,8 +5668,33 @@ impl HostGpu {
                     .take(32)
                     .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
                     .collect();
-                log::info!("[PUSH] {}B {:.2?}", g.push_constants.len(), pc);
+                log::info!("[PUSH] {}B {:?}", g.push_constants.len(), pc);
             }
+            // THE REST OF THE PIPELINE STATE. A host-side replay of A119's failing draw — the exact
+            // SPIR-V, the exact specialization, the same rect and colour — FILLS CORRECTLY, so the
+            // defect is not in the shader pair or in the vertex data. What is left is everything the
+            // live path wraps around it, and this is that: raster and blend equations, the write mask,
+            // the depth/stencil state, the resources bound, and the target's own format and clear.
+            // Logged in one line so the failing configuration can be reproduced field by field until
+            // the one that flips the picture is found.
+            log::info!(
+                "[STATE] raster={:#x}/{:#x} poly={} input={:#x} mask={:#x} blendconst={:?}                  depth={} stencil={:#x} tex={} texbind={} ubo={} ssbo={} xfb={} extra={} clear_rect={:?}",
+                g.raster_flags,
+                g.raster_flags2,
+                g.polygon_mode,
+                g.input_flags,
+                g.color_write_mask,
+                g.blend_constants,
+                g.depth.is_some(),
+                g.stencil_flags,
+                g.textures.len(),
+                g.tex_binding,
+                g.uniforms.len(),
+                g.storage.is_some(),
+                g.xfb.len(),
+                draw.extra_targets.len(),
+                g.clear_rect,
+            );
         }
         let pipeline = unsafe { dev.create_graphics_pipelines(cache, &[pipeline_ci], None) };
         match pipeline {
@@ -12059,7 +12119,39 @@ impl HostGpu {
                     // pass, which is the scope Vulkan gives it. `None` ⇒ this segment captures
                     // nothing and everything below is byte-identical to the pre-0.34 path.
                     xfb_cap = self.xfb_begin(ss.cmd, g)?;
+                    // PER-DRAW TRACE (INFINIGPU_LOG_DRAWS=1). The `[VIN]` line above fires once per
+                    // COMPILED pipeline, which is the right cost in steady state and the wrong scope
+                    // for A119: the draw that should fill a GTK titlebar reuses a pipeline compiled
+                    // for some earlier draw, so it never appears. Chasing a specific draw needs every
+                    // draw, and every draw is far too much to log unconditionally — hence the flag.
+                    // Prints the rect and colour the instance element actually carries, which is what
+                    // decides whether a missing fill was never asked for or asked for and dropped.
+                    static LOG_DRAWS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+                    let log_draws = *LOG_DRAWS.get_or_init(|| {
+                        std::env::var("INFINIGPU_LOG_DRAWS").is_ok_and(|v| v != "0")
+                    });
                     for (di, d) in g.draws.iter().enumerate() {
+                        if log_draws {
+                            let base = d.first_instance as usize * g.instance_stride as usize;
+                            let el: Vec<f32> = g
+                                .instance_data
+                                .get(base..)
+                                .unwrap_or(&[])
+                                .chunks_exact(4)
+                                .take((g.instance_stride as usize / 4).min(16))
+                                .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                                .collect();
+                            log::info!(
+                                "[DRAW] #{di} vs={:016x} count={} inst={}x@{} vp={:?} sc={:?} el={:.1?}",
+                                hash_spirv(draw.vertex_spirv),
+                                d.count,
+                                d.instance_count,
+                                d.first_instance,
+                                d.viewport,
+                                d.scissor,
+                                el,
+                            );
+                        }
                         // ABI 0.22 per-draw DEPTH RANGE. Absent ⇒ `0.0..1.0`, which is both the GL/
                         // Vulkan default and what every payload before 0.22 meant, so an old guest
                         // renders bit-identically. It is deliberately independent of the `viewport[2]
@@ -16308,6 +16400,239 @@ fn main(@location(0) c: vec3<f32>) -> @location(0) vec4<f32> {
     /// bg, and vice-versa) proves the pipeline-layout push-const range, `cmd_push_constants`, and the
     /// column-major `mat4` layout all work — the gate that lets a real app use a camera/model transform
     /// instead of raw NDC.
+    /// A119 — GTK's OWN rounded-rect fill, replayed on the host with the exact inputs the live
+    /// desktop hands it.
+    ///
+    /// On the live desktop a GTK4 titlebar draws with NO background: `gskgpuroundedcolor` runs, with
+    /// the titlebar's real rect in `in_outline`, an opaque colour in `in_color`, a sane mvp, and the
+    /// right specialization — and produces nothing. The plain-rect `gskgpucolor` beside it in the same
+    /// frame is perfect, and GSK's *GL* renderer (the same drawing through zink, on the same ICD and
+    /// the same GPU) is perfect too. So the split is not the compositor, not the stream, not
+    /// derivatives (the working shader calls `fwidth` as well) and not the data — it is something
+    /// about GTK's own SPIR-V that zink's never exercises.
+    ///
+    /// This is that draw, off the desktop. Both shaders are given the SAME rect and the SAME opaque
+    /// colour, so the only variable left is the shader pair itself: `gskgpucolor` reads a `vec4 _rect`
+    /// varying, `gskgpuroundedcolor` reads a `RoundedRect _outline` — three vec4s spanning locations
+    /// 2, 3 and 4. Corner radii are ZERO, which makes the two shaders mathematically the same fill; if
+    /// one covers the rect and the other does not, the difference is ours and it is now bisectable in
+    /// a test instead of in a screenshot.
+    ///
+    /// GTK's shaders are NOT vendored — they are LGPL and they belong to whatever GTK is installed.
+    /// Point `INFINIGPU_GSK_SPV_DIR` at a directory holding the four blobs, extracted with:
+    ///   gresource extract /usr/lib/x86_64-linux-gnu/libgtk-4.so.1 \
+    ///     /org/gtk/libgsk/shaders/vulkan/gskgpuroundedcolor.vert.spv > gskgpuroundedcolor.vert.spv
+    /// (likewise .frag.spv, and the same two for gskgpucolor). Without it the test skips.
+    #[test]
+    #[ignore = "needs a Vulkan GPU and GTK's shaders (INFINIGPU_GSK_SPV_DIR)"]
+    fn gsk_rounded_color_covers_its_rect_like_the_plain_one() {
+        let dir = match std::env::var("INFINIGPU_GSK_SPV_DIR") {
+            Ok(d) => d,
+            Err(_) => {
+                eprintln!("skipping: set INFINIGPU_GSK_SPV_DIR to GTK's extracted vulkan shaders");
+                return;
+            }
+        };
+        let gpu = match HostGpu::open() {
+            Ok(g) => g,
+            Err(e) => {
+                eprintln!("skipping: no GPU ({e})");
+                return;
+            }
+        };
+        // SPIR-V is a stream of u32s and `ForwardedDraw` takes it as one; the files are byte blobs.
+        let spv = |name: &str| -> Vec<u32> {
+            let p = format!("{dir}/{name}");
+            let b = std::fs::read(&p).unwrap_or_else(|e| panic!("cannot read {p}: {e}"));
+            assert!(b.len() % 4 == 0, "{p} is not a whole number of SPIR-V words");
+            b.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect()
+        };
+
+        const W: u32 = 256;
+        const H: u32 = 64;
+        // The rect, in GSK's own form: (x, y, width, height). `rounded_rect_from_gsk` turns it into
+        // (x, y, x+w, y+h) and scales it by GSK_GLOBAL_SCALE.
+        const RX: f32 = 8.0;
+        const RY: f32 = 8.0;
+        const RW: f32 = 240.0;
+        const RH: f32 = 48.0;
+        let color = [0.20f32, 0.90, 0.30, 1.0]; // an unmistakable green, fully opaque
+
+        // GSK's globals, 128 bytes: mat4 mvp, then a 12-float clip rounded-rect, then vec2 scale.
+        // The mvp is the ortho the live capture showed — 2/W and 2/H on the diagonal with the origin
+        // pushed to the top-left corner — written out here rather than captured, so the test has no
+        // dependency on one machine's window size.
+        let mut push = [0u8; 128];
+        let put = |b: &mut [u8; 128], i: usize, v: f32| {
+            b[i * 4..i * 4 + 4].copy_from_slice(&v.to_le_bytes());
+        };
+        put(&mut push, 0, 2.0 / W as f32); // col 0
+        put(&mut push, 5, 2.0 / H as f32); // col 1
+        put(&mut push, 10, 1.0); // col 2
+        put(&mut push, 12, -1.0); // col 3: translation
+        put(&mut push, 13, -1.0);
+        put(&mut push, 14, 0.5);
+        put(&mut push, 15, 1.0);
+        // Clip rect = the whole target, no corners. Unused with CLIP_NONE, but it must not be junk.
+        put(&mut push, 16, 0.0);
+        put(&mut push, 17, 0.0);
+        put(&mut push, 18, W as f32);
+        put(&mut push, 19, H as f32);
+        put(&mut push, 28, 1.0); // scale.x
+        put(&mut push, 29, 1.0); // scale.y
+
+        // GSK_FLAGS = 0 (CLIP_NONE), GSK_COLOR_STATES = 4, GSK_VARIATION = 0 — the exact triple the
+        // live capture logged. Twice, because the host splits one blob between the two stages at the
+        // vertex stage's extent, which is how the wire carries them.
+        let spec_data: Vec<u8> = [0u32, 4, 0, 0, 4, 0].iter().flat_map(|v| v.to_le_bytes()).collect();
+        let entries = [
+            SpecEntry { id: 0, offset: 0, size: 4 },
+            SpecEntry { id: 1, offset: 4, size: 4 },
+            SpecEntry { id: 2, offset: 8, size: 4 },
+        ];
+
+        let draws = [DrawCmd {
+            count: 6, // GSK builds the quad from gl_VertexIndex; there is no vertex buffer at all
+            instance_count: 1,
+            first: 0,
+            vertex_offset: 0,
+            viewport: [0.0; 4],
+            scissor: [0; 4],
+            depth_range: None,
+            first_instance: 0,
+            indirect_byte_count: false,
+        }];
+
+        // One instance element per shader. Both carry the same rect and the same colour; the rounded
+        // one additionally carries eight ZERO corner radii, which is what makes the two fills equal.
+        let f32s = |v: &[f32]| -> Vec<u8> { v.iter().flat_map(|f| f.to_le_bytes()).collect() };
+        let inst_plain = f32s(&[RX, RY, RW, RH, color[0], color[1], color[2], color[3]]);
+        let inst_rounded = f32s(&[
+            RX, RY, RW, RH, // in_outline[0] — the rect
+            0.0, 0.0, 0.0, 0.0, // in_outline[1] — corner widths
+            0.0, 0.0, 0.0, 0.0, // in_outline[2] — corner heights
+            color[0], color[1], color[2], color[3],
+        ]);
+        let attr = |location: u32, offset: u32| VertexAttr {
+            location,
+            format: infinigpu_abi::wire::vk_vformat::R32G32B32A32_SFLOAT,
+            offset,
+            per_instance: true,
+        };
+        let attrs_plain = [attr(0, 0), attr(1, 16)];
+        let attrs_rounded = [attr(0, 0), attr(1, 16), attr(2, 32), attr(3, 48)];
+
+        let bg = [0.0f32, 0.0, 0.0, 1.0];
+        // The live desktop's own raster word for this pipeline, captured from `[STATE]`: cull NONE,
+        // FRONT_FACE_CW, blend ON with ONE / ONE_MINUS_SRC_ALPHA on both colour and alpha (premultiplied
+        // compositing, BLEND_CUSTOM set). Overridable so the failing configuration can be bisected
+        // field by field without a rebuild.
+        let raster: u32 = std::env::var("INFINIGPU_GSK_RASTER")
+            .ok()
+            .and_then(|v| u32::from_str_radix(v.trim_start_matches("0x"), 16).ok())
+            .unwrap_or(0x41c2_0e1c);
+        #[allow(non_snake_case)]
+        let RASTER = raster;
+        // THE THREE TEXTURES the live path forwards. GSK's shaders declare `sampler2D[3]` at both
+        // set 0 and set 1 — six slots — and sample NONE of them in this op; the guest forwards
+        // whatever was bound, three land at set 0's array, and the host pads the other three with 1x1
+        // white. That padding is the one piece of live state a bare draw does not have, and a
+        // descriptor set the shader never reads should be invisible — which is exactly why it has to
+        // be in the reproduction before it can be ruled out.
+        let white = [255u8, 255, 255, 255];
+        let tex = |element: u32| Texture {
+            width: 1,
+            height: 1,
+            rgba: &white,
+            format: vk::Format::R8G8B8A8_UNORM,
+            sampler: SamplerCfg::default(),
+            desc_id: Some((0, 0, element)),
+            swizzle: vk::ComponentMapping::default(),
+            row_pitch: 0,
+            ident: None,
+        };
+        let textures = [tex(0), tex(1), tex(2)];
+        let with_tex = std::env::var("INFINIGPU_GSK_NO_TEX").is_err();
+        let render = |vs: &[u32], fs: &[u32], inst: &[u8], stride: u32, attrs: &[VertexAttr]| -> Frame {
+            let draw = ForwardedDraw {
+                vertex_spirv: vs,
+                vertex_entry: c"main",
+                fragment_spirv: fs,
+                fragment_entry: c"main",
+                vertex_count: 0,
+                topology: 0,
+                spec: Some(SpecConsts { vs: &entries, fs: &entries, data: &spec_data }),
+                extra_targets: &[],
+                geometry: Some(Geometry {
+                    vertex_data: &[],
+                    vertex_stride: 0,
+                    instance_data: inst,
+                    instance_stride: stride,
+                    attrs,
+                    index_data: &[],
+                    index_u32: false,
+                    draws: &draws,
+                    depth: None,
+                    push_constants: &push,
+                    textures: if with_tex { &textures } else { &[] },
+                    tex_binding: 0,
+                    uniforms: &[],
+                    storage: None,
+                    raster_flags: RASTER,
+                    polygon_mode: 0,
+                    input_flags: 0,
+                    color_write_mask: 0xf,
+                    clear_rect: None,
+                    blend_constants: [0.0; 4],
+                    ..Default::default()
+                }),
+            };
+            gpu.render_forwarded(W, H, bg, &draw).expect("GSK render")
+        };
+
+        // Count the pixels inside the rect that came out green. Sampling the interior only — the
+        // coverage ramp at the very edge is antialiased by design and is not what is being asked.
+        let filled = |f: &Frame| -> u32 {
+            let mut n = 0;
+            for y in (RY as u32 + 4)..(RY + RH) as u32 - 4 {
+                for x in (RX as u32 + 4)..(RX + RW) as u32 - 4 {
+                    let p = f.pixel(x, y);
+                    if p[1] > 100 && p[0] < 120 {
+                        n += 1;
+                    }
+                }
+            }
+            n
+        };
+
+        let plain = render(
+            &spv("gskgpucolor.vert.spv"),
+            &spv("gskgpucolor.frag.spv"),
+            &inst_plain,
+            32,
+            &attrs_plain,
+        );
+        let rounded = render(
+            &spv("gskgpuroundedcolor.vert.spv"),
+            &spv("gskgpuroundedcolor.frag.spv"),
+            &inst_rounded,
+            64,
+            &attrs_rounded,
+        );
+        let (np, nr) = (filled(&plain), filled(&rounded));
+        let total = (RW as u32 - 8) * (RH as u32 - 8);
+        eprintln!(
+            "gsk fill: plain={np}/{total} rounded={nr}/{total}  (corner radii are zero, so these are \
+             the same fill)"
+        );
+        assert!(np > total / 2, "the control (gskgpucolor) must fill its rect — got {np}/{total}");
+        assert!(
+            nr > total / 2,
+            "A119: gskgpuroundedcolor filled {nr}/{total} of the SAME rect the plain shader filled \
+             {np}/{total} of, with zero corner radii and an opaque colour"
+        );
+    }
+
     #[test]
     #[ignore = "needs a Vulkan GPU"]
     fn forwarded_push_constant_transform_moves_geometry() {
