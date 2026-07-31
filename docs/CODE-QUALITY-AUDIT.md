@@ -31,7 +31,7 @@ code, stale docs, naming.
 independent passes that converged). They are kept separate and closed together, because each states a
 consequence the others do not.
 
-**Progress: 109/119 closed. TWO 🔴 are open: A112 and A119** — Firefox's window renders invisible while every other client on the same stack is perfect. Its EGL half is fixed and validated (it now runs hardware WebRender on the A5000 where it used to get no GL context at all); what remains is that the compositor consumes its buffers and composites nothing. `LIBGL_ALWAYS_SOFTWARE=1` makes it render correctly, which is what proves the failure is ours — `MOZ_DISABLE_DMABUF=1` no longer changes anything and that earlier claim is withdrawn. Ten findings (A106–A115) were added on 2026-07-30 from a live GNOME session on the A5000 rather than from reading; A106 and A114 (each crashed the whole desktop), A110 (corrupted the picture) and A115 (silently dropped draw segments) are closed. A114 was found by backtrace, not by reading: apport keeps the raw core in /var/lib/apport/coredump/ even when the .crash is gone. A117 and A118 were both added on 2026-07-31, chasing one symptom — every GTK4 window's titlebar and buttons draw with no background. A117 (descriptor arrays past element 0 were dropped) is built, deployed and validated; it was a real defect but not this one. A118 is: `VkSpecializationInfo` is not forwarded anywhere in the stack, so GSK's shaders — which ship one module per op and specialize it per pipeline — all run as the default variant. A118 is built too, and confirmed arriving with the host's own `[SPEC]` line — and the titlebar was STILL unchanged. Both were real, core-Vulkan gaps worth closing; neither was the cause of the picture. A119 now carries the symptom together with everything these two passes ruled out, so the next pass starts where this one ended instead of re-deriving it.
+**Progress: 110/119 closed. TWO 🔴 are open: A112 and A119** — Firefox's window renders invisible while every other client on the same stack is perfect. Its EGL half is fixed and validated (it now runs hardware WebRender on the A5000 where it used to get no GL context at all); what remains is that the compositor consumes its buffers and composites nothing. `LIBGL_ALWAYS_SOFTWARE=1` makes it render correctly, which is what proves the failure is ours — `MOZ_DISABLE_DMABUF=1` no longer changes anything and that earlier claim is withdrawn. Ten findings (A106–A115) were added on 2026-07-30 from a live GNOME session on the A5000 rather than from reading; A106 and A114 (each crashed the whole desktop), A110 (corrupted the picture) and A115 (silently dropped draw segments) are closed. A114 was found by backtrace, not by reading: apport keeps the raw core in /var/lib/apport/coredump/ even when the .crash is gone. A117 and A118 were both added on 2026-07-31, chasing one symptom — every GTK4 window's titlebar and buttons draw with no background. A117 (descriptor arrays past element 0 were dropped) is built, deployed and validated; it was a real defect but not this one. A118 is: `VkSpecializationInfo` is not forwarded anywhere in the stack, so GSK's shaders — which ship one module per op and specialize it per pipeline — all run as the default variant. A118 is built too, and confirmed arriving with the host's own `[SPEC]` line — and the titlebar was STILL unchanged. Both were real, core-Vulkan gaps worth closing; neither was the cause of the picture. A119 now carries the symptom together with everything these two passes ruled out, so the next pass starts where this one ended instead of re-deriving it.
 
 
 | Component | Total | Closed | Open | 🔴 open |
@@ -1179,13 +1179,38 @@ The padding list that fills every DECLARED-but-unclaimed sampler slot with a 1x1
 
 **Closed — the padding list is no longer truncated to MAX_TEXTURES — that cap is the wire's per-draw texture COUNT, not a bound on what a shader may declare, and truncating left every surplus declared slot with no descriptor write at all, i.e. the unwritten descriptor this padding exists to prevent. Nothing downstream needed the cap: the pool sizes are tallied from the reflected signature**
 
-### [ ] A044 — `crates/infinigpu-replay/src/lib.rs:9933` — 🔵 polish · effort medium
+### [x] A044 — `crates/infinigpu-replay/src/lib.rs:9933` — 🔵 polish · effort medium · CLOSED 2026-07-31
 
 The write-back always copies the whole surface (`image_extent { width, height, depth: 1 }`) out of the colour image, even when the segment's damage area covered only a small rectangle.
 
 **Why it is not final.** The damage machinery to narrow it already exists and is applied one level up: `segment_render_area` (1905-1947) computes the union of the segment's scissors and clear rect, and `record_forwarded_segment` (10188-10195) uses it to restrict `renderArea` — with the rationale that the live desktop's damage rectangle is "routinely a few hundred pixels square (`present(dmg): damage 602x602`)" against a 1920x1080 target. The copy this line records is the other half of the same traffic, quantified in the crate's own comment at 7250-7251 as "a full-frame device readback + a full-frame DMA write into guest RAM, ~8.3 MB each at 1080p", and it is left at full frame. It is sound to narrow: the readback buffer is per-target and persistent, and the guest's scanout pages already hold the previous frame, so the region outside the damage rect is already correct in the destination.
 
 **Final code would be.** Thread the batch's damage rect (the union of its segments' `segment_render_area` results, which `record_forwarded_frame`/the batch driver already has) into `end_frame_cmd` and emit the copy with `buffer_row_length(width)`, `buffer_image_height(height)`, `image_offset(area.offset)`, `image_extent(area.extent)` and `buffer_offset(dst_offset + (y*width + x) * bpp)` — gated on the same `damage_area_enabled` flag and on the destination being persistent (the readback buffer or a cached guest import), falling back to the full copy otherwise.
+
+**Closed — the copy narrows to the same rectangle the render area does, and the two are now gated
+together rather than one at a time.**
+
+`writeback_region` builds the narrowed `VkBufferImageCopy`, and `union_damage` folds the batch's
+segments into the rectangle it may narrow to. Both are pure functions and both are tested, because
+the arithmetic is the whole risk: a narrowed `image_extent` with `buffer_row_length` left at its
+default packs each row tightly to the DAMAGE width, so every row after the first lands at the wrong
+destination offset and the frame comes out sheared — a corruption that reads as a rendering bug and
+traces back to a copy descriptor.
+
+The safety argument is written into the code where the narrowing happens: the untouched destination
+bytes are correct **because the pass LOADED them from those same guest pages**, so the skipped copy
+would write them back over themselves. That equivalence is exactly what a full-frame segment breaks,
+which is why `union_damage` returns `None` — do not narrow — if ANY segment in the batch rendered
+full-frame, and why an empty batch returns `None` too rather than a zero-area copy that would publish
+an empty frame. The per-segment rule is recorded AS the segments are recorded, not re-derived
+afterwards, so it cannot drift from the rule that was actually applied.
+
+**It ships behind `INFINIGPU_DAMAGE_AREA`, which is still off by default — and that is the point.**
+The flag was already the gate for the render-area half, held off because the symptom of getting it
+wrong is stale pixels outside the damaged region. Until now turning it on narrowed the RENDER and
+still paid the full-frame copy, so the flag only ever bought half of what it promised. Now one
+decision turns on one coherent behaviour, and the measurement to make before flipping it is the same
+one it always was: a live session with no stale pixels.
 
 ### [x] A045 — `crates/infinigpu-replay/src/lib.rs:9942` — 🔴 risk · effort small
 
