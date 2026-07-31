@@ -31,7 +31,7 @@ code, stale docs, naming.
 independent passes that converged). They are kept separate and closed together, because each states a
 consequence the others do not.
 
-**Progress: 106/116 closed. ONE 🔴 is open: A112** — Firefox's window renders invisible while every other client on the same stack is perfect. Its EGL half is fixed and validated (it now runs hardware WebRender on the A5000 where it used to get no GL context at all); what remains is that the compositor consumes its buffers and composites nothing. `LIBGL_ALWAYS_SOFTWARE=1` makes it render correctly, which is what proves the failure is ours — `MOZ_DISABLE_DMABUF=1` no longer changes anything and that earlier claim is withdrawn. Ten findings (A106–A115) were added on 2026-07-30 from a live GNOME session on the A5000 rather than from reading; A106 and A114 (each crashed the whole desktop), A110 (corrupted the picture) and A115 (silently dropped draw segments) are closed. A114 was found by backtrace, not by reading: apport keeps the raw core in /var/lib/apport/coredump/ even when the .crash is gone.
+**Progress: 107/116 closed. ONE 🔴 is open: A112** — Firefox's window renders invisible while every other client on the same stack is perfect. Its EGL half is fixed and validated (it now runs hardware WebRender on the A5000 where it used to get no GL context at all); what remains is that the compositor consumes its buffers and composites nothing. `LIBGL_ALWAYS_SOFTWARE=1` makes it render correctly, which is what proves the failure is ours — `MOZ_DISABLE_DMABUF=1` no longer changes anything and that earlier claim is withdrawn. Ten findings (A106–A115) were added on 2026-07-30 from a live GNOME session on the A5000 rather than from reading; A106 and A114 (each crashed the whole desktop), A110 (corrupted the picture) and A115 (silently dropped draw segments) are closed. A114 was found by backtrace, not by reading: apport keeps the raw core in /var/lib/apport/coredump/ even when the .crash is gone.
 
 
 | Component | Total | Closed | Open | 🔴 open |
@@ -41,7 +41,7 @@ consequence the others do not.
 | Wire ABI and ring | 6 | 5 | 1 | 0 |
 | Host device server (vfio-user PCI model) | 17 | 16 | 1 | 0 |
 | Host replay (Vulkan execution on the real GPU) | 22 | 16 | 6 | 0 |
-| Encode and viewer | 12 | 9 | 3 | 0 |
+| Encode and viewer | 12 | 10 | 2 | 0 |
 | Other crates | 5 | 4 | 1 | 0 |
 | Guest Windows IDD | 1 | 0 | 1 | 0 |
 | Deploy and packaging | 3 | 3 | 0 | 0 |
@@ -1651,7 +1651,7 @@ bound set, including slots no shader declared, which the promise says nothing ab
 the UBO pointer next door came to reference a freed mapping, twice. The gather now records only declared
 descriptors, so these pointers are covered by the spec rather than by luck.
 
-### [ ] A108 — `crates/infinigpu-pixel` + the encoder's frame pacing — 🟡 provisional · effort medium
+### [x] A108 — `crates/infinigpu-pixel` + the encoder's frame pacing — 🟡 provisional · effort medium · CLOSED 2026-07-31
 
 The console stream advertises three different frame rates at once. Measured on a live 1080p desktop
 (424 access units captured from `ws://…:6120` over 6.00 s):
@@ -1696,10 +1696,38 @@ already right, so it pins a correct value rather than fixing a wrong one.
 Verified in the same capture: 12 keyframes in 303 frames — one every ~25 — which confirms A111's 0.5 s
 recovery budget is live end to end (`-g 30` at 60 fps).
 
-The DELIVERY half is untouched and is the larger one: the producer feeds frames faster than the
-configured rate (70.6 fps delivered against a 60 fps PTS step), so ffmpeg stamps 16666 µs apart while
-emitting as fast as input arrives and the timeline runs slower than wall clock. That wants pacing or
-arrival-timestamping, and the 251 ms outlier still wants locating first.
+**Closed — the delivery half is fixed by ARRIVAL-TIMESTAMPING, which is the honest half of the
+choice the finding offered.**
+
+`pts_us` was `seq * (1_000_000 / fps)`: a timeline invented from the configured rate, correct only if
+the producer delivers at exactly that rate. It does not — 70.6 fps measured against a 60 fps step —
+so the stream's own clock fell ~176 ms behind the wall clock it claims to describe **every second,
+without bound, for as long as the session lasts**. Any client pacing on it either drops ~10 frames a
+second or runs fast and corrects forever, which is the "every way of reconciling them is visible"
+this finding opened with.
+
+Pacing the producer down to `fps` was the other option and is the wrong one here: frames arrive when
+the guest presents them, and throwing away real frames to make a synthetic clock true is fixing the
+measurement rather than the thing. So the timestamp now says when the frame was actually handed to
+the encoder. `push_feed_stamp` records one stamp per `submit_bgra` (including the idle re-feed, which
+is a real submit) and `au_pts` pops one per access unit — exact rather than approximate, because this
+encoder is configured zero-latency with no B-frames, so input frames and output access units are
+one-to-one and in order. The synthetic value survives only as the fallback for an empty queue, which
+cannot happen in this configuration but is defined rather than a panic if it ever does.
+
+Gated by `au_pts_reports_feed_time_not_a_timeline_invented_from_the_configured_rate`, which drives the
+rule directly with 24 arrivals 12 ms apart against a 10 fps configuration and asserts both that every
+access unit carries its own feed time and that the span is nowhere near the synthetic one. **Verified
+to FAIL on the old rule** — the first attempt at this test did not, because it went through ffmpeg
+and a socket and silently measured an empty stream, which is precisely the shape of "passes by
+measuring nothing" this audit exists to remove.
+
+Note the delivery rate itself may now be different for an unrelated reason: A109 gave the guest a real
+60 Hz vblank where it previously reported a constant sequence 0, so the 70.6 fps figure predates a
+change that directly affects compositor pacing. Worth re-measuring, but it no longer matters for
+correctness — the timeline is measured now rather than assumed, at whatever rate frames arrive.
+
+The 251 ms inter-arrival outlier is untouched and stays a separate measurement, as the finding said.
 
 ### [x] A109 — `guest/linux/infinigpu.c` (KMS vblank reporting) — 🟡 provisional · effort medium · CLOSED 2026-07-30
 

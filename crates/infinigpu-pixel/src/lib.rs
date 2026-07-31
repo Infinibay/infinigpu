@@ -1219,6 +1219,46 @@ impl Hub {
 
 // ------------------------------- Damage / idle-skip ---------------------------------
 
+/// How many un-drained frame stamps to keep. Two seconds at 120 fps — far beyond any real lag
+/// between feeding a frame and its access unit appearing. The queue only grows if the drain thread
+/// stops consuming, which means the session is already dead; dropping the oldest keeps a dying
+/// session from growing memory.
+const MAX_PENDING_STAMPS: usize = 240;
+
+/// Record the moment a frame goes into the encoder, for the access unit that will come back out.
+fn push_feed_stamp(q: &Mutex<VecDeque<u64>>, us: u64) {
+    let mut q = q.lock().unwrap_or_else(|e| e.into_inner());
+    if q.len() >= MAX_PENDING_STAMPS {
+        q.pop_front();
+    }
+    q.push_back(us);
+}
+
+/// The timestamp an access unit carries on the wire: **when its frame was actually fed**, in session
+/// microseconds.
+///
+/// This used to be `seq * (1_000_000 / fps)` — a timeline invented from the configured rate, which
+/// is only correct if the producer delivers at exactly that rate. It does not: measured on a live
+/// 1080p desktop, delivery ran 70.6 fps against a 60 fps step, so the stream's own clock fell
+/// ~176 ms behind the wall clock it claims to describe every second, without bound. A client pacing
+/// on it either drops ~10 frames a second or runs fast and corrects forever.
+///
+/// One stamp is pushed per `submit_bgra` and popped per access unit, which is exact rather than
+/// approximate: this encoder is configured zero-latency with no B-frames, so input frames and output
+/// access units are one-to-one and in order.
+///
+/// The synthetic value survives as the FALLBACK for an empty queue. That would mean the feeder and
+/// the drain had lost their correspondence, which this configuration forbids — but a stream with an
+/// undefined timestamp is worse than one carrying the old estimate, so it is defined rather than a
+/// panic.
+fn au_pts(stamps: &Mutex<VecDeque<u64>>, seq: u64, us_per_frame: u64) -> u64 {
+    stamps
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .pop_front()
+        .unwrap_or(seq * us_per_frame)
+}
+
 /// Fast FNV-1a-style hash over 64-bit words — used to detect an unchanged framebuffer.
 fn frame_hash(b: &[u8]) -> u64 {
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
@@ -1591,7 +1631,10 @@ impl PixelStreamer {
         // Bind here (not on the spawned thread) so EADDRINUSE surfaces to the caller and
         // "serving on ws://…" is only logged on a genuinely bound socket.
         let listener = TcpListener::bind(("0.0.0.0", port))?;
-        log::info!("infiniPixel WebSocket server on ws://0.0.0.0:{port}");
+        // Read back what was actually bound rather than echoing what was asked for: port 0 means
+        // "any free port", and a caller that cannot find out which one it got cannot connect to it.
+        let bound_port = listener.local_addr().map(|a| a.port()).unwrap_or(port);
+        log::info!("infiniPixel WebSocket server on ws://0.0.0.0:{bound_port}");
         {
             let hub = Arc::clone(&hub);
             thread::spawn(move || hub.accept_loop(listener));
@@ -1668,13 +1711,38 @@ impl PixelStreamer {
         let alive = Arc::new(AtomicBool::new(true));
         let produced = Arc::new(AtomicU64::new(0));
 
+        // WHEN EACH FRAME WAS ACTUALLY HANDED TO THE ENCODER, in session microseconds — the
+        // timestamps the wire carries.
+        //
+        // The header's `pts_us` used to be `seq * (1_000_000 / fps)`: a SYNTHETIC timeline that
+        // assumes frames arrive at exactly the configured rate. They do not. Measured on a live
+        // 1080p desktop, delivery ran 70.6 fps against a 60 fps step, so every second the stream's
+        // own clock fell ~176 ms behind the wall clock it claims to describe — without bound, for
+        // as long as the session lasts. A client pacing on those timestamps has no way to be right:
+        // it either drops ~10 frames a second or runs fast and corrects forever.
+        //
+        // One entry is pushed per `submit_bgra` and popped per access unit, which is exact rather
+        // than approximate: this encoder is configured zero-latency with no B-frames, so input
+        // frames and output access units are one-to-one and in order. The idle re-feed below is a
+        // real submit and gets a real stamp for the same reason.
+        //
+        // Bounded, and the bound is not arbitrary: the queue only grows if the drain thread stops
+        // consuming, which means the session is already dead. Dropping the oldest keeps a dying
+        // session from growing memory, and the drain falls back to the old synthetic step if it
+        // ever finds the queue empty, so the field is always defined.
+        let stamps: Arc<Mutex<VecDeque<u64>>> = Arc::new(Mutex::new(VecDeque::new()));
+        let session_start = Instant::now();
+
         // Feeder: own the sink; blocking-write the newest frame; die (marking !alive) if
         // ffmpeg's pipe breaks. This blocking write is off the caller's thread by design.
         let feeder = {
             let mailbox = Arc::clone(&mailbox);
             let alive = Arc::clone(&alive);
+            let stamps = Arc::clone(&stamps);
             let mut sink = sink;
             thread::spawn(move || {
+                let stamp =
+                    |q: &Mutex<VecDeque<u64>>| push_feed_stamp(q, session_start.elapsed().as_micros() as u64);
                 // The AUD-delimited AU splitter downstream can only emit an access unit once
                 // the NEXT frame's AUD arrives, so ffmpeg holds the last frame's AU (incl. a
                 // keyframe's SPS/PPS+IDR) until another frame is fed. A guest that presents a
@@ -1690,6 +1758,7 @@ impl PixelStreamer {
                 loop {
                     match mailbox.take_timeout(Duration::from_millis(80)) {
                         MailboxTake::Frame(frame) => {
+                            stamp(&stamps);
                             if sink.submit_bgra(&frame).is_err() {
                                 alive.store(false, Ordering::Release);
                                 break;
@@ -1705,6 +1774,7 @@ impl PixelStreamer {
                         MailboxTake::Timeout => {
                             if needs_flush {
                                 if let Some(f) = &last {
+                                    stamp(&stamps);
                                     if sink.submit_bgra(f).is_err() {
                                         alive.store(false, Ordering::Release);
                                         break;
@@ -1726,6 +1796,7 @@ impl PixelStreamer {
             let alive = Arc::clone(&alive);
             let produced = Arc::clone(&produced);
             let us_per_frame = 1_000_000u64 / self.fps.max(1) as u64;
+            let stamps = Arc::clone(&stamps);
             let epoch = Arc::clone(&self.enc_epoch);
             let my_epoch = epoch.load(Ordering::Acquire);
             thread::spawn(move || {
@@ -1747,7 +1818,7 @@ impl PixelStreamer {
                         frame_seq: au.seq as u32,
                         width: w as u16,
                         height: h as u16,
-                        pts_us: au.seq * us_per_frame,
+                        pts_us: au_pts(&stamps, au.seq, us_per_frame),
                         payload_len: au.data.len() as u32,
                     };
                     hub.broadcast(hdr.message(&au.data), au.keyframe);
@@ -2123,6 +2194,52 @@ mod tests {
         assert!(ps.enc.is_some(), "the replacement session is live");
         // Same size, so this took the ASYNC path — the whole point of the change.
         assert!(ps.async_respawn, "async respawn is the default");
+    }
+
+    /// The stream's own clock must be the wall clock, even when frames arrive faster than the
+    /// configured rate — which is the normal case, not an edge one.
+    ///
+    /// `pts_us` used to be `seq * (1_000_000 / fps)`, a synthetic timeline that silently assumes the
+    /// producer delivers at exactly `fps`. Measured on a live 1080p desktop it delivered 70.6 fps
+    /// against a 60 fps step, so the timeline fell ~176 ms behind wall clock every second, without
+    /// bound, for as long as the session lasted. A client pacing on those timestamps cannot be
+    /// right: it either drops ~10 frames a second or runs fast and corrects forever.
+    ///
+    /// Driven through [`au_pts`] rather than through ffmpeg and a socket: the rule is what changed,
+    /// and a test that has to spawn an encoder to reach it measures the encoder's mood as much as
+    /// the rule. The queue here is filled the way the feeder fills it — one stamp per submitted
+    /// frame, at a real cadence far faster than the configured rate.
+    #[test]
+    fn au_pts_reports_feed_time_not_a_timeline_invented_from_the_configured_rate() {
+        const FPS: u64 = 10;
+        let us_per_frame = 1_000_000 / FPS; // 100 ms — what the synthetic rule would claim
+        let q: Mutex<VecDeque<u64>> = Mutex::new(VecDeque::new());
+
+        // 24 frames arriving 12 ms apart: ~83 fps against a configured 10.
+        let arrivals: Vec<u64> = (0..24u64).map(|i| i * 12_000).collect();
+        {
+            let mut g = q.lock().unwrap();
+            for a in &arrivals {
+                g.push_back(*a);
+            }
+        }
+
+        let got: Vec<u64> = (0..arrivals.len() as u64).map(|seq| au_pts(&q, seq, us_per_frame)).collect();
+        assert_eq!(got, arrivals, "each access unit must carry the time its frame was fed");
+
+        let span = got.last().unwrap() - got[0];
+        let synthetic = (got.len() as u64 - 1) * us_per_frame;
+        assert!(
+            span * 4 < synthetic,
+            "the reported span ({span} us) is not distinguishable from the synthetic {synthetic} us \
+             — the timeline is still being invented from the configured rate"
+        );
+
+        // Drained dry, the rule must still produce a defined answer rather than panicking: that can
+        // only happen if the feeder and the drain lose their one-to-one correspondence, which this
+        // encoder configuration forbids, and a stream with an undefined timestamp is worse than one
+        // that falls back to the old estimate.
+        assert_eq!(au_pts(&q, 7, us_per_frame), 7 * us_per_frame);
     }
 
     /// The mailbox must recycle frame buffers, because the producer is the device's vfio-user
