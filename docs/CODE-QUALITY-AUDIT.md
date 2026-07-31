@@ -31,7 +31,7 @@ code, stale docs, naming.
 independent passes that converged). They are kept separate and closed together, because each states a
 consequence the others do not.
 
-**Progress: 110/119 closed. TWO 🔴 are open: A112 and A119** — Firefox's window renders invisible while every other client on the same stack is perfect. Its EGL half is fixed and validated (it now runs hardware WebRender on the A5000 where it used to get no GL context at all); what remains is that the compositor consumes its buffers and composites nothing. `LIBGL_ALWAYS_SOFTWARE=1` makes it render correctly, which is what proves the failure is ours — `MOZ_DISABLE_DMABUF=1` no longer changes anything and that earlier claim is withdrawn. Ten findings (A106–A115) were added on 2026-07-30 from a live GNOME session on the A5000 rather than from reading; A106 and A114 (each crashed the whole desktop), A110 (corrupted the picture) and A115 (silently dropped draw segments) are closed. A114 was found by backtrace, not by reading: apport keeps the raw core in /var/lib/apport/coredump/ even when the .crash is gone. A117 and A118 were both added on 2026-07-31, chasing one symptom — every GTK4 window's titlebar and buttons draw with no background. A117 (descriptor arrays past element 0 were dropped) is built, deployed and validated; it was a real defect but not this one. A118 is: `VkSpecializationInfo` is not forwarded anywhere in the stack, so GSK's shaders — which ship one module per op and specialize it per pipeline — all run as the default variant. A118 is built too, and confirmed arriving with the host's own `[SPEC]` line — and the titlebar was STILL unchanged. Both were real, core-Vulkan gaps worth closing; neither was the cause of the picture. A119 now carries the symptom together with everything these two passes ruled out, so the next pass starts where this one ended instead of re-deriving it.
+**Progress: 111/119 closed. TWO 🔴 are open: A112 and A119** — Firefox's window renders invisible while every other client on the same stack is perfect. Its EGL half is fixed and validated (it now runs hardware WebRender on the A5000 where it used to get no GL context at all); what remains is that the compositor consumes its buffers and composites nothing. `LIBGL_ALWAYS_SOFTWARE=1` makes it render correctly, which is what proves the failure is ours — `MOZ_DISABLE_DMABUF=1` no longer changes anything and that earlier claim is withdrawn. Ten findings (A106–A115) were added on 2026-07-30 from a live GNOME session on the A5000 rather than from reading; A106 and A114 (each crashed the whole desktop), A110 (corrupted the picture) and A115 (silently dropped draw segments) are closed. A114 was found by backtrace, not by reading: apport keeps the raw core in /var/lib/apport/coredump/ even when the .crash is gone. A117 and A118 were both added on 2026-07-31, chasing one symptom — every GTK4 window's titlebar and buttons draw with no background. A117 (descriptor arrays past element 0 were dropped) is built, deployed and validated; it was a real defect but not this one. A118 is: `VkSpecializationInfo` is not forwarded anywhere in the stack, so GSK's shaders — which ship one module per op and specialize it per pipeline — all run as the default variant. A118 is built too, and confirmed arriving with the host's own `[SPEC]` line — and the titlebar was STILL unchanged. Both were real, core-Vulkan gaps worth closing; neither was the cause of the picture. A119 now carries the symptom together with everything these two passes ruled out, so the next pass starts where this one ended instead of re-deriving it.
 
 
 | Component | Total | Closed | Open | 🔴 open |
@@ -1437,7 +1437,7 @@ of frames per second and pegged a CPU core.
 
 **Closed — draw() waits on the in_flight fence FIRST, before the ingest block can destroy the frame image, its memory and the staging buffer or rewrite that staging buffer — all of which the previous frame's command buffer may still be reading. The window is a resize, where the symptom reads as 'the viewer died when I resized it' rather than as a synchronisation bug**
 
-### [ ] A022 — `crates/infinigpu-hal/src/lib.rs:87` — 🟡 provisional · effort large
+### [x] A022 — `crates/infinigpu-hal/src/lib.rs:87` — 🟡 provisional · effort large
 
 `GpuBackend` and `MediaEncoder` (line 115) each expose exactly one method, `caps()`; neither carries a render, encode, or export operation, so no backend can actually be substituted through them.
 
@@ -1501,6 +1501,46 @@ That is a real architectural step, not a mechanical one, and it is why the trait
 `caps()` alone: the crate boundary was drawn before the vocabulary existed. Doing it in one pass is
 what closes this finding; doing it halfway would leave the tree unbuildable, so step 1 stopped at the
 last point where everything compiles and all 141 tests pass.
+
+**Closed — the operations moved onto the trait that has a second implementer, and the other trait is
+documented as finished at `caps()` because it does not.** The owner ruling was "move the operations
+onto the traits"; carrying it out required deciding, per trait, what a second backend actually IS,
+and the two halves gave opposite answers.
+
+*The encoder half got the operations.* `MediaEncoder` now carries `submit_bgra`, `poll_access_unit`
+and `request_keyframe` over an `AccessUnit { data, keyframe, seq }` vocabulary that needs no `ash`
+and no dependency inversion — infinigpu-pixel's `EncodedAu` converts into it field-for-field, which
+is the evidence the vocabulary is the codec's and not one backend's. NVENC-through-an-ffmpeg-child,
+VA-API and `VK_KHR_video_encode_queue` are three genuinely different implementations of one job, so
+`Box<dyn MediaEncoder>` buys a real substitution. `a_second_encode_backend_is_a_drop_in` exercises a
+VA-API-shaped backend through the `dyn` — one that encodes AV1, which GA102's NVENC block cannot, so
+the test fails if anything reintroduces a vendor assumption — and a `const` coercion in
+infinigpu-pixel pins that the shipping `Encoder` stays object-safe.
+
+`request_keyframe` is where A111 stops being a comment: the ffmpeg-child backend answers **`false`**,
+truthfully, because the only way to ask that process for an out-of-GOP IDR is a respawn, and
+respawning on the vfio-user callback thread is the multi-second freeze already fixed. A caller can
+now branch on the answer instead of assuming one.
+
+*The render half kept `caps()` alone, and that is the finished shape.* The finding's premise was that
+a second vendor means a second implementation; counting says otherwise for rendering. The entire
+replay path names a vendor exactly ONCE — a device-SELECTION score that prefers a discrete NVIDIA
+part when several GPUs are present — because AMD and Intel are Vulkan too: `HostGpu` already runs on
+RADV and ANV, and what genuinely differs between them (which external-memory handle type exports,
+which extensions exist, whether timestamps are usable) is a RUNTIME PROBE inside the one backend,
+which is where it belongs. Putting the 22 methods behind a trait object would buy an indirection with
+no second implementer and would drag `ForwardedDraw`, `PassLoad`, `BatchSegment` and `ash::vk` into
+the crate whose manifest promises no GPU deps. The reasoning is now in the trait's own doc, so the
+next reader finds an argument rather than an omission.
+
+*And the report is READ.* The finding's sharpest line was that `GpuCaps` had no production consumer
+and `can_render`/`can_encode` had none at all. `SharedGpu` had NINE hand-copied lazy-open blocks
+that had drifted apart — six logged the device, three said nothing, one swallowed the open error —
+and they are now one `ensure_open`, which logs the full capability line (vendor, driver, timestamps,
+external memory, priority) once at open and refuses a device that answers `!can_render()`. `HostGpu`
+answers `true` by construction, so the gate costs nothing today; the point is that the refusal is
+written for the day a backend answers otherwise, and that the capability report is consulted on the
+one path every render goes through.
 
 ### [x] A023 — `crates/infinigpu-nvml/src/lib.rs:74` — 🔴 risk · effort small
 

@@ -68,21 +68,56 @@ impl SharedGpu {
         })
     }
 
+    /// Open the replay GPU on first use, and answer whether one is usable.
+    ///
+    /// Nine call sites each carried their own copy of this block and the copies had DRIFTED: six
+    /// logged the device on success, three said nothing, and one swallowed the open error outright,
+    /// so whether a failed GPU open left a trace depended on which entry point happened to hit it
+    /// first. It happens once, here.
+    ///
+    /// The open is also the place where the ADR-0008 capability report is READ instead of merely
+    /// produced — the other half of A022, whose complaint was that the report had no consumer.
+    /// `can_render()` is a GATE here, not a field nobody consults. `HostGpu` answers `true` by
+    /// construction (it exists only once a `VkDevice` is up), which is exactly why the check costs
+    /// nothing today and why it is still the caller's job to make it: the day a backend can answer
+    /// `false`, the refusal is already written and it fails at open rather than at the first draw.
+    fn ensure_open(g: &mut Option<HostGpu>) -> bool {
+        use infinigpu_hal::GpuBackend;
+        if g.is_some() {
+            return true;
+        }
+        let x = match HostGpu::open() {
+            Ok(x) => x,
+            Err(e) => {
+                log::error!("cannot open replay GPU: {e}");
+                return false;
+            }
+        };
+        let caps = x.caps();
+        if !caps.can_render() {
+            log::error!("replay GPU {} cannot render — refusing it", caps.device_name);
+            return false;
+        }
+        info!(
+            "replay GPU: {} ({:?}) — vendor={} driver={} timestamps={} external-mem={} priority={}",
+            x.device_name(),
+            x.driver_id(),
+            caps.vendor,
+            caps.driver_name,
+            caps.timestamp_queries,
+            caps.external_memory,
+            caps.global_priority,
+        );
+        *g = Some(x);
+        true
+    }
+
     /// Lazily open the GPU, then render a cleared frame. `None` on GPU-open/render
     /// failure (logged). Call only from inside a broker `run()` closure.
     pub fn render_clear(&self, width: u32, height: u32, rgba: [f32; 4]) -> Option<Frame> {
         let mut g = self.gpu.lock().unwrap_or_else(|e| e.into_inner());
-        if g.is_none() {
-            match HostGpu::open() {
-                Ok(x) => {
-                    info!("replay GPU: {} ({:?})", x.device_name(), x.driver_id());
-                    *g = Some(x);
-                }
-                Err(e) => {
-                    log::error!("cannot open replay GPU: {e}");
-                    return None;
-                }
-            }
+        if !Self::ensure_open(&mut g) {
+            return None;
         }
         match g.as_ref().unwrap().render_clear(width, height, rgba) {
             Ok(f) => Some(f),
@@ -98,17 +133,8 @@ impl SharedGpu {
     /// `None` on GPU-open/render failure (logged). Call only from inside a broker `run()` closure.
     pub fn render_triangle(&self, width: u32, height: u32, bg: [f32; 4]) -> Option<Frame> {
         let mut g = self.gpu.lock().unwrap_or_else(|e| e.into_inner());
-        if g.is_none() {
-            match HostGpu::open() {
-                Ok(x) => {
-                    info!("replay GPU: {} ({:?})", x.device_name(), x.driver_id());
-                    *g = Some(x);
-                }
-                Err(e) => {
-                    log::error!("cannot open replay GPU: {e}");
-                    return None;
-                }
-            }
+        if !Self::ensure_open(&mut g) {
+            return None;
         }
         match g.as_ref().unwrap().render_triangle(width, height, bg) {
             Ok(f) => Some(f),
@@ -131,17 +157,8 @@ impl SharedGpu {
         draw: &ForwardedDraw,
     ) -> Option<Frame> {
         let mut g = self.gpu.lock().unwrap_or_else(|e| e.into_inner());
-        if g.is_none() {
-            match HostGpu::open() {
-                Ok(x) => {
-                    info!("replay GPU: {} ({:?})", x.device_name(), x.driver_id());
-                    *g = Some(x);
-                }
-                Err(e) => {
-                    log::error!("cannot open replay GPU: {e}");
-                    return None;
-                }
-            }
+        if !Self::ensure_open(&mut g) {
+            return None;
         }
         match g.as_ref().unwrap().render_forwarded(width, height, bg, draw) {
             Ok(f) => Some(f),
@@ -166,17 +183,8 @@ impl SharedGpu {
         color_format_tag: u32,
     ) -> Option<Frame> {
         let mut g = self.gpu.lock().unwrap_or_else(|e| e.into_inner());
-        if g.is_none() {
-            match HostGpu::open() {
-                Ok(x) => {
-                    info!("replay GPU: {} ({:?})", x.device_name(), x.driver_id());
-                    *g = Some(x);
-                }
-                Err(e) => {
-                    log::error!("cannot open replay GPU: {e}");
-                    return None;
-                }
-            }
+        if !Self::ensure_open(&mut g) {
+            return None;
         }
         let fmt = infinigpu_replay::map_tex_format(color_format_tag);
         match g.as_ref().unwrap().render_forwarded_format(width, height, bg, draw, fmt) {
@@ -225,17 +233,8 @@ impl SharedGpu {
         present: &mut dyn FnMut(&[u8]) -> bool,
     ) -> Option<PresentStats> {
         let mut g = self.gpu.lock().unwrap_or_else(|e| e.into_inner());
-        if g.is_none() {
-            match HostGpu::open() {
-                Ok(x) => {
-                    info!("replay GPU: {} ({:?})", x.device_name(), x.driver_id());
-                    *g = Some(x);
-                }
-                Err(e) => {
-                    log::error!("cannot open replay GPU: {e}");
-                    return None;
-                }
-            }
+        if !Self::ensure_open(&mut g) {
+            return None;
         }
         match g.as_ref().unwrap().render_forwarded_present_into(
             width, height, bg, load, color_tag, samples, target, write_back, guest_dst, draw,
@@ -274,17 +273,8 @@ impl SharedGpu {
         present: &mut dyn FnMut(&[u8]) -> bool,
     ) -> Option<PresentStats> {
         let mut g = self.gpu.lock().unwrap_or_else(|e| e.into_inner());
-        if g.is_none() {
-            match HostGpu::open() {
-                Ok(x) => {
-                    info!("replay GPU: {} ({:?})", x.device_name(), x.driver_id());
-                    *g = Some(x);
-                }
-                Err(e) => {
-                    log::error!("cannot open replay GPU: {e}");
-                    return None;
-                }
-            }
+        if !Self::ensure_open(&mut g) {
+            return None;
         }
         match g.as_ref().unwrap().render_forwarded_batch_present_into(
             width, height, load, color_tag, samples, target, write_back, guest_dst, segs, present,
@@ -391,11 +381,8 @@ impl SharedGpu {
     pub fn caps(&self) -> Option<infinigpu_hal::GpuCaps> {
         use infinigpu_hal::GpuBackend;
         let mut g = self.gpu.lock().unwrap_or_else(|e| e.into_inner());
-        if g.is_none() {
-            match HostGpu::open() {
-                Ok(x) => *g = Some(x),
-                Err(_) => return None,
-            }
+        if !Self::ensure_open(&mut g) {
+            return None;
         }
         g.as_ref().map(|x| x.caps())
     }
@@ -404,14 +391,8 @@ impl SharedGpu {
     /// `None` if no GPU is available.
     pub fn device_name(&self) -> Option<String> {
         let mut g = self.gpu.lock().unwrap_or_else(|e| e.into_inner());
-        if g.is_none() {
-            match HostGpu::open() {
-                Ok(x) => *g = Some(x),
-                Err(e) => {
-                    log::error!("cannot open replay GPU: {e}");
-                    return None;
-                }
-            }
+        if !Self::ensure_open(&mut g) {
+            return None;
         }
         g.as_ref().map(|x| x.device_name().to_string())
     }
@@ -467,14 +448,8 @@ impl SharedGpu {
         color_tag: u32,
     ) -> bool {
         let mut g = self.gpu.lock().unwrap_or_else(|e| e.into_inner());
-        if g.is_none() {
-            match HostGpu::open() {
-                Ok(x) => *g = Some(x),
-                Err(e) => {
-                    log::error!("cannot open replay GPU: {e}");
-                    return false;
-                }
-            }
+        if !Self::ensure_open(&mut g) {
+            return false;
         }
         match g
             .as_ref()

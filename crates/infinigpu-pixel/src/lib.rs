@@ -761,6 +761,32 @@ impl infinigpu_hal::MediaEncoder for Encoder {
             max_sessions: if self.hardware { Some(1) } else { None },
         }
     }
+
+    fn submit_bgra(&mut self, bgra: &[u8]) -> io::Result<()> {
+        Encoder::submit_bgra(self, bgra)
+    }
+
+    fn poll_access_unit(&mut self) -> Option<infinigpu_hal::AccessUnit> {
+        self.try_recv().map(|au| infinigpu_hal::AccessUnit {
+            data: au.data,
+            keyframe: au.keyframe,
+            seq: au.seq,
+        })
+    }
+
+    /// **`false`, truthfully.** This backend is an ffmpeg CHILD PROCESS, and the only way to ask it
+    /// for an IDR outside its configured GOP is to respawn it — which is exactly what caused the
+    /// multi-second cursor freezes fixed earlier, because the respawn ran inline on the single
+    /// vfio-user callback thread and parked the doorbell and the BQL with it.
+    ///
+    /// So the honest answer is that this encoder has no on-demand IDR, and the recovery budget is
+    /// the periodic one (`INFINIPIXEL_IDR_SECS`, 0.5 s). Returning `true` here and doing nothing
+    /// would be the advertise-without-honour this stack treats as its worst class of bug; returning
+    /// `false` lets a caller branch on it, and it is what a VA-API or `VK_KHR_video_encode_queue`
+    /// backend will flip to `true` when one exists (A111).
+    fn request_keyframe(&mut self) -> bool {
+        false
+    }
 }
 
 /// The write side of an [`Encoder`] — a producer thread pushes BGRA frames here.
@@ -2098,6 +2124,12 @@ impl TestPattern {
 
 #[cfg(test)]
 mod tests {
+    /// The shipping backend fits the ADR-0008 shape as a TRAIT OBJECT — a compile-time claim, since
+    /// constructing one spawns ffmpeg. If a future method took `self` by value or went generic, the
+    /// trait would stop being object-safe and `Box<dyn MediaEncoder>` would stop compiling, which is
+    /// the property that makes "a second vendor is a backend, not a rewrite" true rather than stated.
+    const _: fn(Box<super::Encoder>) -> Box<dyn infinigpu_hal::MediaEncoder> = |e| e;
+
     use super::*;
 
     #[test]
