@@ -31,7 +31,7 @@ code, stale docs, naming.
 independent passes that converged). They are kept separate and closed together, because each states a
 consequence the others do not.
 
-**Progress: 107/116 closed. ONE 🔴 is open: A112** — Firefox's window renders invisible while every other client on the same stack is perfect. Its EGL half is fixed and validated (it now runs hardware WebRender on the A5000 where it used to get no GL context at all); what remains is that the compositor consumes its buffers and composites nothing. `LIBGL_ALWAYS_SOFTWARE=1` makes it render correctly, which is what proves the failure is ours — `MOZ_DISABLE_DMABUF=1` no longer changes anything and that earlier claim is withdrawn. Ten findings (A106–A115) were added on 2026-07-30 from a live GNOME session on the A5000 rather than from reading; A106 and A114 (each crashed the whole desktop), A110 (corrupted the picture) and A115 (silently dropped draw segments) are closed. A114 was found by backtrace, not by reading: apport keeps the raw core in /var/lib/apport/coredump/ even when the .crash is gone.
+**Progress: 107/117 closed. TWO 🔴 are open: A112 and A117** — Firefox's window renders invisible while every other client on the same stack is perfect. Its EGL half is fixed and validated (it now runs hardware WebRender on the A5000 where it used to get no GL context at all); what remains is that the compositor consumes its buffers and composites nothing. `LIBGL_ALWAYS_SOFTWARE=1` makes it render correctly, which is what proves the failure is ours — `MOZ_DISABLE_DMABUF=1` no longer changes anything and that earlier claim is withdrawn. Ten findings (A106–A115) were added on 2026-07-30 from a live GNOME session on the A5000 rather than from reading; A106 and A114 (each crashed the whole desktop), A110 (corrupted the picture) and A115 (silently dropped draw segments) are closed. A114 was found by backtrace, not by reading: apport keeps the raw core in /var/lib/apport/coredump/ even when the .crash is gone. A117 was added on 2026-07-31 and is the larger of the two: every GTK4 app renders its window decorations as a blank white bar, because GSK's Vulkan backend binds descriptor ARRAYS and the wire carries only element 0.
 
 
 | Component | Total | Closed | Open | 🔴 open |
@@ -2340,3 +2340,64 @@ would trade a crash for silently wrong pixels.
 This is also the structural answer to A107: the images and samplers the snapshot holds by pointer are
 now only ever ones the shader declares, so the same use-after-free is no longer reachable through them
 either.
+
+### [ ] A117 — `guest/icd/infinigpu_descriptor.c:669` + `TextureDescWire` — 🔴 wrong-pixels · effort large
+
+**Every GTK4 app's window decorations render as a blank white bar.** No title text, no window
+buttons, wrong background colour. Found live on the GPU VM on 2026-07-31 with a GTK4 window whose
+client area — an animated cairo surface — renders perfectly in the same frame.
+
+**Isolated to one path by three controls, same app, same compositor, same stream:**
+
+| `GSK_RENDERER` | how it reaches the GPU | titlebar | ICD "not implemented" reports |
+|---|---|---|---|
+| `cairo` | CPU, no GPU at all | **correct** | none |
+| `gl` | zink → our ICD | **correct** | none |
+| default (`vulkan`) | GSK's own Vulkan backend → our ICD | **blank white** | exactly one |
+
+So it is not the compositor, not the stream, not glyph rendering in general, and not the ICD's
+texture path as such — zink drives the same textures through the same ICD and the titlebar is
+perfect. It is specifically what GSK's Vulkan backend asks for and we drop. The one report is:
+
+```
+[infinigpu] descriptor arrays (a write covering several elements): not implemented yet —
+            only the first element of each write reaches the shader
+```
+
+**What GSK actually declares, read out of its shipped SPIR-V rather than guessed** (extracted from
+`libgtk-4.so.1`'s gresources, all 21 Vulkan fragment shaders, GTK 4.22.4 — every one identical):
+
+```
+set=0 binding=0 count=3 type=SampledImage name=GSK_TEXTURE0_ARRAY
+set=1 binding=0 count=3 type=SampledImage name=GSK_TEXTURE1_ARRAY
+```
+
+Two descriptor ARRAYS of three combined image samplers, both at binding 0. No descriptor-indexing
+capability is declared, so the index is dynamically uniform — but it is still an index, and elements
+1 and 2 are the ones our ICD throws away. The shader samples a descriptor that was never written.
+
+**Why it is not final.** The comment at `infinigpu_descriptor.c:554-559` states the limit honestly
+("a descriptor ARRAY has nowhere to go … raising it is an ABI change") and the drop is announced,
+which is why this is not a silent-wrongness finding. But the audit's rule is that announcing is a
+legitimate end state only for a limit that is genuine. This one is not: descriptor arrays are core
+Vulkan 1.0, the host already builds the array layout correctly from its own SPIR-V reflection
+(`desc_set_layouts` passes `descriptor_count(r.count)` straight through), and the missing piece is
+only that the wire has no element index and the guest's slot table is keyed by binding alone. Every
+GTK4 app on the platform renders its chrome wrong until this is built — which makes it the single
+largest gap between this stack and a usable desktop.
+
+There is a second, sharper reason it cannot stay: a descriptor the shader statically uses and nobody
+wrote is UNDEFINED, not empty. What lands on screen is whatever that descriptor slot happened to
+hold, which is exactly the class of failure this audit exists to remove — and it is undefined even
+when it looks stable.
+
+**Final code would be.**
+- `TextureDescWire` grows `element: u32` (32 → 36 B), ABI 0.34 → 0.35 in the four places the window
+  requires (`ids.rs` ×2, `IGPU_ABI_MINOR_MIN`, `INFINIGPU_ABI_MINOR`).
+- `infinigpu_desc_texture` is keyed by `(binding, element)`, and `infinigpu_tex_slot` looks up both.
+- `vkUpdateDescriptorSets` and `vkUpdateDescriptorSetWithTemplate` walk all `descriptorCount`
+  elements from `dstArrayElement`, instead of reporting and dropping.
+- The host's `TexSlot` carries the element and `write_texture_descriptor` sets `dst_array_element`.
+- Any element of a declared array the guest did NOT bind is written as a NULL descriptor rather than
+  left undefined — `nullDescriptor` is exactly the robustness2 feature for this, and reading zeros is
+  defined behaviour where reading an unwritten slot is not.
