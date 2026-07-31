@@ -31,7 +31,7 @@ code, stale docs, naming.
 independent passes that converged). They are kept separate and closed together, because each states a
 consequence the others do not.
 
-**Progress: 114/121 closed. TWO 🔴 are open: A112 and A119** — Firefox's window renders invisible while every other client on the same stack is perfect. Its EGL half is fixed and validated (it now runs hardware WebRender on the A5000 where it used to get no GL context at all); what remains is that the compositor consumes its buffers and composites nothing. `LIBGL_ALWAYS_SOFTWARE=1` makes it render correctly, which is what proves the failure is ours — `MOZ_DISABLE_DMABUF=1` no longer changes anything and that earlier claim is withdrawn. Ten findings (A106–A115) were added on 2026-07-30 from a live GNOME session on the A5000 rather than from reading; A106 and A114 (each crashed the whole desktop), A110 (corrupted the picture) and A115 (silently dropped draw segments) are closed. A114 was found by backtrace, not by reading: apport keeps the raw core in /var/lib/apport/coredump/ even when the .crash is gone. A117 and A118 were both added on 2026-07-31, chasing one symptom — every GTK4 window's titlebar and buttons draw with no background. A117 (descriptor arrays past element 0 were dropped) is built, deployed and validated; it was a real defect but not this one. A118 is: `VkSpecializationInfo` is not forwarded anywhere in the stack, so GSK's shaders — which ship one module per op and specialize it per pipeline — all run as the default variant. A118 is built too, and confirmed arriving with the host's own `[SPEC]` line — and the titlebar was STILL unchanged. Both were real, core-Vulkan gaps worth closing; neither was the cause of the picture. A119 now carries the symptom together with everything these two passes ruled out, so the next pass starts where this one ended instead of re-deriving it.
+**Progress: 116/122 closed. ONE 🔴 is open: A112** — Firefox's window renders invisible while every other client on the same stack is perfect. Its EGL half is fixed and validated (it now runs hardware WebRender on the A5000 where it used to get no GL context at all); what remains is that the compositor consumes its buffers and composites nothing. `LIBGL_ALWAYS_SOFTWARE=1` makes it render correctly, which is what proves the failure is ours — `MOZ_DISABLE_DMABUF=1` no longer changes anything and that earlier claim is withdrawn. Ten findings (A106–A115) were added on 2026-07-30 from a live GNOME session on the A5000 rather than from reading; A106 and A114 (each crashed the whole desktop), A110 (corrupted the picture) and A115 (silently dropped draw segments) are closed. A114 was found by backtrace, not by reading: apport keeps the raw core in /var/lib/apport/coredump/ even when the .crash is gone. A117 and A118 were both added on 2026-07-31, chasing one symptom — every GTK4 window's titlebar and buttons draw with no background. A117 (descriptor arrays past element 0 were dropped) is built, deployed and validated; it was a real defect but not this one. A118 is: `VkSpecializationInfo` is not forwarded anywhere in the stack, so GSK's shaders — which ship one module per op and specialize it per pipeline — all run as the default variant. A118 is built too, and confirmed arriving with the host's own `[SPEC]` line — and the titlebar was STILL unchanged. Both were real, core-Vulkan gaps worth closing; neither was the cause of the picture. A119 now carries the symptom together with everything these two passes ruled out, so the next pass starts where this one ended instead of re-deriving it.
 
 
 | Component | Total | Closed | Open | 🔴 open |
@@ -2676,7 +2676,7 @@ background does not draw, with the specialization live and confirmed arriving. S
 real, core Vulkan, and worth building — but it is not the cause of the picture either. **See A119**,
 which carries everything these two passes have now ruled out.
 
-### [ ] A119 — the rounded-rect / border fill draws nothing — 🔴 wrong-pixels · effort large
+### [x] A119 — the rounded-rect / border fill draws nothing — 🔴 wrong-pixels · effort large
 
 **Every GTK4 window's titlebar and every button draws with NO background**, while the plain-rect fill
 beside it in the same frame is perfect. Measured, not eyeballed: a probe whose CSS sets the window
@@ -2870,15 +2870,21 @@ as guest CPU memsets that the host's own write-back then wiped. That is fixed an
 clears now ride the wire as clear-only segments, in order, and the batch seeds from the guest's pages
 instead of starting from a full-frame clear to transparent black.
 
-**It is not the whole of A119.** With the clears landing, the probe window's body shows the red clear
-only where nothing else draws (the shadow margin down each side); the content area is still
-transparent. So a second, independent defect covers the interior — the 26 GSK draws produce nothing
-where they run. The next pass starts there, and it starts with the picture, not the log: capture the
-same window under lavapipe and under this driver in the same session (the earlier lavapipe control
-predates A120 and A121 and should be re-taken), and diff the region the draws own.
+**And the clear that DID ride the wire was painting transparent black (A122).** `VulkanWorkload::bg`
+is two things — the load-op's clear value and the RECT clear's colour — and the device flattened it to
+`[0,0,0,0]` on every LOAD segment. A rect clear can only ride a LOAD segment, so every one of them lost
+its colour. With A121 alone the probe showed the red clear only in the shadow margin; with A122 the
+colour arrives (`[SEG] #0 bg=[1.00, 0.00, 0.00, 1.00]`) and the picture completes.
+
+**Closed — the window is pixel-identical to the lavapipe control**, taken in the same session, the same
+compositor, the same stream: red body, the titlebar with its background, the title text, and all three
+window-control glyphs. Neither of the two defects was in the draws, which is why two earlier passes
+looking at draws (A117, A118) found real bugs and not this one.
 
 Note when re-measuring: the desktop's present path freezes intermittently (a separate open issue), so a
-capture whose clock has not advanced between two grabs is STALE and says nothing. Check the clock.
+capture whose clock has not advanced between two grabs is STALE and says nothing. Check the clock — and
+take several grabs, because a single one can land mid-render (one of ours caught the buttons before
+their glyphs and briefly looked like a difference that was not there).
 
 ### [x] A120 — `guest/icd/infinigpu_instance.c:24` — 🔴 wrong-behaviour · effort small
 
@@ -2973,3 +2979,28 @@ both host suites green; in the guest on the real A5000, `infinigpu-tri-test` and
 to `28 segment(s) … seed=GUEST-PAGES(import)` — the two clears now ride the wire and the target is no
 longer wiped. **This does not close A119 on its own**: the GTK4 window still does not compose
 correctly, and what is left of that symptom is recorded there.
+
+### [x] A122 — a rect clear painted transparent black, never its colour — 🔴 wrong-pixels · effort small
+
+`VulkanWorkload::bg` carries two different things: the LOAD-OP's clear value, and — since ABI 0.20 —
+the colour of the segment's RECT clear. The device flattened it to `[0,0,0,0]` for every LOAD segment,
+on the rule *"a LOAD segment's clear value is ignored"*.
+
+**Why it was not final.** That rule was true when only a load-op could clear. A rect clear can ONLY
+ride a LOAD segment — the load-op is all-or-nothing, so a clear covering less than the render area
+cannot ride it — so the flattening hit precisely the case it was never meant to cover. Every rect clear
+in the tree has been clearing to transparent black instead of its own colour since 0.20: zink's
+`clear_in_rp`, `zink_clear_texture_dynamic`'s sub-box clear, and (once A121 landed) every clear-only
+segment.
+
+Caught on the live desktop rather than by reading: the GTK4 probe forwards
+`clear-only segment: … rgba=1.00,0.00,0.00,1.00` and the host logs `[SEG] #0 bg=[0.00, 0.00, 0.00,
+0.00]` for the same segment. The same frame showed a `bg=[0.92, 0.92, 0.92, 1.00]` rect clear on a
+segment WITH draws — GTK's own titlebar background — being flattened too, so this was never specific
+to A121's new shape.
+
+**Closed.** The rule is now `segment_clear_color(is_load, has_rect_clear, wire_bg)`, called by both the
+single-segment path and the batch path. It was decided twice before, in two places that had already
+worded it differently; one function is what keeps them from drifting again. Unit-tested over all four
+combinations. Validated live: the colours arrive, and the probe window became pixel-identical to the
+lavapipe control — which is what closed A119.

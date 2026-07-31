@@ -2537,6 +2537,19 @@ fn clamp_scissor(scissor: [i32; 4], width: u32, height: u32) -> Option<vk::Rect2
     })
 }
 
+/// Whether `INFINIGPU_LOG_DRAWS` asks for the per-segment / per-draw trace — an expensive diagnostic
+/// (a log line per draw, on the submit path) that is off by default.
+///
+/// **An EMPTY value is off**, which is the whole reason this is a named function. Compose passes the
+/// knob through as `INFINIGPU_LOG_DRAWS: ${INFINIGPU_LOG_DRAWS:-}`, so a stack whose `.env` leaves the
+/// variable blank still SETS it — to `""`. The obvious `is_ok_and(|v| v != "0")` reads that as "on",
+/// and every GPU VM on the host then logs every draw with nothing in the configuration to explain it.
+/// Off unless the value is a deliberate one.
+fn log_draws_enabled() -> bool {
+    std::env::var("INFINIGPU_LOG_DRAWS")
+        .is_ok_and(|v| !matches!(v.trim(), "" | "0" | "false" | "off" | "no"))
+}
+
 /// The part of the render target a LOAD segment actually touches: the union of its draws' scissors
 /// (and of its rect clear, which Vulkan requires to lie inside the render area). Full-frame whenever
 /// that cannot be established.
@@ -8982,7 +8995,7 @@ impl HostGpu {
             // the line that says which segments carry one and which do not.
             static LOG_SEGS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
             let log_segs = *LOG_SEGS
-                .get_or_init(|| std::env::var("INFINIGPU_LOG_DRAWS").is_ok_and(|v| v != "0"));
+                .get_or_init(log_draws_enabled);
             if log_segs {
                 // The batch's SEED is the other half of the question. A GTK4 window redraws only the
                 // regions it thinks are damaged and expects the rest of the target to still hold the
@@ -12225,9 +12238,7 @@ impl HostGpu {
                     // Prints the rect and colour the instance element actually carries, which is what
                     // decides whether a missing fill was never asked for or asked for and dropped.
                     static LOG_DRAWS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-                    let log_draws = *LOG_DRAWS.get_or_init(|| {
-                        std::env::var("INFINIGPU_LOG_DRAWS").is_ok_and(|v| v != "0")
-                    });
+                    let log_draws = *LOG_DRAWS.get_or_init(log_draws_enabled);
                     for (di, d) in g.draws.iter().enumerate() {
                         if log_draws {
                             let base = d.first_instance as usize * g.instance_stride as usize;
