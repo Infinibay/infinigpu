@@ -1727,6 +1727,24 @@ Note the delivery rate itself may now be different for an unrelated reason: A109
 change that directly affects compositor pacing. Worth re-measuring, but it no longer matters for
 correctness — the timeline is measured now rather than assumed, at whatever rate frames arrive.
 
+**Re-measured live on the deployed build (2026-07-31), and the fix holds where it matters.** 358 access
+units over 11.67 s under a 60 Hz GTK4 animation on the GPU VM: delivery **30.6 fps**, the stream's own
+PTS timeline **30.0 fps** — the two agree to **2.0 %**, and the residue is receive-side buffering at the
+tail of the window, not unbounded drift. Per-frame steps are irregular (13158, 141050, 188905, 17095,
+22410, 32283, 45874 µs …) rather than a constant 16666, which is what proves the timestamps are
+measured and not synthesised. The device server configures 60 fps (`INFINIGPU_STREAM_FPS`, default 60 —
+`crates/infinigpu-device/src/lib.rs`), so the old rule would have stamped 16666 µs steps and claimed
+**5.9 s of video for 11.67 s of wall clock — a clock running 2× fast**. The delivery rate itself moved
+70.6 → 30.6 fps between the two measurements, but the workloads differ (idle desktop vs a fullscreen
+animation the guest cannot yet feed at 60) and the guest-side submit cost is a separate, already-tracked
+concern; the point here is only that the timeline now follows delivery instead of contradicting it.
+
+One thing the re-measurement exposed that is worth knowing when reading this stream: connecting
+restarts the encoder session, so a client can receive the tail of the previous session (high `pts_us`,
+high `frame_seq`) immediately before a fresh session that starts near zero. That is correct behaviour —
+a new client needs its own IDR-led session — but a naive reader that assumes monotonic timestamps
+across a connect will compute a negative span. Clients should segment on a `pts_us` regression.
+
 The 251 ms inter-arrival outlier is untouched and stays a separate measurement, as the finding said.
 
 ### [x] A109 — `guest/linux/infinigpu.c` (KMS vblank reporting) — 🟡 provisional · effort medium · CLOSED 2026-07-30
@@ -1835,7 +1853,9 @@ Two mechanisms, both in this file:
   seconds, each with a new SPS and an IDR. The client kept feeding the new session's chunks to a decoder
   still holding the old session's parameter sets and reference pictures. A decoder cannot report that —
   it decodes deltas against the wrong picture and returns frames that look like a double exposure.
-- **No backlog bound.** The stream arrives at 70.6 fps while its own PTS timeline says 60 (A108), so the
+- **No backlog bound.** The stream arrived at 70.6 fps while its own PTS timeline said 60 (A108, since
+  fixed — the timeline is arrival-stamped now, so the two agree; the backlog bound below is still
+  required, because a client can always decode slower than the wire delivers), so the
   decode queue grows without limit and the browser sheds work wherever it likes. For H.264 that means
   losing a P-frame mid-chain, which is not a dropped frame — it is a corrupt picture that persists until
   the next IDR, measured at 120 frames ≈ 1.7 s. The old code even computed the backlog to display it
