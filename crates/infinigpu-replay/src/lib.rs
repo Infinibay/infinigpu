@@ -8917,7 +8917,40 @@ impl HostGpu {
         let mut seg_damage: Vec<Option<vk::Rect2D>> = Vec::with_capacity(segs.len());
         let build_and_submit: R<()> = (|| {
             self.begin_frame_cmd(ss)?;
+            // PER-SEGMENT trace, under the same INFINIGPU_LOG_DRAWS flag as the per-draw one and for
+            // the same reason: A119's missing fill is not among the draws, so the question moved to
+            // what a segment does BESIDES draw — whether it clears, to what colour, and over what
+            // area. The live desktop's wide interior fills (the window body's red) reach the screen
+            // without ever appearing as a draw, which means they arrive as a segment's clear; this is
+            // the line that says which segments carry one and which do not.
+            static LOG_SEGS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            let log_segs = *LOG_SEGS
+                .get_or_init(|| std::env::var("INFINIGPU_LOG_DRAWS").is_ok_and(|v| v != "0"));
+            if log_segs {
+                // The batch's SEED is the other half of the question. A GTK4 window redraws only the
+                // regions it thinks are damaged and expects the rest of the target to still hold the
+                // previous frame; if this batch starts from a CLEAR instead of the previous contents,
+                // everything it does not redraw is gone — which is exactly the picture A119 shows.
+                log::info!(
+                    "[BATCH] {} segment(s) into target {target:#x} {width}x{height} seed={}",
+                    segs.len(),
+                    match load {
+                        PassLoad::Clear => "CLEAR",
+                        PassLoad::Resident => "RESIDENT",
+                        PassLoad::Preload(_) => "PRELOAD(copy)",
+                        PassLoad::GuestPages { .. } => "GUEST-PAGES(import)",
+                    },
+                );
+            }
             for (i, s) in segs.iter().enumerate() {
+                if log_segs {
+                    log::info!(
+                        "[SEG] #{i} bg={:.2?} draws={} vs={:016x}",
+                        s.bg,
+                        s.draw.geometry.as_ref().map(|g| g.draws.len()).unwrap_or(0),
+                        hash_spirv(s.draw.vertex_spirv),
+                    );
+                }
                 let t_seg = bd.map(|_| Instant::now());
                 let g_gpu = match s.draw.geometry.as_ref() {
                     Some(g)

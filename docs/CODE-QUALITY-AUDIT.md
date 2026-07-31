@@ -2815,6 +2815,37 @@ Ruled out along the way, each with a measurement rather than an argument:
   refusals, drops, fallbacks or failures.
 - **Not the host replay.** See the test above.
 
-**Next: find how a wide interior fill IS expressed.** Log each segment's clear colour and load op
-next to its draws — the body proves the mechanism works, so the question is what differs for the
-titlebar, and one line per segment answers it.
+**And the frame's SHAPE says where to look next.** With `[BATCH]`/`[SEG]` alongside the per-draw
+lines, the GTK window's whole frame is one batch of 26 segments into an 828×429 target, one draw per
+segment, and every segment's scissor is one of exactly five rectangles — the window sliced into a
+middle and four border strips:
+
+```
+[BATCH] 26 segment(s) into target 0x103400000 828x429 seed=GUEST-PAGES(import)
+  sc=[ 29, 12,770,400]  middle  → border, title glyphs, three button circles.  NO BACKGROUND FILL.
+  sc=[  0, 12, 29,400]  left    → shadow, border, body red, GREEN corner, grey corner, border
+  sc=[799, 12, 29,400]  right   → the same set, mirrored
+  sc=[  0,  0,828, 12]  top     → shadow, border
+  sc=[  0,412,828, 17]  bottom  → shadow, border
+```
+
+**The background is emitted for four of the five regions and not for the middle.** The probe's green
+appears exactly twice, as 15×15 corner boxes in the left and right strips; the body's red likewise
+appears only in those strips. Both are missing from the 770-pixel middle — which is precisely the
+region that renders as wallpaper on screen, with the title text and buttons floating over it.
+
+`seed=GUEST-PAGES(import)` says the target is NOT being cleared: the batch is seeded from the
+window's own previous contents, imported from its guest pages. So the middle keeps whatever was there
+before — and for this window there is nothing before, because in a ten-second run with the window
+visible there is exactly ONE batch for it. A static GTK4 window renders one frame, and in that one
+frame GTK skipped the middle's background as though it were already painted.
+
+**So the question is no longer "why does the fill not draw" — it is "why does GTK think the middle is
+already painted on its first frame".** That is damage tracking / buffer age, which is WSI territory
+(guest/icd/infinigpu_wsi.c and Mesa's common WSI), not the replay path this finding has been walking.
+`GSK_DEBUG=full-redraw` did not change the picture, which is itself a datum worth re-checking: either
+the flag is not honoured by GTK's Vulkan renderer in this version, or the region GTK skips is not
+chosen by the damage path at all.
+
+The instrumentation stays, all of it behind `INFINIGPU_LOG_DRAWS` (off by default, and expensive —
+a compositor issues thousands of draws per second).
