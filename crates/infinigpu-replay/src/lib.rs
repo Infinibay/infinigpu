@@ -5458,6 +5458,19 @@ impl HostGpu {
         if let Some(ds) = depth_state.as_ref() {
             pipeline_ci = pipeline_ci.depth_stencil_state(ds);
         }
+        // Once per COMPILED pipeline (this is the cache-miss path), so what the modules were
+        // specialized with is verifiable from the log alone — the only view a headless host has of
+        // what it built. Mirrors the `[DESC]` line above, and for the same reason: a constant that
+        // silently failed to arrive produces a pipeline that builds, runs, and draws the wrong
+        // variant, which is invisible in every other instrument.
+        if let Some(spec) = draw.spec {
+            log::info!(
+                "[SPEC] vs={:?} fs={:?} data={}B",
+                spec.vs.iter().map(|e| (e.id, e.offset, e.size)).collect::<Vec<_>>(),
+                spec.fs.iter().map(|e| (e.id, e.offset, e.size)).collect::<Vec<_>>(),
+                spec.data.len()
+            );
+        }
         let pipeline = unsafe { dev.create_graphics_pipelines(cache, &[pipeline_ci], None) };
         match pipeline {
             Ok(p) => Ok((layout, p[0])),
