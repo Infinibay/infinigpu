@@ -31,7 +31,7 @@ code, stale docs, naming.
 independent passes that converged). They are kept separate and closed together, because each states a
 consequence the others do not.
 
-**Progress: 113/120 closed. TWO 🔴 are open: A112 and A119** — Firefox's window renders invisible while every other client on the same stack is perfect. Its EGL half is fixed and validated (it now runs hardware WebRender on the A5000 where it used to get no GL context at all); what remains is that the compositor consumes its buffers and composites nothing. `LIBGL_ALWAYS_SOFTWARE=1` makes it render correctly, which is what proves the failure is ours — `MOZ_DISABLE_DMABUF=1` no longer changes anything and that earlier claim is withdrawn. Ten findings (A106–A115) were added on 2026-07-30 from a live GNOME session on the A5000 rather than from reading; A106 and A114 (each crashed the whole desktop), A110 (corrupted the picture) and A115 (silently dropped draw segments) are closed. A114 was found by backtrace, not by reading: apport keeps the raw core in /var/lib/apport/coredump/ even when the .crash is gone. A117 and A118 were both added on 2026-07-31, chasing one symptom — every GTK4 window's titlebar and buttons draw with no background. A117 (descriptor arrays past element 0 were dropped) is built, deployed and validated; it was a real defect but not this one. A118 is: `VkSpecializationInfo` is not forwarded anywhere in the stack, so GSK's shaders — which ship one module per op and specialize it per pipeline — all run as the default variant. A118 is built too, and confirmed arriving with the host's own `[SPEC]` line — and the titlebar was STILL unchanged. Both were real, core-Vulkan gaps worth closing; neither was the cause of the picture. A119 now carries the symptom together with everything these two passes ruled out, so the next pass starts where this one ended instead of re-deriving it.
+**Progress: 114/121 closed. TWO 🔴 are open: A112 and A119** — Firefox's window renders invisible while every other client on the same stack is perfect. Its EGL half is fixed and validated (it now runs hardware WebRender on the A5000 where it used to get no GL context at all); what remains is that the compositor consumes its buffers and composites nothing. `LIBGL_ALWAYS_SOFTWARE=1` makes it render correctly, which is what proves the failure is ours — `MOZ_DISABLE_DMABUF=1` no longer changes anything and that earlier claim is withdrawn. Ten findings (A106–A115) were added on 2026-07-30 from a live GNOME session on the A5000 rather than from reading; A106 and A114 (each crashed the whole desktop), A110 (corrupted the picture) and A115 (silently dropped draw segments) are closed. A114 was found by backtrace, not by reading: apport keeps the raw core in /var/lib/apport/coredump/ even when the .crash is gone. A117 and A118 were both added on 2026-07-31, chasing one symptom — every GTK4 window's titlebar and buttons draw with no background. A117 (descriptor arrays past element 0 were dropped) is built, deployed and validated; it was a real defect but not this one. A118 is: `VkSpecializationInfo` is not forwarded anywhere in the stack, so GSK's shaders — which ship one module per op and specialize it per pipeline — all run as the default variant. A118 is built too, and confirmed arriving with the host's own `[SPEC]` line — and the titlebar was STILL unchanged. Both were real, core-Vulkan gaps worth closing; neither was the cause of the picture. A119 now carries the symptom together with everything these two passes ruled out, so the next pass starts where this one ended instead of re-deriving it.
 
 
 | Component | Total | Closed | Open | 🔴 open |
@@ -2863,10 +2863,22 @@ follow, both measured:
   `incremental-present`, `swapchain-maintenance` — all ✓ on lavapipe, ✗ on ours). Turning ALL THREE
   off on lavapipe with `GDK_VULKAN_DISABLE` leaves the titlebar correct, so none of them is it.
 
-Next: the lowering of `GskRoundedClipNode` is the remaining device-dependent step. It picks between
-dropping the clip, a scissor + `CLIP_ROUNDED`, and an offscreen+mask (the tree shows `GskMaskNode`s),
-and that choice reads device limits and format support. Compare what GSK's Vulkan renderer decides for
-that node on each device.
+**The fill was never a draw — it is a clear, and we were losing it (A121).** GSK paints its large
+opaque fills as `vkCmdClearAttachments`, not as geometry, which is why no amount of looking at the
+draws found it. The probe frame emits three clears; the wire carried one; the other two were realised
+as guest CPU memsets that the host's own write-back then wiped. That is fixed and validated — the
+clears now ride the wire as clear-only segments, in order, and the batch seeds from the guest's pages
+instead of starting from a full-frame clear to transparent black.
+
+**It is not the whole of A119.** With the clears landing, the probe window's body shows the red clear
+only where nothing else draws (the shadow margin down each side); the content area is still
+transparent. So a second, independent defect covers the interior — the 26 GSK draws produce nothing
+where they run. The next pass starts there, and it starts with the picture, not the log: capture the
+same window under lavapipe and under this driver in the same session (the earlier lavapipe control
+predates A120 and A121 and should be re-taken), and diff the region the draws own.
+
+Note when re-measuring: the desktop's present path freezes intermittently (a separate open issue), so a
+capture whose clock has not advanced between two grabs is STALE and says nothing. Check the clock.
 
 ### [x] A120 — `guest/icd/infinigpu_instance.c:24` — 🔴 wrong-behaviour · effort small
 
@@ -2901,3 +2913,63 @@ Validated in the guest: `vulkaninfo` with only our ICD lists both (13 → 15 ins
 `GSK_DEBUG=renderer` goes from *"Failed to realize renderer 'GskVulkanRenderer' … A requested extension
 is not supported"* to *"Using renderer 'GskVulkanRenderer'"*. It is NOT A119's cause — the titlebar is
 unchanged — and that was checked rather than assumed.
+
+### [x] A121 — a displaced clear was realised as a guest CPU memset, and lost — 🔴 wrong-pixels · effort large
+
+The wire carries ONE clear rect per segment. When an app issued more clears in a render pass than the
+segments could own — GSK paints its opaque fills as `vkCmdClearAttachments` and issues several per
+GTK4 frame — the ICD kept the last one and realised the displaced ones as a **CPU fill of the
+attachment's host-mapped memory** (`infinigpu_run_clear`). That looked equivalent to a hardware clear
+for a synchronous driver, and it was not: a fill writes GUEST RAM, so the host's resident render target
+never sees it, and the pass's own write-back lands on top.
+
+**Measured, not reasoned.** A GTK4 probe (window body opaque red, headerbar opaque green) emitted
+exactly two displaced clears per frame:
+
+```
+draw-less clear -> CPU fill: rect=0,0   828x429 rgba=1.00,0.00,0.00,1.00 gem=5 off=0
+draw-less clear -> CPU fill: rect=29,12 770x37  rgba=0.00,1.00,0.00,1.00 gem=5 off=0
+   fill probe @414,214: before=00000000 after=0000ffff      <- the fill LANDS in guest RAM (BGRA red)
+   fill probe @414,30:  before=0000ffff after=00ff00ff      <- and so does the green
+   fill probe @414,30 at submit end: 00000000               <- and both are GONE by the end of the submit
+```
+
+The host log named the mechanism: `[BATCH] 13 segment(s) … 828x429 seed=CLEAR` with every segment's
+`bg=[0.00, 0.00, 0.00, 0.00]`. The batch began by clearing the target to transparent black, because the
+one clear that did ride the wire was the pass's own load-op clear — so the two fills the guest had just
+written were wiped before the first draw.
+
+The mitigation that existed for this — `infinigpu_break_pass_residency`, which closed the host's
+resident window around every CPU fill at the cost of an extra write-back plus re-seed per clear — was
+treating the symptom. It could not work: the fill is invisible to the resident target no matter when
+the window is closed, because the target is seeded once and the fill is not in it.
+
+**Closed by making a clear a first-class operation on the wire instead of an out-of-band memset.** A
+**CLEAR-ONLY SEGMENT** is a forwarded submit with a rect clear, no draws, no shaders, no entry points
+and no streams. It joins the same batch as the pass's draw segments, so it lands in the order the app
+recorded it, and it takes the LOAD op so everything outside its rect survives.
+
+- Guest: `infinigpu_forward_clear_only` encodes and forwards it; `infinigpu_flush_pending_clear` and
+  `CmdEndRendering` record it like any other segment (`first_in_pass` from the pass, `last_in_pass`
+  left to `CmdEndRendering`). `infinigpu_run_clear`, `infinigpu_pack_clear_texel` and
+  `infinigpu_break_pass_residency` are deleted — with the clear in band there is nothing left for them
+  to do, and the profiler's `cpu_clear` stage is now `clear_seg`.
+- Wire: the encoder accepts the shape and refuses every near miss (a shader with no draw, an entry
+  point with no shader, a stream with no draw, a clear with no rect).
+- Host: `decode_forwarded_cmdlist` admits exactly that shape at the trust boundary — every length that
+  describes a draw must be zero AND the rect must be real, or it is rejected like anything else;
+  `pipeline_for` returns a null pipeline for it (render pass only, resolved through the same cache);
+  `record_forwarded_segment` reads a null pipeline as "clear and close the pass". `segment_render_area`
+  bounds such a segment by its rect. A batch's sample count is now read off the first segment that
+  actually DRAWS, so a leading clear (which carries no pipeline) cannot flatten a multisampled pass to
+  single-sample.
+
+**No ABI bump.** Every field the shape uses already exists; what changed is which combinations are
+legal, on both sides, in step.
+
+Validated: `clear_only_segment_decodes_and_rejects_near_misses` (decode + four near misses, no GPU);
+both host suites green; in the guest on the real A5000, `infinigpu-tri-test` and
+`infinigpu-suballoc-test` still pass; and live, the probe's batch went from `13 segment(s) … seed=CLEAR`
+to `28 segment(s) … seed=GUEST-PAGES(import)` — the two clears now ride the wire and the target is no
+longer wiped. **This does not close A119 on its own**: the GTK4 window still does not compose
+correctly, and what is left of that symptom is recorded there.

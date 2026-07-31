@@ -50,11 +50,12 @@ static VkSubresourceLayout sl; static VkDeviceSize img_offset;
 
 /* Clear, THEN DRAW. The draw is not decoration — without it this test measures nothing.
  *
- * A clear-only pass never reaches the host at all: the ICD realises it as a guest-side memset (the
- * profiler names it `cpu_clear`), which lands the pixels at the image's own address by construction
- * and would report "neighbour intact · pixels ok" on a driver that ignores `bo_offset` entirely.
- * The first version of this test did exactly that and passed for the wrong reason. A real draw forces
- * a SUBMIT_FORWARDED, which is the only thing that can put a write in the wrong place. */
+ * A clear-only pass used to be realised as a guest-side memset, which lands the pixels at the image's
+ * own address by construction and would report "neighbour intact · pixels ok" on a driver that ignores
+ * `bo_offset` entirely. The first version of this test did exactly that and passed for the wrong
+ * reason. Such a pass is a forwarded submit of its own now (the profiler names it `clear_seg`), so the
+ * draw is no longer the ONLY thing that crosses to the host — but it stays, because a draw is what
+ * exercises the geometry path's own use of the offset. */
 static int render(float r, float g, float b)
 {
    vkResetCommandBuffer(cmd, 0);

@@ -506,92 +506,6 @@ infinigpu_run_image_copy(const struct infinigpu_pending_image_copy *pc)
    }
 }
 
-/* Pack a VkClearColorValue into one texel of `fmt`, for ANY colour format we can be asked to clear.
- *
- * This used to be a hand-written switch over exactly four formats — R8G8B8A8 and B8G8R8A8, UNORM and
- * SRGB — with `default: return false`, and the caller silently dropped the clear for everything else.
- * Combined with a `blocksize != 4` guard one level up, that meant a draw-less glClear on an RGBA16,
- * RG16, R16 or R8 target wrote nothing at all and the readback returned zeros, while we advertise
- * COLOR_ATTACHMENT on all of them. cogl-test-offscreen-texture-formats/store-rgba16161616 is exactly
- * that: it clears an RGBA16 offscreen and reads it back, and got 0 instead of 515.
- *
- * Mesa already knows how to pack every one of these, so ask it rather than growing the table — a
- * hand-maintained list is precisely what drifted away from the formats we advertise. util_format_pack_rgba
- * dispatches on the format's numeric type, which is why the clear value is handed over as the matching
- * member of the union exactly as Vulkan defines it: float32 for UNORM/SNORM/FLOAT/SRGB, uint32/int32
- * for the pure-integer formats. The sRGB transfer is applied by the generated packer, so the manual
- * linear->sRGB step this function used to do is gone with it.
- *
- * Refuses only what a colour clear genuinely cannot mean: depth/stencil (a different clear value union
- * and a different code path) and block-compressed formats (no per-texel write). `bpp` returns the
- * texel size so the caller can stride correctly instead of assuming 4. */
-static bool
-infinigpu_pack_clear_texel(VkFormat fmt, const VkClearColorValue *col, uint8_t out[16],
-                           uint32_t *bpp)
-{
-   const enum pipe_format pf = vk_format_to_pipe_format(fmt);
-   if (pf == PIPE_FORMAT_NONE || util_format_is_compressed(pf) ||
-       util_format_is_depth_or_stencil(pf))
-      return false;
-
-   const unsigned size = util_format_get_blocksize(pf);
-   if (size == 0 || size > 16 || util_format_get_blockwidth(pf) != 1 ||
-       util_format_get_blockheight(pf) != 1)
-      return false;
-
-   if (util_format_is_pure_uint(pf))
-      util_format_pack_rgba(pf, out, col->uint32, 1);
-   else if (util_format_is_pure_sint(pf))
-      util_format_pack_rgba(pf, out, col->int32, 1);
-   else
-      util_format_pack_rgba(pf, out, col->float32, 1);
-
-   *bpp = size;
-   return true;
-}
-
-/* Apply a render-pass LOAD_OP_CLEAR to the colour attachment when a command buffer clears but records
- * NO draw (e.g. glClear followed by glReadPixels). The forwarded-draw path folds the clear into the
- * host render (bg[]), but a draw-less command buffer skips the ioctl entirely (see the comment in
- * infinigpu_replay_cmd_buffer) — so without this the image keeps its stale/zero contents and the
- * deferred image->buffer readback returns zeros. The attachment is a host-mapped, host-coherent dumb
- * buffer, so realise the clear as a CPU fill of the packed clear colour over the render area — no GPU
- * round-trip, and equivalent to a hardware clear for a synchronous single-submit driver. */
-static void
-infinigpu_run_clear(struct infinigpu_image *img, const VkClearColorValue *col,
-                    const VkRect2D *area)
-{
-   if (!img || !img->mem || !img->mem->map)
-      return;
-   uint8_t px[16];
-   uint32_t bpp = 0;
-   if (!infinigpu_pack_clear_texel(img->vk.format, col, px, &bpp)) {
-      /* Was a silent return for every format outside a four-entry table. A dropped clear is
-       * indistinguishable from a target that was never written, which is how this hid: the test that
-       * caught it reads back zeros and cannot tell "cleared to zero" from "not cleared". */
-      IGPU_UNIMPLEMENTED_ONCE("draw-less clear of this colour format",
-                              "the target keeps its previous contents instead of the clear colour");
-      IGPU_TRACE("run_clear: no texel packing for VkFormat %d — clear dropped", (int)img->vk.format);
-      return;
-   }
-
-   /* Clamp the render area to the image. A zero-sized area (never set) means the whole image. */
-   uint32_t x0 = area ? (uint32_t)area->offset.x : 0;
-   uint32_t y0 = area ? (uint32_t)area->offset.y : 0;
-   uint32_t w = (area && area->extent.width)  ? area->extent.width  : img->vk.extent.width;
-   uint32_t h = (area && area->extent.height) ? area->extent.height : img->vk.extent.height;
-   if (x0 >= img->vk.extent.width || y0 >= img->vk.extent.height)
-      return;
-   if (x0 + w > img->vk.extent.width)  w = img->vk.extent.width - x0;
-   if (y0 + h > img->vk.extent.height) h = img->vk.extent.height - y0;
-
-   char *base = (char *)img->mem->map + img->mem_offset;
-   for (uint32_t y = 0; y < h; y++) {
-      char *row = base + (uint64_t)(y0 + y) * img->row_pitch + (uint64_t)x0 * bpp;
-      for (uint32_t x = 0; x < w; x++)
-         memcpy(row + (uint64_t)x * bpp, px, bpp);
-   }
-}
 
 /* VkPrimitiveTopology -> the wire's vk_topology tag. Every topology the wire can name is mapped
  * explicitly; anything else degrades to TRIANGLE_LIST (the host does the same) rather than failing the
@@ -2777,6 +2691,143 @@ infinigpu_replay_cmdlist(struct infinigpu_device *dev, struct infinigpu_cmd_buff
    return fr;
 }
 
+/* Forward a CLEAR-ONLY SEGMENT for the pass entry currently loaded into `cmd`: a real forwarded submit
+ * carrying this clear's rect and colour and NO draws, joining the same batch as the pass's draw
+ * segments so it lands in the order the app recorded it.
+ *
+ * This is what an explicit clear becomes when it cannot ride a draw segment — the wire carries one
+ * clear rect per segment, and GSK issues several per frame. It replaces a CPU fill of the attachment's
+ * host-mapped memory, which looked equivalent and was not: a fill writes GUEST RAM, so the host's
+ * resident render target never saw it and the pass's own write-back landed on top. See
+ * infinigpu_flush_pending_clear.
+ *
+ * The payload is the LOAD variant with a rect (like any non-owning segment), so everything outside the
+ * rect survives — including whatever earlier segments of this pass drew. */
+static VkResult
+infinigpu_forward_clear_only(struct infinigpu_device *dev, struct infinigpu_cmd_buffer *cmd,
+                             struct infinigpu_batch *batch)
+{
+   struct infinigpu_image *img = cmd->color_att->image;
+   /* No memory to name means no target the host could clear — and nothing a CPU fill could have
+    * written either. Not an error: a pass against an image with no backing has nothing to do. */
+   if (!img->mem)
+      return VK_SUCCESS;
+
+   const uint32_t width = img->vk.extent.width;
+   const uint32_t height = img->vk.extent.height;
+   float bg[4];
+   for (int c = 0; c < 4; c++)
+      bg[c] = cmd->clear_value.float32[c];
+
+   /* The rect the app asked for, clamped into the target: `render_area` is what the recorder narrowed
+    * to this clear's own rect. An empty one clears nothing, which Vulkan forbids expressing, so it is
+    * dropped here rather than encoded. */
+   VkRect2D r = cmd->render_area;
+   if (r.extent.width == 0 || r.extent.height == 0) {
+      r.offset.x = 0;
+      r.offset.y = 0;
+      r.extent.width = width;
+      r.extent.height = height;
+   }
+   if (r.offset.x < 0) {
+      r.extent.width = (uint32_t)r.offset.x + r.extent.width > 0
+                          ? r.extent.width + (uint32_t)r.offset.x
+                          : 0;
+      r.offset.x = 0;
+   }
+   if (r.offset.y < 0) {
+      r.extent.height = (uint32_t)r.offset.y + r.extent.height > 0
+                           ? r.extent.height + (uint32_t)r.offset.y
+                           : 0;
+      r.offset.y = 0;
+   }
+   if ((uint32_t)r.offset.x >= width || (uint32_t)r.offset.y >= height)
+      return VK_SUCCESS;
+   if ((uint32_t)r.offset.x + r.extent.width > width)
+      r.extent.width = width - (uint32_t)r.offset.x;
+   if ((uint32_t)r.offset.y + r.extent.height > height)
+      r.extent.height = height - (uint32_t)r.offset.y;
+   if (r.extent.width == 0 || r.extent.height == 0)
+      return VK_SUCCESS;
+
+   const int32_t clear_rect[4] = { r.offset.x, r.offset.y, (int32_t)r.extent.width,
+                                   (int32_t)r.extent.height };
+
+   /* A clear-only payload is the outer workload plus the tail — no shaders, no streams, no names. The
+    * slack covers the tail's fixed fields; nothing here scales with the app. */
+   const size_t cap = 512;
+   uint8_t *owned = NULL;
+   VkResult berr = VK_SUCCESS;
+   uint8_t *payload =
+      batch ? infinigpu_batch_reserve(dev, batch, img, width, height, cap, &berr) : NULL;
+   if (berr != VK_SUCCESS)
+      return berr;
+   if (!payload) {
+      owned = malloc(cap);
+      payload = owned;
+   }
+   if (!payload)
+      return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
+
+   /* scanout_addr=0: the KMD overwrites it with the target BO's dma_addr, exactly as for a draw. */
+   const size_t n = infinigpu_encode_forwarded_cmdlist(
+      payload, cap, width, height, bg, 0, infinigpu_render_target_format(img->vk.format),
+      NULL, 0, NULL, 0, NULL, NULL,
+      0, NULL, 0, NULL, 0,
+      0, NULL, 0,
+      NULL, 0, 0,
+      0, 0,
+      NULL, 0,
+      NULL, 0,
+      NULL, 0, 0,
+      NULL, 0,
+      NULL, 0, 0, NULL, 0,
+      0, 0, clear_rect, NULL,
+      /* ABI 0.25: the sample count of the pass this clear belongs to. Taken from the pipeline the pass
+       * had bound when the clear was recorded, so a clear inside a multisampled pass names the same
+       * count its draws do; 1 when nothing is bound yet, which is what a single-sample pass is. */
+      cmd->bound_pipeline ? cmd->bound_pipeline->raster_samples : 1u, 0, 0,
+      NULL, 0,
+      0, NULL, NULL,
+      0,
+      NULL, 0, NULL, 0, NULL, 0,
+      NULL, 0, NULL, 0, NULL, 0);
+   if (n == 0) {
+      free(owned);
+      return IGPU_REFUSE(dev, VK_ERROR_UNKNOWN,
+                         "clear-only segment did not encode (rect %d,%d %ux%u on %ux%u)",
+                         clear_rect[0], clear_rect[1], (unsigned)clear_rect[2],
+                         (unsigned)clear_rect[3], width, height);
+   }
+   /* LOAD, always: a clear-only segment wipes its RECT and must preserve everything else. Then the
+    * pass-residency stamps, the same two the draw segments carry. */
+   infinigpu_forwarded_set_load_op(payload, n);
+   infinigpu_forwarded_set_pass_flags(payload, n, cmd->first_in_pass, cmd->last_in_pass);
+
+   IGPU_TRACE("clear-only segment: rect=%d,%d %ux%u rgba=%.2f,%.2f,%.2f,%.2f gem=%u off=%llu",
+              clear_rect[0], clear_rect[1], (unsigned)clear_rect[2], (unsigned)clear_rect[3],
+              bg[0], bg[1], bg[2], bg[3], img->mem->gem_handle,
+              (unsigned long long)img->mem_offset);
+
+   IGPU_PERF_T0(t_cc);
+   VkResult fr;
+   if (owned == NULL) {
+      infinigpu_batch_commit(batch, n, cmd->last_in_pass);
+      fr = cmd->last_in_pass ? infinigpu_batch_flush(dev, batch) : VK_SUCCESS;
+   } else {
+      IGPU_PERF_COUNT(IGPU_CNT_IOCTLS, 1);
+      fr = infinigpu_forward_to_image(dev, img, width, height, payload, (uint32_t)n);
+      free(owned);
+   }
+   IGPU_PERF_ADD(IGPU_PERF_CLEARSEG, t_cc);
+   if (igpu_perf_on) {
+      igpu_perf_count(IGPU_CNT_SEGMENTS, 1);
+      igpu_perf_count(IGPU_CNT_PAYLOAD_BYTES, n);
+      igpu_perf_segments_this_submit++;
+   }
+   return fr;
+}
+
 /* Forward the draw (or realise a draw-less clear) for the render pass currently loaded into `cmd`
  * (its color attachment + bound pipeline/geometry/state). Reads cmd->draws[0, draw_count) — the
  * per-pass loop below brings each pass's draws to the front before calling this. A pass with no draw
@@ -2914,21 +2965,7 @@ infinigpu_forward_current_pass(struct infinigpu_device *dev,
             return fr;
       }
    } else if (cmd->has_clear && cmd->color_att && cmd->color_att->image) {
-      /* Draw-less clear (glClear + readback): no forwarded submit runs, so realise the
-       * LOAD_OP_CLEAR on the CPU into the host-mapped attachment before the readback copy.
-       *
-       * This writes GUEST memory, so any batched segment that targets the same image must be flushed
-       * FIRST — otherwise the host's write-back would land on top of the fill. That is the exact
-       * hazard infinigpu_break_pass_residency exists to close, one level down. */
-      if (batch) {
-         VkResult bf = infinigpu_batch_flush(dev, batch);
-         if (bf != VK_SUCCESS)
-            return bf;
-      }
-      IGPU_TRACE("draw-less clear -> CPU fill of color attachment");
-      IGPU_PERF_T0(t_cc);
-      infinigpu_run_clear(cmd->color_att->image, &cmd->clear_value, &cmd->render_area);
-      IGPU_PERF_ADD(IGPU_PERF_CPUCLEAR, t_cc);
+      return infinigpu_forward_clear_only(dev, cmd, batch);
    }
    return VK_SUCCESS;
 }

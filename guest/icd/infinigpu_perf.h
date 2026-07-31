@@ -76,8 +76,8 @@ enum igpu_perf_stage {
    IGPU_PERF_UPLOAD,
    IGPU_PERF_COPY,
    IGPU_PERF_IMGCOPY,
-   /* A draw-less pass realised as a CPU fill of the target. */
-   IGPU_PERF_CPUCLEAR,
+   /* A draw-less pass forwarded as a CLEAR-ONLY segment (encode + its share of the ioctl). */
+   IGPU_PERF_CLEARSEG,
    IGPU_PERF_NSTAGES
 };
 

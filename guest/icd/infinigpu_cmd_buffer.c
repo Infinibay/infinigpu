@@ -747,24 +747,6 @@ infinigpu_close_segment(struct infinigpu_cmd_buffer *cmd)
    cmd->cur_pass_draw_start = cmd->draw_count;
 }
 
-/* Close the host's RESIDENT window over the pass currently being recorded (ABI 0.18 pass residency).
- *
- * The host keeps ONE resident colour target for a guest render pass: it reads the target out of guest
- * RAM at the segment marked first_in_pass and DMAs the result back only after the one marked
- * last_in_pass. An explicit mid-pass clear is realised as a CPU fill of that same guest memory, so if
- * it landed INSIDE the resident window the host's write-back would simply overwrite it. Stamping the
- * segment just closed as the pass's last (write back NOW) and re-arming pass_first_pending (the next
- * segment re-seeds from guest RAM, which by then holds the fill) makes the clear visible to everything
- * that draws after it. Costs one extra readback+preload per mid-pass clear, which is the honest price
- * of a clear the forwarded-draw wire has no load-op for. */
-static void
-infinigpu_break_pass_residency(struct infinigpu_cmd_buffer *cmd)
-{
-   if (cmd->pass_count > cmd->pass_seg_first)
-      cmd->passes[cmd->pass_count - 1].last_in_pass = true;
-   cmd->pass_first_pending = true;
-}
-
 VKAPI_ATTR void VKAPI_CALL
 infinigpu_CmdEndRendering(VkCommandBuffer commandBuffer)
 {
@@ -776,23 +758,16 @@ infinigpu_CmdEndRendering(VkCommandBuffer commandBuffer)
    infinigpu_close_segment(cmd);
 
    /* A pass that only clears (no draws) still has to reach the host, or an FBO that content clears and
-    * then samples keeps stale pixels. Emit a draw-less entry carrying just the clear — a CPU fill of
-    * the attachment (infinigpu_run_clear), since there is no draw to hang a forwarded submit on. */
+    * then samples keeps stale pixels. Emit a draw-less entry carrying just the clear; submit forwards
+    * it as a CLEAR-ONLY SEGMENT — a real forwarded submit with a rect clear and no draws. */
    if (cmd->has_clear) {
-      /* PASS RESIDENCY: the CPU fill writes GUEST memory, so any segment this pass already forwarded
-       * must be written back FIRST or the host's write-back would land on top of the fill. Nothing in
-       * this pass draws after it (the pass ends here), so no preload can be lost either. In the common
-       * case — a pass whose ONLY content is the clear — there is no earlier segment and this stamps
-       * nothing, leaving the historical path byte-identical. */
-      if (cmd->pass_count > cmd->pass_seg_first)
-         infinigpu_break_pass_residency(cmd);
       if (!IGPU_RESERVE(cmd, passes, pass_count, INFINIGPU_INIT_RENDER_PASSES))
          return;
       struct infinigpu_render_pass *p = &cmd->passes[cmd->pass_count++];
       infinigpu_capture_state(cmd, p);
-      /* ABI 0.20: run_clear fills the entry's `render_area`, so a scissored clear that reached the end
-       * of the pass with no draw to carry it must narrow that area to its own rect. A zero clear_rect
-       * (a loadOp clear, or any pre-0.20 recording) leaves the render area alone. */
+      /* ABI 0.20: the clear-only segment clears the entry's `render_area`, so a scissored clear that
+       * reached the end of the pass with no draw to carry it must narrow that area to its own rect. A
+       * zero clear_rect (a loadOp clear, or any pre-0.20 recording) leaves the render area alone. */
       if (cmd->clear_rect.extent.width != 0 && cmd->clear_rect.extent.height != 0)
          p->render_area = cmd->clear_rect;
       p->draw_start = cmd->draw_count;
@@ -1850,28 +1825,36 @@ infinigpu_pending_clear_rect(const struct infinigpu_cmd_buffer *cmd, const VkRec
    return cmd->clear_rect;
 }
 
-/* Realise the CURRENTLY PENDING clear as a draw-less pass entry — a CPU fill of the attachment's
- * host-mapped memory over `area` (infinigpu_run_clear, via infinigpu_forward_current_pass's
- * draw_count == 0 && has_clear branch), recorded in the ordered op list so it runs exactly where the
- * app issued it. Used only when a clear cannot ride a segment: the wire carries ONE clear rect per
- * submit, so a second, non-overlapping clear arriving before any draw has to flush the first.
- * The host's resident window over the pass is closed around it — see infinigpu_break_pass_residency. */
+/* Realise the CURRENTLY PENDING clear as a draw-less pass entry, recorded in the ordered op list so it
+ * runs exactly where the app issued it. Submit forwards it as a CLEAR-ONLY SEGMENT (see
+ * infinigpu_forward_clear_only): a real forwarded submit carrying a rect clear and no draws.
+ *
+ * Used when a clear cannot ride a segment: the wire carries ONE clear rect per segment, so a second,
+ * non-overlapping clear arriving before any draw has to flush the first. GSK paints its opaque fills
+ * as vkCmdClearAttachments and issues several per frame, which is exactly this case, every frame.
+ *
+ * This was a CPU fill of the attachment's host-mapped memory, and it was WRONG — not slow, wrong. A
+ * fill writes guest RAM, so it is invisible to the host's resident render target: whatever the pass
+ * did afterwards was written back over it. Two of every GTK4 frame's fills were lost that way (A119:
+ * the window body and the headerbar background), and the price of hiding it was closing the host's
+ * resident window around each fill — an extra write-back plus re-seed per clear. Forwarding the clear
+ * costs neither, and it keeps the clear in the same order and on the same device as everything else. */
 static void
 infinigpu_flush_pending_clear(struct infinigpu_cmd_buffer *cmd, const VkRect2D *area)
 {
-   infinigpu_break_pass_residency(cmd);
    if (!IGPU_RESERVE(cmd, passes, pass_count, INFINIGPU_INIT_RENDER_PASSES))
       return;
    struct infinigpu_render_pass *p = &cmd->passes[cmd->pass_count++];
    infinigpu_capture_state(cmd, p);
-   p->render_area = *area;          /* the CLEAR's rect, which is what run_clear fills */
+   p->render_area = *area;          /* the CLEAR's rect, which is what the segment clears */
    p->has_clear = true;
    p->draw_start = cmd->draw_count;
    p->draw_count = 0;
-   /* A CPU fill forwards nothing, so the residency stamps on it are never read; leave them false and
-    * let CmdEndRendering stay the one writer of last_in_pass. */
-   p->first_in_pass = false;
+   /* Stamped like any other segment of this pass: it forwards, so the host reads these. `last_in_pass`
+    * belongs to CmdEndRendering, the one place that decides which entry closes the pass. */
+   p->first_in_pass = cmd->pass_first_pending;
    p->last_in_pass = false;
+   cmd->pass_first_pending = false;
    infinigpu_record_op(cmd, INFINIGPU_OP_PASS, cmd->pass_count - 1);
    cmd->has_clear = false;
 }

@@ -1129,17 +1129,46 @@ pub fn decode_forwarded_cmdlist(payload: &[u8], max_bytes: usize) -> Option<Owne
     // Scalar bounds (cheap rejects before any arithmetic on attacker lengths). Push constants are
     // hardware-capped (256 B on every Vulkan implementation) — reject anything larger fail-closed. The
     // UBO is capped at 64 KiB (the guaranteed `maxUniformBufferRange`); `ubo_len == 0` is valid (no UBO).
-    if vlen == 0
-        || flen == 0
-        || !vlen.is_multiple_of(4)
+    //
+    // CLEAR-ONLY SEGMENT: a segment that carries a rect clear and NO draws — no shaders, no entry
+    // points, no streams. The guest emits one whenever an app issues more clears in a render pass
+    // than a single segment can own (GTK4's GSK paints its opaque fills as `vkCmdClearAttachments`,
+    // several per frame), so that each clear keeps its place in the recorded order instead of being
+    // realised out of band. It is a distinct SHAPE, not a relaxation: every length that describes a
+    // draw must be zero, and the clear rect must be a real one, or it is rejected like anything else.
+    let clear_only = draw_count == 0 && vlen == 0 && flen == 0;
+    if clear_only
+        && (velen != 0
+            || felen != 0
+            || attr_count != 0
+            || vdata_len != 0
+            || inst_data_len != 0
+            || idata_len != 0
+            || pc_len != 0
+            || tex_count != 0
+            || ubo_len != 0
+            || ubo_count != 0
+            || ssbo_len != 0
+            || tail.clear_w == 0
+            || tail.clear_h == 0)
+    {
+        return None;
+    }
+    if !clear_only
+        && (vlen == 0
+            || flen == 0
+            || velen == 0
+            || felen == 0
+            || draw_count == 0)
+    {
+        return None;
+    }
+    if !vlen.is_multiple_of(4)
         || !flen.is_multiple_of(4)
         || vlen > max_bytes
         || flen > max_bytes
-        || velen == 0
-        || felen == 0
         || velen > 256
         || felen > 256
-        || draw_count == 0
         || draw_count > 4096
         || attr_count > 32
         || vdata_len > max_bytes
@@ -1404,7 +1433,12 @@ pub fn decode_forwarded_cmdlist(payload: &[u8], max_bytes: usize) -> Option<Owne
     };
     let vertex_spirv = to_words(vspirv_b);
     let fragment_spirv = to_words(fspirv_b);
-    if vertex_spirv.first() != Some(&SPIRV_MAGIC) || fragment_spirv.first() != Some(&SPIRV_MAGIC) {
+    // A clear-only segment carries no shaders by construction (checked above); everything else must
+    // carry two real SPIR-V modules.
+    if !clear_only
+        && (vertex_spirv.first() != Some(&SPIRV_MAGIC)
+            || fragment_spirv.first() != Some(&SPIRV_MAGIC))
+    {
         return None;
     }
 
@@ -1789,8 +1823,10 @@ pub fn decode_forwarded_cmdlist(payload: &[u8], max_bytes: usize) -> Option<Owne
         extra_targets,
         vertex_spirv,
         fragment_spirv,
-        vertex_entry: cstr(ventry_b)?,
-        fragment_entry: cstr(fentry_b)?,
+        // A clear-only segment has no stages, so it has no entry points either. Empty rather than a
+        // plausible-looking "main": nothing downstream may build a pipeline out of it.
+        vertex_entry: if clear_only { std::ffi::CString::default() } else { cstr(ventry_b)? },
+        fragment_entry: if clear_only { std::ffi::CString::default() } else { cstr(fentry_b)? },
         vertex_count: 0,
         topology: tail.topology,
         // ABI 0.25. Clamp here, once, at the trust boundary: `raster_samples` is guest-controlled and
@@ -3468,7 +3504,16 @@ impl InfinigpuBackend {
             // exactly one guest render pass and Vulkan requires every pipeline in a render pass to
             // match the render pass's sample count, so it cannot differ between segments; the decode
             // has already clamped it to {1,2,4}.
-            let batch_samples = fwds.first().map_or(1, |f| f.raster_samples);
+            // The count belongs to the pass, and every segment of a batch reports the same one — with
+            // one exception: a CLEAR-ONLY segment carries no pipeline, so it can only report what the
+            // guest had bound when the clear was recorded, which is 1 for a clear that arrives before
+            // the first draw. Read it off the first segment that actually DRAWS, so a lone leading
+            // clear cannot flatten a multisampled pass to single-sample.
+            let batch_samples = fwds
+                .iter()
+                .find(|f| f.geometry.as_ref().is_some_and(|g| !g.draws.is_empty()))
+                .or_else(|| fwds.first())
+                .map_or(1, |f| f.raster_samples);
             let resident = seg0_loads
                 && !seg_first
                 && self.shared_gpu.pass_resident(scanout_addr, w, h, cfmt_tag, batch_samples);
@@ -6162,6 +6207,87 @@ mod tests {
         p.extend_from_slice(ssbo);
         p.extend_from_slice(texpix);
         p
+    }
+
+    /// Build a CLEAR-ONLY segment: a command list with a rect clear and nothing else. Everything that
+    /// describes a draw is zero, which is the whole point — the guest emits this shape for a clear it
+    /// cannot hang on a draw segment.
+    fn encode_clear_only(width: u32, height: u32, bg: [f32; 4], rect: [i32; 4]) -> Vec<u8> {
+        use infinigpu_abi::wire::{vk_op, ForwardedCmdListTail, VulkanWorkload};
+        use zerocopy::IntoBytes;
+        let wl = VulkanWorkload {
+            op: vk_op::FORWARDED_CMDLIST_LOAD,
+            width,
+            height,
+            color_format: 0,
+            bg,
+            scanout_addr: 0,
+        };
+        // Zeroed then filled: every field a draw would use must be zero, and a zeroed tail is exactly
+        // that — spelling them out one by one would only invite one to drift.
+        let mut tail = <ForwardedCmdListTail as zerocopy::FromZeros>::new_zeroed();
+        tail.raster_samples = 1;
+        tail.clear_x = rect[0];
+        tail.clear_y = rect[1];
+        tail.clear_w = rect[2] as u32;
+        tail.clear_h = rect[3] as u32;
+        let mut p = Vec::new();
+        p.extend_from_slice(wl.as_bytes());
+        p.extend_from_slice(tail.as_bytes());
+        p
+    }
+
+    /// A CLEAR-ONLY segment decodes, and every near-miss of that shape is rejected fail-closed.
+    ///
+    /// This shape is what keeps a render pass's clears in order when there are more of them than
+    /// segments can own — GSK paints its opaque fills as `vkCmdClearAttachments` and issues several
+    /// per GTK4 frame. It is the one command list with no draw and no shaders, so the decoder must
+    /// admit exactly it and nothing that merely resembles it: a payload short of a draw for any other
+    /// reason (shaders present, streams present, no rect) is still malformed.
+    #[test]
+    fn clear_only_segment_decodes_and_rejects_near_misses() {
+        use infinigpu_abi::wire::ForwardedCmdListTail;
+        const CAP: usize = 64 * 1024 * 1024;
+        const TAIL: usize = 40; // VulkanWorkload
+
+        let payload = encode_clear_only(828, 429, [0.0, 1.0, 0.0, 1.0], [29, 12, 770, 37]);
+        let o = decode_forwarded_cmdlist(&payload, CAP).expect("a clear-only segment decodes");
+        assert!(o.vertex_spirv.is_empty(), "no vertex shader");
+        assert!(o.fragment_spirv.is_empty(), "no fragment shader");
+        assert_eq!(o.vertex_entry.as_c_str(), c"", "no entry point to name");
+        let g = o.geometry.expect("a clear-only segment still carries geometry (for the rect)");
+        assert!(g.draws.is_empty(), "nothing to draw");
+        assert_eq!(g.clear_rect, Some([29, 12, 770, 37]), "the rect is what the segment carries");
+
+        // Near misses: each patches ONE tail field of the valid payload, so the assertion is about
+        // that field alone. Offsets come from the struct, not from counted words.
+        for (at, value, why) in [
+            (
+                std::mem::offset_of!(ForwardedCmdListTail, clear_w),
+                0u32,
+                "no rect: a clear that clears nothing is not a clear-only segment",
+            ),
+            (
+                std::mem::offset_of!(ForwardedCmdListTail, vertex_spirv_len),
+                64,
+                "a shader with no draw is a truncated draw, not a clear",
+            ),
+            (
+                std::mem::offset_of!(ForwardedCmdListTail, vertex_entry_len),
+                4,
+                "an entry point with no shader is malformed",
+            ),
+            (
+                std::mem::offset_of!(ForwardedCmdListTail, tex_count),
+                1,
+                "a texture with no draw has nothing to sample it",
+            ),
+        ] {
+            let mut bad = payload.clone();
+            let at = TAIL + at;
+            bad[at..at + 4].copy_from_slice(&value.to_le_bytes());
+            assert!(decode_forwarded_cmdlist(&bad, CAP).is_none(), "{why}");
+        }
     }
 
     /// The command-list decoder round-trips a real mesh and rejects hostile inputs fail-closed — no

@@ -2561,7 +2561,12 @@ fn segment_render_area(draw: &ForwardedDraw, width: u32, height: u32) -> vk::Rec
         vk::Rect2D { offset: vk::Offset2D { x: 0, y: 0 }, extent: vk::Extent2D { width, height } };
     let Some(g) = draw.geometry.as_ref() else { return full };
     if g.draws.is_empty() {
-        return full;
+        // A CLEAR-ONLY segment is bounded exactly by its rect — that rect is everything it touches.
+        // Any other draw-less segment has nothing to bound it, so it keeps the full frame.
+        return match g.clear_rect.and_then(|c| clamp_scissor(c, width, height)) {
+            Some(r) if r.extent.width > 0 && r.extent.height > 0 => r,
+            _ => full,
+        };
     }
     let (mut x0, mut y0, mut x1, mut y1) = (u32::MAX, u32::MAX, 0u32, 0u32);
     let mut fold = |r: vk::Rect2D| {
@@ -5780,6 +5785,58 @@ impl HostGpu {
         let extra_formats: Vec<vk::Format> =
             draw.extra_targets.iter().map(|e| map_tex_format(e.format)).collect();
         let extra_loads: Vec<bool> = draw.extra_targets.iter().map(|e| e.clear.is_none()).collect();
+
+        // CLEAR-ONLY SEGMENT: no shaders, so no pipeline — it opens the pass, runs its rect clear and
+        // closes it again. It still needs a render pass, because that is what the clear happens
+        // inside, and it is resolved through the same cache under the same key as every other
+        // segment (its load/format/sample identity is no different). A null pipeline is what
+        // `record_forwarded_segment` reads as "clear and stop".
+        if draw.vertex_spirv.is_empty() {
+            let rp = if self.cache_enabled {
+                let rp_extras = {
+                    use std::hash::{Hash, Hasher};
+                    let mut h = std::collections::hash_map::DefaultHasher::new();
+                    for (f, l) in extra_formats.iter().zip(extra_loads.iter()) {
+                        (f.as_raw(), *l).hash(&mut h);
+                    }
+                    if extra_formats.is_empty() { 0 } else { h.finish() | 1 }
+                };
+                let rp_key =
+                    (format.as_raw(), with_depth, load, depth_load, stencil_load, samples, rp_extras);
+                let mut cache = self.obj_cache.lock().unwrap_or_else(|e| e.into_inner());
+                match cache.render_passes.get(&rp_key) {
+                    Some(&rp) => rp,
+                    None => {
+                        let rp = self.build_render_pass(
+                            format,
+                            with_depth,
+                            load,
+                            depth_load,
+                            stencil_load,
+                            samples,
+                            &extra_formats,
+                            &extra_loads,
+                        )?;
+                        cache.render_passes.insert(rp_key, rp);
+                        rp
+                    }
+                }
+            } else {
+                let rp = self.build_render_pass(
+                    format,
+                    with_depth,
+                    load,
+                    depth_load,
+                    stencil_load,
+                    samples,
+                    &extra_formats,
+                    &extra_loads,
+                )?;
+                sc.render_pass = rp;
+                rp
+            };
+            return Ok((rp, vk::Pipeline::null(), vk::PipelineLayout::null()));
+        }
 
         if !self.cache_enabled {
             let rp = self.build_render_pass(
@@ -12057,6 +12114,14 @@ impl HostGpu {
                         .layer_count(1)];
                     dev.cmd_clear_attachments(ss.cmd, &att, &rects);
                 }
+            }
+            // CLEAR-ONLY SEGMENT: the clear WAS the segment. There is no pipeline to bind, no
+            // descriptor to point at and nothing to draw, so close the pass here. This is how a guest
+            // render pass that issues more clears than one segment can own keeps them all, in the
+            // order the app issued them, instead of realising the displaced ones outside the GPU.
+            if pipeline == vk::Pipeline::null() {
+                dev.cmd_end_render_pass(ss.cmd);
+                return Ok(None);
             }
             dev.cmd_bind_pipeline(ss.cmd, vk::PipelineBindPoint::GRAPHICS, pipeline);
             // Phase-2c: bind EVERY descriptor set the layout declares, as one contiguous run from

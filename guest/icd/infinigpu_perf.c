@@ -127,7 +127,7 @@ static struct {
 static const char *const STAGE_NAME[IGPU_PERF_NSTAGES] = {
    "submit(total)", "gap(idle)",  "segment",      "loadpass",  "vtxpack",
    "idxcheck",      "texgather",  "gather_other", "serialize", "IOCTL(host)",
-   "scratch_bo",    "cpu_upload", "cpu_copy",     "cpu_imgcopy", "cpu_clear",
+   "scratch_bo",    "cpu_upload", "cpu_copy",     "cpu_imgcopy", "clear_seg",
 };
 
 static const char *const COUNTER_NAME[IGPU_CNT_NCOUNTERS] = {

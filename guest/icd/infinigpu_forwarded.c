@@ -152,8 +152,10 @@ size_t infinigpu_encode_forwarded_cmdlist(
 {
 	const size_t vbytes = (size_t)vspirv_words * 4u;
 	const size_t fbytes = (size_t)fspirv_words * 4u;
-	const size_t velen = strlen(vertex_entry) + 1u; /* incl. NUL */
-	const size_t felen = strlen(fragment_entry) + 1u;
+	/* NULL ⇒ no entry point at all, which only a clear-only segment may be (validated below). Every
+	 * other payload names both, and a name is stored with its NUL. */
+	const size_t velen = vertex_entry ? strlen(vertex_entry) + 1u : 0u;
+	const size_t felen = fragment_entry ? strlen(fragment_entry) + 1u : 0u;
 	const size_t attrs_bytes = (size_t)attr_count * sizeof(struct VertexAttrWire);
 	const size_t draws_bytes = (size_t)draw_count * sizeof(struct DrawCmdWire);
 	const size_t texs_bytes = (size_t)tex_count * sizeof(struct TextureDescWire);
@@ -189,7 +191,22 @@ size_t infinigpu_encode_forwarded_cmdlist(
 	 * may now legitimately have NO per-vertex stream while having an instance one — that is precisely
 	 * GSK, whose vertex shader derives its quad corners from gl_VertexIndex and reads every real input
 	 * from per-instance attributes. */
-	if (draw_count == 0u || (vertex_stride == 0u) != (vertex_data_len == 0u) ||
+	/* CLEAR-ONLY SEGMENT: the one shape with no draw. It carries a rect clear and NOTHING else — no
+	 * shaders, no entry points, no streams — so an app that issues more clears in a render pass than
+	 * a single segment can own (GSK paints its opaque fills as vkCmdClearAttachments, several per
+	 * frame) can keep every one of them, in the order it issued them, on the GPU. Mirrors the host's
+	 * decode_forwarded_cmdlist `clear_only` shape exactly; a payload that is short of a draw for any
+	 * OTHER reason is still refused. */
+	const bool clear_only = draw_count == 0u && vspirv_words == 0u && fspirv_words == 0u;
+	if (clear_only &&
+	    (clear_rect == NULL || clear_rect[2] <= 0 || clear_rect[3] <= 0 || vertex_stride != 0u ||
+	     vertex_data_len != 0u || instance_stride != 0u || instance_data_len != 0u ||
+	     index_data_len != 0u || attr_count != 0u || push_const_len != 0u || tex_count != 0u ||
+	     ubo_count != 0u || ssbo_len != 0u || vertex_entry != NULL || fragment_entry != NULL))
+		return 0;
+	if (!clear_only && (draw_count == 0u || vspirv_words == 0u || fspirv_words == 0u))
+		return 0;
+	if ((vertex_stride == 0u) != (vertex_data_len == 0u) ||
 	    (instance_stride == 0u) != (instance_data_len == 0u))
 		return 0;
 	/* Refuse rather than clamp: a payload that names more attachments than the wire carries is one
@@ -373,10 +390,15 @@ size_t infinigpu_encode_forwarded_cmdlist(
 		memcpy(out + o, spec_data, spec_data_len);
 		o += spec_data_len;
 	}
-	memcpy(out + o, vspirv, vbytes);
-	o += vbytes;
-	memcpy(out + o, fspirv, fbytes);
-	o += fbytes;
+	/* Guarded for the same reason as the blobs below: a clear-only segment carries no shaders. */
+	if (vbytes) {
+		memcpy(out + o, vspirv, vbytes);
+		o += vbytes;
+	}
+	if (fbytes) {
+		memcpy(out + o, fspirv, fbytes);
+		o += fbytes;
+	}
 	/* Guarded like every other blob: since ABI 0.23 a command list may legitimately carry NO per-vertex
 	 * stream (vertex_data == NULL, len 0) while carrying a per-instance one, and memcpy(dst, NULL, 0) is
 	 * undefined behaviour even though it copies nothing. */
@@ -393,10 +415,16 @@ size_t infinigpu_encode_forwarded_cmdlist(
 		memcpy(out + o, index_data, index_data_len);
 		o += index_data_len;
 	}
-	memcpy(out + o, vertex_entry, velen);
-	o += velen;
-	memcpy(out + o, fragment_entry, felen);
-	o += felen;
+	/* Same NULL rule as the vertex/instance blobs: a clear-only segment names no entry point, and
+	 * memcpy(dst, NULL, 0) is undefined behaviour even though it copies nothing. */
+	if (velen) {
+		memcpy(out + o, vertex_entry, velen);
+		o += velen;
+	}
+	if (felen) {
+		memcpy(out + o, fragment_entry, felen);
+		o += felen;
+	}
 	if (push_const_len) {
 		memcpy(out + o, push_const, push_const_len);
 		o += push_const_len;
