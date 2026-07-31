@@ -31,7 +31,7 @@ code, stale docs, naming.
 independent passes that converged). They are kept separate and closed together, because each states a
 consequence the others do not.
 
-**Progress: 112/119 closed. TWO 🔴 are open: A112 and A119** — Firefox's window renders invisible while every other client on the same stack is perfect. Its EGL half is fixed and validated (it now runs hardware WebRender on the A5000 where it used to get no GL context at all); what remains is that the compositor consumes its buffers and composites nothing. `LIBGL_ALWAYS_SOFTWARE=1` makes it render correctly, which is what proves the failure is ours — `MOZ_DISABLE_DMABUF=1` no longer changes anything and that earlier claim is withdrawn. Ten findings (A106–A115) were added on 2026-07-30 from a live GNOME session on the A5000 rather than from reading; A106 and A114 (each crashed the whole desktop), A110 (corrupted the picture) and A115 (silently dropped draw segments) are closed. A114 was found by backtrace, not by reading: apport keeps the raw core in /var/lib/apport/coredump/ even when the .crash is gone. A117 and A118 were both added on 2026-07-31, chasing one symptom — every GTK4 window's titlebar and buttons draw with no background. A117 (descriptor arrays past element 0 were dropped) is built, deployed and validated; it was a real defect but not this one. A118 is: `VkSpecializationInfo` is not forwarded anywhere in the stack, so GSK's shaders — which ship one module per op and specialize it per pipeline — all run as the default variant. A118 is built too, and confirmed arriving with the host's own `[SPEC]` line — and the titlebar was STILL unchanged. Both were real, core-Vulkan gaps worth closing; neither was the cause of the picture. A119 now carries the symptom together with everything these two passes ruled out, so the next pass starts where this one ended instead of re-deriving it.
+**Progress: 113/120 closed. TWO 🔴 are open: A112 and A119** — Firefox's window renders invisible while every other client on the same stack is perfect. Its EGL half is fixed and validated (it now runs hardware WebRender on the A5000 where it used to get no GL context at all); what remains is that the compositor consumes its buffers and composites nothing. `LIBGL_ALWAYS_SOFTWARE=1` makes it render correctly, which is what proves the failure is ours — `MOZ_DISABLE_DMABUF=1` no longer changes anything and that earlier claim is withdrawn. Ten findings (A106–A115) were added on 2026-07-30 from a live GNOME session on the A5000 rather than from reading; A106 and A114 (each crashed the whole desktop), A110 (corrupted the picture) and A115 (silently dropped draw segments) are closed. A114 was found by backtrace, not by reading: apport keeps the raw core in /var/lib/apport/coredump/ even when the .crash is gone. A117 and A118 were both added on 2026-07-31, chasing one symptom — every GTK4 window's titlebar and buttons draw with no background. A117 (descriptor arrays past element 0 were dropped) is built, deployed and validated; it was a real defect but not this one. A118 is: `VkSpecializationInfo` is not forwarded anywhere in the stack, so GSK's shaders — which ship one module per op and specialize it per pipeline — all run as the default variant. A118 is built too, and confirmed arriving with the host's own `[SPEC]` line — and the titlebar was STILL unchanged. Both were real, core-Vulkan gaps worth closing; neither was the cause of the picture. A119 now carries the symptom together with everything these two passes ruled out, so the next pass starts where this one ended instead of re-deriving it.
 
 
 | Component | Total | Closed | Open | 🔴 open |
@@ -2849,3 +2849,55 @@ chosen by the damage path at all.
 
 The instrumentation stays, all of it behind `INFINIGPU_LOG_DRAWS` (off by default, and expensive —
 a compositor issues thousands of draws per second).
+
+**AND THE SPLIT IS NOT GSK'S DECISION (2026-07-31).** Ubuntu ships lavapipe, so the same GTK, the same
+`GskVulkanRenderer`, the same compositor and the same window can be run against a second Vulkan driver
+in the same session. On **lavapipe the titlebar renders correctly**; on ours it does not. Two things
+follow, both measured:
+
+- **GSK's render-node tree is IDENTICAL on both.** `GSK_DEBUG=diff:opacity` prints the same list
+  byte-for-byte, `GskRoundedClipNode 15 0 770 400` — the middle — with its `GskColorNode` inside it.
+  So GTK decides the same thing either way; the divergence is in how the Vulkan renderer LOWERS that
+  node to draws, which is where device capabilities enter.
+- **It is not GDK's feature set.** GDK reports exactly three differences (`dual-source-blend`,
+  `incremental-present`, `swapchain-maintenance` — all ✓ on lavapipe, ✗ on ours). Turning ALL THREE
+  off on lavapipe with `GDK_VULKAN_DISABLE` leaves the titlebar correct, so none of them is it.
+
+Next: the lowering of `GskRoundedClipNode` is the remaining device-dependent step. It picks between
+dropping the clip, a scissor + `CLIP_ROUNDED`, and an offscreen+mask (the tree shows `GskMaskNode`s),
+and that choice reads device limits and format support. Compare what GSK's Vulkan renderer decides for
+that node on each device.
+
+### [x] A120 — `guest/icd/infinigpu_instance.c:24` — 🔴 wrong-behaviour · effort small
+
+`VK_KHR_get_physical_device_properties2` was not in the instance extension table, so with this ICD as
+the ONLY installed Vulkan driver — which is the shipping configuration of a GPU VM — **no GTK4
+application could create a Vulkan instance at all**.
+
+**Why it was not final.** `gdk_display_create_vulkan_instance` puts the string in its REQUIRED list and
+hands it to `vkCreateInstance` verbatim. The loader validates that list against what the ICDs
+*enumerate*, not against what they can *do*, so the call failed with `VK_ERROR_EXTENSION_NOT_PRESENT`;
+GTK logged "Not using Vulkan" and every GTK4 window silently fell back to the GL renderer. The
+extension is core in 1.1 and this driver exposes 1.3, so the capability was there the whole time — only
+the advertisement was missing, which is this repo's advertise==implement rule failing in the direction
+that is easy to miss: we under-promised something we do.
+
+It went unnoticed because the dev VM also has lavapipe installed, whose ICD enumerated the string on
+everyone's behalf — producing an instance whose extension set came from one driver while GTK went on to
+render on THIS device. A VM with only our ICD had no such cover.
+
+**Closed — both capability extensions are advertised, and the entrypoints were already there.**
+`KHR_get_physical_device_properties2`: five of its six entrypoints are this driver's own
+(`GetPhysicalDevice{FormatProperties2, ImageFormatProperties2, MemoryProperties2,
+QueueFamilyProperties2, SparseImageFormatProperties2}`) and `Properties2`/`Features2` come from Mesa's
+runtime `vk_common_*`, which is where this driver's flat `vk_properties` and feature tables are read
+from anyway. `KHR_external_memory_capabilities` went in beside it by the same rule the file already
+applies to `KHR_external_semaphore_capabilities`: the device advertises `KHR_external_memory` +
+`KHR_external_memory_fd` + `EXT_external_memory_dma_buf`, and this is their instance-side half; its
+entrypoint `vkGetPhysicalDeviceExternalBufferProperties` is implemented in
+`infinigpu_physical_device.c`.
+
+Validated in the guest: `vulkaninfo` with only our ICD lists both (13 → 15 instance extensions), and
+`GSK_DEBUG=renderer` goes from *"Failed to realize renderer 'GskVulkanRenderer' … A requested extension
+is not supported"* to *"Using renderer 'GskVulkanRenderer'"*. It is NOT A119's cause — the titlebar is
+unchanged — and that was checked rather than assumed.
