@@ -710,11 +710,12 @@ pub struct OwnedTexture {
     /// reads [`infinigpu_abi::wire::border_color::CUSTOM`] — the fourth preset value, which says the
     /// colour is here rather than one of the three standard ones.
     pub border_color: [f32; 4],
-    /// The descriptor `(set, binding)` the GUEST bound this texture at (ABI 0.19), present iff the
+    /// The descriptor `(set, binding, array element)` the GUEST bound this texture at (ABI 0.19 for the
+    /// pair, 0.35 for the element), present iff the
     /// texdesc set [`sampler_flags::DESC_IDENTITY`](infinigpu_abi::wire::sampler_flags::DESC_IDENTITY). `None` ⇒ no identity on the wire, and the host
-    /// keeps the pre-0.19 positional routing. A zero pair can't stand in for "absent" — `set 0,
-    /// binding 0` is a real binding — which is why the flag, not the values, decides.
-    pub desc_id: Option<(u32, u32)>,
+    /// keeps the pre-0.19 positional routing. A zero triple can't stand in for "absent" — `set 0,
+    /// binding 0, element 0` is a real descriptor — which is why the flag, not the values, decides.
+    pub desc_id: Option<(u32, u32, u32)>,
     /// Wire component-swizzle word (`tex_swizzle`, ABI 0.20) — the guest's
     /// `VkImageViewCreateInfo::components`, one `VkComponentSwizzle` byte per channel. `0` is
     /// `IDENTITY` on all four channels, so a zero-filled texdesc means "unswizzled", the pre-0.20
@@ -1546,7 +1547,8 @@ pub fn decode_forwarded_cmdlist(payload: &[u8], max_bytes: usize) -> Option<Owne
                 // values are passed through unvalidated on purpose: the host matches them against its
                 // own SPIR-V reflection, so an identity nothing declares simply matches nothing and the
                 // texture is dropped (fail-closed by construction, no range to check).
-                desc_id: (td.sampler_flags & SF::DESC_IDENTITY != 0).then_some((td.set, td.binding)),
+                desc_id: (td.sampler_flags & SF::DESC_IDENTITY != 0)
+                    .then_some((td.set, td.binding, td.element)),
                 // ABI 0.20: the sampled view's component mapping, already range-checked above. Carried
                 // as the raw wire word — the ash mapping happens in `textures_view`, where the replay
                 // crate's types are in scope.
@@ -6155,7 +6157,7 @@ mod tests {
             swizzle: 0,
             row_pitch: 0,
             // ABI 0.33: no CUSTOM border colour — the preset in `sampler_flags` is authoritative.
-            border_color: [0.0; 4],
+            border_color: [0.0; 4], element: 0,
         }];
         // A 64-byte UBO at binding 0 composing with the texture at image@1 / sampler@2 (tex_binding=1).
         let ubo: Vec<u8> = (0u8..64).collect();
@@ -6198,7 +6200,7 @@ mod tests {
         assert_eq!((t.width, t.height), (2, 2), "texture dims round-trip");
         assert_eq!(t.rgba, texpix, "texture pixels round-trip");
         assert!(t.linear && t.repeat, "sampler flags round-trip");
-        assert_eq!(t.desc_id, Some((0, 1)), "ABI 0.19 (set, binding) identity round-trips");
+        assert_eq!(t.desc_id, Some((0, 1, 0)), "ABI 0.19 (set, binding) identity round-trips");
         assert_eq!(g.tex_binding, 1, "tex_binding round-trips (image@1 / sampler@2)");
         assert_eq!(g.uniforms.len(), 1, "one UBO decodes");
         let u = &g.uniforms[0];
@@ -6440,7 +6442,7 @@ mod tests {
             binding: 1,
             swizzle: 0,
             row_pitch: 0,
-            border_color: [0.0; 4],
+            border_color: [0.0; 4], element: 0,
         };
         let build = |texs: &[TextureDescWire]| {
             let payload = encode_forwarded_cmdlist(
@@ -6515,8 +6517,8 @@ mod tests {
         // decoder must report `None` for it rather than reading (set 0, binding 0) out of the zero
         // words. That distinction is the whole reason absence is a FLAG and not a zero pair.
         let texs = [
-            TextureDescWire { width: 1, height: 1, data_len: 4, sampler_flags: sampler_flags::LINEAR | sampler_flags::DESC_IDENTITY, format: tex_format::RGBA8_UNORM, set: 2, binding: 129, swizzle: 0, row_pitch: 0, border_color: [0.0; 4] },
-            TextureDescWire { width: 2, height: 1, data_len: 8, sampler_flags: 0, format: tex_format::RGBA8_UNORM, set: 0, binding: 0, swizzle: 0, row_pitch: 0, border_color: [0.0; 4] },
+            TextureDescWire { width: 1, height: 1, data_len: 4, sampler_flags: sampler_flags::LINEAR | sampler_flags::DESC_IDENTITY, format: tex_format::RGBA8_UNORM, set: 2, binding: 129, swizzle: 0, row_pitch: 0, border_color: [0.0; 4], element: 0 },
+            TextureDescWire { width: 2, height: 1, data_len: 8, sampler_flags: 0, format: tex_format::RGBA8_UNORM, set: 0, binding: 0, swizzle: 0, row_pitch: 0, border_color: [0.0; 4], element: 0 },
         ];
         let payload = encode_forwarded_cmdlist(
             8, 8, [0.0; 4], 0, &vspirv, &fspirv, c"m", c"m", 8, &attrs, &vdata, &[], false, 0, 0, &[],
@@ -6534,7 +6536,7 @@ mod tests {
         // ABI 0.19: the identity survives the round trip, and the texture that never set the flag has
         // NONE — not (0, 0). Reading a zero pair as a real identity would let it claim set 0/binding 0
         // and displace whatever the guest genuinely bound there.
-        assert_eq!(g.textures[0].desc_id, Some((2, 129)), "texture 0 (set, binding) round-trips");
+        assert_eq!(g.textures[0].desc_id, Some((2, 129, 0)), "texture 0 (set, binding) round-trips");
         assert_eq!(g.textures[1].desc_id, None, "no DESC_IDENTITY ⇒ no identity, not (0, 0)");
 
         // tex_count past the cap (MAX_TEXTURES) is rejected fail-closed: forge a huge tex_count in the
@@ -6573,7 +6575,7 @@ mod tests {
             width: 1, height: 1, data_len: 4,
             sampler_flags: sampler_flags::DESC_IDENTITY,
             format: tex_format::RGBA8_UNORM, set: 2, binding: 128, swizzle, row_pitch: 0,
-            border_color: [0.0; 4],
+            border_color: [0.0; 4], element: 0,
         };
         let texs = [mk(void_alpha), mk(tex_swizzle::IDENTITY)];
         let payload = encode_forwarded_cmdlist(
@@ -6694,7 +6696,7 @@ mod tests {
             binding: 128,
             swizzle: 0,
             row_pitch: PITCH,
-            border_color: [0.0; 4],
+            border_color: [0.0; 4], element: 0,
         }];
         let payload = encode_forwarded_cmdlist(
             8, 8, [0.0; 4], 0, &vspirv, &fspirv, c"m", c"m", 8, &attrs, &vdata, &[], false, 0, 0, &[],
@@ -6795,7 +6797,7 @@ mod tests {
             swizzle: 0,
             row_pitch: 0,
             // ABI 0.33: no CUSTOM border colour — the preset in `sampler_flags` is authoritative.
-            border_color: [0.0; 4],
+            border_color: [0.0; 4], element: 0,
         }];
 
         const GUEST_BASE: u64 = 0xD000_0000;

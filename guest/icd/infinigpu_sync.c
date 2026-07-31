@@ -2094,6 +2094,10 @@ infinigpu_replay_cmdlist(struct infinigpu_device *dev, struct infinigpu_cmd_buff
                 * zero pair) is what tells the host these two words are meaningful. */
                texs[i].set = bt[i].set;
                texs[i].binding = bt[i].binding;
+               /* ABI 0.35 — the array element inside that binding, part of the same identity. Needs
+                * no companion flag: it is meaningful exactly when the pair above is, and `0` is what
+                * every pre-0.35 payload meant (one texture per binding IS element 0). */
+               texs[i].element = bt[i].element;
                texs[i].sampler_flags |= INFINIGPU_SAMPLER_DESC_IDENTITY;
                /* ABI 0.20 — the sampled view's component mapping, captured at vkCreateImageView. Needs
                 * no companion flag: the channel codes ARE VkComponentSwizzle values and IDENTITY is 0,

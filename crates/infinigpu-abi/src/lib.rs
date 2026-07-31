@@ -152,7 +152,7 @@ mod layout_asserts {
     // TextureDescWire: 20 B through ABI 0.18, 28 B in 0.19 (the guest-side (set, binding) the host
     // routes the texture by), 32 B since 0.20 (the sampled-view component swizzle) — each appended
     // after the previous last field so the older prefix keeps every offset.
-    const _: () = assert!(size_of::<TextureDescWire>() == 52); // 0.16 format; 0.19 set/binding; 0.20 swizzle; 0.27 row_pitch; 0.33 border_color
+    const _: () = assert!(size_of::<TextureDescWire>() == 56); // 0.16 format; 0.19 set/binding; 0.20 swizzle; 0.27 row_pitch; 0.33 border_color; 0.35 element
     const _: () = assert!(align_of::<TextureDescWire>() == 4);
     const _: () = assert!(offset_of!(TextureDescWire, format) == 16);
     const _: () = assert!(offset_of!(TextureDescWire, set) == 20); // 0.19
@@ -160,6 +160,7 @@ mod layout_asserts {
     const _: () = assert!(offset_of!(TextureDescWire, swizzle) == 28); // 0.20
     const _: () = assert!(offset_of!(TextureDescWire, row_pitch) == 32); // 0.27
     const _: () = assert!(offset_of!(TextureDescWire, border_color) == 36); // 0.33
+    const _: () = assert!(offset_of!(TextureDescWire, element) == 52); // 0.35
     // VertexAttrWire: 12 B through ABI 0.22, 16 B since 0.23 (the `flags` word that says which
     // vertex-input STREAM the attribute reads — per-vertex binding 0 or per-instance binding 1).
     const _: () = assert!(size_of::<VertexAttrWire>() == 16);
@@ -215,7 +216,7 @@ mod tests {
             abi_version(),
             (u32::from(ABI_MAJOR) << 16) | u32::from(ABI_MINOR)
         );
-        assert_eq!(abi_version(), 0x0000_0022); // 0.34
+        assert_eq!(abi_version(), 0x0000_0023); // 0.35
     }
 
     /// The compatibility window is exact in BOTH directions, and the reason it has to be is that
@@ -523,8 +524,12 @@ mod tests {
             swizzle: wire::tex_swizzle::IDENTITY,
             row_pitch: 0,
             border_color: [0.0; 4],
+            element: 0,
         };
         assert_eq!(zero.sampler_flags & SF::DESC_IDENTITY, 0, "absent field ⇒ positional routing");
+        // ABI 0.35. The element follows the 0.20-swizzle rule rather than the 0.19 one: `0` is what a
+        // one-record-per-binding wire always meant, so a zero-filled texdesc still names element 0.
+        assert_eq!(zero.element, 0, "absent element ⇒ the first, which is the whole pre-0.35 array");
         // ABI 0.27. Unlike the identity pair above, a zero pitch IS the historical meaning ("rows are
         // tightly packed"), so it needs no marker bit — the 0.20-swizzle rule, not the 0.19 one.
         assert_eq!(zero.row_pitch, 0, "absent pitch ⇒ tightly packed, the pre-0.27 layout");

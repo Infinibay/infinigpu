@@ -175,7 +175,7 @@ static inline bool igpu_trace_enabled(void)
  * VkPhysicalDevice at all, which sends the app to llvmpipe instead of to a black window. Raise both
  * in lockstep with the Rust constants at every bump. */
 #define INFINIGPU_ABI_MAJOR            0u
-#define INFINIGPU_ABI_MINOR            34u
+#define INFINIGPU_ABI_MINOR            35u
 #define INFINIGPU_ABI_MIN_COMPAT_MINOR 32u
 
 #ifdef __cplusplus
@@ -644,12 +644,40 @@ struct infinigpu_layout_dynamic {
    bool ssbo;        /* STORAGE_BUFFER_DYNAMIC; else UNIFORM_BUFFER_DYNAMIC */
 };
 
+/* How many sampled textures ONE forwarded draw carries, across every bound set.
+ *
+ * 32 is not a round number: OpenGL 3.1 requires GL_MAX_TEXTURE_IMAGE_UNITS >= 16 in the fragment
+ * stage and 16 more in the vertex stage, so 32 is the combined minimum a GL 3.1 driver must honour —
+ * and the advertised `maxDescriptorSetSampledImages` says exactly this number
+ * (infinigpu_physical_device.c). It was 8, which is what the gather silently truncated a material
+ * shader to; the limits block meanwhile advertised 1024. Raising the implementation is the only way
+ * to close that gap: under-advertising forfeits GL 3.1, which is this stack's target. */
+#define INFINIGPU_MAX_SET_TEXTURES 32
+
+/* One IMAGE binding's declared array size (ABI 0.35). Only the image types are recorded, because they
+ * are the only ones the forwarded wire can carry per array element — see `infinigpu_desc_texture`.
+ *
+ * WHY THE LAYOUT HAS TO KNOW. `vkUpdateDescriptorSets` defines a write whose `descriptorCount` exceeds
+ * the elements left in `dstBinding` as CONTINUING into `dstBinding + 1` at element 0, and so on. The
+ * write itself does not say where that boundary is; only the layout does. Without it a long write
+ * would pile every element onto one binding and the descriptors past the boundary would land on the
+ * wrong sampler — the same silently-wrong-pixels shape the identity on the wire exists to prevent. */
+struct infinigpu_layout_array {
+   uint32_t binding;
+   uint32_t count;   /* descriptorCount the layout declared for it; never 0 (0 is not recorded) */
+};
+
 struct infinigpu_descriptor_set_layout {
    struct vk_descriptor_set_layout vk;  /* MUST be first (runtime base, ref-counted) */
    /* The layout's dynamic bindings, SORTED ASCENDING by binding number — the exact order
     * `pDynamicOffsets` is consumed in. Empty for the overwhelmingly common all-static layout. */
    struct infinigpu_layout_dynamic dynamic[INFINIGPU_MAX_SET_DYNAMIC];
    uint32_t dynamic_count;
+   /* Every image binding's array size, SORTED ASCENDING — the boundaries a long write spills across.
+    * Capped at the number of textures a set can forward, which is the point past which the extra
+    * bindings have nowhere to go anyway. */
+   struct infinigpu_layout_array arrays[INFINIGPU_MAX_SET_TEXTURES];
+   uint32_t array_count;
 };
 
 struct infinigpu_descriptor_pool {
@@ -722,19 +750,15 @@ struct infinigpu_snap_ubo {
 
 /* One sampled texture bound in a descriptor set: its image + sampler + the dstBinding the sampled image
  * was written at (image@binding, sampler@binding+1). A real material shader binds several. */
-/* How many sampled textures ONE forwarded draw carries, across every bound set.
- *
- * 32 is not a round number: OpenGL 3.1 requires GL_MAX_TEXTURE_IMAGE_UNITS >= 16 in the fragment
- * stage and 16 more in the vertex stage, so 32 is the combined minimum a GL 3.1 driver must honour —
- * and the advertised `maxDescriptorSetSampledImages` says exactly this number
- * (infinigpu_physical_device.c). It was 8, which is what the gather silently truncated a material
- * shader to; the limits block meanwhile advertised 1024. Raising the implementation is the only way
- * to close that gap: under-advertising forfeits GL 3.1, which is this stack's target. */
-#define INFINIGPU_MAX_SET_TEXTURES 32
 struct infinigpu_desc_texture {
    struct infinigpu_image_view *image;
    struct infinigpu_sampler *sampler;
    uint32_t binding;
+   /* Array index inside `binding` — the `i` in `sampler2D tex[N]` (ABI 0.35). A set's slots are keyed
+    * by the PAIR, because a descriptor array puts several textures at ONE binding and keying by
+    * binding alone made every element but the first overwrite the same slot. Zero for the ordinary
+    * non-array descriptor, which is what makes it the same value the wire carried before 0.35. */
+   uint32_t element;
 };
 
 struct infinigpu_descriptor_set {
@@ -794,8 +818,13 @@ struct infinigpu_descriptor_set {
 struct infinigpu_bound_texture {
    struct infinigpu_image *image;      /* the view's image, resolved at capture; NULL ⇒ image-less slot */
    struct infinigpu_sampler *sampler;  /* NULL ⇒ the host's default sampler state */
-   uint32_t set;                       /* the (set, binding) this array index reflects back onto */
+   uint32_t set;                       /* the (set, binding, element) this array index reflects onto */
    uint32_t binding;
+   /* ABI 0.35: the array index inside `binding`. Part of the identity, not a detail of it — a
+    * descriptor array puts several textures at ONE binding, so (set, binding) alone stopped being a
+    * key the moment arrays were carried. It is also memcmp'd by infinigpu_state_differs, so swapping
+    * which element a shader samples splits the segment like any other state change. */
+   uint32_t element;
    /* ABI 0.20: the VIEW's packed tex_swizzle word, resolved at capture alongside its image (0 ⇒
     * identity). The snapshot deliberately keeps values rather than the view pointer, and the swizzle is
     * a value the view owns — capturing only `image` is exactly how the swizzle used to be lost between

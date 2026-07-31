@@ -142,7 +142,7 @@ fn c_cmdlist_encoder_decodes_through_the_host_decoder() {
         swizzle: 0,
         row_pitch: 0,
         // ABI 0.33: no CUSTOM border colour — the preset in `sampler_flags` is authoritative.
-        border_color: [0.0; 4],
+        border_color: [0.0; 4], element: 0,
     }];
     // A UBO at binding 0 composing with the texture at image@1 / sampler@2 (tex_binding=1) — exercises
     // the Phase-2c UBO byte blob (after push-const, before texpix) + the binding-composition fields.
@@ -326,7 +326,7 @@ fn c_cmdlist_encoder_carries_the_abi_021_fields() {
         swizzle: 0,
         row_pitch: 0,
         // ABI 0.33: no CUSTOM border colour — the preset in `sampler_flags` is authoritative.
-        border_color: [0.0; 4],
+        border_color: [0.0; 4], element: 0,
     }];
     // GAP 4: depth test + write + LOAD — the pass opened with a depth loadOp that is not CLEAR, so the
     // host must preserve whatever depth it already holds for this target.
@@ -355,7 +355,7 @@ fn c_cmdlist_encoder_carries_the_abi_021_fields() {
     assert!(t.repeat, "U repeats");
     assert!(!t.repeat_v, "V does NOT repeat — the axes are independent now");
     assert!(!t.clamp_to_border && !t.clamp_to_border_v, "neither axis clamps to border");
-    assert_eq!(t.desc_id, Some((0, 3)), "the 0.19 identity still decodes beside the new bits");
+    assert_eq!(t.desc_id, Some((0, 3, 0)), "the 0.19 identity still decodes beside the new bits");
     assert_eq!(g.blend_constants, [0.0; 4], "an explicit zero constant colour decodes as zero");
 
     // Now the ABSENCE side of all four, in one payload: no blend constants, depth_flags without LOAD,
@@ -371,7 +371,7 @@ fn c_cmdlist_encoder_carries_the_abi_021_fields() {
         swizzle: 0,
         row_pitch: 0,
         // ABI 0.33: no CUSTOM border colour — the preset in `sampler_flags` is authoritative.
-        border_color: [0.0; 4],
+        border_color: [0.0; 4], element: 0,
     }];
     let texpix_old = vec![1u8; 8];
     let payload = guest::encode_forwarded_cmdlist(
@@ -414,8 +414,8 @@ fn c_cmdlist_encoder_two_textures_decode() {
     // decode from texture 0's tail bytes — the exact class of slip that put a 48x48 icon on the GNOME
     // wallpaper quad, only now it would be caught here instead of on screen.
     let texs = [
-        TextureDescWire { width: 1, height: 1, data_len: 4, sampler_flags: sampler_flags::DESC_IDENTITY, format: tex_format::RGBA8_UNORM, set: 2, binding: 128, swizzle: 0, row_pitch: 0, border_color: [0.0; 4] },
-        TextureDescWire { width: 2, height: 1, data_len: 8, sampler_flags: sampler_flags::LINEAR | sampler_flags::DESC_IDENTITY, format: tex_format::RGBA8_UNORM, set: 2, binding: 129, swizzle: 0, row_pitch: 0, border_color: [0.0; 4] },
+        TextureDescWire { width: 1, height: 1, data_len: 4, sampler_flags: sampler_flags::DESC_IDENTITY, format: tex_format::RGBA8_UNORM, set: 2, binding: 128, swizzle: 0, row_pitch: 0, border_color: [0.0; 4], element: 0 },
+        TextureDescWire { width: 2, height: 1, data_len: 8, sampler_flags: sampler_flags::LINEAR | sampler_flags::DESC_IDENTITY, format: tex_format::RGBA8_UNORM, set: 2, binding: 129, swizzle: 0, row_pitch: 0, border_color: [0.0; 4], element: 0 },
     ];
     let payload = guest::encode_forwarded_cmdlist(
         64, 64, [0.0; 4], 0, 0, &vspirv, &fspirv, c"m", c"m", 8, &attrs, &vertex_data, /*instance*/ 0, &[], &[], false, 0, 0,
@@ -435,8 +435,69 @@ fn c_cmdlist_encoder_two_textures_decode() {
     assert!(g.textures[1].linear, "texture 1 sampler (linear)");
     // ABI 0.19: each texture's own identity survives C→Rust. Both live in set 2 one binding apart —
     // the shape a texdesc-stride disagreement would smear across.
-    assert_eq!(g.textures[0].desc_id, Some((2, 128)), "texture 0 (set, binding)");
-    assert_eq!(g.textures[1].desc_id, Some((2, 129)), "texture 1 (set, binding)");
+    assert_eq!(g.textures[0].desc_id, Some((2, 128, 0)), "texture 0 (set, binding)");
+    assert_eq!(g.textures[1].desc_id, Some((2, 129, 0)), "texture 1 (set, binding)");
+}
+
+/// ABI 0.35 descriptor arrays: three textures at ONE binding, told apart only by their array element.
+///
+/// This is the GTK4 shape verbatim — GSK's Vulkan shaders declare `set=0/binding=0` as `sampler2D[3]`
+/// — and it is the case the pre-0.35 wire could not express at all: with `(set, binding)` as the whole
+/// identity these three texdescs were indistinguishable, so the host routed all of them to one
+/// descriptor and left the other two unwritten for the shader to read undefined.
+///
+/// The stride is the sharp edge, as it was for 0.19: the element sits at offset 52, the LAST word of a
+/// 56-byte texdesc, so a C encoder and a Rust decoder that disagreed by one word would read each
+/// texture's element out of its neighbour's border colour — and the result would still decode, just
+/// onto the wrong descriptors. Hence a distinct element per texture rather than 0/0/0.
+#[test]
+fn c_encoder_carries_a_descriptor_array_element_per_texture() {
+    use infinigpu_abi::wire::{sampler_flags, tex_format, vk_vformat, DrawCmdWire, TextureDescWire, VertexAttrWire};
+
+    let vspirv: [u32; 2] = [SPIRV_MAGIC, 0x11];
+    let fspirv: [u32; 2] = [SPIRV_MAGIC, 0x22];
+    let attrs = [VertexAttrWire { location: 0, format: vk_vformat::R32G32_SFLOAT, offset: 0, flags: 0 }];
+    let vertex_data: Vec<u8> = (0u8..24).collect(); // 3 verts × stride 8
+    let draws = [DrawCmdWire { count: 3, instance_count: 1, first: 0, vertex_offset: 0, vp_x: 0.0, vp_y: 0.0, vp_w: 0.0, vp_h: 0.0, sc_x: 0, sc_y: 0, sc_w: 0, sc_h: 0, vp_min_depth: 0.0, vp_max_depth: 0.0, draw_flags: 0, first_instance: 0 }];
+    // One 1x1 texel each, so a stride slip would also scramble the pixels and be caught twice.
+    let px: [u8; 12] = [255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255];
+    let tex = |element, border: f32| TextureDescWire {
+        width: 1,
+        height: 1,
+        data_len: 4,
+        sampler_flags: sampler_flags::DESC_IDENTITY,
+        format: tex_format::RGBA8_UNORM,
+        set: 0,
+        binding: 0,
+        swizzle: 0,
+        row_pitch: 0,
+        // Distinct per texture purely so a one-word stride slip shows up as a WRONG element rather
+        // than an accidentally-right one.
+        border_color: [border; 4],
+        element,
+    };
+    let texs = [tex(0, 0.25), tex(1, 0.5), tex(2, 0.75)];
+    let payload = guest::encode_forwarded_cmdlist(
+        64, 64, [0.0; 4], 0, 0, &vspirv, &fspirv, c"m", c"m", 8, &attrs, &vertex_data, /*instance*/ 0, &[], &[], false, 0, 0,
+        &[], &draws, &texs, &px, &[], 0, /*ssbo*/ &[], 0, /*tex_binding*/ 0, 0,
+        /*color_write_mask*/ 0, /*clear_rect*/ None, /*blend_constants*/ None,
+        /*extras*/ &[],
+        /*stencil*/ None, /*raster_flags2*/ 0, /*xfb*/ (&[], &[], &[]),
+    );
+    let g = decode_forwarded_cmdlist(&payload, CAP)
+        .expect("C descriptor-array cmdlist must decode")
+        .geometry
+        .expect("geometry");
+    assert_eq!(g.textures.len(), 3, "all three array elements survive C→Rust");
+    assert_eq!(
+        g.textures.iter().map(|t| t.desc_id).collect::<Vec<_>>(),
+        vec![Some((0, 0, 0)), Some((0, 0, 1)), Some((0, 0, 2))],
+        "same (set, binding) on all three — the ELEMENT is the only thing telling them apart"
+    );
+    assert_eq!(g.textures[0].rgba, &px[0..4], "element 0's texel");
+    assert_eq!(g.textures[1].rgba, &px[4..8], "element 1's texel");
+    assert_eq!(g.textures[2].rgba, &px[8..12], "element 2's texel");
+    assert_eq!(g.textures[1].border_color, [0.5; 4], "the word before `element` decodes intact");
 }
 
 /// ABI 0.14 texture-by-reference: a `sampler_flags::PIXELS_BY_RESID` texture carries a `res_id` in the
@@ -476,9 +537,9 @@ fn c_cmdlist_encoder_pixels_by_resid_decode() {
             swizzle: 0,
             row_pitch: 0,
             // ABI 0.33: no CUSTOM border colour — the preset in `sampler_flags` is authoritative.
-            border_color: [0.0; 4],
+            border_color: [0.0; 4], element: 0,
         },
-        TextureDescWire { width: 2, height: 1, data_len: 8, sampler_flags: sampler_flags::REPEAT, format: tex_format::RGBA8_UNORM, set: 0, binding: 0, swizzle: 0, row_pitch: 0, border_color: [0.0; 4] },
+        TextureDescWire { width: 2, height: 1, data_len: 8, sampler_flags: sampler_flags::REPEAT, format: tex_format::RGBA8_UNORM, set: 0, binding: 0, swizzle: 0, row_pitch: 0, border_color: [0.0; 4], element: 0 },
     ];
     let payload = guest::encode_forwarded_cmdlist(
         64, 64, [0.0; 4], 0, 0, &vspirv, &fspirv, c"m", c"m", 8, &attrs, &vertex_data, /*instance*/ 0, &[], &[], false, 0, 0,
@@ -493,7 +554,7 @@ fn c_cmdlist_encoder_pixels_by_resid_decode() {
     // Texture 0: referenced by res_id, no inline pixels.
     assert_eq!(g.textures[0].res_id, Some(RES_ID), "by-resid texture carries the res_id (from data_len)");
     assert!(g.textures[0].rgba.is_empty(), "by-resid texture has NO inline pixels");
-    assert_eq!(g.textures[0].desc_id, Some((1, 7)), "PIXELS_BY_RESID and DESC_IDENTITY compose");
+    assert_eq!(g.textures[0].desc_id, Some((1, 7, 0)), "PIXELS_BY_RESID and DESC_IDENTITY compose");
     assert_eq!((g.textures[0].width, g.textures[0].height), (64, 32), "by-resid dims survive");
     assert!(g.textures[0].linear, "by-resid sampler bits coexist with the resid bit (linear on)");
     // Texture 1: inline — proves the by-resid texture consumed 0 bytes, so this landed at pixel offset 0.

@@ -146,9 +146,10 @@ _Static_assert(offsetof(struct DrawCmdWire, draw_flags) == 56, "DrawCmdWire.draw
 _Static_assert(offsetof(struct DrawCmdWire, first_instance) == 60, "DrawCmdWire.first_instance offset");
 /* 0.16: + format (16→20 B); 0.19: + the guest-side (set, binding) the host routes the texture by
  * (20→28 B); 0.20: + the sampled view's component swizzle (28→32 B); 0.27: + the padded row stride
- * (32→36 B); 0.33: + the custom border colour VK_EXT_custom_border_color needs (36→52 B). The older
- * prefix keeps every offset, so only the stride of the texdesc array moved. */
-_Static_assert(sizeof(struct TextureDescWire) == 52, "TextureDescWire size");
+ * (32→36 B); 0.33: + the custom border colour VK_EXT_custom_border_color needs (36→52 B); 0.35: + the
+ * array element inside the binding, which is what makes a descriptor array carryable (52→56 B). The
+ * older prefix keeps every offset, so only the stride of the texdesc array moved. */
+_Static_assert(sizeof(struct TextureDescWire) == 56, "TextureDescWire size");
 _Static_assert(offsetof(struct TextureDescWire, data_len) == 8, "TextureDescWire.data_len offset");
 _Static_assert(offsetof(struct TextureDescWire, sampler_flags) == 12, "TextureDescWire.sampler_flags offset");
 _Static_assert(offsetof(struct TextureDescWire, format) == 16, "TextureDescWire.format offset");
@@ -157,5 +158,6 @@ _Static_assert(offsetof(struct TextureDescWire, binding) == 24, "TextureDescWire
 _Static_assert(offsetof(struct TextureDescWire, swizzle) == 28, "TextureDescWire.swizzle offset");
 _Static_assert(offsetof(struct TextureDescWire, row_pitch) == 32, "TextureDescWire.row_pitch offset");
 _Static_assert(offsetof(struct TextureDescWire, border_color) == 36, "TextureDescWire.border_color offset");
+_Static_assert(offsetof(struct TextureDescWire, element) == 52, "TextureDescWire.element offset");
 
 int main(void) { return 0; }

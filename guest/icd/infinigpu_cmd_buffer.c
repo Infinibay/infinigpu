@@ -528,6 +528,10 @@ infinigpu_capture_bindings(const struct infinigpu_cmd_buffer *cmd,
          snap->textures[n].sampler = t->sampler;
          snap->textures[n].set = s;
          snap->textures[n].binding = t->binding;
+         /* ABI 0.35: which element of `binding`'s array this is. Carried alongside the binding
+          * because a descriptor array puts several textures there and the host writes each at its
+          * own `dstArrayElement`. */
+         snap->textures[n].element = t->element;
          /* ABI 0.20: the VIEW's component mapping. Resolved here for the same reason the image is —
           * the snapshot must hold VALUES, since zink rewrites and recycles the set object before
           * submit. An image-less slot swizzles nothing (it forwards a 1x1 white placeholder). */
@@ -540,7 +544,9 @@ infinigpu_capture_bindings(const struct infinigpu_cmd_buffer *cmd,
       uint32_t j = i;
       while (j > 0 && (snap->textures[j - 1].set > key.set ||
                        (snap->textures[j - 1].set == key.set &&
-                        snap->textures[j - 1].binding > key.binding))) {
+                        (snap->textures[j - 1].binding > key.binding ||
+                         (snap->textures[j - 1].binding == key.binding &&
+                          snap->textures[j - 1].element > key.element))))) {
          snap->textures[j] = snap->textures[j - 1];
          j--;
       }

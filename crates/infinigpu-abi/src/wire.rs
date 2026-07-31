@@ -1582,8 +1582,10 @@ pub mod polygon_mode {
 
 /// One sampled texture in a [`ForwardedCmdListTail`] (in the fixed-array region after the draws).
 /// Its `data_len == width*height*bytes_per_pixel([format])` pixels live in the trailing pixel region,
-/// concatenated in texture order. 32 bytes, 4-aligned (ABI 0.19 appended [`set`](Self::set) +
-/// [`binding`](Self::binding); 0.20 appended [`swizzle`](Self::swizzle)).
+/// concatenated in texture order. 56 bytes, 4-aligned — each ABI appended after the previous last
+/// field, so an older prefix keeps every offset (0.19 [`set`](Self::set) + [`binding`](Self::binding),
+/// 0.20 [`swizzle`](Self::swizzle), 0.27 [`row_pitch`](Self::row_pitch), 0.33
+/// [`border_color`](Self::border_color), 0.35 [`element`](Self::element)).
 #[derive(Debug, Clone, Copy, FromBytes, IntoBytes, Immutable, KnownLayout)]
 #[repr(C)]
 pub struct TextureDescWire {
@@ -1706,6 +1708,30 @@ pub struct TextureDescWire {
     /// SPIR-V and UBO bytes in the same payload, and it buys an explicit per-texture value with no
     /// implicit indexing into a side array — the shape a trailing-array encoding would have forced.
     pub border_color: [f32; 4],
+    /// Array index inside [`binding`](Self::binding) (ABI 0.35) — the `i` in `sampler2D tex[N]`.
+    /// Meaningful on the same terms as [`set`](Self::set)/[`binding`](Self::binding): only when
+    /// [`sampler_flags::DESC_IDENTITY`] is set, since without an identity the host pairs positionally
+    /// and there is no array to index into.
+    ///
+    /// **Absence needs no flag bit.** `0` is "the first element", which is the only thing a pre-0.35
+    /// payload could have meant — the wire had one record per binding, so element 0 was the whole
+    /// array. The field is therefore ignore-safe in VALUE; only the struct SIZE moved (52 → 56 B),
+    /// which the negotiated-minor gate already covers.
+    ///
+    /// **Why the wire needs it.** A descriptor array is core Vulkan 1.0 and the host has always built
+    /// the right LAYOUT for one — its SPIR-V reflection reads the declared `descriptorCount` and puts
+    /// it straight into `VkDescriptorSetLayoutBinding`. What it could not do was fill the array, because
+    /// the wire identified a texture by `(set, binding)` and stopped there, so elements past the first
+    /// were descriptors the shader statically uses and nobody ever wrote. GTK4 is the app that made
+    /// this unmissable: all 21 of GSK's Vulkan fragment shaders declare `set=0/binding=0` and
+    /// `set=1/binding=0` as arrays of THREE combined image samplers, and every GTK4 window on the
+    /// platform painted its titlebar flat white because the element the shader indexed held whatever
+    /// that descriptor slot happened to contain.
+    ///
+    /// The host writes any element of a declared array the guest did NOT bind as a NULL descriptor
+    /// (`VK_EXT_robustness2`'s `nullDescriptor`), so an unbound slot reads as zeros — DEFINED, where
+    /// an unwritten one is not.
+    pub element: u32,
 }
 
 /// Border-colour preset on the wire (the 2-bit sub-field [`sampler_flags::border`] extracts).

@@ -74,8 +74,53 @@ infinigpu_CreateDescriptorSetLayout(VkDevice _device,
       l->dynamic_count++;
    }
 
+   /* Record every IMAGE binding's array size, insertion-sorted ascending for the same reason: a write
+    * that overflows one binding continues into the NEXT binding number, so the lookup walks upwards.
+    * Only the image types, because they are the only descriptors this wire carries per array element. */
+   for (uint32_t i = 0; i < pCreateInfo->bindingCount; i++) {
+      const VkDescriptorSetLayoutBinding *b = &pCreateInfo->pBindings[i];
+      if (b->descriptorType != VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER &&
+          b->descriptorType != VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE &&
+          b->descriptorType != VK_DESCRIPTOR_TYPE_SAMPLER)
+         continue;
+      if (b->descriptorCount == 0)
+         continue;
+      if (l->array_count >= INFINIGPU_MAX_SET_TEXTURES) {
+         /* More distinct image bindings in one set than a forwarded draw can carry textures, so the
+          * ones past the cap have no slot on the wire either. Missing their SIZE only costs the spill
+          * boundary, which is why this is a weaker report than the dynamic-binding one above. */
+         IGPU_UNIMPLEMENTED_ONCE("more image bindings in one set than a forwarded draw can carry",
+                                 "a write spilling past the last recorded binding stays on it");
+         break;
+      }
+      uint32_t at = l->array_count;
+      while (at > 0 && l->arrays[at - 1].binding > b->binding) {
+         l->arrays[at] = l->arrays[at - 1];
+         at--;
+      }
+      l->arrays[at] = (struct infinigpu_layout_array){
+         .binding = b->binding,
+         .count = b->descriptorCount,
+      };
+      l->array_count++;
+   }
+
    *pSetLayout = vk_descriptor_set_layout_to_handle(&l->vk);
    return VK_SUCCESS;
+}
+
+/* The array size `binding` was DECLARED with, or 0 if this layout never mentioned it (or the set was
+ * allocated without one). 0 means "unknown", and every caller treats that as "no boundary here" —
+ * which is right: with no declared size there is nothing to spill past. */
+static uint32_t
+infinigpu_layout_array_size(const struct infinigpu_descriptor_set_layout *l, uint32_t binding)
+{
+   if (!l)
+      return 0;
+   for (uint32_t i = 0; i < l->array_count; i++)
+      if (l->arrays[i].binding == binding)
+         return l->arrays[i].count;
+   return 0;
 }
 
 VKAPI_ATTR void VKAPI_CALL
@@ -434,15 +479,21 @@ infinigpu_FreeDescriptorSets(VkDevice _device, VkDescriptorPool _pool,
    return VK_SUCCESS;
 }
 
-/* Find the texture slot for image-binding `binding`, creating it (image/sampler NULL) if absent.
- * Returns NULL only when the set is already full (INFINIGPU_MAX_SET_TEXTURES) — a fail-safe drop. The
- * slots are keyed by the sampled-image dstBinding; a separate SAMPLER write at `binding+1` pairs with
- * the image slot at `binding` (the host's image@b / sampler@b+1 layout). */
+/* Find the texture slot for image-binding `binding`, array element `element`, creating it
+ * (image/sampler NULL) if absent. Returns NULL only when the set is already full
+ * (INFINIGPU_MAX_SET_TEXTURES) — a fail-safe drop. A separate SAMPLER write at `binding+1` pairs with
+ * the image slot at `binding` (the host's image@b / sampler@b+1 layout).
+ *
+ * KEYED BY THE PAIR since ABI 0.35. A descriptor array puts N textures at ONE binding, so keying by
+ * binding alone made every element after the first land on the same slot — and since the wire had one
+ * record per binding, the elements past the first had nowhere to go at all. GTK4 is what made that
+ * unmissable: GSK's Vulkan shaders declare `set=0/binding=0` and `set=1/binding=0` as arrays of three
+ * combined image samplers, so two thirds of the descriptors the shader indexes were never written. */
 static struct infinigpu_desc_texture *
-infinigpu_tex_slot(struct infinigpu_descriptor_set *set, uint32_t binding)
+infinigpu_tex_slot(struct infinigpu_descriptor_set *set, uint32_t binding, uint32_t element)
 {
    for (uint32_t i = 0; i < set->texture_count; i++)
-      if (set->textures[i].binding == binding)
+      if (set->textures[i].binding == binding && set->textures[i].element == element)
          return &set->textures[i];
    if (set->texture_count >= INFINIGPU_MAX_SET_TEXTURES)
       return NULL;
@@ -450,6 +501,7 @@ infinigpu_tex_slot(struct infinigpu_descriptor_set *set, uint32_t binding)
    t->image = NULL;
    t->sampler = NULL;
    t->binding = binding;
+   t->element = element;
    return t;
 }
 
@@ -544,29 +596,27 @@ infinigpu_report_unsupported_descriptor(VkDescriptorType type)
            infinigpu_descriptor_type_name(type));
 }
 
-/* Capture ONE descriptor's resource into the set, keyed by binding number so the host can build a
- * layout that places it where the shader declares it. Shared by the plain-write path
+/* Capture ONE descriptor's resource into the set, keyed by (binding, array element) so the host can
+ * build a layout that places it where the shader declares it. Shared by the plain-write path
  * (vkUpdateDescriptorSets) and the template path (vkUpdateDescriptorSetWithTemplate): `img` and
  * `buf` point at the source VkDescriptorImageInfo / VkDescriptorBufferInfo — only the one matching
  * `type` is read. A separate SAMPLER at `b+1` pairs with the image at `b` (host layout image@b,
- * sampler@b+1).
+ * sampler@b+1), at the SAME array element.
  *
- * ONE RESOURCE PER BINDING, by construction: the forwarded wire (`ForwardedCmdListTail`, ABI 0.13)
- * describes each binding with a single record, so a descriptor ARRAY has nowhere to go — every
- * element but the first is dropped. That is a wire limit, not an oversight, and raising it is an ABI
- * change. What matters here is that every drop is ANNOUNCED: a descriptor silently pointing at the
- * wrong resource renders plausible-looking wrong pixels, which is the most expensive kind of bug to
- * chase in this stack. */
+ * `element` is the array index inside `dstBinding` (ABI 0.35); `0` for an ordinary non-array
+ * descriptor. Only the image types carry it — a buffer descriptor array has no record on this wire,
+ * and the buffer cases below still report rather than pretend.  */
 static void
 infinigpu_apply_descriptor(struct infinigpu_descriptor_set *set, VkDescriptorType type,
-                           uint32_t dstBinding, const VkDescriptorImageInfo *img,
+                           uint32_t dstBinding, uint32_t element,
+                           const VkDescriptorImageInfo *img,
                            const VkDescriptorBufferInfo *buf)
 {
    switch (type) {
    case VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER: {
       if (!img)
          break;
-      struct infinigpu_desc_texture *t = infinigpu_tex_slot(set, dstBinding);
+      struct infinigpu_desc_texture *t = infinigpu_tex_slot(set, dstBinding, element);
       if (!t)
          break;
       if (img->imageView)
@@ -578,7 +628,7 @@ infinigpu_apply_descriptor(struct infinigpu_descriptor_set *set, VkDescriptorTyp
    case VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE: {
       if (!img || !img->imageView)
          break;
-      struct infinigpu_desc_texture *t = infinigpu_tex_slot(set, dstBinding);
+      struct infinigpu_desc_texture *t = infinigpu_tex_slot(set, dstBinding, element);
       if (t)
          t->image = infinigpu_image_view_from_handle(img->imageView);
       break;
@@ -587,13 +637,23 @@ infinigpu_apply_descriptor(struct infinigpu_descriptor_set *set, VkDescriptorTyp
       /* A separate sampler pairs with the image one binding lower (host layout: image@b, sampler@b+1). */
       if (!img || !img->sampler || dstBinding == 0)
          break;
-      struct infinigpu_desc_texture *t = infinigpu_tex_slot(set, dstBinding - 1);
+      struct infinigpu_desc_texture *t = infinigpu_tex_slot(set, dstBinding - 1, element);
       if (t)
          t->sampler = infinigpu_sampler_from_handle(img->sampler);
       break;
    }
    case VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER:
    case VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC:
+      /* The buffer slots are keyed by binding alone: `infinigpu_desc_ubo` has no element, and the
+       * wire's UBO record has no array index either. Element 0 is therefore the only one with a home,
+       * and a higher element would land on top of it. Say so — an array of uniform blocks resolving
+       * to its first member is wrong pixels with a clean log, which is the failure this ICD refuses
+       * to produce quietly. (Images ARE per-element since 0.35; this is the buffer half.) */
+      if (element != 0) {
+         IGPU_UNIMPLEMENTED_ONCE("an ARRAY of uniform buffers in one binding",
+                                 "every element after the first is dropped");
+         break;
+      }
       /* A UBO (per-frame matrices, a material/colour block, etc.). Keyed by binding so a set with
        * several (zink binds an MVP@0 for the VS + a colour@4 for the FS) keeps them all. The DYNAMIC
        * form differs only in where the final offset comes from: this write supplies the base, and
@@ -624,6 +684,12 @@ infinigpu_apply_descriptor(struct infinigpu_descriptor_set *set, VkDescriptorTyp
        * SAME binding updates in place — that is an ordinary rebind, and zink does it every frame.
        * A DIFFERENT binding is a second storage buffer the wire cannot carry: dropped, and said out
        * loud, because last-wins would make which SSBO the shader sees depend on update order. */
+      if (element != 0) {
+         /* Same as the UBO half above: one storage-buffer record on the wire, keyed by binding. */
+         IGPU_UNIMPLEMENTED_ONCE("an ARRAY of storage buffers in one binding",
+                                 "every element after the first is dropped");
+         break;
+      }
       if (buf && buf->buffer) {
          if (set->ssbo_base && set->ssbo_binding != dstBinding) {
             IGPU_UNIMPLEMENTED_ONCE("more than one STORAGE_BUFFER in a descriptor set",
@@ -650,6 +716,37 @@ infinigpu_apply_descriptor(struct infinigpu_descriptor_set *set, VkDescriptorTyp
    }
 }
 
+/* Apply ONE write's whole run of `count` descriptors, starting at (`dstBinding`, `dstArrayElement`).
+ *
+ * Vulkan does not define a write as landing on a single binding. `descriptorCount` elements are
+ * consumed from `dstArrayElement` onwards, and when they run past the END of `dstBinding`'s declared
+ * array the remainder CONTINUES at element 0 of `dstBinding + 1`, and so on — so one write can cover
+ * several bindings. The layout is the only thing that knows where those boundaries are, which is why
+ * `infinigpu_layout_array_size` exists; a binding it has no size for has no boundary either, so the
+ * run simply keeps counting up inside it.
+ *
+ * `pImageInfo` and `pBufferInfo` are arrays of `count` when the descriptor type reads them, so element
+ * `i` of the run reads element `i` of the array. Only the one matching the type is dereferenced. */
+static void
+infinigpu_apply_descriptor_run(struct infinigpu_descriptor_set *set, VkDescriptorType type,
+                               uint32_t dstBinding, uint32_t dstArrayElement, uint32_t count,
+                               const VkDescriptorImageInfo *img,
+                               const VkDescriptorBufferInfo *buf)
+{
+   uint32_t binding = dstBinding;
+   uint32_t element = dstArrayElement;
+   for (uint32_t i = 0; i < count; i++) {
+      uint32_t size;
+      while ((size = infinigpu_layout_array_size(set->layout, binding)) != 0 && element >= size) {
+         binding++;
+         element = 0;
+      }
+      infinigpu_apply_descriptor(set, type, binding, element, img ? &img[i] : NULL,
+                                 buf ? &buf[i] : NULL);
+      element++;
+   }
+}
+
 VKAPI_ATTR void VKAPI_CALL
 infinigpu_UpdateDescriptorSets(VkDevice _device, uint32_t descriptorWriteCount,
                                const VkWriteDescriptorSet *pDescriptorWrites,
@@ -661,19 +758,8 @@ infinigpu_UpdateDescriptorSets(VkDevice _device, uint32_t descriptorWriteCount,
       VK_FROM_HANDLE(infinigpu_descriptor_set, set, wr->dstSet);
       if (!set || wr->descriptorCount == 0)
          continue;
-      /* One record per binding on the wire, so only element 0 has a home. A write that covers more
-       * than one element is a descriptor array (or, per the spec, a run that spills into the
-       * following bindings — indistinguishable from here without the set layout's array sizes). The
-       * elements past the first are dropped; say so, because a texture array that quietly resolves to
-       * its first slice renders wrong pixels rather than failing. */
-      if (wr->descriptorCount > 1)
-         IGPU_UNIMPLEMENTED_ONCE("descriptor arrays (a write covering several elements)",
-                                 "only the first element of each write reaches the shader");
-      if (wr->dstArrayElement != 0)
-         IGPU_UNIMPLEMENTED_ONCE("a descriptor write starting past array element 0",
-                                 "it lands on the binding itself, displacing element 0");
-      infinigpu_apply_descriptor(set, wr->descriptorType, wr->dstBinding,
-                                 wr->pImageInfo, wr->pBufferInfo);
+      infinigpu_apply_descriptor_run(set, wr->descriptorType, wr->dstBinding, wr->dstArrayElement,
+                                     wr->descriptorCount, wr->pImageInfo, wr->pBufferInfo);
    }
 
    /* Descriptor copies would move bindings between sets; unused by the apps we forward today. */
@@ -701,16 +787,24 @@ infinigpu_UpdateDescriptorSetWithTemplate(VkDevice _device, VkDescriptorSet desc
       const struct vk_descriptor_template_entry *entry = &templ->entries[e];
       if (entry->array_count == 0)
          continue;
-      /* Element 0 only, matching vkUpdateDescriptorSets above: one record per binding on the wire.
-       * Walking every element instead would land them all on the same binding and leave the LAST one
-       * standing, so which slice a texture array resolved to would depend on the template's element
-       * order — same pixels-are-wrong-and-nobody-said-so failure, harder to spot. */
-      if (entry->array_count > 1)
-         IGPU_UNIMPLEMENTED_ONCE("descriptor arrays in an update template",
-                                 "only the first element of each entry reaches the shader");
-      const char *p = (const char *)pData + entry->offset;
-      infinigpu_apply_descriptor(set, entry->type, entry->binding,
-                                 (const VkDescriptorImageInfo *)p,
-                                 (const VkDescriptorBufferInfo *)p);
+      /* An entry's elements are NOT contiguous in `pData` the way a write's `pImageInfo` array is:
+       * element `i` lives at `offset + i * stride`, the caller's own packing. So the run is walked
+       * here and each element applied individually, rather than handed to
+       * `infinigpu_apply_descriptor_run` as an array — but the spill rule is the same one, so the
+       * binding/element bookkeeping mirrors it exactly. */
+      uint32_t binding = entry->binding;
+      uint32_t element = entry->array_element;
+      for (uint32_t i = 0; i < entry->array_count; i++) {
+         uint32_t size;
+         while ((size = infinigpu_layout_array_size(set->layout, binding)) != 0 && element >= size) {
+            binding++;
+            element = 0;
+         }
+         const char *p = (const char *)pData + entry->offset + (size_t)i * entry->stride;
+         infinigpu_apply_descriptor(set, entry->type, binding, element,
+                                    (const VkDescriptorImageInfo *)p,
+                                    (const VkDescriptorBufferInfo *)p);
+         element++;
+      }
    }
 }

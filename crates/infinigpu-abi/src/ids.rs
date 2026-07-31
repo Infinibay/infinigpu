@@ -389,7 +389,24 @@ pub const ABI_MAJOR: u16 = 0;
 /// record time. It is a side array rather than three more words on [`crate::wire::DrawCmdWire`]
 /// because draws are the hot path and this is rare: a compositor frame carries hundreds of draws and
 /// would pay for a feature it never uses.
-pub const ABI_MINOR: u16 = 34;
+///
+/// v35 makes DESCRIPTOR ARRAYS real. [`crate::wire::TextureDescWire`] grows
+/// [`element`](crate::wire::TextureDescWire::element) (32 → 36 B): the array index inside its
+/// `binding`, so a set can carry `sampler2D tex[N]` instead of one texture per binding. `0` is the
+/// only value a pre-0.35 guest could have meant, so the field is ignore-safe in VALUE — but the
+/// struct SIZE changed, so gate on `negotiated_minor >= 35` as always.
+///
+/// **Why it had to be built rather than announced.** The ICD reported the drop out loud
+/// (`"descriptor arrays … only the first element of each write reaches the shader"`), which this
+/// audit accepts as an end state only when the limit is genuine. It was not: descriptor arrays are
+/// core Vulkan 1.0, and the host already built the right layout — its SPIR-V reflection passes the
+/// declared `descriptorCount` straight into `VkDescriptorSetLayoutBinding`. Only the wire and the
+/// guest's slot table were keyed by binding alone. The cost of leaving it was every GTK4 window on
+/// the platform: GSK's Vulkan renderer declares `set=0/binding=0` and `set=1/binding=0` as arrays of
+/// THREE combined image samplers in all 21 of its fragment shaders, so elements 1 and 2 were
+/// descriptors the shader statically uses and nobody wrote — undefined, not empty, and on screen it
+/// read as window chrome painted flat white.
+pub const ABI_MINOR: u16 = 35;
 
 /// Packed `ABI_VERSION` register value (`major << 16 | minor`).
 pub const fn abi_version() -> u32 {

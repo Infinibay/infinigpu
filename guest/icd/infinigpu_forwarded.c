@@ -47,7 +47,7 @@ _Static_assert(sizeof(struct DrawCmdWire) == 64, "DrawCmdWire is 64 bytes");
  * (the custom border colour), each appended after
  * the previous last field. The array is memcpy'd wholesale below, so the stride is the only thing that
  * has to agree with the host — assert it. */
-_Static_assert(sizeof(struct TextureDescWire) == 52, "TextureDescWire is 52 bytes");
+_Static_assert(sizeof(struct TextureDescWire) == 56, "TextureDescWire is 56 bytes");
 /* ABI 0.24 batch header — the one struct added by segment batching. */
 _Static_assert(sizeof(struct ForwardedBatchTail) == 16, "ForwardedBatchTail is 16 bytes");
 _Static_assert(offsetof(struct ForwardedBatchTail, data_offset) == 4, "batch data_offset@4");

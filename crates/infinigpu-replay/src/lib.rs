@@ -625,16 +625,21 @@ pub struct Texture<'a> {
     /// [`vk::Format::R8G8B8A8_UNORM`] for the classic RGBA8 texture.
     pub format: vk::Format,
     pub sampler: SamplerCfg,
-    /// The descriptor `(set, binding)` the GUEST bound this texture at (ABI 0.19), when the wire
-    /// carried it (`sampler_flags::DESC_IDENTITY`). `None` ⇒ no identity — a pre-0.19 payload or an
-    /// in-process caller that doesn't bind through descriptor sets — and the frame falls back to the
-    /// historical positional pairing (texture `i` → the `i`-th declared sampler).
+    /// The descriptor `(set, binding, array element)` the GUEST bound this texture at (ABI 0.19 for the
+    /// pair, 0.35 for the element), when the wire carried it (`sampler_flags::DESC_IDENTITY`). `None` ⇒
+    /// no identity — a pre-0.19 payload or an in-process caller that doesn't bind through descriptor
+    /// sets — and the frame falls back to the historical positional pairing (texture `i` → the `i`-th
+    /// declared sampler).
     ///
     /// The identity is what makes the routing correct: the guest forwards every texture bound in every
     /// set, the pipeline samples only some of them, and under positional routing one unsampled texture
     /// shifted every later one onto the wrong sampler — the GNOME desktop background quad sampling a
     /// 48x48 icon atlas magnified over 1920x1080 (item-6).
-    pub desc_id: Option<(u32, u32)>,
+    ///
+    /// The ELEMENT joined the key in 0.35 because `(set, binding)` stopped being unique the moment the
+    /// wire could carry descriptor arrays: `sampler2D tex[3]` is three textures at one binding, and
+    /// routing them by the pair alone would have made two of the three collide and be dropped.
+    pub desc_id: Option<(u32, u32, u32)>,
     /// Component swizzle for the sampled image view (ABI 0.20) — the guest's
     /// `VkImageViewCreateInfo::components`, already mapped from the wire's
     /// [`tex_swizzle`](infinigpu_abi::wire::tex_swizzle) word. The all-zero `VkComponentMapping`
@@ -1894,14 +1899,22 @@ impl DescriptorSig {
 
     /// The sampler slots the frame's forwarded textures map onto, in `(set, binding)` order —
     /// combined samplers (zink) and separate sampled images (the naga/DXVK shape) alike.
-    fn sampler_slots(&self) -> Vec<ReflectedRes> {
+    fn sampler_slots(&self) -> Vec<SamplerSlot> {
         self.res
             .iter()
             .filter(|r| {
                 r.ty == vk::DescriptorType::COMBINED_IMAGE_SAMPLER
                     || r.ty == vk::DescriptorType::SAMPLED_IMAGE
             })
-            .copied()
+            .flat_map(|r| {
+                // ONE SLOT PER ARRAY ELEMENT (ABI 0.35). `sampler2D tex[3]` is one reflected resource
+                // and THREE descriptors, each needing its own write — and each, if left unwritten
+                // while the shader indexes it, undefined. Expanding here is what puts every element
+                // through the same claim/pad/write machinery a plain binding already went through.
+                // `count` is `1` for a non-array declaration, so nothing about that case changes.
+                let (set, binding, ty) = (r.set, r.binding, r.ty);
+                (0..r.count.max(1)).map(move |element| SamplerSlot { set, binding, element, ty })
+            })
             .collect()
     }
 
@@ -1913,6 +1926,22 @@ impl DescriptorSig {
             .iter()
             .any(|r| r.set == set && r.binding == binding && r.ty == vk::DescriptorType::SAMPLER)
     }
+}
+
+/// ONE descriptor a shader declares for a sampled texture — a single array ELEMENT of a reflected
+/// binding, not the binding itself.
+///
+/// The distinction is the whole of ABI 0.35. A reflected resource carries a `count`, and a binding
+/// with `count > 1` is `sampler2D tex[N]`: N separate descriptors that each need their own write and
+/// each read UNDEFINED if left unwritten while the shader indexes them. Routing at binding
+/// granularity wrote element 0 and left the rest to whatever the recycled descriptor pool held.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct SamplerSlot {
+    set: u32,
+    binding: u32,
+    /// Array index inside `binding`; `0` for a plain, non-array declaration.
+    element: u32,
+    ty: vk::DescriptorType,
 }
 
 /// Which forwarded texture ends up in which reflected sampler slot — the ABI 0.19 routing decision.
@@ -1951,17 +1980,17 @@ struct SlotClaims {
 /// dense or contiguous slot space would silently mis-route. `claim` is indexed by a slot's POSITION in
 /// `slots` (dense by construction), never by its binding number.
 fn claim_sampler_slots(
-    slots: &[ReflectedRes],
-    ids: impl Iterator<Item = Option<(u32, u32)>>,
+    slots: &[SamplerSlot],
+    ids: impl Iterator<Item = Option<(u32, u32, u32)>>,
     by_identity: bool,
 ) -> SlotClaims {
     let mut out = SlotClaims { claim: vec![None; slots.len()], ..Default::default() };
     for (i, id) in ids.enumerate() {
         let want = if by_identity {
             match id {
-                Some((set, binding)) => {
-                    slots.iter().position(|r| r.set == set && r.binding == binding)
-                }
+                Some((set, binding, element)) => slots
+                    .iter()
+                    .position(|r| r.set == set && r.binding == binding && r.element == element),
                 None => {
                     out.anonymous += 1;
                     None
@@ -3580,6 +3609,9 @@ struct FrameDescriptors {
 struct TexSlot {
     set: vk::DescriptorSet,
     binding: u32,
+    /// Array element inside `binding` — the write's `dstArrayElement` (ABI 0.35). `0` for a plain
+    /// declaration, which is what every write was before arrays could be carried.
+    element: u32,
     combined: bool,
 }
 
@@ -10120,6 +10152,7 @@ impl HostGpu {
                 let writes = [vk::WriteDescriptorSet::default()
                     .dst_set(slot.set)
                     .dst_binding(slot.binding)
+                    .dst_array_element(slot.element)
                     .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
                     .image_info(&info)];
                 self.device.update_descriptor_sets(&writes, &[]);
@@ -10133,11 +10166,16 @@ impl HostGpu {
                 vk::WriteDescriptorSet::default()
                     .dst_set(slot.set)
                     .dst_binding(slot.binding)
+                    .dst_array_element(slot.element)
                     .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
                     .image_info(&img_info),
                 vk::WriteDescriptorSet::default()
                     .dst_set(slot.set)
                     .dst_binding(slot.binding.saturating_add(1))
+                    // The paired SAMPLER lives at the SAME array element of the next binding: the
+                    // guest writes image@b[i] and sampler@(b+1)[i], so the pair has to stay aligned
+                    // in both coordinates or a two-array split declaration would cross-pair.
+                    .dst_array_element(slot.element)
                     .descriptor_type(vk::DescriptorType::SAMPLER)
                     .image_info(&smp_info),
             ];
@@ -10745,7 +10783,7 @@ impl HostGpu {
                         if !combined && !sig.declares_sampler(r.set, r.binding.saturating_add(1)) {
                             return None;
                         }
-                        Some(TexSlot { set, binding: r.binding, combined })
+                        Some(TexSlot { set, binding: r.binding, element: r.element, combined })
                     })
                     .collect();
 
@@ -10818,7 +10856,7 @@ impl HostGpu {
                             rgba: &WHITE_1X1,
                             format: vk::Format::R8G8B8A8_UNORM,
                             sampler: SamplerCfg::default(),
-                            desc_id: Some((slots[s].set, slots[s].binding)),
+                            desc_id: Some((slots[s].set, slots[s].binding, slots[s].element)),
                             // An unclaimed slot's placeholder samples one opaque-white texel; no
                             // swizzle can improve on that, and identity keeps it a single cache entry.
                             swizzle: vk::ComponentMapping::default(),
@@ -13266,12 +13304,11 @@ mod tests {
     /// dropped, and every other texture lands where the guest bound it.
     #[test]
     fn textures_bind_by_identity_not_by_position() {
-        let slot = |set, binding| ReflectedRes {
+        let slot = |set, binding| SamplerSlot {
             set,
             binding,
+            element: 0,
             ty: vk::DescriptorType::COMBINED_IMAGE_SAMPLER,
-            count: 1,
-            stages: vk::ShaderStageFlags::FRAGMENT,
         };
         // Deliberately SPARSE: nothing is declared between binding 0 and 128, so anything that indexed
         // by binding number (rather than by an exact match) would break here.
@@ -13279,7 +13316,7 @@ mod tests {
 
         // Texture 0 is bound at (2, 0) — a slot from an earlier draw's shader that this pipeline never
         // declares, and the lowest binding, so it sorts first. 1 and 2 are the ones actually sampled.
-        let ids = [Some((2, 0)), Some((2, 128)), Some((2, 129))];
+        let ids = [Some((2, 0, 0)), Some((2, 128, 0)), Some((2, 129, 0))];
         let c = claim_sampler_slots(&slots, ids.into_iter(), true);
         assert_eq!(c.pick, vec![None, Some(0), Some(1)], "the unsampled texture is dropped, not shifted");
         assert_eq!(c.claim, vec![Some(1), Some(2)], "every declared slot gets the texture bound there");
@@ -13291,30 +13328,92 @@ mod tests {
         assert_eq!(c.pick, vec![Some(0), Some(1), None], "positional: everything shifted by one");
 
         // Order on the wire is irrelevant now — identity, not index, decides.
-        let c = claim_sampler_slots(&slots, [Some((2, 129)), Some((2, 128))].into_iter(), true);
+        let c = claim_sampler_slots(&slots, [Some((2, 129, 0)), Some((2, 128, 0))].into_iter(), true);
         assert_eq!(c.pick, vec![Some(1), Some(0)], "reversed wire order still routes correctly");
 
         // Fewer forwarded than declared: slot 1 stays unclaimed so the caller pads it with 1x1 white
         // (an unwritten descriptor would sample the previous draw's image out of recycled pool memory).
-        let c = claim_sampler_slots(&slots, [Some((2, 128))].into_iter(), true);
+        let c = claim_sampler_slots(&slots, [Some((2, 128, 0))].into_iter(), true);
         assert_eq!(c.claim, vec![Some(0), None], "an unclaimed declared slot is reported for padding");
 
         // Two textures claiming one identity (malformed — the guest gathers each (set, binding) once):
         // first writer wins, the loser is dropped rather than overwriting a good descriptor.
-        let c = claim_sampler_slots(&slots, [Some((2, 128)), Some((2, 128))].into_iter(), true);
+        let c = claim_sampler_slots(&slots, [Some((2, 128, 0)), Some((2, 128, 0))].into_iter(), true);
         assert_eq!(c.pick, vec![Some(0), None]);
         assert_eq!(c.collided, 1, "a duplicate identity IS an anomaly worth reporting");
 
         // An identity-carrying frame with one texture that has none: dropped and counted. There is no
         // index left to fall back on once its neighbours have been routed by identity.
-        let c = claim_sampler_slots(&slots, [Some((2, 128)), None].into_iter(), true);
+        let c = claim_sampler_slots(&slots, [Some((2, 128, 0)), None].into_iter(), true);
         assert_eq!(c.pick, vec![Some(0), None]);
         assert_eq!(c.anonymous, 1);
 
         // No slots at all (an untextured pipeline): everything drops, nothing panics on the empty vec.
-        let c = claim_sampler_slots(&[], [Some((2, 128))].into_iter(), true);
+        let c = claim_sampler_slots(&[], [Some((2, 128, 0))].into_iter(), true);
         assert_eq!(c.pick, vec![None]);
         assert!(c.claim.is_empty());
+    }
+
+    /// ABI 0.35: a DESCRIPTOR ARRAY is N slots, and each element routes to its own.
+    ///
+    /// This is the shape GTK4 binds. All 21 of GSK's Vulkan fragment shaders declare
+    /// `set=0/binding=0` and `set=1/binding=0` as `sampler2D[3]`, so a single binding is three
+    /// descriptors — and routing at BINDING granularity gave the three textures one slot between
+    /// them. The failure was not a dropped texture: two of the three descriptors were then never
+    /// written at all, and a descriptor a shader statically uses but nobody wrote is UNDEFINED, so
+    /// the shader sampled whatever the recycled pool held. On screen that was every GTK4 window's
+    /// titlebar painted flat white.
+    ///
+    /// Pinned on both halves, because either one alone still loses the array: `sampler_slots` must
+    /// EXPAND the count into one slot per element, and the claim must MATCH on the element.
+    #[test]
+    fn a_sampler_array_is_one_slot_per_element_and_each_element_routes_to_its_own() {
+        let sig = DescriptorSig::new(
+            vec![
+                ReflectedRes {
+                    set: 0,
+                    binding: 0,
+                    ty: vk::DescriptorType::COMBINED_IMAGE_SAMPLER,
+                    count: 3,
+                    stages: vk::ShaderStageFlags::FRAGMENT,
+                },
+                ReflectedRes {
+                    set: 1,
+                    binding: 0,
+                    ty: vk::DescriptorType::COMBINED_IMAGE_SAMPLER,
+                    count: 3,
+                    stages: vk::ShaderStageFlags::FRAGMENT,
+                },
+            ],
+            true,
+        );
+        let slots = sig.sampler_slots();
+        assert_eq!(slots.len(), 6, "two arrays of three are SIX descriptors, not two");
+        assert_eq!(
+            slots.iter().map(|s| (s.set, s.binding, s.element)).collect::<Vec<_>>(),
+            vec![(0, 0, 0), (0, 0, 1), (0, 0, 2), (1, 0, 0), (1, 0, 1), (1, 0, 2)],
+            "each element is its own slot, in declaration then element order"
+        );
+
+        // The guest binds all three elements of set 0's array and one of set 1's.
+        let ids = [Some((0, 0, 0)), Some((0, 0, 1)), Some((0, 0, 2)), Some((1, 0, 1))];
+        let c = claim_sampler_slots(&slots, ids.into_iter(), true);
+        assert_eq!(
+            c.pick,
+            vec![Some(0), Some(1), Some(2), Some(4)],
+            "every element lands on its own descriptor, including the one bound out of order"
+        );
+        assert_eq!(
+            c.collided, 0,
+            "keying by (set, binding) alone made elements 1 and 2 collide with element 0 — the \
+             defect this pins. Two of the three then went unwritten and read undefined."
+        );
+        assert_eq!(
+            c.claim,
+            vec![Some(0), Some(1), Some(2), None, Some(3), None],
+            "the elements nothing bound are reported unclaimed so the caller pads them; leaving \
+             them out of `slots` entirely is what let them stay undefined"
+        );
     }
 
     /// ABI 0.20 swizzle: the wire word → `VkComponentMapping`, including the zero-is-identity rule that
@@ -17488,7 +17587,7 @@ fn main(@location(0) c: vec3<f32>) -> @location(0) vec4<f32> {
             rgba: &a,
             format: vk::Format::R8G8B8A8_UNORM,
             sampler: SamplerCfg { linear: true, repeat: true, ..SamplerCfg::default() },
-            desc_id: Some((2, 128)),
+            desc_id: Some((2, 128, 0)),
             swizzle: vk::ComponentMapping::default(),
             row_pitch: 0,
             ident: None,
@@ -19882,7 +19981,7 @@ fn main(@location(0) c: vec3<f32>) -> @location(0) vec4<f32> {
                         rgba: px,
                         format: vk::Format::R8G8B8A8_UNORM,
                         sampler: nearest,
-                        desc_id: Some((0, 1)),
+                        desc_id: Some((0, 1, 0)),
                         swizzle: vk::ComponentMapping::default(),
                         row_pitch: 0,
                         ident: None,
