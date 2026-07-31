@@ -5574,12 +5574,67 @@ impl HostGpu {
         // silently failed to arrive produces a pipeline that builds, runs, and draws the wrong
         // variant, which is invisible in every other instrument.
         if let Some(spec) = draw.spec {
+            // The VALUES, not just the entries. A118 proved the constants ARRIVE; it did not prove
+            // they arrive RIGHT, and the two failures look identical from outside — a specialization
+            // is consumed at compile time, so a wrong value produces a pipeline that builds, runs,
+            // and silently executes a different variant. GSK's three (GSK_FLAGS carrying the clip
+            // mode, GSK_COLOR_STATES, GSK_VARIATION) select which branch the fragment shader takes,
+            // and a wrong clip mode is one of the few things that can make a correct draw with
+            // correct vertex data produce no pixels at all (A119).
+            let val = |e: &SpecEntry| -> String {
+                let (o, n) = (e.offset as usize, e.size as usize);
+                match spec.data.get(o..o + n) {
+                    Some(b) if n == 4 => format!("{}", u32::from_le_bytes([b[0], b[1], b[2], b[3]])),
+                    Some(b) => format!("{b:02x?}"),
+                    None => "OUT-OF-RANGE".into(),
+                }
+            };
             log::info!(
                 "[SPEC] vs={:?} fs={:?} data={}B",
-                spec.vs.iter().map(|e| (e.id, e.offset, e.size)).collect::<Vec<_>>(),
-                spec.fs.iter().map(|e| (e.id, e.offset, e.size)).collect::<Vec<_>>(),
+                spec.vs.iter().map(|e| (e.id, val(e))).collect::<Vec<_>>(),
+                spec.fs.iter().map(|e| (e.id, val(e))).collect::<Vec<_>>(),
                 spec.data.len()
             );
+        }
+        // The VERTEX INPUT this pipeline was built with, and the first instance element it will read
+        // through it. Same cache-miss path and same reason as `[SPEC]`: a headless host has no other
+        // view of what it built, and A119 turns on a question no other instrument answers — whether a
+        // multi-location attribute (GSK's `mat3x4 in_outline`, locations 0..2) arrives with the values
+        // the shader needs, or as a degenerate rect whose SDF yields zero coverage everywhere. The
+        // FIRST element is enough: every instance in a segment shares the layout, and a rect of zeros
+        // is unmistakable next to one with real coordinates.
+        if let Some(g) = draw.geometry.as_ref() {
+            let inst_f32: Vec<f32> = g
+                .instance_data
+                .chunks_exact(4)
+                .take((g.instance_stride as usize / 4).min(16))
+                .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                .collect();
+            log::info!(
+                "[VIN] vs={:016x} attrs={:?} vstride={} istride={} draws={} first={:?} inst0={:.1?}",
+                hash_spirv(draw.vertex_spirv),
+                g.attrs
+                    .iter()
+                    .map(|a| (a.location, u32::from(a.per_instance), a.format, a.offset))
+                    .collect::<Vec<_>>(),
+                g.vertex_stride,
+                g.instance_stride,
+                g.draws.len(),
+                g.draws.first().map(|d| (d.count, d.instance_count, d.first, d.vertex_offset)),
+                inst_f32,
+            );
+            // The GLOBALS. GSK puts its mvp, clip bounds and scale in push constants, and every one of
+            // its shaders reads them — so a zeroed or short block collapses the quad or clips it away
+            // while the per-instance data above still looks perfect.
+            if !g.push_constants.is_empty() {
+                let pc: Vec<f32> = g
+                    .push_constants
+                    .chunks_exact(4)
+                    .take(32)
+                    .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                    .collect();
+                log::info!("[PUSH] {}B {:.2?}", g.push_constants.len(), pc);
+            }
         }
         let pipeline = unsafe { dev.create_graphics_pipelines(cache, &[pipeline_ci], None) };
         match pipeline {

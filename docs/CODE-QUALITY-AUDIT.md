@@ -2731,3 +2731,42 @@ rounded-rect SDF rather than filling the primitive.
 
 **A112 (invisible Firefox) may still be the same defect** and should be re-measured once this is
 understood, rather than investigated separately.
+
+---
+
+**MEASURED 2026-07-31 — step 1 is ANSWERED and step 2's premise is now data, not inference.** The host
+logs the vertex input, the specialization VALUES and the push constants once per compiled pipeline
+(`[VIN]` / `[SPEC]` / `[PUSH]`, cache-miss path, so they cost nothing in steady state). Running the
+red/green probe against them:
+
+```
+[VIN]  vs=adef52e6cbfe6ae0 attrs=[(0,1,3,0),(1,1,3,16),(2,1,3,32),(3,1,3,48)]
+       vstride=0 istride=64 draws=1 first=(count 6, instances 1)
+       inst0=[14.0, 12.0, 800.0, 37.0,  0,0,0,0,  0,0,0,0,  0.7, 0.7, 0.7, 1.0]
+[PUSH] 128B  mvp + clip(29,12,770,400) + scale(1,1)
+[SPEC] vs=[(0,"0"),(1,"4"),(2,"0")]  fs=[(0,"0"),(1,"4"),(2,"0")]  (FLAGS=0 ⇒ CLIP_NONE)
+```
+
+**The fill RUNS, and every input it runs on is correct.** That is `gskgpuroundedcolor`: four
+attributes at locations 0–3 against the instance binding, `in_outline`'s first row carrying the
+titlebar's real rect (14, 12, 800, 37), its corner rows zero, and `in_color` an opaque grey
+(0.7, 0.7, 0.7, 1). One draw, six vertices, one instance. So "the fill never ran" is DEAD — it runs,
+with the right geometry, the right colour, a sane mvp and clip, and the right specialization; and it
+produces nothing. Whatever remains is in the SHADER EXECUTION or in what it writes, not in the data
+we hand it.
+
+**And the split is not GL-vs-Vulkan-in-general — it is GTK's OWN SPIR-V.** A/B'd in one session, same
+window, same mutter, same stream:
+
+- `GSK_RENDERER=ngl` (GSK's GL renderer → zink → our ICD): the titlebar renders **correctly** — grey
+  fill, title text, all three window buttons.
+- `GSK_RENDERER=vulkan` (GTK's shipped SPIR-V straight to our ICD): the titlebar shows the WALLPAPER,
+  with the title and buttons ghosted over it. The rounded CORNER arcs do draw.
+
+Both paths end in the same ICD, the same host, the same A5000. zink's generated SPIR-V for the same
+rounded-rect drawing works; GTK's does not. That removes a whole class of suspects — it is not
+derivatives being unavailable, not the blend state, not the render target, not the compositor — and it
+makes the remaining work REPRODUCIBLE OFF THE DESKTOP: we now hold GTK's SPIR-V (extractable from
+`libgtk-4.so.1` with `gresource`), the exact instance bytes, the exact specialization values and the
+exact push-constant block. A host-side test that replays that one draw and reads the pixels back is
+the next step, and it turns this from a screenshot into an assert.
