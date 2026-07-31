@@ -904,6 +904,43 @@ struct ForwardedCmdListTail {
    * index, so the pairing is explicit rather than positional.
    */
   uint32_t xfb_indirect_count;
+  /**
+   * **How many SPECIALIZATION CONSTANTS the VERTEX stage was created with** (ABI 0.36) — that many
+   * [`SpecConstWire`] records follow the [`XfbIndirectDrawWire`] array, before the fragment
+   * stage's. `0` ⇒ the stage had no `pSpecializationInfo`, which is what every payload before 0.36
+   * meant, so a zero-filled tail is unchanged.
+   *
+   * **Why it had to reach the wire.** `VkSpecializationInfo` is core Vulkan 1.0 and this stack
+   * dropped it silently: the ICD never read it, nothing carried it, and the host compiled every
+   * module with its DEFAULT constant values while returning `VK_SUCCESS` and a picture. That is
+   * the accepted-and-discarded shape this ABI treats as its worst class of bug — worse than a
+   * refusal, because the app cannot tell.
+   *
+   * The cost of dropping it was every GTK4 window on the platform. GSK ships ONE module per
+   * drawing op and specializes it per pipeline: all 21 of its Vulkan shaders declare `GSK_FLAGS`
+   * (SpecId 0, which carries the CLIP MODE), `GSK_COLOR_STATES` (SpecId 1) and `GSK_VARIATION`
+   * (SpecId 2). Every GTK4 pipeline therefore ran as the default variant, and the rounded-rect
+   * fill a titlebar's background depends on was not the code that ran — the headerbar drew
+   * nothing at all while the plain-rect fill beside it in the same frame was perfect.
+   */
+  uint32_t vs_spec_count;
+  /**
+   * **How many specialization constants the FRAGMENT stage was created with** (ABI 0.36) — that
+   * many further [`SpecConstWire`] records follow the vertex stage's. `0` ⇒ none, as above.
+   */
+  uint32_t fs_spec_count;
+  /**
+   * **Bytes of specialization DATA** following the two [`SpecConstWire`] arrays (ABI 0.36) — the
+   * app's `VkSpecializationInfo::pData` for the vertex stage immediately followed by the fragment
+   * stage's, each record's [`offset`](SpecConstWire::offset) being relative to its OWN stage's
+   * blob. `0` ⇒ no data, which must accompany both counts being `0`.
+   *
+   * ONE blob for both stages rather than two lengths, because the two are always written and read
+   * together and a second length would be a second thing to keep consistent. The split point is
+   * implied by the vertex records: it is `max(offset + size)` over them, which the host validates
+   * against the total rather than trusting.
+   */
+  uint32_t spec_data_len;
 };
 
 /**
@@ -1400,4 +1437,31 @@ struct XfbIndirectDrawWire {
    * would be a division by zero, so a host MUST reject it rather than guess.
    */
   uint32_t vertex_stride;
+};
+
+/**
+ * One specialization constant a shader stage was created with (ABI 0.36) — a
+ * `VkSpecializationMapEntry` verbatim, in the trailing array after the transform-feedback records.
+ *
+ * The record is the app's map entry unchanged, and the blob it indexes is the app's `pData`
+ * unchanged, so the host rebuilds a `VkSpecializationInfo` byte-for-byte rather than interpreting
+ * anything. That matters: a constant's TYPE is known only to the SPIR-V (`OpDecorate <id> SpecId`),
+ * never to the API, so any attempt to interpret the bytes here would be inventing a type the wire
+ * cannot know.
+ */
+struct SpecConstWire {
+  /**
+   * `VkSpecializationMapEntry::constantID` — the `SpecId` the SPIR-V decorates the constant with.
+   */
+  uint32_t id;
+  /**
+   * Byte offset of this constant's value inside its OWN stage's slice of the data blob.
+   */
+  uint32_t offset;
+  /**
+   * Byte size of the value. A host MUST reject a record whose `offset + size` runs past its
+   * stage's slice rather than reading a neighbour's bytes: the constant would compile to a
+   * plausible wrong number and the pipeline would still build.
+   */
+  uint32_t size;
 };

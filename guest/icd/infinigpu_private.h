@@ -175,7 +175,7 @@ static inline bool igpu_trace_enabled(void)
  * VkPhysicalDevice at all, which sends the app to llvmpipe instead of to a black window. Raise both
  * in lockstep with the Rust constants at every bump. */
 #define INFINIGPU_ABI_MAJOR            0u
-#define INFINIGPU_ABI_MINOR            35u
+#define INFINIGPU_ABI_MINOR            36u
 #define INFINIGPU_ABI_MIN_COMPAT_MINOR 32u
 
 #ifdef __cplusplus
@@ -379,11 +379,31 @@ struct infinigpu_buffer {
 };
 
 /* ---- VkPipeline: captured forwarding state (never compiled) ---- */
+/* How many SPECIALIZATION CONSTANTS one stage may carry. Matches the wire's MAX_SPEC_CONSTS: 64 is
+ * far above any real shader (GSK uses three, zink a handful) and the cap exists because the count is
+ * guest-controlled, not to be thrifty. */
+#define INFINIGPU_MAX_SPEC_CONSTS 64
+/* Byte ceiling on one stage's specialization data, matching the wire's MAX_SPEC_DATA. */
+#define INFINIGPU_MAX_SPEC_DATA 4096
+
 struct infinigpu_pipeline_stage {
    VkShaderStageFlagBits stage;
    char *entrypoint;             /* strdup of VkPipelineShaderStageCreateInfo::pName */
    uint32_t *spirv;              /* memdup of the SPIR-V words */
    uint32_t spirv_size;          /* bytes */
+   /* The stage's VkSpecializationInfo, COPIED (ABI 0.36) — map entries and data both, because the
+    * app's structs live only for the duration of vkCreateGraphicsPipelines and this is read at
+    * submit. The same rule the descriptor writes follow, for the same reason: a pointer captured
+    * where the object is alive and dereferenced later is a use-after-free waiting for the allocator.
+    *
+    * WHY IT IS CAPTURED AT ALL. Without it every module compiles with its DEFAULT constants, which
+    * this driver did silently until 0.36. GSK ships ONE module per drawing op and specializes it per
+    * pipeline (GSK_FLAGS carries the clip mode), so every GTK4 pipeline ran the wrong variant and
+    * every window's titlebar drew with no background. */
+   VkSpecializationMapEntry *spec_entries;
+   uint32_t spec_count;
+   uint8_t *spec_data;
+   uint32_t spec_data_size;
 };
 
 /* One captured vertex-input attribute, pre-mapped to a wire `vk_vformat`. `offset` is the attribute's

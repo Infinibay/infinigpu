@@ -70,7 +70,14 @@ _Static_assert(offsetof(struct ForwardedBatchTail, data_offset) == 4, "Forwarded
  * blend_constants[4], and to 128 B in 0.23 with the per-instance vertex stream instance_stride +
  * instance_data_len). The encoder in infinigpu_forwarded.c depends on these exact sizes so the
  * trailing sections land where the host decoder reads them. */
-_Static_assert(sizeof(struct ForwardedCmdListTail) == 196, "ForwardedCmdListTail size");
+_Static_assert(sizeof(struct ForwardedCmdListTail) == 208, "ForwardedCmdListTail size");
+/* 0.36: + the two per-stage specialization-constant counts and the shared data length (196 -> 208 B). */
+_Static_assert(offsetof(struct ForwardedCmdListTail, vs_spec_count) == 196, "tail.vs_spec_count offset");
+_Static_assert(offsetof(struct ForwardedCmdListTail, fs_spec_count) == 200, "tail.fs_spec_count offset");
+_Static_assert(offsetof(struct ForwardedCmdListTail, spec_data_len) == 204, "tail.spec_data_len offset");
+_Static_assert(sizeof(struct SpecConstWire) == 12, "SpecConstWire size");
+_Static_assert(offsetof(struct SpecConstWire, offset) == 4, "SpecConstWire.offset offset");
+_Static_assert(offsetof(struct SpecConstWire, size) == 8, "SpecConstWire.size offset");
 /* ABI 0.34: the three transform-feedback counts (184 -> 196 B) and the two 16-byte trailing record
  * types they size. Both are all-u32, so the payload stays 4-aligned through them. */
 _Static_assert(sizeof(struct XfbBufferWire) == 16, "XfbBufferWire size");

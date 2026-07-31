@@ -19,6 +19,7 @@ include = [
   "ScanoutPresent", "ScanoutPresentDamaged", "CursorUpdate", "VulkanWorkload",
   "ForwardedDrawTail", "ForwardedCmdListTail", "ForwardedBatchTail", "VertexAttrWire", "DrawCmdWire",
   "TextureDescWire", "ColorAttachmentWire", "XfbBufferWire", "XfbIndirectDrawWire",
+  "SpecConstWire",
 ]
 
 [parse]

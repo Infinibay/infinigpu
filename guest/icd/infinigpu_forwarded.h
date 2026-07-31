@@ -469,6 +469,7 @@
 struct VertexAttrWire;
 struct DrawCmdWire;
 struct TextureDescWire;
+struct SpecConstWire;
 struct ColorAttachmentWire;
 struct StencilFaceWire;
 struct XfbBufferWire;
@@ -588,6 +589,17 @@ infinigpu_forwarded_set_pass_flags(uint8_t *payload, size_t n, bool first_in_pas
  * a counter belongs to a buffer, and a draw reads one counter. */
 #define INFINIGPU_MAX_XFB_BUFFERS 4u
 
+/* ABI 0.36: how many specialization constants ONE stage may carry, and the byte ceiling on the
+ * combined data blob. Mirrors the wire's MAX_SPEC_CONSTS / MAX_SPEC_DATA — and the ICD's
+ * INFINIGPU_MAX_SPEC_CONSTS / INFINIGPU_MAX_SPEC_DATA, which bound the same thing one layer up.
+ *
+ * 64 is far above what a real specialized shader uses (GSK declares three), so the cap is not a
+ * budget: it is that the count arrives from the guest and an unbounded one is an unbounded
+ * allocation. Both the ICD and this encoder REFUSE past it rather than truncate, because a module
+ * compiled with some of its constants builds and runs and draws the wrong picture. */
+#define INFINIGPU_MAX_SPEC_CONSTS_WIRE 64u
+#define INFINIGPU_MAX_SPEC_DATA_WIRE 4096u
+
 size_t infinigpu_encode_forwarded_cmdlist(
     uint8_t *out, size_t cap,
     uint32_t width, uint32_t height, const float bg[4], uint64_t scanout_addr,
@@ -642,7 +654,19 @@ size_t infinigpu_encode_forwarded_cmdlist(
      * return channel. */
     const struct XfbBufferWire *xfb_out, uint32_t xfb_out_count,
     const struct XfbBufferWire *xfb_counters, uint32_t xfb_counter_count,
-    const struct XfbIndirectDrawWire *xfb_indirect, uint32_t xfb_indirect_count);
+    const struct XfbIndirectDrawWire *xfb_indirect, uint32_t xfb_indirect_count,
+    /* ABI 0.36 SPECIALIZATION CONSTANTS. Two record arrays (vertex stage then fragment stage) and
+     * one data blob, appended after the transform-feedback records. `spec_data` is the vertex
+     * stage's VkSpecializationInfo::pData immediately followed by the fragment stage's, each array's
+     * offsets being relative to its OWN stage's slice. All NULL/0 ⇒ no specialization, which is what
+     * every payload before 0.36 meant, so the bytes are unchanged.
+     *
+     * Dropping these compiled every module with its DEFAULT constants and reported nothing. GSK
+     * ships one module per drawing op and specializes it per pipeline, so every GTK4 window drew its
+     * titlebar with no background at all while the plain fill beside it was perfect. */
+    const struct SpecConstWire *vs_spec, uint32_t vs_spec_count,
+    const struct SpecConstWire *fs_spec, uint32_t fs_spec_count,
+    const uint8_t *spec_data, uint32_t spec_data_len);
 
 /* ---- ABI 0.24 SEGMENT BATCHING -------------------------------------------------------------- */
 

@@ -275,6 +275,49 @@ infinigpu_pipeline_add_stage(struct infinigpu_device *dev,
       return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
    }
    dst->stage = s->stage;
+
+   /* ABI 0.36: copy the stage's specialization constants. Dropping them compiled every module with
+    * its DEFAULTS and said nothing — the app gets a pipeline and a picture, just not the one it
+    * asked for. Both the map entries and the data are COPIED here, where the app's memory is still
+    * live; keeping its pointers would be a use-after-free at submit.
+    *
+    * A refusal past the cap rather than a truncation: a shader compiled with SOME of its constants
+    * is a shader nobody wrote, and it would build and run and draw the wrong thing. */
+   if (s->pSpecializationInfo && s->pSpecializationInfo->mapEntryCount > 0) {
+      const VkSpecializationInfo *si = s->pSpecializationInfo;
+      if (si->mapEntryCount > INFINIGPU_MAX_SPEC_CONSTS ||
+          si->dataSize > INFINIGPU_MAX_SPEC_DATA) {
+         vk_free(&dev->vk.alloc, dst->entrypoint);
+         vk_free(&dev->vk.alloc, dst->spirv);
+         dst->entrypoint = NULL;
+         dst->spirv = NULL;
+         return IGPU_REFUSE(dev, VK_ERROR_UNKNOWN,
+                            "more specialization constants than the wire carries");
+      }
+      const size_t ebytes = si->mapEntryCount * sizeof(*dst->spec_entries);
+      dst->spec_entries = vk_alloc(&dev->vk.alloc, ebytes, 8,
+                                   VK_SYSTEM_ALLOCATION_SCOPE_OBJECT);
+      dst->spec_data = si->dataSize ? vk_alloc(&dev->vk.alloc, si->dataSize, 8,
+                                               VK_SYSTEM_ALLOCATION_SCOPE_OBJECT)
+                                    : NULL;
+      if (!dst->spec_entries || (si->dataSize && !dst->spec_data)) {
+         vk_free(&dev->vk.alloc, dst->spec_entries);
+         vk_free(&dev->vk.alloc, dst->spec_data);
+         vk_free(&dev->vk.alloc, dst->entrypoint);
+         vk_free(&dev->vk.alloc, dst->spirv);
+         dst->spec_entries = NULL;
+         dst->spec_data = NULL;
+         dst->entrypoint = NULL;
+         dst->spirv = NULL;
+         return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
+      }
+      memcpy(dst->spec_entries, si->pMapEntries, ebytes);
+      if (si->dataSize)
+         memcpy(dst->spec_data, si->pData, si->dataSize);
+      dst->spec_count = si->mapEntryCount;
+      dst->spec_data_size = (uint32_t)si->dataSize;
+   }
+
    p->stage_count++;
 
    /* Reflect this stage's declared descriptors into the pipeline's merged set. One stage that cannot
@@ -300,6 +343,13 @@ infinigpu_pipeline_free_stages(struct infinigpu_device *dev,
    for (uint32_t i = 0; i < p->stage_count; i++) {
       vk_free(&dev->vk.alloc, p->stages[i].spirv);
       vk_free(&dev->vk.alloc, p->stages[i].entrypoint);
+      /* ABI 0.36: the specialization copy is owned by the stage, so it dies with it. */
+      vk_free(&dev->vk.alloc, p->stages[i].spec_entries);
+      vk_free(&dev->vk.alloc, p->stages[i].spec_data);
+      p->stages[i].spec_entries = NULL;
+      p->stages[i].spec_data = NULL;
+      p->stages[i].spec_count = 0;
+      p->stages[i].spec_data_size = 0;
    }
    p->stage_count = 0;
 }

@@ -644,6 +644,15 @@ pub struct OwnedGeometry {
     pub xfb_counters_view: Vec<infinigpu_replay::XfbBuffer>,
     /// Counter-driven draws (ABI 0.34), paired to `draws` by index.
     pub xfb_indirect: Vec<infinigpu_replay::XfbIndirectDraw>,
+    /// The VERTEX stage's specialization constants (ABI 0.36), already validated to index inside
+    /// `spec_data`. Empty ⇒ the stage was not specialized, which is what every pre-0.36 payload
+    /// meant — and, until 0.36, what this stack did to every stage regardless of what the app asked.
+    pub vs_spec: Vec<infinigpu_replay::SpecEntry>,
+    /// The FRAGMENT stage's specialization constants (ABI 0.36).
+    pub fs_spec: Vec<infinigpu_replay::SpecEntry>,
+    /// The data both stages' entries index: the vertex stage's `pData` followed by the fragment
+    /// stage's, each stage's offsets being relative to its OWN slice.
+    pub spec_data: Vec<u8>,
     /// Per-channel colour write enable (ABI 0.17), already unpacked from
     /// `ForwardedCmdListTail::color_write_mask` into plain `VkColorComponentFlags` bits — so a
     /// pre-0.17 payload (field `0`, `SET` clear) arrives here as `RGBA`, the value the host used to
@@ -899,6 +908,17 @@ impl OwnedForwardedDraw {
             fragment_entry: &self.fragment_entry,
             vertex_count: self.vertex_count,
             topology: self.topology,
+            // ABI 0.36: `None` when neither stage was specialized, so the whole pre-0.36 path — and
+            // every in-process caller — builds pipelines with exactly the key it always did.
+            spec: self.geometry.as_ref().and_then(|g| {
+                (!g.vs_spec.is_empty() || !g.fs_spec.is_empty()).then_some(
+                    infinigpu_replay::SpecConsts {
+                        vs: &g.vs_spec,
+                        fs: &g.fs_spec,
+                        data: &g.spec_data,
+                    },
+                )
+            }),
             geometry: self.geometry.as_ref().map(|g| Geometry {
                 vertex_data: &g.vertex_data,
                 vertex_stride: g.vertex_stride,
@@ -1099,7 +1119,7 @@ const SPIRV_MAGIC: u32 = 0x0723_0203;
 pub fn decode_forwarded_cmdlist(payload: &[u8], max_bytes: usize) -> Option<OwnedForwardedDraw> {
     use infinigpu_abi::wire::{
         color_att_flags, draw_flags, tex_format, ColorAttachmentWire, DrawCmdWire, XfbBufferWire,
-        XfbIndirectDrawWire,
+        SpecConstWire, XfbIndirectDrawWire,
         ForwardedCmdListTail, TextureDescWire, VertexAttrWire, VulkanWorkload,
     };
     use zerocopy::FromBytes;
@@ -1233,6 +1253,22 @@ pub fn decode_forwarded_cmdlist(payload: &[u8], max_bytes: usize) -> Option<Owne
     let xfbo_bytes = xfb_count.checked_mul(size_of::<XfbBufferWire>())?;
     let xfbc_bytes = xfb_ctr_count.checked_mul(size_of::<XfbBufferWire>())?;
     let xfbi_bytes = xfb_ind_count.checked_mul(size_of::<XfbIndirectDrawWire>())?;
+    // ABI 0.36: the two specialization-record arrays and the data blob they index, immediately after
+    // the transform-feedback records. All zero leaves every later section where it was, so a pre-0.36
+    // payload parses byte for byte. Bounded HERE against what the wire declares it carries, for the
+    // same reason the xfb counts are: a payload naming more is describing an encoding this decoder
+    // does not have, and the allocation is guest-controlled.
+    let vs_spec_count = tail.vs_spec_count as usize;
+    let fs_spec_count = tail.fs_spec_count as usize;
+    let spec_data_len = tail.spec_data_len as usize;
+    if vs_spec_count > infinigpu_abi::wire::MAX_SPEC_CONSTS as usize
+        || fs_spec_count > infinigpu_abi::wire::MAX_SPEC_CONSTS as usize
+        || spec_data_len > infinigpu_abi::wire::MAX_SPEC_DATA as usize
+    {
+        return None;
+    }
+    let vspec_bytes = vs_spec_count.checked_mul(size_of::<SpecConstWire>())?;
+    let fspec_bytes = fs_spec_count.checked_mul(size_of::<SpecConstWire>())?;
     let total = attrs_bytes
         .checked_add(draws_bytes)?
         .checked_add(texs_bytes)?
@@ -1240,6 +1276,9 @@ pub fn decode_forwarded_cmdlist(payload: &[u8], max_bytes: usize) -> Option<Owne
         .checked_add(xfbo_bytes)?
         .checked_add(xfbc_bytes)?
         .checked_add(xfbi_bytes)?
+        .checked_add(vspec_bytes)?
+        .checked_add(fspec_bytes)?
+        .checked_add(spec_data_len)?
         .checked_add(vlen)?
         .checked_add(flen)?
         .checked_add(vdata_len)?
@@ -1260,6 +1299,9 @@ pub fn decode_forwarded_cmdlist(payload: &[u8], max_bytes: usize) -> Option<Owne
     let (xfbo_b, r) = r.split_at(xfbo_bytes);
     let (xfbc_b, r) = r.split_at(xfbc_bytes);
     let (xfbi_b, r) = r.split_at(xfbi_bytes);
+    let (vspec_b, r) = r.split_at(vspec_bytes);
+    let (fspec_b, r) = r.split_at(fspec_bytes);
+    let (spec_data, r) = r.split_at(spec_data_len);
     let (vspirv_b, r) = r.split_at(vlen);
     let (fspirv_b, r) = r.split_at(flen);
     let (vdata_b, r) = r.split_at(vdata_len);
@@ -1276,6 +1318,35 @@ pub fn decode_forwarded_cmdlist(payload: &[u8], max_bytes: usize) -> Option<Owne
 
     // Parse the attribute + draw arrays element-by-element (read_from_prefix copies, so the
     // byte-aligned payload needs no 4-alignment).
+    // ABI 0.36: parse each stage's specialization records and VALIDATE them against that stage's own
+    // slice of the blob. The split point is where the vertex stage's entries end — computed from the
+    // records rather than carried, then checked against the total. An entry reaching past its slice
+    // is refused rather than clamped: the constant would compile to a plausible wrong number and the
+    // pipeline would still build, which is the silent-wrong-answer this decoder exists to stop.
+    let parse_spec = |mut b: &[u8], n: usize| -> Option<Vec<infinigpu_replay::SpecEntry>> {
+        let mut v = Vec::with_capacity(n);
+        for _ in 0..n {
+            let (e, next) = SpecConstWire::read_from_prefix(b).ok()?;
+            b = next;
+            v.push(infinigpu_replay::SpecEntry { id: e.id, offset: e.offset, size: e.size });
+        }
+        Some(v)
+    };
+    let vs_spec = parse_spec(vspec_b, vs_spec_count)?;
+    let fs_spec = parse_spec(fspec_b, fs_spec_count)?;
+    let extent = |v: &[infinigpu_replay::SpecEntry]| -> Option<usize> {
+        let mut end = 0usize;
+        for e in v {
+            end = end.max((e.offset as usize).checked_add(e.size as usize)?);
+        }
+        Some(end)
+    };
+    let vs_extent = extent(&vs_spec)?;
+    let fs_extent = extent(&fs_spec)?;
+    if vs_extent.checked_add(fs_extent)? > spec_data_len {
+        return None;
+    }
+
     let mut attrs = Vec::with_capacity(attr_count);
     let mut ab = attrs_b;
     for _ in 0..attr_count {
@@ -1788,6 +1859,9 @@ pub fn decode_forwarded_cmdlist(payload: &[u8], max_bytes: usize) -> Option<Owne
             xfb_view: Vec::new(),
             xfb_counters_view: Vec::new(),
             xfb_indirect: xfb_ind,
+            vs_spec,
+            fs_spec,
+            spec_data: spec_data.to_vec(),
             stencil_flags: tail.stencil_flags,
             stencil_front: tail.stencil_front,
             stencil_back: tail.stencil_back,
@@ -5771,6 +5845,7 @@ mod tests {
             fragment_entry: c"fragmain",
             vertex_count: 5,
             topology: 1,
+            spec: None,
             geometry: None,
         };
         let payload = encode_forwarded(32, 16, [0.1, 0.2, 0.3, 1.0], 0, &draw);
@@ -6039,6 +6114,9 @@ mod tests {
             xfb_count: 0,
             xfb_counter_count: 0,
             xfb_indirect_count: 0,
+            vs_spec_count: 0,
+            fs_spec_count: 0,
+            spec_data_len: 0,
             vertex_spirv_len: vspv.len() as u32,
             fragment_spirv_len: fspv.len() as u32,
             vertex_entry_len: ve.len() as u32,

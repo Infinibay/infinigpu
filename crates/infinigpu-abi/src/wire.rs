@@ -1288,7 +1288,72 @@ pub struct ForwardedCmdListTail {
     /// words on every one of them for a feature almost nothing uses. The record names its own draw
     /// index, so the pairing is explicit rather than positional.
     pub xfb_indirect_count: u32,
+    /// **How many SPECIALIZATION CONSTANTS the VERTEX stage was created with** (ABI 0.36) — that many
+    /// [`SpecConstWire`] records follow the [`XfbIndirectDrawWire`] array, before the fragment
+    /// stage's. `0` ⇒ the stage had no `pSpecializationInfo`, which is what every payload before 0.36
+    /// meant, so a zero-filled tail is unchanged.
+    ///
+    /// **Why it had to reach the wire.** `VkSpecializationInfo` is core Vulkan 1.0 and this stack
+    /// dropped it silently: the ICD never read it, nothing carried it, and the host compiled every
+    /// module with its DEFAULT constant values while returning `VK_SUCCESS` and a picture. That is
+    /// the accepted-and-discarded shape this ABI treats as its worst class of bug — worse than a
+    /// refusal, because the app cannot tell.
+    ///
+    /// The cost of dropping it was every GTK4 window on the platform. GSK ships ONE module per
+    /// drawing op and specializes it per pipeline: all 21 of its Vulkan shaders declare `GSK_FLAGS`
+    /// (SpecId 0, which carries the CLIP MODE), `GSK_COLOR_STATES` (SpecId 1) and `GSK_VARIATION`
+    /// (SpecId 2). Every GTK4 pipeline therefore ran as the default variant, and the rounded-rect
+    /// fill a titlebar's background depends on was not the code that ran — the headerbar drew
+    /// nothing at all while the plain-rect fill beside it in the same frame was perfect.
+    pub vs_spec_count: u32,
+    /// **How many specialization constants the FRAGMENT stage was created with** (ABI 0.36) — that
+    /// many further [`SpecConstWire`] records follow the vertex stage's. `0` ⇒ none, as above.
+    pub fs_spec_count: u32,
+    /// **Bytes of specialization DATA** following the two [`SpecConstWire`] arrays (ABI 0.36) — the
+    /// app's `VkSpecializationInfo::pData` for the vertex stage immediately followed by the fragment
+    /// stage's, each record's [`offset`](SpecConstWire::offset) being relative to its OWN stage's
+    /// blob. `0` ⇒ no data, which must accompany both counts being `0`.
+    ///
+    /// ONE blob for both stages rather than two lengths, because the two are always written and read
+    /// together and a second length would be a second thing to keep consistent. The split point is
+    /// implied by the vertex records: it is `max(offset + size)` over them, which the host validates
+    /// against the total rather than trusting.
+    pub spec_data_len: u32,
 }
+
+/// One specialization constant a shader stage was created with (ABI 0.36) — a
+/// `VkSpecializationMapEntry` verbatim, in the trailing array after the transform-feedback records.
+///
+/// The record is the app's map entry unchanged, and the blob it indexes is the app's `pData`
+/// unchanged, so the host rebuilds a `VkSpecializationInfo` byte-for-byte rather than interpreting
+/// anything. That matters: a constant's TYPE is known only to the SPIR-V (`OpDecorate <id> SpecId`),
+/// never to the API, so any attempt to interpret the bytes here would be inventing a type the wire
+/// cannot know.
+#[derive(Debug, Clone, Copy, FromBytes, IntoBytes, Immutable, KnownLayout)]
+#[repr(C)]
+pub struct SpecConstWire {
+    /// `VkSpecializationMapEntry::constantID` — the `SpecId` the SPIR-V decorates the constant with.
+    pub id: u32,
+    /// Byte offset of this constant's value inside its OWN stage's slice of the data blob.
+    pub offset: u32,
+    /// Byte size of the value. A host MUST reject a record whose `offset + size` runs past its
+    /// stage's slice rather than reading a neighbour's bytes: the constant would compile to a
+    /// plausible wrong number and the pipeline would still build.
+    pub size: u32,
+}
+
+/// Largest [`ForwardedCmdListTail::vs_spec_count`] / `fs_spec_count` this wire carries, per stage
+/// (ABI 0.36), and the ceiling on [`ForwardedCmdListTail::spec_data_len`].
+///
+/// 64 entries is far above what a real specialized shader uses — GSK uses three, zink a handful —
+/// and the point of the cap is not thrift but that an unbounded count is a guest-controlled
+/// allocation. A guest that exceeds it must be REFUSED rather than truncated: a shader compiled with
+/// some of its constants is a shader nobody wrote.
+pub const MAX_SPEC_CONSTS: u32 = 64;
+/// Byte ceiling on the combined specialization data blob (ABI 0.36). Same reasoning as
+/// [`MAX_SPEC_CONSTS`]: bounded because it is guest-controlled, generous because no real shader
+/// approaches it.
+pub const MAX_SPEC_DATA: u32 = 4096;
 
 /// Largest [`ForwardedCmdListTail::xfb_count`] / `xfb_counter_count` / `xfb_indirect_count` this wire
 /// carries (ABI 0.34) — exactly the `maxTransformFeedbackBuffers = 4` the guest ICD advertises.

@@ -2582,6 +2582,36 @@ infinigpu_replay_cmdlist(struct infinigpu_device *dev, struct infinigpu_cmd_buff
    /* scanout_addr=0: the KMD overwrites it with the target BO's dma_addr. color_format from the
     * render-target image so an off-screen non-RGBA8 FBO (GLES3) is rendered in its own format. */
    IGPU_PERF_T0(t_ser);
+   /* ABI 0.36: the two stages' specialization constants, flattened for the wire. The records are the
+    * app's VkSpecializationMapEntry values verbatim — each stage's offsets are already relative to
+    * its OWN data blob, which is exactly what the wire's split-blob layout wants, so nothing is
+    * rebased. The blob is the vertex stage's bytes followed by the fragment stage's.
+    *
+    * On the stack rather than malloc'd: this is the per-submit hot path, the caps are small, and the
+    * capture side already refused anything larger, so the arrays cannot overflow. Real shaders use a
+    * handful of constants (GSK declares three, twelve bytes), so the reservation costs a stack-pointer
+    * adjustment and no touched pages. */
+   struct SpecConstWire vs_spec[INFINIGPU_MAX_SPEC_CONSTS];
+   struct SpecConstWire fs_spec[INFINIGPU_MAX_SPEC_CONSTS];
+   uint8_t spec_blob[2u * INFINIGPU_MAX_SPEC_DATA];
+   uint32_t spec_blob_len = 0;
+   for (uint32_t i = 0; i < vs->spec_count; i++)
+      vs_spec[i] = (struct SpecConstWire){ .id = vs->spec_entries[i].constantID,
+                                           .offset = (uint32_t)vs->spec_entries[i].offset,
+                                           .size = (uint32_t)vs->spec_entries[i].size };
+   for (uint32_t i = 0; i < fs->spec_count; i++)
+      fs_spec[i] = (struct SpecConstWire){ .id = fs->spec_entries[i].constantID,
+                                           .offset = (uint32_t)fs->spec_entries[i].offset,
+                                           .size = (uint32_t)fs->spec_entries[i].size };
+   if (vs->spec_data_size) {
+      memcpy(spec_blob, vs->spec_data, vs->spec_data_size);
+      spec_blob_len += vs->spec_data_size;
+   }
+   if (fs->spec_data_size) {
+      memcpy(spec_blob + spec_blob_len, fs->spec_data, fs->spec_data_size);
+      spec_blob_len += fs->spec_data_size;
+   }
+
    const size_t n = infinigpu_encode_forwarded_cmdlist(
       payload, cap, width, height, bg, 0,
       infinigpu_render_target_format(img->vk.format),
@@ -2625,7 +2655,12 @@ infinigpu_replay_cmdlist(struct infinigpu_device *dev, struct infinigpu_cmd_buff
        * three empty ⇒ no capture, which is what every payload before 0.34 meant. */
       xfb_out_count ? xfb_out : NULL, xfb_out_count,
       xfb_ctr_count ? xfb_ctr : NULL, xfb_ctr_count,
-      xfb_ind_count ? xfb_ind : NULL, xfb_ind_count);
+      xfb_ind_count ? xfb_ind : NULL, xfb_ind_count,
+      /* ABI 0.36 SPECIALIZATION CONSTANTS: the bound pipeline's, per stage. All zero ⇒ neither stage
+       * was specialized, which is what every payload before 0.36 meant. */
+      vs->spec_count ? vs_spec : NULL, vs->spec_count,
+      fs->spec_count ? fs_spec : NULL, fs->spec_count,
+      spec_blob_len ? spec_blob : NULL, spec_blob_len);
    if (igpu_perf_on) {
       perf_ser_ns = os_time_get_nano() - t_ser;
       igpu_perf_record(IGPU_PERF_SERIALIZE, perf_ser_ns);

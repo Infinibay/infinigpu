@@ -406,7 +406,27 @@ pub const ABI_MAJOR: u16 = 0;
 /// THREE combined image samplers in all 21 of its fragment shaders, so elements 1 and 2 were
 /// descriptors the shader statically uses and nobody wrote — undefined, not empty, and on screen it
 /// read as window chrome painted flat white.
-pub const ABI_MINOR: u16 = 35;
+///
+/// v36 makes SPECIALIZATION CONSTANTS real. [`crate::wire::ForwardedCmdListTail`] grows
+/// `vs_spec_count`, `fs_spec_count` and `spec_data_len` (196 → 208 B), and two
+/// [`crate::wire::SpecConstWire`] arrays plus a data blob follow the transform-feedback records. All
+/// three zero is a payload with no specialization, which is what every payload before 0.36 meant.
+///
+/// **Why it had to be built.** `VkSpecializationInfo` is core Vulkan 1.0 and the whole stack dropped
+/// it in silence — the ICD never read `pSpecializationInfo`, nothing carried it, and the host
+/// compiled every module with its DEFAULT constant values while returning success. Not an announced
+/// limit: a parameter accepted and discarded, which the app has no way to detect.
+///
+/// GTK4 is what made the cost unmissable. GSK ships ONE SPIR-V module per drawing op and specializes
+/// it per pipeline — all 21 of its Vulkan shaders declare `GSK_FLAGS` (SpecId 0, carrying the CLIP
+/// MODE), `GSK_COLOR_STATES` (SpecId 1) and `GSK_VARIATION` (SpecId 2) — so every GTK4 pipeline ran
+/// the default variant. Every window's titlebar and every button drew with NO background while the
+/// plain-rect fill beside it in the same frame was perfect.
+///
+/// **The host's pipeline cache key must include the specialization.** Two pipelines from the same
+/// SPIR-V with different constants are different pipelines; a key on the module alone would serve
+/// the second one the first one's compiled code — a wrong-pixels bug that depends on draw order.
+pub const ABI_MINOR: u16 = 36;
 
 /// Packed `ABI_VERSION` register value (`major << 16 | minor`).
 pub const fn abi_version() -> u32 {

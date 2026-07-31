@@ -30,7 +30,7 @@ _Static_assert(offsetof(struct VulkanWorkload, scanout_addr) == 32, "scanout_add
  * depth range + its draw_flags marker) and 64 B in 0.23 (first_instance); VertexAttrWire to 16 B in 0.23
  * (the flags word naming the attribute's stream) — both arrays are memcpy'd wholesale, so their STRIDE
  * has to agree with the host or every trailing section shifts. */
-_Static_assert(sizeof(struct ForwardedCmdListTail) == 196, "ForwardedCmdListTail is 196 bytes");
+_Static_assert(sizeof(struct ForwardedCmdListTail) == 208, "ForwardedCmdListTail is 208 bytes");
 /* ABI 0.34: the transform-feedback record types are memcpy'd wholesale like every other trailing
  * array, so their STRIDE has to agree with the host or the sections after them shift. */
 _Static_assert(sizeof(struct XfbBufferWire) == 16, "XfbBufferWire is 16 bytes");
@@ -145,7 +145,10 @@ size_t infinigpu_encode_forwarded_cmdlist(
     uint32_t raster_flags2,
     const struct XfbBufferWire *xfb_out, uint32_t xfb_out_count,
     const struct XfbBufferWire *xfb_counters, uint32_t xfb_counter_count,
-    const struct XfbIndirectDrawWire *xfb_indirect, uint32_t xfb_indirect_count)
+    const struct XfbIndirectDrawWire *xfb_indirect, uint32_t xfb_indirect_count,
+    const struct SpecConstWire *vs_spec, uint32_t vs_spec_count,
+    const struct SpecConstWire *fs_spec, uint32_t fs_spec_count,
+    const uint8_t *spec_data, uint32_t spec_data_len)
 {
 	const size_t vbytes = (size_t)vspirv_words * 4u;
 	const size_t fbytes = (size_t)fspirv_words * 4u;
@@ -163,6 +166,12 @@ size_t infinigpu_encode_forwarded_cmdlist(
 	const size_t xfbo_bytes = (size_t)xfb_out_count * sizeof(struct XfbBufferWire);
 	const size_t xfbc_bytes = (size_t)xfb_counter_count * sizeof(struct XfbBufferWire);
 	const size_t xfbi_bytes = (size_t)xfb_indirect_count * sizeof(struct XfbIndirectDrawWire);
+	/* ABI 0.36: the two specialization-record arrays, 12-byte records, so they keep the payload
+	 * 4-aligned exactly as the arrays before them do. The data blob that follows is raw bytes and is
+	 * therefore the LAST of the fixed-array region — anything appended after it would need its own
+	 * alignment argument. */
+	const size_t vspec_bytes = (size_t)vs_spec_count * sizeof(struct SpecConstWire);
+	const size_t fspec_bytes = (size_t)fs_spec_count * sizeof(struct SpecConstWire);
 
 	/* Self-describing UBO block (ABI 0.14): ubo_count records, each a 12-byte header (set, binding, len)
 	 * followed by `len` bytes. `ubo_bytes` is the total on-wire size (headers + data). */
@@ -197,10 +206,21 @@ size_t infinigpu_encode_forwarded_cmdlist(
 	    (xfb_counter_count > 0u && xfb_counters == NULL) ||
 	    (xfb_indirect_count > 0u && xfb_indirect == NULL))
 		return 0;
+	/* ABI 0.36, same rule again: a count with no array is malformed, and a count or blob past the cap
+	 * is a payload this encoder cannot describe. Refuse — a module compiled with SOME of its
+	 * constants builds, runs, and draws something nobody asked for. */
+	if (vs_spec_count > INFINIGPU_MAX_SPEC_CONSTS_WIRE ||
+	    fs_spec_count > INFINIGPU_MAX_SPEC_CONSTS_WIRE ||
+	    spec_data_len > INFINIGPU_MAX_SPEC_DATA_WIRE ||
+	    (vs_spec_count > 0u && vs_spec == NULL) ||
+	    (fs_spec_count > 0u && fs_spec == NULL) ||
+	    (spec_data_len > 0u && spec_data == NULL))
+		return 0;
 
 	const size_t total = sizeof(struct VulkanWorkload) + sizeof(struct ForwardedCmdListTail) +
 	                     attrs_bytes + draws_bytes + texs_bytes + extras_bytes +
-	                     xfbo_bytes + xfbc_bytes + xfbi_bytes + vbytes + fbytes +
+	                     xfbo_bytes + xfbc_bytes + xfbi_bytes +
+	                     vspec_bytes + fspec_bytes + (size_t)spec_data_len + vbytes + fbytes +
 	                     (size_t)vertex_data_len + (size_t)instance_data_len +
 	                     (size_t)index_data_len + velen + felen +
 	                     (size_t)push_const_len + ubo_bytes + (size_t)ssbo_len + (size_t)texpix_len;
@@ -277,6 +297,9 @@ size_t infinigpu_encode_forwarded_cmdlist(
 	tail.xfb_count = xfb_out_count;
 	tail.xfb_counter_count = xfb_counter_count;
 	tail.xfb_indirect_count = xfb_indirect_count;
+	tail.vs_spec_count = vs_spec_count;
+	tail.fs_spec_count = fs_spec_count;
+	tail.spec_data_len = spec_data_len;
 	/* ABI 0.20 rect clear: NULL or a zero width ⇒ leave the four words zero, which is "no rect clear"
 	 * — the attachment's fate is the op word's load-op alone, exactly as before this field existed. */
 	if (clear_rect != NULL && clear_rect[2] > 0 && clear_rect[3] > 0) {
@@ -334,6 +357,21 @@ size_t infinigpu_encode_forwarded_cmdlist(
 	if (xfbi_bytes) {
 		memcpy(out + o, xfb_indirect, xfbi_bytes);
 		o += xfbi_bytes;
+	}
+	/* ABI 0.36: the specialization records, vertex stage then fragment stage, then the one data blob
+	 * both index into — in that order, because the counts name them in that order and the blob's
+	 * split point is implied by the vertex records' extent. */
+	if (vspec_bytes) {
+		memcpy(out + o, vs_spec, vspec_bytes);
+		o += vspec_bytes;
+	}
+	if (fspec_bytes) {
+		memcpy(out + o, fs_spec, fspec_bytes);
+		o += fspec_bytes;
+	}
+	if (spec_data_len) {
+		memcpy(out + o, spec_data, spec_data_len);
+		o += spec_data_len;
 	}
 	memcpy(out + o, vspirv, vbytes);
 	o += vbytes;

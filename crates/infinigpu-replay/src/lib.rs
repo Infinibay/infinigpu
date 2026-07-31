@@ -134,6 +134,29 @@ impl Frame {
 /// SPIR-V with the real driver — SPIR-V is vendor-neutral, so no in-guest compile — and
 /// replays the draw on the physical GPU. This is the "narrow-faithful" subset: fixed single
 /// R8G8B8A8 color target, no vertex buffers/descriptors yet; later phases forward full state.
+/// The specialization constants a forwarded draw's two stages were created with (ABI 0.36).
+///
+/// Entries are `VkSpecializationMapEntry` values verbatim and each stage's offsets index its OWN
+/// slice of `data` — the vertex stage's bytes first, the fragment stage's after. Nothing here is
+/// interpreted: a constant's TYPE lives only in the SPIR-V (`OpDecorate <id> SpecId`), never in the
+/// API, so the bytes are passed through to `VkSpecializationInfo` exactly as the guest sent them.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct SpecConsts<'a> {
+    pub vs: &'a [SpecEntry],
+    pub fs: &'a [SpecEntry],
+    /// The vertex stage's `pData` followed by the fragment stage's.
+    pub data: &'a [u8],
+}
+
+/// One specialization constant: the wire's `SpecConstWire` after validation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SpecEntry {
+    pub id: u32,
+    /// Byte offset inside the OWNING STAGE's slice of [`SpecConsts::data`].
+    pub offset: u32,
+    pub size: u32,
+}
+
 pub struct ForwardedDraw<'a> {
     /// Vertex-stage SPIR-V (as u32 words) + its entry point.
     pub vertex_spirv: &'a [u32],
@@ -141,6 +164,13 @@ pub struct ForwardedDraw<'a> {
     /// Fragment-stage SPIR-V + entry point. May alias `vertex_spirv` for a combined module.
     pub fragment_spirv: &'a [u32],
     pub fragment_entry: &'a CStr,
+    /// The two stages' SPECIALIZATION CONSTANTS (ABI 0.36) — `None` ⇒ neither stage was specialized,
+    /// which is what every payload before 0.36 meant and what every in-process caller means.
+    ///
+    /// These are consumed when the module is COMPILED, so they are part of the pipeline's identity
+    /// and not of the draw's state: the same SPIR-V with different constants is a different pipeline,
+    /// which is why [`PipelineKey::spec_hash`] exists.
+    pub spec: Option<SpecConsts<'a>>,
     /// Vertices for the `draw(vertex_count, 1, 0, 0)` (no vertex buffers — SM-generated). Ignored
     /// when [`geometry`](Self::geometry) is `Some` (the geometry's draw list drives the draws).
     pub vertex_count: u32,
@@ -1132,6 +1162,7 @@ impl<'a> ForwardedDraw<'a> {
             vertex_count: 3,
             topology: 0, // vk_topology::TRIANGLE_LIST
             geometry: None,
+            spec: None,
         }
     }
 }
@@ -1792,6 +1823,17 @@ struct PipelineKey {
     /// `pRasterizationState`. `0` is what every pre-0.33 key hashed to implicitly. The residency bits
     /// of the other new word do not belong here for the reason given above.
     raster_flags2: u32,
+    /// ABI 0.36 SPECIALIZATION: a hash over both stages' `(id, offset, size)` records and the whole
+    /// data blob. `0` ⇒ neither stage was specialized, which is what every pre-0.36 key hashed to
+    /// implicitly.
+    ///
+    /// **This one is load-bearing, not defensive.** Specialization constants are consumed at
+    /// COMPILE time — the SPIR-V is the same bytes, so `vs_hash`/`fs_hash` are identical for two
+    /// pipelines that differ only in their constants. Without this field the second one would be
+    /// served the first one's compiled code, and it would render something plausible. GSK makes that
+    /// the common case rather than a corner: it ships ONE module per drawing op and specializes it
+    /// per pipeline, so a single GTK4 frame builds many pipelines whose only difference is here.
+    spec_hash: u64,
 }
 
 /// Identity of a cached `VkRenderPass`: `(colour format, has depth, colour LOADs, depth LOADs,
@@ -2023,6 +2065,29 @@ fn desc_report_due() -> bool {
     static N: AtomicU64 = AtomicU64::new(0);
     let n = N.fetch_add(1, Ordering::Relaxed);
     n < 8 || n.is_multiple_of(600)
+}
+
+/// Content hash of a draw's specialization constants — every entry of both stages plus the whole data
+/// blob, so two pipelines that differ by one byte of one constant get different keys.
+///
+/// The DATA is hashed, not just the map entries, because the entries are usually IDENTICAL between
+/// variants: GSK sends the same three `(id, offset, size)` records every time and varies only the
+/// values behind them. A hash over the entries alone would collide on exactly the case this exists
+/// to separate.
+fn hash_spec(spec: SpecConsts<'_>) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for e in spec.vs.iter().chain(spec.fs.iter()) {
+        for v in [e.id, e.offset, e.size] {
+            h = (h ^ v as u64).wrapping_mul(0x0000_0100_0000_01b3);
+        }
+    }
+    // The stage split matters: the same bytes read by the vertex stage rather than the fragment one
+    // is a different pipeline, and the entry loop above cannot see the boundary.
+    h = (h ^ spec.vs.len() as u64).wrapping_mul(0x0000_0100_0000_01b3);
+    for b in spec.data {
+        h = (h ^ *b as u64).wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    h
 }
 
 /// Content hash of a reflected resource list — the cheap key that stands in for it in
@@ -5056,16 +5121,65 @@ impl HostGpu {
             layout_ci = layout_ci.set_layouts(&set_layouts);
         }
         let layout = unsafe { dev.create_pipeline_layout(&layout_ci, None)? };
-        let stages = [
-            vk::PipelineShaderStageCreateInfo::default()
-                .stage(vk::ShaderStageFlags::VERTEX)
-                .module(vs_module)
-                .name(draw.vertex_entry),
-            vk::PipelineShaderStageCreateInfo::default()
-                .stage(vk::ShaderStageFlags::FRAGMENT)
-                .module(fs_module)
-                .name(draw.fragment_entry),
-        ];
+        // ABI 0.36 SPECIALIZATION CONSTANTS. The map entries and the data are rebuilt here from what
+        // the guest sent, byte for byte — nothing is interpreted, because a constant's TYPE lives
+        // only in the SPIR-V (`OpDecorate <id> SpecId`) and never in the API.
+        //
+        // The two stages carve their own slices of one blob: the vertex stage's `pData` first, the
+        // fragment stage's after, each stage's offsets relative to its OWN slice. Vulkan takes a
+        // per-stage `pData` pointer, so the fragment stage gets a pointer INTO the blob past the
+        // vertex stage's extent rather than a rebased copy.
+        //
+        // These Vecs and the `VkSpecializationInfo`s must outlive `create_graphics_pipelines`, which
+        // is why they live out here beside `bindings`/`attrs` rather than inside a helper.
+        let (vs_entries, fs_entries, vs_data, fs_data) = match draw.spec {
+            Some(spec) => {
+                let map = |v: &[SpecEntry]| -> Vec<vk::SpecializationMapEntry> {
+                    v.iter()
+                        .map(|e| {
+                            vk::SpecializationMapEntry::default()
+                                .constant_id(e.id)
+                                .offset(e.offset)
+                                .size(e.size as usize)
+                        })
+                        .collect()
+                };
+                // Where the fragment stage's slice begins: the extent of the vertex stage's entries.
+                // The decoder already checked both extents fit, so the split cannot run past the end.
+                let split = spec
+                    .vs
+                    .iter()
+                    .map(|e| e.offset as usize + e.size as usize)
+                    .max()
+                    .unwrap_or(0)
+                    .min(spec.data.len());
+                (map(spec.vs), map(spec.fs), &spec.data[..split], &spec.data[split..])
+            }
+            None => (Vec::new(), Vec::new(), &[][..], &[][..]),
+        };
+        let vs_spec_info = vk::SpecializationInfo::default()
+            .map_entries(&vs_entries)
+            .data(vs_data);
+        let fs_spec_info = vk::SpecializationInfo::default()
+            .map_entries(&fs_entries)
+            .data(fs_data);
+        let mut vs_stage = vk::PipelineShaderStageCreateInfo::default()
+            .stage(vk::ShaderStageFlags::VERTEX)
+            .module(vs_module)
+            .name(draw.vertex_entry);
+        let mut fs_stage = vk::PipelineShaderStageCreateInfo::default()
+            .stage(vk::ShaderStageFlags::FRAGMENT)
+            .module(fs_module)
+            .name(draw.fragment_entry);
+        // Attached only when the stage really has constants: an empty VkSpecializationInfo is legal
+        // but it is not the same thing as ABSENT, and every pre-0.36 pipeline was built with absent.
+        if !vs_entries.is_empty() {
+            vs_stage = vs_stage.specialization_info(&vs_spec_info);
+        }
+        if !fs_entries.is_empty() {
+            fs_stage = fs_stage.specialization_info(&fs_spec_info);
+        }
+        let stages = [vs_stage, fs_stage];
         // Vertex input (Phase-2b): a non-empty binding+attribute layout when the draw carries a
         // vertex buffer, else the empty state (bufferless — the built-in triangle path, unchanged).
         // The `bindings`/`attrs` Vecs must outlive `create_graphics_pipelines`, so they live here.
@@ -5481,6 +5595,9 @@ impl HostGpu {
             extra_targets_hash: extra_targets_hash(draw.extra_targets),
             stencil_key: stencil_key_of(draw),
             raster_flags2: draw.geometry.as_ref().map(|g| g.raster_flags2).unwrap_or(0),
+            // ABI 0.36: the constants the modules will be COMPILED with. `0` when neither stage was
+            // specialized, which is what every earlier key hashed to implicitly.
+            spec_hash: draw.spec.map(hash_spec).unwrap_or(0),
         };
         let mut cache = self.obj_cache.lock().unwrap_or_else(|e| e.into_inner());
         // Fail-closed bound before inserting anything new.
@@ -13416,6 +13533,45 @@ mod tests {
         );
     }
 
+    /// ABI 0.36: two pipelines built from the SAME SPIR-V with DIFFERENT specialization constants
+    /// must not share a cached pipeline.
+    ///
+    /// This is the half of specialization that a "does the picture look right" test cannot catch.
+    /// The constants are consumed when the module is COMPILED, so `vs_hash`/`fs_hash` — which hash
+    /// the SPIR-V bytes — are IDENTICAL for the two. Without `spec_hash` in the key the second
+    /// pipeline is served the first one's compiled code, and it renders something plausible; which
+    /// one wins depends on draw order, so it would reproduce differently every run.
+    ///
+    /// GSK makes this the common case rather than a corner: it ships one module per drawing op and
+    /// specializes it per pipeline, so a single GTK4 frame builds many pipelines whose only
+    /// difference is here.
+    #[test]
+    fn the_same_spirv_with_different_constants_is_a_different_pipeline() {
+        let entries = [SpecEntry { id: 0, offset: 0, size: 4 }];
+        let clip_none: [u8; 4] = 0u32.to_le_bytes();
+        let clip_rounded: [u8; 4] = 2u32.to_le_bytes();
+        let a = hash_spec(SpecConsts { vs: &entries, fs: &entries, data: &clip_none });
+        let b = hash_spec(SpecConsts { vs: &entries, fs: &entries, data: &clip_rounded });
+        assert_ne!(
+            a, b,
+            "the map entries are IDENTICAL between GSK's variants and only the VALUES differ, so a \
+             hash over the entries alone would collide on exactly the case this exists to separate"
+        );
+
+        // Absence is not an empty specialization: a pre-0.36 pipeline hashed to 0 and must keep
+        // doing so, or every existing pipeline-cache entry in the process is invalidated for nothing.
+        let empty = hash_spec(SpecConsts::default());
+        assert_ne!(empty, a);
+        assert_ne!(empty, b);
+
+        // Which STAGE reads the bytes is part of the identity too — the same blob fed to the vertex
+        // stage rather than the fragment one is a different program, and the entry loop alone cannot
+        // see that boundary.
+        let vs_only = hash_spec(SpecConsts { vs: &entries, fs: &[], data: &clip_none });
+        let fs_only = hash_spec(SpecConsts { vs: &[], fs: &entries, data: &clip_none });
+        assert_ne!(vs_only, fs_only, "the stage split is part of the key, not a detail of it");
+    }
+
     /// ABI 0.20 swizzle: the wire word → `VkComponentMapping`, including the zero-is-identity rule that
     /// is why the field needs no flag bit.
     #[test]
@@ -15106,6 +15262,7 @@ mod tests {
             fragment_entry: c"main",
             vertex_count: 0,
             topology: 0,
+            spec: None,
             geometry: Some(Geometry {
                 vertex_data: &verts,
                 vertex_stride: 16,
@@ -15303,6 +15460,7 @@ mod tests {
             fragment_entry: c"fs_main",
             vertex_count: 3,
             topology: 0,
+            spec: None,
             geometry: None,
         };
         for i in 0..64 {
@@ -15524,6 +15682,7 @@ fn main(@location(0) c: vec3<f32>) -> @location(0) vec4<f32> {
             fragment_entry: c"main",
             vertex_count: 0,
             topology: 0,
+            spec: None,
             geometry: Some(Geometry {
                 vertex_data: &verts,
                 vertex_stride: 20,
@@ -15652,6 +15811,7 @@ fn main(@location(0) c: vec3<f32>) -> @location(0) vec4<f32> {
             fragment_entry: c"main",
             vertex_count: 0,
             topology: 0,
+            spec: None,
             geometry: Some(Geometry {
                 vertex_data: &verts,
                 vertex_stride: 20,
@@ -15752,6 +15912,7 @@ fn main(@location(0) c: vec3<f32>) -> @location(0) vec4<f32> {
                 fragment_entry: c"main",
                 vertex_count: 0,
                 topology: 0,
+                spec: None,
                 geometry: Some(Geometry {
                     vertex_data: &verts,
                     vertex_stride: 24,
@@ -15879,6 +16040,7 @@ fn main(@location(0) c: vec3<f32>) -> @location(0) vec4<f32> {
                 fragment_entry: c"main",
                 vertex_count: 0,
                 topology: 0,
+                spec: None,
                 geometry: Some(Geometry {
                     vertex_data: &verts,
                     vertex_stride: 20,
@@ -15989,6 +16151,7 @@ fn main(@location(0) c: vec3<f32>) -> @location(0) vec4<f32> {
             fragment_entry: c"main",
             vertex_count: 0,
             topology: 0,
+            spec: None,
             geometry: Some(Geometry {
                 vertex_data: &verts,
                 vertex_stride: 16,
@@ -16126,6 +16289,7 @@ fn main(@location(0) c: vec3<f32>) -> @location(0) vec4<f32> {
                 fragment_entry: c"main",
                 vertex_count: 0,
                 topology: 0,
+                spec: None,
                 geometry: Some(Geometry {
                     vertex_data: &verts,
                     vertex_stride: 16,
@@ -16243,6 +16407,7 @@ fn main(@location(0) c: vec3<f32>) -> @location(0) vec4<f32> {
                 fragment_entry: c"main",
                 vertex_count: 0,
                 topology: 0,
+                spec: None,
                 geometry: Some(Geometry {
                     vertex_data: &verts,
                     vertex_stride: 8,
@@ -16360,6 +16525,7 @@ fn main(@location(0) c: vec3<f32>) -> @location(0) vec4<f32> {
                 fragment_entry: c"main",
                 vertex_count: 0,
                 topology: 0,
+                spec: None,
                 geometry: Some(Geometry {
                     vertex_data: &verts,
                     vertex_stride: 20,
@@ -16510,6 +16676,7 @@ fn main(@location(0) c: vec3<f32>) -> @location(0) vec4<f32> {
                 fragment_entry: c"main",
                 vertex_count: 0,
                 topology: 0,
+                spec: None,
                 geometry: Some(Geometry {
                     vertex_data: &verts,
                     vertex_stride: 16,
@@ -16636,6 +16803,7 @@ fn main(@location(0) c: vec3<f32>) -> @location(0) vec4<f32> {
                 fragment_entry: c"main",
                 vertex_count: 0,
                 topology: 0,
+                spec: None,
                 geometry: Some(Geometry {
                     vertex_data: &verts,
                     vertex_stride: 16,
@@ -16748,6 +16916,7 @@ fn main(@location(0) c: vec3<f32>) -> @location(0) vec4<f32> {
                 fragment_entry: c"main",
                 vertex_count: 0,
                 topology: 0,
+                spec: None,
                 geometry: Some(Geometry {
                     vertex_data: verts,
                     vertex_stride: 24,
@@ -16912,6 +17081,7 @@ fn main(@location(0) c: vec3<f32>) -> @location(0) vec4<f32> {
                 fragment_entry: c"main",
                 vertex_count: 0,
                 topology: 0,
+                spec: None,
                 geometry: Some(Geometry {
                     vertex_data: verts,
                     vertex_stride: 24,
@@ -17081,6 +17251,7 @@ fn main(@location(0) c: vec3<f32>) -> @location(0) vec4<f32> {
                 fragment_entry: c"main",
                 vertex_count: 0,
                 topology: 0,
+                spec: None,
                 geometry: Some(Geometry {
                     vertex_data: &verts,
                     vertex_stride: 24,
@@ -17204,6 +17375,7 @@ fn main(@location(0) c: vec3<f32>) -> @location(0) vec4<f32> {
                 fragment_entry: c"main",
                 vertex_count: 0,
                 topology: 0,
+                spec: None,
                 geometry: Some(Geometry {
                     vertex_data: &verts,
                     vertex_stride: 24,
@@ -17353,6 +17525,7 @@ fn main(@location(0) c: vec3<f32>) -> @location(0) vec4<f32> {
                 fragment_entry: c"main",
                 vertex_count: 0,
                 topology: 0,
+                spec: None,
                 geometry: Some(Geometry {
                     vertex_data: &vertex_data,
                     vertex_stride: 8,
@@ -17494,6 +17667,7 @@ fn main(@location(0) c: vec3<f32>) -> @location(0) vec4<f32> {
                 fragment_entry: c"main",
                 vertex_count: 0,
                 topology: 0,
+                spec: None,
                 geometry: Some(Geometry {
                     vertex_data: &flat_verts,
                     vertex_stride: 28,
@@ -17697,6 +17871,7 @@ fn main(@location(0) c: vec3<f32>) -> @location(0) vec4<f32> {
                 fragment_entry: c"main",
                 vertex_count: 0,
                 topology: 0,
+                spec: None,
                 geometry: Some(Geometry {
                     vertex_data: &verts,
                     vertex_stride: 16,
@@ -17839,6 +18014,7 @@ fn main(@location(0) c: vec3<f32>) -> @location(0) vec4<f32> {
                 fragment_entry: c"main",
                 vertex_count: 0,
                 topology: 0,
+                spec: None,
                 geometry: Some(Geometry {
                     vertex_data: &verts,
                     vertex_stride: 16,
@@ -17992,6 +18168,7 @@ fn main(@location(0) c: vec3<f32>) -> @location(0) vec4<f32> {
                 fragment_entry: c"main",
                 vertex_count: 0,
                 topology: 0,
+                spec: None,
                 geometry: Some(Geometry {
                     vertex_data: &verts,
                     vertex_stride: 16,
@@ -18174,6 +18351,7 @@ fn main(@location(0) c: vec3<f32>) -> @location(0) vec4<f32> {
                 fragment_entry: c"main",
                 vertex_count: 0,
                 topology: 0,
+                spec: None,
                 geometry: Some(Geometry {
                     vertex_data: &verts,
                     vertex_stride: 16,
@@ -18290,6 +18468,7 @@ fn main(@location(0) c: vec3<f32>) -> @location(0) vec4<f32> {
                 fragment_entry: c"main",
                 vertex_count: 0,
                 topology: 0,
+                spec: None,
                 geometry: Some(Geometry {
                     vertex_data: &verts,
                     vertex_stride: 20,
@@ -18385,6 +18564,7 @@ fn main(@location(0) c: vec3<f32>) -> @location(0) vec4<f32> {
                 fragment_entry: c"main",
                 vertex_count: 0,
                 topology: 0,
+                spec: None,
                 geometry: Some(Geometry {
                     vertex_data: &verts,
                     vertex_stride: 20,
@@ -18483,6 +18663,7 @@ fn main(@location(0) c: vec3<f32>) -> @location(0) vec4<f32> {
                 fragment_entry: c"main",
                 vertex_count: 0,
                 topology: 0,
+                spec: None,
                 geometry: Some(Geometry {
                     vertex_data: &verts,
                     vertex_stride: 20,
@@ -18594,6 +18775,7 @@ fn main(@location(0) c: vec3<f32>) -> @location(0) vec4<f32> {
                 fragment_entry: c"main",
                 vertex_count: 0,
                 topology: 0,
+                spec: None,
                 geometry: Some(Geometry {
                     vertex_data: &verts,
                     vertex_stride: 16,
@@ -18713,6 +18895,7 @@ fn main(@location(0) c: vec3<f32>) -> @location(0) vec4<f32> {
                 fragment_entry: c"main",
                 vertex_count: 0,
                 topology: 0,
+                spec: None,
                 geometry: Some(Geometry {
                     vertex_data: &verts,
                     vertex_stride: 8,
@@ -18796,6 +18979,7 @@ fn main(@location(0) c: vec3<f32>) -> @location(0) vec4<f32> {
                 fragment_entry: c"main",
                 vertex_count: 0,
                 topology: 0,
+                spec: None,
                 geometry: Some(Geometry {
                     vertex_data: &verts,
                     vertex_stride: 8,
@@ -18891,6 +19075,7 @@ fn main(@location(0) c: vec3<f32>) -> @location(0) vec4<f32> {
             fragment_entry: c"main",
             vertex_count: 0,
             topology: 0,
+            spec: None,
             geometry: Some(Geometry {
                 vertex_data: &verts,
                 vertex_stride: 8,
@@ -18969,6 +19154,7 @@ fn main(@location(0) c: vec3<f32>) -> @location(0) vec4<f32> {
                 fragment_entry: c"main",
                 vertex_count: 0,
                 topology: 0,
+                spec: None,
                 geometry: Some(Geometry {
                     vertex_data: &verts,
                     vertex_stride: 8,
@@ -19068,6 +19254,7 @@ fn main(@location(0) c: vec3<f32>) -> @location(0) vec4<f32> {
                 fragment_entry: c"main",
                 vertex_count: 0,
                 topology: 0,
+                spec: None,
                 geometry: Some(Geometry {
                     vertex_data: &verts,
                     vertex_stride: 16,
@@ -19194,6 +19381,7 @@ fn main(@location(0) c: vec3<f32>) -> @location(0) vec4<f32> {
             fragment_entry: c"main",
             vertex_count: 0,
             topology: 0,
+            spec: None,
             geometry: Some(Geometry {
                 vertex_data: &verts,
                 vertex_stride: 16,
@@ -19320,6 +19508,7 @@ fn main(@location(0) c: vec3<f32>) -> @location(0) vec4<f32> {
                 fragment_entry: c"main",
                 vertex_count: 0,
                 topology: 0,
+                spec: None,
                 geometry: Some(Geometry {
                     vertex_data: &verts,
                     vertex_stride: 8,
@@ -19452,6 +19641,7 @@ fn main(@location(0) c: vec3<f32>) -> @location(0) vec4<f32> {
             fragment_entry: c"main",
             vertex_count: 0,
             topology: 1, // TRIANGLE_STRIP
+            spec: None,
             geometry: Some(Geometry {
                 vertex_data: verts,
                 vertex_stride: 20,
@@ -19645,6 +19835,7 @@ fn main(@location(0) c: vec3<f32>) -> @location(0) vec4<f32> {
                 fragment_entry: c"main",
                 vertex_count: 0,
                 topology: 1,
+                spec: None,
                 geometry: Some(Geometry {
                     vertex_data: verts,
                     vertex_stride: 20,
@@ -19818,6 +20009,7 @@ fn main(@location(0) c: vec3<f32>) -> @location(0) vec4<f32> {
                         fragment_entry: c"main",
                         vertex_count: 0,
                         topology: 1,
+                        spec: None,
                         geometry: Some(Geometry {
                             vertex_data: verts,
                             vertex_stride: 8,
@@ -20008,6 +20200,7 @@ fn main(@location(0) c: vec3<f32>) -> @location(0) vec4<f32> {
                         fragment_entry: c"main",
                         vertex_count: 0,
                         topology: 1,
+                        spec: None,
                         geometry: Some(Geometry {
                             vertex_data: verts,
                             vertex_stride: 16,
@@ -20154,6 +20347,7 @@ fn main(@location(0) c: vec3<f32>) -> @location(0) vec4<f32> {
                 fragment_entry: c"main",
                 vertex_count: 0,
                 topology: 1,
+                spec: None,
                 geometry: Some(Geometry {
                     vertex_data: verts,
                     vertex_stride: 8,
@@ -20337,6 +20531,7 @@ fn main(@location(0) c: vec3<f32>) -> @location(0) vec4<f32> {
                 fragment_entry: c"main",
                 vertex_count: 0,
                 topology: 0, // TRIANGLE_LIST
+                spec: None,
                 geometry: Some(Geometry {
                     vertex_data: &vdata,
                     vertex_stride: 20,

@@ -170,6 +170,13 @@ unsafe extern "C" {
         xfb_counter_count: u32,
         xfb_indirect: *const infinigpu_abi::wire::XfbIndirectDrawWire,
         xfb_indirect_count: u32,
+        // ABI 0.36: the two stages' specialization records and the data blob they index.
+        vs_spec: *const infinigpu_abi::wire::SpecConstWire,
+        vs_spec_count: u32,
+        fs_spec: *const infinigpu_abi::wire::SpecConstWire,
+        fs_spec_count: u32,
+        spec_data: *const u8,
+        spec_data_len: u32,
     ) -> usize;
 
     // The EDS1 static-vs-dynamic state resolver the ICD's driver_submit uses to fold the app's
@@ -422,6 +429,15 @@ pub fn encode_forwarded_cmdlist(
             xfb.1.len() as u32,
             if xfb.2.is_empty() { std::ptr::null() } else { xfb.2.as_ptr() },
             xfb.2.len() as u32,
+            // ABI 0.36: no specialization constants. NULL/0 is what every payload before 0.36 meant,
+            // so the byte-for-byte fixtures below are unchanged — which is the point of passing them
+            // here rather than giving this helper another parameter nothing but one test would use.
+            std::ptr::null(),
+            0,
+            std::ptr::null(),
+            0,
+            std::ptr::null(),
+            0,
         )
     };
     assert!(n > 0, "C cmdlist encoder returned 0 (degenerate geometry or did not fit)");
