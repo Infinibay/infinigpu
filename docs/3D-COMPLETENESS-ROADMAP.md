@@ -96,27 +96,32 @@ fixes the correctness landmines (B1) they expose.
   from two textures at bindings 0/1 and 2/3). **Scope:** N images in ONE set at consecutive `2i` bindings
   (the common material layout); multiple descriptor SETS and non-consecutive/mixed-format bindings remain a
   follow-up.
-- **WSI — VK_KHR_surface + VK_KHR_swapchain — DONE (software present; wiring verified in-shell).** This is
-  the presentation half, orthogonal to the forwarded-render phases above but the actual **#1 gate to a real
-  game**: without it the ICD advertised no surface/swapchain extensions, so a DXVK/VKD3D app died at
-  `vkCreateInstance`/`vkCreateDevice` with `VK_ERROR_EXTENSION_NOT_PRESENT` before drawing. The driver is now
-  wired into Mesa's common WSI (the lavapipe recipe): `wsi_device_init` with `.sw_device=true` +
-  `wants_linear=true` (the CPU-copy/no-blit path — the common layer allocates each swapchain image as a
-  LINEAR host-visible mapped image via the ICD's OWN entrypoints and memcpy's from that map at present, so
-  there is **zero** hand-written present code — the infinigpu image/memory model already satisfies every
-  obligation). Advertises `KHR_surface` + `KHR_get_surface_capabilities2` + `EXT_headless_surface`
-  (+ `KHR_display` when the KMS backend is built); merges the three `wsi_*_entrypoints` tables; honors the
-  WSI deferred-alloc structs in CreateImage/BindImageMemory2. `display_fd` = the infinigpu primary node, so
-  in a guest `VK_KHR_display` can page-flip a swapchain image onto the infinigpu scanout (the frame the host
-  encodes+streams) — the native VDI present path — but only when the app holds DRM master (gamescope /
-  direct-KMS); otherwise wsi_display self-disables and reports the display surface unsupported (honest, never
-  closes our fd). `infinigpu_wsi_test.c` runs the whole path headlessly on the dev host: instance + both
-  surface extensions → surface → device(`KHR_swapchain`) → swapchain(4 images) → acquire → present all
-  succeed. Adversarially reviewed (6 lenses + verify): malloc-fallback production-unreachability, dispatch
-  merges, image aliasing, extension advertisement all clean; one harness false-pass fixed. **Present-to-SCREEN
-  in a real guest (KMS page-flip / an in-guest compositor) is owner-validated.** Follow-up: a render-target-
-  format field so a BGRA/sRGB swapchain presents with correct channel order / gamma (today the host renders
-  R8G8B8A8; the recon found this is the #3 gap).
+- **WSI — VK_KHR_surface + VK_KHR_swapchain — DONE (common-WSI wiring; dev-host regression
+  verified).** This is the presentation half, orthogonal to the forwarded-render phases above but the actual
+  **#1 gate to a real game**: without it the ICD advertised no surface/swapchain extensions, so a DXVK/VKD3D
+  app died at `vkCreateInstance`/`vkCreateDevice` with `VK_ERROR_EXTENSION_NOT_PRESENT` before drawing. The
+  driver is wired into Mesa's common WSI with `.sw_device=false` + `wants_linear=true`: display swapchains
+  require DRM images and obtain dma-bufs through the ICD's `GetMemoryFdKHR`; marking this real DRM device as a
+  software device prevents common WSI from loading that callback and crashes `VK_KHR_display` swapchain
+  creation. The ICD advertises `KHR_surface` + `KHR_get_surface_capabilities2` + `EXT_headless_surface`
+  (+ `KHR_display` when the KMS backend is built), merges the WSI entrypoint tables, and honors deferred WSI
+  image allocation. `display_fd` is the infinigpu primary node, so a guest application holding DRM master can
+  use `VK_KHR_display`; otherwise wsi_display self-disables and reports the display surface unsupported.
+
+  Latest reproducible validation (development host, not a guest/KMS screen validation):
+  `bash guest/icd/build.sh` completed successfully against Mesa 25.0.7 with `platforms=[wayland,x11]`, built
+  `libvulkan_infinigpu.so`, and passed the gate that rejects undefined Wayland 1.23+ symbols. Compiling
+  `guest/icd/infinigpu_wsi_test.c` with Mesa's headers and the host's explicit
+  `/lib/x86_64-linux-gnu/libvulkan.so.1`, then running it with the development manifest and
+  `INFINIGPU_SMOKE_ANY_NODE=1`, returned 0: 28 device extensions, a supported headless surface with two
+  formats/two present modes, a four-image swapchain, successful acquire, and `vkQueuePresentKHR = VK_SUCCESS`
+  (`FULL WSI OK`). The built library contains both `vkCreateWaylandSurfaceKHR` and
+  `vkCreateXcbSurfaceKHR`. This proves common-WSI wiring and host-memory fallback behavior; it does **not**
+  prove a guest DRM-master KMS page flip or pixels reaching the physical/streamed display. That final runtime
+  check still requires the real GPU VM. The host lacks the unversioned Vulkan development linker symlink, so
+  the validation command uses `libvulkan.so.1` directly; this is an environment limitation, not an ICD error.
+  Follow-up: a render-target-format field so a BGRA/sRGB swapchain presents with correct channel order/gamma
+  (today the host renders R8G8B8A8; the recon found this is the #3 gap).
 - **Phase-2c SSBO (read-only storage buffer) — DONE end-to-end, A5000-verified.** The #2 game gate after WSI:
   a DXVK-translated shader that reads a storage buffer (a D3D structured/raw SRV, a skinning-matrix palette,
   per-instance data) now gets real bytes — the guest ICD used to silently DROP `STORAGE_BUFFER` descriptor

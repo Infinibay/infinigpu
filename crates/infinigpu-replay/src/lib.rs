@@ -4064,6 +4064,29 @@ impl Breakdown {
     }
 }
 
+/// Validate guest scanout geometry before allocating or touching Vulkan resources.
+///
+/// The ICD supplies a byte pitch, including any row padding.  Keep this check pure so malformed
+/// guest input is rejected deterministically even on hosts without a Vulkan device.
+fn validate_convert_present_geometry(width: u32, height: u32, pitch: u32, src_len: usize) -> R<()> {
+    if width == 0 || height == 0 {
+        return Err("convert_present: bad geometry".into());
+    }
+    let row_bytes = width
+        .checked_mul(4)
+        .ok_or("convert_present: row byte count overflow")?;
+    if pitch < row_bytes {
+        return Err("convert_present: pitch smaller than width*4".into());
+    }
+    let required = u64::from(pitch)
+        .checked_mul(u64::from(height))
+        .ok_or("convert_present: source byte count overflow")?;
+    if required > src_len as u64 {
+        return Err("convert_present: source buffer too short".into());
+    }
+    Ok(())
+}
+
 impl HostGpu {
     pub fn device_name(&self) -> &str {
         &self.device_name
@@ -6579,12 +6602,7 @@ impl HostGpu {
     ) -> R<(Frame, Option<DmaBufExport>)> {
         const DST: vk::Format = vk::Format::B8G8R8A8_UNORM;
         let dev = &self.device;
-        if width == 0 || height == 0 || pitch < width.saturating_mul(4) {
-            return Err("convert_present: bad geometry".into());
-        }
-        if (pitch as u64).saturating_mul(height as u64) > src_bytes.len() as u64 {
-            return Err("convert_present: src_bytes too small for geometry".into());
-        }
+        validate_convert_present_geometry(width, height, pitch, src_bytes.len())?;
         if export && self.external_fd.is_none() {
             return Err("device does not support external-memory fd export".into());
         }
@@ -9121,8 +9139,7 @@ impl HostGpu {
                 width,
                 height,
                 write_back,
-                wb.map_or(ss.readback, |(b, _)| b),
-                wb.map_or(0, |(_, o)| o),
+                (wb.map_or(ss.readback, |(b, _)| b), wb.map_or(0, |(_, o)| o)),
                 union_damage(seg_damage),
             )?;
             t_record = bd.map(|_| Instant::now());
@@ -11463,7 +11480,7 @@ impl HostGpu {
         // disagree about what this pass touched.
         let damage = (self.damage_area_enabled && load != PassLoad::Clear)
             .then(|| segment_render_area(draw, width, height));
-        self.end_frame_cmd(ss, width, height, write_back, dst, dst_offset, damage)?;
+        self.end_frame_cmd(ss, width, height, write_back, (dst, dst_offset), damage)?;
         Ok(cap)
     }
 
@@ -11558,14 +11575,14 @@ impl HostGpu {
         width: u32,
         height: u32,
         write_back: bool,
-        dst: vk::Buffer,
-        dst_offset: u64,
+        destination: (vk::Buffer, u64),
         // The batch's damage rectangle — the union of its segments' `segment_render_area`s — or
         // `None` for the whole surface. `Some` only when `damage_area_enabled` narrowed the RENDER
         // areas too: the untouched destination bytes are correct precisely because the pass loaded
         // them from there, and that only holds when both halves narrow together.
         damage: Option<vk::Rect2D>,
     ) -> R<()> {
+        let (dst, dst_offset) = destination;
         let dev = &self.device;
         unsafe {
             // PASS RESIDENCY: only the segment that CLOSES the guest render pass reads the frame back
@@ -11627,13 +11644,9 @@ impl HostGpu {
                     // the destination is already correct. `format_bpp` cannot be 0 here: the surface
                     // was built with this format, and `build_sized_scratch` refuses a format it has
                     // no texel size for, so an unknown one never reaches a write-back.
-                    Some(area) if format_bpp(ss.format) != 0 => writeback_region(
-                        area,
-                        width,
-                        height,
-                        dst_offset,
-                        format_bpp(ss.format) as u32,
-                    ),
+                    Some(area) if format_bpp(ss.format) != 0 => {
+                        writeback_region(area, width, height, dst_offset, format_bpp(ss.format))
+                    }
                     _ => vk::BufferImageCopy::default()
                         .buffer_offset(dst_offset)
                         .image_subresource(
@@ -13782,6 +13795,51 @@ fn cstr_from_arr(buf: &[c_char]) -> &CStr {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn convert_present_geometry_accepts_icd_scanout_with_row_padding() {
+        super::validate_convert_present_geometry(1920, 1080, 8192, 8192 * 1080)
+            .expect("valid padded ICD scanout geometry");
+    }
+
+    #[test]
+    fn convert_present_geometry_rejects_zero_dimensions() {
+        for (width, height) in [(0, 1), (1, 0), (0, 0)] {
+            let error = super::validate_convert_present_geometry(width, height, 4, 4)
+                .expect_err("zero-sized scanout must be rejected");
+            assert_eq!(error.to_string(), "convert_present: bad geometry");
+        }
+    }
+
+    #[test]
+    fn convert_present_geometry_rejects_row_byte_overflow() {
+        let error = super::validate_convert_present_geometry(u32::MAX, 1, u32::MAX, usize::MAX)
+            .expect_err("width*4 overflow must be rejected");
+        assert_eq!(
+            error.to_string(),
+            "convert_present: row byte count overflow"
+        );
+    }
+
+    #[test]
+    fn convert_present_geometry_rejects_undersized_pitch() {
+        let error = super::validate_convert_present_geometry(5, 2, 19, 38)
+            .expect_err("pitch below four bytes per pixel must be rejected");
+        assert_eq!(
+            error.to_string(),
+            "convert_present: pitch smaller than width*4"
+        );
+    }
+
+    #[test]
+    fn convert_present_geometry_rejects_short_source_buffer() {
+        let error = super::validate_convert_present_geometry(4, 3, 20, 59)
+            .expect_err("source must contain every padded row");
+        assert_eq!(
+            error.to_string(),
+            "convert_present: source buffer too short"
+        );
+    }
+
     /// A compositor's tiny offscreen targets must not evict the scanouts the cache exists for.
     ///
     /// Reproduces the shape measured on a live GNOME session: a handful of 1080p scanouts in
@@ -14193,6 +14251,67 @@ mod tests {
             tex_key(&tex(TS::pack(TS::R, TS::G, TS::B, TS::A))),
             "identity spelled out is still identity — one cache entry, not two"
         );
+    }
+
+    /// **A112 — a persistent `wl_buffer` is one resident image whose pixels change.** Firefox keeps
+    /// attaching the same buffer identity while repainting it, so the cache key must remain stable
+    /// while the independent freshness stamp changes. Content-keying this path would allocate a new
+    /// image every frame and eventually sample/evict the wrong generation instead of refreshing the
+    /// existing resident image.
+    #[test]
+    fn persistent_texture_identity_is_stable_while_content_freshness_changes() {
+        let first_pixels = [1u8, 2, 3, 4];
+        let repainted_pixels = [9u8, 8, 7, 6];
+        fn make_texture(rgba: &[u8]) -> Texture<'_> {
+            Texture {
+                width: 1,
+                height: 1,
+                rgba,
+                format: vk::Format::R8G8B8A8_UNORM,
+                sampler: SamplerCfg::default(),
+                desc_id: None,
+                swizzle: vk::ComponentMapping::default(),
+                row_pitch: 0,
+                ident: Some(0x112),
+            }
+        }
+        let first = make_texture(&first_pixels);
+        let repainted = make_texture(&repainted_pixels);
+        let first_hash = content_hash(first.rgba);
+        let repainted_hash = content_hash(repainted.rgba);
+
+        assert_ne!(
+            first_hash, repainted_hash,
+            "the repaint must require an upload"
+        );
+        assert_ne!(
+            tex_key(&first),
+            tex_key(&repainted),
+            "content keys name different generations"
+        );
+        assert_eq!(
+            tex_ident_key(first.ident.unwrap(), &first),
+            tex_ident_key(repainted.ident.unwrap(), &repainted),
+            "one persistent wl_buffer must keep one resident cache entry across repaints"
+        );
+
+        // This is the exact freshness predicate used by `resolve_frame_textures_inner`: the stable
+        // key finds the existing entry, while the mismatched stamp schedules an in-place refresh.
+        let mut resident = ResidentTexture {
+            image: vk::Image::null(),
+            image_mem: vk::DeviceMemory::null(),
+            view: vk::ImageView::null(),
+            sampler: vk::Sampler::null(),
+            content: Some(first_hash),
+            stage: None,
+        };
+        assert_ne!(
+            resident.content,
+            Some(repainted_hash),
+            "repaint must be detected as stale"
+        );
+        resident.content = Some(repainted_hash); // what a successful refresh commit records
+        assert_eq!(resident.content, Some(repainted_hash));
     }
 
     /// **ABI 0.29 — magnification and minification are independent, and the cache must know it.**

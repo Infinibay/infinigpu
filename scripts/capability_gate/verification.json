@@ -1,0 +1,76 @@
+{
+  "checks": {
+    "capability_gate_tests": {
+      "bytecode_disabled": true,
+      "command": [
+        "/usr/bin/python3",
+        "-m",
+        "unittest",
+        "discover",
+        "-s",
+        "scripts/capability_gate/tests",
+        "-v"
+      ],
+      "exit_code": 0,
+      "expected_count": 26,
+      "passed_count": 26,
+      "passed_tests": [
+        "test_absent_vm_is_infrastructure_error (test_capability_gate.EvaluateTests.test_absent_vm_is_infrastructure_error)",
+        "test_clean_commit_and_lockfile_are_reproducible (test_gate_provenance.ProvenanceTests.test_clean_commit_and_lockfile_are_reproducible)",
+        "test_command_set_must_be_exact (test_capability_gate.CommandTests.test_command_set_must_be_exact)",
+        "test_complete_commands_produce_closed_pass_bundle (test_host_only_gate.HostOnlyBundleTests.test_complete_commands_produce_closed_pass_bundle)",
+        "test_complete_zink_gl31_toolkits_and_conformance_pass (test_capability_gate.EvaluateTests.test_complete_zink_gl31_toolkits_and_conformance_pass)",
+        "test_conformance_failure_is_fail_not_infra (test_capability_gate.EvaluateTests.test_conformance_failure_is_fail_not_infra)",
+        "test_dirty_checkout_is_not_reproducible (test_gate_provenance.ProvenanceTests.test_dirty_checkout_is_not_reproducible)",
+        "test_dirty_source_is_infra_and_runs_no_commands (test_host_only_gate.HostOnlyBundleTests.test_dirty_source_is_infra_and_runs_no_commands)",
+        "test_egl_bad_match_fails_after_positive_controls (test_capability_gate.EvaluateTests.test_egl_bad_match_fails_after_positive_controls)",
+        "test_egl_incomplete_success_is_infrastructure_error (test_capability_gate.EvaluateTests.test_egl_incomplete_success_is_infrastructure_error)",
+        "test_egl_missing_drm_match_is_infrastructure_error (test_capability_gate.EvaluateTests.test_egl_missing_drm_match_is_infrastructure_error)",
+        "test_egl_software_renderer_fails (test_capability_gate.EvaluateTests.test_egl_software_renderer_fails)",
+        "test_gl_below_31_fails (test_capability_gate.EvaluateTests.test_gl_below_31_fails)",
+        "test_guest_and_wire_abi_remain_0_36 (test_capability_gate.RobustnessContractTests.test_guest_and_wire_abi_remain_0_36)",
+        "test_guest_robustness_claims_are_required_and_enabled_by_replay (test_capability_gate.RobustnessContractTests.test_guest_robustness_claims_are_required_and_enabled_by_replay)",
+        "test_incomplete_conformance_denominator_is_infrastructure_error (test_capability_gate.EvaluateTests.test_incomplete_conformance_denominator_is_infrastructure_error)",
+        "test_missing_commands_is_infra_error_with_verifiable_bundle (test_capability_gate.BundleTests.test_missing_commands_is_infra_error_with_verifiable_bundle)",
+        "test_non_zink_and_software_renderer_fail (test_capability_gate.EvaluateTests.test_non_zink_and_software_renderer_fail)",
+        "test_nonzero_probe_is_infra_error (test_capability_gate.BundleTests.test_nonzero_probe_is_infra_error)",
+        "test_probe_parser_rejects_trailing_non_json_output (test_capability_gate.EvaluateTests.test_probe_parser_rejects_trailing_non_json_output)",
+        "test_simulated_complete_run_passes_and_bundle_verifies (test_capability_gate.BundleTests.test_simulated_complete_run_passes_and_bundle_verifies)",
+        "test_tampering_is_rejected (test_capability_gate.BundleTests.test_tampering_is_rejected)",
+        "test_timeout_is_infra_error_and_partial_output_is_preserved (test_capability_gate.BundleTests.test_timeout_is_infra_error_and_partial_output_is_preserved)",
+        "test_toolkit_requires_mapped_correct_wayland_window (test_capability_gate.EvaluateTests.test_toolkit_requires_mapped_correct_wayland_window)",
+        "test_unexpected_artifact_is_rejected (test_capability_gate.BundleTests.test_unexpected_artifact_is_rejected)",
+        "test_wrong_icd_fails (test_capability_gate.EvaluateTests.test_wrong_icd_fails)"
+      ],
+      "reported_count": 26,
+      "status": "PASS"
+    },
+    "git_diff_check": {
+      "command": [
+        "git",
+        "diff",
+        "--check"
+      ],
+      "exit_code": 0,
+      "status": "PASS",
+      "stderr": "",
+      "stdout": ""
+    },
+    "python_cache_directories": {
+      "command": [
+        "find",
+        ".",
+        "-type",
+        "d",
+        "-name",
+        "__pycache__"
+      ],
+      "count": 0,
+      "paths": [],
+      "status": "PASS"
+    }
+  },
+  "repository_verification": "capability-gate",
+  "schema": 1,
+  "status": "PASS"
+}

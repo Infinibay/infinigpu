@@ -8,13 +8,15 @@
  * device with VK_KHR_swapchain, then create a swapchain and (if it allocates)
  * acquire + present a frame.
  *
- * Two environments:
- *   - Dev HOST (no real infinigpu DRM node): steps 1..6 (instance, surface, caps,
- *     device-with-swapchain) MUST pass — that is the WSI *wiring* the ICD adds.
- *     vkCreateSwapchainKHR then fails at image memory allocation (no dumb-buffer
- *     node), which is EXPECTED and reported as a NOTE, not a failure.
- *   - Real GUEST (renderD128 is the infinigpu node): the swapchain allocates, an
- *     image acquires, and a present goes through the headless sink — "FULL WSI OK".
+ * This is a strict regression in every environment: swapchain creation, image
+ * enumeration, acquire, and present all MUST succeed.  In particular, a failure
+ * from vkCreateSwapchainKHR is never downgraded to a successful "wiring" result;
+ * that old behaviour let CI pass without exercising the path under test.
+ *
+ * A dev-host run uses the ICD's explicit INFINIGPU_SMOKE_ANY_NODE test mode and
+ * validates Mesa's headless WSI path.  A real guest run additionally exercises
+ * allocation on the infinigpu DRM node.  Neither headless run proves KMS display
+ * scanout; that requires a VK_KHR_display surface on the guest primary node.
  *
  * Build (guest, with the Vulkan loader):
  *   cc -O2 -o infinigpu_wsi_test infinigpu_wsi_test.c -lvulkan
@@ -62,9 +64,237 @@ has_ext(const VkExtensionProperties *props, uint32_t n, const char *want)
    return false;
 }
 
-int
-main(void)
+/* Keep image ownership explicit around the real WSI calls.  The tracker is not
+ * an alternate presentation implementation: default mode still invokes the
+ * loader-provided vkAcquireNextImageKHR/vkQueuePresentKHR pointers.  Injectable
+ * function pointers exist only so --fault-self-test can prove that a driver
+ * error is returned unchanged and cannot accidentally mutate image state into
+ * a successful-looking result. */
+struct wsi_tracker {
+   VkDevice device;
+   VkQueue queue;
+   VkSwapchainKHR swapchain;
+   uint32_t image_count;
+   bool *acquired;
+   PFN_vkAcquireNextImageKHR acquire;
+   PFN_vkQueuePresentKHR present;
+};
+
+static bool
+wsi_success(VkResult result)
 {
+   return result == VK_SUCCESS || result == VK_SUBOPTIMAL_KHR;
+}
+
+static VkResult
+tracked_acquire(struct wsi_tracker *tracker, uint64_t timeout,
+                VkSemaphore semaphore, VkFence fence, uint32_t *index)
+{
+   uint32_t returned_index = UINT32_MAX;
+   VkResult result = tracker->acquire(tracker->device, tracker->swapchain,
+                                      timeout, semaphore, fence,
+                                      &returned_index);
+   if (!wsi_success(result)) {
+      /* The output is undefined on failure.  Do not expose it and, crucially,
+       * do not mark an image acquired. */
+      *index = UINT32_MAX;
+      return result;
+   }
+   if (returned_index >= tracker->image_count) {
+      fprintf(stderr, "FAIL acquire returned out-of-range image %u (count=%u)\n",
+              returned_index, tracker->image_count);
+      *index = UINT32_MAX;
+      return VK_ERROR_UNKNOWN;
+   }
+   if (tracker->acquired[returned_index]) {
+      fprintf(stderr, "FAIL acquire returned image %u while still acquired\n",
+              returned_index);
+      *index = UINT32_MAX;
+      return VK_ERROR_UNKNOWN;
+   }
+
+   tracker->acquired[returned_index] = true;
+   *index = returned_index;
+   return result;
+}
+
+static VkResult
+tracked_present(struct wsi_tracker *tracker, uint32_t index,
+                uint32_t wait_count, const VkSemaphore *waits,
+                VkResult *per_swapchain_result)
+{
+   if (index >= tracker->image_count || !tracker->acquired[index]) {
+      fprintf(stderr, "FAIL refusing present of image %u that is not acquired\n",
+              index);
+      return VK_ERROR_UNKNOWN;
+   }
+
+   VkResult per_result = VK_ERROR_UNKNOWN;
+   VkPresentInfoKHR info = {
+      .sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR,
+      .waitSemaphoreCount = wait_count,
+      .pWaitSemaphores = waits,
+      .swapchainCount = 1,
+      .pSwapchains = &tracker->swapchain,
+      .pImageIndices = &index,
+      .pResults = &per_result,
+   };
+   VkResult result = tracker->present(tracker->queue, &info);
+   if (per_swapchain_result)
+      *per_swapchain_result = per_result;
+
+   /* Both result channels must report success.  A global success must never
+    * hide a per-swapchain failure, and a failed present conservatively keeps
+    * ownership acquired so the harness cannot claim a completed transition. */
+   if (!wsi_success(result))
+      return result;
+   if (!wsi_success(per_result))
+      return per_result;
+
+   tracker->acquired[index] = false;
+   return result;
+}
+
+struct injected_wsi {
+   VkResult acquire_result;
+   uint32_t acquire_index;
+   VkResult present_result;
+   VkResult per_present_result;
+   uint32_t acquire_calls;
+   uint32_t present_calls;
+   uint64_t acquire_timeout;
+   VkSemaphore acquire_semaphore;
+   VkFence acquire_fence;
+   uint32_t present_index;
+   uint32_t present_wait_count;
+   VkSemaphore present_wait;
+};
+static struct injected_wsi injected;
+
+static VKAPI_ATTR VkResult VKAPI_CALL
+injected_acquire(VkDevice device, VkSwapchainKHR swapchain, uint64_t timeout,
+                 VkSemaphore semaphore, VkFence fence, uint32_t *index)
+{
+   (void)device;
+   (void)swapchain;
+   injected.acquire_calls++;
+   injected.acquire_timeout = timeout;
+   injected.acquire_semaphore = semaphore;
+   injected.acquire_fence = fence;
+   *index = injected.acquire_index;
+   return injected.acquire_result;
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL
+injected_present(VkQueue queue, const VkPresentInfoKHR *info)
+{
+   (void)queue;
+   injected.present_calls++;
+   injected.present_index = info->pImageIndices[0];
+   injected.present_wait_count = info->waitSemaphoreCount;
+   injected.present_wait = info->waitSemaphoreCount ? info->pWaitSemaphores[0]
+                                                     : VK_NULL_HANDLE;
+   if (info->pResults)
+      info->pResults[0] = injected.per_present_result;
+   return injected.present_result;
+}
+
+#define SELF_CHECK(expr)                                                        \
+   do {                                                                         \
+      if (!(expr)) {                                                            \
+         fprintf(stderr, "FAIL fault self-test: %s (line %d)\n", #expr,       \
+                 __LINE__);                                                     \
+         return 1;                                                              \
+      }                                                                         \
+   } while (0)
+
+static int
+fault_self_test(void)
+{
+   bool acquired[2] = { false, false };
+   struct wsi_tracker tracker = {
+      .image_count = 2,
+      .acquired = acquired,
+      .acquire = injected_acquire,
+      .present = injected_present,
+   };
+   uint32_t index = 7;
+   const VkSemaphore acquire_sem = (VkSemaphore)(uintptr_t)0x1234;
+   const VkFence acquire_fence = (VkFence)(uintptr_t)0x5678;
+   const VkSemaphore render_done = (VkSemaphore)(uintptr_t)0x9abc;
+
+   injected = (struct injected_wsi) {
+      .acquire_result = VK_ERROR_OUT_OF_DATE_KHR,
+      .acquire_index = 0,
+   };
+   SELF_CHECK(tracked_acquire(&tracker, 41, acquire_sem, acquire_fence,
+                              &index) == VK_ERROR_OUT_OF_DATE_KHR);
+   SELF_CHECK(injected.acquire_calls == 1 && injected.acquire_timeout == 41);
+   SELF_CHECK(injected.acquire_semaphore == acquire_sem &&
+              injected.acquire_fence == acquire_fence);
+   SELF_CHECK(index == UINT32_MAX && !acquired[0] && !acquired[1]);
+
+   injected.acquire_result = VK_SUCCESS;
+   injected.acquire_index = 2; /* one past the end must be rejected safely */
+   SELF_CHECK(tracked_acquire(&tracker, 0, VK_NULL_HANDLE, VK_NULL_HANDLE,
+                              &index) == VK_ERROR_UNKNOWN);
+   SELF_CHECK(index == UINT32_MAX && !acquired[0] && !acquired[1]);
+
+   injected.acquire_index = 1;
+   SELF_CHECK(tracked_acquire(&tracker, UINT64_MAX, acquire_sem, VK_NULL_HANDLE,
+                              &index) == VK_SUCCESS);
+   SELF_CHECK(index == 1 && acquired[1]);
+   SELF_CHECK(injected.acquire_timeout == UINT64_MAX &&
+              injected.acquire_semaphore == acquire_sem &&
+              injected.acquire_fence == VK_NULL_HANDLE);
+
+   /* A duplicate acquisition and a present of an unacquired index are state
+    * errors detected before they can become false successes. */
+   SELF_CHECK(tracked_acquire(&tracker, 0, VK_NULL_HANDLE, acquire_fence,
+                              &index) == VK_ERROR_UNKNOWN);
+   SELF_CHECK(acquired[1]);
+   SELF_CHECK(tracked_present(&tracker, 0, 0, NULL, NULL) == VK_ERROR_UNKNOWN);
+   SELF_CHECK(injected.present_calls == 0);
+
+   injected.present_result = VK_ERROR_DEVICE_LOST;
+   injected.per_present_result = VK_ERROR_DEVICE_LOST;
+   VkResult per_result = VK_SUCCESS;
+   SELF_CHECK(tracked_present(&tracker, 1, 1, &render_done, &per_result) ==
+              VK_ERROR_DEVICE_LOST);
+   SELF_CHECK(per_result == VK_ERROR_DEVICE_LOST && acquired[1]);
+   SELF_CHECK(injected.present_index == 1 && injected.present_wait_count == 1 &&
+              injected.present_wait == render_done);
+
+   /* Also prove that a global success cannot conceal pResults failure. */
+   injected.present_result = VK_SUCCESS;
+   injected.per_present_result = VK_ERROR_OUT_OF_DATE_KHR;
+   SELF_CHECK(tracked_present(&tracker, 1, 1, &render_done, &per_result) ==
+              VK_ERROR_OUT_OF_DATE_KHR);
+   SELF_CHECK(per_result == VK_ERROR_OUT_OF_DATE_KHR && acquired[1]);
+
+   injected.present_result = VK_SUBOPTIMAL_KHR;
+   injected.per_present_result = VK_SUCCESS;
+   SELF_CHECK(tracked_present(&tracker, 1, 1, &render_done, &per_result) ==
+              VK_SUBOPTIMAL_KHR);
+   SELF_CHECK(per_result == VK_SUCCESS && !acquired[1]);
+
+   printf("PASS fault self-test: acquire/present errors propagate and image "
+          "ownership changes only after complete success\n");
+   return 0;
+}
+
+int
+main(int argc, char **argv)
+{
+   if (argc > 2 || (argc == 2 && strcmp(argv[1], "--fault-self-test") != 0)) {
+      fprintf(stderr, "usage: %s [--fault-self-test]\n", argv[0]);
+      return 2;
+   }
+   if (fault_self_test() != 0)
+      return 1;
+   if (argc == 2)
+      return 0;
+
    /* 1. Instance with the surface extensions a windowed app enables. */
    const char *inst_exts[] = {
       VK_KHR_SURFACE_EXTENSION_NAME,
@@ -193,44 +423,77 @@ main(void)
    VkSwapchainKHR swapchain;
    VkResult sc = vkCreateSwapchainKHR(device, &wci, NULL, &swapchain);
    if (sc != VK_SUCCESS) {
-      printf("NOTE vkCreateSwapchainKHR = %d — expected on a dev host without a "
-             "real infinigpu DRM node (swapchain image memory can't allocate). "
-             "The WSI wiring above is what this test proves; full present is "
-             "validated in a real GPU VM.\n", sc);
+      fprintf(stderr, "FAIL vkCreateSwapchainKHR = %d\n", sc);
       free(fmts);
-      vkDestroySurfaceKHR(instance, surface, NULL);
       vkDestroyDevice(device, NULL);
+      vkDestroySurfaceKHR(instance, surface, NULL);
       vkDestroyInstance(instance, NULL);
-      return 0;
+      return 1;
    }
    printf("ok  swapchain created\n");
 
    uint32_t nimg = 0;
    CHECK(vkGetSwapchainImagesKHR(device, swapchain, &nimg, NULL));
+   if (nimg == 0) {
+      fprintf(stderr, "FAIL swapchain exposes zero images\n");
+      vkDestroySwapchainKHR(device, swapchain, NULL);
+      free(fmts);
+      vkDestroySurfaceKHR(instance, surface, NULL);
+      vkDestroyDevice(device, NULL);
+      vkDestroyInstance(instance, NULL);
+      return 1;
+   }
    printf("ok  %u swapchain images\n", nimg);
+
+   bool *acquired = calloc(nimg, sizeof(*acquired));
+   if (!acquired) {
+      fprintf(stderr, "FAIL could not allocate image ownership tracker\n");
+      vkDestroySwapchainKHR(device, swapchain, NULL);
+      free(fmts);
+      vkDestroySurfaceKHR(instance, surface, NULL);
+      vkDestroyDevice(device, NULL);
+      vkDestroyInstance(instance, NULL);
+      return 1;
+   }
+   struct wsi_tracker tracker = {
+      .device = device,
+      .queue = queue,
+      .swapchain = swapchain,
+      .image_count = nimg,
+      .acquired = acquired,
+      .acquire = vkAcquireNextImageKHR,
+      .present = vkQueuePresentKHR,
+   };
 
    VkSemaphore acq;
    VkSemaphoreCreateInfo semi = { .sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO };
    CHECK(vkCreateSemaphore(device, &semi, NULL, &acq));
-   uint32_t idx = 0;
-   CHECK(vkAcquireNextImageKHR(device, swapchain, UINT64_MAX, acq, VK_NULL_HANDLE, &idx));
-   printf("ok  acquired image %u\n", idx);
+   uint32_t idx = UINT32_MAX;
+   VkResult ar = tracked_acquire(&tracker, UINT64_MAX, acq, VK_NULL_HANDLE, &idx);
+   if (!wsi_success(ar)) {
+      fprintf(stderr, "FAIL tracked vkAcquireNextImageKHR = %d\n", ar);
+      vkDestroySemaphore(device, acq, NULL);
+      free(acquired);
+      vkDestroySwapchainKHR(device, swapchain, NULL);
+      free(fmts);
+      vkDestroySurfaceKHR(instance, surface, NULL);
+      vkDestroyDevice(device, NULL);
+      vkDestroyInstance(instance, NULL);
+      return 1;
+   }
+   printf("ok  tracked acquire image %u with semaphore synchronization\n", idx);
 
-   VkPresentInfoKHR pi = {
-      .sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR,
-      .waitSemaphoreCount = 1,
-      .pWaitSemaphores = &acq, /* wait for the acquire before presenting */
-      .swapchainCount = 1,
-      .pSwapchains = &swapchain,
-      .pImageIndices = &idx,
-   };
-   VkResult pr = vkQueuePresentKHR(queue, &pi);
-   /* Present is the one step this harness uniquely proves, so its result MUST
-    * gate the verdict — VK_SUBOPTIMAL_KHR is a successful present. */
-   bool present_ok = (pr == VK_SUCCESS || pr == VK_SUBOPTIMAL_KHR);
-   printf("%s present = %d\n", present_ok ? "ok " : "FAIL", pr);
+   VkResult per_result = VK_ERROR_UNKNOWN;
+   VkResult pr = tracked_present(&tracker, idx, 1, &acq, &per_result);
+   /* Present is the one step this harness uniquely proves, so both Vulkan result
+    * channels and the ownership transition MUST gate the verdict. */
+   bool present_ok = wsi_success(pr) && wsi_success(per_result) && !acquired[idx];
+   printf("%s tracked present = %d, pResults[0] = %d, released=%s\n",
+          present_ok ? "ok " : "FAIL", pr, per_result,
+          acquired[idx] ? "no" : "yes");
 
    vkDestroySemaphore(device, acq, NULL);
+   free(acquired);
    vkDestroySwapchainKHR(device, swapchain, NULL);
    free(fmts);
    vkDestroySurfaceKHR(instance, surface, NULL);
@@ -238,7 +501,8 @@ main(void)
    vkDestroyInstance(instance, NULL);
 
    if (!present_ok) {
-      fprintf(stderr, "FAIL vkQueuePresentKHR = %d\n", pr);
+      fprintf(stderr, "FAIL tracked vkQueuePresentKHR = %d (per-swapchain %d)\n",
+              pr, per_result);
       return 1;
    }
    printf("FULL WSI OK: instance + surface + device + swapchain + acquire + "

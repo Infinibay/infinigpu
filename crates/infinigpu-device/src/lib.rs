@@ -34,7 +34,7 @@ use infinigpu_replay::{
     SamplerCfg, StorageBlock, Texture, UniformBlock, VertexAttr,
 };
 use infinigpu_sched::{BrokerConfig, GpuBroker, VmConfig, VmTicket};
-use log::info;
+use log::{info, warn};
 use std::collections::HashMap;
 use std::fs::File;
 use std::io::{self, Write};
@@ -5099,18 +5099,26 @@ pub fn serve(socket_path: &Path) -> Result<(), vfio_user::Error> {
     // callback thread, parking QEMU past the guest's submit timeout. Opening it on a side thread
     // now means it is usually ready before the first doorbell arrives. (The proper fix — running
     // the whole GPU drain on a worker thread so the callback never blocks — is a follow-up.)
-    {
+    let prewarm = {
         let gpu = Arc::clone(&shared_gpu);
         std::thread::spawn(move || {
             if let Some(name) = gpu.device_name() {
                 info!("GPU pre-warmed on a side thread: {name}");
             }
-        });
-    }
+        })
+    };
     let broker = GpuBroker::with_real_clock(broker_config_from_nvml());
     let mut backend =
         InfinigpuBackend::with_broker(broker, shared_gpu, VmConfig::new("vm", 1, 4096));
-    server.run(&mut backend)
+    let result = server.run(&mut backend);
+    // Never leave Vulkan/NVIDIA initialization running past `serve()`. Apart from
+    // leaking a host thread, process teardown can otherwise unload the vendor C++
+    // runtime while this thread is still inside it (observed as a post-test
+    // `pure virtual method called` SIGABRT in the vfio-user loopback).
+    if prewarm.join().is_err() {
+        warn!("GPU pre-warm thread panicked");
+    }
+    result
 }
 
 /// Serve one QEMU connection for a VM that **shares** a `broker` + `shared_gpu` with

@@ -21,6 +21,9 @@ modules.order
 *.inf.bak
 *.cat
 
+# Python bytecode caches
+**/__pycache__/
+
 # Editor / OS
 .vscode/
 .idea/

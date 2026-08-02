@@ -1,0 +1,42 @@
+name: host-only-gates
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  host-only:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      PYTHONDONTWRITEBYTECODE: "1"
+      PYTHONHASHSEED: "0"
+      LC_ALL: C
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: "1.90.0"
+      - uses: Swatinem/rust-cache@v2
+      - name: Python gate syntax
+        run: >-
+          python3 -m py_compile
+          scripts/gate_provenance.py
+          scripts/capability_gate/capability_gate.py
+          scripts/a5000_gate/a5000_gate.py
+          scripts/capability_gate/verify_repository.py
+      - name: Host-only closed evidence bundle
+        run: python3 scripts/host_only_gate.py --output artifacts
+      - name: Upload host-only evidence bundle
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: host-only-${{ github.sha }}
+          path: artifacts/host-only-*/
+          if-no-files-found: error
+          retention-days: 30

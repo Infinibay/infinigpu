@@ -4,11 +4,52 @@
 the guest zink→infinigpu stack (NOT passthrough), shared across many VMs. This file tracks
 *everything still missing* to get there, ordered by leverage, and is worked **one item at a time**.
 
-Last updated: 2026‑07‑22 (session `013bXZVtMfRFoVnvKj13cBGU`).
+Last updated: 2026‑08‑01 (evidence reconciliation; historical investigation below is retained).
 
 ---
 
-## Where we are (what already works)
+## Authoritative current baseline — do not infer across layers
+
+This section supersedes contradictory DONE/in-progress wording in the dated investigation log below. The code-quality denominator is **116/122 closed**, with exactly these six findings still open: **A001, A008, A050, A111, A112 and A113**. Their current classifications are:
+
+| Finding | Status now | Closure condition |
+|---|---|---|
+| A001 | **FAIL** | Complete the coordinated fixed-capacity/wire work recorded in the audit. |
+| A008 | **FAIL** | Complete and execute the host-device work recorded in the audit. |
+| A050 | **FAIL** | Complete replay process isolation/lifecycle work. |
+| A111 | **FAIL** | Complete the outstanding pixel/encode work. |
+| A112 | **FAIL** | Firefox must show a correct visible window with hardware WebRender; context creation alone does not close it. |
+| A113 | **FAIL** | Supply a complete glyph/damage graphical-oracle result. |
+
+**INFRA is not a seventh open finding.** It means this evidence pass lacked the guest VM, permissions, toolkit or complete hardware bundle needed to decide a layer. Details and exact commands are in `CODE-QUALITY-AUDIT.md`.
+
+### Executed evidence snapshot
+
+* `python3 scripts/capability_gate/verify_repository.py` executes the capability-gate suite with bytecode generation disabled and writes normalized, reviewable evidence to `scripts/capability_gate/verification.json`. The recorded run contains **22/22 PASS**, a zero `__pycache__` directory count and `git diff --check` exit 0. This proves only the seven-probe gate behavior, including classification of the original `EGL_BAD_MATCH` after passing GLES2/GLES3 controls, rejection of software renderers and fail-closed artifact handling. Two source-contract regressions require the guest robustness advertisement to remain aligned with replay's required/enabled robustness features and both guest/wire ABI minors to remain **0.36**; these are structural contract checks, not target runtime proof.
+* `guest/diagnostics/egl_device_probe.c` compiled with `-Wall -Wextra -Werror`. On the development host, its GLES2 control, GLES3 control and Firefox-style GLES3 robust-EXT request each created a context deterministically. The final target verdict is nevertheless **INFRA**: `/dev/dri/card0` returned EACCES and the renderer was native NVIDIA rather than Zink/infinigpu.
+* The source associated with the original `EGL_BAD_MATCH` is the generic capability boundary `guest/icd/infinigpu_physical_device.c::infinigpu_get_features`. It contains no Firefox/toolkit/vendor special case, advertises no new unsupported capability, and changes no wire structure; ABI remains **0.36** (ICD compatibility floor remains 0.32). However, the historical capability change is **not functionally demonstrated as the fix** on Zink→infinigpu. There is currently no runnable target guest in this lab, and the sole stopped libvirt domain has no infinigpu/vfio-user device. Robust-context creation, hardware-Zink renderer identity, DRM-device match and clear/readback on infinigpu therefore all remain unverified. This is **INFRA**, not PASS, and A112 remains open.
+* Headless WSI and KMS/native-buffer observations are not substituted for EGL evidence. A pbuffer result likewise does not prove Wayland presentation or scanout.
+
+### Desktop capability matrix
+
+A desktop row receives PASS only when the **same evidence run** supplies all four columns: renderer identity, DRM/native-buffer path, real GPU activity, and a graphical oracle. Package presence, a renderer string, process survival, WSI alone, or KMS alone is insufficient.
+
+| Layer / client | Renderer identity | DRM/native-buffer evidence | Real GPU activity | Graphical oracle | Current verdict |
+|---|---|---|---|---|---|
+| Headless Vulkan WSI regression | infinigpu ICD | headless/synthetic only | replay GPU tests pass separately | acquire/present assertions | **PASS only for headless WSI** |
+| Host EGL robust pbuffer control | native NVIDIA; non-Zink rejected | card0 EACCES | not infinigpu | distinctive clear/readback passes | **INFRA for infinigpu** |
+| Guest EGL robust pbuffer | not collected | not collected | not collected | not run | **INFRA** |
+| GTK4 Wayland desktop | historical partial identity | no single closed bundle | no paired measurement | known visual defects | **FAIL / not demonstrated** |
+| Qt6 Wayland desktop | no run | no run | no run | no frame oracle | **INFRA; not demonstrated** |
+| Firefox + hardware WebRender | prerequisite observed historically | compositor consumption is not proof | historical activity is not pixel correctness | hardware window remains invisible | **FAIL; A112 remains open** |
+
+### Evidence provenance
+
+The repositories are intentionally recorded separately. On re-inspection, the nested `/home/andres/lxd/repos/infinigpu` checkout was on `main`, 103 commits ahead of `origin/main`, with **ten tracked modifications** and these untracked paths: `scripts/a5000-gate/`, `scripts/a5000_gate/`, `scripts/capability-gate/`, `scripts/capability_gate/` and `scripts/kms_oracle.py`. The outer `/home/andres/lxd/repos` checkout separately had `docker-compose.yml` modified and `.infinidev/` untracked. Neither dirty-tree state is represented as a committed fix, and an outer diagnostic change cannot establish that the nested GPU implementation changed.
+
+---
+
+## Where we are (historical evidence; apply the baseline above)
 
 Render path for real GL/GLES apps is **solved** and validated on the A5000 (guest `glReadPixels`
 + host `nvidia-smi` + forwarded draws to `infinigpu-device`):

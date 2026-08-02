@@ -10,6 +10,13 @@ Infinibay's `infinization` (hypervisor) and `infiniservice` (in-guest agent).
 > multiple VMs share that one GPU under a capacity-aware scheduler, and the guest desktop streams
 > to a browser over our own **infiniPixel** protocol. See [`docs/IMPLEMENTATION-LOG.md`](docs/IMPLEMENTATION-LOG.md)
 > for the blow-by-blow and [`docs/`](docs/) for the design corpus (23 research docs + 11 ADRs).
+>
+> **Certification boundary:** current claims are limited to the fixed Linux / NVIDIA RTX A5000 /
+> QEMU 10.1.5 profile recorded in each evidence bundle. The six authoritative gate IDs and their
+> current PASS/FAIL/INFRA state are in [`scripts/capability_gate/GATES.md`](scripts/capability_gate/GATES.md).
+> H2 sharing is best effort with no physical-isolation SLA. AMD/Intel, Windows/D3D, zero-copy,
+> complete Vulkan, 60 FPS and low latency are not certified without their own required bundles;
+> `INFRA_ERROR` never enables a claim.
 
 ## The problem it solves
 

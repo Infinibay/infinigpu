@@ -31,7 +31,87 @@ code, stale docs, naming.
 independent passes that converged). They are kept separate and closed together, because each states a
 consequence the others do not.
 
-**Progress: 116/122 closed. ONE 🔴 is open: A112** — Firefox's window renders invisible while every other client on the same stack is perfect. Its EGL half is fixed and validated (it now runs hardware WebRender on the A5000 where it used to get no GL context at all); what remains is that the compositor consumes its buffers and composites nothing. `LIBGL_ALWAYS_SOFTWARE=1` makes it render correctly, which is what proves the failure is ours — `MOZ_DISABLE_DMABUF=1` no longer changes anything and that earlier claim is withdrawn. Ten findings (A106–A115) were added on 2026-07-30 from a live GNOME session on the A5000 rather than from reading; A106 and A114 (each crashed the whole desktop), A110 (corrupted the picture) and A115 (silently dropped draw segments) are closed. A114 was found by backtrace, not by reading: apport keeps the raw core in /var/lib/apport/coredump/ even when the .crash is gone. A117 and A118 were both added on 2026-07-31, chasing one symptom — every GTK4 window's titlebar and buttons draw with no background. A117 (descriptor arrays past element 0 were dropped) is built, deployed and validated; it was a real defect but not this one. A118 is: `VkSpecializationInfo` is not forwarded anywhere in the stack, so GSK's shaders — which ship one module per op and specialize it per pipeline — all run as the default variant. A118 is built too, and confirmed arriving with the host's own `[SPEC]` line — and the titlebar was STILL unchanged. Both were real, core-Vulkan gaps worth closing; neither was the cause of the picture. A119 now carries the symptom together with everything these two passes ruled out, so the next pass starts where this one ended instead of re-deriving it.
+**Progress: 116/122 closed; exactly six findings remain open: A001, A008, A050, A111, A112 and A113.** A112 is the only open 🔴 finding. The historical `EGL_BAD_MATCH` capability change is present in the source, but its effectiveness on the target Zink→infinigpu stack remains **unverified**; it is not counted as a demonstrated prerequisite fix. A112 itself is **not closed**: Firefox must still produce a correct visible window with hardware WebRender. `LIBGL_ALWAYS_SOFTWARE=1` rendering correctly is a useful differential, not a passing hardware result. `MOZ_DISABLE_DMABUF=1` no longer changes the symptom and the earlier attribution to dma-buf is withdrawn. A117 and A118 fixed genuine descriptor-array and specialization-constant gaps but did not fix the remaining picture defect; A119 records the paths those investigations ruled out.
+
+## Authoritative 116/122 baseline and executed evidence (2026-08-01)
+
+This section is the current baseline when older narrative below conflicts with it. The denominator is the 122 numbered audit findings, not the component-table subtotals (which retain historical duplicate classifications). A heading is open only when it is one of these **exactly six** IDs:
+
+| Open finding | Current verdict | Why it remains open / required closing evidence |
+|---|---|---|
+| A001 | **FAIL** | The negotiated wire still has the documented fixed-capacity design debt; completion requires the coordinated final implementation described at A001. |
+| A008 | **FAIL** | The host device path still has the documented large implementation item; no executed closure evidence exists. |
+| A050 | **FAIL** | Replay process isolation/lifecycle work described at A050 is not complete. |
+| A111 | **FAIL** | The pixel/encode path described at A111 is still unfinished. |
+| A112 | **FAIL** | Firefox/WebRender has not yet produced a correct visible hardware-rendered window. Fixing context creation is only a prerequisite. |
+| A113 | **FAIL** | Glyph/damage blending has no complete graphical-oracle result proving closure. |
+
+No seventh finding is implied by an **INFRA** cell below: INFRA means that this checkout/lab did not supply the hardware, VM, compositor or toolkit needed to decide a capability. Conversely, a unit test PASS does not close any of these six product findings unless its own closure criterion is met.
+
+### Minimal EGL contract regression and positive control
+
+`guest/diagnostics/egl_device_probe.c` is the minimal reproducible contract test. It chooses one GLES3 RGBA8 pbuffer config and runs, three times each, these context requests in increasing strictness:
+
+1. GLES2 control: `{ EGL_CONTEXT_CLIENT_VERSION, 2, EGL_NONE }`;
+2. GLES3 control: `{ EGL_CONTEXT_MAJOR_VERSION_KHR, 3, EGL_CONTEXT_MINOR_VERSION_KHR, 0, EGL_NONE }`;
+3. the formerly failing robust request: `{ EGL_CONTEXT_MAJOR_VERSION_KHR, 3, EGL_CONTEXT_MINOR_VERSION_KHR, 0, EGL_CONTEXT_OPENGL_ROBUST_ACCESS_EXT, EGL_TRUE, EGL_NONE }`.
+
+It classifies the original failure explicitly as `EGL_BAD_MATCH`, rejects non-deterministic attempts, creates and binds a 16×16 pbuffer, submits a distinctive clear, checks the pixel with `glReadPixels`, and rejects llvmpipe, softpipe, lavapipe, swrast and every non-Zink renderer. A successful API return alone is therefore insufficient and software fallback cannot manufacture a PASS. Its final message also states that pbuffer swap does **not** prove Wayland, KMS or scanout.
+
+Executed afresh on this host with an explicit Bash wrapper (so the process status is preserved):
+
+```text
+cc -std=c11 -O2 -Wall -Wextra -Werror ... guest/diagnostics/egl_device_probe.c ...
+BUILD_EXIT=0
+MESA_LOADER_DRIVER_OVERRIDE=zink ./egl_device_probe /dev/dri/card0
+GLES2-control:                 PASS on attempts 1/2/3
+GLES3-control:                 PASS on attempts 1/2/3
+GLES3-Firefox-robust-EXT:      PASS on attempts 1/2/3
+DRM device match:              INFRA (open(/dev/dri/card0): EACCES)
+EGL/Zink render:               INFRA (GL_RENDERER=NVIDIA RTX A5000/PCIe/SSE2, not Zink)
+PROBE_EXIT=1
+```
+
+This is a **positive control for the exact EGL attribute list**: the request is valid and the test can create it repeatedly on a conforming host EGL implementation. `PROBE_EXIT=1` is expected fail-closed behavior here, not an infinigpu product FAIL and not a PASS: the host run did not traverse the guest Zink→infinigpu stack, and the probe correctly refused to accept the native NVIDIA renderer as substitute evidence. The required guest run remains INFRA until it is executed against the infinigpu DRM node with Zink selected.
+
+The one contract boundary associated with the historical `EGL_BAD_MATCH` is the generic Vulkan capability report in `guest/icd/infinigpu_physical_device.c::infinigpu_get_features`, consumed by Mesa/Zink when it decides which GLES/EGL contexts it can expose. There is no Firefox-, toolkit-, Mesa-vendor- or provider-specific branch in that boundary. The diagnostic adds no capability advertisement and no wire fields. Wire ABI remains **0.36**: Rust `ABI_MINOR=36` and `ABI_MIN_COMPAT_MINOR=36`, guest KMD minimum 36, and guest ICD current minor 36 (its compatibility floor remains 32). No ABI bump is claimed or required by this regression.
+
+### Accumulated gates and evidence classification
+
+The authoritative claim namespace is exactly `IG-G0-REPRO`, `IG-H1-KMS2D`,
+`IG-H1-VK3D`, `IG-H2-SHARED`, `IG-P60-CADENCE` and `IG-P60-LATENCY`; definitions
+and current bundle links live in [`scripts/capability_gate/GATES.md`](../scripts/capability_gate/GATES.md).
+A bundle is invalidated by any commit/lockfile, ABI, ICD, replay, kernel, QEMU,
+firmware or GPU-driver change. `FAIL` and `INFRA_ERROR` enable no claim.
+
+| Check actually run | Result | Classification and scope |
+|---|---|---|
+| `python3 -m unittest discover -s scripts/capability_gate/tests -v` | 22 tests, all passed | **PASS** — seven-probe parser/verdict/bundle regression, including the original `EGL_BAD_MATCH` outcome after passing GLES2/GLES3 controls, software-renderer rejection and fail-closed INFRA handling; two source-contract regressions additionally require the guest/replay robustness claims to remain aligned and both guest/wire ABI minors to remain 0.36. |
+| `cc ... -Werror ... egl_device_probe.c` | exit 0 | **PASS** — diagnostic builds strictly. |
+| host `egl_device_probe /dev/dri/card0` | attribute controls pass; final nonzero | **INFRA** — no DRM permission and no Zink/infinigpu renderer; deliberately not converted to FAIL or PASS. |
+| in-guest EGL/Zink probe on infinigpu | not run in this evidence pass | **INFRA** — required before declaring the EGL layer validated in this environment. |
+| full seven-probe capability bundle (`identity`, EGL, GL, dEQP-GL31, CTS-3.1, GTK4, Qt6) | not run; required commands/hardware lab absent | **INFRA** — unit tests validate the gate, not the target system. |
+| Firefox/WebRender visible correctness | prior hardware symptom remains | **FAIL** — A112 remains open. |
+
+### Desktop evidence matrix — no cross-layer inference
+
+A layer is PASS only with all four independent columns for that same run: renderer identity, DRM/native-buffer evidence, real host-GPU activity, and an application-appropriate graphical oracle. WSI/KMS success is never evidence that `eglCreateContext` accepted the robust request.
+
+| Layer / client | Renderer identity | DRM / native buffer | Host GPU activity | Graphical oracle | Verdict |
+|---|---|---|---|---|---|
+| Headless Vulkan WSI regression | infinigpu ICD observed | synthetic/headless WSI only | replay GPU tests separately pass | acquire/present state assertions | **PASS for headless WSI only**; no EGL/KMS claim |
+| Minimal EGL robust pbuffer on this host | NVIDIA renderer, explicitly not Zink | card0 open denied | not the infinigpu path | clear/readback contract cases pass | **INFRA for infinigpu** |
+| Guest EGL robust pbuffer on infinigpu | not collected in this pass | not collected | not collected | probe not run | **INFRA** |
+| GTK4 desktop | historical partial observations only | not paired into one evidence bundle | not paired | known prior visual defects | **FAIL / not demonstrated** |
+| Qt6 desktop | no run supplied | no run supplied | no run supplied | no frame oracle supplied | **INFRA; not demonstrated** |
+| Firefox + hardware WebRender (A112) | hardware WebRender prerequisite was observed historically | buffers reach compositor, but this alone is insufficient | prior activity does not prove correct pixels | window remains invisible on hardware path | **FAIL; A112 open** |
+
+### Repository-state separation
+
+Evidence provenance is recorded separately to avoid treating an outer checkout change as an infinigpu implementation change:
+
+* **Nested infinigpu repository** (`/home/andres/lxd/repos/infinigpu`): branch `main`, 103 commits ahead of `origin/main` when re-inspected; **ten tracked files were modified**, and the untracked paths were `scripts/a5000-gate/`, `scripts/a5000_gate/`, `scripts/capability-gate/`, `scripts/capability_gate/` and `scripts/kms_oracle.py`. Those working-tree changes require their own review and are not silently counted as committed evidence.
+* **Outer repository** (`/home/andres/lxd/repos`): its status separately showed a modified `docker-compose.yml` and untracked `.infinidev/`. The EGL diagnostic lives in the nested infinigpu tree; an outer diagnostic/status change does not prove the nested implementation changed.
 
 
 | Component | Total | Closed | Open | 🔴 open |

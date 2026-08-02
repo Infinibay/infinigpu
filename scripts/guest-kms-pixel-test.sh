@@ -7,6 +7,14 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
+# Deterministic oracle-only entry point used by regression tests and to re-evaluate
+# a retained physical-run bundle without booting another guest.
+if [[ "${1:-}" == "--evaluate-bundle" ]]; then
+    [[ $# -eq 4 ]] || { echo "usage: $0 --evaluate-bundle BUNDLE QEMU_STATUS CAPTURE_STATUS" >&2; exit 2; }
+    exec python3 scripts/kms_oracle.py --mode kms-pixel --bundle "$2" \
+        --qemu-status "$3" --capture-status "$4"
+fi
+
 QEMU="${QEMU:-/opt/qemu-vfio-user/bin/qemu-system-x86_64}"
 KREL="$(uname -r)"
 BUSYBOX="$(command -v busybox)"
@@ -27,9 +35,23 @@ cargo build -q -p infinigpu-device
 DEV=target/debug/infinigpu-device
 KO=guest/linux/infinigpu.ko
 
-WORK="$(mktemp -d /tmp/infinigpu-kmspix-XXXXXX)"
+WORK="$(mktemp -d /tmp/infinigpu-kmspix-work-XXXXXX)"
 SOCK="$(mktemp -u /tmp/infinigpu-kmspix-XXXXXX.sock)"
-trap 'kill ${DEVPID:-0} ${NODEPID:-0} 2>/dev/null || true; rm -rf "$WORK" "$SOCK"' EXIT
+EVIDENCE_ROOT="${INFINIGPU_EVIDENCE_DIR:-$PWD/kms-evidence}"
+mkdir -p "$EVIDENCE_ROOT"
+BUNDLE="$(mktemp -d "$EVIDENCE_ROOT/guest-kms-pixel-$(date -u +%Y%m%dT%H%M%SZ)-XXXXXX")"
+printf 'gate=guest-kms-pixel\nstarted_utc=%s\n' "$(date -u +%FT%TZ)" >"$BUNDLE/run.env"
+cleanup() {
+    for pid in "${DEVPID:-}" "${NODEPID:-}"; do
+        if [[ -n "$pid" ]]; then
+            kill "$pid" 2>/dev/null || true
+            wait "$pid" 2>/dev/null || true
+        fi
+    done
+    rm -rf "$WORK" "$SOCK"
+}
+trap cleanup EXIT
+printf '>> evidence bundle: %s\n' "$BUNDLE"
 
 # ---- initramfs (busybox + drm_dma_helper + our module) ----
 IR="$WORK/ir"; mkdir -p "$IR"/{bin,proc,sys,dev}
@@ -42,6 +64,12 @@ export PATH=/bin
 mount -t proc none /proc; mount -t sysfs none /sys; mount -t devtmpfs none /dev
 insmod /drm_dma_helper.ko; insmod /infinigpu.ko
 dmesg | grep -iE 'infinigpu|drm' | tail -5
+ls -l /dev/dri 2>&1 || echo "  (no /dev/dri)"
+if [ -c /dev/dri/card0 ] && readlink /sys/class/drm/card0/device/driver 2>/dev/null | grep -qi infinigpu; then
+  echo "INFINIGPU-KMS: PASS (/dev/dri/card0 is bound to infinigpu)"
+else
+  echo "INFINIGPU-KMS: FAIL (missing card0 or wrong driver)"
+fi
 # Drive content onto the framebuffer console via the KERNEL log (/dev/kmsg → console
 # → fbcon renders it), which is what actually paints our fb — writes to /dev/tty0 do
 # not. One line per second so fbcon's deferred-io flushes each as its own content-rich
@@ -92,46 +120,60 @@ connect();
 JS
 
 # ---- device server WITH infiniPixel streaming ----
-INFINIGPU_PIXEL_PORT="$PIXEL_PORT" RUST_LOG=info "$DEV" --socket "$SOCK" --vm-id guest 2>"$WORK/dev.log" &
+INFINIGPU_PIXEL_PORT="$PIXEL_PORT" RUST_LOG=info "$DEV" --socket "$SOCK" --vm-id guest 2>"$BUNDLE/dev.log" &
 DEVPID=$!
 for _ in $(seq 1 50); do [[ -S "$SOCK" ]] && break; sleep 0.1; done
 
 # ---- start the capture client (retries until the streamer starts on first present) ----
-node "$WORK/capture.mjs" "$PIXEL_PORT" 10 "$WORK/guest-stream.h264" >"$WORK/capture.log" 2>&1 &
+node "$WORK/capture.mjs" "$PIXEL_PORT" 10 "$BUNDLE/guest-stream.h264" >"$BUNDLE/capture.log" 2>&1 &
 NODEPID=$!
 
-# ---- boot the guest ----
+# ---- boot the guest; retain the real timeout/exit status ----
 DEVICE_JSON="$(printf '{"driver":"vfio-user-pci","socket":{"path":"%s","type":"unix"},"x-pci-class-code":229376,"x-no-posted-writes":true}' "$SOCK")"
 echo ">> booting guest ${KREL} (DRM/KMS + live infiniPixel on :$PIXEL_PORT)…"
+set +e
 timeout 60 "$QEMU" \
     -machine q35,accel=kvm,memory-backend=mem0 \
     -object memory-backend-memfd,id=mem0,share=on,size=1G \
     -m 1G -display none -vga none -no-reboot \
     -kernel "$VMLINUZ" -initrd "$WORK/initramfs.cpio.gz" \
     -append "console=tty0 console=ttyS0 rdinit=/init panic=1 loglevel=7" \
-    -device "$DEVICE_JSON" -nographic >"$WORK/serial.log" 2>"$WORK/qemu.log" || true
+    -device "$DEVICE_JSON" -nographic >"$BUNDLE/serial.log" 2>"$BUNDLE/qemu.log"
+QEMU_STATUS=$?
+set -e
+printf '%s\n' "$QEMU_STATUS" >"$BUNDLE/qemu.status"
 
-# ---- wait for the capture client to finish (or its own timeout) ----
-wait "$NODEPID" 2>/dev/null || true
-CAP="$(cat "$WORK/capture.log" 2>/dev/null || true)"
+# ---- wait for capture and retain its real status (the JS client has a 30 s deadline) ----
+set +e
+wait "$NODEPID"
+CAPTURE_STATUS=$?
+set -e
+NODEPID=""
+printf '%s\n' "$CAPTURE_STATUS" >"$BUNDLE/capture.status"
+CAP="$(cat "$BUNDLE/capture.log" 2>/dev/null || true)"
 
 echo ">> capture: $CAP"
-echo ">> presents: $(grep -c 'present: frame' "$WORK/dev.log") total; $(grep 'idle-skipped' "$WORK/dev.log" | tail -1 | sed 's/.*infinigpu_device\] //')"
+echo ">> presents: $(grep -c 'present: frame' "$BUNDLE/dev.log" || true) total"
 
-DIMS=""; NF=0
-if [[ -s "$WORK/guest-stream.h264" ]]; then
-    DIMS="$(ffprobe -v error -select_streams v:0 -show_entries stream=width,height -of csv=p=0 "$WORK/guest-stream.h264" 2>/dev/null | tr ',' 'x')"
-    NF="$(ffprobe -v error -count_frames -select_streams v:0 -show_entries stream=nb_read_frames -of csv=p=0 "$WORK/guest-stream.h264" 2>/dev/null || echo 0)"
-    ffmpeg -hide_banner -loglevel error -f h264 -i "$WORK/guest-stream.h264" -update 1 -y /tmp/infinipixel-guest.png 2>/dev/null || true
+# Decode into the bundle.  The oracle validates geometry and pixels; ffmpeg success
+# alone is deliberately not a pass condition.
+if [[ -s "$BUNDLE/guest-stream.h264" ]]; then
+    ffmpeg -hide_banner -loglevel error -f h264 -i "$BUNDLE/guest-stream.h264" \
+        -frames:v 1 -f image2 -y "$BUNDLE/decoded.ppm" 2>"$BUNDLE/decode.log" || true
+else
+    printf '%s\n' 'stream artifact is missing or empty' >"$BUNDLE/decode.log"
 fi
 
 echo
-if echo "$CAP" | grep -q 'keyframes=[1-9]' && [[ "${NF:-0}" -ge 1 ]]; then
-    echo "PASS: the guest's DRM/KMS console was NVENC-encoded and streamed over infiniPixel."
-    echo "      captured ${NF}+ decodable H.264 frame(s) at $DIMS from a live guest."
-    echo "      Viewable: /tmp/infinipixel-guest.png"
+if python3 scripts/kms_oracle.py --mode kms-pixel --bundle "$BUNDLE" \
+    --qemu-status "$QEMU_STATUS" --capture-status "$CAPTURE_STATUS"; then
+    echo "PASS: guest DRM/KMS was encoded and streamed with valid decoded pixels."
+    echo "      Evidence bundle: $BUNDLE"
 else
-    echo "FAIL: no decodable guest stream captured. capture='$CAP' decoded=$NF"
-    echo "--- device log ---"; grep -iE 'infiniPixel|present|error' "$WORK/dev.log" | tail -15
-    exit 1
+    ORACLE_STATUS=$?
+    echo "FAIL: guest KMS/infiniPixel evidence rejected (bundle retained at $BUNDLE)." >&2
+    echo "----- capture log -----"; tail -20 "$BUNDLE/capture.log" || true
+    echo "----- device log -----"; grep -iE 'infiniPixel|present|error' "$BUNDLE/dev.log" | tail -20 || true
+    echo "----- qemu stderr -----"; tail -20 "$BUNDLE/qemu.log" || true
+    exit "$ORACLE_STATUS"
 fi

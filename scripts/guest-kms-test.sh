@@ -10,6 +10,13 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
+# Deterministic oracle-only entry point used by regression tests and to re-evaluate
+# a retained physical-run bundle without booting another guest.
+if [[ "${1:-}" == "--evaluate-bundle" ]]; then
+    [[ $# -eq 3 ]] || { echo "usage: $0 --evaluate-bundle BUNDLE QEMU_STATUS" >&2; exit 2; }
+    exec python3 scripts/kms_oracle.py --mode kms --bundle "$2" --qemu-status "$3"
+fi
+
 QEMU="${QEMU:-/opt/qemu-vfio-user/bin/qemu-system-x86_64}"
 KREL="$(uname -r)"
 BUSYBOX="$(command -v busybox)"
@@ -34,11 +41,23 @@ KO="guest/linux/infinigpu.ko"
 cargo build -q -p infinigpu-device
 DEV=target/debug/infinigpu-device
 
-WORK="$(mktemp -d /tmp/infinigpu-kms-XXXXXX)"
+WORK="$(mktemp -d /tmp/infinigpu-kms-work-XXXXXX)"
 SOCK="$(mktemp -u /tmp/infinigpu-kms-XXXXXX.sock)"
-FRAMES="/tmp/infinigpu-frames"
-rm -rf "$FRAMES"; mkdir -p "$FRAMES"
-trap 'kill ${DEVPID:-0} 2>/dev/null || true; cp "$WORK"/*.log /tmp/ 2>/dev/null || true; rm -rf "$WORK" "$SOCK"' EXIT
+EVIDENCE_ROOT="${INFINIGPU_EVIDENCE_DIR:-$PWD/kms-evidence}"
+mkdir -p "$EVIDENCE_ROOT"
+BUNDLE="$(mktemp -d "$EVIDENCE_ROOT/guest-kms-$(date -u +%Y%m%dT%H%M%SZ)-XXXXXX")"
+FRAMES="$BUNDLE/frames"
+mkdir -p "$FRAMES"
+printf 'gate=guest-kms\nstarted_utc=%s\n' "$(date -u +%FT%TZ)" >"$BUNDLE/run.env"
+cleanup() {
+    if [[ -n "${DEVPID:-}" ]]; then
+        kill "$DEVPID" 2>/dev/null || true
+        wait "$DEVPID" 2>/dev/null || true
+    fi
+    rm -rf "$WORK" "$SOCK"
+}
+trap cleanup EXIT
+printf '>> evidence bundle: %s\n' "$BUNDLE"
 
 # ---- initramfs: busybox + drm_dma_helper.ko (decompressed) + our module ----
 IR="$WORK/ir"; mkdir -p "$IR"/{bin,proc,sys,dev}
@@ -64,6 +83,11 @@ dmesg | grep -iE 'infinigpu|\[drm\]|fbcon|fb0' | tail -30
 echo "--- device nodes ---"
 ls -l /dev/dri 2>&1 || echo "  (no /dev/dri)"
 ls -l /dev/fb0 2>&1 || echo "  (no /dev/fb0)"
+if [ -c /dev/dri/card0 ] && readlink /sys/class/drm/card0/device/driver 2>/dev/null | grep -qi infinigpu; then
+  echo "INFINIGPU-KMS: PASS (/dev/dri/card0 is bound to infinigpu)"
+else
+  echo "INFINIGPU-KMS: FAIL (missing card0 or wrong driver)"
+fi
 # draw recognizable content onto the framebuffer console (fbcon → our device)
 printf '\n\n  *** INFINIGPU KMS: hello from the guest framebuffer ***\n' > /dev/tty0 2>/dev/null || true
 i=1; while [ $i -le 8 ]; do
@@ -79,7 +103,7 @@ chmod +x "$IR/init"
 ( cd "$IR" && find . | cpio -o -H newc 2>/dev/null | gzip ) > "$WORK/initramfs.cpio.gz"
 
 # ---- device server: presents guest framebuffers, dumps them as PPMs ----
-INFINIGPU_PRESENT_DIR="$FRAMES" RUST_LOG=info "$DEV" --socket "$SOCK" --vm-id guest 2>"$WORK/dev.log" &
+INFINIGPU_PRESENT_DIR="$FRAMES" RUST_LOG=info "$DEV" --socket "$SOCK" --vm-id guest 2>"$BUNDLE/dev.log" &
 DEVPID=$!
 for _ in $(seq 1 50); do [[ -S "$SOCK" ]] && break; sleep 0.1; done
 
@@ -89,7 +113,8 @@ for _ in $(seq 1 50); do [[ -S "$SOCK" ]] && break; sleep 0.1; done
 # serial log (ttyS0, = /dev/console). x-no-posted-writes: required (see the log).
 DEVICE_JSON="$(printf '{"driver":"vfio-user-pci","socket":{"path":"%s","type":"unix"},"x-pci-class-code":229376,"x-no-posted-writes":true}' "$SOCK")"
 echo ">> booting guest ${KREL} with the infinigpu DRM/KMS driver…"
-LOG="$WORK/serial.log"
+LOG="$BUNDLE/serial.log"
+set +e
 timeout 50 "$QEMU" \
     -machine q35,accel=kvm,memory-backend=mem0 \
     -object memory-backend-memfd,id=mem0,share=on,size=1G \
@@ -97,7 +122,10 @@ timeout 50 "$QEMU" \
     -kernel "$VMLINUZ" -initrd "$WORK/initramfs.cpio.gz" \
     -append "console=tty0 console=ttyS0 rdinit=/init panic=1 loglevel=7" \
     -device "$DEVICE_JSON" \
-    -nographic 2>"$WORK/qemu.log" | tee "$LOG" || true
+    -nographic 2>"$BUNDLE/qemu.log" | tee "$LOG"
+QEMU_STATUS=${PIPESTATUS[0]}
+set -e
+printf '%s\n' "$QEMU_STATUS" >"$BUNDLE/qemu.status"
 
 # ---- convert the last presented frame to PNG for easy viewing (best-effort) ----
 if [[ -f "$FRAMES/latest.ppm" ]]; then
@@ -108,24 +136,21 @@ if [[ -f "$FRAMES/latest.ppm" ]]; then
 fi
 
 echo
-echo ">> ---- host present log ----"; grep -E 'present:|replay|DMA_MAP' "$WORK/dev.log" | tail -8
-echo ">> ---- presented frames ----"; ls -1 "$FRAMES" 2>/dev/null | sed 's/^/     /'
+echo ">> ---- host present log ----"; grep -E 'present:|replay|DMA_MAP' "$BUNDLE/dev.log" | tail -8 || true
+echo ">> ---- presented frames ----"; find "$FRAMES" -maxdepth 1 -type f -printf '     %f\n' 2>/dev/null | sort
 
-kms_pass=$(grep -c "INFINIGPU-KMS: PASS" "$LOG" || true)
-card0=$(grep -cE '/dev/dri/card0|registered /dev/dri/card0' "$LOG" || true)
-presents=$(grep -cE 'present: .*[1-9][0-9]* non-blank' "$WORK/dev.log" || true)
-
+# One fail-closed oracle owns the verdict for both live runs and retained bundles.
+# It always writes result.json + manifest.json before returning failure, so timeout,
+# abnormal exit, missing card0, software fallback, and invalid pixels remain auditable.
 echo
-if [[ "$kms_pass" -ge 1 && "$presents" -ge 1 ]]; then
-    echo "PASS: infinigpu is a real DRM/KMS display."
-    echo "      - guest registered /dev/dri/card0 and the KMS ring self-test retired;"
-    echo "      - the host scanned out $presents guest framebuffer(s) with real content."
-    echo "      View what the guest rendered:  $FRAMES/latest.ppm (+ latest.png if converted)"
-    grep -E 'INFINIGPU-KMS' "$LOG" | head -3
+if python3 scripts/kms_oracle.py \
+    --mode kms --bundle "$BUNDLE" --qemu-status "$QEMU_STATUS"; then
+    echo "PASS: infinigpu is a real DRM/KMS display (evidence: $BUNDLE)."
 else
-    echo "FAIL: KMS path did not fully validate (kms_pass=$kms_pass card0=$card0 presents=$presents)."
+    ORACLE_STATUS=$?
+    echo "FAIL: guest KMS evidence rejected (bundle retained at $BUNDLE)." >&2
     echo "----- guest infinigpu/drm log -----"; grep -iE 'infinigpu|\[drm\]' "$LOG" | tail -30 || true
-    echo "----- host device log -----"; tail -20 "$WORK/dev.log" || true
-    echo "----- qemu stderr -----"; tail -20 "$WORK/qemu.log" || true
-    exit 1
+    echo "----- host device log -----"; tail -20 "$BUNDLE/dev.log" || true
+    echo "----- qemu stderr -----"; tail -20 "$BUNDLE/qemu.log" || true
+    exit "$ORACLE_STATUS"
 fi

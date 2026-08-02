@@ -144,6 +144,106 @@ callbacks), mapping *present* onto our existing DRM scanout/remoting path — **
 `VK_KHR_swapchain`. **Deliverable:** `vkcube` runs in the guest on the A5000; frames flow to the
 infiniPixel stream.
 
+#### Reproducible Phase 2 evidence and current external boundary
+
+The three relevant paths are tested independently so a software fallback cannot masquerade as a
+complete presentation path:
+
+| Layer | Observed development-host result | What it proves / does not prove |
+|---|---|---|
+| ICD + Mesa headless WSI | PASS, exit `0`; 4 images, acquire index 0 with semaphore, present global/per-swapchain results both `0`, ownership released | Proves swapchain state, synchronization plumbing, acquire and present through `wsi_common`; not guest KMS or streamed scanout |
+| `HostGpu.convert_present` | PASS; 5 CPU validation tests and 2 real-GPU exact-content tests | Proves the replay conversion used after present, including RGBA→BGRA and padded rows; does not replace WSI |
+| DRM + EGL/Zink probe | FAIL, exit `1`; first failure is host DRM `EACCES`, then explicitly selected Mesa exposes llvmpipe and is rejected | Establishes a concrete OS-permission/guest-device boundary; does not prove or disprove accelerated guest Zink |
+
+**ICD/WSI command and observed output.** From the repository root:
+
+```bash
+cc -std=c11 -O2 -Wall -Wextra -Werror \
+  -I$HOME/.cache/infinigpu/mesa/include \
+  guest/icd/infinigpu_wsi_test.c -Wl,-l:libvulkan.so.1 \
+  -o /tmp/infinigpu_wsi_test
+/tmp/infinigpu_wsi_test --fault-self-test
+VK_DRIVER_FILES=$HOME/.cache/infinigpu/mesa/build-infinigpu/src/infinigpu/vulkan/infinigpu_devenv_icd.x86_64.json \
+INFINIGPU_SMOKE_ANY_NODE=1 /tmp/infinigpu_wsi_test
+```
+
+All commands exited `0`. The self-test's injected negative cases intentionally emit `FAIL ...`
+lines while asserting that failures propagate; its final verdict is `PASS fault self-test`. The real
+run reported `ok  4 swapchain images`, `ok  tracked acquire image 0 with semaphore synchronization`,
+`ok  tracked present = 0, pResults[0] = 0, released=yes`, then `FULL WSI OK`. There is no path that
+turns swapchain creation, acquire, global present, or per-swapchain present failure into success.
+
+**Host replay conversion command and observed output.** These tests execute the same geometry the ICD
+passes to `HostGpu.convert_present`:
+
+```bash
+cargo test -p infinigpu-replay convert_present -- --nocapture
+cargo test -p infinigpu-replay tests::convert_present_bgra_on_gpu -- --ignored --nocapture
+cargo test -p infinigpu-replay tests::convert_present_strips_row_padding -- --ignored --nocapture
+```
+
+The focused CPU command exited `0` with five tests passed. The two explicitly selected ignored tests
+also each exited `0` on the host's real Vulkan GPU and compare exact output bytes: the first verifies
+RGBA→BGRA conversion, while the second verifies row-padding removal. Invalid geometry (zero size,
+overflowing width, short pitch, or short source) is rejected before a Vulkan resource is created.
+
+**EGL/Zink diagnostic command and observed first failure.**
+`guest/diagnostics/egl_device_probe.c` separates DRM discovery, runtime loading, display selection,
+display initialization, config/context creation, renderer identity, draw/readback, and pbuffer swap.
+It returns zero only if the libdrm match and all EGL/Zink render stages pass. Build and force Mesa:
+
+```bash
+DRM_PREFIX=$HOME/.cache/infinigpu/deps/drm-prefix/usr
+cc -std=c11 -O2 -Wall -Wextra -Werror -o /tmp/egl_device_probe \
+  guest/diagnostics/egl_device_probe.c \
+  -I$DRM_PREFIX/include/libdrm -I$DRM_PREFIX/include \
+  -L$DRM_PREFIX/lib/x86_64-linux-gnu \
+  -Wl,-rpath,$DRM_PREFIX/lib/x86_64-linux-gnu -ldrm -ldl
+__EGL_VENDOR_LIBRARY_FILENAMES=/usr/share/glvnd/egl_vendor.d/50_mesa.json \
+EGL_PLATFORM=surfaceless MESA_LOADER_DRIVER_OVERRIDE=zink \
+  /tmp/egl_device_probe /dev/dri/card0
+```
+
+Compilation exited `0`; the probe exited `1`. The first observed failure was exactly
+`FAIL [DRM open] open(/dev/dri/card0): Permission denied`: the development user belongs to neither
+`video` nor `render`, and this host has no guest infinigpu node. The probe continued far enough to
+initialize Mesa EGL 1.5 and create a pbuffer/context, but stage 6 reported
+`GL_RENDERER = llvmpipe (LLVM 20.1.2, 256 bits)` and rejected the software fallback. A native GLVND
+control selected `NVIDIA RTX A5000/PCIe/SSE2` and was likewise rejected because it was not Zink.
+Therefore the first host-side blocker is external DRM-node access/device topology, not a
+demonstrated failure in ICD→WSI→host replay or EGL code.
+
+**Later live-VM result — device match cleared, Wayland capability boundary observed.** The host
+`EACCES` result above remains a reproducible development-host boundary, but it is not the first
+failure in the configured guest. In that VM the following commands were run:
+
+```bash
+MESA_LOADER_DRIVER_OVERRIDE=zink ./egl_device_probe /dev/dri/card0
+MESA_LOADER_DRIVER_OVERRIDE=zink ./egl_device_probe /dev/dri/renderD128
+WAYLAND_DEBUG=1 MESA_LOADER_DRIVER_OVERRIDE=zink eglinfo 2>&1 | tee /tmp/eglinfo-wayland.log
+```
+
+For both DRM nodes the probe observed PCI `0000:00:05.0`, `available_nodes=0x5` (primary and
+render), and `drmDevicesEqual(this-fd, list[0]) = 1 MATCH`; `_eglFindDevice`-style matching is
+therefore not the blocker. The windowed trace observed `zwp_linux_dmabuf_v1` **version 3** and no
+`wl_drm` global from the running compositor. Mesa consequently retained `fd_render_gpu = -1`,
+could not derive a render-device identity, and fell back to swrast plus
+`wl_shm_pool.create_buffer` rather than selecting Zink/dma-buf.
+
+That compositor advertisement is the first observed external boundary in the live
+ICD→window-system→EGL route. It does not implicate the ICD acquire/present state machine, host
+`HostGpu.convert_present`, or DRM matching. A separate live run of `vkcube --wsi wayland`
+presented 180 frames through dma-buf, proving the Vulkan-native Wayland WSI route while leaving the
+EGL render-device selection failure intact.
+
+The unresolved accelerated EGL acceptance run must use a configured guest whose compositor
+advertises either linux-dmabuf v4 device feedback or `wl_drm`, as a user able to open the
+infinigpu nodes. Exit `0`, a renderer containing Zink but no known software renderer, and the
+expected readback pixel would prove accelerated pbuffer rendering. Pbuffer `eglSwapBuffers` still
+does not prove window-system/KMS presentation: that requires a guest display surface (`vkcube`,
+gamescope, or equivalent), DRM master, and observation of the streamed frame. The project makes no
+stronger Phase 2 claim until that evidence exists.
+
 ### Phase 3 — Broaden → DXVK / vkd3d-proton  *(Windows apps on Linux guest)*
 
 Grow the faithful op-set per app (descriptor updates, dynamic state, more pipelines). Gate on the
