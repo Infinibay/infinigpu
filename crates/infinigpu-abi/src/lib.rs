@@ -97,13 +97,18 @@ mod layout_asserts {
     // raster_flags2, the overflow word for the states raster_flags had no bits left for). Its trailing
     // VertexAttrWire[]/DrawCmdWire[]/TextureDescWire[] arrays are 4-multiples so they stay 4-aligned,
     // and `[f32; 4]` is 4-aligned too, so appending it introduces no padding.
-    const _: () = assert!(size_of::<ForwardedCmdListTail>() == 208);
+    const _: () = assert!(size_of::<ForwardedCmdListTail>() == 212);
     // 0.36 appended vs_spec_count / fs_spec_count / spec_data_len (196 → 208 B) — the
     // VkSpecializationInfo this stack used to accept and discard, so every module compiled with its
     // default constants.
     const _: () = assert!(offset_of!(ForwardedCmdListTail, vs_spec_count) == 196);
     const _: () = assert!(offset_of!(ForwardedCmdListTail, fs_spec_count) == 200);
     const _: () = assert!(offset_of!(ForwardedCmdListTail, spec_data_len) == 204);
+    // 0.37 appended set_count (208 → 212 B) — the descriptor-set count that the multi-set wire
+    // layout rides on. `set_count == 0` is the pre-0.37 meaning (every descriptor in the legacy
+    // set-0 layout), so the field is purely additive.
+    const _: () = assert!(offset_of!(ForwardedCmdListTail, set_count) == 208);
+    const _: () = assert!(size_of::<ForwardedCmdListTail>() == 212);
     // SpecConstWire mirrors VkSpecializationMapEntry: (constantID, offset, size), 4-aligned so the
     // two record arrays keep the payload's alignment exactly as every array before them does.
     const _: () = assert!(size_of::<SpecConstWire>() == 12);
@@ -228,7 +233,7 @@ mod tests {
             abi_version(),
             (u32::from(ABI_MAJOR) << 16) | u32::from(ABI_MINOR)
         );
-        assert_eq!(abi_version(), 0x0000_0024); // 0.36
+        assert_eq!(abi_version(), 0x0000_0025); // 0.37
     }
 
     /// The compatibility window is exact in BOTH directions, and the reason it has to be is that
@@ -370,12 +375,13 @@ mod tests {
         // being misparsed as a 0.23 one (the arrays are carved by stride before every trailing blob).
         assert_eq!(size_of::<wire::VertexAttrWire>(), 16);
         assert_eq!(size_of::<wire::DrawCmdWire>(), 64);
-        // 208 since ABI 0.36 appended the two per-stage specialization counts + the data length (196
-        // in 0.34 with the three transform-feedback counts, 184 in 0.33 with the stencil block +
-        // `raster_flags2`, 144 in 0.32 `extra_color_count`, 140 in 0.30 `input_flags`, 136 in 0.28
-        // `polygon_mode`, 132 in 0.25 `raster_samples`); the 0.23 offsets above are unmoved, which is
-        // what keeps this test's instance-stream assertions meaningful across the growth.
-        assert_eq!(size_of::<wire::ForwardedCmdListTail>(), 208);
+        // 212 since ABI 0.37 appended `set_count` (208 in 0.36 with the two per-stage specialization
+        // counts + the data length, 196 in 0.34 with the three transform-feedback counts, 184 in 0.33
+        // with the stencil block + `raster_flags2`, 144 in 0.32 `extra_color_count`, 140 in 0.30
+        // `input_flags`, 136 in 0.28 `polygon_mode`, 132 in 0.25 `raster_samples`); the 0.23 offsets
+        // above are unmoved, which is what keeps this test's instance-stream assertions meaningful
+        // across the growth.
+        assert_eq!(size_of::<wire::ForwardedCmdListTail>(), 212);
         assert_eq!(t.raster_samples, 0, "a zero-filled tail is single-sample, i.e. pre-0.25");
         assert_eq!(
             (t.vs_spec_count, t.fs_spec_count, t.spec_data_len),

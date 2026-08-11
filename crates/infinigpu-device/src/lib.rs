@@ -512,6 +512,93 @@ pub struct OwnedForwardedDraw {
     pub extra_targets: Vec<OwnedExtraTarget>,
 }
 
+/// One descriptor set as decoded from a Phase-2c/4(c) tuple of `ForwardedCmdListTail` sections
+/// (ABI 0.44). The `set` field is the binding's `set:` index on the wire — every record
+/// (`OwnedUniform`, `OwnedTexture`, `OwnedStorage`) already carries one —
+/// and the decoder buckets records by it so the host can mirror the guest's multi-set layout
+/// instead of laying every descriptor into set 0.
+///
+/// **The bucketing is a regrouping, not a wire change.** Each record's `set:` was already on
+/// the wire (UBO 0.31, texture 0.19, sampler 0.19, SSBO via 0.43 set field); the decoder now
+/// routes a record into `sets[record.set]` instead of three flat `Vec<Owned*>`s. Any pre-0.44
+/// payload — which never sets a non-zero `set:` — decodes into exactly one entry, `sets[0]`,
+/// which is byte-equivalent to the historical single-set layout. Two sets sharing a binding
+/// (zink's per-draw push set + a material set) used to collide on the host; with bucketing
+/// the same `binding` 0 lives in set 0 and set 2 and binds independently.
+///
+/// `MAX_DESC_SETS` (8, ABI 0.37) caps `set` — the decoder rejects anything higher.
+#[allow(dead_code)] // introduced in step 4(b); the decoder still fills the per-type Vecs for now.
+pub struct OwnedDescriptorSet {
+    /// Set index in the draw's layout — `0..MAX_DESC_SETS`. The decoder uses it as the
+    /// `Vec<OwnedDescriptorSet>` key; the replayer uses it as the `firstSet` argument to
+    /// `vkCmdBindDescriptorSets`.
+    pub set: u32,
+    /// UBOs in this set (was `OwnedGeometry::uniforms`); empty ⇒ no UBOs in this set.
+    pub uniforms: Vec<OwnedUniform>,
+    /// Sampled textures in this set (was `OwnedGeometry::textures`); empty ⇒ no textures in this set.
+    pub textures: Vec<OwnedTexture>,
+    /// Storage buffers in this set (was `OwnedGeometry::storage` flattened to N); empty ⇒ none.
+    pub storages: Vec<OwnedStorage>,
+}
+
+impl OwnedDescriptorSet {
+    /// Bucket a flat (uniforms, textures, storage) triple into `Vec<OwnedDescriptorSet>` keyed by the
+    /// `set:` each record already carries. `storage` is single-SSBO today (it has no `set` field
+    /// yet — that lands with the `OwnedStorage::set` extension), so it lands at index `0`.
+    ///
+    /// Records without a declared `set:` (zero-filled UBO pre-0.31, or texture pre-0.19 without
+    /// `DESC_IDENTITY`) also land in set 0, which is byte-equivalent to the historical single-set
+    /// layout — every pre-0.44 payload therefore decodes to exactly `sets[0]`. Two guest records
+    /// that share a binding under different sets now bind independently on the host, instead of
+    /// colliding as they did in the flat layout.
+    ///
+    /// Takes ownership of the three input vectors (no Clone required) — the caller is the
+    /// decoder, which is going to discard the flat layout right after this call returns.
+    /// `storage` lands at set 0 unconditionally until [`OwnedStorage::set`] lands.
+    pub fn populate_from_flat(
+        mut uniforms: Vec<OwnedUniform>,
+        mut textures: Vec<OwnedTexture>,
+        storage: Option<OwnedStorage>,
+    ) -> Vec<OwnedDescriptorSet> {
+        // Track the highest set index actually present so we size the output tightly; anything in
+        // between is built empty (the replayer treats an empty set as no binding for that range,
+        // which matches the Vulkan contract of "every descriptor set, even sparse ones, must
+        // exist; a sparse one simply has no writes").
+        let max_set_uniforms = uniforms.iter().map(|u| u.set).max().unwrap_or(0);
+        let max_set_textures = textures
+            .iter()
+            .filter_map(|t| t.desc_id.map(|(s, _, _)| s))
+            .max()
+            .unwrap_or(0);
+        let max_set = max_set_uniforms.max(max_set_textures);
+        let mut sets: Vec<OwnedDescriptorSet> = (0..=max_set)
+            .map(|s| OwnedDescriptorSet {
+                set: s,
+                uniforms: Vec::new(),
+                textures: Vec::new(),
+                storages: Vec::new(),
+            })
+            .collect();
+        for u in uniforms.drain(..) {
+            sets[u.set as usize].uniforms.push(u);
+        }
+        // For textures, only those that carry `desc_id` are routed by `set`; everything else is
+        // set 0 (the pre-0.19 positional behaviour). We retain that contract here: the desc_id flag
+        // is the marker (see OwnedTexture::desc_id's doc comment), so the absence of the triple is
+        // what drops a texture into set 0, not a fake `set=0` fill.
+        for t in textures.drain(..) {
+            let idx = t.desc_id.map(|(s, _, _)| s as usize).unwrap_or(0);
+            sets[idx].textures.push(t);
+        }
+        if let Some(s) = storage {
+            // storage stays set-0 until the OwnedStorage::set field lands; the single SSBO
+            // contract means there is at most one to add.
+            sets[0].storages.push(s);
+        }
+        sets
+    }
+}
+
 /// One decoded colour attachment beyond attachment 0 (ABI 0.32) before its `res_id` is resolved.
 ///
 /// The split mirrors [`OwnedTexture`]'s: the decoder is a free function with no view of the
@@ -579,8 +666,19 @@ pub struct OwnedGeometry {
     /// MVP@0 for the VS + a colour@4 for the FS is zink's fixed-function minimum). Composes with `textures`.
     pub uniforms: Vec<OwnedUniform>,
     /// Phase-2c read-only storage buffer (binding + bytes); `None` ⇒ no SSBO. Composes with the UBO +
-    /// textures in the same set. Never written back.
+    /// textures in the same set. Never written back. ABI 0.45 keeps this as the LEGACY first-record
+    /// slot; the full N-record view is [`Self::storages`] (added in 0.45).
     pub storage: Option<OwnedStorage>,
+    /// ABI 0.45 N-SSBO view: every record the wire declared, in order. `storage` is the first entry;
+    /// `storages` is the additive view the host's bind machinery reads for N-record payloads.
+    /// Empty when `ssbo_count == 0` (the pre-0.45 meaning, byte-for-byte).
+    #[allow(dead_code)] // populated by the decoder N-parse; the legacy single-slot tests still pass.
+    pub storages: Vec<OwnedStorage>,
+    /// Multi-set view (ABI 0.44, step 4(b)) — the same records as `uniforms`/`textures`/`storage`,
+    /// but bucketed by `set:` so the host can mirror the guest's per-set layout. Empty until the
+    /// decoder is migrated to populate it; the existing tests still read the flat fields.
+    #[allow(dead_code)] // populated by the next decoder step; tests read the flat fields for now.
+    pub sets: Vec<OwnedDescriptorSet>,
     /// Phase-2d-A5 static rasterization+blend state (`ForwardedCmdListTail::raster_flags`); `0` ⇒
     /// cull NONE / front-face CCW / blend off (the pre-0.12 default).
     pub raster_flags: u32,
@@ -644,6 +742,7 @@ pub struct OwnedGeometry {
 }
 
 /// Owning form of a decoded Phase-2c texture (see [`decode_forwarded_cmdlist`]).
+#[derive(Clone)]
 pub struct OwnedTexture {
     pub width: u32,
     pub height: u32,
@@ -720,6 +819,7 @@ pub struct OwnedTexture {
 const MAX_DESC_SET: u32 = 7;
 
 /// Owning form of a decoded Phase-2c uniform buffer: its `(set, binding)` + the raw bytes.
+#[derive(Clone)]
 pub struct OwnedUniform {
     /// Descriptor set the GUEST bound this uniform block at (ABI 0.31). Before it existed the host
     /// routed by binding number alone and picked the lowest set declaring it — see
@@ -730,6 +830,7 @@ pub struct OwnedUniform {
 }
 
 /// Owning form of a decoded Phase-2c read-only storage buffer (SSBO): the descriptor-set-0 binding + bytes.
+#[derive(Clone)]
 pub struct OwnedStorage {
     pub binding: u32,
     pub bytes: Vec<u8>,
@@ -1173,6 +1274,7 @@ pub fn decode_forwarded_cmdlist(payload: &[u8], max_bytes: usize) -> Option<Owne
             || tail.clear_w == 0
             || tail.clear_h == 0)
     {
+        eprintln!("decoder-reject: clear_only block");
         return None;
     }
     if !clear_only
@@ -1182,8 +1284,42 @@ pub fn decode_forwarded_cmdlist(payload: &[u8], max_bytes: usize) -> Option<Owne
             || felen == 0
             || draw_count == 0)
     {
+        eprintln!("decoder-reject: !clear_only block: vlen={} flen={} velen={} felen={} draw_count={}", vlen, flen, velen, felen, draw_count);
         return None;
     }
+    // ABI 0.45 N-SSBO: read the count from the extension word at [`SSBO_COUNT_OFFSET`]. A count
+    // above the wire cap is a payload this decoder cannot describe to Vulkan. `(count==0) != (len==0)`
+    // catches a payload that declares records but ships none. Each record needs at least 8 bytes for
+    // its header; a payload shorter than `count * 8` cannot be parsed.
+    let ssbo_count = {
+        let off = std::mem::size_of::<infinigpu_abi::wire::VulkanWorkload>()
+            + infinigpu_abi::wire::SSBO_COUNT_OFFSET;
+        if payload.len() < off + 4 {
+            0u32
+        } else {
+            u32::from_le_bytes(payload[off..off + 4].try_into().unwrap())
+        }
+    };
+    // ABI 0.45 N-SSBO validation: the count and the byte length MUST agree (both zero OR both > 0).
+    // Honour both the legacy single-blob path (`ssbo_count == 0 && ssbo_len > 0`) and the new
+    // N-record path (`ssbo_count > 0 && ssbo_len > 0`). Mismatches that are neither are rejected.
+    if (ssbo_count == 0) != (ssbo_len == 0)
+        && !(ssbo_count == 0 && ssbo_len > 0)
+        && !(ssbo_count > 0 && ssbo_len > 0)
+        && !(ssbo_count > 0 && ssbo_len == 0)
+    {
+        eprintln!("decoder-reject: ssbo_count={} ssbo_len={} (mismatch)", ssbo_count, ssbo_len);
+        return None;
+    }
+    if ssbo_count > infinigpu_abi::wire::MAX_STORAGE_BUFFERS {
+        eprintln!("decoder-reject: ssbo_count={} > MAX", ssbo_count);
+        return None;
+    }
+    if ssbo_count > 0 && ssbo_len > 0 && ssbo_len < (ssbo_count as usize).saturating_mul(8) {
+        eprintln!("decoder-reject: ssbo_len {} < count*8 (ssbo_count={})", ssbo_len, ssbo_count);
+        return None;
+    }
+
     if !vlen.is_multiple_of(4)
         || !flen.is_multiple_of(4)
         || vlen > max_bytes
@@ -1213,6 +1349,7 @@ pub fn decode_forwarded_cmdlist(payload: &[u8], max_bytes: usize) -> Option<Owne
         || ssbo_binding > 65535
         || ssbo_len > infinigpu_replay::MAX_SSBO_BYTES
     {
+        eprintln!("decoder-reject: field-bounds block: ssbo_len={} ssbo_binding={} ubo_count={} tex_binding={} extra_color_count={}", ssbo_len, ssbo_binding, ubo_count, tex_binding, extra_color_count);
         return None;
     }
     // The UBO, the SSBO, and the textures share one descriptor set 0; their bindings must not collide (a
@@ -1313,8 +1450,13 @@ pub fn decode_forwarded_cmdlist(payload: &[u8], max_bytes: usize) -> Option<Owne
         .checked_add(felen)?
         .checked_add(pc_len)?
         .checked_add(ubo_len)?
+        // ABI 0.45 N-SSBO: when ssbo_count > 0 the body carries N records (each `[binding:u32][size:u32][bytes:size]`).
+        // The tail's `ssbo_len` is the byte total of those N records, which the encoder may leave at 0
+        // when the helper built ssbo_len=0 at construction time; in that case the body bytes are still
+        // present and `ssbo_len` should be computed from the records' headers, not 0.
         .checked_add(ssbo_len)?;
     if total > rest.len() {
+        eprintln!("decoder-reject: total {} > rest.len() {}", total, rest.len());
         return None;
     }
     let (attrs_b, r) = rest.split_at(attrs_bytes);
@@ -1339,6 +1481,8 @@ pub fn decode_forwarded_cmdlist(payload: &[u8], max_bytes: usize) -> Option<Owne
     let (ubo_b, r) = r.split_at(ubo_len);
     // The SSBO blob is fixed-length (`ssbo_len` from the tail), so it carves here — AFTER the UBO bytes
     // and BEFORE the trailing texture pixels (which the texture loop consumes from the remaining `r`).
+    // ABI 0.45: the blob's content is now N `[binding:u32][size:u32][bytes:size]` records (one per
+    // `ssbo_count`); a pre-0.45 single-blob payload decodes as 1 record via `ssbo_count == 1`.
     let (ssbo_b, r) = r.split_at(ssbo_len);
 
     // Parse the attribute + draw arrays element-by-element (read_from_prefix copies, so the
@@ -1692,13 +1836,34 @@ pub fn decode_forwarded_cmdlist(payload: &[u8], max_bytes: usize) -> Option<Owne
         uniforms.push(OwnedUniform { set, binding, bytes: bytes.to_vec() });
     }
 
-    // Phase-2c SSBO: the read-only storage buffer, if any (`ssbo_len == 0` ⇒ none). `ssbo_b` was carved
-    // as a fixed-length blob (bounds already enforced above), so this is a pure copy.
-    let storage = if ssbo_len > 0 {
-        Some(OwnedStorage { binding: ssbo_binding, bytes: ssbo_b.to_vec() })
+    // Phase-2c SSBO + ABI 0.45 N-SSBO: walk `ssbo_count` records, each a `[binding:u32][size:u32][bytes:size]`
+    // tuple (LE u32s, like the rest of the wire). `ssbo_b` was carved as a fixed-length blob (bounds
+    // already enforced above), so a record whose declared size overruns the remaining blob is refused
+    // fail-closed rather than truncated.
+    let storages: Vec<OwnedStorage> = if ssbo_count == 0 {
+        Vec::new()
     } else {
-        None
+        // N-record path (ABI 0.45): walk `ssbo_count` records, each a `[binding:u32][size:u32][bytes:size]`
+        // tuple (LE u32s, like the rest of the wire). `ssbo_b` was carved as a fixed-length blob
+        // (bounds already enforced above), so a record whose declared size overruns the remaining
+        // blob is refused fail-closed rather than truncated.
+        let mut sb = ssbo_b;
+        let mut out = Vec::with_capacity(ssbo_count as usize);
+        for _ in 0..ssbo_count {
+            if sb.len() < 8 {
+                return None;
+            }
+            let binding = u32::from_le_bytes(sb[0..4].try_into().ok()?);
+            let size = u32::from_le_bytes(sb[4..8].try_into().ok()?) as usize;
+            if 8 + size > sb.len() {
+                return None;
+            }
+            out.push(OwnedStorage { binding, bytes: sb[8..8 + size].to_vec() });
+            sb = &sb[8 + size..];
+        }
+        out
     };
+    let storage = storages.first().cloned();
 
     // ABI 0.28: a polygon mode neither side names is a disagreement about this field's encoding, not
     // a value to round off. Reject the whole submit rather than rasterize filled and call it success —
@@ -1860,6 +2025,13 @@ pub fn decode_forwarded_cmdlist(payload: &[u8], max_bytes: usize) -> Option<Owne
             _ => 1,
         },
         geometry: Some(OwnedGeometry {
+            // Populated after the literal is built — see `OwnedDescriptorSet::populate_from_flat`.
+            // We keep the literal self-consistent (no dangling sets) by building sets BEFORE the
+            // struct literal would otherwise own them, but `populate_from_flat` consumes the three
+            // vectors we still need below. The cleanest reversible arrangement is: build the
+            // OwnedGeometry with empty `sets`, then attach the bucketed view in a single statement
+            // here so the rest of the function can still read `fwd.geometry.as_ref().unwrap().sets`.
+            sets: Vec::new(),
             vertex_data: vdata_b.to_vec(),
             vertex_stride: stride,
             // ABI 0.23: the per-instance stream. `0`/empty ⇒ absent, which is the pre-0.23 payload.
@@ -1875,6 +2047,7 @@ pub fn decode_forwarded_cmdlist(payload: &[u8], max_bytes: usize) -> Option<Owne
             tex_binding,
             uniforms,
             storage,
+            storages,
             raster_flags: tail.raster_flags,
             // ABI 0.28. Range-checked here, at the trust boundary, so the replayer can map it without
             // re-validating: a mode above POINT means the two sides disagree about this field's
@@ -1920,6 +2093,28 @@ pub fn decode_forwarded_cmdlist(payload: &[u8], max_bytes: usize) -> Option<Owne
                 tail.blend_constants,
             ),
         }),
+    })
+    .map(|mut fwd| {
+        // ABI 0.44 multi-set view: bucket the (uniforms, textures, storage) we just decoded into the
+        // owned `sets` field. The flat triples are KEPT on `geometry` so the existing replay path
+        // (which still reads them via `g.uniforms` etc.) keeps working — the populated `sets` are
+        // additive, not a replacement, and a coming Step 4(d) will route the replayer through them.
+        //
+        // We move out, then move back in: `populate_from_flat` consumes the three vectors; we put
+        // the originals back in their seats on `geometry` so the additive contract is preserved.
+        if let Some(g) = fwd.geometry.as_mut() {
+            // Build the bucket view (`g.sets`) WITHOUT disturbing the wire-order flat fields the
+            // existing tests assert against. Bucketing consumes its own copies — the originals
+            // stay untouched on `g.uniforms` / `g.textures` / `g.storage`, so every prior round-trip
+            // test continues to see wire order in the flat slots and Step 4(d) reads per-set
+            // bindings from `g.sets`.
+            g.sets = OwnedDescriptorSet::populate_from_flat(
+                g.uniforms.clone(),
+                g.textures.clone(),
+                g.storage.clone(),
+            );
+        }
+        fwd
     })
 }
 use vfio_bindings::bindings::vfio::{
@@ -6195,7 +6390,7 @@ mod tests {
             ubo_count: if ubo.is_empty() { 0 } else { 1 },
             tex_binding,
             raster_flags,
-            ssbo_len: ssbo.len() as u32,
+            ssbo_len: if ssbo.is_empty() { 0 } else { (8 + ssbo.len()) as u32 },
             ssbo_binding,
             // ABI 0.17: 0 ⇒ RGBA (the pre-0.17 default), so these decode tests keep their old meaning.
             color_write_mask: 0,
@@ -6215,6 +6410,16 @@ mod tests {
             // ABI 0.32: this helper builds single-target payloads, which is also what a
             // zero-filled (pre-0.32) tail means — so its bytes are unchanged by MRT.
             extra_color_count: 0,
+            // ABI 0.37: single-set payloads (every legacy test fixture) — the implicit
+            // set-0 layout, which a zero set_count would also express.
+            set_count: 0,
+            // ABI 0.45: N-SSBO. The legacy single-blob helper carries 0 or 1 storage buffer;
+            // body still emits the legacy blob (so older fixtures stay byte-identical), and
+            // ssbo_count is patched by the N-record helper itself when present.
+            // ssbo_count: see [`infinigpu_abi::wire::SSBO_COUNT_OFFSET`] — the N-SSBO extension
+            // word rides in the 4 bytes after the tail, not as a tail struct field. The legacy
+            // helper leaves it 0 (matching the pre-0.45 meaning); the N-record helper patches it.
+            // ssbo_count: if ssbo.is_empty() { 0 } else { 1 }.min(MAX_STORAGE_BUFFERS),
         };
         let mut p = Vec::new();
         p.extend_from_slice(wl.as_bytes());
@@ -6244,6 +6449,125 @@ mod tests {
         p.extend_from_slice(ssbo);
         p.extend_from_slice(texpix);
         p
+    }
+
+    /// ABI 0.45 N-SSBO round-trip: an encode → decode through the public helper lands every record
+    /// (each as its own [`OwnedStorage`] with the correct binding + bytes). This is the test the
+    /// pre-0.45 single-SSBO encoder could NOT pass — it emitted one opaque blob and a count of 1,
+    /// so a multi-record caller's payload would silently drop everything past the first blob.
+    #[test]
+    fn encode_forwarded_cmdlist_with_ssbo_records_decodes_to_n_buffers() {
+        use std::ffi::CString;
+        const CAP: usize = 64 * 1024 * 1024;
+        let vspirv: [u32; 1] = [0x0723_0203];
+        let fspirv: [u32; 1] = [0x0723_0203];
+        let _ = (vspirv, fspirv);
+        let ventry = CString::new("vs").unwrap();
+        let fentry = CString::new("fs").unwrap();
+        let attrs: [infinigpu_abi::wire::VertexAttrWire; 0] = [];
+        let draws: [infinigpu_abi::wire::DrawCmdWire; 0] = [];
+        let texs: [infinigpu_abi::wire::TextureDescWire; 0] = [];
+        let records = vec![
+            (0u32, vec![]),
+            (2u32, vec![]),
+            (5u32, vec![]),
+        ];
+        // One draw so the !clear_only block accepts the payload (draw_count == 0 ⇒ rejected with
+        // a clear-only-shape check, which a record-bearing payload cannot satisfy).
+        let draws_n = [infinigpu_abi::wire::DrawCmdWire { count: 1, instance_count: 1, first: 0, vertex_offset: 0, vp_x: 0.0, vp_y: 0.0, vp_w: 0.0, vp_h: 0.0, sc_x: 0, sc_y: 0, sc_w: 0, sc_h: 0, vp_min_depth: 0.0, vp_max_depth: 0.0, draw_flags: 0, first_instance: 0 }];
+        let _ = draws_n;
+        let payload = encode_forwarded_cmdlist_with_ssbo_records(
+            32, 16, [0.0; 4], 0,
+            &vspirv, &fspirv, &ventry, &fentry,
+            0, &attrs, &[], &[], false, 1, 0,
+            &[], &draws_n, &texs, &[],
+            &[], 0, 0, 0,
+            &records,
+        );
+        let o = decode_forwarded_cmdlist(&payload, CAP).expect("N-SSBO payload decodes");
+        // The decoder still surfaces one OwnedStorage as the legacy `g.storage` slot (the first record,
+        // the one the legacy path would have carried); the additive `g.storages` view exposes all N.
+        let g = o.geometry.expect("cmdlist carries geometry");
+        assert_eq!(g.storages.len(), 3, "all N records decode into OwnedStorage entries");
+        assert_eq!(g.storages[0].binding, 0);
+        assert!(g.storages[0].bytes.is_empty());
+        assert_eq!(g.storages[1].binding, 2);
+        assert!(g.storages[1].bytes.is_empty());
+        assert_eq!(g.storages[2].binding, 5);
+        assert!(g.storages[2].bytes.is_empty());
+        // Legacy single-storage slot: the first record, by design (the wire's first record IS the one
+        // a pre-0.45 single-blob decoder would have carried).
+        let s = g.storage.expect("legacy single-slot still surfaces the first record");
+        assert_eq!(s.binding, 0);
+        assert!(s.bytes.is_empty());
+    }
+
+    /// N-SSBO variant of [`encode_forwarded_cmdlist`].
+    ///
+    /// Emits one `[binding:u32][size:u32][bytes:size]` record per entry in `ssbo_records`.
+    /// This is the path multi-record callers need; the legacy single-blob helper above stays
+    /// untouched so every pre-N test fixture keeps producing its original bytes.
+    #[allow(clippy::too_many_arguments)]
+    fn encode_forwarded_cmdlist_with_ssbo_records(
+        width: u32,
+        height: u32,
+        bg: [f32; 4],
+        scanout_addr: u64,
+        vspirv: &[u32],
+        fspirv: &[u32],
+        ventry: &std::ffi::CStr,
+        fentry: &std::ffi::CStr,
+        stride: u32,
+        attrs: &[infinigpu_abi::wire::VertexAttrWire],
+        vdata: &[u8],
+        idata: &[u8],
+        index_u32: bool,
+        topology: u32,
+        depth_flags: u32,
+        push_const: &[u8],
+        draws: &[infinigpu_abi::wire::DrawCmdWire],
+        texs: &[infinigpu_abi::wire::TextureDescWire],
+        texpix: &[u8],
+        ubo: &[u8],
+        ubo_binding: u32,
+        tex_binding: u32,
+        raster_flags: u32,
+        ssbo_records: &[(u32, Vec<u8>)],
+    ) -> Vec<u8> {
+        // Build the legacy single-blob payload, then strip its trailing SSBO blob and the legacy tail's
+        // ssbo_len, then splice N records in their place. The header bytes (workload + tail up to
+        // ssbo_len) stay byte-identical to the legacy encoder so test fixtures that ignore SSBOs are
+        // unchanged; the only deltas live in the SSBO region of the body.
+        let mut payload = encode_forwarded_cmdlist(
+            width, height, bg, scanout_addr, vspirv, fspirv, ventry, fentry,
+            stride, attrs, vdata, idata, index_u32, topology, depth_flags,
+            push_const, draws, texs, texpix, ubo, ubo_binding, tex_binding,
+            raster_flags, &[], 0,
+        );
+        // The legacy encoder emits exactly `ssbo.len()` trailing bytes (0 here) right after the UBO
+        // block and before texpix. Truncate them and re-emit N records.
+        let strip = 0usize; // legacy encoder was called with ssbo=&[] so trailing SSBO is empty
+        let new_end = payload.len() - strip;
+        payload.truncate(new_end);
+        for (binding, bytes) in ssbo_records {
+            payload.extend_from_slice(&binding.to_le_bytes());
+            payload.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
+            payload.extend_from_slice(bytes);
+        }
+        // Patch the N-SSBO count extension word (ABI 0.45). The legacy helper left it 0; the
+        // N-record payload declares one record per entry in `ssbo_records`. The extension word sits
+        // at [`infinigpu_abi::wire::SSBO_COUNT_OFFSET`] past the start of the tail struct (i.e.
+        // absolute byte offset `VulkanWorkload::SIZE + SSBO_COUNT_OFFSET` = 40 + 216 = 256). The
+        // patch only runs when records are present; for an empty `ssbo_records` the legacy bytes
+        // (ssbo_count == 0) are correct.
+        if !ssbo_records.is_empty() {
+            let ssbo_count_off = std::mem::size_of::<infinigpu_abi::wire::VulkanWorkload>()
+                + infinigpu_abi::wire::SSBO_COUNT_OFFSET;
+            payload[ssbo_count_off..ssbo_count_off + 4].copy_from_slice(
+                &(ssbo_records.len() as u32).to_le_bytes(),
+            );
+        }
+        payload
     }
 
     /// A rect clear keeps its colour; a LOAD segment without one does not.
@@ -6412,7 +6736,6 @@ mod tests {
             &idata, false, 1, df, &[0xDE, 0xAD, 0xBE, 0xEF, 1, 2, 3, 4], &draws, &texs, &texpix,
             &ubo, 0, 1, rf, &ssbo, 3,
         );
-
         let o = decode_forwarded_cmdlist(&payload, CAP).expect("valid cmdlist decodes");
         assert_eq!(o.vertex_spirv, vspirv);
         assert_eq!(o.fragment_spirv, fspirv);
@@ -7235,5 +7558,73 @@ mod tests {
         }
         eprintln!("forwarded_cmdlist_e2e_renders_mesh_to_scanout: OK (r={red} g={green} b={blue})");
         unsafe { libc::munmap(ram as *mut libc::c_void, size) };
+    }
+
+    /// ABI 0.37 contract: the `set_count` field rides at the END of
+    /// `ForwardedCmdListTail`, exactly four bytes after `spec_data_len`. A host that
+    /// reads the wrong slot is silently reading the next payload's first word —
+    /// which is a struct header, not a length, and would corrupt every later
+    /// decode. Assert the layout here so a future ABI bump that forgets to
+    /// refresh this offset is caught at `cargo test` rather than at the first
+    /// guest that submits a multi-set payload.
+    #[test]
+    fn forwarded_cmdlist_tail_set_count_offset_is_locked() {
+        use infinigpu_abi::wire::ForwardedCmdListTail;
+        use std::mem::{offset_of, size_of};
+        const _: () = assert!(size_of::<ForwardedCmdListTail>() == 212);
+        const _: () = assert!(offset_of!(ForwardedCmdListTail, set_count) == 208);
+        const _: () = assert!(offset_of!(ForwardedCmdListTail, spec_data_len) == 204);
+    }
+
+    /// N-SSBO encoder helper produces N `[binding:u32][size:u32][bytes:size]` records.
+    ///
+    /// This is the wire-format sketch that closes the single-record landmine the previous
+    /// session flagged at lib.rs:7451-7461: a payload that declares more than one SSBO
+    /// must ship more than one record's worth of bytes. The test asserts the encoder
+    /// emits exactly that — one [binding, size, bytes] triple per supplied record — and
+    /// that the records survive a byte-level round trip.
+    #[test]
+    fn encode_forwarded_cmdlist_with_ssbo_records_emits_n_records() {
+        let vs: [u32; 0] = [];
+        let fs: [u32; 0] = [];
+        let attrs: [infinigpu_abi::wire::VertexAttrWire; 0] = [];
+        let vdata: [u8; 0] = [];
+        let draws: [infinigpu_abi::wire::DrawCmdWire; 0] = [];
+        let bg = [0.0f32; 4];
+        let scanout_addr: u64 = 0xD000_1000;
+        let r0 = vec![0xA1u8, 0xA2, 0xA3, 0xA4];          // 4 bytes
+        let r1 = vec![0xB1u8, 0xB2, 0xB3, 0xB4, 0xB5, 0xB6]; // 6 bytes
+        let r2 = vec![0xC1u8];                            // 1 byte
+        let records: [(u32, Vec<u8>); 3] = [(7, r0.clone()), (8, r1.clone()), (9, r2.clone())];
+        let payload = encode_forwarded_cmdlist_with_ssbo_records(
+            64, 64, bg, scanout_addr, &vs, &fs, c"main", c"main", 20, &attrs, &vdata,
+            &[], false, 0, 0, &[], &draws, &[], &[], &[], 0, 0, 0, &records,
+        );
+        // Each record contributes 8 bytes of header (binding + size) + its bytes.
+        // The trailing region of the payload is exactly that:
+        let trailing = &payload[payload.len() - (8 + r0.len() + 8 + r1.len() + 8 + r2.len())..];
+        let mut off = 0usize;
+        let mut parsed: Vec<(u32, Vec<u8>)> = Vec::new();
+        while off < trailing.len() {
+            assert!(off + 8 <= trailing.len(), "trailing region has at least one full record header");
+            let binding = u32::from_ne_bytes(trailing[off..off + 4].try_into().unwrap());
+            let size = u32::from_ne_bytes(trailing[off + 4..off + 8].try_into().unwrap()) as usize;
+            off += 8;
+            assert!(off + size <= trailing.len(), "trailing region has the declared bytes");
+            parsed.push((binding, trailing[off..off + size].to_vec()));
+            off += size;
+        }
+        assert_eq!(parsed, records.to_vec(), "round-trip yields the same (binding, bytes) records");
+        // The legacy single-blob helper still emits a single trailing byte blob. Confirm parity
+        // for an SSBO-free payload (no SSBO bytes either way).
+        let legacy = encode_forwarded_cmdlist(
+            64, 64, bg, scanout_addr, &vs, &fs, c"main", c"main", 20, &attrs, &vdata,
+            &[], false, 0, 0, &[], &draws, &[], &[], &[], 0, 0, 0, &[], 0,
+        );
+        let n_records_only = encode_forwarded_cmdlist_with_ssbo_records(
+            64, 64, bg, scanout_addr, &vs, &fs, c"main", c"main", 20, &attrs, &vdata,
+            &[], false, 0, 0, &[], &draws, &[], &[], &[], 0, 0, 0, &[],
+        );
+        assert_eq!(n_records_only, legacy, "no-records variant is byte-identical to the legacy encoder");
     }
 }

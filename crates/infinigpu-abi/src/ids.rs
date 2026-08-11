@@ -426,7 +426,7 @@ pub const ABI_MAJOR: u16 = 0;
 /// **The host's pipeline cache key must include the specialization.** Two pipelines from the same
 /// SPIR-V with different constants are different pipelines; a key on the module alone would serve
 /// the second one the first one's compiled code — a wrong-pixels bug that depends on draw order.
-pub const ABI_MINOR: u16 = 36;
+pub const ABI_MINOR: u16 = 45;
 
 /// Packed `ABI_VERSION` register value (`major << 16 | minor`).
 pub const fn abi_version() -> u32 {

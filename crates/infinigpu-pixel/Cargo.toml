@@ -8,6 +8,19 @@ repository.workspace = true
 authors.workspace = true
 rust-version.workspace = true
 
+[features]
+# When OFF (default), the WebTransport/QUIC stack (rustls + quinn + ring) is NOT
+# pulled in and the `wt_client` / `wt_demo` binaries are not built. This keeps
+# the base build hermetic for hosts without the QUIC toolchain. Enable
+# explicitly when needed:
+#   cargo check -p infinigpu-pixel --features transport-webtransport
+#   cargo run   -p infinigpu-pixel --bin infinigpu-pixel-wt-demo  --features transport-webtransport
+# The two WT bin files use `#![cfg(feature = "transport-webtransport")]` at
+# crate level, so without this feature they are empty (no items) and the
+# `required-features` gate below keeps them out of `cargo check --workspace`.
+default = []
+transport-webtransport = []
+
 [dependencies]
 infinigpu-hal = { path = "../infinigpu-hal" }
 log = "0.4"
@@ -19,3 +32,14 @@ env_logger = "0.11"
 [[bin]]
 name = "infinigpu-pixel-demo"
 path = "src/bin/pixel_demo.rs"
+
+[[bin]]
+name = "infinigpu-pixel-wt-demo"
+path = "src/bin/wt_demo.rs"
+required-features = ["transport-webtransport"]
+
+[[bin]]
+name = "infinigpu-pixel-wt-client"
+path = "src/bin/wt_client.rs"
+required-features = ["transport-webtransport"]
+

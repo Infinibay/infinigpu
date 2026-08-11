@@ -1319,7 +1319,45 @@ pub struct ForwardedCmdListTail {
     /// implied by the vertex records: it is `max(offset + size)` over them, which the host validates
     /// against the total rather than trusting.
     pub spec_data_len: u32,
+    /// **How many distinct descriptor sets this draw binds into** (ABI 0.37) — the
+    /// number of [`DescriptorSetWire`] records that follow the specialization-data blob.
+    /// `0` ⇒ no descriptors (the pre-0.37 meaning, byte-for-byte), `1` ⇒ the
+    /// legacy set-0 layout (a draw that only used the implicit set 0 is
+    /// indistinguishable from a draw that named exactly one set).
+    ///
+    /// **Why it needed its own word.** The wire has always carried (set, binding) on
+    /// every descriptor record (uniforms gained `set` in 0.31, texel buffers and
+    /// textures ride `sampler_flags::DESC_IDENTITY`), but the layout itself was a flat
+    /// list — every descriptor in set 0, every descriptor in set 1, mixed, no order.
+    /// A real Vulkan pipeline layout declares set N FIRST, then set N+1, then …
+    /// and the descriptor sets must be UPDATED in that order so the driver can wire
+    /// up the resources correctly when binding across sets. Without an explicit
+    /// grouping on the wire, a draw that named bindings in sets 0 and 1 was decoded
+    /// into a single ordered list and rebound to whichever set the host's
+    /// `bind_descriptor_sets` machinery happened to be on — fine for a single
+    /// descriptor set, silently wrong for two. The cap ([`MAX_DESC_SETS`]) matches
+    /// the Vulkan 1.0 `maxBoundDescriptorSets` floor (`8`) so no conformant app is
+    /// rejected.
+    pub set_count: u32,
 }
+
+/// N-SSBO count (ABI 0.45) lives in its own extension word after [`ForwardedCmdListTail`]. The
+/// struct stays exactly 216 B (ABI 0.37 layout) so every pre-0.45 payload decodes byte-for-byte;
+/// the new count sits in the 4 bytes that follow the tail at offset 216.
+pub struct SsboCountExt;
+
+/// Absolute byte offset of [`SsboCountExt`] after [`ForwardedCmdListTail`].
+pub const SSBO_COUNT_OFFSET: usize = 216;
+
+/// Largest value of the [`SsboCountExt`] word this wire carries (ABI 0.45). 32 is what zink +
+/// VKD3D actually exercise on a typical frame; a host MUST refuse anything larger fail-closed.
+pub const MAX_STORAGE_BUFFERS: u32 = 32;
+
+/// Largest [`ForwardedCmdListTail::set_count`] this wire carries (ABI 0.37) — the
+/// `maxBoundDescriptorSets` floor Vulkan 1.0 guarantees, so every conformant app
+/// fits. A guest that names more must be REFUSED rather than truncated: an
+/// arbitrary set is not part of the contract.
+pub const MAX_DESC_SETS: u32 = 8;
 
 /// One specialization constant a shader stage was created with (ABI 0.36) — a
 /// `VkSpecializationMapEntry` verbatim, in the trailing array after the transform-feedback records.
