@@ -6465,7 +6465,7 @@ mod tests {
         let ventry = CString::new("vs").unwrap();
         let fentry = CString::new("fs").unwrap();
         let attrs: [infinigpu_abi::wire::VertexAttrWire; 0] = [];
-        let draws: [infinigpu_abi::wire::DrawCmdWire; 0] = [];
+        let _draws: [infinigpu_abi::wire::DrawCmdWire; 0] = [];
         let texs: [infinigpu_abi::wire::TextureDescWire; 0] = [];
         let records = vec![
             (0u32, vec![]),
@@ -6549,20 +6549,34 @@ mod tests {
         let strip = 0usize; // legacy encoder was called with ssbo=&[] so trailing SSBO is empty
         let new_end = payload.len() - strip;
         payload.truncate(new_end);
+        // Compute the total byte length of the N records (8-byte header + bytes per record) so the
+        // decoder's bounds check at `ssbo_len` succeeds. The legacy tail's `ssbo_len` was 0 because
+        // the legacy blob was empty; patch it now to match the appended bytes.
+        let total_ssbo_bytes: u32 = ssbo_records
+            .iter()
+            .map(|(_, b)| 8u32 + b.len() as u32)
+            .sum();
         for (binding, bytes) in ssbo_records {
             payload.extend_from_slice(&binding.to_le_bytes());
             payload.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
             payload.extend_from_slice(bytes);
         }
-        // Patch the N-SSBO count extension word (ABI 0.45). The legacy helper left it 0; the
-        // N-record payload declares one record per entry in `ssbo_records`. The extension word sits
-        // at [`infinigpu_abi::wire::SSBO_COUNT_OFFSET`] past the start of the tail struct (i.e.
-        // absolute byte offset `VulkanWorkload::SIZE + SSBO_COUNT_OFFSET` = 40 + 216 = 256). The
-        // patch only runs when records are present; for an empty `ssbo_records` the legacy bytes
-        // (ssbo_count == 0) are correct.
+        // Patch both the legacy tail's `ssbo_len` field AND the ABI 0.45 N-SSBO count extension
+        // word. The tail field is at a stable offset inside `ForwardedCmdListTail` (the legacy
+        // 0.37 layout); round-tripping the tail through its typed struct is robust to field
+        // reordering without exposing a separate offset constant. The count rides in the 4 bytes
+        // after the tail at [`infinigpu_abi::wire::SSBO_COUNT_OFFSET`].
         if !ssbo_records.is_empty() {
-            let ssbo_count_off = std::mem::size_of::<infinigpu_abi::wire::VulkanWorkload>()
-                + infinigpu_abi::wire::SSBO_COUNT_OFFSET;
+            use zerocopy::{FromBytes, IntoBytes};
+            let tail_off = std::mem::size_of::<infinigpu_abi::wire::VulkanWorkload>();
+            let tail_sz = std::mem::size_of::<infinigpu_abi::wire::ForwardedCmdListTail>();
+            let mut tail: infinigpu_abi::wire::ForwardedCmdListTail =
+                FromBytes::read_from_prefix(&payload[tail_off..tail_off + tail_sz])
+                    .expect("tail slice is sized and aligned").0;
+            tail.ssbo_len = total_ssbo_bytes;
+            payload[tail_off..tail_off + tail_sz].copy_from_slice(tail.as_bytes());
+
+            let ssbo_count_off = tail_off + infinigpu_abi::wire::SSBO_COUNT_OFFSET;
             payload[ssbo_count_off..ssbo_count_off + 4].copy_from_slice(
                 &(ssbo_records.len() as u32).to_le_bytes(),
             );
