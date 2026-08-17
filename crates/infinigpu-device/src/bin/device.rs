@@ -82,9 +82,50 @@ fn install_crash_handler() {
     }
 }
 
+/// Apply the minimum production hardening before parsing arguments, binding a socket, or opening
+/// the GPU. Two pieces, both chosen because they are the only mitigations a non-root process can
+/// apply that meaningfully reduce blast radius while still letting this binary run as a normal user
+/// inside a container:
+///
+/// * `PR_SET_NO_NEW_PRIVS` — once set, the kernel will never grant this process new privileges
+///   via execve of a setuid/setgid binary, file capabilities, or any other ambient escalation.
+///   This is the only escalation lock a non-root process can take; seccomp, namespaces, and
+///   `noatime` mounts all need privileges we don't have. After this, an attacker who controls
+///   the workload can still call into the vendor driver but cannot pivot out of our uid.
+/// * `RLIMIT_CORE = 0` — refuse to write a core dump. The replay path handles guest-controlled
+///   Vulkan, and a vendor driver fault would otherwise dump guest VRAM (texture pixels, UBOs,
+///   SSBOs) into a world-readable file under the host's core pattern. Apport + `ptrace_scope=1`
+///   already make cores inconvenient, but "inconvenient" leaks; "rejected at the source" doesn't.
+///
+/// Both calls fail loudly on error: a half-applied hardening is worse than none, because it makes
+/// the audit log claim protection it does not provide.
+fn harden_process() {
+    // SAFETY: `PR_SET_NO_NEW_PRIVS` takes five integer arguments; only the first is meaningful and
+    // the kernel ignores the rest. The syscall is allowed without any capability.
+    let nnp = unsafe { libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) };
+    if nnp != 0 {
+        let e = std::io::Error::last_os_error();
+        eprintln!("infinigpu-device: failed to set PR_SET_NO_NEW_PRIVS: {e}");
+        std::process::exit(1);
+    }
+
+    // SAFETY: `RLIMIT_CORE` accepts a well-formed `rlimit`; both fields zero is a valid "never
+    // write a core" setting and is honoured by the kernel unconditionally.
+    let no_core = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
+    let rc = unsafe { libc::setrlimit(libc::RLIMIT_CORE, &no_core) };
+    if rc != 0 {
+        let e = std::io::Error::last_os_error();
+        eprintln!("infinigpu-device: failed to set RLIMIT_CORE: {e}");
+        std::process::exit(1);
+    }
+
+    eprintln!("process hardening active: no_new_privs=1, core_limit=0");
+}
+
 fn main() {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
     install_crash_handler();
+    harden_process();
     // Prove the reporter works, on demand. A crash handler is only ever exercised by the crash you
     // needed it for, so without this the way you learn it was silently broken is by losing that one.
     if std::env::var_os("INFINIGPU_CRASH_TEST").is_some() {
