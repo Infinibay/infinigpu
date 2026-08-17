@@ -6405,9 +6405,22 @@ mod tests {
             // ABI 0.32: this helper builds single-target payloads, which is also what a
             // zero-filled (pre-0.32) tail means — so its bytes are unchanged by MRT.
             extra_color_count: 0,
-            // ABI 0.37: single-set payloads (every legacy test fixture) — the implicit
-            // set-0 layout, which a zero set_count would also express.
-            set_count: 0,
+            // ABI 0.37: `set_count` is the wire's *promise* of how many descriptor
+            // sets are in use. The legacy helper emits a single SetLayoutWire for set 0
+            // (the inline UBO/SSBO bytes ride under `set = 0` in the binding prefix),
+            // but the `texs` slice may name textures in any set — zink leaves descriptor
+            // sets bound across draws, so a guest frequently forwards textures that live
+            // in set 1 or set 2 while the inline UBO/SSBO lives in set 0. The honest
+            // value is therefore `max(tex.set + 1)` plus 1 for any inline byte, capped
+            // at `MAX_DESC_SETS`. A zero would lie about the wire.
+            //
+            // (Encoder ↔ decoder symmetry rule, CONTINUE.md §8: when the encoder helper
+            // carries multi-set records, `tail.set_count` must agree with the records.)
+            set_count: {
+                let from_texs = texs.iter().map(|t| t.set + 1).max().unwrap_or(0);
+                let from_inline = if !ubo.is_empty() || !ssbo.is_empty() { 1 } else { 0 };
+                from_texs.max(from_inline).min(infinigpu_abi::wire::MAX_DESC_SETS)
+            },
             // ABI 0.45: N-SSBO. `ssbo_count` is now the LAST field of `ForwardedCmdListTail`
             // (it used to live in the 4-byte extension word at SSBO_COUNT_OFFSET, which the
             // decoder read as garbage from `attrs[0].format` and rejected every payload that
@@ -7640,5 +7653,83 @@ mod tests {
             &[], false, 0, 0, &[], &draws, &[], &[], &[], 0, 0, 0, &[],
         );
         assert_eq!(n_records_only, legacy, "no-records variant is byte-identical to the legacy encoder");
+    }
+
+    /// Option C (CONTINUE.md §7) — the *set axis* of the multi-descriptor-set
+    /// scaffold added in c8f311b. The legacy single-set encoder must still write
+    /// `tail.set_count = max(set) + 1` so a downstream decoder / replay can
+    /// route per-set records even when the encoder itself does not partition.
+    ///
+    /// The test emits two textures in two distinct sets and reads `set_count`
+    /// back out of the trailing `ForwardedCmdListTail` via
+    /// `OFFSET_OF_SET_COUNT`. If the encoder forgets to populate the field
+    /// (the same kind of landmine as the pre-18d3c28 single-SSBO emit), this
+    /// test fails.
+    #[test]
+    fn legacy_encoder_writes_tail_set_count_to_max_set_index_plus_one() {
+        use infinigpu_abi::wire::OFFSET_OF_SET_COUNT;
+        use zerocopy::FromBytes;
+
+        let vs: &[u32] = &[];
+        let fs: &[u32] = &[];
+        let attrs: &[infinigpu_abi::wire::VertexAttrWire] = &[];
+        let vdata: &[u8] = &[];
+        let draws: &[infinigpu_abi::wire::DrawCmdWire] = &[];
+        // Two textures, one per set — same (width, height, format) so the only
+        // discriminator on the wire is the `set` field. TextureDescWire does
+        // not derive `Default` (zerocopy-derive types generally don't), so we
+        // spell out every field explicitly.
+        let tex0 = infinigpu_abi::wire::TextureDescWire {
+            width: 0,
+            height: 0,
+            data_len: 0,
+            sampler_flags: 0,
+            format: 0,
+            set: 0,
+            binding: 0,
+            swizzle: 0,
+            row_pitch: 0,
+            border_color: [0.0; 4],
+            element: 0,
+        };
+        let tex1 = infinigpu_abi::wire::TextureDescWire {
+            width: 0,
+            height: 0,
+            data_len: 0,
+            sampler_flags: 0,
+            format: 0,
+            set: 1,
+            binding: 0,
+            swizzle: 0,
+            row_pitch: 0,
+            border_color: [0.0; 4],
+            element: 0,
+        };
+
+        let bytes = encode_forwarded_cmdlist(
+            64, 64, [0.0; 4], 0,
+            vs, fs, c"main", c"main", 0,
+            attrs, vdata,
+            &[], false, 0, 0, &[], draws,
+            &[tex0, tex1], &[], &[], 0, 0, 0, &[], 0,
+        );
+
+        // The tail rides right after the `VulkanWorkload` header (the encoder
+        // emits `wl.as_bytes()` then `tail.as_bytes()`), NOT at the end of the
+        // wire — the descriptor records, SPIR-V, vertex data, push constants
+        // and the inline UBO/SSBO region all come after it. `set_count` is the
+        // LAST u32 of the tail (ABI 0.37 contract), so its byte offset within
+        // the tail is `OFFSET_OF_SET_COUNT`.
+        use infinigpu_abi::wire::VulkanWorkload;
+        let tail_offset = std::mem::size_of::<VulkanWorkload>();
+        let set_count = u32::read_from_prefix(
+            &bytes[tail_offset + OFFSET_OF_SET_COUNT as usize..][..4],
+        )
+        .expect("set_count is a 4-byte aligned u32 at the offset declared in wire.rs")
+        .0;
+        assert_eq!(
+            set_count, 2,
+            "two textures in two distinct sets must produce tail.set_count == 2"
+        );
     }
 }
