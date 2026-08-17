@@ -699,9 +699,7 @@ pub mod raster_flags {
 
     /// Pack a `(cull, front_face_cw, blend)` triple into the field.
     pub const fn pack(cull: u32, front_face_cw: bool, blend: bool) -> u32 {
-        ((cull & CULL_MASK) << CULL_SHIFT)
-            | ((front_face_cw as u32) << 2)
-            | ((blend as u32) << 3)
+        ((cull & CULL_MASK) << CULL_SHIFT) | ((front_face_cw as u32) << 2) | ((blend as u32) << 3)
     }
     /// Extract the [`cull_mode`](crate::wire::cull_mode) value.
     pub const fn cull(flags: u32) -> u32 {
@@ -1339,6 +1337,19 @@ pub struct ForwardedCmdListTail {
     /// the Vulkan 1.0 `maxBoundDescriptorSets` floor (`8`) so no conformant app is
     /// rejected.
     pub set_count: u32,
+    /// **Number of SSBO records that follow the UBO block** (ABI 0.45) — that many `[binding:u32][size:u32][bytes:size]`
+    /// records ride in the post-tail blob between the UBO and the texture pixels. `0` ⇒ no SSBOs (the
+    /// pre-0.45 meaning, byte-for-byte). A host MUST refuse `> MAX_STORAGE_BUFFERS` (32) rather than
+    /// truncate: an arbitrary subset of records is not the contract.
+    ///
+    /// **Why it rides as a struct field instead of an extension word.** The decoder
+    /// previously read it from [`SSBO_COUNT_OFFSET`], 4 bytes after the tail — bytes that
+    /// were never written by the legacy single-blob encoder and that, on a test payload,
+    /// landed inside the first `VertexAttrWire`, making `ssbo_count = attr[0].location`
+    /// (a small non-zero u32) and the record loop `sb.len() < 8`-rejecting payloads that
+    /// named zero SSBOs. Promoting it to the LAST field keeps the existing field offsets
+    /// (additive) and gives the encoder one place to be honest about the count it wrote.
+    pub ssbo_count: u32,
 }
 
 /// N-SSBO count (ABI 0.45) lives in its own extension word after [`ForwardedCmdListTail`]. The
@@ -1347,7 +1358,24 @@ pub struct ForwardedCmdListTail {
 pub struct SsboCountExt;
 
 /// Absolute byte offset of [`SsboCountExt`] after [`ForwardedCmdListTail`].
+///
+/// **Historical (pre-0.45).** As of ABI 0.45 the SSBO count is the LAST field of
+/// [`ForwardedCmdListTail`] (see [`OFFSET_OF_SSBO_COUNT`]); this constant still names the
+/// 4-byte extension word that the 0.45 layout leaves at offset 216 for backward source
+/// compatibility but is no longer read or written by the encoder/decoder.
 pub const SSBO_COUNT_OFFSET: usize = 216;
+
+/// Byte offset of `spec_data_len` inside [`ForwardedCmdListTail`] (ABI 0.36). The wire's
+/// `static_assert`s reference this by name so the layout and the asserts cannot drift.
+pub const OFFSET_OF_SPEC_DATA_LEN: usize = 204;
+
+/// Byte offset of `set_count` inside [`ForwardedCmdListTail`] (ABI 0.37).
+pub const OFFSET_OF_SET_COUNT: usize = 208;
+
+/// Byte offset of `ssbo_count` inside [`ForwardedCmdListTail`] (ABI 0.45). This is the LAST
+/// field of the tail — the decoder reads it directly (the previous SSBO_COUNT_OFFSET extension
+/// word was never written by the legacy encoder and decoded as garbage).
+pub const OFFSET_OF_SSBO_COUNT: usize = 212;
 
 /// Largest value of the [`SsboCountExt`] word this wire carries (ABI 0.45). 32 is what zink +
 /// VKD3D actually exercise on a typical frame; a host MUST refuse anything larger fail-closed.
@@ -1525,7 +1553,12 @@ pub mod stencil_flags {
     pub const LOAD: u32 = 1 << 1;
     /// Extract the three op fields and the compare op of one face — `(fail, pass, depth_fail, compare)`.
     pub const fn unpack_ops(ops: u32) -> (u32, u32, u32, u32) {
-        (ops & 0x7, (ops >> 3) & 0x7, (ops >> 6) & 0x7, (ops >> 9) & 0x7)
+        (
+            ops & 0x7,
+            (ops >> 3) & 0x7,
+            (ops >> 6) & 0x7,
+            (ops >> 9) & 0x7,
+        )
     }
     /// Every bit this build understands. A host rejects a payload carrying anything outside it: an
     /// unknown bit means the encoder is describing stencil state this host cannot honour, and
@@ -2086,7 +2119,11 @@ pub mod tex_format {
         if row_pitch == 0 {
             return true;
         }
-        let unit = if is_block_compressed(tag) { block_bytes(tag) } else { bytes_per_pixel(tag) };
+        let unit = if is_block_compressed(tag) {
+            block_bytes(tag)
+        } else {
+            bytes_per_pixel(tag)
+        };
         // Compared in u64: the packed pitch is computed there because a guest extent can overflow a
         // u32, and a wrapped comparison would pass a pitch that cannot hold one row.
         unit != 0
@@ -2264,7 +2301,11 @@ pub mod sampler_flags {
     pub const fn pack_wrap_v(repeat: bool, clamp_to_border: bool) -> u32 {
         WRAP_V
             | if repeat { REPEAT_V } else { 0 }
-            | if clamp_to_border { CLAMP_TO_BORDER_V } else { 0 }
+            | if clamp_to_border {
+                CLAMP_TO_BORDER_V
+            } else {
+                0
+            }
     }
     /// The V axis's `(repeat, clamp_to_border)` a host should apply: its own bits when [`WRAP_V`],
     /// else U's (the pre-0.21 one-mode-for-every-axis behaviour).
@@ -2309,7 +2350,11 @@ pub mod sampler_flags {
     /// The minification filter a host should apply: its own bit when [`FILTER_MIN`], else [`LINEAR`]
     /// (the pre-0.29 one-filter-for-both behaviour).
     pub const fn linear_min(flags: u32) -> bool {
-        if flags & FILTER_MIN != 0 { flags & LINEAR_MIN != 0 } else { flags & LINEAR != 0 }
+        if flags & FILTER_MIN != 0 {
+            flags & LINEAR_MIN != 0
+        } else {
+            flags & LINEAR != 0
+        }
     }
 }
 

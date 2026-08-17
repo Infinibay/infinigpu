@@ -97,18 +97,19 @@ mod layout_asserts {
     // raster_flags2, the overflow word for the states raster_flags had no bits left for). Its trailing
     // VertexAttrWire[]/DrawCmdWire[]/TextureDescWire[] arrays are 4-multiples so they stay 4-aligned,
     // and `[f32; 4]` is 4-aligned too, so appending it introduces no padding.
-    const _: () = assert!(size_of::<ForwardedCmdListTail>() == 212);
+    const _: () = assert!(size_of::<ForwardedCmdListTail>() == 216);
     // 0.36 appended vs_spec_count / fs_spec_count / spec_data_len (196 → 208 B) — the
     // VkSpecializationInfo this stack used to accept and discard, so every module compiled with its
     // default constants.
     const _: () = assert!(offset_of!(ForwardedCmdListTail, vs_spec_count) == 196);
     const _: () = assert!(offset_of!(ForwardedCmdListTail, fs_spec_count) == 200);
-    const _: () = assert!(offset_of!(ForwardedCmdListTail, spec_data_len) == 204);
+    const _: () = assert!(offset_of!(ForwardedCmdListTail, spec_data_len) == OFFSET_OF_SPEC_DATA_LEN);
     // 0.37 appended set_count (208 → 212 B) — the descriptor-set count that the multi-set wire
     // layout rides on. `set_count == 0` is the pre-0.37 meaning (every descriptor in the legacy
     // set-0 layout), so the field is purely additive.
-    const _: () = assert!(offset_of!(ForwardedCmdListTail, set_count) == 208);
-    const _: () = assert!(size_of::<ForwardedCmdListTail>() == 212);
+    const _: () = assert!(offset_of!(ForwardedCmdListTail, set_count) == OFFSET_OF_SET_COUNT);
+    const _: () = assert!(offset_of!(ForwardedCmdListTail, ssbo_count) == OFFSET_OF_SSBO_COUNT);
+    const _: () = assert!(size_of::<ForwardedCmdListTail>() == 216);
     // SpecConstWire mirrors VkSpecializationMapEntry: (constantID, offset, size), 4-aligned so the
     // two record arrays keep the payload's alignment exactly as every array before them does.
     const _: () = assert!(size_of::<SpecConstWire>() == 12);
@@ -381,7 +382,7 @@ mod tests {
         // `input_flags`, 136 in 0.28 `polygon_mode`, 132 in 0.25 `raster_samples`); the 0.23 offsets
         // above are unmoved, which is what keeps this test's instance-stream assertions meaningful
         // across the growth.
-        assert_eq!(size_of::<wire::ForwardedCmdListTail>(), 212);
+        assert_eq!(size_of::<wire::ForwardedCmdListTail>(), 216);
         assert_eq!(t.raster_samples, 0, "a zero-filled tail is single-sample, i.e. pre-0.25");
         assert_eq!(
             (t.vs_spec_count, t.fs_spec_count, t.spec_data_len),

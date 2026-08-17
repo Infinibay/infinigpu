@@ -1291,15 +1291,10 @@ pub fn decode_forwarded_cmdlist(payload: &[u8], max_bytes: usize) -> Option<Owne
     // above the wire cap is a payload this decoder cannot describe to Vulkan. `(count==0) != (len==0)`
     // catches a payload that declares records but ships none. Each record needs at least 8 bytes for
     // its header; a payload shorter than `count * 8` cannot be parsed.
-    let ssbo_count = {
-        let off = std::mem::size_of::<infinigpu_abi::wire::VulkanWorkload>()
-            + infinigpu_abi::wire::SSBO_COUNT_OFFSET;
-        if payload.len() < off + 4 {
-            0u32
-        } else {
-            u32::from_le_bytes(payload[off..off + 4].try_into().unwrap())
-        }
-    };
+    // ABI 0.45: `ssbo_count` is the LAST field of `ForwardedCmdListTail` (it used to live in the 4-byte
+    // extension word at SSBO_COUNT_OFFSET, which the legacy single-blob encoder never wrote — so the
+    // decoder read garbage from `attrs[0].format` and rejected payloads that named zero SSBOs).
+    let ssbo_count = tail.ssbo_count;
     // ABI 0.45 N-SSBO validation: the count and the byte length MUST agree (both zero OR both > 0).
     // Honour both the legacy single-blob path (`ssbo_count == 0 && ssbo_len > 0`) and the new
     // N-record path (`ssbo_count > 0 && ssbo_len > 0`). Mismatches that are neither are rejected.
@@ -6413,13 +6408,11 @@ mod tests {
             // ABI 0.37: single-set payloads (every legacy test fixture) — the implicit
             // set-0 layout, which a zero set_count would also express.
             set_count: 0,
-            // ABI 0.45: N-SSBO. The legacy single-blob helper carries 0 or 1 storage buffer;
-            // body still emits the legacy blob (so older fixtures stay byte-identical), and
-            // ssbo_count is patched by the N-record helper itself when present.
-            // ssbo_count: see [`infinigpu_abi::wire::SSBO_COUNT_OFFSET`] — the N-SSBO extension
-            // word rides in the 4 bytes after the tail, not as a tail struct field. The legacy
-            // helper leaves it 0 (matching the pre-0.45 meaning); the N-record helper patches it.
-            // ssbo_count: if ssbo.is_empty() { 0 } else { 1 }.min(MAX_STORAGE_BUFFERS),
+            // ABI 0.45: N-SSBO. `ssbo_count` is now the LAST field of `ForwardedCmdListTail`
+            // (it used to live in the 4-byte extension word at SSBO_COUNT_OFFSET, which the
+            // decoder read as garbage from `attrs[0].format` and rejected every payload that
+            // named zero SSBOs). The legacy single-blob helper carries 0 or 1 storage buffer.
+            ssbo_count: if ssbo.is_empty() { 0 } else { 1 }.min(infinigpu_abi::wire::MAX_STORAGE_BUFFERS),
         };
         let mut p = Vec::new();
         p.extend_from_slice(wl.as_bytes());
@@ -6446,7 +6439,15 @@ mod tests {
             p.extend_from_slice(&(ubo.len() as u32).to_ne_bytes());
             p.extend_from_slice(ubo);
         }
-        p.extend_from_slice(ssbo);
+        if !ssbo.is_empty() {
+            // ABI 0.45 N-SSBO: the legacy single-blob helper now writes the 8-byte
+            // `[binding:u32][size:u32]` record header before the bytes, so the decoder's
+            // N-record parse loop (which reads `[binding,size,bytes]`) can decode a
+            // single-record payload the same way it decodes a multi-record one.
+            p.extend_from_slice(&ssbo_binding.to_ne_bytes());
+            p.extend_from_slice(&(ssbo.len() as u32).to_ne_bytes());
+            p.extend_from_slice(ssbo);
+        }
         p.extend_from_slice(texpix);
         p
     }
@@ -6561,11 +6562,12 @@ mod tests {
             payload.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
             payload.extend_from_slice(bytes);
         }
-        // Patch both the legacy tail's `ssbo_len` field AND the ABI 0.45 N-SSBO count extension
-        // word. The tail field is at a stable offset inside `ForwardedCmdListTail` (the legacy
-        // 0.37 layout); round-tripping the tail through its typed struct is robust to field
-        // reordering without exposing a separate offset constant. The count rides in the 4 bytes
-        // after the tail at [`infinigpu_abi::wire::SSBO_COUNT_OFFSET`].
+        // Patch the tail's two SSBO fields: `ssbo_len` (byte total of the records) and `ssbo_count`
+        // (the record count the decoder reads off the tail). Both live in the tail struct now
+        // (`ssbo_count` is the LAST field of `ForwardedCmdListTail` as of ABI 0.45 — it used to ride
+        // in the 4-byte extension word at SSBO_COUNT_OFFSET, which the legacy encoder never wrote
+        // and which the decoder therefore read as garbage). Round-tripping the typed tail is
+        // robust to field reordering without exposing a separate offset constant.
         if !ssbo_records.is_empty() {
             use zerocopy::{FromBytes, IntoBytes};
             let tail_off = std::mem::size_of::<infinigpu_abi::wire::VulkanWorkload>();
@@ -6574,12 +6576,9 @@ mod tests {
                 FromBytes::read_from_prefix(&payload[tail_off..tail_off + tail_sz])
                     .expect("tail slice is sized and aligned").0;
             tail.ssbo_len = total_ssbo_bytes;
+            tail.ssbo_count = (ssbo_records.len() as u32)
+                .min(infinigpu_abi::wire::MAX_STORAGE_BUFFERS);
             payload[tail_off..tail_off + tail_sz].copy_from_slice(tail.as_bytes());
-
-            let ssbo_count_off = tail_off + infinigpu_abi::wire::SSBO_COUNT_OFFSET;
-            payload[ssbo_count_off..ssbo_count_off + 4].copy_from_slice(
-                &(ssbo_records.len() as u32).to_le_bytes(),
-            );
         }
         payload
     }
@@ -7585,9 +7584,10 @@ mod tests {
     fn forwarded_cmdlist_tail_set_count_offset_is_locked() {
         use infinigpu_abi::wire::ForwardedCmdListTail;
         use std::mem::{offset_of, size_of};
-        const _: () = assert!(size_of::<ForwardedCmdListTail>() == 212);
-        const _: () = assert!(offset_of!(ForwardedCmdListTail, set_count) == 208);
-        const _: () = assert!(offset_of!(ForwardedCmdListTail, spec_data_len) == 204);
+        const _: () = assert!(size_of::<ForwardedCmdListTail>() == 216);
+        const _: () = assert!(offset_of!(ForwardedCmdListTail, set_count) == infinigpu_abi::wire::OFFSET_OF_SET_COUNT);
+        const _: () = assert!(offset_of!(ForwardedCmdListTail, spec_data_len) == infinigpu_abi::wire::OFFSET_OF_SPEC_DATA_LEN);
+        const _: () = assert!(offset_of!(ForwardedCmdListTail, ssbo_count) == infinigpu_abi::wire::OFFSET_OF_SSBO_COUNT);
     }
 
     /// N-SSBO encoder helper produces N `[binding:u32][size:u32][bytes:size]` records.
