@@ -30,7 +30,7 @@ _Static_assert(offsetof(struct VulkanWorkload, scanout_addr) == 32, "scanout_add
  * depth range + its draw_flags marker) and 64 B in 0.23 (first_instance); VertexAttrWire to 16 B in 0.23
  * (the flags word naming the attribute's stream) — both arrays are memcpy'd wholesale, so their STRIDE
  * has to agree with the host or every trailing section shifts. */
-_Static_assert(sizeof(struct ForwardedCmdListTail) == 208, "ForwardedCmdListTail is 208 bytes");
+_Static_assert(sizeof(struct ForwardedCmdListTail) == 216, "ForwardedCmdListTail is 216 bytes (set_count@208 + ssbo_count@212 since ABI 0.45)");
 /* ABI 0.34: the transform-feedback record types are memcpy'd wholesale like every other trailing
  * array, so their STRIDE has to agree with the host or the sections after them shift. */
 _Static_assert(sizeof(struct XfbBufferWire) == 16, "XfbBufferWire is 16 bytes");

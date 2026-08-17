@@ -941,6 +941,20 @@ struct ForwardedCmdListTail {
    * against the total rather than trusting.
    */
   uint32_t spec_data_len;
+  /**
+   * **How many distinct descriptor sets this draw binds into** (ABI 0.37) — the
+   * `MAX_DESC_SETS` (8) cap on the `set` field of every descriptor below rides on this. `0` ⇒
+   * every descriptor landed in the pre-0.37 single-set layout (the byte-for-byte meaning every
+   * payload written before the field had).
+   */
+  uint32_t set_count;
+  /**
+   * **How many storage buffers this draw binds** (ABI 0.45) — the multi-binding SSBO axis the
+   * host decoder reads by. `0` ⇒ no storage-buffer bindings, which is the pre-0.13 byte-for-byte
+   * meaning. `set_count` and `ssbo_count` together ride at the tail of the struct so every
+   * payload written before either field existed still decodes unchanged.
+   */
+  uint32_t ssbo_count;
 };
 
 /**

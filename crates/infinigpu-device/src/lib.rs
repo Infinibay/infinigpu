@@ -1835,8 +1835,22 @@ pub fn decode_forwarded_cmdlist(payload: &[u8], max_bytes: usize) -> Option<Owne
     // tuple (LE u32s, like the rest of the wire). `ssbo_b` was carved as a fixed-length blob (bounds
     // already enforced above), so a record whose declared size overruns the remaining blob is refused
     // fail-closed rather than truncated.
+    //
+    // Legacy single-blob path (pre-0.45 / pre-0.37 encoders): `ssbo_count == 0 && ssbo_len > 0` is the
+    // meaning every payload before ABI 0.45 carried. The validation block above already proves the
+    // `(count, len)` pair is one of the three legal combinations, so reading `tail.ssbo_binding` and
+    // the whole `ssbo_b` blob is safe here. Without this branch, a legacy C encoder (whose struct
+    // fields are zeroed by `memset(&tail, 0, sizeof tail)`) would silently drop the SSBO bytes the
+    // guest ICD set up, and a real workload that depends on them would mis-render with no decode error.
     let storages: Vec<OwnedStorage> = if ssbo_count == 0 {
-        Vec::new()
+        if tail.ssbo_len == 0 {
+            Vec::new()
+        } else {
+            vec![OwnedStorage {
+                binding: tail.ssbo_binding,
+                bytes: ssbo_b.to_vec(),
+            }]
+        }
     } else {
         // N-record path (ABI 0.45): walk `ssbo_count` records, each a `[binding:u32][size:u32][bytes:size]`
         // tuple (LE u32s, like the rest of the wire). `ssbo_b` was carved as a fixed-length blob

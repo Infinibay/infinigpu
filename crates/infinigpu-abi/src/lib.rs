@@ -234,7 +234,7 @@ mod tests {
             abi_version(),
             (u32::from(ABI_MAJOR) << 16) | u32::from(ABI_MINOR)
         );
-        assert_eq!(abi_version(), 0x0000_0025); // 0.37
+        assert_eq!(abi_version(), 0x0000_002D); // 0.45
     }
 
     /// The compatibility window is exact in BOTH directions, and the reason it has to be is that
