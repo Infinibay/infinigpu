@@ -34,7 +34,20 @@ pub mod process;
 // descriptor-set index, but the shader does.
 pub mod spirv_reflect;
 
+// Persistent, per-frame `VkDescriptorPool` recycler — see the block comment above [`DescPools`].
+mod desc_pools;
+// Persistent, permanently-mapped host-visible storage for a submit's UBO/SSBO bytes.
+mod buf_arena;
+// Per-submit descriptor plumbing: the [`FrameDescriptors`] aggregate + the [`TexSlot`] view.
+mod frame_descriptors;
+
 use spirv_reflect::ReflectedRes;
+
+// The carved-out sub-modules hold the types themselves; re-import them here so every caller below
+// (construction sites, field access via pub(super), trait bounds) sees the same names as before.
+use buf_arena::{BufArena, BufChunk};
+use desc_pools::DescPools;
+use frame_descriptors::{FrameDescriptors, TexSlot};
 
 type R<T> = Result<T, Box<dyn Error>>;
 
@@ -3758,55 +3771,6 @@ impl StorageGpu {
     }
 }
 
-/// Phase-2c: the descriptor sets for **one** submit — a pool, every set the reflected layout declares
-/// (allocated from it in one call), and the resources written into them (UBOs, an SSBO, and/or textures,
-/// each at the `(set, binding)` its own shader declared). Several sets, not one: zink binds a push set
-/// (set 0, the MVP UBO) AND a sampler set (set 2), and collapsing them loses one of the two. Destroyed
-/// after the submit fence (the pool frees the sets; the buffer/image objects are freed too).
-struct FrameDescriptors {
-    pool: vk::DescriptorPool,
-    /// One set per index the pipeline layout declares, `sets[i]` being set `i` — bound in a single
-    /// `cmd_bind_descriptor_sets` at `first_set = 0`. Index gaps hold a set from the shared EMPTY
-    /// layout so the run stays contiguous.
-    sets: Vec<vk::DescriptorSet>,
-    ubos: Vec<UniformGpu>,
-    ssbo: Option<StorageGpu>,
-    tex: Vec<TextureGpu>,
-}
-
-/// Where one forwarded texture lands, resolved from the shaders' own declarations: the descriptor set
-/// it is written into, its binding, and which of the two write shapes that binding wants — ONE
-/// `COMBINED_IMAGE_SAMPLER` (what zink declares) or the historical `SAMPLED_IMAGE@binding` +
-/// `SAMPLER@binding + 1` pair (what the naga material shaders and DXVK declare).
-#[derive(Clone, Copy)]
-struct TexSlot {
-    set: vk::DescriptorSet,
-    binding: u32,
-    /// Array element inside `binding` — the write's `dstArrayElement` (ABI 0.35). `0` for a plain
-    /// declaration, which is what every write was before arrays could be carried.
-    element: u32,
-    combined: bool,
-}
-
-impl FrameDescriptors {
-    /// # Safety
-    /// `dev` must be the owning device and no submit referencing these objects may still be in flight.
-    unsafe fn destroy(&self, dev: &ash::Device) {
-        if self.pool != vk::DescriptorPool::null() {
-            dev.destroy_descriptor_pool(self.pool, None); // frees the set
-        }
-        for u in &self.ubos {
-            u.destroy(dev);
-        }
-        if let Some(s) = &self.ssbo {
-            s.destroy(dev);
-        }
-        for t in &self.tex {
-            t.destroy(dev);
-        }
-    }
-}
-
 // ─── Per-submit allocation churn: pooled descriptor sets + a suballocated UBO/SSBO arena ───────
 //
 // Live on the GNOME desktop (`INFINIGPU_BREAKDOWN=1`), `resources` — everything a segment does
@@ -3850,80 +3814,6 @@ const ARENA_CHUNK_BYTES: u64 = 1 << 20;
 const MAX_ARENA_CHUNKS: usize = 32;
 /// Size of the zero block that seals a declared-but-unwritten buffer binding.
 const SEAL_BYTES: u64 = 256;
-
-/// Persistent descriptor pools recycled per frame — see the block comment above.
-#[derive(Default)]
-struct DescPools {
-    pools: Vec<vk::DescriptorPool>,
-    /// The pool being allocated from. Advances on `OUT_OF_POOL_MEMORY`; returns to 0 **only** at
-    /// frame start, where nothing is recorded and the previous submit's fence is waited.
-    cur: usize,
-    /// Requests served from the arena / requests handed to the per-segment fallback.
-    served: u64,
-    fell_back: u64,
-}
-
-impl DescPools {
-    /// # Safety
-    /// `dev` must be the owning device and no submit referencing sets from these pools may still be
-    /// in flight.
-    unsafe fn destroy(&mut self, dev: &ash::Device) {
-        for p in self.pools.drain(..) {
-            dev.destroy_descriptor_pool(p, None); // frees every set allocated from it
-        }
-        self.cur = 0;
-    }
-}
-
-/// One permanently-mapped host-visible buffer the arena bump-allocates out of.
-struct BufChunk {
-    buffer: vk::Buffer,
-    mem: vk::DeviceMemory,
-    /// The persistent mapping, as a `usize` so the arena stays `Send` (a raw pointer is not).
-    /// Valid for `size` bytes for the chunk's whole life.
-    ptr: usize,
-    size: u64,
-    /// Bump cursor; zeroed at frame start.
-    used: u64,
-}
-
-/// Persistent, permanently-mapped host-visible storage for a submit's UBO/SSBO bytes — see the
-/// block comment above.
-#[derive(Default)]
-struct BufArena {
-    chunks: Vec<BufChunk>,
-    cur: usize,
-    /// `max(minUniformBufferOffsetAlignment, minStorageBufferOffsetAlignment)`. Every suballocation
-    /// starts on it because a `VkDescriptorBufferInfo::offset` must satisfy whichever of the two
-    /// applies, and one arena serves both.
-    align: u64,
-    /// 256 read-only zero bytes shared by every UNIFORM_BUFFER seal. A uniform buffer cannot be
-    /// written by any shader stage, so one instance cannot be perturbed by the draws that read it
-    /// and the deterministic zeros the seal exists to provide stay deterministic. A STORAGE seal
-    /// deliberately does **not** share it — a shader may write a storage buffer.
-    seal: Option<(vk::Buffer, vk::DeviceMemory)>,
-    /// Blocks suballocated from the arena / blocks handed to the per-segment fallback.
-    suballocs: u64,
-    fell_back: u64,
-}
-
-impl BufArena {
-    /// # Safety
-    /// `dev` must be the owning device and no submit referencing these buffers may still be in
-    /// flight. Freeing mapped memory implicitly unmaps it, so the persistent mappings need no
-    /// explicit `vkUnmapMemory`.
-    unsafe fn destroy(&mut self, dev: &ash::Device) {
-        for c in self.chunks.drain(..) {
-            dev.destroy_buffer(c.buffer, None);
-            dev.free_memory(c.mem, None);
-        }
-        if let Some((b, m)) = self.seal.take() {
-            dev.destroy_buffer(b, None);
-            dev.free_memory(m, None);
-        }
-        self.cur = 0;
-    }
-}
 
 impl SizedScratch {
     /// # Safety
