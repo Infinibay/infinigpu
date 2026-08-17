@@ -248,10 +248,10 @@ paths. Do this whenever the ABI is bumped for Phase 2b anyway.
 
 | Phase | Findings | Effort | Risk | Unblocks | Status |
 |-------|----------|--------|------|----------|--------|
-| 2a | A6, A8 | S | low | correct colors; overlay passes | todo |
+| 2a | A6, A8 | S | low | correct colors; overlay passes | **DONE** — A6 `format: u32` in `VulkanWorkload` (lib.rs:225, host `PipelineKey.format`/`build_render_pass(format)`); A8 loadOp tri-state wired end-to-end via `PassLoad::{Clear,Resident,Preload,GuestPages}` at `lib.rs:3774–3779` and `4062–4069` (single-segment and batch paths) |
 | 2b | A1, A3, A7, A5-dyn | **L** | med | **any real mesh renders** | **DONE** host/device/wire + guest ICD recording (compile-verified); runtime render-validation pending owner |
 | 2c | A2 | **XL** | high | transformed + textured apps (UBO/tex/SSBO) | **push-const + textures + UBO + MULTI-texture + SSBO DONE end-to-end** (host/wire/device + guest ICD; A5000-verified); N-SSBO / multi-descriptor-set todo (**next**) |
-| 2d | A4, A5-static | M | med | depth-correct 3D, transparency, MSAA | **A4 depth DONE**; **A5 cull/front-face/blend DONE** (A5000-verified); MSAA todo |
+| 2d | A4, A5-static | M | med | depth-correct 3D, transparency, MSAA | **A4 depth DONE**; **A5 cull/front-face/blend DONE** (A5000-verified); **MSAA DONE** — guest `raster_samples` clamped to {1,2,4} at the trust boundary in `lib.rs:2017–2019`, propagated to `PipelineKey` and `vkCreateRenderPass`; legacy 0-filled tail decoded as 1 (byte-identical pre-0.25 behaviour) |
 | 2e | A9 | M | med | async frames (with Fix F) | todo |
 
 Recommended order: **2a → 2b → 2c → 2d**, with 2e deferred to the async-submit work. 2a is a few hours of

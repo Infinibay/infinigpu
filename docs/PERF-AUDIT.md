@@ -56,9 +56,12 @@ Consequences:
 - `present_scanout_damaged` left a partial (torn) update on a mid-rect DMA failure → read-all-then-write.
 - 3D render pass lacked the external `SubpassDependency` (color-write → transfer-read) → added (in Fix A).
 
-Still open: **bind-offset ABI bug** — the render writeback ignores the image's bind offset while the readback
-applies it (breaks suballocators/VMA). The real fix adds `bo_offset` to `drm_infinigpu_submit_forwarded` and
-threads it host↔guest; needs a GPU test.
+Resolved: **bind-offset ABI bug** — the render writeback now honours the image's bind offset, matching the
+readback path. The fix is the `INFINIGPU_PARAM_SUBMIT_BO_OFFSET=0x03` probe (guest KMD `infinigpu_kmd.c`)
+and the per-submit gate on `dev->physical_device->kmd_bo_offset` (with a safe fallback for old kernels that
+do not advertise the param). The `requiresDedicatedAllocation=true` carve-out in `infinigpu_sync.c` is now a
+**safety net**, not a workaround. Needs full-stack GPU validation to confirm the suballocator / VMA path is
+unchanged on a real host.
 
 ## Measured impact (RTX A5000, `bench_forwarded`)
 
