@@ -6548,24 +6548,20 @@ mod tests {
         raster_flags: u32,
         ssbo_records: &[(u32, Vec<u8>)],
     ) -> Vec<u8> {
-        // Build the legacy single-blob payload, then strip its trailing SSBO blob and the legacy tail's
-        // ssbo_len, then splice N records in their place. The header bytes (workload + tail up to
-        // ssbo_len) stay byte-identical to the legacy encoder so test fixtures that ignore SSBOs are
-        // unchanged; the only deltas live in the SSBO region of the body.
+        // Build the legacy single-blob payload without its trailing SSBO blob or texture pixels,
+        // then splice N records at the exact legacy SSBO slot. The fixed header and every earlier
+        // section stay byte-identical to the legacy encoder; texture pixels follow the records as
+        // the decoder's wire order requires. The no-record case is completed by appending the original
+        // texture pixels and therefore remains byte-identical to the legacy helper too.
         let mut payload = encode_forwarded_cmdlist(
             width, height, bg, scanout_addr, vspirv, fspirv, ventry, fentry,
             stride, attrs, vdata, idata, index_u32, topology, depth_flags,
-            push_const, draws, texs, texpix, ubo, ubo_binding, tex_binding,
+            push_const, draws, texs, &[], ubo, ubo_binding, tex_binding,
             raster_flags, &[], 0,
         );
-        // The legacy encoder emits exactly `ssbo.len()` trailing bytes (0 here) right after the UBO
-        // block and before texpix. Truncate them and re-emit N records.
-        let strip = 0usize; // legacy encoder was called with ssbo=&[] so trailing SSBO is empty
-        let new_end = payload.len() - strip;
-        payload.truncate(new_end);
         // Compute the total byte length of the N records (8-byte header + bytes per record) so the
         // decoder's bounds check at `ssbo_len` succeeds. The legacy tail's `ssbo_len` was 0 because
-        // the legacy blob was empty; patch it now to match the appended bytes.
+        // the legacy blob was empty; patch it now to match the inserted bytes.
         let total_ssbo_bytes: u32 = ssbo_records
             .iter()
             .map(|(_, b)| 8u32 + b.len() as u32)
@@ -6575,6 +6571,7 @@ mod tests {
             payload.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
             payload.extend_from_slice(bytes);
         }
+        payload.extend_from_slice(texpix);
         // Patch the tail's two SSBO fields: `ssbo_len` (byte total of the records) and `ssbo_count`
         // (the record count the decoder reads off the tail). Both live in the tail struct now
         // (`ssbo_count` is the LAST field of `ForwardedCmdListTail` as of ABI 0.45 — it used to ride
@@ -7731,5 +7728,86 @@ mod tests {
             set_count, 2,
             "two textures in two distinct sets must produce tail.set_count == 2"
         );
+    }
+
+    /// The N-SSBO helper must preserve the same descriptor-set contract when
+    /// it is the encoder used for a multi-record workload. It delegates to
+    /// the legacy builder, so this regression catches any future split that
+    /// reintroduces a zero set count for a texture in set 1.
+    #[test]
+    fn n_ssbo_encoder_preserves_multi_descriptor_set_count() {
+        const CAP: usize = 64 * 1024 * 1024;
+        const MAGIC: u32 = 0x0723_0203;
+        let vs = [MAGIC];
+        let fs = [MAGIC];
+        let draw = infinigpu_abi::wire::DrawCmdWire {
+            count: 1,
+            instance_count: 1,
+            first: 0,
+            vertex_offset: 0,
+            vp_x: 0.0,
+            vp_y: 0.0,
+            vp_w: 0.0,
+            vp_h: 0.0,
+            sc_x: 0,
+            sc_y: 0,
+            sc_w: 0,
+            sc_h: 0,
+            vp_min_depth: 0.0,
+            vp_max_depth: 0.0,
+            draw_flags: 0,
+            first_instance: 0,
+        };
+        let tex = infinigpu_abi::wire::TextureDescWire {
+            width: 1,
+            height: 1,
+            data_len: 4,
+            sampler_flags: 0,
+            format: 0,
+            set: 1,
+            binding: 0,
+            swizzle: 0,
+            row_pitch: 0,
+            border_color: [0.0; 4],
+            element: 0,
+        };
+        let records = [(2u32, vec![0xA5u8])];
+        let texpix = [0u8; 4];
+        let bytes = encode_forwarded_cmdlist_with_ssbo_records(
+            64,
+            64,
+            [0.0; 4],
+            0,
+            &vs,
+            &fs,
+            c"main",
+            c"main",
+            0,
+            &[],
+            &[],
+            &[],
+            false,
+            1,
+            0,
+            &[],
+            &[draw],
+            &[tex],
+            &texpix,
+            &[],
+            0,
+            3,
+            0,
+            &records,
+        );
+
+        decode_forwarded_cmdlist(&bytes, CAP).expect("multi-record multi-set payload decodes");
+        use infinigpu_abi::wire::{OFFSET_OF_SET_COUNT, VulkanWorkload};
+        let set_count_offset = size_of::<VulkanWorkload>() + OFFSET_OF_SET_COUNT as usize;
+        let set_count = u32::from_ne_bytes(
+            bytes[set_count_offset..set_count_offset + 4]
+                .try_into()
+                .expect("tail.set_count is a u32"),
+        );
+        assert_eq!(set_count, 2, "a texture in set 1 must advertise two descriptor sets");
     }
 }
