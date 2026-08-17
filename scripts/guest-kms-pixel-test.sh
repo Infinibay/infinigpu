@@ -53,14 +53,31 @@ cleanup() {
 trap cleanup EXIT
 printf '>> evidence bundle: %s\n' "$BUNDLE"
 
+# Build the gate-side DRM/KMS committer as a small dynamic-linked binary.
+# Replaces the previous /dev/kmsg-only fbcon trick (which TRACK-A audit
+# cddba3f found silent because the KMD rejected the fbdev shim with
+# ret=-12 and there was no userspace DRM client to exercise igpu_flush_resource).
+gcc -O2 -o "$WORK/guest-kms-commit" guest/linux/guest-kms-commit.c \
+    $(pkg-config --libs libdrm) \
+    || { echo "!! guest-kms-commit build failed (need libdrm-dev)"; exit 1; }
+GUEST_KMS_COMMIT="$WORK/guest-kms-commit"
+
 # ---- initramfs (busybox + drm_dma_helper + our module) ----
 IR="$WORK/ir"; mkdir -p "$IR"/{bin,proc,sys,dev}
 cp "$BUSYBOX" "$IR/bin/busybox"; cp "$KO" "$IR/infinigpu.ko"
+# Bring the gate's DRM committer + its libdrm runtime into the initramfs so
+# /dev/dri/card0 can be driven from the guest user-space.
+cp "$GUEST_KMS_COMMIT" "$IR/bin/guest-kms-commit"
+LIBDRM_SO="$(pkg-config --variable=libdir libdrm)/libdrm.so.2"
+if [[ -r "$LIBDRM_SO" ]]; then cp "$LIBDRM_SO" "$IR/bin/libdrm.so.2"; fi
 if [[ "$DMA_KO_SRC" == *.zst ]]; then zstd -q -d -o "$IR/drm_dma_helper.ko" "$DMA_KO_SRC"; else cp "$DMA_KO_SRC" "$IR/drm_dma_helper.ko"; fi
 cat >"$IR/init" <<'INIT'
 #!/bin/busybox sh
 /bin/busybox --install -s /bin
 export PATH=/bin
+# guest-kms-commit is dynamically linked against libdrm.so.2, which lives in /bin
+# alongside the committer itself so the loader can find it.
+export LD_LIBRARY_PATH=/bin
 mount -t proc none /proc; mount -t sysfs none /sys; mount -t devtmpfs none /dev
 insmod /drm_dma_helper.ko; insmod /infinigpu.ko
 dmesg | grep -iE 'infinigpu|drm' | tail -5
@@ -70,15 +87,21 @@ if [ -c /dev/dri/card0 ] && readlink /sys/class/drm/card0/device/driver 2>/dev/n
 else
   echo "INFINIGPU-KMS: FAIL (missing card0 or wrong driver)"
 fi
-# Drive content onto the framebuffer console via the KERNEL log (/dev/kmsg → console
-# → fbcon renders it), which is what actually paints our fb — writes to /dev/tty0 do
-# not. One line per second so fbcon's deferred-io flushes each as its own content-rich
-# present. Kept alive long enough for the client to capture many content frames.
-i=1; while [ $i -le 16 ]; do
-  echo "infiniPixel over DRM/KMS -- live guest console frame $i -- the quick brown fox 0123456789" > /dev/kmsg 2>/dev/null || true
-  sleep 1
-  i=$((i+1))
-done
+# Drive content onto the framebuffer via a REAL DRM/KMS commit loop
+# (/dev/dri/card0 → drmModeSetCrtc) so the host ring-drainer enters
+# igpu_flush_resource on every frame. The previous /dev/kmsg → console →
+# fbcon path was silent at gate-run time (TRACK-A audit, cddba3f).
+# Falls back to the kernel log on failure so serial.log still shows the
+# iteration index for forensic comparison.
+guest-kms-commit || {
+  rc=$?
+  echo "INFINIGPU-KMS: DRM committer exited rc=$rc; falling back to kmsg only"
+  i=1; while [ $i -le 16 ]; do
+    echo "infiniPixel over DRM/KMS -- fallback frame $i" > /dev/kmsg 2>/dev/null || true
+    sleep 1
+    i=$((i+1))
+  done
+}
 poweroff -f
 INIT
 chmod +x "$IR/init"
