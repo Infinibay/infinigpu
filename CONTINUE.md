@@ -238,18 +238,28 @@ Owns the only piece of the puzzle nobody else can do. Needs the GPU VM lab.
 
 ### Option E — continue the VKD3D-Proton prerequisite chain on the host replay device
 
-The preceding slices (`ac8a976`, `9fe4ae6`, `9dd93e4`, `ac746a5`, and the
-current `8c7b849` `VK_KHR_shader_integer_dot_product`) enabled a handful
-of 1.2/1.3 features that VKD3D-Proton assumes the host device has. The
-chain is not finished: each slice is a 3-touch patch (required-check,
-feature-bit builder, ext-name push for ash 0.38's loader resolution).
+The preceding slices (`ac8a976`, `9fe4ae6`, `9dd93e4`, `ac746a5`,
+`8c7b849` shader_integer_dot_product, and the current `1b104ba`
+`VK_KHR_create_renderpass2`) enabled a handful of 1.2/1.3 features
+that VKD3D-Proton assumes the host device has. The chain is not
+finished: each slice is a 3-touch patch (required-check,
+feature-bit builder, ext-name push for ash 0.38's loader
+resolution). The `1b104ba` slice collapses to 2 touches — the
+createRenderpass2 feature bit is NOT promoted to
+`PhysicalDeviceVulkan12Features` in ash 0.38 (verified by probing
+every snake_case / PascalCase / KHR-suffixed struct variant),
+and the Vulkan spec says the feature is implicitly enabled when
+`VK_KHR_create_renderpass2` is in `enabled_extension_names`. So
+the EXT name push is the single source of truth; no feature-bit
+builder is needed. **Do not pattern-match this slice for the
+remaining ones** unless they hit the same ash-binding gap.
 
-Next grounded candidates (each matches the same pattern):
+Next grounded candidates (each matches the same pattern, modulo
+the ash-binding caveat above):
 
-1. **`VK_KHR_create_renderpass2` (or core `createRenderpass2` on
-   `PhysicalDeviceVulkan12Features`)** — D3D12 creates render passes with
-   the 1.2 layout; ash 0.38 path `ash::khr::create_renderpass2`. Required
-   when the guest ICD captures a render pass with subpass dependencies.
+1. ✅ ~~**`VK_KHR_create_renderpass2`**~~ — closed at `1b104ba`:
+   required-check + ext-name push (no feature-bit builder needed;
+   spec says the bit is implicit when the EXT is enabled).
 2. **`VK_KHR_depth_stencil_resolve`** (core on 1.2 as `depthStencilResolve`)
    — D3D12 resolves depth on the same subpass; without it the replay must
    insert a separate resolve subpass and VKD3D asserts at submit.
@@ -327,8 +337,14 @@ If any of those expectations are wrong, fix that before resuming §7.
 > decoder → replay → ICD, with `MAX_STORAGE_BUFFERS=32`), closed the
 > three pre-existing decoder test regressions at `18d3c28`, hardened
 > the production process boundary (`dde7cd1`), and started the
-> VKD3D-Proton prerequisite chain on the host replay device (5 slices:
+> VKD3D-Proton prerequisite chain on the host replay device (6 slices:
 > `ac8a976` EDS, `9fe4ae6` vk12 memory model, `9dd93e4` vk12 buffer
 > device address, `ac746a5` maintenance4, `8c7b849` shader_integer_dot
-> product). Next horizon: continue the prerequisite chain (§7 Option E)
-> or run physical-lab validation (§7 Option D, needs the GPU VM lab).
+> product, `1b104ba` create_renderpass2 — collapsed to 2 touches
+> because the createRenderpass2 bit is not promoted to
+> `PhysicalDeviceVulkan12Features` in ash 0.38 and the spec says the
+> bit is implicit when the EXT is in `enabled_extension_names`).
+> Next horizon: continue the prerequisite chain (§7 Option E,
+> 4 items remaining: depth_stencil_resolve / multiview /
+> draw_indirect_count / sync2 entry-points) or run physical-lab
+> validation (§7 Option D, needs the GPU VM lab).
