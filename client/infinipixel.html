@@ -194,6 +194,57 @@ function codecFromSps(au) {
   return 'avc1.42e01e'; // baseline 3.0 fallback
 }
 
+// HEVC NAL header is 2 bytes; NAL type lives in bits [6:1] of byte 0, so type 33 (SPS)
+// is the byte 0x42. Same role as the H.264 SPS scan but with a 2-byte header.
+const HEVC_SPS_NAL_BYTE = 0x42;
+function findHevcSps(au) {
+  for (let i = 0; i + 4 < au.length; i++) {
+    let off;
+    if (au[i] === 0 && au[i + 1] === 0 && au[i + 2] === 0 && au[i + 3] === 1) off = i + 4;
+    else if (au[i] === 0 && au[i + 1] === 0 && au[i + 2] === 1)                 off = i + 3;
+    else continue;
+    if (off + 1 < au.length && au[off] === HEVC_SPS_NAL_BYTE && au[off + 1] === 0x01) {
+      return off + 2; // skip the 2-byte NAL header, point at the SPS RBSP
+    }
+  }
+  return -1;
+}
+
+// Build the WebCodecs `hev1.*` codec string from the HEVC SPS profile_tier_level.
+// Mirrors codecFromSps: returns a sane main-profile fallback when no SPS is present,
+// so a missing-VPS stream still configures the decoder instead of failing closed.
+function hevcStringFromSps(au) {
+  const sps = findHevcSps(au);
+  if (sps < 0) return 'hev1.1.6.L93.B0'; // main / L3.1 / constraint 0xB0 fallback
+  const bit = (pos) => {
+    const b = au[(pos >> 3) + sps];
+    return (b >> (7 - (pos & 7))) & 1;
+  };
+  let p = 0;
+  const readBits = (n) => { let v = 0; for (let k = 0; k < n; k++) v = (v << 1) | bit(p + k); p += n; return v; };
+  readBits(4);                              // sps_video_parameter_set_id
+  readBits(3);                              // sps_max_sub_layers_minus1
+  readBits(1);                              // sps_temporal_id_nesting_flag
+  readBits(2);                              // general_profile_space
+  const tier = readBits(1);                 // general_tier_flag
+  const profileIdc = readBits(5);           // general_profile_idc
+  const compat = readBits(32);              // general_profile_compatibility_flags
+  const constraint = readBits(48);          // general_constraint_indicator_flags
+  const levelIdc = readBits(8);             // general_level_idc
+  const hex = (n, w) => n.toString(16).padStart(w, '0').toUpperCase();
+  return 'hev1.' + profileIdc.toString(16).toUpperCase() + '.' + hex(compat, 8)
+       + '.' + (tier ? 'H' : 'L') + levelIdc + '.' + hex(constraint, 12);
+}
+
+// Wire codec ids — mirror of `infinigpu_pixel::proto::codec` (lib.rs:51-60).
+const WIRE_CODEC_H264 = 1, WIRE_CODEC_HEVC = 2;
+function codecStringFor(au, codecId) {
+  if (codecId === WIRE_CODEC_HEVC) return hevcStringFromSps(au);
+  // WIRE_CODEC_H264 and any unknown id: H.264 is the safer default (avc1.42e01e is a
+  // valid baseline config that WebCodecs will accept; HEVC fallback is wrong).
+  return codecFromSps(au);
+}
+
 /* Tear the decoder down so the next keyframe builds a fresh one.
  *
  * Called when the SERVER restarts its encode session, which it really does: a live capture showed
@@ -249,6 +300,7 @@ ws.onmessage = (ev) => {
   if (magic !== MAGIC) return;         // defense in depth: never offset-parse a non-XIPI message
 
   const flags = u8[5];
+  const codecId = u8[6];                          // 1=H.264, 2=HEVC; server writes it (lib.rs:1841-1843)
   const seq = dv.getUint32(8, true);
   const w = dv.getUint16(12, true), h = dv.getUint16(14, true);
   const pts = Number(dv.getBigUint64(16, true));
@@ -264,7 +316,7 @@ ws.onmessage = (ev) => {
 
   if (!configured) {
     if (!key) return;             // must start on a keyframe
-    ensureDecoder(codecFromSps(au));
+    ensureDecoder(codecStringFor(au, codecId));
     el('res').textContent = w + '×' + h;
     msg.hidden = true;
   }

@@ -1660,7 +1660,7 @@ impl PixelStreamer {
         // Read back what was actually bound rather than echoing what was asked for: port 0 means
         // "any free port", and a caller that cannot find out which one it got cannot connect to it.
         let bound_port = listener.local_addr().map(|a| a.port()).unwrap_or(port);
-        log::info!("infiniPixel WebSocket server on ws://0.0.0.0:{bound_port}");
+        log::info!("infiniPixel WebSocket server on ws://0.0.0.0:{bound_port} (codec=H264)");
         {
             let hub = Arc::clone(&hub);
             thread::spawn(move || hub.accept_loop(listener));
