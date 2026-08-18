@@ -228,6 +228,16 @@ pub async fn serve(
                     // now the task exists only to log the completed
                     // handshake, satisfying the v1-skeleton contract.
                     let hub_for_session = Arc::clone(&hub_for_loop);
+                    // Per-session IDR-trigger handle: `Hub::register_client` already fires
+                    // `request_keyframe()` for every transport-agnostic join (lib.rs:1230) and the
+                    // GDR_PRIME sentinel that primes the control FIFO (lib.rs:1229). This explicit
+                    // re-fire is the per-session per-transport symmetric piece that the lib.rs:1224
+                    // doc-comment calls "TODO(4) at wt_server.rs:509" — it makes the WebTransport
+                    // rung's encoder-side IDR burst explicit (so the IDR lands even if the encoder
+                    // was idle at registration time), and gives a parseable log line a harness can
+                    // assert. `request_keyframe()` is idempotent (AtomicBool set), so duplicating
+                    // the Hub-path call costs one store and zero encoder work.
+                    let hub_idr_for_session = Arc::clone(&hub_for_session);
                     let handshake = async move {
                         let request = match incoming.await {
                             Ok(r) => r,
@@ -506,15 +516,24 @@ pub async fn serve(
                         // routing decision is deterministic and parseable
                         // from the logs.
                         //
-                        // v1 surface #4 (GDR priming — closed): the wire-level
+                        // v1 surface #4 (GDR priming — wired): the wire-level
                         //   "expect IDR soon" hint lives on the control FIFO the
                         //   Hub primes at registration; see `Hub::register_client`
-                        //   and `proto::control::GDR_PRIME`. The browser reads
-                        //   it as a 1-byte marker before the 4-byte magic
+                        //   (lib.rs:1229) and `proto::control::GDR_PRIME`. The browser
+                        //   reads it as a 1-byte marker before the 4-byte magic
                         //   parser and resets its decoder, so the encoder's
                         //   respawned IDR configures cleanly. The encoder-side
-                        //   request_keyframe() call is also already wired inside
-                        //   register_client (lib.rs:1204) — nothing to do here.
+                        //   `request_keyframe()` call is wired in TWO places
+                        //   now: (a) inside `Hub::register_client` at lib.rs:1230
+                        //   (transport-agnostic, fires for every joining client);
+                        //   (b) explicitly inside the per-session tokio::spawn below
+                        //   (transport-specific, fires once each WebTransport
+                        //   session completes its handshake — see the
+                        //   `hub_idr_for_session.request_keyframe()` call a few
+                        //   lines down). The pair is redundant by design: (a)
+                        //   covers all transports and (b) is the parseable
+                        //   per-WebTransport-session hook a harness asserts
+                        //   against (audit 38 horizon β).
                         //
                         // v1 surface #5 (WEBGL_COMPOSITE — landed foundation):
                         //   when an incoming datagram parses as a plane header
@@ -526,6 +545,28 @@ pub async fn serve(
                         //   Hub-side caching) is a follow-on step that lands
                         //   once the browser side learns to render the plane.
                         tokio::spawn(async move {
+                            // v1 surface #4 (GDR priming): explicitly ask the
+                            // active encoder to emit a fresh IDR on the next
+                            // submitted frame for THIS WebTransport session.
+                            // The Hub path also fired inside `register_client`
+                            // (lib.rs:1230), so this call is the redundant
+                            // per-transport symmetric piece documented in the
+                            // v1 surface #4 block above — it makes the
+                            // WebTransport-rung IDR burst explicit and gives
+                            // the harness a parseable per-session log line to
+                            // assert (audit 38 horizon β).
+                            //
+                            // `Hub::request_keyframe()` is `&self` + an
+                            // `AtomicBool` store (`Ordering::Release`), so it
+                            // is safe to call from the per-session task and
+                            // idempotent against the Hub path's call.
+                            hub_idr_for_session.request_keyframe();
+                            log::info!(
+                                "infiniPixel WebTransport: gdr_prime_idr_requested \
+                                 (peer={peer}, conn={conn_idx}, total clients={})",
+                                hub_idr_for_session.client_count()
+                            );
+
                             // Per-session damage classifier. State is local
                             // to this task; the router is `Send` but not
                             // `Sync`, and we never share it across tasks.
