@@ -1,0 +1,28 @@
+{
+  "artifacts": [
+    "capture.log",
+    "capture.status",
+    "decode.log",
+    "dev.log",
+    "qemu.log",
+    "qemu.status",
+    "result.json",
+    "run.env",
+    "serial.log"
+  ],
+  "attempts_completed": 1,
+  "attempts_total": 1,
+  "gate": "guest-kms-pixel",
+  "schema": 1,
+  "sha256": {
+    "capture.log": "0783bdea8f7cd1072aa2f9cbf96ba1fb5ff2242d7602b2658c28fe5e3f68f36b",
+    "capture.status": "f0b5c2c2211c8d67ed15e75e656c7862d086e9245420892a7de62cd9ec582a06",
+    "decode.log": "a32aafc59a2023e5211db6f02bb96d663f9d5e6fa917082a5b234e2e99ded6de",
+    "dev.log": "b135e47a58a105ae067b23074ac4c639cbf497dcd47a4c37f8c841fdbf3182e8",
+    "qemu.log": "84633046aa59f83723347b46cc9e281e9fca316c0a0229625b63348e93bc1ca1",
+    "qemu.status": "9a271f2a916b0b6ee6cecb2426f0b3206ef074578be55d9bc94f6f3fe3ab86aa",
+    "result.json": "5ddb9b4d2aeea2604aa77b4e4b7333cd5f492562e16d6a5c20eabc772dcfe2ba",
+    "run.env": "a94a91be5fe9def2bb3c4c17d2a991dce74d8e4abe903d440e4f6cea3306ebcf",
+    "serial.log": "ac890dabdf2ba3d2ca421d9055c9fd8f56de32630e27f3bb0259dd3391b28123"
+  }
+}

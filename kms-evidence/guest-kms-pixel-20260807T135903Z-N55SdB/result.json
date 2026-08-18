@@ -1,0 +1,17 @@
+{
+  "gate": "guest-kms-pixel",
+  "metrics": {
+    "attempts_completed": 1,
+    "attempts_total": 1,
+    "capture_exit_status": 5,
+    "present_records": 0,
+    "qemu_exit_status": 0
+  },
+  "reasons": [
+    "no host presentation record was observed",
+    "stream capture terminated abnormally with status 5",
+    "capture did not report a complete infiniPixel stream"
+  ],
+  "schema": 1,
+  "status": "FAIL"
+}
