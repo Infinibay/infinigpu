@@ -77,6 +77,19 @@ impl DamageRect {
         (self.w as u64) * (self.h as u64)
     }
 
+    /// Full-frame rect `(0, 0, w, h)`. The encoder drain thread uses this as the
+    /// damage source until encoder-side tile slicing lands (audit 38 §4.1). At
+    /// access-unit granularity the wire carries one `DamageTile` per access
+    /// unit with rect = full frame, which the receiver's classifier classifies
+    /// as [`DamageClass::Dynamic`] (`area() > STATIC_MAX_AREA`) and re-emits
+    /// verbatim on the QUIC unreliable surface — functionally identical to
+    /// the reliable-bidi video FIFO copy, but written through the new path
+    /// so the per-session `DamageLane` task is no longer parked.
+    #[inline]
+    pub fn full_frame(w: u32, h: u32) -> Self {
+        Self { x: 0, y: 0, w, h }
+    }
+
     /// True when the rect has zero width or zero height — i.e. no actual
     /// damage. The classifier always returns [`DamageClass::Dynamic`] for
     /// these so the lane decision has a well-defined output for the
@@ -388,5 +401,19 @@ mod tests {
             r.classify(&extra);
         }
         assert_eq!(r.history_len(), RING_CAPACITY);
+    }
+
+    #[test]
+    fn full_frame_returns_zero_origin_rect() {
+        // Audit 39 §3.2 step 1: the encoder drain thread uses `full_frame(w, h)`
+        // until encoder-side tile slicing lands (audit 38 §4.1).
+        let r = DamageRect::full_frame(1920, 1080);
+        assert_eq!(r, DamageRect { x: 0, y: 0, w: 1920, h: 1080 });
+        // Empty-rect guard mirrors `is_empty()` so the receiver classifier
+        // routes a zero-dimension frame to the unreliable lane cheaply.
+        assert!(DamageRect::full_frame(0, 720).is_empty());
+        assert!(DamageRect::full_frame(1280, 0).is_empty());
+        // Area matches the dimensions (proves no fields are swapped).
+        assert_eq!(DamageRect::full_frame(3840, 2160).area(), 3840u64 * 2160);
     }
 }

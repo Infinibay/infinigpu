@@ -2163,7 +2163,21 @@ impl PixelStreamer {
                         pts_us: au_pts(&stamps, au.seq, us_per_frame),
                         payload_len: au.data.len() as u32,
                     };
-                    hub.broadcast(hdr.message(&au.data), au.keyframe);
+                    let bytes = hdr.message(&au.data);
+                    hub.broadcast(bytes.clone(), au.keyframe);
+                    // Audit 39 horizon δ: also publish a full-frame `DamageTile` on the QUIC
+                    // unreliable surface when the WebTransport rung is compiled in. At access-unit
+                    // granularity this duplicates the access unit on the unreliable lane; the receiver
+                    // discards the duplicate because the reliable-bidi copy has already advanced its
+                    // decoder. When encoder-side tile slicing lands (audit 38 §4.1), this becomes the
+                    // path that actually saves wire bytes; until then it is the path that proves the
+                    // wire envelope is exercised end-to-end.
+                    #[cfg(feature = "transport-webtransport")]
+                    hub.broadcast_with_damage(
+                        bytes,
+                        crate::damage::DamageRect::full_frame(w, h),
+                        au.keyframe,
+                    );
                 }
                 alive.store(false, Ordering::Release);
             })
