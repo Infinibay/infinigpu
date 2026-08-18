@@ -971,11 +971,39 @@ impl OwnedForwardedDraw {
         }
     }
 
+    /// The forwarded **additional** storage buffers as borrowed records, for [`Self::as_draw`] to point
+    /// at. Mirrors [`Self::uniforms_view`] for the same lifetime reason (`Geometry::extra_storages` is a
+    /// borrowed slice that the returned `ForwardedDraw` points into, so the `Vec` must outlive
+    /// `as_draw`).
+    ///
+    /// ABI 0.45 N-SSBO binding axis: returns every record *past* the legacy first slot. The first
+    /// record IS the binding-0 fast path that `Geometry::storage` already binds, so emitting it here
+    /// too would bind it twice (and the write would still be idempotent for the shader, so the
+    /// regression would be silent). Skipping the first record keeps the wire count
+    /// (N = `storages.len()`) identical to what the wire declared, with the single-slot fast path
+    /// remaining exactly the legacy shape.
+    ///
+    /// Pre-0.45 payloads leave `g.storages` empty (or single-element, promoted into `g.storage`),
+    /// so the returned `Vec` is empty and the host's bind loop runs zero times — byte-identical to
+    /// the pre-0.45 single-SSBO behaviour.
+    pub fn storages_view(&self) -> Vec<infinigpu_replay::StorageBlock<'_>> {
+        match &self.geometry {
+            Some(g) => g
+                .storages
+                .iter()
+                .skip(1)
+                .map(|s| infinigpu_replay::StorageBlock { binding: s.binding, bytes: &s.bytes })
+                .collect(),
+            None => Vec::new(),
+        }
+    }
+
     fn as_draw<'a>(
         &'a self,
         textures: &'a [Texture<'a>],
         extra_targets: &'a [infinigpu_replay::ExtraColorTarget],
         uniforms: &'a [UniformBlock<'a>],
+        extra_storages: &'a [infinigpu_replay::StorageBlock<'a>],
     ) -> ForwardedDraw<'a> {
         ForwardedDraw {
             extra_targets,
@@ -1014,6 +1042,13 @@ impl OwnedForwardedDraw {
                     binding: s.binding,
                     bytes: &s.bytes,
                 }),
+                // ABI 0.45 N-SSBO binding axis: every record the wire declared past the legacy first
+                // slot. Handed in as a `&[StorageBlock]` (built by `storages_view()` in the caller so
+                // the `Vec` outlives this `ForwardedDraw`), so this is a plain field pass-through — no
+                // allocation here. Pre-0.45 payloads leave `storages` empty (or with a single entry
+                // promoted into `g.storage`), so the slice is `&[]` and the host bind loop runs zero
+                // times — byte-identical to the legacy single-SSBO shape.
+                extra_storages,
                 raster_flags: g.raster_flags,
                 polygon_mode: g.polygon_mode,
                 input_flags: g.input_flags,
@@ -3836,15 +3871,20 @@ impl InfinigpuBackend {
             // Same lifetime rule for the uniform blocks (ABI 0.14): borrowed by the draw, so they
             // live out here beside the texture and attachment views.
             let uvs: Vec<Vec<UniformBlock<'_>>> = fwds.iter().map(|f| f.uniforms_view()).collect();
+            // ABI 0.45 N-SSBO: same lifetime pattern as the uniform views — `as_draw` borrows into a
+            // `Vec` we own at this scope so the borrowed slice it returns lives for the whole batch.
+            let svs: Vec<Vec<infinigpu_replay::StorageBlock<'_>>> =
+                fwds.iter().map(|f| f.storages_view()).collect();
             let segs: Vec<infinigpu_replay::BatchSegment<'_>> = fwds
                 .iter()
                 .zip(tvs.iter())
                 .zip(evs.iter())
                 .zip(uvs.iter())
+                .zip(svs.iter())
                 .zip(bgs.iter())
-                .map(|((((f, tv), ev), uv), bg)| infinigpu_replay::BatchSegment {
+                .map(|(((((f, tv), ev), uv), sv), bg)| infinigpu_replay::BatchSegment {
                     bg: *bg,
-                    draw: f.as_draw(tv, ev, uv),
+                    draw: f.as_draw(tv, ev, uv, sv),
                 })
                 .collect();
 
@@ -3966,6 +4006,10 @@ impl InfinigpuBackend {
             let tv = fwd.textures_view();
             let ev = fwd.extra_targets_view();
             let uv = fwd.uniforms_view();
+            // ABI 0.45 N-SSBO binding axis: borrowed storage views past the legacy first slot, in the
+            // same lifetime pattern as `uv` — `as_draw` borrows into the `Vec` we own here so the
+            // returned slice lives for the whole submit.
+            let sv = fwd.storages_view();
             let mut zc_result: Option<(u64, u64, u64, bool)> = None;
             if let Some(ptr) = zc_ptr {
                 let ptr_addr = ptr as usize; // pass as usize to keep the closure Send-clean
@@ -3978,7 +4022,7 @@ impl InfinigpuBackend {
                             w,
                             h,
                             bg,
-                            &fwd.as_draw(&tv, &ev, &uv),
+                            &fwd.as_draw(&tv, &ev, &uv, &sv),
                             ptr_addr as *mut u8,
                             cfmt_tag,
                         )
@@ -4119,7 +4163,7 @@ impl InfinigpuBackend {
                         // `last_in_pass` gates the write-back: only the segment that CLOSES the guest
                         // render pass reads the frame off the device and DMAs it into guest RAM. Unset
                         // flags mean "last", so a pre-0.18 guest writes back every submit as before.
-                        gpu_p.render_forwarded_present_into(w, h, bg, load, cfmt_tag, samples_p, scanout_addr, last_in_pass, guest_dst, &fwd.as_draw(&tv, &ev, &uv), &mut |px: &[u8]| {
+                        gpu_p.render_forwarded_present_into(w, h, bg, load, cfmt_tag, samples_p, scanout_addr, last_in_pass, guest_dst, &fwd.as_draw(&tv, &ev, &uv, &sv), &mut |px: &[u8]| {
                             if scanout_addr == 0 {
                                 return true;
                             }

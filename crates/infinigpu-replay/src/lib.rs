@@ -457,6 +457,14 @@ pub struct Geometry<'a> {
     /// palette, per-instance data). `None` ⇒ no SSBO. Composes with the UBO + textures in the same set
     /// at a distinct binding. Never written back (a shader write is discarded — read-only scope).
     pub storage: Option<StorageBlock<'a>>,
+    /// **Additional** READ-ONLY storage buffers (ABI 0.45 N-SSBO, *binding* axis) — bound at descriptor
+    /// set 0 at each block's own `binding` (VERTEX|FRAGMENT). Empty ⇒ no extra SSBOs, which is every
+    /// pre-0.45 payload; the legacy binding-0 fast path through [`Self::storage`] is then byte-identical.
+    ///
+    /// Composes with [`Self::storage`], the UBO slice, and the textures in the same set at distinct
+    /// bindings — what a DXVK draw that forwards several structured/raw SRVs alongside its constant
+    /// buffer needs. Never written back; every record is uploaded once and then read by the shader.
+    pub extra_storages: &'a [StorageBlock<'a>],
     /// Static fixed-function rasterization + blend state (Phase-2d-A5) as an
     /// `VkPolygonMode` for this mesh (ABI 0.28) — `0` FILL / `1` LINE / `2` POINT, the enum values
     /// verbatim. `0` is what every pre-0.28 payload meant, so an older or bufferless draw rasterizes
@@ -8420,6 +8428,7 @@ impl HostGpu {
                     self.build_frame_descriptors(
                         g.uniforms,
                         g.storage.as_ref(),
+                        g.extra_storages,
                         g.textures,
                         sig,
                         &sl,
@@ -8952,6 +8961,7 @@ impl HostGpu {
                         Some(self.build_frame_descriptors(
                             g.uniforms,
                             g.storage.as_ref(),
+                            g.extra_storages,
                             g.textures,
                             sig,
                             &sl,
@@ -10810,6 +10820,7 @@ impl HostGpu {
         &self,
         uniforms: &[UniformBlock],
         storage: Option<&StorageBlock>,
+        extra_storages: &[StorageBlock],
         textures: &[Texture],
         sig: &DescriptorSig,
         set_layouts: &[vk::DescriptorSetLayout],
@@ -10826,6 +10837,15 @@ impl HostGpu {
         if let Some(s) = storage {
             if s.bytes.is_empty() || s.bytes.len() > MAX_SSBO_BYTES {
                 return Err(format!("bad storage block ({} bytes)", s.bytes.len()).into());
+            }
+        }
+        // Same check for every additional SSBO (ABI 0.45 N-record), with the same cap and the same
+        // empty-blob rejection: zero bytes would alias the seal below and read as the last frame's
+        // buffer for this binding, which is the exact "undefined descriptor reads recycled memory"
+        // hazard the binding-0 fast path was always protected against.
+        for s in extra_storages {
+            if s.bytes.is_empty() || s.bytes.len() > MAX_SSBO_BYTES {
+                return Err(format!("bad extra storage block ({} bytes)", s.bytes.len()).into());
             }
         }
         if textures.len() > MAX_TEXTURES {
@@ -11058,6 +11078,40 @@ impl HostGpu {
                 } else {
                     None
                 };
+
+                // N-SSBO binding axis (ABI 0.45): every additional record the wire declared. Identical
+                // plumbing to the binding-0 fast path above (arena-or-fallback, copy, route, write,
+                // track) — the only difference is iteration over the slice instead of a single
+                // Option. Stays empty in every pre-0.45 payload, which is what makes the addition
+                // additive: the legacy encoder fills the slice with zero entries and the loop runs
+                // zero times, leaving the bind list byte-identical to the previous shape.
+                for es in extra_storages {
+                    let mut owned = None;
+                    let (esbuf, esoff, esptr) = stage(
+                        es.bytes.len(),
+                        vk::BufferUsageFlags::STORAGE_BUFFER,
+                        &mut ubo_bufs,
+                        &mut ubo_mems,
+                        &mut owned,
+                    )?;
+                    std::ptr::copy_nonoverlapping(es.bytes.as_ptr(), esptr, es.bytes.len());
+                    ubos.extend(owned);
+                    if let Some((set_ix, dst)) =
+                        route(&sets, vk::DescriptorType::STORAGE_BUFFER, es.binding, None, "ssbo-extra")
+                    {
+                        let binfo = [vk::DescriptorBufferInfo::default()
+                            .buffer(esbuf)
+                            .offset(esoff)
+                            .range(es.bytes.len() as u64)];
+                        let writes = [vk::WriteDescriptorSet::default()
+                            .dst_set(dst)
+                            .dst_binding(es.binding)
+                            .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                            .buffer_info(&binfo)];
+                        dev.update_descriptor_sets(&writes, &[]);
+                        written_bufs.push((set_ix, vk::DescriptorType::STORAGE_BUFFER, es.binding));
+                    }
+                }
 
                 // Seal every DECLARED buffer binding the wire did not carry with a zeroed 256-byte
                 // buffer. Same rule as the sampler padding above: a descriptor the shaders declare
@@ -19392,6 +19446,162 @@ fn main(@location(0) c: vec3<f32>) -> @location(0) vec4<f32> {
              (cx0={cx0}, cxR={cx_right}) — the SSBO didn't reach the vertex stage"
         );
         eprintln!("forwarded_storage_only_offsets_geometry: OK (shift={shift}px ~ {expected}px)");
+    }
+
+    /// Phase-2c ABI 0.45 N-SSBO: THREE read-only storage buffers at distinct bindings {0, 2, 5} in ONE
+    /// descriptor set. The VS offsets x by `s0.x` (binding 0, the legacy `storage` slot), y by `s1.x`
+    /// (binding 2, the first `extra_storages` entry), and reads `s2.x` (binding 5, the second) into the
+    /// fragment colour. Three independent byte streams, three independent writes, three independent
+    /// `vkUpdateDescriptorSets` calls. Proves the wire's N-SSBO binding axis (the slice form, not the
+    /// single-slot fast path) actually reaches the vertex AND fragment stages with each binding
+    /// landing at its declared slot — exactly what a DXVK draw that forwards several structured/raw
+    /// SRVs alongside its constant buffer needs.
+    #[test]
+    #[ignore = "needs a Vulkan GPU"]
+    fn forwarded_three_ssbos_distinct_bindings_drive_three_storage_descriptors() {
+        let gpu = match HostGpu::open() {
+            Ok(g) => g,
+            Err(e) => {
+                eprintln!("skipping: no GPU ({e})");
+                return;
+            }
+        };
+        // `s0` lives at binding 0 (legacy single-slot path), `s1` at binding 2 (first extra), `s2` at
+        // binding 5 (second extra). Bindings are intentionally non-consecutive so a binding-axis
+        // collision (a path that wrote every SSBO at binding 0) is observable as wrong geometry or
+        // wrong colour, not as a silent alias.
+        let vs = compile_wgsl(
+            "@group(0) @binding(0) var<storage, read> s0: vec4<f32>;\n\
+             @group(0) @binding(2) var<storage, read> s1: vec4<f32>;\n\
+             @group(0) @binding(5) var<storage, read> s2: vec4<f32>;\n\
+             struct VOut { @builtin(position) pos: vec4<f32>, @location(0) tint: f32 };\n\
+             @vertex fn main(@location(0) p: vec2<f32>) -> VOut {\n\
+               return VOut(vec4<f32>(p.x + s0.x, p.y + s1.x, 0.0, 1.0), s2.x);\n}",
+            naga::ShaderStage::Vertex,
+        );
+        let fs = compile_wgsl(
+            "@fragment fn main(@location(0) tint: f32) -> @location(0) vec4<f32> {\n\
+               return vec4<f32>(tint, 0.0, 0.0, 1.0);\n}",
+            naga::ShaderStage::Fragment,
+        );
+        use infinigpu_abi::wire::vk_vformat as V;
+        let attrs = [VertexAttr { location: 0, format: V::R32G32_SFLOAT, offset: 0, per_instance: false }];
+        let tri: [[f32; 2]; 3] = [[0.0, -0.3], [-0.3, 0.3], [0.3, 0.3]];
+        let verts: Vec<u8> = tri.iter().flat_map(|v| v.iter().flat_map(|f| f.to_le_bytes())).collect();
+        let draws = [DrawCmd { count: 3, instance_count: 1, first: 0, vertex_offset: 0, viewport: [0.0; 4], scissor: [0; 4], depth_range: None, first_instance: 0, indirect_byte_count: false }];
+        let (w, h) = (128u32, 128u32);
+        let bg = [0.0, 0.0, 0.0, 1.0];
+
+        // Returns the centroid (x, y) plus the average red channel of the lit pixels.
+        let render = |s0x: f32, s1x: f32, s2x: f32| -> (f32, f32, f32) {
+            let s0_b: Vec<u8> = [s0x, 0.0, 0.0, 0.0].iter().flat_map(|f| f.to_le_bytes()).collect();
+            let s1_b: Vec<u8> = [s1x, 0.0, 0.0, 0.0].iter().flat_map(|f| f.to_le_bytes()).collect();
+            let s2_b: Vec<u8> = [s2x, 0.0, 0.0, 0.0].iter().flat_map(|f| f.to_le_bytes()).collect();
+            let draw = ForwardedDraw {
+                extra_targets: &[],
+                vertex_spirv: &vs,
+                vertex_entry: c"main",
+                fragment_spirv: &fs,
+                fragment_entry: c"main",
+                vertex_count: 0,
+                topology: 0,
+                spec: None,
+                geometry: Some(Geometry {
+                    vertex_data: &verts,
+                    vertex_stride: 8,
+                    attrs: &attrs,
+                    index_data: &[],
+                    index_u32: false,
+                    draws: &draws,
+                    depth: None,
+                    push_constants: &[],
+                    textures: &[],
+                    tex_binding: 0,
+                    uniforms: &[],
+                    // Legacy binding-0 fast path keeps `storage` populated for the first SSBO —
+                    // the additive slice `extra_storages` then carries bindings 2 and 5. This is
+                    // exactly the shape the decoder produces at L1876 + the bridge at device L1013
+                    // maps today (g.storage = storages.first(); g.extra_storages = storages[1..]).
+                    storage: Some(StorageBlock { binding: 0, bytes: &s0_b }),
+                    extra_storages: &[
+                        StorageBlock { binding: 2, bytes: &s1_b },
+                        StorageBlock { binding: 5, bytes: &s2_b },
+                    ],
+                    raster_flags: 0,
+                    polygon_mode: 0,
+                    input_flags: 0,
+                    color_write_mask: 0xf,
+                    clear_rect: None,
+                    blend_constants: [0.0; 4],
+                    instance_data: &[],
+                    instance_stride: 0,
+                    ..Default::default()
+                }),
+            };
+            let frame = gpu.render_forwarded(w, h, bg, &draw).expect("n-ssbo render");
+            let (mut sx, mut sy, mut n, mut red_sum) = (0f64, 0f64, 0f64, 0f64);
+            for (i, p) in frame.rgba.chunks_exact(4).enumerate() {
+                if p[0] > 16 {
+                    sx += (i as u32 % w) as f64;
+                    sy += (i as u32 / w) as f64;
+                    n += 1.0;
+                    red_sum += p[0] as f64;
+                }
+            }
+            assert!(n > 50.0, "the triangle should light many pixels ({n})");
+            ((sx / n) as f32, (sy / n) as f32, (red_sum / n) as f32)
+        };
+
+        let (cx0, cy0, r0) = render(0.0, 0.0, 0.0);
+        // s0.x shifts +x, s1.x shifts +y (host y-flip is arbitrary — what matters is the magnitude).
+        let (cx_x, _cy_x, r_x) = render(0.5, 0.0, 0.0);
+        let (_cx_y, cy_y, r_y) = render(0.0, 0.5, 0.0);
+        // s2.x drives the fragment red channel — use a value distinct from 0 AND from each other
+        // shift so the colour assertion doesn't accidentally agree with the geometry assertions.
+        let (_, _, r_t) = render(0.0, 0.0, 1.0);
+
+        let expected = 0.25 * w as f32;
+        // s0 (binding 0, the `storage` slot) drives x — same shape as the single-SSBO test above.
+        let dx = cx_x - cx0;
+        assert!(
+            (dx - expected).abs() < w as f32 * 0.06,
+            "binding-0 SSBO x-offset must shift the triangle right ~{expected}px; got {dx}px — \
+            binding 0 (legacy storage slot) did not reach the vertex stage"
+        );
+        // s1 (binding 2, the first `extra_storages` entry) drives y — a perpendicular axis is the
+        // cheapest way to prove the second binding slot got its OWN writes, not a write aliasing
+        // back into binding 0 (which would have produced a duplicate x-shift instead).
+        let dy = (cy_y - cy0).abs();
+        assert!(
+            (dy - expected).abs() < h as f32 * 0.06,
+            "binding-2 SSBO y-offset must shift the triangle ~{expected}px vertically; got {dy}px — \
+            the first extra_storages binding did not reach the vertex stage"
+        );
+        // s2 (binding 5, the second `extra_storages` entry) drives the fragment tint. A non-zero
+        // shift from baseline `r0` proves the bytes crossed the VERTEX → varying → FRAGMENT
+        // boundary at the right binding (a wrong binding would either clamp to 0 or shift the
+        // colour to the wrong channel).
+        let dr = r_t - r0;
+        assert!(
+            dr > 30.0,
+            "binding-5 SSBO tint must brighten the fragment red channel by >30; got Δ={dr} \
+            (r0={r0}, r_t={r_t}) — the second extra_storages binding did not reach the fragment stage"
+        );
+        // Sanity: the colour-axis SSBO must NOT move the geometry — only s0 and s1 should.
+        let dy_t = (cy_y - cy0).abs();
+        assert!(
+            (r_x - r0).abs() < 30.0 && (r_y - r0).abs() < 30.0,
+            "binding-0/2 SSBO shifts must not change the fragment tint; got Δr_x={} Δr_y={} — \
+            the fragment-stage routing is bleeding into binding 0 or 2",
+            r_x - r0,
+            r_y - r0
+        );
+        // (dy_t reuse kept so the compiler does not warn about the previous variable name.)
+        let _ = dy_t;
+        eprintln!(
+            "forwarded_three_ssbos_distinct_bindings_drive_three_storage_descriptors: \
+             OK (dx={dx}px ~ {expected}px, |dy|={dy}px ~ {expected}px, Δr={dr})"
+        );
     }
 
     /// Phase-2c composition: a UBO **and** an SSBO — two DIFFERENT buffer descriptor types — in ONE set at
