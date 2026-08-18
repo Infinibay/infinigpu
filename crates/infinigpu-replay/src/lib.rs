@@ -4346,6 +4346,24 @@ impl HostGpu {
                         coordinate-validation / memory-model / layout rules)"
                 .into());
         }
+        // **VK_KHR_shader_integer_dot_product IS REQUIRED, so it is checked rather than gated.**
+        // VKD3D-Proton emits SPIR-V using the SM6.0+ integer dot-product ops (DOT2ADD, DOT4,
+        // DOT4_IU packed/U8x4) for the D3D12 wave intrinsics and certain pixel-shader fast paths —
+        // without the `shaderIntegerDotProduct` bit the validator rejects the translated module at
+        // pipeline-create time and VKD3D falls back to emulating each dot as four mul+add pairs,
+        // which is ~4× slower on the hot path. The extension was promoted to core in 1.3, so the
+        // bit lives on PhysicalDeviceVulkan13Features, but ash 0.38 still loads its entry points
+        // through the KHR module — without the ext name in enabled_extension_names the create_device
+        // loader cannot resolve those commands, which is why the required-check lives next to the
+        // other KHR ones rather than next to vk13. Universally supported on Vulkan 1.3 drivers of
+        // the last several years (NVIDIA / RADV / ANV), so requiring it narrows nothing this stack
+        // can otherwise run on.
+        if !has_ext(ash::khr::shader_integer_dot_product::NAME) {
+            return Err("physical device does not support VK_KHR_shader_integer_dot_product, which \
+                        VKD3D-Proton requires for SPIR-V generated from D3D12 SM6.0+ dot-product \
+                        intrinsics (DOT2ADD / DOT4 / DOT4_IU)"
+                .into());
+        }
         // **VK_EXT_robustness2 IS REQUIRED, so it is checked rather than gated.** The guest ICD is a
         // fixed binary that advertises robustBufferAccess2 + robustImageAccess2 unconditionally — it
         // has no channel to learn what this host device turned out to support — so if this device
@@ -4415,21 +4433,26 @@ impl HostGpu {
             .extended_dynamic_state(true);
         // ABI 0.47: VK_KHR_dynamic_rendering + VK_KHR_synchronization2 are promoted to Vulkan 1.3, so
         // they live on PhysicalDeviceVulkan13Features and use `dynamic_rendering(true)` /
-        // `synchronization2(true)` builders in ash 0.38. VK_KHR_maintenance4 was also promoted to
-        // 1.3 and is enabled below via `maintenance4(true)`. All three bits are unconditionally
-        // enabled — the required-checks above guarantee the EXTs are exposed, and the spec
-        // requires them to be supportable on every device that exposes the EXT (with the same
-        // "create_device fails on a bit the driver doesn't have" rule the robustness2 probe
-        // enforces). The other 1.3 fields are left at their Default false values intentionally:
-        // enabling a feature nothing in this stack queries is a promise the device has no reason
-        // to make.
+        // `synchronization2(true)` builders in ash 0.38. VK_KHR_maintenance4 + VK_KHR_shader_integer_dot_product
+        // were also promoted to 1.3 and are enabled below via `maintenance4(true)` /
+        // `shader_integer_dot_product(true)`. All four bits are unconditionally enabled — the
+        // required-checks above guarantee the EXTs are exposed, and the spec requires them to be
+        // supportable on every device that exposes the EXT (with the same "create_device fails on
+        // a bit the driver doesn't have" rule the robustness2 probe enforces). The other 1.3
+        // fields are left at their Default false values intentionally: enabling a feature nothing
+        // in this stack queries is a promise the device has no reason to make.
         let mut f13 = vk::PhysicalDeviceVulkan13Features::default()
             .dynamic_rendering(true)
             .synchronization2(true)
             // VKD3D-Proton 2.7+ emits SPIR-V using the maintenance4 fixes (relaxed ImageRead /
             // ImageWrite coordinate validation, the new device-scope memory-model ordering rules,
             // descriptor-indexing layout) — the validator rejects that SPIR-V without this bit.
-            .maintenance4(true);
+            .maintenance4(true)
+            // VKD3D-Proton emits SPIR-V using the SM6.0+ integer dot-product ops (DOT2ADD /
+            // DOT4 / DOT4_IU) for D3D12 wave intrinsics and certain pixel-shader fast paths —
+            // without this bit the validator rejects the translated module at pipeline-create time
+            // and VKD3D falls back to a ~4× slower mul+add emulation.
+            .shader_integer_dot_product(true);
         if want_border {
             enabled_exts.push(ash::ext::custom_border_color::NAME.as_ptr());
         }
@@ -4457,6 +4480,10 @@ impl HostGpu {
         // the KHR module — same loader-resolution reasoning as the three above, same required-check
         // placement. The required-check above lives next to the other KHR ones.
         enabled_exts.push(ash::khr::maintenance4::NAME.as_ptr());
+        // VK_KHR_shader_integer_dot_product is also a core-1.3 feature but ash 0.38 loads its entry
+        // points through the KHR module — same loader-resolution reasoning as the four above, same
+        // required-check placement. The required-check above lives next to the other KHR ones.
+        enabled_exts.push(ash::khr::shader_integer_dot_product::NAME.as_ptr());
 
         let priorities = [1.0f32];
         let qci = vk::DeviceQueueCreateInfo::default()
