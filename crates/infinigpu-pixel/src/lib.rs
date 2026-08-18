@@ -1660,7 +1660,11 @@ impl PixelStreamer {
         // Read back what was actually bound rather than echoing what was asked for: port 0 means
         // "any free port", and a caller that cannot find out which one it got cannot connect to it.
         let bound_port = listener.local_addr().map(|a| a.port()).unwrap_or(port);
-        log::info!("infiniPixel WebSocket server on ws://0.0.0.0:{bound_port} (codec=H264)");
+        // The codec is latched by the separate `with_codec` builder below, AFTER `new` returns —
+        // so we cannot log it here (this is always H264 at this point, regardless of what the
+        // caller eventually picks). `with_codec` is the single source of truth for the operator
+        // log; calls that don't chain it stay on the documented H264 default silently.
+        log::info!("infiniPixel WebSocket server on ws://0.0.0.0:{bound_port}");
         {
             let hub = Arc::clone(&hub);
             thread::spawn(move || hub.accept_loop(listener));
@@ -1690,6 +1694,10 @@ impl PixelStreamer {
     /// decodable by the browser/ffmpeg path — the native openh264 client is H.264-only).
     /// Takes effect on the next encoder (re)creation.
     pub fn with_codec(mut self, codec: Codec) -> Self {
+        log::info!(
+            "infiniPixel codec latched: {}",
+            match codec { Codec::H264 => "H264", Codec::Hevc => "HEVC" }
+        );
         self.codec = codec;
         self
     }
