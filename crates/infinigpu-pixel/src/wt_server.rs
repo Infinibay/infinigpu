@@ -36,9 +36,19 @@
 //!      by `max_datagram_frame_size` (typically ~1200 B on Ethernet) and
 //!      unordered; the encoder must slice damage P-frames at the tile
 //!      boundary, not at the access-unit boundary.
-//!    - Surface: `session.send_datagram(Datagram::DamageTile { x, y, w, h, payload })`
-//!      from the new `DamageLane` task spawned per-session below.
-//!    - File: this module, after the handshake handler.
+//!    - Sender-side wiring (audit 38 horizon δ, closed): the per-session
+//!      `DamageLane` task spawned inside the handshake closure (search this
+//!      file for `damage lane active`) bridges `ClientQueue::pop_damage()`
+//!      into `session.send_datagram(proto::damage::Datagram::DamageTile {
+//!      x, y, w, h, payload }.encode())`. The wire envelope (`u32×4 LE` rect
+//!      prefix + payload bytes) lives at `lib.rs::proto::damage`, the per-client
+//!      damage FIFO lives at `lib.rs::ClientQueueInner::damage`, and the
+//!      hub fan-out method lives at `lib.rs::Hub::broadcast_with_damage`.
+//!      Producer-side tile slicing (encoder clamping each P-frame to its
+//!      damage rect and routing the resulting tile through `broadcast_with_damage`)
+//!      is audit 38 §4.1 and not in scope here; today the lane ships zero
+//!      tiles per session but the path is plumbed end-to-end.
+//!    - File: this module (DamageLane task) and `lib.rs` (wire + hub method).
 //!
 //! 2. **Reliable bidirectional streams** for control + keyframe priming.
 //!    - The v0 cursor / plane sideband rides the same TCP socket as video;
@@ -52,10 +62,14 @@
 //! 3. **Damage lanes** (independent streams per damage region).
 //!    - The v1 ADR's headline win over SPICE: idle ⇒ ~0 bits. The lanes are
 //!      owned by a per-session `DamageRouter` that subscribes to the
-//!      `Hub::broadcast` callback and routes each `(damage_rect, au_bytes)`
-//!      pair to the lane whose viewport covers the rect.
-//!    - File: `crates/infinigpu-pixel/src/damage.rs` (does not exist yet —
-//!      the rect router is the next v1 milestone).
+//!      `Hub::broadcast_with_damage` callback and routes each `(damage_rect, au_bytes)`
+//!      pair to the lane whose viewport covers the rect. Sender-side plumbing
+//!      is wired (see #1); the classifier itself lives in
+//!      `crates/infinigpu-pixel/src/damage.rs` and classifies RECEIVED
+//!      datagrams (peer → server) today. The routing-back-to-lane path on
+//!      the receive side is the dual of #1.
+//!    - File: `crates/infinigpu-pixel/src/damage.rs` (classifier) + this
+//!      module (per-session routing).
 //!
 //! 4. **GDR (Gradual Decoder Refresh) / intra-refresh over the live lane.**
 //!    - v0 has `EncoderConfig::intra_refresh` for NVENC. That setting still
@@ -72,12 +86,13 @@
 //!      a dedicated `<canvas>` and composite it on the GPU. This belongs in
 //!      `proto::plane` (the wire contract) before it lands here.
 //!
-//! None of those five are implemented below — the function returns after
-//! `accept` and leaves the session alive on a spawned task that does **only**
-//! the handshake-completion log. The next agent that lands (1) will replace
-//! that task body with the `DamageRouter` and datagram sender; the API
-//! surface they add will live in this file, not in `lib.rs`, so the v0
-//! surface stays unchanged.
+//! Surfaces (#1), (#2), and (#5) have their sender-side plumbing shipped —
+//! see the `Hub::broadcast_*` doc-comments in `lib.rs` and the per-session
+//! spawn block in this file's handshake closure. (#3) classifier + receiver-
+//! side dispatch is shipped (see `damage.rs` and the datagram-echo loop below);
+//! the producer-side tile slicing is the only remaining piece (audit 38 §4.1).
+//! (#4) is a switch-over from "client joins ⇒ IDR" to "client joins ⇒
+//! `request_keyframe` ⇒ IDR" — both surfaces already call the same primitive.
 
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
@@ -446,6 +461,76 @@ pub async fn serve(
                                         }
                                     }
                                     let _ = send.finish().await;
+                                });
+
+                                // ---- v1 surface #1 + #3: damage-tile lane (sender). ----
+                                //
+                                // Same bridge pattern as the video/control lanes, but drains
+                                // `pop_damage()` (the third FIFO on `ClientQueueInner`) and forwards
+                                // each (rect, payload) pair to a writer task that ships it as a
+                                // [`proto::damage::Datagram::DamageTile`] on the QUIC unreliable
+                                // surface (`session.send_datagram`). The wire shape is 16 bytes of
+                                // `x, y, w, h` (LE u32 × 4) followed by the framed XIPI payload; the
+                                // browser reads the prefix and dispatches the remainder to its tile
+                                // decoder. Same per-session teardown contract as the other lanes
+                                // (mark alive=false + close the queue on the first write failure).
+                                //
+                                // Producer-side caller (the encoder calling `Hub::broadcast_with_damage`
+                                // with a real damage rect) does not exist yet — that is audit 38 §4.1.
+                                // The lane ships zero tiles per session today, but the path is plumbed
+                                // end-to-end so the next encoder-side commit does not have to re-derive
+                                // any of the transport glue.
+                                let (dtx, mut drx) =
+                                    tokio::sync::mpsc::channel::<(crate::damage::DamageRect, Arc<[u8]>)>(8);
+                                let dtx_clone = dtx.clone();
+                                let dq_clone: Arc<crate::ClientQueue> = Arc::clone(&q);
+                                tokio::task::spawn_blocking(move || {
+                                    while let Some(t) = dq_clone.pop_damage() {
+                                        if dtx_clone.blocking_send(t).is_err() {
+                                            break;
+                                        }
+                                    }
+                                });
+                                let session_dl = session.clone();
+                                let alive_dl: Arc<AtomicBool> = Arc::clone(&alive);
+                                let dq_clone2: Arc<crate::ClientQueue> = Arc::clone(&q);
+                                let _damage_writer = tokio::spawn(async move {
+                                    log::info!(
+                                        "infiniPixel WebTransport: damage lane active \
+                                         (conn={conn_idx}, peer={peer})"
+                                    );
+                                    while let Some((rect, payload)) = drx.recv().await {
+                                        let dt = crate::proto::damage::Datagram::DamageTile {
+                                            x: rect.x,
+                                            y: rect.y,
+                                            w: rect.w,
+                                            h: rect.h,
+                                            payload,
+                                        };
+                                        let bytes = dt.encode();
+                                        if session_dl.send_datagram(&bytes).is_err() {
+                                            log::warn!(
+                                                "infiniPixel WebTransport: damage datagram \
+                                                 send failed (conn={conn_idx}, peer={peer}, \
+                                                 rect={},{},{},{}) — ending damage lane",
+                                                rect.x, rect.y, rect.w, rect.h
+                                            );
+                                            alive_dl.store(false, Ordering::Release);
+                                            dq_clone2.close();
+                                            return;
+                                        }
+                                        log::info!(
+                                            "infiniPixel WebTransport: damage tile sent \
+                                             (conn={conn_idx}, peer={peer}, \
+                                             rect={},{},{},{}, bytes={})",
+                                            rect.x, rect.y, rect.w, rect.h,
+                                            bytes.len()
+                                        );
+                                    }
+                                    log::info!(
+                                        "infiniPixel WebTransport: damage lane ended \
+                                         (conn={conn_idx}, queue drained/closed)"
+                                    );
                                 });
 
                                 (tx, writer)

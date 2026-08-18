@@ -128,6 +128,84 @@ pub mod proto {
             pub const RELATIVE: u8 = 1 << 3;
         }
     }
+
+    /// The **damage-tile wire envelope** (v1 surface #1 + #3, audit 38 horizon δ).
+    ///
+    /// Pairs each tile's [`crate::damage::DamageRect`] with the framed payload the tile covers,
+    /// so the QUIC unreliable surface can ship a per-tile P-frame with a single parseable
+    /// prefix. The receiver dispatches on the prefix length: any datagram whose first 16 bytes
+    /// decode as `x, y, w, h` is a [`Datagram::DamageTile`] whose remainder is the payload;
+    /// payloads that don't match fall through to the v0 datagram-echo path (audit 38 §7.1
+    /// verified state). Today the only caller-side counterpart is `Hub::broadcast_with_damage`
+    /// and the per-session `DamageLane` task in [`crate::wt_server`]; producer-side tile
+    /// slicing (encoder clamping each P-frame to its damage rect) is a separate commitment
+    /// deferred to audit 38 §4.1.
+    #[cfg(feature = "transport-webtransport")]
+    pub mod damage {
+        use std::sync::Arc;
+
+        /// Header size in bytes: four `u32` little-endian fields (`x`, `y`, `w`, `h`). Mirrors
+        /// the field order in [`crate::damage::DamageRect`] and the receiver-side decoder at
+        /// [`crate::wt_server::decode_damage_rect`] (16 bytes, big rect prefix only).
+        pub const HEADER_LEN: usize = 16;
+        pub const VERSION: u8 = 1;
+
+        /// One damage-tile datagram — what the server sends over the QUIC unreliable surface
+        /// when a per-rect tile needs delivery instead of a full P-frame on the reliable bidi
+        /// lane. `payload` is the framed wire bytes the tile covers (today a complete XIPI
+        /// access unit; in a future encoder-side slice a sub-AU chunk).
+        ///
+        /// The variant count is intentionally a `match`-exhaustive enum so adding a new tile
+        /// kind (e.g. `KeyframeSentinel`, `UiSpriteBitPlane`) is a typed change rather than a
+        /// payload-format hand-wave. Today only `DamageTile` exists; new variants land when
+        /// the producer side has a real stream to feed them.
+        #[derive(Debug, Clone)]
+        pub enum Datagram {
+            /// One tile: `x, y, w, h` followed by the framed payload.
+            DamageTile {
+                x: u32,
+                y: u32,
+                w: u32,
+                h: u32,
+                payload: Arc<[u8]>,
+            },
+        }
+
+        impl Datagram {
+            /// Wire encoding: 16-byte rect (`u32` × 4 LE) followed by the payload bytes.
+            /// Total bytes = `HEADER_LEN + payload.len()`. The browser reads the rect and
+            /// dispatches the remainder to the tile decoder.
+            pub fn encode(&self) -> Vec<u8> {
+                match self {
+                    Self::DamageTile { x, y, w, h, payload } => {
+                        let mut out = Vec::with_capacity(HEADER_LEN + payload.len());
+                        out.extend_from_slice(&x.to_le_bytes());
+                        out.extend_from_slice(&y.to_le_bytes());
+                        out.extend_from_slice(&w.to_le_bytes());
+                        out.extend_from_slice(&h.to_le_bytes());
+                        out.extend_from_slice(payload.as_ref());
+                        out
+                    }
+                }
+            }
+
+            /// The damage rect this datagram covers (pure re-projection for callers that
+            /// already hold the wire shape but want the typed [`crate::damage::DamageRect]
+            /// counterpart).
+            pub fn rect(&self) -> crate::damage::DamageRect {
+                match *self {
+                    Self::DamageTile { x, y, w, h, .. } => crate::damage::DamageRect { x, y, w, h },
+                }
+            }
+
+            /// The payload bytes this tile covers (the framed XIPI access unit).
+            pub fn payload(&self) -> &[u8] {
+                match self {
+                    Self::DamageTile { payload, .. } => payload.as_ref(),
+                }
+            }
+        }
+    }
 }
 
 /// Which codec a stream carries.
@@ -904,6 +982,15 @@ struct ClientQueueInner {
     /// reads each FIFO on its own sink — control first, so a cursor move that arrives between two
     /// P-frames is delivered before the next video frame, not behind it.
     control: VecDeque<Arc<[u8]>>,
+    /// Per-tile damage messages on a THIRD FIFO (audit 38 horizon δ, surface #1/#3 sender-side).
+    /// Each entry pairs the [`crate::damage::DamageRect`] the tile covers with the framed payload
+    /// it carries. Independent of the video shed gate so a damage tile never blocks on (and never
+    /// is dropped by) the video P-frame keyframe chain. Independent of `control` because the
+    /// unreliable QUIC surface (`send_datagram`) is a different sink than the reliable control
+    /// bidi. Bounded by `MAX_DAMAGE_QUEUE` so a stale-bits producer cannot bloat the per-session
+    /// queue — overflow drops old tails (latest-wins on damage rects).
+    #[cfg(feature = "transport-webtransport")]
+    damage: VecDeque<(crate::damage::DamageRect, Arc<[u8]>)>,
     closed: bool,
     /// After an overflow shed: skip every frame until the next keyframe re-establishes a
     /// contiguous, decodable run (mirrors the viewer's own keyframe-gated resync).
@@ -911,12 +998,22 @@ struct ClientQueueInner {
     cap: usize,
 }
 
+/// Per-client cap on the damage FIFO (audit 38 §7.3). Independent of the video `cap` so a
+/// per-tile burst cannot starve video and vice versa. A 1080p IDR is the largest tile a
+/// damage-aware encoder would produce today, and `32` rects gives enough headroom for an
+/// encoder sweep to drain at the encoder's pace before the per-session QUIC datagram surface
+/// starts dropping tiles.
+#[cfg(feature = "transport-webtransport")]
+pub(crate) const MAX_DAMAGE_QUEUE: usize = 32;
+
 impl ClientQueue {
     fn new() -> Arc<Self> {
         Arc::new(ClientQueue {
             inner: Mutex::new(ClientQueueInner {
                 items: VecDeque::new(),
                 control: VecDeque::new(),
+                #[cfg(feature = "transport-webtransport")]
+                damage: VecDeque::new(),
                 closed: false,
                 dropping: false,
                 cap: max_client_queue(),
@@ -1013,12 +1110,58 @@ impl ClientQueue {
         }
     }
 
+    /// Producer (broadcast side): enqueue one damage tile (audit 38 horizon δ). Returns `true`
+    /// if this client just shed its damage backlog. Like `push_control`, this FIFO is independent
+    /// of the video shed gate — damage tiles never depend on the video keyframe chain, and a
+    /// video overflow cannot drop a damage tile. Oversize is bounded by [`MAX_DAMAGE_QUEUE`]:
+    /// when full, the OLDEST entry is evicted (drop newest on full? no — drop the older tile and
+    /// keep the freshest, because the browser stitches tiles via `damage_rect_overlap` and an
+    /// old tile outside the new one's overlap has already been overwritten by the new rect).
+    #[cfg(feature = "transport-webtransport")]
+    fn push_damage(&self, rect: crate::damage::DamageRect, msg: Arc<[u8]>) -> bool {
+        let mut q = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if q.closed {
+            return false;
+        }
+        // FIFO is bounded; on overflow evict the OLDEST entry so the freshest damage rect lands
+        // first (the browser's tile decoder overwrites older tiles inside the new rect's bbox).
+        let shed = if q.damage.len() >= MAX_DAMAGE_QUEUE {
+            q.damage.pop_front();
+            true
+        } else {
+            false
+        };
+        q.damage.push_back((rect, msg));
+        self.cv.notify_one();
+        shed
+    }
+
+    /// Consumer (damage-lane drain): block for the next (rect, payload) pair; `None` once closed
+    /// and drained. Independent of the video and control FIFOs — the three lanes map to the
+    /// three QUIC surfaces (reliable bidi video, reliable bidi control, unreliable datagram
+    /// damage), and each is drained on its own sink by the transport.
+    #[cfg(feature = "transport-webtransport")]
+    fn pop_damage(&self) -> Option<(crate::damage::DamageRect, Arc<[u8]>)> {
+        let mut q = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            if let Some(m) = q.damage.pop_front() {
+                return Some(m);
+            }
+            if q.closed {
+                return None;
+            }
+            q = self.cv.wait(q).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+
     /// Wake the send thread and make it exit (it drains nothing further).
     fn close(&self) {
         let mut q = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         q.closed = true;
         q.items.clear();
         q.control.clear();
+        #[cfg(feature = "transport-webtransport")]
+        q.damage.clear();
         self.cv.notify_all();
     }
 }
@@ -1168,6 +1311,52 @@ impl Hub {
             c.q.push_control(Arc::clone(&msg));
             true
         });
+    }
+
+    /// Broadcast one already-framed access unit to every client, **tagged with the damage rect** the
+    /// tile covers so the per-session `DamageLane` task in [`crate::wt_server`] can ship it as a
+    /// [`proto::damage::Datagram::DamageTile`] on the QUIC unreliable surface instead of as a
+    /// full P-frame on the reliable bidi. Mirrors [`Hub::broadcast`] semantically — same lock,
+    /// same `last_keyframe` cache update for `keyframe=true`, same dead-client eviction — but
+    /// lands the message in each client's damage FIFO (`push_damage`), not the video FIFO.
+    ///
+    /// Today this method has **no production caller**. Producer-side tile slicing (the encoder
+    /// clamping each AU to its damage rect and routing the resulting tile through here) is the
+    /// next v1 milestone and is tracked under audit 38 §4.1; this method exists now so the
+    /// per-session task and the wire type can be exercised end-to-end without an encoder-side
+    /// prototype. The unit test in `tests::broadcast_with_damage_enqueues_to_subscribers` calls
+    /// it directly with a synthetic tile and asserts both subscribers receive the rect+payload.
+    #[cfg(feature = "transport-webtransport")]
+    pub fn broadcast_with_damage(
+        &self,
+        msg: Vec<u8>,
+        rect: crate::damage::DamageRect,
+        keyframe: bool,
+    ) {
+        let msg: Arc<[u8]> = Arc::from(msg.into_boxed_slice());
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if keyframe {
+            st.last_keyframe = Some(Arc::clone(&msg));
+        }
+        let mut shed = false;
+        st.clients.retain(|c| {
+            if !c.alive.load(Ordering::Acquire) {
+                c.q.close();
+                return false;
+            }
+            if c.q.push_damage(rect, Arc::clone(&msg)) {
+                shed = true;
+            }
+            true
+        });
+        drop(st);
+        // The damage FIFO has its own bounded cap (`MAX_DAMAGE_QUEUE`) and shed policy
+        // (drop-oldest-to-make-room). Forcing an IDR on a shed damage queue would mean respawning
+        // ffmpeg on the vfio-user callback thread — same stall rationale as `broadcast`. The shed
+        // client recovers at the next periodic IDR (~2s) which costs the callback thread nothing.
+        if shed {
+            log::debug!("infiniPixel: slow client shed its damage backlog; resyncs at next periodic IDR");
+        }
     }
 
     /// Forget the cached keyframe (call when the encoder is re-created for a new
@@ -2626,6 +2815,161 @@ mod tests {
         assert_eq!(q.pop_control().as_deref(), Some([0xC1u8].as_slice()));
         assert_eq!(q.pop_control().as_deref(), Some([0xC2u8].as_slice()));
         assert_eq!(q.pop().as_deref(), Some([0xAAu8].as_slice()));
+    }
+
+    #[test]
+    #[cfg(feature = "transport-webtransport")]
+    fn datagram_damage_tile_encode_writes_16_byte_rect_then_payload() {
+        // Wire contract: the QUIC unreliable surface ships a damage tile as 4× u32 LE
+        // (`x`, `y`, `w`, `h`) followed by the framed XIPI payload. Round-trip via
+        // `Datagram::DamageTile::encode` + `decode` must preserve the rect bytes byte-for-byte
+        // and the payload bytes byte-for-byte.
+        use proto::damage::{Datagram, HEADER_LEN as DT_HEADER_LEN};
+        let rect = crate::damage::DamageRect { x: 0x0102_0304, y: 0x0506_0708, w: 0x090a_0b0c, h: 0x0d0e_0f10 };
+        let payload_bytes: &[u8] = &[0xDE, 0xAD, 0xBE, 0xEF, 0xCA, 0xFE];
+        let dt = Datagram::DamageTile {
+            x: rect.x, y: rect.y, w: rect.w, h: rect.h,
+            payload: Arc::from(payload_bytes),
+        };
+        let bytes = dt.encode();
+        assert_eq!(bytes.len(), DT_HEADER_LEN + payload_bytes.len(),
+            "encoded length must be HEADER_LEN + payload.len()");
+        let mut expected = Vec::with_capacity(DT_HEADER_LEN + payload_bytes.len());
+        expected.extend_from_slice(&rect.x.to_le_bytes());
+        expected.extend_from_slice(&rect.y.to_le_bytes());
+        expected.extend_from_slice(&rect.w.to_le_bytes());
+        expected.extend_from_slice(&rect.h.to_le_bytes());
+        expected.extend_from_slice(payload_bytes);
+        assert_eq!(bytes, expected, "wire shape must match the documented LE rect prefix");
+        // The re-projected `rect()` accessor must yield the same rect.
+        let projected = dt.rect();
+        assert_eq!(projected, rect);
+    }
+
+    #[test]
+    #[cfg(feature = "transport-webtransport")]
+    fn push_damage_then_pop_damage_round_trips() {
+        // The third FIFO on ClientQueueInner (audit 38 horizon δ) must hand the producer's rect
+        // and payload back to the consumer with no transformation. Independent of video and
+        // control lanes — push a video frame and a control message in between to prove FIFO order
+        // is preserved per lane.
+        let q = ClientQueue::new();
+        let rect_a = crate::damage::DamageRect { x: 10, y: 20, w: 32, h: 32 };
+        let rect_b = crate::damage::DamageRect { x: 100, y: 200, w: 64, h: 64 };
+        let payload_a: Arc<[u8]> = Arc::from([0xA1u8, 0xA2].as_slice());
+        let payload_b: Arc<[u8]> = Arc::from([0xB1u8, 0xB2, 0xB3].as_slice());
+
+        // Interleave with video + control traffic — none of it must perturb damage ordering.
+        assert!(!q.push_damage(rect_a, Arc::clone(&payload_a)));
+        assert!(!q.push(Arc::from([0xAAu8].as_slice()), false));
+        q.push_control(Arc::from([0xC0u8].as_slice()));
+        assert!(!q.push_damage(rect_b, Arc::clone(&payload_b)));
+
+        let (got_a, got_pa) = q.pop_damage().expect("first damage tile queued");
+        assert_eq!(got_a, rect_a);
+        assert_eq!(got_pa.as_ref(), payload_a.as_ref());
+
+        // Drain the other lanes in between to prove damage order is independent.
+        assert_eq!(q.pop_control().as_deref(), Some([0xC0u8].as_slice()));
+        assert_eq!(q.pop().as_deref(), Some([0xAAu8].as_slice()));
+
+        let (got_b, got_pb) = q.pop_damage().expect("second damage tile queued");
+        assert_eq!(got_b, rect_b);
+        assert_eq!(got_pb.as_ref(), payload_b.as_ref());
+    }
+
+    #[test]
+    #[cfg(feature = "transport-webtransport")]
+    fn push_damage_at_max_drops_oldest_tile() {
+        // MAX_DAMAGE_QUEUE is 32; the (n+1)th push evicts the 0th tile so the freshest tile
+        // lands first (browser tile-decoder overlaps overwrite older tiles inside the new
+        // rect's bbox anyway — see `push_damage` rationale). Verify the cap+eviction contract.
+        let q = ClientQueue::new();
+        // Push MAX_DAMAGE_QUEUE + 3 entries; the first 3 must be evicted.
+        for i in 0..(MAX_DAMAGE_QUEUE + 3) {
+            let rect = crate::damage::DamageRect { x: i as u32, y: 0, w: 1, h: 1 };
+            let p: Arc<[u8]> = Arc::from([i as u8].as_slice());
+            let _ = q.push_damage(rect, p);
+        }
+        // Drain; index 0..3 evicted, indices 3..MAX_DAMAGE_QUEUE+3-1 should remain.
+        for i in 3..(MAX_DAMAGE_QUEUE + 3) {
+            let (rect, payload) = q.pop_damage().expect("queued tile");
+            assert_eq!(rect.x as usize, i, "tile {i} should arrive at index {i}");
+            assert_eq!(payload.as_ref(), &[i as u8]);
+        }
+        // Close the queue so the final pop_damage below returns None instead of blocking
+        // on the Condvar (pop_damage blocks while the queue is open and empty, by contract).
+        q.close();
+        assert!(q.pop_damage().is_none());
+    }
+
+    #[test]
+    #[cfg(feature = "transport-webtransport")]
+    fn close_after_push_damage_ends_pop_damage_with_none() {
+        // `close()` must wake every blocking pop on every FIFO and make them return None.
+        // The damage FIFO's `pop_damage` is a blocking Condvar wait; closing must not deadlock.
+        let q = ClientQueue::new();
+        q.push_damage(
+            crate::damage::DamageRect { x: 1, y: 2, w: 3, h: 4 },
+            Arc::from([0xFFu8].as_slice()),
+        );
+        q.close();
+        // The queued tile must be discarded by close (mirrors the existing close contract
+        // for `items` and `control`).
+        assert!(q.pop_damage().is_none());
+    }
+
+    #[test]
+    #[cfg(feature = "transport-webtransport")]
+    fn broadcast_with_damage_enqueues_to_subscribers() {
+        // Verifies `Hub::broadcast_with_damage` reaches every registered client's damage FIFO
+        // with the rect and the payload. Two clients, one broadcast, both must see the tile.
+        use crate::damage::DamageRect;
+        let hub = Hub::new();
+        let q1 = ClientQueue::new();
+        let q2 = ClientQueue::new();
+        let alive1 = Arc::new(AtomicBool::new(true));
+        let alive2 = Arc::new(AtomicBool::new(true));
+        hub.state.lock().unwrap().clients.push(Client { q: Arc::clone(&q1), alive: Arc::clone(&alive1) });
+        hub.state.lock().unwrap().clients.push(Client { q: Arc::clone(&q2), alive: Arc::clone(&alive2) });
+
+        let rect = DamageRect { x: 17, y: 19, w: 23, h: 29 };
+        let payload: Vec<u8> = (0..8u8).collect();
+        hub.broadcast_with_damage(payload.clone(), rect, true);
+
+        // Both subscribers receive the rect+payload.
+        let (got1_rect, got1_payload) = q1.pop_damage().expect("client1 damage tile");
+        let (got2_rect, got2_payload) = q2.pop_damage().expect("client2 damage tile");
+        assert_eq!(got1_rect, rect);
+        assert_eq!(got2_rect, rect);
+        assert_eq!(got1_payload.as_ref(), payload.as_slice());
+        assert_eq!(got2_payload.as_ref(), payload.as_slice());
+
+        // Keyframe cache should be populated (mirrors Hub::broadcast for keyframe=true).
+        let st = hub.state.lock().unwrap();
+        assert!(st.last_keyframe.is_some(),
+            "broadcast_with_damage(keyframe=true) must populate last_keyframe cache");
+    }
+
+    #[test]
+    #[cfg(feature = "transport-webtransport")]
+    fn broadcast_with_damage_skips_dead_client() {
+        // A dead client (alive=false) must be evicted on broadcast_with_damage just like
+        // broadcast / broadcast_control. The remaining client still receives the tile.
+        use crate::damage::DamageRect;
+        let hub = Hub::new();
+        let q1 = ClientQueue::new();
+        let q2 = ClientQueue::new();
+        let alive1 = Arc::new(AtomicBool::new(false)); // dead at registration
+        let alive2 = Arc::new(AtomicBool::new(true));
+        hub.state.lock().unwrap().clients.push(Client { q: Arc::clone(&q1), alive: Arc::clone(&alive1) });
+        hub.state.lock().unwrap().clients.push(Client { q: Arc::clone(&q2), alive: Arc::clone(&alive2) });
+
+        hub.broadcast_with_damage(vec![0xFFu8], DamageRect { x: 0, y: 0, w: 16, h: 16 }, false);
+        // q1 must have been closed (and discarded from the client list).
+        assert!(q1.pop_damage().is_none(), "dead client's queue should be closed");
+        assert!(q2.pop_damage().is_some(), "alive client still receives the tile");
+        assert_eq!(hub.client_count(), 1, "dead client evicted");
     }
 
     #[test]
