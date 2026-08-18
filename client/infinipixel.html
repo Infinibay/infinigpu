@@ -65,6 +65,15 @@ const PLANE_MAGIC = 0x4c504958, PLANE_HDR = 36;
 const P_OP = { DEFINE: 1, MOVE: 2, DATA: 3, DESTROY: 4 };
 const P_KIND_CURSOR = 1;
 const P_FLAG = { VISIBLE: 1, PREMULTIPLIED: 2 };
+// 1-byte control-lane markers (mirror of `infinigpu_pixel::proto::control` in
+// crates/infinigpu-pixel/src/lib.rs). These arrive on the SAME sink as plane
+// sideband — WebSocket control merge, WebTransport control bidi — so we dispatch
+// on length === 1 BEFORE the 4-byte magic check, then return so the magic parser
+// never sees the byte. GDR_PRIME is the "expect IDR soon" hint: the Hub asked
+// the encoder to respawn so the next AU is a fresh IDR; we drop pending
+// non-keyframe frames and wait for the keyframe rather than handing the
+// decoder stale deltas across its rebuild.
+const CONTROL_GDR_PRIME = 0xA1;
 const q = new URLSearchParams(location.search);
 const port = q.get('port') || '8090';
 const host = q.get('host') || location.hostname || '127.0.0.1';
@@ -295,6 +304,19 @@ ws.onerror = () => { dot.className = 'dot err'; show('Cannot reach <code>ws://' 
 
 ws.onmessage = (ev) => {
   const dv = new DataView(ev.data), u8 = new Uint8Array(ev.data);
+  // Control-lane 1-byte markers (audit 36 + v1 surface #4 GDR priming). Dispatch on
+  // length BEFORE the 4-byte magic check — a 1-byte message has no valid magic
+  // and the magic parser would silently drop it otherwise.
+  if (u8.length === 1) {
+    if (u8[0] === CONTROL_GDR_PRIME) {
+      // Reset the decoder so the next AU (a fresh IDR the encoder is about to
+      // emit in response to `Hub::request_keyframe()`) configures cleanly.
+      // Mirrors the `seq < lastSeq` branch below — this one is server-driven.
+      if (configured) resetDecoder('server priming');
+      show('Priming decoder (expecting IDR)…');
+    }
+    return;
+  }
   const magic = dv.getUint32(0, true);
   if (magic === PLANE_MAGIC) { handlePlane(dv, u8); return; }   // cursor sideband — never decoded
   if (magic !== MAGIC) return;         // defense in depth: never offset-parse a non-XIPI message
