@@ -353,15 +353,17 @@ If any of those expectations are wrong, fix that before resuming §7.
 > decoder → replay → ICD, with `MAX_STORAGE_BUFFERS=32`), closed the
 > three pre-existing decoder test regressions at `18d3c28`, hardened
 > the production process boundary (`dde7cd1`), and started the
-> VKD3D-Proton prerequisite chain on the host replay device (7 slices:
+> VKD3D-Proton prerequisite chain on the host replay device (8 slices:
 > `ac8a976` EDS, `9fe4ae6` vk12 memory model, `9dd93e4` vk12 buffer
 > device address, `ac746a5` maintenance4, `8c7b849` shader_integer_dot
-> product, `1b104ba` create_renderpass2, `c26f074` depth_stencil_resolve
-> — last two collapsed to 2 touches because the `createRenderpass2` /
-> `depthStencilResolve` bits are not on `PhysicalDeviceVulkan12Features`
-> in ash 0.38, and the spec says each is implicit when its EXT is in
-> `enabled_extension_names`).
+> product, `1b104ba` create_renderpass2, `c26f074` depth_stencil_resolve,
+> `17b48a6` multiview — last three collapsed to 2 touches because the
+> `createRenderpass2` / `depthStencilResolve` / `multiview` bits are not on
+> `PhysicalDeviceVulkan12Features` in ash 0.38, and the spec says each is
+> implicit when its EXT is in `enabled_extension_names` — multiview is the
+> lone 1.1 feature in the chain, and the existing code uses Vulkan12Features
+> rather than Vulkan11Features, so the runtime required-check is the source
+> of truth for the bit there).
 > Next horizon: continue the prerequisite chain (§7 Option E,
-> 3 items remaining: multiview / draw_indirect_count / sync2
-> entry-points) or run physical-lab validation (§7 Option D,
-> needs the GPU VM lab).
+> 2 items remaining: draw_indirect_count / sync2 entry-points)
+> or run physical-lab validation (§7 Option D, needs the GPU VM lab).
