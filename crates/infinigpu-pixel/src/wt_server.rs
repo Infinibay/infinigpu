@@ -516,11 +516,15 @@ pub async fn serve(
                         //   request_keyframe() call is also already wired inside
                         //   register_client (lib.rs:1204) — nothing to do here.
                         //
-                        // TODO(5) WebGL composite surface: when
-                        //   `proto::plane::op::WEBGL_COMPOSITE` lands,
-                        //   forward it through the same per-session task
-                        //   so the browser can promote the plane into its
-                        //   own `<canvas>`.
+                        // v1 surface #5 (WEBGL_COMPOSITE — landed foundation):
+                        //   when an incoming datagram parses as a plane header
+                        //   with `op == WEBGL_COMPOSITE`, forward the body
+                        //   verbatim on the same `send_datagram` surface the v0
+                        //   echo uses. The browser promotes the body into its
+                        //   own `<canvas>`; the server stays a thin relay. The
+                        //   full relay-to-all-clients fan-out (and any
+                        //   Hub-side caching) is a follow-on step that lands
+                        //   once the browser side learns to render the plane.
                         tokio::spawn(async move {
                             // Per-session damage classifier. State is local
                             // to this task; the router is `Send` but not
@@ -531,6 +535,45 @@ pub async fn serve(
                                     Ok(datagram) => {
                                         let payload = datagram.payload();
                                         let size = payload.len();
+                                        // v1 surface #5: WEBGL_COMPOSITE.
+                                        // If the datagram parses as a plane
+                                        // header whose op is WEBGL_COMPOSITE,
+                                        // echo it back on the unreliable
+                                        // datagram surface (same routing as
+                                        // the v0 path below) so the browser
+                                        // can promote the body into its own
+                                        // `<canvas>`. The server stays a thin
+                                        // relay — a per-Hub fan-out is a
+                                        // follow-on step.
+                                        if size >= crate::proto::plane::HEADER_LEN {
+                                            if let Some(plane_hdr) =
+                                                crate::PlaneHeader::parse(payload.as_ref())
+                                            {
+                                                if plane_hdr.op
+                                                    == crate::proto::plane::op::WEBGL_COMPOSITE
+                                                {
+                                                    if session
+                                                        .send_datagram(payload.as_ref())
+                                                        .is_ok()
+                                                    {
+                                                        log::info!(
+                                                            "infiniPixel WebTransport: webgl_composite forwarded \
+                                                             (peer={peer}, size={size}, conn={conn_idx}, \
+                                                             payload_len={})",
+                                                            plane_hdr.payload_len
+                                                        );
+                                                    } else {
+                                                        log::warn!(
+                                                            "infiniPixel WebTransport: webgl_composite send \
+                                                             failed (peer={peer}, size={size}, \
+                                                             conn={conn_idx}) — ending loop"
+                                                        );
+                                                        break;
+                                                    }
+                                                    continue;
+                                                }
+                                            }
+                                        }
                                         // v1 surface #3: damage lanes. If
                                         // the payload parses as a
                                         // little-endian `DamageRect`, route

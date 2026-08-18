@@ -107,6 +107,11 @@ pub mod proto {
             pub const DATA: u8 = 3;
             /// Header only — tear the plane down.
             pub const DESTROY: u8 = 4;
+            /// WebGL composite payload (an opaque GPU-composited frame the browser
+            /// can promote to its own `<canvas>`). Routed like `DATA` — forwarded
+            /// verbatim through the per-session task so the server stays a thin
+            /// relay. v1 surface #5 (see `wt_server.rs`).
+            pub const WEBGL_COMPOSITE: u8 = 5;
         }
         /// Plane kind ([`super::super::PlaneHeader::plane_kind`]).
         pub mod kind {
@@ -279,7 +284,7 @@ impl FrameHeader {
 ///  off size field
 ///   0   4   magic ("XIPL", LE u32)
 ///   4   1   version
-///   5   1   op          (DEFINE=1 | MOVE=2 | DATA=3 | DESTROY=4)
+///   5   1   op          (DEFINE=1 | MOVE=2 | DATA=3 | DESTROY=4 | WEBGL_COMPOSITE=5)
 ///   6   1   plane_kind  (CURSOR=1 | VIDEO=2)
 ///   7   1   flags       (bit0 VISIBLE | bit1 PREMULTIPLIED | bit2 WARP | bit3 RELATIVE)
 ///   8   4   plane_id (LE u32; 0 reserved = cursor)
@@ -2471,6 +2476,41 @@ mod tests {
         // Too-short / wrong-magic → None.
         assert!(PlaneHeader::parse(&b[..20]).is_none());
         assert!(PlaneHeader::parse(&[0u8; proto::plane::HEADER_LEN]).is_none());
+    }
+
+    #[test]
+    fn plane_header_webgl_composite_round_trips() {
+        // v1 surface #5: WEBGL_COMPOSITE is the wire op the server forwards as a
+        // thin relay so the browser can promote the body into its own <canvas>.
+        // The wire contract must round-trip through PlaneHeader::parse — the
+        // constant and the parser agree byte-for-byte on the op field.
+        let h = PlaneHeader {
+            op: proto::plane::op::WEBGL_COMPOSITE,
+            plane_kind: proto::plane::kind::VIDEO,
+            flags: 0,
+            plane_id: 7,
+            codec_or_format: proto::codec::H264,
+            z_order: 3,
+            width: 1920,
+            height: 1080,
+            hot_x: 0,
+            hot_y: 0,
+            pos_x: 0,
+            pos_y: 0,
+            payload_len: 1920 * 1080 * 4, // opaque GPU-composited frame
+        };
+        let b = h.to_bytes();
+        assert_eq!(b.len(), proto::plane::HEADER_LEN);
+        // Byte 5 carries the op; the parser must see WEBGL_COMPOSITE (5), not
+        // confuse it with any existing op (DEFINE=1 .. DESTROY=4).
+        assert_eq!(b[5], proto::plane::op::WEBGL_COMPOSITE);
+        let p = PlaneHeader::parse(&b).expect("parse a valid WEBGL_COMPOSITE header");
+        assert_eq!(p, h);
+        assert_eq!(p.op, proto::plane::op::WEBGL_COMPOSITE);
+        assert_ne!(p.op, proto::plane::op::DEFINE);
+        assert_ne!(p.op, proto::plane::op::MOVE);
+        assert_ne!(p.op, proto::plane::op::DATA);
+        assert_ne!(p.op, proto::plane::op::DESTROY);
     }
 
     #[test]
