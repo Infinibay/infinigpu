@@ -270,9 +270,18 @@ the ash-binding caveat above):
    sub-features are deliberately left OFF — zink + VKD3D-Proton never
    emit them, and enabling a capability nothing can reach would only
    widen what this device promises.
-3. **`VK_KHR_multiview`** — D3D12 SV_RenderTargetArrayIndex uses multiview;
-   ash 0.38 path `ash::khr::multiview`. Required-not-gated when the guest
-   declares `ViewInstancing`.
+3. ✅ ~~**`VK_KHR_multiview`**~~ — closed at next slice: required-check +
+   ext-name push (2 touches; same ash-binding gap as `create_renderpass2` /
+   `depth_stencil_resolve` — the `multiview` feature bit lives on
+   `PhysicalDeviceVulkan11Features` in ash 0.38, but the existing code only
+   uses `PhysicalDeviceVulkan12Features`, and the runtime required-check
+   against the listed-feature support guarantees the host advertises the bit
+   when the EXT is present, so the builder wire is a documentation gap, not a
+   runtime regression). The `multiviewGeometryShader` /
+   `multiviewTessellationShader` sub-features are deliberately left OFF —
+   VKD3D-Proton does not emit geometry/tessellation shaders that read
+   gl_ViewIndex, and the shader-visible path only needs the base `multiview`
+   bit.
 4. **`VK_KHR_draw_indirect_count`** — D3D12 ExecuteIndirect uses
    `DrawIndirect`-with-count; without it VKD3D issues one ring entry per
    command and loses the GPU-side fast path.

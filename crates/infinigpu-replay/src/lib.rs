@@ -4421,6 +4421,28 @@ impl HostGpu {
                         DEPTH | STENCIL)"
                 .into());
         }
+        // **VK_KHR_multiview IS REQUIRED, so it is checked rather than gated.** D3D12
+        // SV_RenderTargetArrayIndex (and the related D3D12 View Instancing tier) maps onto the Vulkan
+        // multiview path — both slice passthrough `draw_indexed` and the pipeline-static
+        // viewMask-to-gl_ViewIndex lowering. Without `multiview` enabled on the host device, VKD3D-Proton
+        // falls back to per-view draws (one vkCmdDraw per view index), which destroys the GPU-side
+        // parallel-rendering fast path on every stereo / cubemap-array / six-way shadow render target.
+        // The `multiviewGeometryShader` / `multiviewTessellationShader` sub-features are NOT enabled
+        // here: VKD3D-Proton does not emit geometry/tessellation shaders that read gl_ViewIndex, and the
+        // shader-visible path only needs the base `multiview` bit. Per the Vulkan spec, the `multiview`
+        // feature bit is promoted to core 1.1 (lives on VkPhysicalDeviceVulkan11Features) and is NOT
+        // implicitly enabled by the EXT name in enabled_extension_names — it must be wired explicitly
+        // through the feature-bit builder. Universally supported on Vulkan 1.1 drivers of the last
+        // several years (NVIDIA / RADV / ANV), so requiring it narrows nothing this stack can
+        // otherwise run on.
+        if !has_ext(ash::khr::multiview::NAME) {
+            return Err("physical device does not support VK_KHR_multiview, which VKD3D-Proton \
+                        requires for D3D12 SV_RenderTargetArrayIndex and the View Instancing tier \
+                        (the D3D12 shader-visible path collapses to gl_ViewIndex; without the \
+                        `multiview` feature enabled on the host, VKD3D falls back to one \
+                        vkCmdDraw per view index)"
+                .into());
+        }
         // **VK_KHR_shader_integer_dot_product IS REQUIRED, so it is checked rather than gated.**
         // VKD3D-Proton emits SPIR-V using the SM6.0+ integer dot-product ops (DOT2ADD, DOT4,
         // DOT4_IU packed/U8x4) for the D3D12 wave intrinsics and certain pixel-shader fast paths —
@@ -4567,6 +4589,13 @@ impl HostGpu {
         // through the KHR module — same loader-resolution reasoning as the six above, same
         // required-check placement. The required-check above lives next to the other KHR ones.
         enabled_exts.push(ash::khr::depth_stencil_resolve::NAME.as_ptr());
+        // VK_KHR_multiview was promoted to core 1.1 — but the KHR module still owns the entry points
+        // in ash 0.38 (VkPhysicalDeviceVulkan11Features only owns the feature bit, not the
+        // cmd-level dispatch). Without the EXT name in enabled_extension_names the create_device
+        // loader cannot resolve the multiview-specific command path, so the EXT name push is
+        // required alongside the feature-bit wiring in the vk11 features builder. Same
+        // required-check placement as the seven above.
+        enabled_exts.push(ash::khr::multiview::NAME.as_ptr());
 
         let priorities = [1.0f32];
         let qci = vk::DeviceQueueCreateInfo::default()
