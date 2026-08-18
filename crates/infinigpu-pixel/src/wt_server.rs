@@ -506,10 +506,15 @@ pub async fn serve(
                         // routing decision is deterministic and parseable
                         // from the logs.
                         //
-                        // TODO(4) GDR priming: call
-                        //   `hub.request_keyframe()` on join, then send a
-                        //   targeted GDR burst over the reliable stream
-                        //   rather than waiting for the encoder's next IDR.
+                        // v1 surface #4 (GDR priming — closed): the wire-level
+                        //   "expect IDR soon" hint lives on the control FIFO the
+                        //   Hub primes at registration; see `Hub::register_client`
+                        //   and `proto::control::GDR_PRIME`. The browser reads
+                        //   it as a 1-byte marker before the 4-byte magic
+                        //   parser and resets its decoder, so the encoder's
+                        //   respawned IDR configures cleanly. The encoder-side
+                        //   request_keyframe() call is also already wired inside
+                        //   register_client (lib.rs:1204) — nothing to do here.
                         //
                         // TODO(5) WebGL composite surface: when
                         //   `proto::plane::op::WEBGL_COMPOSITE` lands,

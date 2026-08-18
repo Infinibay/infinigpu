@@ -70,6 +70,20 @@ pub mod proto {
         pub const KEYFRAME: u8 = 1 << 0;
     }
 
+    /// The **control-lane wire markers**. These are 1-byte messages on the SAME
+    /// FIFO as plane sideband (audit 36) — no 4-byte magic, no length prefix,
+    /// just a single byte the browser dispatches on length === 1. They ride the
+    /// WebTransport `control` bidi (and the WebSocket control merge) so a
+    /// video-shed event never drops them. `GDR_PRIME` is the
+    /// "expect an IDR soon" hint the Hub enqueues onto the control lane at
+    /// registration time — the encoder has been asked to respawn so the next
+    /// AU is a fresh IDR, and the browser uses the hint to drop pending
+    /// non-keyframe frames so it doesn't accumulate stale deltas across the
+    /// decoder rebuild that follows.
+    pub mod control {
+        pub const GDR_PRIME: u8 = 0xA1;
+    }
+
     /// The **plane sideband** protocol (see `docs/adr/CLIENT-PLANE-COMPOSITOR.md`). A typed
     /// op-family multiplexed onto the same WebSocket as video frames. A message whose first four
     /// bytes are [`plane::MAGIC`] (`"XIPL"`, distinct from the video [`MAGIC`] `"XIPI"`) is routed
@@ -1201,6 +1215,13 @@ impl Hub {
                 alive: Arc::clone(&alive),
             });
         }
+        // Wire-level "expect IDR soon" hint (v1 surface #4: GDR priming — see the TODO(4) at
+        // `wt_server.rs:509`). Pushed OUTSIDE the Hub lock but BEFORE `request_keyframe()` so the
+        // byte is in the control FIFO by the time the encoder's next AU is broadcast — the
+        // browser sees `0xA1` and resets/resyncs before any non-keyframe frame arrives. The byte
+        // lives on the same FIFO as plane sideband; it bypasses the video shed gate by design,
+        // so an in-flight video overflow cannot suppress it.
+        q.push_control(Arc::from([proto::control::GDR_PRIME].as_slice()));
         self.request_keyframe();
         Some((q, alive))
     }
@@ -2628,6 +2649,27 @@ mod tests {
         assert_eq!(second.len(), proto::plane::HEADER_LEN, "MOVE is header-only");
         assert_eq!(PlaneHeader::parse(&first).unwrap().op, proto::plane::op::DEFINE);
         assert_eq!(PlaneHeader::parse(&second).unwrap().op, proto::plane::op::MOVE);
+    }
+
+    #[cfg(feature = "transport-webtransport")]
+    #[test]
+    fn register_client_queues_gdr_prime_sentinel() {
+        // The wire-level "expect IDR soon" hint must be on the control FIFO the moment
+        // `register_client` returns — the WebTransport control bidi drains it before
+        // any video AU, so the browser can resync before the encoder's respawned IDR
+        // arrives. See `Hub::register_client` and `wt_server.rs` TODO(4).
+        let hub = Hub::new();
+        let (q, _alive) = hub.register_client().expect("register_client accepts a fresh hub");
+
+        // The control FIFO is independent of the video FIFO (audit 36). Pop_control returns
+        // the GDR_PRIME byte BEFORE any cached keyframe — the only thing `register_client`
+        // pushed into `control` for this fresh hub is the sentinel.
+        let got = q.pop_control().expect("GDR_PRIME sentinel is queued on join");
+        assert_eq!(
+            got.as_ref(),
+            &[proto::control::GDR_PRIME],
+            "1-byte GDR_PRIME sentinel must be the first control message a fresh joiner sees"
+        );
     }
 
     #[test]
