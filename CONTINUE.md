@@ -296,10 +296,19 @@ the ash-binding caveat above):
    contract. D3D12 ExecuteIndirect uses `DrawIndirect`-with-count; without
    it VKD3D issues one ring entry per command and loses the GPU-side
    fast path.
-5. **`VK_KHR_synchronization2` extension entry-points (core feature was
-   wired at `9fe4ae6`; only the KHR module's `cmd_pipeline_barrier2` /
-   `queue_submit2` entry-points remain)** — same loader-resolution
-   pattern as `ac8a976` / `ac746a5` / `8c7b849`.
+5. ✅ ~~**`VK_KHR_synchronization2` extension entry-points**~~ — closed
+   at `2c7aac1`: required-check + ext-name push (2 touches; same
+   loader-resolution pattern as the four preceding slices in this chain;
+   the core feature was wired at `9fe4ae6`, leaving only the KHR module's
+   `cmd_pipeline_barrier2` / `queue_submit2` entry-points on the device,
+   which the EXT name push lets the create_device loader resolve). The
+   Vulkan spec says the EXT name alone does NOT implicitly enable the
+   `synchronization2` bit — it must be wired through the `vk12` features
+   builder, which `9fe4ae6` already does; the EXT name push at `2c7aac1`
+   is only so the loader can resolve the entry points. D3D12 fence-against-
+   previous-frame and queue-fence signaling chains rely on `vkQueueSubmit2`
+   for the structured-pNext chain; without the KHR entry points VKD3D must
+   fall back to the core 1.0 path and lose the structured future semantics.
 
 The pattern for each one is identical and self-contained. Pick one,
 execute it, commit, advance §7 here.
@@ -377,8 +386,20 @@ If any of those expectations are wrong, fix that before resuming §7.
 > in the chain, and the existing code uses Vulkan12Features rather than
 > Vulkan11Features, so the runtime required-check is the source of truth
 > for the bit there).
-> Next horizon: continue the prerequisite chain (§7 Option E,
-> 1 item remaining: sync2 entry-points, the KHR module's
-> `cmd_pipeline_barrier2` / `queue_submit2` after the core feature
-> wired at `9fe4ae6`)
-> or run physical-lab validation (§7 Option D, needs the GPU VM lab).
+> Next horizon: §7 Option E (VKD3D-Proton prerequisite chain) is closed
+> end-to-end (`ac8a976` EDS, `9fe4ae6` vk12 memory model, `9dd93e4` vk12
+> buffer device address, `ac746a5` maintenance4, `8c7b849`
+> shader_integer_dot_product, `1b104ba` create_renderpass2, `c26f074`
+> depth_stencil_resolve, `17b48a6` multiview, `2170fa4` draw_indirect_count,
+> `2c7aac1` synchronization2 — last five collapsed to 2 touches because the
+> `createRenderpass2` / `depthStencilResolve` / `drawIndirectCount` /
+> `synchronization2` bits are not on `PhysicalDeviceVulkan12Features` in
+> ash 0.38 (or only own the feature bit, not the entry points), and the
+> spec says each is implicit when its EXT is in `enabled_extension_names` —
+> multiview is the lone 1.1 feature in the chain, and the existing code
+> uses Vulkan12Features rather than Vulkan11Features, so the runtime
+> required-check is the source of truth for the bit there).
+> Pending-work.md item C (TODO(5) at `wt_server.rs:514`, WebGL composite
+> surface — `proto::plane::op::WEBGL_COMPOSITE` forward through the
+> per-session task) is the next concrete deliverable, or run physical-lab
+> validation (§7 Option D, needs the GPU VM lab).
