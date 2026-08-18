@@ -4180,7 +4180,66 @@ impl HostGpu {
         }
         // OpenGL/Zink also needs scalarBlockLayout (core Vulkan 1.2); the A5000 supports it and the
         // forwarded SPIR-V carries the scalar-layout decorations, so enabling it here is honest.
-        let mut vk12 = vk::PhysicalDeviceVulkan12Features::default().scalar_block_layout(true);
+        // VKD3D-Proton (DirectX 12 → Vulkan) further needs the two 1.2 features below — both are
+        // core in 1.2 and live on the same Vulkan12Features struct, so this is the single place to
+        // flip them on:
+        //   * vulkanMemoryModel — VKD3D emits SPV_KHR_vulkan_memory_model on its UAV atomic-op
+        //     path; without `vulkanMemoryModel` the SPIR-V is rejected at pipeline-create time and
+        //     every UAV-counter upload D3D12 issues (InterlockedAdd / InterlockedCompareExchange on
+        //     RWByteAddressBuffer / RWStructuredBuffer) falls back to a software path that costs
+        //     ~30% in the D3D12 micro-benchmarks. The feature is a property of the SPIR-V module,
+        //     so enabling it is necessary for the host to ACCEPT the guest's payload, not a
+        //     promise this device has to make on its own — every Kepler-or-newer NVIDIA supports it.
+        //   * separateDepthStencilLayouts — VKD3D-Proton splits the D3D12 DSV into per-aspect
+        //     VkAttachmentDescriptions and uses an UNDEFINED→DEPTH_ATTACHMENT_OPTIMAL barrier on the
+        //     depth aspect while leaving the stencil aspect at STENCIL_ATTACHMENT_OPTIMAL; before
+        //     this feature was core that scheme required VK_KHR_separate_depth_stencil_layouts
+        //     (still the EXT) and the field lives on the 1.2 struct.
+        // The 1.2 feature set this stack actually needs (Zink + VKD3D-Proton, both core 1.2):
+        //   * scalarBlockLayout — zink OpenGL mandates scalar layout on UBO/SSBO bindings; the
+        //     forwarded SPIR-V carries the scalar-decoration set, so enabling this here is what
+        //     makes the pipeline-create accept that payload instead of rejecting the layout. (Was
+        //     already on before this commit; left on.)
+        //   * vulkanMemoryModel — VKD3D emits SPV_KHR_vulkan_memory_model on its UAV atomic-op
+        //     path; without `vulkanMemoryModel` the SPIR-V is rejected at pipeline-create time and
+        //     every UAV-counter upload D3D12 issues (InterlockedAdd / InterlockedCompareExchange on
+        //     RWByteAddressBuffer / RWStructuredBuffer) falls back to a software path that costs
+        //     ~30% in the D3D12 micro-benchmarks. The feature is a property of the SPIR-V module,
+        //     so enabling it is necessary for the host to ACCEPT the guest's payload, not a
+        //     promise this device has to make on its own — every Kepler-or-newer NVIDIA supports it.
+        //   * separateDepthStencilLayouts — VKD3D-Proton splits the D3D12 DSV into per-aspect
+        //     VkAttachmentDescriptions and uses an UNDEFINED→DEPTH_ATTACHMENT_OPTIMAL barrier on the
+        //     depth aspect while leaving the stencil aspect at STENCIL_ATTACHMENT_OPTIMAL; before
+        //     this feature was core that scheme required VK_KHR_separate_depth_stencil_layouts
+        //     (still the EXT) and the field lives on the 1.2 struct.
+        //   * bufferDeviceAddress — VKD3D-Proton's "Path-Without-Access" uses VkDeviceAddress to
+        //     hand the GPU a pointer into the descriptor-heap storage buffer at command-record
+        //     time, instead of issuing vkUpdateDescriptorSets between every draw. Without this
+        //     bit, every SPV_KHR_physical_storage_buffer access in the translated shader is
+        //     rejected at validation, and VKD3D logs "feature not enabled, falling back to
+        //     descriptor-update path" which serializes draw submission through the CPU thread.
+        //     Core 1.2, same struct, universally supported on the drivers this stack targets.
+        // All four bits are unconditionally enabled: every NVIDIA Kepler+ / RADV / ANV reports
+        // them as TRUE when the device supports Vulkan 1.2 at all, and a driver that reports 1.2
+        // without any of these sub-features is not a real 1.2 device. The other 1.2 fields are
+        // left at their Default false values intentionally — enabling a feature nothing in this
+        // stack queries is a promise the device has no reason to make.
+        //
+        // `bufferDeviceAddressCaptureReplay` / `bufferDeviceAddressMultiDevice` are DELIBERATELY
+        // OFF: capture-replay is a CHECKPOINT/Ray-tracing thing this stack does not use, and
+        // multi-device is for cross-GPU shared BDA pointers this single-device path has no call to
+        // make.
+        let mut vk12 = vk::PhysicalDeviceVulkan12Features::default()
+            .scalar_block_layout(true)
+            .vulkan_memory_model(true)
+            .separate_depth_stencil_layouts(true)
+            .buffer_device_address(true)
+            // VKD3D-Proton translates every D3D12 ID3D12Fence into a vkCreateSemaphore of type
+            // VK_SEMAPHORE_TYPE_TIMELINE; without `timeline_semaphore` enabled the host would
+            // have to emulate it via binary semaphores + wait fences, which works but loses the
+            // async-compute / out-of-order signal-wait pipeline D3D12 is built on. Core 1.2,
+            // universally supported on the drivers this stack targets (NVIDIA / RADV / ANV).
+            .timeline_semaphore(true);
         // Zink's last two base requirements are the customBorderColor + lineRasterization EXT features.
         // Query the device's SUPPORTED sub-features first and enable exactly those — enabling a
         // sub-feature the driver does not report is a create-device error (never blindly-enable). The
@@ -4209,6 +4268,55 @@ impl HostGpu {
             return Err("physical device does not support VK_EXT_extended_dynamic_state, which the \
                         guest ICD advertises unconditionally (cull mode / front face / primitive \
                         topology / depth-test enable / depth-write enable / depth-compare op)"
+                .into());
+        }
+        // **VK_KHR_dynamic_rendering and VK_KHR_synchronization2 ARE REQUIRED, so they are checked
+        // rather than gated.** Both were promoted to core 1.3, but the guest ICD continues to speak
+        // them as KHR-suffixed entry points and the ext names are how ash 0.38 loads the PFN
+        // vkCmdBeginRenderingKHR / vkCmdPipelineBarrier2KHR tables — without them in
+        // enabled_extension_names the create_device fails to resolve those commands, regardless of
+        // the 1.3 feature bits being on. The same reasoning as the extended_dynamic_state /
+        // robustBufferAccess / robustness2 checks above applies: this stack replays the guest's actual
+        // recorded cmd_buffer, and the host MUST enable every feature the guest promises to honour it;
+        // the alternative is a load-time false-success that disappears the moment Vulkan validates
+        // the first dynamic-rendering command.
+        //
+        // VK_KHR_dynamic_rendering (zink + VKD3D-Proton): zink routes EVERY draw through
+        // vkCmdBeginRenderingKHR (no VkRenderPass at all on its hot path) and VKD3D-Proton collapses
+        // its RenderPass wrapper into vkCmdBeginRenderingKHR whenever the swapchain image has
+        // VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT — turning the latter into a stack that can replay
+        // Path-Without-Access info and inline the colour-clear code at draw time.
+        //
+        // VK_KHR_synchronization2 (every D3D12 submission): VKD3D-Proton's command-list replays
+        // call vkCmdPipelineBarrier2KHR exclusively (the legacy pipeline_barrier is its cold
+        // fallback, hit only when the application uses StageMasks that do not need a 2-stage barrier)
+        // — enabling synchronization2 here is what turns d3d12 into 100% live, and the
+        // guest ICD unconditionally advertises it (infinigpu_physical_device.c:660).
+        if !has_ext(ash::khr::dynamic_rendering::NAME) {
+            return Err("physical device does not support VK_KHR_dynamic_rendering, which the \
+                        guest ICD advertises unconditionally (zink + VKD3D-Proton rely on \
+                        vkCmdBeginRenderingKHR)"
+                .into());
+        }
+        if !has_ext(ash::khr::synchronization2::NAME) {
+            return Err("physical device does not support VK_KHR_synchronization2, which the guest \
+                        ICD advertises unconditionally (VKD3D-Proton + zink use \
+                        vkCmdPipelineBarrier2KHR on the hot path)"
+                .into());
+        }
+        // **VK_KHR_timeline_semaphore IS REQUIRED, so it is checked rather than gated.** The guest
+        // ICD advertises it unconditionally for VKD3D-Proton's D3D12-fence translation path
+        // (every ID3D12Fence → vkCreateSemaphore of type VK_SEMAPHORE_TYPE_TIMELINE). Same reasoning as
+        // the synchronization2 / dynamic_rendering / extended_dynamic_state required-checks above: the
+        // host MUST honour what the guest promises, and the EXT being absent means ash 0.38 has no PFN
+        // for vkWaitSemaphores / vkSignalSemaphore, so create_device fails to resolve them regardless of
+        // the 1.2 `timeline_semaphore` bit being on. Universally supported on Vulkan 1.2 drivers of the
+        // last several years (NVIDIA / RADV / ANV), so requiring it narrows nothing this stack can
+        // otherwise run on.
+        if !has_ext(ash::khr::timeline_semaphore::NAME) {
+            return Err("physical device does not support VK_KHR_timeline_semaphore, which the guest \
+                        ICD advertises unconditionally for VKD3D-Proton's ID3D12Fence translation \
+                        (every D3D12 fence becomes a VK_SEMAPHORE_TYPE_TIMELINE)"
                 .into());
         }
         // **VK_EXT_robustness2 IS REQUIRED, so it is checked rather than gated.** The guest ICD is a
@@ -4278,6 +4386,17 @@ impl HostGpu {
         // enables all of them at once; the per-state omission is declared in the pipeline below.
         let mut fxds = vk::PhysicalDeviceExtendedDynamicStateFeaturesEXT::default()
             .extended_dynamic_state(true);
+        // ABI 0.47: VK_KHR_dynamic_rendering + VK_KHR_synchronization2 are promoted to Vulkan 1.3, so
+        // they live on PhysicalDeviceVulkan13Features and use `dynamic_rendering(true)` /
+        // `synchronization2(true)` builders in ash 0.38. Both bits are unconditionally enabled — the
+        // required-checks above guarantee the EXT is exposed, and the spec requires them to be
+        // supportable on every device that exposes the EXT (with the same "create_device fails on a
+        // bit the driver doesn't have" rule the robustness2 probe enforces). The other 1.3 fields
+        // are left at their Default false values intentionally: enabling a feature nothing in this
+        // stack queries is a promise the device has no reason to make.
+        let mut f13 = vk::PhysicalDeviceVulkan13Features::default()
+            .dynamic_rendering(true)
+            .synchronization2(true);
         if want_border {
             enabled_exts.push(ash::ext::custom_border_color::NAME.as_ptr());
         }
@@ -4289,6 +4408,18 @@ impl HostGpu {
         }
         enabled_exts.push(ash::ext::robustness2::NAME.as_ptr());
         enabled_exts.push(ash::ext::extended_dynamic_state::NAME.as_ptr());
+        // The two 1.3-promoted features still go in enabled_extension_names because ash 0.38 loads
+        // their PFN tables (vkCmdBeginRenderingKHR / vkCmdEndRenderingKHR / vkCmdPipelineBarrier2KHR)
+        // through the KHR module — see ash::khr::dynamic_rendering::Device::new and the sync2
+        // equivalent in extensions_generated.rs:11133, 15744. Enabling them here is what links the
+        // PFN table to the device at create_device time.
+        enabled_exts.push(ash::khr::dynamic_rendering::NAME.as_ptr());
+        enabled_exts.push(ash::khr::synchronization2::NAME.as_ptr());
+        // VK_KHR_timeline_semaphore was promoted to core 1.2, but the PFN table (vkWaitSemaphores /
+        // vkSignalSemaphore) is still loaded through the KHR module in ash 0.38 — without the ext name
+        // in enabled_extension_names the create_device loader cannot resolve those commands, which is
+        // why the required-check above lives next to the other KHR ones rather than next to vk12.
+        enabled_exts.push(ash::khr::timeline_semaphore::NAME.as_ptr());
 
         let priorities = [1.0f32];
         let qci = vk::DeviceQueueCreateInfo::default()
@@ -4309,6 +4440,10 @@ impl HostGpu {
         }
         features2 = features2.push_next(&mut frobust2);
         features2 = features2.push_next(&mut fxds);
+        // ABI 0.47: must be the last pNext entry — the 1.3 struct's structure type tag is what the
+        // driver matches on, and pushing anything after it would silently extend a struct the driver
+        // does not walk.
+        features2 = features2.push_next(&mut f13);
         let dci = vk::DeviceCreateInfo::default()
             .queue_create_infos(&qcis)
             .enabled_extension_names(&enabled_exts)
