@@ -4443,6 +4443,25 @@ impl HostGpu {
                         vkCmdDraw per view index)"
                 .into());
         }
+        // **VK_KHR_draw_indirect_count IS REQUIRED, so it is checked rather than gated.** D3D12
+        // ExecuteIndirect (the GPU-side draw-count path) maps onto vkCmdDrawIndirectCountKHR and
+        // vkCmdDrawIndexedIndirectCountKHR. Without this EXT (and its promoted-core 1.2
+        // `drawIndirectCount` feature bit) enabled on the host, VKD3D-Proton falls back to reading
+        // the draw count on the CPU and replaying it as a plain vkCmdDrawIndirect, which loses
+        // the GPU-driven ExecuteIndirect fast path used for procedural geometry, particle systems,
+        // and view-frustum-culled indirect draws. Per the Vulkan spec, the `drawIndirectCount`
+        // feature bit is promoted to core 1.2 (lives on VkPhysicalDeviceVulkan12Features) and is
+        // NOT implicitly enabled by the EXT name in enabled_extension_names — it must be wired
+        // explicitly through the feature-bit builder. Universally supported on Vulkan 1.2 drivers
+        // of the last several years (NVIDIA / RADV / ANV), so requiring it narrows nothing this
+        // stack can otherwise run on.
+        if !has_ext(ash::khr::draw_indirect_count::NAME) {
+            return Err("physical device does not support VK_KHR_draw_indirect_count, which \
+                        VKD3D-Proton requires for D3D12 ExecuteIndirect (the GPU-side \
+                        draw-count path); without it VKD3D-Proton falls back to CPU-side \
+                        count reads and one vkCmdDrawIndirect per ExecuteIndirect call"
+                .into());
+        }
         // **VK_KHR_shader_integer_dot_product IS REQUIRED, so it is checked rather than gated.**
         // VKD3D-Proton emits SPIR-V using the SM6.0+ integer dot-product ops (DOT2ADD, DOT4,
         // DOT4_IU packed/U8x4) for the D3D12 wave intrinsics and certain pixel-shader fast paths —
@@ -4596,6 +4615,14 @@ impl HostGpu {
         // required alongside the feature-bit wiring in the vk11 features builder. Same
         // required-check placement as the seven above.
         enabled_exts.push(ash::khr::multiview::NAME.as_ptr());
+        // VK_KHR_draw_indirect_count was promoted to core 1.2 as the `drawIndirectCount` feature
+        // bit — but the KHR module still owns the entry points in ash 0.38
+        // (VkPhysicalDeviceVulkan12Features only owns the feature bit, not the cmd-level
+        // dispatch). Without the EXT name in enabled_extension_names the create_device loader
+        // cannot resolve vkCmdDrawIndirectCountKHR / vkCmdDrawIndexedIndirectCountKHR, so the
+        // EXT name push is required alongside the feature-bit wiring in the vk12 features
+        // builder. Same required-check placement as the eight above.
+        enabled_exts.push(ash::khr::draw_indirect_count::NAME.as_ptr());
 
         let priorities = [1.0f32];
         let qci = vk::DeviceQueueCreateInfo::default()
