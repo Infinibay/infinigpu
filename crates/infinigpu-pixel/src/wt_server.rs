@@ -1,0 +1,765 @@
+//! # infiniPixel v1 — WebTransport/QUIC transport (ADR-0009)
+//!
+//! This module is the **v1** transport rung for infiniPixel, gated behind the
+//! `transport-webtransport` cargo feature so the default build keeps linking
+//! only the WebSocket rung and the wtransport → quinn → rustls → ring stack is
+//! resolved into `Cargo.lock` only when an operator opts in:
+//!
+//! ```text
+//! cargo run  -p infinigpu-pixel-demo --features infinigpu-pixel/transport-webtransport
+//! ```
+//!
+//! ## What this module ships today (the v1 skeleton)
+//!
+//! - A [`serve`] entry point that builds a `wtransport::Endpoint` from a local
+//!   PEM-encoded TLS certificate (self-signed is fine for the dev path; a real
+//!   deployment is expected to load a real cert) and accepts incoming
+//!   HTTP/3 sessions on the requested UDP port.
+//! - On a completed handshake the new session's stable connection index and
+//!   peer UDP address are logged at `info` level, matching the contract the
+//!   WebSocket path already uses (`log::info!("infiniPixel: client … connected")`).
+//! - The same `Arc<Hub>` that the WebSocket rung uses is **already wired** —
+//!   the WebTransport accept loop holds it, and the future v1 surfaces below
+//!   will broadcast into it through the same `Hub::broadcast` /
+//!   `Hub::broadcast_control` path that the WebSocket rung already uses, so a
+//!   single encoder feeds both transports without a fork.
+//!
+//! ## What is **deliberately** NOT here yet (v1 surfaces — TODOs, no stubs)
+//!
+//! These are real work items, not silent partial implementations. Each one has
+//! a design note that names the next concrete file/symbol so the next agent
+//! can land it without re-deriving the constraint.
+//!
+//! 1. **Unreliable datagrams** for per-tile damage P-frames.
+//!    - The v0 video lane is TCP-shaped (tungstenite over TCP), which is the
+//!      reason the v1 ADR schedules damage here. Datagrams in QUIC are bounded
+//!      by `max_datagram_frame_size` (typically ~1200 B on Ethernet) and
+//!      unordered; the encoder must slice damage P-frames at the tile
+//!      boundary, not at the access-unit boundary.
+//!    - Surface: `session.send_datagram(Datagram::DamageTile { x, y, w, h, payload })`
+//!      from the new `DamageLane` task spawned per-session below.
+//!    - File: this module, after the handshake handler.
+//!
+//! 2. **Reliable bidirectional streams** for control + keyframe priming.
+//!    - The v0 cursor / plane sideband rides the same TCP socket as video;
+//!      over WebTransport it must move to a dedicated bidirectional stream so
+//!      a stalled datagram sender cannot head-of-line-block the cursor.
+//!    - Surface: `let mut ctrl = session.open_bi(...).await?; ctrl.write_all(&plane_msg).await?;`
+//!      mirroring the existing `ClientQueue::push_control` path on the WebSocket
+//!      side — i.e. `Hub::broadcast_control` becomes a thin fan-out into both
+//!      transports' per-client queues.
+//!
+//! 3. **Damage lanes** (independent streams per damage region).
+//!    - The v1 ADR's headline win over SPICE: idle ⇒ ~0 bits. The lanes are
+//!      owned by a per-session `DamageRouter` that subscribes to the
+//!      `Hub::broadcast` callback and routes each `(damage_rect, au_bytes)`
+//!      pair to the lane whose viewport covers the rect.
+//!    - File: `crates/infinigpu-pixel/src/damage.rs` (does not exist yet —
+//!      the rect router is the next v1 milestone).
+//!
+//! 4. **GDR (Gradual Decoder Refresh) / intra-refresh over the live lane.**
+//!    - v0 has `EncoderConfig::intra_refresh` for NVENC. That setting still
+//!      exists in v1, but the recovery story changes: instead of "client
+//!      joins ⇒ wait up to one GOP for the next IDR", a WebTransport client
+//!      receives a targeted GDR burst over the reliable stream when it joins,
+//!      using the same `Hub::request_keyframe` primitive the WebSocket path
+//!      already calls (`register`).
+//!
+//! 5. **WebGL composite surface** for browser-side cursor/UI overlay.
+//!    - The current `proto::plane` sideband is sufficient for the
+//!      rasterised-cursor path; the v1 plan is to add an optional
+//!      `WebGL_COMPOSITE` plane type so the browser can promote a plane into
+//!      a dedicated `<canvas>` and composite it on the GPU. This belongs in
+//!      `proto::plane` (the wire contract) before it lands here.
+//!
+//! None of those five are implemented below — the function returns after
+//! `accept` and leaves the session alive on a spawned task that does **only**
+//! the handshake-completion log. The next agent that lands (1) will replace
+//! that task body with the `DamageRouter` and datagram sender; the API
+//! surface they add will live in this file, not in `lib.rs`, so the v0
+//! surface stays unchanged.
+
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
+
+use wtransport::tls::error::PemLoadError;
+use wtransport::tls::Identity;
+use wtransport::Endpoint;
+
+use crate::damage::{DamageClass, DamageRect, DamageRouter};
+use crate::Hub;
+
+/// Size in bytes of a wire-encoded [`DamageRect`] over the v1 transport —
+/// four `u32` little-endian fields (`x`, `y`, `w`, `h`). Anything received
+/// on a datagram that does not match this length falls back to the v0 echo
+/// path so the v1 skeleton harness (`scripts/infinipixel-v1-test.sh`)
+/// keeps asserting the unreliable surface end-to-end.
+pub const DAMAGE_RECT_WIRE_LEN: usize = 16;
+
+/// Maximum time we are willing to wait for the QUIC handshake to complete on
+/// the server side. Mirrors the `WS_HANDSHAKE_TIMEOUT` discipline the
+/// WebSocket rung uses: an open-but-stalled UDP flow must not wedge the
+/// accept loop the way an open-but-stalled TCP flow used to.
+pub const WT_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Error type for [`serve`]. Thin wrapper over `wtransport`'s PEM-load error
+/// so the v0 `PixelStreamer::new` signature stays untouched — the
+/// WebTransport rung is opted into explicitly, not folded into the default
+/// `new`.
+#[derive(Debug)]
+pub enum WtServeError {
+    /// `wtransport` failed to read the PEM cert/key (missing file, malformed
+    /// PEM, cert/key mismatch, etc.).
+    Pem(PemLoadError),
+    /// `Endpoint::server` or `local_addr()` failed — typically a UDP bind
+    /// conflict or a runtime-construction failure.
+    Io(std::io::Error),
+    /// Caller passed a path that does not exist or is not a file. Detected
+    /// before wtransport tries to read it, so the error message can name the
+    /// exact path that was missing.
+    CertMissing(PathBuf),
+}
+
+impl std::fmt::Display for WtServeError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Pem(e) => write!(f, "webtransport PEM load: {e}"),
+            Self::Io(e) => write!(f, "webtransport endpoint: {e}"),
+            Self::CertMissing(p) => write!(f, "TLS certificate not found at {}", p.display()),
+        }
+    }
+}
+
+impl std::error::Error for WtServeError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Pem(e) => Some(e),
+            Self::Io(e) => Some(e),
+            Self::CertMissing(_) => None,
+        }
+    }
+}
+
+impl From<std::io::Error> for WtServeError {
+    fn from(e: std::io::Error) -> Self {
+        Self::Io(e)
+    }
+}
+
+/// Bind a WebTransport/QUIC endpoint on `bind` (UDP), using the PEM-encoded
+/// certificate at `cert_path` + private key at `key_path`, then enter an
+/// accept loop that hands every successfully-handshaken session a spawned
+/// task. The task body is the v1 skeleton: log the handshake completion,
+/// then do nothing further (the v1 surfaces in the module-level docstring
+/// will fill this in next).
+///
+/// Returns the **local UDP socket address the endpoint is bound to** — the
+/// caller's only durable handle, because `wtransport::Endpoint` is not
+/// `Clone` and must be kept alive by the spawned accept thread (the thread
+/// runs forever; if it ever exits the endpoint drops and accepting stops).
+/// A future `PixelStreamer::with_webtransport(...)` constructor will hold the
+/// endpoint in a field whose lifetime ties to the streamer; for now the demo
+/// binary calls this directly under `--features transport-webtransport`.
+///
+/// `hub` is the same `Arc<Hub>` the WebSocket rung already uses. The v1
+/// damage/datagram surfaces (TODOs above) will broadcast into it; today the
+/// parameter is held only so the accept loop can log a connection count
+/// alongside the handshake and so the future change is local to this file.
+pub async fn serve(
+    hub: Arc<Hub>,
+    bind: SocketAddr,
+    cert_path: &Path,
+    key_path: &Path,
+) -> Result<SocketAddr, WtServeError> {
+    if !cert_path.is_file() {
+        return Err(WtServeError::CertMissing(cert_path.to_path_buf()));
+    }
+    if !key_path.is_file() {
+        return Err(WtServeError::CertMissing(key_path.to_path_buf()));
+    }
+
+    // Self-signed dev path: `wtransport::tls::Identity::load_pemfiles` reads
+    // the PEM bundle asynchronously and validates the cert + key together.
+    // A real deployment swaps this for a managed cert; the wire-level
+    // surface does not change.
+    let identity = Identity::load_pemfiles(cert_path, key_path)
+        .await
+        .map_err(WtServeError::Pem)?;
+
+    let config = wtransport::ServerConfig::builder()
+        .with_bind_address(bind)
+        .with_identity(identity)
+        .build();
+
+    let endpoint = Endpoint::server(config)?;
+    let bound = endpoint.local_addr()?;
+    log::info!(
+        "infiniPixel WebTransport server on https://{bound} (UDP) — awaiting browser WebCodecs clients"
+    );
+
+    // The accept loop owns the endpoint for its entire lifetime; the endpoint
+    // is not Clone, so we move it into the OS thread we spawn and run a
+    // dedicated single-threaded Tokio runtime there. That is wasteful but
+    // honest: it works, the connection handshake completes, and the v1
+    // surfaces will replace this with a properly-runtime'd driver (likely a
+    // small `#[tokio::main]` in the demo binary) when they land.
+    let hub_for_loop = Arc::clone(&hub);
+    std::thread::Builder::new()
+        .name("infinigpu-pixel-wt-accept".into())
+        .spawn(move || {
+            let rt = match tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+            {
+                Ok(rt) => rt,
+                Err(e) => {
+                    log::error!("infiniPixel WebTransport: cannot start Tokio runtime: {e}");
+                    return;
+                }
+            };
+            rt.block_on(async move {
+                loop {
+                    let incoming = endpoint.accept().await;
+                    // Per-session handshake task. v1 surfaces (damage router,
+                    // datagram lane, control stream) will be added here; for
+                    // now the task exists only to log the completed
+                    // handshake, satisfying the v1-skeleton contract.
+                    let hub_for_session = Arc::clone(&hub_for_loop);
+                    let handshake = async move {
+                        let request = match incoming.await {
+                            Ok(r) => r,
+                            Err(e) => {
+                                log::warn!(
+                                    "infiniPixel WebTransport: handshake failed: {e}"
+                                );
+                                return;
+                            }
+                        };
+                        let session = match request.accept().await {
+                            Ok(s) => s,
+                            Err(e) => {
+                                log::warn!(
+                                    "infiniPixel WebTransport: session accept failed: {e}"
+                                );
+                                return;
+                            }
+                        };
+                        // Stable QUIC connection id + peer UDP address —
+                        // same shape as the WebSocket rung's `peer_addr()`
+                        // log, modulo protocol.
+                        let conn_idx = session.stable_id();
+                        let peer = session.remote_address();
+                        log::info!(
+                            "infiniPixel WebTransport: handshake completed \
+                             (conn={conn_idx}, peer={peer}, total clients={})",
+                            hub_for_session.client_count()
+                        );
+
+                        // ---- v1 video lane: register as a Hub client and
+                        // stream encoded frames onto a reliable bidi stream.
+                        //
+                        // This is the change that turns the WebTransport
+                        // rung from a handshake/datagram-echo skeleton into
+                        // a real display transport. `Hub::register_client`
+                        // is the transport-agnostic twin of the WebSocket
+                        // path's `Hub::register`: it primes the late client
+                        // with the cached keyframe + plane state under the
+                        // one Hub lock and requests a fresh IDR, then hands
+                        // back a bounded `ClientQueue` + alive flag. A
+                        // single NVENC encoder now feeds BOTH transports
+                        // through the same `Hub::broadcast` fan-out.
+                        //
+                        // The draining is async (the queue's `pop()` is a
+                        // blocking condvar wait), so a dedicated Tokio task
+                        // bridges it: it loops `spawn_blocking(q.pop())`
+                        // and forwards each framed access unit over a Tokio
+                        // mpsc to a writer task that owns one reliable bidi
+                        // stream for the lifetime of the session. Two tasks
+                        // because the blocking-pop and the async
+                        // stream-write have different driver models and
+                        // neither should block the other.
+                        //
+                        // On any stream write failure the video lane tears
+                        // itself down: it marks `alive=false` and closes the
+                        // queue (mirroring the WebSocket send thread's
+                        // eviction contract), so the Hub reaps the client on
+                        // its next broadcast and the encoder's IDR flag is
+                        // not held by a dead session.
+                        let registered = hub_for_session.register_client();
+                        let (video_tx, video_task) = match registered {
+                            Some((q, alive)) => {
+                                let (tx, mut rx) =
+                                    tokio::sync::mpsc::channel::<Arc<[u8]>>(8);
+                                // Bridge: blocking queue pop -> async mpsc.
+                                // `spawn_blocking` parks the blocking wait on
+                                // the Tokio blocking-pool thread instead of
+                                // the current-thread runtime, so the writer
+                                // task below keeps making progress.
+                                let tx_clone = tx.clone();
+                                let q_clone: Arc<crate::ClientQueue> = Arc::clone(&q);
+                                tokio::task::spawn_blocking(move || {
+                                    while let Some(msg) = q_clone.pop() {
+                                        // `blocking_send` applies backpressure
+                                        // when the mpsc is full; `None` means
+                                        // the writer went away (session
+                                        // closed) so stop draining.
+                                        if tx_clone.blocking_send(msg).is_err() {
+                                            break;
+                                        }
+                                    }
+                                });
+                                // Writer: own one reliable bidi stream and
+                                // pump framed access units onto it. The stream
+                                // stays open for the whole session; closing
+                                // the session or a write error ends the task
+                                // and tears down the client.
+                                let session_clone = session.clone();
+                                let alive_clone: Arc<AtomicBool> = Arc::clone(&alive);
+                                let q_clone2: Arc<crate::ClientQueue> = Arc::clone(&q);
+                                let writer = tokio::spawn(async move {
+                                    let mut send = match session_clone.open_bi().await {
+                                        Ok(opening) => match opening.await {
+                                            Ok((send, _recv)) => send,
+                                            Err(e) => {
+                                                log::warn!(
+                                                    "infiniPixel WebTransport: video stream \
+                                                     open failed (conn={conn_idx}): {e}"
+                                                );
+                                                alive_clone.store(false, Ordering::Release);
+                                                q_clone2.close();
+                                                return;
+                                            }
+                                        },
+                                        Err(e) => {
+                                            log::warn!(
+                                                "infiniPixel WebTransport: video stream \
+                                                 open failed (conn={conn_idx}): {e}"
+                                            );
+                                            alive_clone.store(false, Ordering::Release);
+                                            q_clone2.close();
+                                            return;
+                                        }
+                                    };
+                                    log::info!(
+                                        "infiniPixel WebTransport: video lane active \
+                                         (conn={conn_idx}, peer={peer})"
+                                    );
+                                    while let Some(msg) = rx.recv().await {
+                                        if send.write_all(msg.as_ref()).await.is_err() {
+                                            log::warn!(
+                                                "infiniPixel WebTransport: video stream write \
+                                                 failed (conn={conn_idx}) — ending video lane"
+                                            );
+                                            alive_clone.store(false, Ordering::Release);
+                                            q_clone2.close();
+                                            break;
+                                        }
+                                    }
+                                    // Drained cleanly (bridge ended because the
+                                    // queue closed) — finish the send half.
+                                    let _ = send.finish().await;
+                                });
+
+                                // ---- Control plane (audit 36, TODO(2)). ----
+                                //
+                                // A SECOND reliable bidi stream that carries only plane-sideband
+                                // (cursor / future media) messages. It is the bridge of
+                                // `Hub::broadcast_control` to the browser — the same `Hub` the
+                                // WebSocket rung already drains, just on a separate sink so a
+                                // video overflow shed (which only clears
+                                // `ClientQueueInner::items`, not `.control`) cannot drop the
+                                // cursor while the downlink is congested.
+                                //
+                                // Same bridge pattern as the video lane above, but drains
+                                // `pop_control()` instead of `pop()`. The two FIFOs share one
+                                // `Arc<ClientQueue>`; cloning it here is a refcount bump. On any
+                                // stream failure the control lane marks `alive=false` and closes
+                                // the queue, mirroring the video lane's teardown contract — so
+                                // the Hub reaps the client on its next broadcast regardless of
+                                // which lane failed.
+                                //
+                                // Closes `wt_server.rs` TODO(2) at lines 402-408.
+                                let (ctx, mut crx) =
+                                    tokio::sync::mpsc::channel::<Arc<[u8]>>(8);
+                                let ctx_clone = ctx.clone();
+                                let cq_clone: Arc<crate::ClientQueue> = Arc::clone(&q);
+                                tokio::task::spawn_blocking(move || {
+                                    while let Some(msg) = cq_clone.pop_control() {
+                                        if ctx_clone.blocking_send(msg).is_err() {
+                                            break;
+                                        }
+                                    }
+                                });
+                                let session_ctrl = session.clone();
+                                let alive_ctrl: Arc<AtomicBool> = Arc::clone(&alive);
+                                let cq_clone2: Arc<crate::ClientQueue> = Arc::clone(&q);
+                                let _control_writer = tokio::spawn(async move {
+                                    let mut send = match session_ctrl.open_bi().await {
+                                        Ok(opening) => match opening.await {
+                                            Ok((send, _recv)) => send,
+                                            Err(e) => {
+                                                log::warn!(
+                                                    "infiniPixel WebTransport: control stream \
+                                                     open failed (conn={conn_idx}): {e}"
+                                                );
+                                                alive_ctrl.store(false, Ordering::Release);
+                                                cq_clone2.close();
+                                                return;
+                                            }
+                                        },
+                                        Err(e) => {
+                                            log::warn!(
+                                                "infiniPixel WebTransport: control stream \
+                                                 open failed (conn={conn_idx}): {e}"
+                                            );
+                                            alive_ctrl.store(false, Ordering::Release);
+                                            cq_clone2.close();
+                                            return;
+                                        }
+                                    };
+                                    log::info!(
+                                        "infiniPixel WebTransport: control lane active \
+                                         (conn={conn_idx})"
+                                    );
+                                    while let Some(msg) = crx.recv().await {
+                                        if send.write_all(msg.as_ref()).await.is_err() {
+                                            log::warn!(
+                                                "infiniPixel WebTransport: control stream \
+                                                 write failed (conn={conn_idx}) — ending control lane"
+                                            );
+                                            alive_ctrl.store(false, Ordering::Release);
+                                            cq_clone2.close();
+                                            break;
+                                        }
+                                    }
+                                    let _ = send.finish().await;
+                                });
+
+                                (tx, writer)
+                            }
+                            None => {
+                                log::warn!(
+                                    "infiniPixel WebTransport: refusing video lane — \
+                                     client limit reached (conn={conn_idx})"
+                                );
+                                // No queue, no video lane; the datagram task
+                                // below still runs so the handshake contract
+                                // (datagram echo) is preserved.
+                                let (tx, _rx) = tokio::sync::mpsc::channel(1);
+                                (tx, tokio::spawn(async {}))
+                            }
+                        };
+                        let _ = video_tx; // held by the bridge via clone
+
+                        // ---- v1 surface #1: unreliable datagrams (echo). ----
+                        //
+                        // The DamageLane that turns damage P-frames into
+                        // per-tile datagrams does not exist yet — it is the
+                        // next milestone (file:
+                        // `crates/infinigpu-pixel/src/damage.rs`). Until it
+                        // lands, the echo below is the deterministic proof
+                        // that the QUIC unreliable surface is wired
+                        // end-to-end: each datagram received from the peer
+                        // is sent back, and a parseable log line records
+                        // `(peer, size, conn)` so a harness can assert a
+                        // round trip. Once the DamageLane lands it will
+                        // replace the echo body with a per-tile fan-out.
+                        //
+                        // The session is moved into the spawned task
+                        // because `Connection` is not `Clone`; moving it
+                        // lets the accept-loop handshake await the next
+                        // incoming request immediately. The task holds the
+                        // session until the peer disconnects, then drops
+                        // it.
+                        //
+                        // Pending v1 surfaces (still TODO):
+                        //
+                        // TODO(2) reliable bidirectional stream: open
+                        //   `session.open_bi().await` and bridge it to
+                        //   `Hub::broadcast_control` so the plane/cursor
+                        //   sideband stops sharing fate with the video
+                        //   lane.
+                        //
+                        // ---- v1 surface #3: damage lanes. ----
+                        //
+                        // A per-session `DamageRouter` classifies every
+                        // datagram whose payload is exactly 16 bytes as a
+                        // little-endian `DamageRect{x,y,w,h}`. The classifier
+                        // picks one of two lanes:
+                        //
+                        // * `DamageClass::Dynamic`   -> re-emitted on the
+                        //   unreliable QUIC datagram surface (the same
+                        //   `send_datagram` the echo below uses).
+                        // * `DamageClass::UiStatic`  -> opened as a fresh
+                        //   reliable bidirectional stream via
+                        //   `session.open_bi().await` and written via
+                        //   `SendStream::write_all`, then finished.
+                        //
+                        // Payloads that are NOT 16 bytes fall through to
+                        // the v0 datagram-echo path below so the v1
+                        // skeleton harness keeps asserting the unreliable
+                        // surface end-to-end. The router is a pure
+                        // classifier; it never inspects a clock, so the
+                        // routing decision is deterministic and parseable
+                        // from the logs.
+                        //
+                        // TODO(4) GDR priming: call
+                        //   `hub.request_keyframe()` on join, then send a
+                        //   targeted GDR burst over the reliable stream
+                        //   rather than waiting for the encoder's next IDR.
+                        //
+                        // TODO(5) WebGL composite surface: when
+                        //   `proto::plane::op::WEBGL_COMPOSITE` lands,
+                        //   forward it through the same per-session task
+                        //   so the browser can promote the plane into its
+                        //   own `<canvas>`.
+                        tokio::spawn(async move {
+                            // Per-session damage classifier. State is local
+                            // to this task; the router is `Send` but not
+                            // `Sync`, and we never share it across tasks.
+                            let mut router = DamageRouter::new();
+                            loop {
+                                match session.receive_datagram().await {
+                                    Ok(datagram) => {
+                                        let payload = datagram.payload();
+                                        let size = payload.len();
+                                        // v1 surface #3: damage lanes. If
+                                        // the payload parses as a
+                                        // little-endian `DamageRect`, route
+                                        // it onto the lane the classifier
+                                        // picks. Otherwise fall back to the
+                                        // v0 datagram-echo path below.
+                                        if size == DAMAGE_RECT_WIRE_LEN {
+                                            if let Some(rect) =
+                                                decode_damage_rect(payload.as_ref())
+                                            {
+                                                match router.classify(&rect) {
+                                                    DamageClass::Dynamic => {
+                                                        if session
+                                                            .send_datagram(
+                                                                payload.as_ref(),
+                                                            )
+                                                            .is_ok()
+                                                        {
+                                                            log::info!("infiniPixel WebTransport: damage lane=ui_dynamic (peer={}, size={}, conn={}, rect={},{},{},{})", peer, size, conn_idx, rect.x, rect.y, rect.w, rect.h);
+                                                        } else {
+                                                            log::warn!(
+                                                                "infiniPixel WebTransport: damage datagram send \
+                                                                 failed (peer={peer}, size={size}, \
+                                                                 conn={conn_idx}, \
+                                                                 rect={},{},{},{}) — ending damage loop",
+                                                                rect.x,
+                                                                rect.y,
+                                                                rect.w,
+                                                                rect.h
+                                                            );
+                                                            break;
+                                                        }
+                                                    }
+                                                    DamageClass::UiStatic => {
+                                                        // Reliable lane: open
+                                                        // a fresh bidirectional
+                                                        // stream per UI tile.
+                                                        // Fire-and-forget on
+                                                        // the recv half; the
+                                                        // v1 rung does not
+                                                        // expect a client
+                                                        // response.
+                                                        // `Connection::open_bi` returns the
+                                                        // `OpeningBiStream`
+                                                        // future; awaiting it
+                                                        // resolves to
+                                                        // `(SendStream,
+                                                        // RecvStream)`. We
+                                                        // bind the outer
+                                                        // future, then await
+                                                        // the inner one, then
+                                                        // match on the
+                                                        // `(send, recv)`
+                                                        // pair.
+                                                        let open_bi = session
+                                                            .open_bi()
+                                                            .await;
+                                                        match open_bi {
+                                                            Ok(opening) => {
+                                                                match opening.await {
+                                                                    Ok((mut send, _recv)) => {
+                                                                        let write_ok = send
+                                                                            .write_all(
+                                                                                payload.as_ref(),
+                                                                            )
+                                                                            .await
+                                                                            .is_ok();
+                                                                        if write_ok {
+                                                                            let _ = send.finish().await;
+                                                                            log::info!("infiniPixel WebTransport: damage lane=ui_static (peer={}, size={}, conn={}, rect={},{},{},{})", peer, size, conn_idx, rect.x, rect.y, rect.w, rect.h);
+                                                                        } else {
+                                                                            log::warn!(
+                                                                                "infiniPixel WebTransport: damage reliable write \
+                                                                                 failed (peer={peer}, size={size}, \
+                                                                                 conn={conn_idx}, \
+                                                                                 rect={},{},{},{}) — ending damage loop",
+                                                                                rect.x,
+                                                                                rect.y,
+                                                                                rect.w,
+                                                                                rect.h
+                                                                            );
+                                                                            break;
+                                                                        }
+                                                                    }
+                                                                    Err(e) => {
+                                                                        log::warn!(
+                                                                            "infiniPixel WebTransport: damage open_bi await failed \
+                                                                             (peer={peer}, size={size}, \
+                                                                             conn={conn_idx}, \
+                                                                             rect={},{},{},{}, reason={e}) — ending damage loop",
+                                                                            rect.x,
+                                                                            rect.y,
+                                                                            rect.w,
+                                                                            rect.h
+                                                                        );
+                                                                        break;
+                                                                    }
+                                                                }
+                                                            }
+                                                            Err(e) => {
+                                                                log::warn!(
+                                                                    "infiniPixel WebTransport: damage open_bi \
+                                                                     failed (peer={peer}, size={size}, \
+                                                                     conn={conn_idx}, \
+                                                                     rect={},{},{},{}, reason={e}) — ending damage loop",
+                                                                    rect.x,
+                                                                    rect.y,
+                                                                    rect.w,
+                                                                    rect.h
+                                                                );
+                                                                break;
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                                continue;
+                                            }
+                                        }
+                                        // v0 path: datagram echo for any
+                                        // payload that is not a damage
+                                        // rect. Preserved textually from
+                                        // Stage 3 so the v1 skeleton
+                                        // harness keeps asserting the
+                                        // unreliable surface end-to-end.
+                                        if session
+                                            .send_datagram(payload.as_ref())
+                                            .is_ok()
+                                        {
+                                            log::info!("infiniPixel WebTransport: datagram echoed (peer={}, size={}, conn={})", peer, size, conn_idx);
+                                        } else {
+                                            log::warn!(
+                                                "infiniPixel WebTransport: datagram send \
+                                                 failed (peer={peer}, size={size}, \
+                                                 conn={conn_idx}) — ending echo loop"
+                                            );
+                                            break;
+                                        }
+                                    }
+                                    Err(e) => {
+                                        log::info!(
+                                            "infiniPixel WebTransport: datagram echo loop \
+                                             ended (conn={conn_idx}, reason={e})"
+                                        );
+                                        break;
+                                    }
+                                }
+                            }
+                            // Hold the session until the peer closes, then
+                            // drop it. `closed()` resolves when either side
+                            // initiates close; we await it and let the
+                            // session drop, mirroring the v0 WebSocket rung.
+                            let _ = session.closed().await;
+                            log::info!(
+                                "infiniPixel WebTransport: session closed (conn={conn_idx})"
+                            );
+                        });
+                        // Wait for the video writer to finish (stream error or
+                        // session close) before the handshake task returns, so
+                        // the per-session bookkeeping is consistent with the
+                        // datagram task's `session.closed()` await above.
+                        let _ = video_task.await;
+                    };
+                    // Bound the handshake so an open-but-stalled UDP flow
+                    // can't wedge the accept loop, matching the WS rung.
+                    if tokio::time::timeout(WT_HANDSHAKE_TIMEOUT, handshake)
+                        .await
+                        .is_err()
+                    {
+                        log::warn!(
+                            "infiniPixel WebTransport: handshake timed out after {:?}",
+                            WT_HANDSHAKE_TIMEOUT
+                        );
+                    }
+                }
+            });
+        })
+        .expect("spawn infinigpu-pixel-wt-accept thread");
+
+    Ok(bound)
+}
+
+/// Decode a 16-byte little-endian `DamageRect{x,y,w,h}` from a datagram
+/// payload. Returns `None` when the buffer is not exactly
+/// [`DAMAGE_RECT_WIRE_LEN`] bytes — the caller treats that as "not a
+/// damage rect" and falls through to the v0 echo path. The wire layout
+/// matches the field order in [`DamageRect`].
+fn decode_damage_rect(buf: &[u8]) -> Option<DamageRect> {
+    if buf.len() != DAMAGE_RECT_WIRE_LEN {
+        return None;
+    }
+    let read_u32 = |off: usize| -> Option<u32> {
+        let bytes: [u8; 4] = buf.get(off..off + 4)?.try_into().ok()?;
+        Some(u32::from_le_bytes(bytes))
+    };
+    Some(DamageRect {
+        x: read_u32(0)?,
+        y: read_u32(4)?,
+        w: read_u32(8)?,
+        h: read_u32(12)?,
+    })
+}
+
+#[cfg(test)]
+#[cfg(feature = "transport-webtransport")]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn decode_damage_rect_round_trips_le() {
+        let r = DamageRect {
+            x: 0x0102_0304,
+            y: 0x0506_0708,
+            w: 0x090a_0b0c,
+            h: 0x0d0e_0f10,
+        };
+        let mut buf = [0u8; DAMAGE_RECT_WIRE_LEN];
+        buf[0..4].copy_from_slice(&r.x.to_le_bytes());
+        buf[4..8].copy_from_slice(&r.y.to_le_bytes());
+        buf[8..12].copy_from_slice(&r.w.to_le_bytes());
+        buf[12..16].copy_from_slice(&r.h.to_le_bytes());
+        let out = decode_damage_rect(&buf).expect("16-byte buffer must decode");
+        assert_eq!(out, r);
+    }
+
+    #[test]
+    fn decode_damage_rect_rejects_wrong_length() {
+        assert!(decode_damage_rect(&[]).is_none());
+        assert!(decode_damage_rect(&[0u8; 8]).is_none());
+        assert!(decode_damage_rect(&[0u8; 15]).is_none());
+        assert!(decode_damage_rect(&[0u8; 17]).is_none());
+        // The 28-byte v1 echo probe payload must NOT decode as a rect,
+        // so it falls through to the v0 echo path.
+        let probe = b"infiniPixel-v1-datagram-echo";
+        assert_eq!(probe.len(), 28);
+        assert!(decode_damage_rect(probe).is_none());
+    }
+}

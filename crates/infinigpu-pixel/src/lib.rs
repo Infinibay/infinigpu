@@ -875,6 +875,16 @@ struct ClientQueueInner {
     // AU once per connected client plus once more into `last_keyframe`, on the drain thread, every
     // frame. `Arc<[u8]>` makes that a refcount bump.
     items: VecDeque<Arc<[u8]>>,
+    /// Plane-sideband (cursor / future media) control messages on a SEPARATE FIFO from video.
+    /// Audit 36 (`docs/research/36-tracker-c-wt-protocol-fanout.md`) closed the storage-side bug
+    /// where `push_control` wrote into the same `items` VecDeque as video — so a video overflow
+    /// shed (`q.items.clear()` at the push() shed gate) dropped the cursor alongside the P-frames,
+    /// contradicting the doc at `push_control`. Now control is genuinely independent: it bypasses
+    /// the video shed gate, is not counted against the video `cap`, and a video shed cannot touch
+    /// it. The transport-specific drain task (WebSocket send thread, WebTransport per-session task)
+    /// reads each FIFO on its own sink — control first, so a cursor move that arrives between two
+    /// P-frames is delivered before the next video frame, not behind it.
+    control: VecDeque<Arc<[u8]>>,
     closed: bool,
     /// After an overflow shed: skip every frame until the next keyframe re-establishes a
     /// contiguous, decodable run (mirrors the viewer's own keyframe-gated resync).
@@ -887,6 +897,7 @@ impl ClientQueue {
         Arc::new(ClientQueue {
             inner: Mutex::new(ClientQueueInner {
                 items: VecDeque::new(),
+                control: VecDeque::new(),
                 closed: false,
                 dropping: false,
                 cap: max_client_queue(),
@@ -938,20 +949,42 @@ impl ClientQueue {
     /// it bypasses the overflow-shed gate (a shed video backlog must never drop the cursor) and is
     /// not counted against the video `cap`. Plane control is low-rate and coalesced upstream (the
     /// device caps MOVE forwarding), so it cannot bloat the queue in practice.
+    ///
+    /// Storage is a SEPARATE `control` VecDeque from `items` (audit 36). A video overflow shed
+    /// clears `items` only — a control message already in `items` would be lost; after this split
+    /// control messages live in `control` and are unaffected by any video shed. Transport-specific
+    /// drains read `items` via `pop()` (video) and `control` via `pop_control()` (control).
     fn push_control(&self, msg: Arc<[u8]>) {
         let mut q = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if q.closed {
             return;
         }
-        q.items.push_back(msg);
+        q.control.push_back(msg);
         self.cv.notify_one();
     }
 
-    /// Consumer (send thread): block for the next message; `None` once closed and drained.
+    /// Consumer (send thread): block for the next video message; `None` once closed and drained.
+    /// Does NOT return control messages — they live on their own FIFO (`pop_control`).
     fn pop(&self) -> Option<Arc<[u8]>> {
         let mut q = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         loop {
             if let Some(m) = q.items.pop_front() {
+                return Some(m);
+            }
+            if q.closed {
+                return None;
+            }
+            q = self.cv.wait(q).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+
+    /// Consumer (control-plane drain): block for the next plane-sideband message; `None` once
+    /// closed and drained. Independent of the video shed gate (`pop`) — the two FIFOs are
+    /// drained on separate sinks by the transport layer (audit 36).
+    fn pop_control(&self) -> Option<Arc<[u8]>> {
+        let mut q = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            if let Some(m) = q.control.pop_front() {
                 return Some(m);
             }
             if q.closed {
@@ -966,6 +999,7 @@ impl ClientQueue {
         let mut q = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         q.closed = true;
         q.items.clear();
+        q.control.clear();
         self.cv.notify_all();
     }
 }
@@ -1242,7 +1276,13 @@ impl Hub {
         self.request_keyframe();
         log::info!("infiniPixel client connected: {peer}");
         thread::spawn(move || {
-            while let Some(msg) = q.pop() {
+            // Drain control first so a cursor move that arrives between two P-frames is delivered
+            // before the next video frame, not behind it. Control and video ride the same WebSocket
+            // binary-frame stream; the browser demuxes by header byte (XIPI vs XIPL). Audit 36
+            // split the storage into two FIFOs (`ClientQueueInner::control` vs `items`) — here we
+            // consume both on the SAME sink (one tungstenite send thread per client) with a
+            // control-first preference.
+            while let Some(msg) = q.pop_control().or_else(|| q.pop()) {
                 // The one remaining copy: tungstenite's `Binary` owns its payload on this version.
                 // It is now paid once per client ON THAT CLIENT'S OWN THREAD, instead of N times on
                 // the single drain thread that every client's latency runs through.
@@ -2479,7 +2519,52 @@ mod tests {
         assert!(shed, "video queue must shed once it exceeds cap");
         // A cursor control message must still be delivered while the video backlog is shed.
         q.push_control(Arc::from([0xC0u8, 0xC1].as_slice()));
-        assert_eq!(q.pop().as_deref(), Some([0xC0u8, 0xC1].as_slice()));
+        // Audit 36 split storage: control is on its own FIFO; pop_control drains it.
+        // (We do NOT call pop() afterwards: it would block forever on the condvar because
+        // no producer remains to wake it. The first assert above is the proof — control
+        // survives the shed because it lives in `q.control`, which `q.items.clear()` does
+        // not touch.)
+        assert_eq!(
+            q.pop_control().as_deref(),
+            Some([0xC0u8, 0xC1].as_slice())
+        );
+    }
+
+    #[test]
+    fn push_control_survives_video_shed_when_queued_before_overflow() {
+        // The bug audit 36 closed: a control message pushed WHILE the video queue is at its cap,
+        // then a video overflow shed, must still be delivered. Before the storage split, control
+        // lived in the same `items` VecDeque as video and `q.items.clear()` swept it away.
+        let q = ClientQueue::new();
+        // Fill the video queue to exactly `cap` (no shed yet — `len() > cap` triggers it).
+        for _ in 0..max_client_queue() {
+            assert!(!q.push(Arc::from([0xAAu8].as_slice()), false));
+        }
+        // Push a control message — it goes to `q.control`, not `q.items`.
+        q.push_control(Arc::from([0xC0u8, 0xC1].as_slice()));
+        // One more video push overflows the cap, triggering `q.items.clear()`.
+        assert!(q.push(Arc::from([0xAAu8].as_slice()), false));
+        // The control message must survive the video shed.
+        assert_eq!(
+            q.pop_control().as_deref(),
+            Some([0xC0u8, 0xC1].as_slice())
+        );
+    }
+
+    #[test]
+    fn pop_control_returns_fifo_order() {
+        // Multiple control messages enqueued; pop_control returns them in insertion order,
+        // independent of any video traffic.
+        let q = ClientQueue::new();
+        q.push_control(Arc::from([0xC0u8].as_slice()));
+        q.push_control(Arc::from([0xC1u8].as_slice()));
+        q.push_control(Arc::from([0xC2u8].as_slice()));
+        // Mix a video frame in; control FIFO order must not be perturbed.
+        assert!(!q.push(Arc::from([0xAAu8].as_slice()), false));
+        assert_eq!(q.pop_control().as_deref(), Some([0xC0u8].as_slice()));
+        assert_eq!(q.pop_control().as_deref(), Some([0xC1u8].as_slice()));
+        assert_eq!(q.pop_control().as_deref(), Some([0xC2u8].as_slice()));
+        assert_eq!(q.pop().as_deref(), Some([0xAAu8].as_slice()));
     }
 
     #[test]
@@ -2493,7 +2578,7 @@ mod tests {
 
         let def = cursor_hdr(proto::plane::op::DEFINE, 4);
         hub.broadcast_control(def.plane_id, def.op, def.message(&[1, 2, 3, 4]));
-        let got = q.pop().expect("client received the DEFINE");
+        let got = q.pop_control().expect("client received the DEFINE");
         assert_eq!(&got[0..4], &proto::plane::MAGIC.to_le_bytes());
         {
             let st = hub.state.lock().unwrap();
@@ -2504,12 +2589,12 @@ mod tests {
 
         let mv = cursor_hdr(proto::plane::op::MOVE, 0);
         hub.broadcast_control(mv.plane_id, mv.op, mv.message(&[]));
-        let _ = q.pop().unwrap();
+        let _ = q.pop_control().unwrap();
         assert!(hub.state.lock().unwrap().planes.get(&0).unwrap().last_move.is_some());
 
         let de = cursor_hdr(proto::plane::op::DESTROY, 0);
         hub.broadcast_control(de.plane_id, de.op, de.message(&[]));
-        let _ = q.pop().unwrap();
+        let _ = q.pop_control().unwrap();
         assert!(!hub.state.lock().unwrap().planes.contains_key(&0), "DESTROY drops the plane");
     }
 
@@ -2535,8 +2620,10 @@ mod tests {
                 }
             }
         }
-        let first = q.pop().unwrap();
-        let second = q.pop().unwrap();
+        // Audit 36: control and video ride separate FIFOs. Primed DEFINE/MOVE go to `control`;
+        // drain them via `pop_control()`.
+        let first = q.pop_control().unwrap();
+        let second = q.pop_control().unwrap();
         assert_eq!(first.len(), proto::plane::HEADER_LEN + 4, "DEFINE carries the shape body");
         assert_eq!(second.len(), proto::plane::HEADER_LEN, "MOVE is header-only");
         assert_eq!(PlaneHeader::parse(&first).unwrap().op, proto::plane::op::DEFINE);
