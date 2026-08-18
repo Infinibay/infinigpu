@@ -31,6 +31,12 @@
      through to the page (this is a view-only client). */
   #cursor { position: absolute; inset: 0; width: 100%; height: 100%;
     pointer-events: none; }
+  /* v1 surface #5 (WEBGL_COMPOSITE) — opaque GPU-composited frame. Stacked BEHIND
+     view+cursor so a v0-only client renders identically (this canvas stays blank
+     until a v1 producer emits a WEBGL_COMPOSITE datagram); a hybrid client sees
+     composite first, then the legacy view+cursor overlays on top. */
+  #composite { position: absolute; inset: 0; width: 100%; height: 100%;
+    pointer-events: none; }
   .msg { color: #8b90a3; text-align: center; }
   .msg code { color: #5ad1c8; }
 </style>
@@ -49,6 +55,7 @@
 </header>
 <main>
   <div class="stage">
+    <canvas id="composite" width="960" height="540"></canvas>
     <canvas id="view" width="960" height="540"></canvas>
     <canvas id="cursor" width="960" height="540"></canvas>
   </div>
@@ -62,7 +69,10 @@ const MAGIC = 0x49504958, HDR = 32;
 // routed to the cursor overlay below (never to WebCodecs). 36-byte header mirrors
 // `crates/infinigpu-pixel/src/lib.rs` PlaneHeader.
 const PLANE_MAGIC = 0x4c504958, PLANE_HDR = 36;
-const P_OP = { DEFINE: 1, MOVE: 2, DATA: 3, DESTROY: 4 };
+// WEBGL_COMPOSITE = 5 is v1 surface #5 (mirror of `infinigpu_pixel::proto::plane::op`):
+// an opaque GPU-composited frame the server forwards verbatim on the same datagram
+// surface the v0 echo uses; we promote its body into a separate <canvas id="composite">.
+const P_OP = { DEFINE: 1, MOVE: 2, DATA: 3, DESTROY: 4, WEBGL_COMPOSITE: 5 };
 const P_KIND_CURSOR = 1;
 const P_FLAG = { VISIBLE: 1, PREMULTIPLIED: 2 };
 // 1-byte control-lane markers (mirror of `infinigpu_pixel::proto::control` in
@@ -83,6 +93,9 @@ const canvas = document.getElementById('view');
 const ctx = canvas.getContext('2d', { alpha: false, desynchronized: true });
 const cursorCanvas = document.getElementById('cursor');
 const cctx = cursorCanvas.getContext('2d');
+// v1 surface #5: separate canvas for the WEBGL_COMPOSITE GPU-composited plane.
+const compositeCanvas = document.getElementById('composite');
+const ccomctx = compositeCanvas.getContext('2d');
 const msg = document.getElementById('msg');
 const el = (id) => document.getElementById(id);
 const show = (html) => { msg.hidden = false; msg.innerHTML = html; };
@@ -152,6 +165,22 @@ function buildSprite(u8, off, w, h, premultiplied) {
 function handlePlane(dv, u8) {
   if (u8.length < PLANE_HDR) return;
   const op = u8[5], kind = u8[6], flags = u8[7];
+  // v1 surface #5 (WEBGL_COMPOSITE). BEFORE the kind filter — the body is an opaque
+  // GPU-composited frame, not a per-kind sprite. RGBA straight-alpha of w*h*4 bytes;
+  // premultiplied-blend handling is a follow-on (mirrors the cursor's PREMULTIPLIED
+  // flag). Fail-closed on implausible dims or a body shorter than width*height*4.
+  if (op === P_OP.WEBGL_COMPOSITE) {
+    const w = dv.getUint16(16, true), h = dv.getUint16(18, true);
+    const need = w * h * 4;
+    if (w > 0 && h > 0 && w <= 4096 && h <= 4096 && u8.length - PLANE_HDR >= need) {
+      if (compositeCanvas.width !== w) compositeCanvas.width = w;
+      if (compositeCanvas.height !== h) compositeCanvas.height = h;
+      const img = ccomctx.createImageData(w, h);
+      img.data.set(u8.subarray(PLANE_HDR, PLANE_HDR + need));
+      ccomctx.putImageData(img, 0, 0);
+    }
+    return;
+  }
   if (kind !== P_KIND_CURSOR) return;            // video plane (DATA) not handled here
   const visible = (flags & P_FLAG.VISIBLE) !== 0;
   const posX = dv.getInt32(24, true), posY = dv.getInt32(28, true);
