@@ -19,6 +19,7 @@
 // references to silence it would remove the part of the doc that says where to look next.
 #![allow(rustdoc::private_intra_doc_links)]
 
+mod async_backend;
 mod config;
 pub mod dispatch;
 pub mod dma;
@@ -2442,6 +2443,23 @@ impl Default for InfinigpuBackend {
         Self::new()
     }
 }
+
+// SAFETY: `InfinigpuBackend` is owned by exactly one thread at a time. The synchronous
+// `ServerBackend` impl (lib.rs:5124) runs on the vfio-user socket thread. The async
+// backend (`async_backend.rs::AsyncInfinigpuBackend::new`) takes ownership of the
+// engine and moves it into a single worker thread (`thread::Builder::new().spawn`).
+// All shared mutable state across the two ownership models lives behind the
+// explicitly-shared handles — `Arc<AsyncRegisters>` (atomics), `Arc<SharedIrqs>`
+// (Mutex<Vec<Option<File>>>), `Arc<GpuBroker>`, `Arc<SharedGpu>` — each of which
+// has its own thread-safe primitive. The only field that is not `Send` by default
+// is `DmaTable::Mapping::host: *mut u8` (raw pointers are explicitly `!Send` to
+// prevent accidental sharing). The mapping is allocated by `mmap` and lives for the
+// lifetime of the process; once the engine is moved to the worker thread, it is
+// only ever accessed by that thread, so the pointer never escapes. There is no
+// `&InfinigpuBackend` shared across threads — `Sync` is intentionally NOT
+// implemented; the register-mirror / IRQ surfaces are exposed via the per-field
+// `Arc`s above, not through this struct.
+unsafe impl Send for InfinigpuBackend {}
 
 /// Build a [`BrokerConfig`] from **real** GPU capacity via NVML, falling back to the
 /// default (fixed) capacity when NVML is unavailable (no NVIDIA driver / CI). This makes
