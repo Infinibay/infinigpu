@@ -19,7 +19,7 @@ rust-version.workspace = true
 # crate level, so without this feature they are empty (no items) and the
 # `required-features` gate below keeps them out of `cargo check --workspace`.
 default = []
-transport-webtransport = []
+transport-webtransport = ["dep:wtransport", "dep:quinn", "dep:rustls", "dep:ring", "dep:tokio"]
 
 [dependencies]
 infinigpu-hal = { path = "../infinigpu-hal" }
@@ -28,6 +28,11 @@ log = "0.4"
 # WebTransport/QUIC is the v1 target). No TLS features — ws:// only for now.
 tungstenite = { version = "0.24", default-features = false, features = ["handshake"] }
 env_logger = "0.11"
+wtransport = { version = "0.7", optional = true }
+quinn = { version = "0.11", optional = true }
+rustls = { version = "0.23", optional = true, default-features = false, features = ["logging", "std", "tls12"] }
+ring = { version = "0.17", optional = true }
+tokio = { version = "1", optional = true, features = ["macros", "rt-multi-thread", "time", "sync"] }
 
 [[bin]]
 name = "infinigpu-pixel-demo"

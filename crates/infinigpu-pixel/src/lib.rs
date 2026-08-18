@@ -41,6 +41,11 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 /// The infiniPixel wire protocol constants (kept byte-identical with the JS client).
+#[cfg(feature = "transport-webtransport")]
+pub mod damage;
+#[cfg(feature = "transport-webtransport")]
+pub mod wt_server;
+
 pub mod proto {
     /// Header magic, read little-endian on both ends (`"XIPI"` bytes).
     pub const MAGIC: u32 = 0x4950_4958;
@@ -111,6 +116,16 @@ pub mod proto {
 pub enum Codec {
     H264,
     Hevc,
+}
+
+impl Default for Codec {
+    fn default() -> Self {
+        // H.264 is the ADR-0009 universal fallback rung (line 14 doc comment):
+        // broadest WebCodecs support and the only codec with a working
+        // browser-side SPS parser today. Callers that omit an explicit codec
+        // get H.264 by design, not by hardcoded magic at the call site.
+        Codec::H264
+    }
 }
 
 impl Codec {
@@ -1116,6 +1131,44 @@ impl Hub {
 
     pub fn client_count(&self) -> usize {
         self.state.lock().unwrap_or_else(|e| e.into_inner()).clients.len()
+    }
+
+    /// Register a transport-agnostic client queue for a WebTransport session.
+    ///
+    /// The WebSocket and WebTransport paths share the same Hub broadcast/state
+    /// contract: prime the queue under the Hub lock, insert the client atomically,
+    /// and request a fresh IDR for a late viewer. The returned queue and liveness
+    /// flag are owned by the transport-specific drain task.
+    #[cfg(feature = "transport-webtransport")]
+    pub(crate) fn register_client(
+        self: &Arc<Self>,
+    ) -> Option<(Arc<ClientQueue>, Arc<AtomicBool>)> {
+        if self.client_count() >= MAX_WS_CLIENTS {
+            return None;
+        }
+
+        let q = ClientQueue::new();
+        let alive = Arc::new(AtomicBool::new(true));
+        {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(k) = st.last_keyframe.as_ref().map(Arc::clone) {
+                let _ = q.push(k, true);
+            }
+            for cache in st.planes.values() {
+                if let Some(def) = &cache.last_define {
+                    q.push_control(Arc::clone(def));
+                }
+                if let Some(mv) = &cache.last_move {
+                    q.push_control(Arc::clone(mv));
+                }
+            }
+            st.clients.push(Client {
+                q: Arc::clone(&q),
+                alive: Arc::clone(&alive),
+            });
+        }
+        self.request_keyframe();
+        Some((q, alive))
     }
 
     /// Register a new WebSocket client, priming it with the last keyframe, and spawn its
