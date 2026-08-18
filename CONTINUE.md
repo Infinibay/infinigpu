@@ -260,9 +260,16 @@ the ash-binding caveat above):
 1. ✅ ~~**`VK_KHR_create_renderpass2`**~~ — closed at `1b104ba`:
    required-check + ext-name push (no feature-bit builder needed;
    spec says the bit is implicit when the EXT is enabled).
-2. **`VK_KHR_depth_stencil_resolve`** (core on 1.2 as `depthStencilResolve`)
-   — D3D12 resolves depth on the same subpass; without it the replay must
-   insert a separate resolve subpass and VKD3D asserts at submit.
+2. ✅ ~~**`VK_KHR_depth_stencil_resolve`**~~ — closed at `c26f074`:
+   required-check + ext-name push (no feature-bit builder needed;
+   ash 0.38 has only `PhysicalDeviceDepthStencilResolveProperties` —
+   the resolve-mode query, not a features struct — and the bit is NOT
+   on `PhysicalDeviceVulkan12Features` in this Vulkan-Headers version
+   either, so the EXT name push is the single source of truth, same
+   ash-binding gap as `create_renderpass2`). The `independentResolve`
+   sub-features are deliberately left OFF — zink + VKD3D-Proton never
+   emit them, and enabling a capability nothing can reach would only
+   widen what this device promises.
 3. **`VK_KHR_multiview`** — D3D12 SV_RenderTargetArrayIndex uses multiview;
    ash 0.38 path `ash::khr::multiview`. Required-not-gated when the guest
    declares `ViewInstancing`.
@@ -337,14 +344,15 @@ If any of those expectations are wrong, fix that before resuming §7.
 > decoder → replay → ICD, with `MAX_STORAGE_BUFFERS=32`), closed the
 > three pre-existing decoder test regressions at `18d3c28`, hardened
 > the production process boundary (`dde7cd1`), and started the
-> VKD3D-Proton prerequisite chain on the host replay device (6 slices:
+> VKD3D-Proton prerequisite chain on the host replay device (7 slices:
 > `ac8a976` EDS, `9fe4ae6` vk12 memory model, `9dd93e4` vk12 buffer
 > device address, `ac746a5` maintenance4, `8c7b849` shader_integer_dot
-> product, `1b104ba` create_renderpass2 — collapsed to 2 touches
-> because the createRenderpass2 bit is not promoted to
-> `PhysicalDeviceVulkan12Features` in ash 0.38 and the spec says the
-> bit is implicit when the EXT is in `enabled_extension_names`).
+> product, `1b104ba` create_renderpass2, `c26f074` depth_stencil_resolve
+> — last two collapsed to 2 touches because the `createRenderpass2` /
+> `depthStencilResolve` bits are not on `PhysicalDeviceVulkan12Features`
+> in ash 0.38, and the spec says each is implicit when its EXT is in
+> `enabled_extension_names`).
 > Next horizon: continue the prerequisite chain (§7 Option E,
-> 4 items remaining: depth_stencil_resolve / multiview /
-> draw_indirect_count / sync2 entry-points) or run physical-lab
-> validation (§7 Option D, needs the GPU VM lab).
+> 3 items remaining: multiview / draw_indirect_count / sync2
+> entry-points) or run physical-lab validation (§7 Option D,
+> needs the GPU VM lab).
