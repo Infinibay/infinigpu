@@ -4192,6 +4192,25 @@ impl HostGpu {
         // replay: the forwarded model runs the app's pipeline on this device, so a feature the guest
         // claims and this device did not enable is a claim that cannot be honoured.
         let want_xfb = has_ext(ash::ext::transform_feedback::NAME);
+        // **VK_EXT_extended_dynamic_state IS REQUIRED, so it is checked rather than gated.** The guest
+        // ICD advertises it unconditionally (guest/icd/infinigpu_physical_device.c:118) for zink's
+        // screen-creation check and the comment at infinigpu_cmd_buffer.c:1014 names EDS as the path
+        // the dynamic-state set commands take (they were promo'd to core in 1.3 but the EXT remains the
+        // stability surface the guest speaks). The replay here runs the guest's actual recorded draws,
+        // so a feature the guest claimed and this device did not enable is a claim the host cannot
+        // honour. The original EXT is widely supported (NVIDIA, RADV, ANV all report it on every
+        // desktop Vulkan driver of the last several years), so requiring it narrows nothing this stack
+        // can otherwise run on.
+        //
+        // Note: the EXT being present guarantees the `extended_dynamic_state` feature bit is True — the
+        // spec requires it — so no second get_physical_device_features2 probe is needed (the kind
+        // robustness2 still does for its two sub-features).
+        if !has_ext(ash::ext::extended_dynamic_state::NAME) {
+            return Err("physical device does not support VK_EXT_extended_dynamic_state, which the \
+                        guest ICD advertises unconditionally (cull mode / front face / primitive \
+                        topology / depth-test enable / depth-write enable / depth-compare op)"
+                .into());
+        }
         // **VK_EXT_robustness2 IS REQUIRED, so it is checked rather than gated.** The guest ICD is a
         // fixed binary that advertises robustBufferAccess2 + robustImageAccess2 unconditionally — it
         // has no channel to learn what this host device turned out to support — so if this device
@@ -4253,6 +4272,12 @@ impl HostGpu {
         let mut frobust2 = vk::PhysicalDeviceRobustness2FeaturesEXT::default()
             .robust_buffer_access2(true)
             .robust_image_access2(true);
+        // The six VK_EXT_extended_dynamic_state cmd_set_* entry points take their state from the
+        // pipeline's dynamic-state list (CULL_MODE / FRONT_FACE / PRIMITIVE_TOPOLOGY / DEPTH_TEST_ENABLE /
+        // DEPTH_WRITE_ENABLE / DEPTH_COMPARE_OP). The struct's single `extended_dynamic_state` bit
+        // enables all of them at once; the per-state omission is declared in the pipeline below.
+        let mut fxds = vk::PhysicalDeviceExtendedDynamicStateFeaturesEXT::default()
+            .extended_dynamic_state(true);
         if want_border {
             enabled_exts.push(ash::ext::custom_border_color::NAME.as_ptr());
         }
@@ -4263,6 +4288,7 @@ impl HostGpu {
             enabled_exts.push(ash::ext::transform_feedback::NAME.as_ptr());
         }
         enabled_exts.push(ash::ext::robustness2::NAME.as_ptr());
+        enabled_exts.push(ash::ext::extended_dynamic_state::NAME.as_ptr());
 
         let priorities = [1.0f32];
         let qci = vk::DeviceQueueCreateInfo::default()
@@ -4282,6 +4308,7 @@ impl HostGpu {
             features2 = features2.push_next(&mut fxfb);
         }
         features2 = features2.push_next(&mut frobust2);
+        features2 = features2.push_next(&mut fxds);
         let dci = vk::DeviceCreateInfo::default()
             .queue_create_infos(&qcis)
             .enabled_extension_names(&enabled_exts)
@@ -5312,6 +5339,19 @@ impl HostGpu {
             vk::DynamicState::STENCIL_COMPARE_MASK,
             vk::DynamicState::STENCIL_WRITE_MASK,
             vk::DynamicState::STENCIL_REFERENCE,
+            // ABI 0.46: the six VK_EXT_extended_dynamic_state states. The device's feature is enabled
+            // unconditionally above (this ext is required, the host can't run without it), so the
+            // states are declared on EVERY pipeline the replay builds — guest draws that do not issue
+            // the matching cmd_set_*_ext simply skip the set step, and a pipeline that declares a
+            // dynamic state it never uses pays nothing (the unused state is ignored). This is what
+            // unblocks the guest's cull-mode / front-face / primitive-topology / depth-state churn
+            // without forking the pipeline cache per state combination.
+            vk::DynamicState::CULL_MODE,
+            vk::DynamicState::FRONT_FACE,
+            vk::DynamicState::PRIMITIVE_TOPOLOGY,
+            vk::DynamicState::DEPTH_TEST_ENABLE,
+            vk::DynamicState::DEPTH_WRITE_ENABLE,
+            vk::DynamicState::DEPTH_COMPARE_OP,
         ];
         let dynamic_state =
             vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&dyn_states);
