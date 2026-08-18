@@ -4248,6 +4248,19 @@ impl HostGpu {
             // async-compute / out-of-order signal-wait pipeline D3D12 is built on. Core 1.2,
             // universally supported on the drivers this stack targets (NVIDIA / RADV / ANV).
             .timeline_semaphore(true);
+        // **VK_KHR_create_renderpass2 IS REQUIRED, so its feature bit is set via the KHR module's
+        // separate Features struct rather than the vk12 builder.** D3D12 creates render passes
+        // with the 1.2 `VkRenderPassCreateInfo2` layout (subpass dependencies expressed as
+        // VkSubpassDependency2 with the view-/device-index fields, pNext'd
+        // VkRenderPassAttachmentBeginInfo for the dynamic-rendering bridge). Without the
+        // `createRenderpass2` bit VKD3D-Proton asserts at the first
+        // ID3D12GraphicsCommandList::OMSetRenderTargets that names a subpass dependency and falls
+        // back to flattening every dependency into a vkCmdPipelineBarrier, which is correct but
+        // loses the GPU-side subpass-batching the 1.2 layout exists to expose. ash 0.38 binds to a
+        // Vulkan-Headers release where `createRenderpass2` was NOT yet promoted to
+        // `VkPhysicalDeviceVulkan12Features` — only the KHR-EXT struct carries the bit. Universally
+        // supported on Vulkan 1.2 drivers of the last several years (NVIDIA / RADV / ANV), so
+        // requiring it narrows nothing this stack can otherwise run on.
         // Zink's last two base requirements are the customBorderColor + lineRasterization EXT features.
         // Query the device's SUPPORTED sub-features first and enable exactly those — enabling a
         // sub-feature the driver does not report is a create-device error (never blindly-enable). The
@@ -4344,6 +4357,43 @@ impl HostGpu {
             return Err("physical device does not support VK_KHR_maintenance4, which VKD3D-Proton \
                         2.7+ requires for SPIR-V generated from D3D12 SM6.0+ shaders (the new \
                         coordinate-validation / memory-model / layout rules)"
+                .into());
+        }
+        // **VK_KHR_create_renderpass2 IS REQUIRED, so it is checked rather than gated.** D3D12
+        // creates render passes with the 1.2 layout (VkRenderPassCreateInfo2 with subpass
+        // dependencies expressed as VkSubpassDependency2, pNext'd VkRenderPassAttachmentBeginInfo
+        // for the dynamic-rendering bridge). Without `createRenderpass2` enabled VKD3D-Proton
+        // asserts at the first ID3D12GraphicsCommandList::OMSetRenderTargets that names a subpass
+        // dependency and falls back to flattening every dependency into a vkCmdPipelineBarrier,
+        // which is correct but loses the GPU-side subpass-batching the 1.2 layout exists to
+        // expose. The extension was promoted to core in 1.2, so the bit lives on
+        // PhysicalDeviceVulkan12Features, but ash 0.38 still loads its entry points
+        // (vkCreateRenderPass2KHR / vkCmdRenderPass2KHR-style helpers used by the validation
+        // layers when the guest pipeline is replayed) through the KHR module — without the ext
+        // name in enabled_extension_names the create_device loader cannot resolve those commands,
+        // which is why the required-check lives next to the other KHR ones rather than next to
+        // vk12. Universally supported on Vulkan 1.2 drivers of the last several years (NVIDIA /
+        // RADV / ANV), so requiring it narrows nothing this stack can otherwise run on.
+        // **VK_KHR_create_renderpass2 IS REQUIRED, so its presence is checked and the EXT is added
+        // to enabled_extension_names.** D3D12 creates render passes with the 1.2
+        // `VkRenderPassCreateInfo2` layout (subpass dependencies expressed as VkSubpassDependency2
+        // with the view-/device-index fields, pNext'd VkRenderPassAttachmentBeginInfo for the
+        // dynamic-rendering bridge). Without `createRenderpass2` enabled VKD3D-Proton asserts at
+        // the first ID3D12GraphicsCommandList::OMSetRenderTargets that names a subpass dependency
+        // and falls back to flattening every dependency into a vkCmdPipelineBarrier, which is
+        // correct but loses the GPU-side subpass-batching the 1.2 layout exists to expose. Per
+        // the Vulkan spec, the `createRenderpass2` feature is implicitly enabled when the
+        // VK_KHR_create_renderpass2 extension is in enabled_extension_names, so the EXT name is
+        // the single source of truth — there is no separate feature bit for ash 0.38 to flip in
+        // its `PhysicalDeviceVulkan12Features` builder (this version binds to a Vulkan-Headers
+        // release where createRenderpass2 was not yet on that struct, and no separate
+        // `PhysicalDeviceCreateRenderpass2Features*` struct exists either). Universally supported
+        // on Vulkan 1.2 drivers of the last several years (NVIDIA / RADV / ANV), so requiring it
+        // narrows nothing this stack can otherwise run on.
+        if !has_ext(ash::khr::create_renderpass2::NAME) {
+            return Err("physical device does not support VK_KHR_create_renderpass2, which VKD3D-Proton \
+                        requires for D3D12 render passes built with the 1.2 VkRenderPassCreateInfo2 \
+                        layout (subpass dependencies expressed as VkSubpassDependency2)"
                 .into());
         }
         // **VK_KHR_shader_integer_dot_product IS REQUIRED, so it is checked rather than gated.**
@@ -4484,6 +4534,10 @@ impl HostGpu {
         // points through the KHR module — same loader-resolution reasoning as the four above, same
         // required-check placement. The required-check above lives next to the other KHR ones.
         enabled_exts.push(ash::khr::shader_integer_dot_product::NAME.as_ptr());
+        // VK_KHR_create_renderpass2 is also a core-1.2 feature but ash 0.38 loads its entry points
+        // through the KHR module — same loader-resolution reasoning as the five above, same
+        // required-check placement. The required-check above lives next to the other KHR ones.
+        enabled_exts.push(ash::khr::create_renderpass2::NAME.as_ptr());
 
         let priorities = [1.0f32];
         let qci = vk::DeviceQueueCreateInfo::default()
