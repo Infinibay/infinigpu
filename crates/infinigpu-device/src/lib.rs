@@ -5319,8 +5319,9 @@ pub fn serve(socket_path: &Path) -> Result<(), vfio_user::Error> {
     // Pre-warm the GPU concurrently with the guest's PCI probe. The first ring submission would
     // otherwise pay the one-time HostGpu::open() (Vulkan init) synchronously on the vfio-user
     // callback thread, parking QEMU past the guest's submit timeout. Opening it on a side thread
-    // now means it is usually ready before the first doorbell arrives. (The proper fix — running
-    // the whole GPU drain on a worker thread so the callback never blocks — is a follow-up.)
+    // now means it is usually ready before the first doorbell arrives. The replay / broker
+    // throttling also moves off the callback thread once the engine is wrapped in
+    // [`AsyncInfinigpuBackend`].
     let prewarm = {
         let gpu = Arc::clone(&shared_gpu);
         std::thread::spawn(move || {
@@ -5330,8 +5331,9 @@ pub fn serve(socket_path: &Path) -> Result<(), vfio_user::Error> {
         })
     };
     let broker = GpuBroker::with_real_clock(broker_config_from_nvml());
-    let mut backend =
-        InfinigpuBackend::with_broker(broker, shared_gpu, VmConfig::new("vm", 1, 4096));
+    let engine = InfinigpuBackend::with_broker(broker, shared_gpu, VmConfig::new("vm", 1, 4096));
+    let mut backend = async_backend::AsyncInfinigpuBackend::new(engine)
+        .map_err(|e| vfio_user::Error::Backend(e))?;
     let result = server.run(&mut backend);
     // Never leave Vulkan/NVIDIA initialization running past `serve()`. Apart from
     // leaking a host thread, process teardown can otherwise unload the vendor C++
@@ -5353,7 +5355,9 @@ pub fn serve_with_broker(
     vm_config: VmConfig,
 ) -> Result<(), vfio_user::Error> {
     let server = Server::new(socket_path, true, build_irqs(), build_regions())?;
-    let mut backend = InfinigpuBackend::with_broker(broker, shared_gpu, vm_config);
+    let engine = InfinigpuBackend::with_broker(broker, shared_gpu, vm_config);
+    let mut backend = async_backend::AsyncInfinigpuBackend::new(engine)
+        .map_err(|e| vfio_user::Error::Backend(e))?;
     server.run(&mut backend)
 }
 
