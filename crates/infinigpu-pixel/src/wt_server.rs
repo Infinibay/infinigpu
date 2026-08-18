@@ -535,15 +535,32 @@ pub async fn serve(
                         //   per-WebTransport-session hook a harness asserts
                         //   against (audit 38 horizon β).
                         //
-                        // v1 surface #5 (WEBGL_COMPOSITE — landed foundation):
-                        //   when an incoming datagram parses as a plane header
-                        //   with `op == WEBGL_COMPOSITE`, forward the body
-                        //   verbatim on the same `send_datagram` surface the v0
-                        //   echo uses. The browser promotes the body into its
-                        //   own `<canvas>`; the server stays a thin relay. The
-                        //   full relay-to-all-clients fan-out (and any
-                        //   Hub-side caching) is a follow-on step that lands
-                        //   once the browser side learns to render the plane.
+                        // v1 surface #5 (WEBGL_COMPOSITE — fan-out shipped):
+                        //   incoming datagrams whose `PlaneHeader` parses with
+                        //   `op == WEBGL_COMPOSITE` are no longer echoed on the
+                        //   originating `send_datagram` surface — they are
+                        //   fanned out through `Hub::broadcast_control`, the
+                        //   transport-agnostic plane sideband the WebSocket
+                        //   path already uses (`PixelStreamer::send_plane` at
+                        //   lib.rs:2184). `WEBGL_COMPOSITE` falls into the
+                        //   `_ => {}` cache arm of `broadcast_control`, so no
+                        //   Hub-side priming cache is mutated — every plane is
+                        //   a transient broadcast only. The originating
+                        //   session receives the bytes on its own registered
+                        //   `q` (because `broadcast_control` is server-wide
+                        //   fan-out) but emits nothing back on its QUIC
+                        //   datagram surface, because the WebTransport
+                        //   per-session task has no `q`-drain attached to the
+                        //   QUIC session — the bytes stay buffered and never
+                        //   reach the browser twice (natural self-suppression;
+                        //   if a QUIC drain lands later as part of horizon δ,
+                        //   it will need to suppress self-echo explicitly).
+                        //   WebSocket clients pick up the plane through their
+                        //   existing drain threads, unchanged. The browser
+                        //   side at a69c6a9 already promotes the body into
+                        //   its own `<canvas>`, so multi-client VM GPU
+                        //   access works end-to-end once more than one
+                        //   session is connected. (audit 38 horizon γ)
                         tokio::spawn(async move {
                             // v1 surface #4 (GDR priming): explicitly ask the
                             // active encoder to emit a fresh IDR on the next
@@ -579,13 +596,12 @@ pub async fn serve(
                                         // v1 surface #5: WEBGL_COMPOSITE.
                                         // If the datagram parses as a plane
                                         // header whose op is WEBGL_COMPOSITE,
-                                        // echo it back on the unreliable
-                                        // datagram surface (same routing as
-                                        // the v0 path below) so the browser
-                                        // can promote the body into its own
-                                        // `<canvas>`. The server stays a thin
-                                        // relay — a per-Hub fan-out is a
-                                        // follow-on step.
+                                        // fan out the framed payload through
+                                        // `Hub::broadcast_control` (see the v1
+                                        // surface #5 block in the spawn-block
+                                        // docstring above for the rationale
+                                        // and the natural self-suppression
+                                        // argument).
                                         if size >= crate::proto::plane::HEADER_LEN {
                                             if let Some(plane_hdr) =
                                                 crate::PlaneHeader::parse(payload.as_ref())
@@ -593,24 +609,30 @@ pub async fn serve(
                                                 if plane_hdr.op
                                                     == crate::proto::plane::op::WEBGL_COMPOSITE
                                                 {
-                                                    if session
-                                                        .send_datagram(payload.as_ref())
-                                                        .is_ok()
-                                                    {
-                                                        log::info!(
-                                                            "infiniPixel WebTransport: webgl_composite forwarded \
-                                                             (peer={peer}, size={size}, conn={conn_idx}, \
-                                                             payload_len={})",
-                                                            plane_hdr.payload_len
-                                                        );
-                                                    } else {
-                                                        log::warn!(
-                                                            "infiniPixel WebTransport: webgl_composite send \
-                                                             failed (peer={peer}, size={size}, \
-                                                             conn={conn_idx}) — ending loop"
-                                                        );
-                                                        break;
-                                                    }
+                                                    // Fan-out via the Hub
+                                                    // (`broadcast_control`) instead of
+                                                    // `session.send_datagram`. The payload
+                                                    // is the already-framed wire bytes
+                                                    // (header + body) — we forward them
+                                                    // verbatim so WS clients' drain
+                                                    // threads see the same wire shape
+                                                    // they would from `send_plane`. See
+                                                    // the v1 surface #5 comment block
+                                                    // above for the self-suppression
+                                                    // argument.
+                                                    hub_idr_for_session.broadcast_control(
+                                                        plane_hdr.plane_id,
+                                                        plane_hdr.op,
+                                                        payload.as_ref().to_vec(),
+                                                    );
+                                                    log::info!(
+                                                        "infiniPixel WebTransport: webgl_composite broadcast \
+                                                         (peer={peer}, size={size}, conn={conn_idx}, \
+                                                         plane_id={}, payload_len={}, total clients={})",
+                                                        plane_hdr.plane_id,
+                                                        plane_hdr.payload_len,
+                                                        hub_idr_for_session.client_count()
+                                                    );
                                                     continue;
                                                 }
                                             }
