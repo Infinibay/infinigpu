@@ -4219,11 +4219,18 @@ impl HostGpu {
         //     rejected at validation, and VKD3D logs "feature not enabled, falling back to
         //     descriptor-update path" which serializes draw submission through the CPU thread.
         //     Core 1.2, same struct, universally supported on the drivers this stack targets.
-        // All four bits are unconditionally enabled: every NVIDIA Kepler+ / RADV / ANV reports
-        // them as TRUE when the device supports Vulkan 1.2 at all, and a driver that reports 1.2
-        // without any of these sub-features is not a real 1.2 device. The other 1.2 fields are
-        // left at their Default false values intentionally — enabling a feature nothing in this
-        // stack queries is a promise the device has no reason to make.
+        //   * vulkanMemoryModelDeviceScope — companion to `vulkanMemoryModel`: VKD3D-Proton
+        //     emits device-scope atomics (AtomicLoad / AtomicStore / AtomicExchange on
+        //     RWByteAddressBuffer with Device scope) in its UAV-counter path. The Vulkan 1.2
+        //     spec requires this sub-feature to be supportable whenever `vulkanMemoryModel`
+        //     is, and every NVIDIA Kepler+ / RADV / ANV driver that reports 1.2 reports this
+        //     bit TRUE — leaving it OFF while vulkanMemoryModel is ON is the exact "feature
+        //     inconsistent with the SPIR-V we just accepted" condition the validator rejects.
+        // All six bits are unconditionally enabled: every NVIDIA Kepler+ / RADV / ANV
+        // reports them as TRUE when the device supports Vulkan 1.2 at all, and a driver that
+        // reports 1.2 without any of these sub-features is not a real 1.2 device. The other
+        // 1.2 fields are left at their Default false values intentionally — enabling a feature
+        // nothing in this stack queries is a promise the device has no reason to make.
         //
         // `bufferDeviceAddressCaptureReplay` / `bufferDeviceAddressMultiDevice` are DELIBERATELY
         // OFF: capture-replay is a CHECKPOINT/Ray-tracing thing this stack does not use, and
@@ -4232,6 +4239,7 @@ impl HostGpu {
         let mut vk12 = vk::PhysicalDeviceVulkan12Features::default()
             .scalar_block_layout(true)
             .vulkan_memory_model(true)
+            .vulkan_memory_model_device_scope(true)
             .separate_depth_stencil_layouts(true)
             .buffer_device_address(true)
             // VKD3D-Proton translates every D3D12 ID3D12Fence into a vkCreateSemaphore of type
