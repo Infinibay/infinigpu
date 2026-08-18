@@ -4396,6 +4396,31 @@ impl HostGpu {
                         layout (subpass dependencies expressed as VkSubpassDependency2)"
                 .into());
         }
+        // **VK_KHR_depth_stencil_resolve IS REQUIRED, so it is checked rather than gated.** VKD3D-Proton
+        // collapses every D3D12 multisampled render-target resolve via vkCmdResolveImage (the D3D12
+        // shader-visible path does not have a separate depth-stencil resolve op — it reuses the
+        // generic resolve with aspectMask = DEPTH | STENCIL). The Vulkan translation layer therefore
+        // needs the `depthStencilResolve` feature enabled on the host device, otherwise the first
+        // resolve targeting a depth+stencil MSAA image asserts at create_render_pass2 time and VKD3D
+        // falls back to a manual resolve-on-resolve layout that requires a temporary attachment and
+        // doubles the bandwidth on the resolve hot path. The `independentResolve` /
+        // `independentResolveNone` / `independentResolveControl` sub-features are NOT enabled here
+        // (zink + VKD3D-Proton never emit them — they describe app-level resolve-control semantics
+        // that the translation layer does not generate). Per the Vulkan spec, the `depthStencilResolve`
+        // feature is implicitly enabled when the VK_KHR_depth_stencil_resolve extension is in
+        // enabled_extension_names, so the EXT name is the single source of truth — ash 0.38 has no
+        // `vk::PhysicalDeviceDepthStencilResolveFeatures` struct (only `Properties`, which is the
+        // resolve-mode query, not a features struct), and the feature bit is not on
+        // `PhysicalDeviceVulkan12Features` in this version of Vulkan-Headers either. Universally
+        // supported on Vulkan 1.2 drivers of the last several years (NVIDIA / RADV / ANV), so
+        // requiring it narrows nothing this stack can otherwise run on.
+        if !has_ext(ash::khr::depth_stencil_resolve::NAME) {
+            return Err("physical device does not support VK_KHR_depth_stencil_resolve, which VKD3D-Proton \
+                        requires for D3D12 multisampled depth-stencil render-target resolves (the \
+                        D3D12 shader-visible path collapses to vkCmdResolveImage with aspectMask = \
+                        DEPTH | STENCIL)"
+                .into());
+        }
         // **VK_KHR_shader_integer_dot_product IS REQUIRED, so it is checked rather than gated.**
         // VKD3D-Proton emits SPIR-V using the SM6.0+ integer dot-product ops (DOT2ADD, DOT4,
         // DOT4_IU packed/U8x4) for the D3D12 wave intrinsics and certain pixel-shader fast paths —
@@ -4538,6 +4563,10 @@ impl HostGpu {
         // through the KHR module — same loader-resolution reasoning as the five above, same
         // required-check placement. The required-check above lives next to the other KHR ones.
         enabled_exts.push(ash::khr::create_renderpass2::NAME.as_ptr());
+        // VK_KHR_depth_stencil_resolve is also a core-1.2 feature but ash 0.38 loads its entry points
+        // through the KHR module — same loader-resolution reasoning as the six above, same
+        // required-check placement. The required-check above lives next to the other KHR ones.
+        enabled_exts.push(ash::khr::depth_stencil_resolve::NAME.as_ptr());
 
         let priorities = [1.0f32];
         let qci = vk::DeviceQueueCreateInfo::default()
