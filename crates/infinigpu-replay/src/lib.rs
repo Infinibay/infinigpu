@@ -4495,6 +4495,37 @@ impl HostGpu {
                         intrinsics (DOT2ADD / DOT4 / DOT4_IU)"
                 .into());
         }
+        // **VK_EXT_extended_dynamic_state3 IS REQUIRED, so it is checked rather than gated.**
+        // D3D12 (VKD3D-Proton) and OpenGL (zink) runtime paths both target the per-attachment
+        // dynamic blend / colorWriteMask / polygonMode / alphaToCoverage states that the desktop
+        // session lands on every frame — the EXT covers the same territory as VK_EXT_extended_dynamic_state
+        // (EDS1, required-checked above) but at the per-attachment / per-sample level, which is what
+        // VKD3D-Proton's D3D12_RENDER_TARGET_BLEND_DESC translation emits and what zink's
+        // glColorMask / glPolygonMode / glSampleMask paths forward into. The `colorWriteMask` bit
+        // is the one that lets the host's existing `glColorMask(FALSE x4)` hardcode
+        // (lib.rs:2255 / :3376) become a dynamic state instead of a baked pipeline-key field — the
+        // per-frame clipping path (mutter / cogl-clip-stack-gl.c) reaches this on every non-empty
+        // clip stack and currently paints opaque white over the damage region (item-6, item-7).
+        // `alphaToCoverageEnable` is what makes D3D12 MSAA render targets past the existing
+        // rasterization_samples clamp (lib.rs:2017-2019) consumable; without it the host would drop
+        // the per-sample D3D12_SAMPLE_MASK translation on the floor. The `polygonMode` bit covers
+        // D3D12 RS_FILL_MODE_WIREFRAME / OpenGL `glPolygonMode` (rare but a real call site in
+        // VKD3D-Proton's debug layer). The `colorBlendEnable` / `colorBlendEquation` bits are the
+        // per-attachment dynamic counterparts to the per-attachment blend STATE that ABI 0.32
+        // carries on the wire (struct infinigpu_pipeline::att_blend_flags[] / att_write_mask[]) —
+        // promoting them to dynamic state collapses the per-attachment pipeline-key hash slot to
+        // constant-1 on the host, which is what removes the miss on every per-RT blend change.
+        // Universally supported on Vulkan 1.3 drivers of the last several years (NVIDIA / RADV /
+        // ANV), so requiring it narrows nothing this stack can otherwise run on.
+        if !has_ext(ash::ext::extended_dynamic_state3::NAME) {
+            return Err("physical device does not support VK_EXT_extended_dynamic_state3, which \
+                        VKD3D-Proton requires for D3D12_RENDER_TARGET_BLEND_DESC (per-attachment \
+                        dynamic blend enable / equation / colorWriteMask) and zink requires for \
+                        glColorMask / glPolygonMode / glSampleMask; without it the host has to \
+                        bake every per-attachment state into the pipeline key (the per-frame \
+                        clipping path paints opaque white over the damage region)"
+                .into());
+        }
         // **VK_EXT_robustness2 IS REQUIRED, so it is checked rather than gated.** The guest ICD is a
         // fixed binary that advertises robustBufferAccess2 + robustImageAccess2 unconditionally — it
         // has no channel to learn what this host device turned out to support — so if this device
@@ -4562,6 +4593,59 @@ impl HostGpu {
         // enables all of them at once; the per-state omission is declared in the pipeline below.
         let mut fxds = vk::PhysicalDeviceExtendedDynamicStateFeaturesEXT::default()
             .extended_dynamic_state(true);
+        // VK_EXT_extended_dynamic_state3 — per-attachment / per-sample dynamic state. The 30 fields
+        // below are public Bool32 fields (no builder methods in ash 0.38); the spec requires each
+        // one to be achievable on every device that exposes the EXT, so the required-check above
+        // is the gating contract. The same enum-name is the loader bound; the EXT name push below
+        // is what lets the create_device loader resolve the PFN table.
+        //
+        // SELECTIVE ENABLE: only the bits that have a known driver, ICD, or replay consumer are
+        // flipped on. The other 21 bits stay at their Default false values — same reasoning as the
+        // robustness2 / multiview / EDS1 enables above ("enabling a capability nothing can reach
+        // would only widen what this device promises").
+        let mut fedstate3 = vk::PhysicalDeviceExtendedDynamicState3FeaturesEXT::default();
+        // D3D12 MSAA: alphaToCoverageEnable hooks the per-sample D3D12_SAMPLE_MASK path into the
+        // existing rasterization_samples clamp on the host (lib.rs:2017-2019). VKD3D-Proton
+        // 2.7+ emits this on every MSAA render target.
+        fedstate3.extended_dynamic_state3_alpha_to_coverage_enable = vk::TRUE;
+        // Cogl/Clutter clip-stack glColorMask(FALSE x4) — without this, the host hardcodes
+        // .color_write_mask(ColorComponentFlags::RGBA) and the per-frame clip path paints opaque
+        // white over the damage region (item-6 / item-7). Promoting it to dynamic state makes the
+        // host actually honour the per-attachment writeMask the guest forwards.
+        fedstate3.extended_dynamic_state3_color_write_mask = vk::TRUE;
+        // D3D12 per-RT blend enable (D3D12_RENDER_TARGET_BLEND_DESC.RenderTargetWriteMask /
+        // BlendEnable) — companion to ABI 0.32's per-attachment blend STATE on the wire; promoting
+        // blendEnable to dynamic state collapses the per-attachment pipeline-key hash slot to
+        // constant-1 on the host, which is what removes the miss on every per-RT blend change.
+        fedstate3.extended_dynamic_state3_color_blend_enable = vk::TRUE;
+        // D3D12 per-RT blend equation (D3D12_RENDER_TARGET_BLEND_DESC.SrcBlend / DestBlend /
+        // BlendOp / SrcBlendAlpha / DestBlendAlpha / BlendOpAlpha) — same per-attachment promotion
+        // argument as `color_blend_enable`. The host's per-attachment blend STATE comes in via
+        // ABI 0.32's struct infinigpu_pipeline::att_blend_flags[]; promoting the equation to
+        // dynamic state lets the host keep that pipeline-key hash slot at 1.
+        fedstate3.extended_dynamic_state3_color_blend_equation = vk::TRUE;
+        // D3D12 RS_FILL_MODE_WIREFRAME / OpenGL glPolygonMode(LINE / POINT). Rare in shipped
+        // content but a real call site in VKD3D-Proton's debug layer and the wireframe rendering
+        // path of select D3D11-on-12 titles (e.g. debug overlays).
+        fedstate3.extended_dynamic_state3_polygon_mode = vk::TRUE;
+        // OpenGL glLogicOp / D3D12 LogicOp — the EXT path is what lets zink emit the
+        // GL_COLOR_LOGIC_OP path without falling back to the legacy VkPipelineColorBlendState
+        // static logic-op-write state. Cheap to enable and lets the host drop an entire pipeline
+        // permutation family.
+        fedstate3.extended_dynamic_state3_logic_op_enable = vk::TRUE;
+        // D3D12 RS_CLIP_DEPTH_CLAMP / OpenGL glEnable(GL_DEPTH_CLAMP). VKD3D-Proton flips this
+        // when the depth-clip state is dynamic (the D3D12 D3D12_RASTERIZER_DESC.DepthClipEnable
+        // translation) — cheap to enable and removes another pipeline-key hash slot.
+        fedstate3.extended_dynamic_state3_depth_clamp_enable = vk::TRUE;
+        // OpenGL glSampleMask / D3D12_SAMPLE_MASK. VKD3D-Proton emits the per-sample mask on
+        // MSAA render targets; zink forwards glSampleMaskARB on the GL 1.3+ path. Promoting to
+        // dynamic state lets the host fold the per-sample mask into the cmd-buffer instead of
+        // baking it into the pipeline.
+        fedstate3.extended_dynamic_state3_sample_mask = vk::TRUE;
+        // D3D12_SAMPLE_COUNT — the dynamic counterpart to the existing
+        // rasterization_samples clamp on the host. Enables the host to keep the
+        // pipeline-key `rasterization_samples` slot at 1.
+        fedstate3.extended_dynamic_state3_rasterization_samples = vk::TRUE;
         // ABI 0.47: VK_KHR_dynamic_rendering + VK_KHR_synchronization2 are promoted to Vulkan 1.3, so
         // they live on PhysicalDeviceVulkan13Features and use `dynamic_rendering(true)` /
         // `synchronization2(true)` builders in ash 0.38. VK_KHR_maintenance4 + VK_KHR_shader_integer_dot_product
@@ -4595,6 +4679,18 @@ impl HostGpu {
         }
         enabled_exts.push(ash::ext::robustness2::NAME.as_ptr());
         enabled_exts.push(ash::ext::extended_dynamic_state::NAME.as_ptr());
+        // VK_EXT_extended_dynamic_state3 is not promoted to core in any current Vulkan version
+        // (the EDS3 spec deliberately keeps it as an EXT so the per-attachment / per-sample cmd-level
+        // state can evolve independently of the core pipeline-state list). The EXT name push is
+        // therefore the SINGLE source of truth for the loader: the create_device call resolves
+        // vkCmdSetColorWriteMaskEXT / vkCmdSetColorBlendEnableEXT / vkCmdSetPolygonModeEXT /
+        // vkCmdSetAlphaToCoverageEnableEXT through the EXT module, and without the EXT name in
+        // enabled_extension_names the loader has no PFN table to bind. The required-check above
+        // is the gating contract; the feature-bit builder (fedstate3) is what tells the driver
+        // which of the 30 sub-state cmd_set_* entry points the host intends to use. Same
+        // 3-touch pattern as the multiview / draw_indirect_count / shader_integer_dot_product
+        // slices above.
+        enabled_exts.push(ash::ext::extended_dynamic_state3::NAME.as_ptr());
         // The two 1.3-promoted features still go in enabled_extension_names because ash 0.38 loads
         // their PFN tables (vkCmdBeginRenderingKHR / vkCmdEndRenderingKHR / vkCmdPipelineBarrier2KHR)
         // through the KHR module — see ash::khr::dynamic_rendering::Device::new and the sync2
@@ -4665,6 +4761,7 @@ impl HostGpu {
         }
         features2 = features2.push_next(&mut frobust2);
         features2 = features2.push_next(&mut fxds);
+        features2 = features2.push_next(&mut fedstate3);
         // ABI 0.47: must be the last pNext entry — the 1.3 struct's structure type tag is what the
         // driver matches on, and pushing anything after it would silently extend a struct the driver
         // does not walk.
