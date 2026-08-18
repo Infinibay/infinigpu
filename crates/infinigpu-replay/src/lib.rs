@@ -141,13 +141,16 @@ impl Frame {
     }
 }
 
-/// A graphics draw whose shaders + minimal pipeline state are **forwarded from the guest**
+/// A graphics draw whose shaders + pipeline state are **forwarded from the guest**
 /// (the guest ICD serialized a real app's `vkCreateShaderModule`/`vkCreateGraphicsPipelines`
 /// into the wire; see `docs/adr/GUEST-ICD-IMPLEMENTATION.md` Phase 1). The host compiles the
 /// SPIR-V with the real driver — SPIR-V is vendor-neutral, so no in-guest compile — and
-/// replays the draw on the physical GPU. This is the "narrow-faithful" subset: fixed single
-/// R8G8B8A8 color target, no vertex buffers/descriptors yet; later phases forward full state.
-/// The specialization constants a forwarded draw's two stages were created with (ABI 0.36).
+/// replays the draw on the physical GPU. The original "narrow-faithful" Phase-1 subset
+/// (a single R8G8B8A8 color target) has since grown with each ABI bump: ABI 0.22 forwarded
+/// per-instance vertex attributes, ABI 0.32 added MRT via
+/// [`extra_targets`](Self::extra_targets), ABI 0.34 added transform-feedback counters via
+/// [`DrawCmd::indirect_byte_count`], and ABI 0.36 forwarded each stage's specialization
+/// constants via [`spec`](Self::spec).
 ///
 /// Entries are `VkSpecializationMapEntry` values verbatim and each stage's offsets index its OWN
 /// slice of `data` — the vertex stage's bytes first, the fragment stage's after. Nothing here is
@@ -4308,7 +4311,19 @@ impl HostGpu {
         // VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT — turning the latter into a stack that can replay
         // Path-Without-Access info and inline the colour-clear code at draw time.
         //
-        // VK_KHR_synchronization2 (every D3D12 submission): VKD3D-Proton's command-list replays
+        // **VK_KHR_synchronization2 IS REQUIRED, so it is checked rather than gated.** Every D3D12
+        // submission is replayed through vkQueueSubmit2 (and every barrier through
+        // vkCmdPipelineBarrier2). VKD3D-Proton emits these call sites for every ExecuteCommandLists
+        // and ResourceBarrier batch — without the KHR module loaded on the host, the create_device
+        // loader cannot resolve the entry points and falls back to vkQueueSubmit + vkCmdPipelineBarrier,
+        // which loses the dep-graph batching that makes D3D12 command-list replays 100% live on
+        // Vulkan 1.2. Per the Vulkan spec, the `synchronization2` feature bit is promoted to core 1.2
+        // (lives on VkPhysicalDeviceVulkan12Features) and is NOT implicitly enabled by the EXT name
+        // in enabled_extension_names — it must be wired explicitly through the feature-bit builder.
+        // Universally supported on Vulkan 1.2 drivers of the last several years (NVIDIA / RADV / ANV),
+        // so requiring it narrows nothing this stack can otherwise run on. Companion EXT name push
+        // lives further down in this same function (see `enabled_exts.push(ash::khr::synchronization2::NAME.as_ptr())`)
+        // and the vk13 features builder wires `.synchronization2(true)` — all three are needed, none of them alone is sufficient.
         // call vkCmdPipelineBarrier2KHR exclusively (the legacy pipeline_barrier is its cold
         // fallback, hit only when the application uses StageMasks that do not need a 2-stage barrier)
         // — enabling synchronization2 here is what turns d3d12 into 100% live, and the
@@ -4586,6 +4601,13 @@ impl HostGpu {
         // equivalent in extensions_generated.rs:11133, 15744. Enabling them here is what links the
         // PFN table to the device at create_device time.
         enabled_exts.push(ash::khr::dynamic_rendering::NAME.as_ptr());
+        // VK_KHR_synchronization2 was promoted to core 1.2 as the `synchronization2` feature
+        // bit — but the KHR module still owns the entry points in ash 0.38
+        // (VkPhysicalDeviceVulkan12Features only owns the feature bit, not the cmd-level
+        // dispatch). Without the EXT name in enabled_extension_names the create_device loader
+        // cannot resolve vkCmdPipelineBarrier2 / vkQueueSubmit2, so the EXT name push is
+        // required alongside the feature-bit wiring in the vk12 features builder. Same
+        // required-check placement as the nine above.
         enabled_exts.push(ash::khr::synchronization2::NAME.as_ptr());
         // VK_KHR_timeline_semaphore was promoted to core 1.2, but the PFN table (vkWaitSemaphores /
         // vkSignalSemaphore) is still loaded through the KHR module in ash 0.38 — without the ext name
