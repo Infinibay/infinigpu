@@ -24,13 +24,15 @@ items are the v1 surface implementations themselves.
   through the same per-session task so the browser can promote the plane
   into its own `<canvas>`.
 
-## Stale comment markers (1 — not real work)
+## Stale comment markers (0 — closed at `e2d053b`)
 
-- `crates/infinigpu-pixel/src/wt_server.rs:480` — TODO(2) appears inside
-  the L478-518 "Pending v1 surfaces (still TODO)" block, but the work it
-  describes was already implemented at L385-439 in commit `b0e8b9a`
-  (audit 36). Cosmetic cleanup: drop the L480-484 paragraph or re-tag
-  it as closed.
+Previously listed one stale `TODO(2)` marker at `wt_server.rs`. Closed
+in commit `e2d053b` by replacing the stale "Pending v1 surfaces (still
+TODO)" header + `TODO(2)` paragraph at L573-579 with a "v1 surface #2
+(control plane) — closed at L391-409" pointer (audit 36, commit
+`b0e8b9a`). The earlier line refs (L478-518 / L480-484) in the prior
+revision of this section were stale by ~100 lines; the actual marker
+was at L573-579.
 
 ## Trivial TODOs (0 — verified absent)
 
@@ -78,12 +80,17 @@ Closed at this point in the audit log.
   ignored is the Vulkan round-trip GPU-required case in
   `async_backend.rs::tests`)
 - `crates/infinigpu-device/tests/process_boundary.rs`: 2 passed / 0 failed
+- `crates/infinigpu-device/tests/process_boundary.rs`: 2 passed / 0 failed
 
 ## Next concrete horizon (pick one)
 
-- **A.** Cosmetic cleanup — drop the stale TODO(2) paragraph at
-  `wt_server.rs:480-484` (work was closed at L385-439 in commit
-  `b0e8b9a`).
+- **A.** ~~Cosmetic cleanup — drop the stale TODO(2) paragraph at
+  `wt_server.rs:480-484`~~ — **closed at commit `e2d053b`**: replaced
+  the L573-579 stale "Pending v1 surfaces (still TODO)" header + the
+  `TODO(2)` paragraph it enclosed with a "v1 surface #2 (control plane)
+  — closed at L391-409" pointer (audit 36, commit `b0e8b9a`). The
+  earlier line refs (480-484) in this document were stale by ~100
+  lines; the actual marker was at L573-579.
 - **B.** ~~Implement TODO(4) at `wt_server.rs:509`~~ — **closed at HEAD**
   `0e8153e`: the per-session active-keyframe call is wired at
   `wt_server.rs:665` (`hub_idr_for_session.request_keyframe();` inside
