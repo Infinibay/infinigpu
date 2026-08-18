@@ -570,13 +570,14 @@ pub async fn serve(
                         // session until the peer disconnects, then drops
                         // it.
                         //
-                        // Pending v1 surfaces (still TODO):
+                        // v1 surface #2 (control plane) — closed at L391-409.
                         //
-                        // TODO(2) reliable bidirectional stream: open
-                        //   `session.open_bi().await` and bridge it to
-                        //   `Hub::broadcast_control` so the plane/cursor
-                        //   sideband stops sharing fate with the video
-                        //   lane.
+                        // The reliable bidi stream that bridges
+                        // `Hub::broadcast_control` to the browser lives
+                        // there; L409 itself reads "Closes `wt_server.rs`
+                        // TODO(2) at lines 402-408." (audit 36, commit
+                        // b0e8b9a). No v1 surface is still TODO — see the
+                        // v1 surface #3 / #4 / #5 markers below.
                         //
                         // ---- v1 surface #3: damage lanes. ----
                         //
