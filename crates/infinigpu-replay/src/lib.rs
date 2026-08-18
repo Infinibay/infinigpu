@@ -4327,6 +4327,25 @@ impl HostGpu {
                         (every D3D12 fence becomes a VK_SEMAPHORE_TYPE_TIMELINE)"
                 .into());
         }
+        // **VK_KHR_maintenance4 IS REQUIRED, so it is checked rather than gated.** VKD3D-Proton 2.7+
+        // generates SPIR-V with the maintenance4 fixes (relaxed ImageRead/ImageWrite coordinate
+        // validation, the new memory-model ordering rules on the device-scope atomic path, the
+        // SPIR-V layout changes for descriptor indexing) — without `maintenance4` enabled the
+        // validator rejects the translated module at pipeline-create time and VKD3D logs
+        // "VK_KHR_maintenance4 not enabled, falling back to legacy SPV_KHR_* decoration set",
+        // which doubles pipeline-create cost on the hot path. The extension was promoted to core
+        // in 1.3, so the bit lives on PhysicalDeviceVulkan13Features, but ash 0.38 still loads
+        // its entry points through the KHR module — without the ext name in
+        // enabled_extension_names the create_device loader cannot resolve those commands, which
+        // is why the required-check lives next to the other KHR ones rather than next to vk13.
+        // Universally supported on Vulkan 1.3 drivers of the last several years (NVIDIA / RADV /
+        // ANV), so requiring it narrows nothing this stack can otherwise run on.
+        if !has_ext(ash::khr::maintenance4::NAME) {
+            return Err("physical device does not support VK_KHR_maintenance4, which VKD3D-Proton \
+                        2.7+ requires for SPIR-V generated from D3D12 SM6.0+ shaders (the new \
+                        coordinate-validation / memory-model / layout rules)"
+                .into());
+        }
         // **VK_EXT_robustness2 IS REQUIRED, so it is checked rather than gated.** The guest ICD is a
         // fixed binary that advertises robustBufferAccess2 + robustImageAccess2 unconditionally — it
         // has no channel to learn what this host device turned out to support — so if this device
@@ -4396,15 +4415,21 @@ impl HostGpu {
             .extended_dynamic_state(true);
         // ABI 0.47: VK_KHR_dynamic_rendering + VK_KHR_synchronization2 are promoted to Vulkan 1.3, so
         // they live on PhysicalDeviceVulkan13Features and use `dynamic_rendering(true)` /
-        // `synchronization2(true)` builders in ash 0.38. Both bits are unconditionally enabled — the
-        // required-checks above guarantee the EXT is exposed, and the spec requires them to be
-        // supportable on every device that exposes the EXT (with the same "create_device fails on a
-        // bit the driver doesn't have" rule the robustness2 probe enforces). The other 1.3 fields
-        // are left at their Default false values intentionally: enabling a feature nothing in this
-        // stack queries is a promise the device has no reason to make.
+        // `synchronization2(true)` builders in ash 0.38. VK_KHR_maintenance4 was also promoted to
+        // 1.3 and is enabled below via `maintenance4(true)`. All three bits are unconditionally
+        // enabled — the required-checks above guarantee the EXTs are exposed, and the spec
+        // requires them to be supportable on every device that exposes the EXT (with the same
+        // "create_device fails on a bit the driver doesn't have" rule the robustness2 probe
+        // enforces). The other 1.3 fields are left at their Default false values intentionally:
+        // enabling a feature nothing in this stack queries is a promise the device has no reason
+        // to make.
         let mut f13 = vk::PhysicalDeviceVulkan13Features::default()
             .dynamic_rendering(true)
-            .synchronization2(true);
+            .synchronization2(true)
+            // VKD3D-Proton 2.7+ emits SPIR-V using the maintenance4 fixes (relaxed ImageRead /
+            // ImageWrite coordinate validation, the new device-scope memory-model ordering rules,
+            // descriptor-indexing layout) — the validator rejects that SPIR-V without this bit.
+            .maintenance4(true);
         if want_border {
             enabled_exts.push(ash::ext::custom_border_color::NAME.as_ptr());
         }
@@ -4428,6 +4453,10 @@ impl HostGpu {
         // in enabled_extension_names the create_device loader cannot resolve those commands, which is
         // why the required-check above lives next to the other KHR ones rather than next to vk12.
         enabled_exts.push(ash::khr::timeline_semaphore::NAME.as_ptr());
+        // VK_KHR_maintenance4 is also a core-1.3 feature but ash 0.38 loads its entry points through
+        // the KHR module — same loader-resolution reasoning as the three above, same required-check
+        // placement. The required-check above lives next to the other KHR ones.
+        enabled_exts.push(ash::khr::maintenance4::NAME.as_ptr());
 
         let priorities = [1.0f32];
         let qci = vk::DeviceQueueCreateInfo::default()
