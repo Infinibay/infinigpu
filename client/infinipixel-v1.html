@@ -1,0 +1,146 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>infiniPixel v1 — WebTransport handshake viewer</title>
+<style>
+  :root { color-scheme: dark; }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; height: 100%; background: #0a0b0f; color: #e6e8ef;
+    font: 14px/1.4 ui-monospace, SFMono-Regular, Menlo, monospace; }
+  body { display: grid; grid-template-rows: auto 1fr; }
+  header { display: flex; align-items: center; gap: 16px; padding: 10px 16px;
+    border-bottom: 1px solid #1c2030; background: #0d0f16; }
+  header h1 { font-size: 14px; margin: 0; letter-spacing: .5px; font-weight: 600; }
+  header h1 b { color: #5ad1c8; }
+  .dot { width: 9px; height: 9px; border-radius: 50%; background: #444; }
+  .dot.live { background: #35d07f; box-shadow: 0 0 8px #35d07f; }
+  .dot.err  { background: #e5484d; box-shadow: 0 0 8px #e5484d; }
+  main { display: grid; place-items: center; padding: 16px; min-height: 0; }
+  .panel { max-width: 760px; width: 100%; border: 1px solid #1c2030; border-radius: 6px;
+    background: #0d0f16; padding: 16px; }
+  .panel h2 { margin: 0 0 8px; font-size: 13px; color: #5ad1c8; letter-spacing: .5px; }
+  .panel pre { margin: 0; white-space: pre-wrap; word-break: break-word; color: #8b90a3; }
+  .panel pre b { color: #e6e8ef; }
+  .panel code { color: #5ad1c8; }
+  .msg { color: #8b90a3; text-align: center; }
+  .msg code { color: #5ad1c8; }
+</style>
+</head>
+<body>
+<header>
+  <span class="dot" id="dot"></span>
+  <h1><b>infiniPixel</b> v1 · WebTransport handshake</h1>
+</header>
+<main>
+  <div class="panel">
+    <h2>Session</h2>
+    <pre id="log">connecting…</pre>
+  </div>
+  <div class="msg" id="msg" hidden></div>
+</main>
+<script>
+// infiniPixel v1 browser client (WebTransport / HTTP/3 / QUIC skeleton).
+//
+// This page is the v1 counterpart to client/infinipixel.html: it does NOT
+// decode H.264 frames (that surface lands with the v1 datagram lane, ADR-0009).
+// Its only job here is to establish a WebTransport session against the v1
+// server built with `--features transport-webtransport` and report the
+// outcome on the page + console — so a harness can drive it end-to-end
+// without spinning up a WebCodecs pipeline.
+//
+// Query params
+//   ?host=<hostname>      default: location.hostname || 127.0.0.1
+//   ?port=<udp-port>      default: 8443 (matches the v1 dev bind; v0 used 8090
+//                                  over WebSocket so the two never collide)
+//   ?fingerprint=<sha256 hex, no colons>
+//                         required for the dev self-signed cert — Chrome/Edge
+//                         will refuse the QUIC handshake otherwise. The value
+//                         is the raw SHA-256 digest of the server's leaf cert
+//                         in lowercase hex (64 chars), exactly what the v1
+//                         server prints at startup once a real fingerprint
+//                         reporter is wired up; for the skeleton, pass the
+//                         same hex that matches the dev cert pinned in
+//                         scripts/infinipixel-test.sh.
+//   ?path=<url-path>      default: "/" — wtransport accepts the WT handshake
+//                         on any path, but a stable path makes logs greppable.
+
+const q = new URLSearchParams(location.search);
+const host = q.get('host') || location.hostname || '127.0.0.1';
+const port = q.get('port') || '8443';
+const fingerprintHex = (q.get('fingerprint') || '').toLowerCase().replace(/[^0-9a-f]/g, '');
+const path = q.get('path') || '/';
+
+const dot = document.getElementById('dot');
+const log = document.getElementById('log');
+const msg = document.getElementById('msg');
+const show = (html) => { msg.hidden = false; msg.innerHTML = html; };
+const writeLog = (line) => { log.textContent += (log.textContent === 'connecting…' ? '' : '\n') + line; };
+
+writeLog(`target: https://${host}:${port}${path}`);
+writeLog(`fingerprint: ${fingerprintHex || '(none — handshake will fail on self-signed dev cert)'}`);
+
+if (!('WebTransport' in window)) {
+  dot.className = 'dot err';
+  writeLog('result: error — this browser has no WebTransport API. Use Chrome/Edge 114+ or Safari 17.4+.');
+  console.error('infiniPixel v1: WebTransport API unavailable');
+  show('This browser has no <code>WebTransport</code> API. Use Chrome/Edge 114+ or Safari 17.4+.');
+  throw new Error('no WebTransport');
+}
+
+// Hex SHA-256 string → Uint8Array for serverCertificateHashes[].value.
+// The browser expects the RAW digest bytes, not a base64/hex string.
+function hexToBytes(hex) {
+  const out = new Uint8Array(hex.length / 2);
+  for (let i = 0; i < out.length; i++) {
+    out[i] = parseInt(hex.substr(i * 2, 2), 16);
+  }
+  return out;
+}
+
+const url = `https://${host}:${port}${path}`;
+const options = {};
+if (fingerprintHex.length === 64) {
+  options.serverCertificateHashes = [{
+    algorithm: 'sha-256',
+    value: hexToBytes(fingerprintHex),
+  }];
+}
+
+const transport = new WebTransport(url, options);
+
+transport.ready.then(() => {
+  dot.className = 'dot live';
+  writeLog('result: established');
+  console.log('infiniPixel v1: WebTransport session established');
+  console.log('infiniPixel v1: target=' + url);
+
+  // Park on the closed promise so we keep the transport alive long enough for
+  // a harness to observe the established state. The v1 server's handshake
+  // log line ("infiniPixel WebTransport: handshake completed (conn=…)") is
+  // what the harness matches against; we don't try to read streams here
+  // because the per-session datagram/reliable-stream surfaces are still
+  // TODOs on the server side (see wt_server.rs module docstring).
+  transport.closed.then(() => {
+    dot.className = 'dot';
+    writeLog('result: closed by peer');
+    console.log('infiniPixel v1: WebTransport session closed');
+  }).catch((reason) => {
+    dot.className = 'dot err';
+    writeLog('result: closed with error — ' + (reason && reason.message ? reason.message : reason));
+    console.error('infiniPixel v1: WebTransport session closed with error', reason);
+  });
+}).catch((err) => {
+  dot.className = 'dot err';
+  // The browser rejects with a `WebTransportError` whose `.message` is the
+  // most useful surface (e.g. "The server's certificate hash does not match
+  // the value provided in serverCertificateHashes.", "net::ERR_QUIC_…").
+  const why = (err && err.message) ? err.message : (err && err.name) ? err.name : String(err);
+  writeLog('result: error — ' + why);
+  console.error('infiniPixel v1: WebTransport handshake failed', err);
+  show('Cannot reach <code>' + url + '</code>: <code>' + why + '</code>');
+});
+</script>
+</body>
+</html>
