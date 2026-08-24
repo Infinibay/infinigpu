@@ -547,4 +547,49 @@ mod tests {
         fn assert_media_encoder<T: infinigpu_hal::MediaEncoder>() {}
         assert_media_encoder::<DirectNvencEncoder>();
     }
+
+    /// Build a stub [`DirectNvencEncoder`] whose only live field is the `recycled` receiver. Lets
+    /// the producer-side `drain_recycled` seam be exercised without spinning the real NVENC worker
+    /// (which requires CUDA + a physical encoder the test harness does not have).
+    #[cfg(test)]
+    fn stub_with_recycled(recycled: Receiver<MailboxFrame>) -> DirectNvencEncoder {
+        DirectNvencEncoder {
+            input: None,
+            output: None,
+            recycled,
+            force_idr: Arc::new(AtomicBool::new(false)),
+            alive: Arc::new(AtomicBool::new(true)),
+            worker: None,
+            codec: Codec::H264,
+        }
+    }
+
+    #[test]
+    fn drain_recycled_returns_each_frame_in_arrival_order_and_then_stops() {
+        let (tx, rx) = mpsc::channel::<MailboxFrame>();
+        let mut enc = stub_with_recycled(rx);
+        tx.send(MailboxFrame::Owned(vec![1, 2, 3])).unwrap();
+        tx.send(MailboxFrame::Owned(vec![4, 5, 6, 7])).unwrap();
+        tx.send(MailboxFrame::Owned(vec![8])).unwrap();
+        drop(tx);
+
+        let mut collected: Vec<Vec<u8>> = Vec::new();
+        enc.drain_recycled(|frame| match frame {
+            MailboxFrame::Owned(bytes) => collected.push(bytes),
+        });
+        assert_eq!(
+            collected,
+            vec![vec![1u8, 2, 3], vec![4u8, 5, 6, 7], vec![8u8]],
+            "drain_recycled must return every pushed frame in send order and stop at channel close"
+        );
+    }
+
+    #[test]
+    fn drain_recycled_is_a_noop_when_the_worker_has_pushed_nothing_yet() {
+        let (_tx, rx) = mpsc::channel::<MailboxFrame>();
+        let enc = stub_with_recycled(rx);
+        let mut calls = 0u32;
+        enc.drain_recycled(|_| calls += 1);
+        assert_eq!(calls, 0, "drain_recycled must not invent frames");
+    }
 }
