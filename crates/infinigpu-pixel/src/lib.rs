@@ -677,35 +677,43 @@ impl Default for EncoderConfig {
 
 impl Encoder {
     pub fn spawn(cfg: &EncoderConfig) -> io::Result<Self> {
+        Self::spawn_with_mailbox(cfg, None)
+    }
+
+    /// Like [`Encoder::spawn`], but lets a caller that already owns a producer-side
+    /// [`Mailbox`] hand it in. The Direct-NVENC backend wires the worker's recycled-frame stream
+    /// into that mailbox's free pool (no second bounce channel), so the steady-state allocator
+    /// churn for a Direct session drops to zero. When `mailbox` is `None` (the default
+    /// [`Encoder::spawn`] path, used by tests / one-shot callers), a stub mailbox is constructed
+    /// so the worker thread still has a `recycle_tx` target. The stub is dead-on-arrival — the
+    /// caller never produces into it, so the worker's recycle stream is observed by no one and the
+    /// allocator cost is one `Mutex` + one `Condvar` per session, which is invisible at 1 NVENC
+    /// session per VM.
+    pub(crate) fn spawn_with_mailbox(cfg: &EncoderConfig, mailbox: Option<Arc<Mailbox>>) -> io::Result<Self> {
         // Hardware paths first: prefer the in-process NVENC session when the feature is on and
         // its preconditions are met (`prefer_hardware && !intra_refresh`); otherwise fall through
         // to ffmpeg. A failure to initialize the direct path is logged and recovered via the
         // ffmpeg path so a non-NVIDIA / no-driver host still runs.
         #[cfg(feature = "direct-nvenc")]
         if cfg.prefer_hardware && !cfg.intra_refresh {
-            // Construct a placeholder shared mailbox the worker can use to wake; the producer-side
-            // mailbox in `spawn_session` is a SEPARATE `Mailbox` and is passed via `Encoder`'s
-            // public surface (`take_sink` returns a `FrameSink::Direct` that posts into it).
-            // `DirectNvencEncoder::spawn` ignores this stub mailbox today — the producer-side
-            // `Mailbox` is what we drive frames into and the worker's `drain_recycled` returns
-            // spent frames to be reused; we DO pass an Arc<Mailbox> here purely so the worker has
-            // *a* Mailbox to attach (its `recycle_tx` goes to that mailboxes's free list when the
-            // session-level mailbox is wired in spawn_session below). The real frame path is via
-            // `submit_frame`, which is what `FrameSink::Direct::submit_bgra` calls.
-            //
-            // The cost of a throwaway `Mailbox` here is one Mutex + one Condvar per session — at
-            // 1 NVENC session per VM it is invisible. A cleaner refactor moves
-            // `DirectNvencEncoder::spawn` to NOT need a Mailbox (the producer-side one is enough
-            // for both directions); tracked in audit 33 follow-ups.
-            let stub_mailbox = crate::Mailbox::new();
-            match nvenc::DirectNvencEncoder::spawn(cfg, stub_mailbox.clone()) {
+            // The producer-side mailbox in `spawn_session` is what frames get driven into AND what
+            // the worker recycles back into. Pass it through when supplied so the worker's
+            // `recycle_tx` lands directly in that mailbox's free list (no second bounce channel).
+            // Otherwise spin a stub: the worker still needs *some* `Arc<Mailbox>` to hold the
+            // recycle stream until the producer side is wired (see comment in `DirectNvencEncoder`).
+            let worker_mailbox = mailbox
+                .clone()
+                .unwrap_or_else(crate::Mailbox::new);
+            match nvenc::DirectNvencEncoder::spawn(cfg, worker_mailbox.clone()) {
                 Ok(mut enc) => {
                     log::info!("infiniPixel: using direct NVENC backend");
                     let rx = enc.take_rx();
-                    // Stub Mailbox outlives the worker — the producer-side Mailbox is the one that
-                    // holds recycled frames (via `drain_recycled`). We keep the stub alive until
-                    // here so `take_rx` could borrow without issue; it's dropped at end of fn.
-                    drop(stub_mailbox);
+                    // Handed-off Mailbox (real or stub) outlives the worker; the worker now writes
+                    // its `recycle_tx` straight into it, so dropping it here would close the worker's
+                    // recycle channel mid-flight and force the worker onto its dead-on-arrival path.
+                    // Keep it alive until `take_rx` finishes borrowing, then drop it at end of fn.
+                    drop(worker_mailbox);
+                    let _ = rx;
                     let log: Arc<Mutex<VecDeque<String>>> =
                         Arc::new(Mutex::new(VecDeque::with_capacity(ENCODER_LOG_LINES)));
                     return Ok(Encoder {
@@ -723,7 +731,7 @@ impl Encoder {
                         "infiniPixel: direct NVENC unavailable ({e}); falling back to ffmpeg"
                     );
                     // drop the stub mailbox
-                    drop(stub_mailbox);
+                    drop(worker_mailbox);
                 }
             }
         }
@@ -2237,7 +2245,11 @@ impl PixelStreamer {
             // Intra-refresh is a hardware-only NVENC feature; software falls back to IDRs.
             intra_refresh: self.intra_refresh && hardware,
         };
-        let mut enc = Encoder::spawn(&cfg)?;
+        // The producer-side Mailbox is built BEFORE the encoder so the Direct-NVENC worker can
+        // write its recycle stream straight into this Mailbox's free list (no second bounce
+        // channel). The Ffmpeg variant ignores the mailbox parameter — it has its own stdin pipe.
+        let mailbox = Mailbox::new();
+        let mut enc = Encoder::spawn_with_mailbox(&cfg, Some(Arc::clone(&mailbox)))?;
         // Take the rx OUT FIRST — `take_sink` calls `std::mem::replace` on the backend to move
         // the Ffmpeg/Direct variant out, which would orphan the EncodedAu receiver we still need
         // for the drain thread if we took the sink first. (For the Ffmpeg variant this is fine —
@@ -2255,7 +2267,6 @@ impl PixelStreamer {
         // `enc` (an empty shell now) drops here — its Drop is a no-op since child/rx/stdin
         // were all taken.
 
-        let mailbox = Mailbox::new();
         let alive = Arc::new(AtomicBool::new(true));
         let produced = Arc::new(AtomicU64::new(0));
 

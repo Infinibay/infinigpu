@@ -234,7 +234,7 @@ fn run_worker(
     // parameter is intentionally held but unused — the `_` prefix keeps rustc from complaining,
     // and the next refactor wires it into `FrameSink::Direct` so the producer's free list and
     // the worker's recycle stream share one pool instead of bouncing through a channel.
-    _mailbox: Arc<Mailbox>,
+    mailbox: Arc<Mailbox>,
     ready_tx: SyncSender<Result<(), String>>,
 ) -> Result<(), String> {
     let cuda = CudaContext::new(0).map_err(|e| format!("CUDA device 0: {e:?}"))?;
@@ -337,11 +337,21 @@ fn run_worker(
         // current IDR flag first so a request triggered by a keyframe request below applies to the
         // re-submitted next picture, never races onto this one after its decision was made.
         let requested = force_idr.swap(false, Ordering::AcqRel);
-        let _ = recycle_tx.send(frame.data);
+        // The passed mailbox is the producer-side one (`spawn_session` built it before calling
+        // `Encoder::spawn_with_mailbox`). Its `recycle` is the bounded free list the feeder pulls
+        // from via `take_buf`. Returning `frame.data` straight into it closes the recycling loop
+        // — steady-state allocator churn is zero. The channel fallback (`recycle_tx`) still exists
+        // for the test stub that constructs `DirectNvencEncoder` without a real mailbox; it is
+        // dead-on-arrival in production but kept so `drain_recycled` can still be exercised by
+        // unit tests.
+        if let MailboxFrame::Owned(bytes) = frame.data {
+            mailbox.recycle(bytes);
+        } else {
+            let _ = recycle_tx.send(MailboxFrame::Owned(Vec::new()));
+        }
         // Mailbox wake is handled by the producer side (the feeder in `spawn_session`); the worker
         // is the consumer, not a producer of new BGRA frames, so the upstream condvar is not poked
-        // from here. The recycled `frame.data` above travels back through `drain_recycled` to the
-        // producer's pool (see `FrameSink::Direct::drain_recycled_into`).
+        // from here.
         let params = EncodePictureParams {
             input_timestamp: seq,
             force_idr: requested,
