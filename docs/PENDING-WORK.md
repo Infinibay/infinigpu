@@ -15,14 +15,16 @@ TODO(2) marker at L480-484 is **stale documentation**: the comment block
 at L478-518 was not refreshed when audit 36 landed. The two remaining
 items are the v1 surface implementations themselves.
 
-- `crates/infinigpu-pixel/src/wt_server.rs:509` — TODO(4): GDR priming.
-  Call `hub.request_keyframe()` on session join, then send a targeted GDR
-  burst over the reliable stream rather than waiting for the encoder's
-  next IDR.
-- `crates/infinigpu-pixel/src/wt_server.rs:514` — TODO(5): WebGL composite
-  surface. When `proto::plane::op::WEBGL_COMPOSITE` lands, forward it
-  through the same per-session task so the browser can promote the plane
-  into its own `<canvas>`.
+- `crates/infinigpu-pixel/src/wt_server.rs` — **both closed at HEAD `84ac7ec`**:
+  - TODO(4) GDR priming: `hub.request_keyframe()` is called inside the
+    per-session task spawned by `serve` at `wt_server.rs:665` (audit 38 §1.2
+    row 5; closed in commit `0e8153e`).
+  - TODO(5) WebGL composite: incoming datagrams whose `PlaneHeader` parses
+    with `op == WEBGL_COMPOSITE` are fanned out through
+    `Hub::broadcast_control` at `wt_server.rs:691-713` instead of being
+    echoed on `send_datagram`. The originating session receives the bytes
+    through the registered Hub client queue, but emits nothing back on its
+    own QUIC datagram surface, so there is no self-echo.
 
 ## Stale comment markers (0 — closed at `e2d053b`)
 
@@ -53,9 +55,14 @@ None in source.
   no `cudarc` / `moq-nvenc` deps in `Cargo.toml`, never compiled.
   Vestigial NVENC-direct path; the ffmpeg fallback at `lib.rs:609-614`
   is what actually ships.
-- `crates/infinigpu-device/src/async_backend.rs` (1087 lines): complete
-  and tested (per audit 37), but never imported into `device.rs`.
-  Roughly 50–80 lines of glue would integrate it.
+- `crates/infinigpu-device/src/async_backend.rs` (1087 lines):
+  **closed at commit `0e8153e`**. The `mod async_backend;` declaration is
+  present at `crates/infinigpu-device/src/lib.rs:22` (from `ff820af` /
+  `4d5322c`, audit 37 §3.1); the remaining gap was pure git hygiene —
+  `git add crates/infinigpu-device/src/async_backend.rs`. Lib tests
+  jumped from `56/0/5` → `58/0/6` (the two new pass tests assert (a) the
+  worker holds the doorbell callback and (b) the mailbox coalesces wake
+  tokens without dropping ring contents).
 
 ## Doc drift
 
@@ -100,10 +107,15 @@ Closed at this point in the audit log.
   call). Audit 38 §1.2 row 5 documents this as the resolution of the
   "per-session per-transport active-keyframe burst on the WebTransport
   bidi stream" gap.
-- **C.** Implement TODO(5) at `wt_server.rs:514` — WebGL composite
-  surface: forward `proto::plane::op::WEBGL_COMPOSITE` through the
-  per-session task so the browser can promote the plane into its own
-  `<canvas>`. Per-Hub fan-out is the named follow-on at `wt_server.rs:553-558`.
+- **C.** ~~Implement TODO(5) at `wt_server.rs:514`~~ — **closed at HEAD
+  `84ac7ec`**: the per-session WEBGL_COMPOSITE forward + per-Hub fan-out
+  lands at `wt_server.rs:691-713`. Incoming datagrams whose
+  `PlaneHeader` parses with `op == WEBGL_COMPOSITE` are routed through
+  `Hub::broadcast_control` instead of being echoed on `send_datagram`,
+  so the originating session receives the bytes through its registered
+  Hub client queue but emits nothing back on its own QUIC datagram
+  surface. The follow-on browser-side `<canvas>` promotion is a separate
+  client-only slice (audit 38 §3.3).
 - **D.** ~~Wire `async_backend.rs` into `device.rs`~~ — **closed at
   commit `0e8153e`**: the `mod async_backend;` declaration was already
   present at `lib.rs:22` from `ff820af` / `4d5322c` (audit 37 §3.1);

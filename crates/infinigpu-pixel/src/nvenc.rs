@@ -42,6 +42,13 @@ struct InputFrame {
 pub(crate) struct DirectNvencEncoder {
     input: Option<SyncSender<InputFrame>>,
     output: Option<Receiver<EncodedAu>>,
+    // Reserved surface-recv channel for the follow-up that wires the worker's recycle stream into
+    // the producer-side Mailbox's free pool. The worker already pushes finished `MailboxFrame`s
+    // through this receiver today; `FrameSink::Direct::drain_recycled_into` is the named seam that
+    // the producer side drains. Until that lands the worker bounces Vec<u8> through a separate
+    // channel rather than returning to the pool directly — keeping `recycled` field + method
+    // exposed so the next pass does not have to re-thread the receiver.
+    #[allow(dead_code)]
     recycled: Receiver<MailboxFrame>,
     force_idr: Arc<AtomicBool>,
     alive: Arc<AtomicBool>,
@@ -148,6 +155,7 @@ impl DirectNvencEncoder {
 
     /// Return every surface the worker has finished with so the caller can put its allocation back
     /// into the frame mailbox's pool.
+    #[allow(dead_code)] // consumed by the planned `FrameSink::Direct::drain_recycled_into` seam
     pub(crate) fn drain_recycled(&self, mut recycle: impl FnMut(MailboxFrame)) {
         while let Ok(frame) = self.recycled.try_recv() {
             recycle(frame);
