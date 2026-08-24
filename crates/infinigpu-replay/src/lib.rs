@@ -1914,11 +1914,6 @@ struct PipelineKey {
     /// with restart and one drawn without must not collide on a cached pipeline — the same reason
     /// `polygon_mode` is here. `0` is what every pre-0.30 key hashed to implicitly.
     input_flags: u32,
-    /// Colour write mask (ABI 0.17) baked into the pipeline, as `VkColorComponentFlags` bits. `RGBA`
-    /// for every pre-0.17 / bufferless path, so their key is unchanged. It cannot ride in
-    /// `raster_flags` (that word is out of bits), so it is keyed separately — two draws that differ
-    /// only by colour mask must get distinct pipelines.
-    color_write_mask: u32,
     /// ABI 0.32 MRT: a hash over `(format, blend_flags, write_mask)` for each colour attachment
     /// beyond 0, in attachment order. `0` ⇒ a single-target pipeline, which is what every pre-0.32
     /// key hashed to implicitly. A hash rather than the list itself for the same reason `desc_hash`
@@ -5913,13 +5908,20 @@ impl HostGpu {
         } else {
             (def_sc, def_dc, def_co, def_sa, def_da, def_ao)
         };
-        // ABI 0.17: honour the guest pipeline's colorWriteMask instead of hardcoding RGBA. Cogl builds
-        // its clip stack by drawing scaffolding geometry — an untextured, opaque-WHITE default
-        // pipeline, including a full-screen quad on the merge paths — with
-        // glColorMask(FALSE,FALSE,FALSE,FALSE); hardcoding RGBA composited that invisible scaffolding
-        // as solid white over the desktop (item-6). The wire's `0` decodes to RGBA upstream, so a
-        // pre-0.17 guest still gets the historical mask.
-        let write_mask = vk::ColorComponentFlags::from_raw(color_write_mask_of(draw));
+        // ABI 0.46: colour write mask is now applied as DYNAMIC state (lib.rs:12763 emits
+        // cmd_set_color_write_mask per draw via VK_EXT_extended_dynamic_state3), so the per-attachment
+        // value the guest forwards is honoured regardless of what the pipeline bakes. The pipeline
+        // now stores RGBA — the maximum-permissive default — and the dynamic-state emit decides what
+        // actually reaches the framebuffer. Removing the per-bake value is what collapses the
+        // `PipelineKey::color_write_mask` slot to a constant (removed at lib.rs:1917-1921) and is
+        // what removes the Cogl/Clutter clip-stack pipeline-miss path (item-6): every draw that goes
+        // through the production record loop now overrides the pipeline-baked RGBA with the mask the
+        // guest asked for, including the glColorMask(FALSE x4) 0 that previously had to fork a
+        // pipeline variant per clip level.
+        //
+        // ABI 0.17 contract: a pre-0.17 guest's `0` decodes to RGBA upstream (the wire's unpack
+        // path), so the RGBA bake below reproduces what the host did before the field existed.
+        let write_mask = vk::ColorComponentFlags::RGBA;
         // ABI 0.25: there is no blending of integers in Vulkan or GL, and a pipeline that enables it on
         // a pure-integer attachment fails validation outright. The ICD does not report
         // COLOR_ATTACHMENT_BLEND_BIT for those formats so zink should never ask — but the host derives
@@ -6337,7 +6339,6 @@ impl HostGpu {
             raster_flags: raster_flags_of(draw),
             polygon_mode: draw.geometry.as_ref().map(|g| g.polygon_mode).unwrap_or(0),
             input_flags: draw.geometry.as_ref().map(|g| g.input_flags).unwrap_or(0),
-            color_write_mask: color_write_mask_of(draw),
             extra_targets_hash: extra_targets_hash(draw.extra_targets),
             stencil_key: stencil_key_of(draw),
             raster_flags2: draw.geometry.as_ref().map(|g| g.raster_flags2).unwrap_or(0),
