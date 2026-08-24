@@ -79,7 +79,7 @@ fixes the correctness landmines (B1) they expose.
   capture gated `depthCompareOp` on `test||write`, so a pipeline with dynamic test/write + static compareOp
   dropped the compareOp → dynamically-enabled depth forwarded compare=NEVER (all fragments culled); now the
   compareOp is captured whenever a depth-stencil state is present. **Scope:** cull/front-face/depth/topology
-  (EDS1). Blend-enable dynamic (EDS3) not handled; per-draw pipeline-state changes still forward one state
+  (EDS1 + the EDS3 blend-enable + blend-constants half landed at commits `3f8809c` + `46464eb` + `fd89e7a`; per-draw pipeline-state changes still forward one state
   per command list (pre-existing architecture).
 - **Phase-2c multi-texture (N sampled images in one set) — DONE, A5000-verified.** Lifts the single-texture
   cap to `MAX_TEXTURES = 8` — the gate for real material shaders (albedo/normal/roughness/… bound at once).
@@ -140,8 +140,8 @@ fixes the correctness landmines (B1) they expose.
   bindless/descriptor-indexing — a separate large project, still out of scope.
 - **Next up:** N-SSBO + multiple descriptor SETS (single-SSBO/single-set is the DXVK model; N-SSBO is the
   8-texture-array clone; multi-set/bindless is the VKD3D tier); MSAA (2d-A5 multisample); Phase 2a (format A6
-  / loadOp A8) — now doubly relevant since a swapchain is BGRA/sRGB (the WSI follow-up); EDS3 dynamic blend +
-  per-draw state if a real game needs them. Then the owner runtime render-validation in a
+  / loadOp A8) — now doubly relevant since a swapchain is BGRA/sRGB (the WSI follow-up). EDS3 dynamic blend
+  + per-draw state landed at `3f8809c` + `46464eb` + `fd89e7a` (colorWriteMask + blend-enable + blend-constants). Then the owner runtime render-validation in a
   real GPU VM (below) — the one link not yet exercised end-to-end.
 
 The rest of this doc is the original design; the per-phase wire/host/test shape it describes is what the landed

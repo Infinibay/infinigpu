@@ -1,4 +1,4 @@
-# Pending work — HEAD fdcdbe5 snapshot
+# Pending work — HEAD fd89e7a snapshot
 
 Generated from a repo-wide static scan (TODO / FIXME / XXX / HACK + untracked
 dead code) at the time of last verification. Refresh by re-running the scan
@@ -88,6 +88,11 @@ Closed at this point in the audit log.
 ## Build status at this snapshot
 
 - `cargo check --workspace` → exit 0
+- `crates/infinigpu-replay` lib: 28 passed / 0 failed / 63 ignored
+  (the 63 ignored are GPU-required Vulkan golden tests, gated on
+  `#[ignore = "needs a Vulkan GPU"]` — includes the new
+  `forward_per_draw_blend_enable_toggles_only_targeted_draw` golden
+  for the EDS3 blend-enable override at `fd89e7a`)
 - `crates/infinigpu-device` lib: 59 passed / 0 failed / 6 ignored
   (the ignored six are GPU-required; `+2` vs the `bafd402` baseline come
   from the `async_backend` integration tests landed at `0e8153e`, `+1`
@@ -135,3 +140,4 @@ Closed at this point in the audit log.
   holds the doorbell callback and (b) the mailbox coalesces wake tokens
   without dropping ring contents).
 - **E.** GPU-VM physical-lab validation — owner-only, requires hardware.
+- **F.** Vulkan EDS3 dynamic-state frontier (colorWriteMask + blend-enable + blend-constants) — **closed at commits `3f8809c` + `46464eb` + `fd89e7a`**. Per-draw `colorWriteMask` override at `lib.rs:12829-12832`; per-draw `colorBlendEnable` at `lib.rs:12853` + `blendConstants` at `lib.rs:12865` (alongside the existing `color_write_mask` emit inside the EDS3 ext-loader block); `vk::DynamicState::COLOR_BLEND_ENABLE_EXT` declared in the pipeline `dyn_states` at `lib.rs:5854`; pipeline bake sets `blendEnable(true)` on non-integer formats at `lib.rs:5940-5960` (MRT mirrors at `lib.rs:5968+`) so the dynamic emit has full control; per-segment `cmd_set_blend_constants` at `lib.rs:14108` kept (segment-wide fallback); helper `color_blend_enable_of` at `lib.rs:2551`; unit test `color_blend_enable_of_returns_the_blend_bit_and_defaults_off_for_bufferless` + the GPU golden `forward_per_draw_blend_enable_toggles_only_targeted_draw`.
