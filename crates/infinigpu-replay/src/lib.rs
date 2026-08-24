@@ -1379,6 +1379,13 @@ pub struct HostGpu {
     /// would hand the guest an untouched buffer and a success return, which is the exact bug ABI 0.34
     /// exists to close.
     ext_xfb: Option<ash::ext::transform_feedback::Device>,
+    /// ABI 0.46: VK_EXT_extended_dynamic_state3 command table (per-attachment / per-sample dynamic
+    /// state). Always `Some` here — the constructor returns `Err` at lib.rs:4520-4527 if the
+    /// physical device lacks the extension, so the load below cannot fail. Kept as `Option` to
+    /// mirror the `ext_xfb` shape and so any future "best-effort" fallback path is a single match
+    /// arm away instead of a type change. Callers route through `self.ext_eds3.as_ref().unwrap()`
+    /// (the existing XFB convention, see lib.rs:6466 / :12827).
+    ext_eds3: Option<ash::ext::extended_dynamic_state3::Device>,
     /// Whether `VK_EXT_line_rasterization` was enabled on this device (ABI 0.33). Recorded because
     /// the extension is what makes a chained `VkPipelineRasterizationLineStateCreateInfoEXT` legal:
     /// without it the guest's requested line mode degrades to the implementation default, which is
@@ -4781,6 +4788,12 @@ impl HostGpu {
         // absence is a reason to REFUSE a capture, never to replay one silently uncaptured.
         let ext_xfb =
             want_xfb.then(|| ash::ext::transform_feedback::Device::new(&instance, &device));
+        // ABI 0.46: EDS3 is required (lib.rs:4520-4527 refused device creation above if missing),
+        // so the loader is unconditionally `Some`. The wrapper owns its own fn-pointer cache and
+        // is what exposes `cmd_set_color_write_mask_ext` (ash::Device itself does NOT — see
+        // ash/ext/extended_dynamic_state3.rs:129), which is why the per-draw sites at
+        // lib.rs:7954 / :7998 route through `self.ext_eds3` rather than `self.device`.
+        let ext_eds3 = Some(ash::ext::extended_dynamic_state3::Device::new(&instance, &device));
 
         // Fix D: build the host-pointer-import loader and read the required alignment.
         let (ext_mem_host, host_ptr_align) = if want_mem_host {
@@ -4915,6 +4928,7 @@ impl HostGpu {
             ext_mem_host,
             host_ptr_align,
             ext_xfb,
+            ext_eds3,
             line_raster_supported: want_line,
             depth_format,
             ext_mem_fd,
@@ -5809,6 +5823,12 @@ impl HostGpu {
             vk::DynamicState::DEPTH_TEST_ENABLE,
             vk::DynamicState::DEPTH_WRITE_ENABLE,
             vk::DynamicState::DEPTH_COMPARE_OP,
+            // ABI 0.46: VK_EXT_extended_dynamic_state3 — per-attachment / per-sample dynamic state.
+            // Only the color-write-mask slot is used right now (the lib.rs:12763 emission), but
+            // declaring them all is harmless and lets the next round of per-draw promotions reuse
+            // this list without per-call-site changes. The feature bit is required-enabled above
+            // (lib.rs:4613-4655) so every device that passes the constructor check can honour it.
+            vk::DynamicState::COLOR_WRITE_MASK_EXT,
         ];
         let dynamic_state =
             vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&dyn_states);
@@ -12746,6 +12766,36 @@ impl HostGpu {
                         // clip that excludes everything, and legal in Vulkan.
                         let sc = clamp_scissor(d.scissor, width, height).unwrap_or(full_scissor);
                         dev.cmd_set_scissor(ss.cmd, 0, &[sc]);
+                        // ABI 0.46: EDS3 per-draw `colorWriteMask` override (replaces the pipeline-
+                        // baked variant that lib.rs:1860-1951 folded into PipelineKey). The motivating
+                        // case is Cogl/Clutter's clip-stack glColorMask(FALSE x4) (mutter /
+                        // cogl-clip-stack-gl.c): zink forwards `color_write_mask = 0` every clip frame,
+                        // the pipeline currently forks per mask value, and each fork paid a pipeline
+                        // miss + a hash-slot churn on every subsequent draw that re-used it. Routing
+                        // the write mask through dynamic state costs ONE cmd-buffer emit per draw and
+                        // sets up the PipelineKey fold on the next commit (the hash field becomes
+                        // constant because every draw that reaches this site now overrides it).
+                        //
+                        // The fallback pipeline baked into build_pipeline (lib.rs:5902 / :5951) still
+                        // holds the right mask for any code path that DOESN'T go through this
+                        // forwarded-draw loop (the demo two-pass recorder above, the bufferless
+                        // shader-synthesised draw below). Byte-identical output for those paths;
+                        // the change here is additive.
+                        //
+                        // EDS3 was promoted to a host-required feature by lib.rs:4520-4527, so the
+                        // `unwrap` is sound: the loader at lib.rs:4783 returns `Some` only on
+                        // devices that exposed the extension, and device creation refuses anything
+                        // that did not.
+                        //
+                        // `color_write_mask_of` takes the OUTER `draw` (`&ForwardedDraw`) — the
+                        // per-attachment mask lives on `ForwardedDraw::geometry`, not on the
+                        // per-draw `DrawCmd` (`d`) that this loop iterates. Calling it with `d` is
+                        // a type error and what kept the previous WIP from compiling.
+                        self.ext_eds3.as_ref().unwrap().cmd_set_color_write_mask(
+                            ss.cmd,
+                            0,
+                            &[vk::ColorComponentFlags::from_raw(color_write_mask_of(draw))],
+                        );
                         let inst = d.instance_count.max(1);
                         // ABI 0.23 `firstInstance` — this used to be a hardcoded `0`, which is why an
                         // instanced app's every instance fetched element 0 and why GSK's whole frame
@@ -18184,6 +18234,68 @@ fn main(@location(0) c: vec3<f32>) -> @location(0) vec4<f32> {
              bytes-per-pixel would slide the channels"
         );
         eprintln!("forwarded_norm16_textures_sample_on_gpu: OK (r16={r16:?} rg16={rg16:?} rgba16={rgba16:?})");
+    }
+
+    /// ABI 0.46 follow-up to the per-draw `colorWriteMask` override (lib.rs:12763): the helper that
+    /// selects what the cmd-buffer emits. The pre-EDS3 host baked this into `PipelineKey` (the
+    /// `color_write_mask` slot at lib.rs:1921), so a clip-stack draw whose mask was 0 forked a new
+    /// pipeline every frame. Promoting the field to dynamic state means the helper's return value is
+    /// the SAME number the cmd-buffer emits — that's the whole invariant the on-host pipeline-key
+    /// fold has to keep working.
+    ///
+    /// Two cases: a geometry-present draw (the per-attachment wire value is what the host forwards,
+    /// including the Cogl `glColorMask(FALSE x4)` 0-value) and a bufferless draw (the demo
+    /// triangle / fullscreen path carries no geometry and falls back to RGBA, which is what every
+    /// pre-0.17 payload decoded to and what the fallback pipeline at lib.rs:7655 still bakes).
+    #[test]
+    fn color_write_mask_of_returns_the_geometry_word_and_defaults_to_rgba_for_bufferless() {
+        use std::ffi::CStr;
+        let entry = CStr::from_bytes_with_nul(b"main\0").unwrap();
+
+        // Geometry-present draw: the wire's color_write_mask word must round-trip untouched so
+        // dynamic-state emit matches pipeline bake for any mask a guest emits (0, RGB-only,
+        // alpha-only, RGBA, …).
+        let mut geom_all_off = Geometry::default();
+        geom_all_off.color_write_mask = 0;
+        let draw_clip_off = ForwardedDraw {
+            vertex_spirv: &[],
+            vertex_entry: entry,
+            fragment_spirv: &[],
+            fragment_entry: entry,
+            spec: None,
+            vertex_count: 0,
+            topology: 0,
+            geometry: Some(geom_all_off),
+            extra_targets: &[],
+        };
+        assert_eq!(
+            color_write_mask_of(&draw_clip_off),
+            0,
+            "clip-stack glColorMask(FALSE x4) => mask 0 must reach cmd_set_color_write_mask unchanged"
+        );
+
+        // RGB-only mask (zink-forwarded glColorMask(TRUE,TRUE,TRUE,FALSE)): the per-attachment word
+        // is opaque bits, so the helper must not interpret them as a colour-component enum.
+        let mut geom_rgb = Geometry::default();
+        geom_rgb.color_write_mask = 0x7; // R | G | B
+        let draw_rgb = ForwardedDraw {
+            geometry: Some(geom_rgb),
+            ..draw_clip_off
+        };
+        assert_eq!(color_write_mask_of(&draw_rgb), 0x7, "R|G|B mask must round-trip");
+
+        // Bufferless draw (built-in triangle / fullscreen): no geometry \u21d2 RGBA, matching the
+        // fallback pipeline at lib.rs:7655. A draw whose geometry is None must NOT pick up a stray
+        // zero \u2014 that would silently flip every bufferless pass to "write nothing".
+        let draw_bufferless = ForwardedDraw {
+            geometry: None,
+            ..draw_clip_off
+        };
+        assert_eq!(
+            color_write_mask_of(&draw_bufferless),
+            infinigpu_abi::wire::color_write_mask::RGBA,
+            "no geometry => RGBA default, matching the fallback pipeline bake"
+        );
     }
 
     /// **ABI 0.21 GAP 4 — depth survives a guest render-pass BOUNDARY.** Two separate whole-pass
