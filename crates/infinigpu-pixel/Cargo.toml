@@ -20,6 +20,14 @@ rust-version.workspace = true
 # `required-features` gate below keeps them out of `cargo check --workspace`.
 default = []
 transport-webtransport = ["dep:wtransport", "dep:quinn", "dep:rustls", "dep:ring", "dep:tokio"]
+# In-process NVENC session via `moq_nvenc` + `cudarc`. When enabled, `Encoder::spawn` prefers
+# `DirectNvencEncoder::spawn` (an in-process worker thread) over the ffmpeg subprocess on the
+# `prefer_hardware && !intra_refresh` path — drops the per-VM ffmpeg process, removes a process
+# boundary across every scanout, and gives the protocol an on-demand `request_keyframe` (the
+# ffmpeg-child path is fundamentally unable to force a mid-stream IDR without respawning).
+# Falls back silently to ffmpeg when the GPU does not advertise the codec or the worker fails
+# to initialize, so the same binary still runs on hosts without NVIDIA hardware.
+direct-nvenc = ["dep:cudarc", "dep:moq-nvenc"]
 
 [dependencies]
 infinigpu-hal = { path = "../infinigpu-hal" }
@@ -33,6 +41,18 @@ quinn = { version = "0.11", optional = true }
 rustls = { version = "0.23", optional = true, default-features = false, features = ["logging", "std", "tls12"] }
 ring = { version = "0.17", optional = true }
 tokio = { version = "1", optional = true, features = ["macros", "rt-multi-thread", "time", "sync"] }
+# In-process NVENC session (gated by `direct-nvenc`). `cudarc` owns the CUDA context;
+# `moq_nvenc` is the safe Rust binding over `nvEncodeAPI`. Both pulled in *only* when the
+# feature is enabled so the default build stays hermetic for hosts without CUDA / NVIDIA
+# drivers (Cargo populates `target/.rustc_info.json` and the workdir registry the feature
+# compiles into the `infinigpu-pixel` rlib at this monorepo's expected location).
+cudarc = { version = "0.19", optional = true, default-features = false, features = ["driver"] }
+# Pinned to 0.0.1: the 0.0.3 release requires rustc 1.91, but this monorepo's pinned toolchain is
+# 1.90.0 and the safe/api.rs surface nvenc.rs depends on (Encoder, EncoderInitParams,
+# EncodePictureParams, framerate, enable_picture_type_decision, h264/hevc bitfield setters) is
+# identical between 0.0.1 and 0.0.3 — the only diff is a `&str` vs `*&str` in dynamic-loading
+# name dispatch. Upgrade to ^0.0.3 and a newer toolchain in a separate change.
+moq-nvenc = { version = "=0.0.1", optional = true }
 
 [[bin]]
 name = "infinigpu-pixel-demo"
