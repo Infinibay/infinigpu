@@ -382,4 +382,79 @@ mod tests {
         assert!(t.scanout(0).is_none(), "scanout bound to a destroyed resource is dropped");
         assert_eq!(t.destroy(1), Err(ResourceError::Unknown(1)));
     }
+
+    /// Pin the B8G8R8A8 / sRGB scanout-format path.
+    ///
+    /// `SET_SCANOUT_BLOB.format` is a wire [`infinigpu_abi::wire::tex_format`] tag — the same table
+    /// `infinigpu_replay::map_tex_format` consults on the host to pick a `VkFormat`. The swapchain
+    /// surface Cogl/GNOME Shell hands us is virtually always `VK_FORMAT_B8G8R8A8_UNORM` (and the
+    /// `SRGB` sibling), so the table must (a) report 4 bytes/pixel for both (the row-size check in
+    /// `set_scanout` is `stride >= width*4` and the byte budget is `height*stride`), and (b) round-trip
+    /// the tag verbatim into `ScanoutBinding.format` so the downstream host renderer can pick the
+    /// matching `VkFormat` instead of always falling back to R8G8B8A8_UNORM.
+    ///
+    /// This pins that path at the boundary the roadmap calls out as the WSI follow-up: the
+    /// presentation half of the sRGB/BGRA correctness gap (3D-COMPLETENESS-ROADMAP.md L123).
+    #[test]
+    fn bgra_scanout_format_round_trips_into_the_table() {
+        use infinigpu_abi::wire::{format, tex_format};
+
+        // (a) The byte-budget helper the scanout uses for memory-disclosure checks sees 4 bpp for
+        // every tag a BGRA swapchain could carry today. If a future ABI rev adds an exotic 3-bpp or
+        // packed format, the test fails here BEFORE it would silently mis-size a present.
+        assert_eq!(tex_format::bytes_per_pixel(tex_format::B8G8R8A8_UNORM), 4);
+        assert_eq!(tex_format::bytes_per_pixel(tex_format::B8G8R8A8_SRGB), 4);
+        // The fallback tag (RGBA8_UNORM, ABI 0) must also be 4 — the pre-0.16 default.
+        assert_eq!(tex_format::bytes_per_pixel(tex_format::RGBA8_UNORM), 4);
+        // An unknown tag stays 0 so the decode path can fail-closed.
+        assert_eq!(tex_format::bytes_per_pixel(0xdead_beef), 0);
+
+        // (b) A wire-format BGRA/sRGB scanout is accepted and the format tag is preserved into the
+        // binding, so the renderer downstream can resolve it to the right `VkFormat` and present
+        // with the right channel order + gamma. One blob big enough for both 1080p heads.
+        let mut t = ResourceTable::new();
+        t.create_blob(1, 0, 1920 * 1080 * 4).unwrap();
+        t.attach_backing(1, &[BackingSegment { addr: 0x1000, len: 1920 * 1080 * 4 }]).unwrap();
+
+        // BGRA / UNORM — the byte-order Cogl virtually always hands us.
+        t.set_scanout(0, 1, 1920, 1080, tex_format::B8G8R8A8_UNORM, 1920 * 4)
+            .expect("B8G8R8A8_UNORM scanout must be accepted");
+        // BGRA / SRGB — the gamma-corrected sibling, the second swapchain tag Mesa advertises.
+        t.set_scanout(1, 1, 1920, 1080, tex_format::B8G8R8A8_SRGB, 1920 * 4)
+            .expect("B8G8R8A8_SRGB scanout must be accepted");
+
+        // The format tag round-trips verbatim — if the table silently coerced to RGBA8 here the
+        // presenter would render with the wrong channel order and the sRGB swapchain would look
+        // washed-out. This is the contract the WSI follow-up (roadmap L123) is built on.
+        assert_eq!(
+            t.scanout(0).unwrap().format,
+            tex_format::B8G8R8A8_UNORM,
+            "B8G8R8A8_UNORM scanout format must survive set_scanout, not be coerced to RGBA8"
+        );
+        assert_eq!(
+            t.scanout(1).unwrap().format,
+            tex_format::B8G8R8A8_SRGB,
+            "B8G8R8A8_SRGB scanout format must survive set_scanout"
+        );
+
+        // Re-bind a head with a different format — the new format overwrites the old, the binding
+        // does not retain a stale tag.
+        t.set_scanout(0, 1, 1920, 1080, tex_format::RGBA8_UNORM, 1920 * 4)
+            .expect("RGBA8_UNORM rebind accepted");
+        assert_eq!(t.scanout(0).unwrap().format, tex_format::RGBA8_UNORM);
+        // Head 1 keeps its B8G8R8A8_SRGB — only the rebound head changes.
+        assert_eq!(t.scanout(1).unwrap().format, tex_format::B8G8R8A8_SRGB);
+
+        // (c) A `SET_SCANOUT_BLOB` payload that names `format::B8G8R8A8` (the DRM-cursor tag the
+        // dispatch tests use, which is the SHARED format namespace — wire `format`, not `tex_format`)
+        // is also accepted. The dispatch path stores it unchanged; the host uses the `tex_format`
+        // table for `bytes_per_pixel` but accepts the wire `format` namespace for the binding slot
+        // because that is what the kernel-module guest emits. We assert here that the value the
+        // dispatch tests pin at 1 (dispatch.rs:149) is also accepted by the resource table.
+        assert!(
+            t.set_scanout(2, 1, 64, 64, format::B8G8R8A8, 64 * 4).is_ok(),
+            "the DRM-cursor wire format::B8G8R8A8 tag must also be accepted"
+        );
+        assert_eq!(t.scanout(2).unwrap().format, format::B8G8R8A8);
+    }
 }

@@ -1,4 +1,4 @@
-# Pending work — HEAD c41d145 snapshot
+# Pending work — HEAD <commit-sha> snapshot
 
 Generated from a repo-wide static scan (TODO / FIXME / XXX / HACK + untracked
 dead code) at the time of last verification. Refresh by re-running the scan
@@ -88,11 +88,14 @@ Closed at this point in the audit log.
 ## Build status at this snapshot
 
 - `cargo check --workspace` → exit 0
-- `crates/infinigpu-device` lib: 58 passed / 0 failed / 6 ignored
+- `crates/infinigpu-device` lib: 59 passed / 0 failed / 6 ignored
   (the ignored six are GPU-required; `+2` vs the `bafd402` baseline come
   from the `async_backend` integration tests landed at `0e8153e`, `+1`
   ignored is the Vulkan round-trip GPU-required case in
-  `async_backend.rs::tests`)
+  `async_backend.rs::tests`; the `+1` pass over the prior 58 is the
+  `bgra_scanout_format_round_trips_into_the_table` test in
+  `resource.rs::tests`, which pins the WSI follow-up the roadmap calls
+  out at `docs/3D-COMPLETENESS-ROADMAP.md` L123)
 - `crates/infinigpu-device/tests/process_boundary.rs`: 2 passed / 0 failed
 - `crates/infinigpu-device/tests/process_boundary.rs`: 2 passed / 0 failed
 
