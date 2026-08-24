@@ -1,4 +1,4 @@
-# Pending work — HEAD bafd402 snapshot
+# Pending work — HEAD c41d145 snapshot
 
 Generated from a repo-wide static scan (TODO / FIXME / XXX / HACK + untracked
 dead code) at the time of last verification. Refresh by re-running the scan
@@ -51,10 +51,17 @@ None in source.
 
 ## Dead / disconnected code
 
-- `crates/infinigpu-pixel/src/nvenc.rs` (534 lines): not declared `mod`,
-  no `cudarc` / `moq-nvenc` deps in `Cargo.toml`, never compiled.
-  Vestigial NVENC-direct path; the ffmpeg fallback at `lib.rs:609-614`
-  is what actually ships.
+- `crates/infinigpu-pixel/src/nvenc.rs` (~590 lines): declared `mod nvenc` in
+  `lib.rs` (gated on the `direct-nvenc` feature) with `cudarc 0.19` and
+  `moq-nvenc =0.0.1` pinned in `Cargo.toml`. Wired through `Encoder::spawn`
+  at commits `758fbcc` + `77c747e` + `1bc1e6d` + `c41d145`. The Direct-NVENC
+  worker recycles finished `MailboxFrame`s straight into the producer-side
+  `Mailbox`'s free pool (`Encoder::spawn_with_mailbox` +
+  `mailbox.recycle(bytes)`), so the steady-state allocator churn on a
+  Direct session matches the Ffmpeg backend's zero-alloc contract. The
+  `recycle_tx` channel fallback is retained so the test stub at
+  `nvenc.rs::tests::stub_with_recycled` can exercise `drain_recycled`
+  without a physical NVENC session.
 - `crates/infinigpu-device/src/async_backend.rs` (1087 lines):
   **closed at commit `0e8153e`**. The `mod async_backend;` declaration is
   present at `crates/infinigpu-device/src/lib.rs:22` (from `ff820af` /
