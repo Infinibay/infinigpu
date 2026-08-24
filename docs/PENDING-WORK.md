@@ -1,4 +1,4 @@
-# Pending work — HEAD <commit-sha> snapshot
+# Pending work — HEAD fdcdbe5 snapshot
 
 Generated from a repo-wide static scan (TODO / FIXME / XXX / HACK + untracked
 dead code) at the time of last verification. Refresh by re-running the scan
