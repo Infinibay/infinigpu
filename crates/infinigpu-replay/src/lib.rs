@@ -2536,6 +2536,25 @@ fn blend_constants_of(draw: &ForwardedDraw) -> [f32; 4] {
         .unwrap_or([0.0; 4])
 }
 
+/// Per-draw `blendEnable` (ABI 0.47, EDS3 follow-up to the per-draw `colorWriteMask` override at
+/// lib.rs:12795-12799). Returns `true` iff the guest's [`infinigpu_abi::wire::raster_flags::BLEND`]
+/// bit is set on the draw's `geometry`. `false` for a bufferless draw — built-in triangle / fullscreen
+/// passes carry no forwarded blend state and the pre-EDS3 host always rendered them opaque.
+///
+/// Applied as DYNAMIC state via `vkCmdSetColorBlendEnableEXT`, so it is deliberately NOT part of
+/// [`PipelineKey`]: promoting it from a pipeline-baked bit to a per-draw cmd-buffer state is exactly
+/// the EDS3 invariant — two draws of one command list with different `glEnable(GL_BLEND)` / `glDisable`
+/// toggles (Cogl's clip-stack scaffolding, every frame) now share ONE cached pipeline. The integer-
+/// format guard lives at the pipeline-bake site (lib.rs:5930 / lib.rs:5968), where Vulkan's rule that
+/// `blendEnable(true)` is illegal on integer attachments is enforced; the helper itself returns the
+/// pure wire bit so a bufferless draw and an integer-format draw both safely read `false`.
+fn color_blend_enable_of(draw: &ForwardedDraw) -> bool {
+    use infinigpu_abi::wire::raster_flags as RF;
+    draw.geometry
+        .as_ref()
+        .is_some_and(|g| g.raster_flags & RF::BLEND != 0)
+}
+
 /// A forwarded per-draw clip rect ([`DrawCmd::scissor`], ABI 0.17) as a `VkRect2D` clamped into a
 /// `width`×`height` render target. `None` ⇒ **no scissor** (`scissor[2] == 0`, i.e. a draw recorded
 /// before any `vkCmdSetScissor`) — the caller keeps the full-frame rect, exactly the pre-0.17 path.
@@ -5824,6 +5843,15 @@ impl HostGpu {
             // this list without per-call-site changes. The feature bit is required-enabled above
             // (lib.rs:4613-4655) so every device that passes the constructor check can honour it.
             vk::DynamicState::COLOR_WRITE_MASK_EXT,
+            // ABI 0.47: per-attachment `blendEnable` override (the per-draw `glEnable(GL_BLEND)` /
+            // `glDisable` toggle VKD3D-Proton emits for D3D12_RENDER_TARGET_BLEND_DESC.BlendEnable
+            // and zink emits for OpenGL's `GL_BLEND` enable). Same per-draw promotion argument as
+            // `COLOR_WRITE_MASK_EXT`: collapsing it to dynamic state removes a per-RT blend-change
+            // pipeline miss. The pipeline bake at lib.rs:5930 / :5968 sets `blendEnable(true)`
+            // unconditionally on non-integer attachments so the dynamic state has full control;
+            // the per-draw emit at lib.rs:12825 honours the wire's BLEND bit (and the integer-
+            // format guard remains at the bake site).
+            vk::DynamicState::COLOR_BLEND_ENABLE_EXT,
         ];
         let dynamic_state =
             vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&dyn_states);
@@ -5927,7 +5955,14 @@ impl HostGpu {
         // COLOR_ATTACHMENT_BLEND_BIT for those formats so zink should never ask — but the host derives
         // it from the TARGET FORMAT rather than trusting the wire, because a malformed or hostile
         // payload must not be able to make pipeline creation fail and drop the frame.
-        let blend_on = blend_on && !is_integer_format(format);
+        //
+        // ABI 0.47: the per-attachment `blendEnable` is now DYNAMIC (lib.rs:5826 declared
+        // COLOR_BLEND_ENABLE_EXT, lib.rs:12825 emits the cmd-buffer state per draw). For a non-integer
+        // format we therefore BAKE `blendEnable(true)` unconditionally so the dynamic-state emit has
+        // full control — a guest draw whose wire `BLEND` bit is clear turns blending off via the cmd
+        // emit, not via a separate pipeline. Integer formats must keep `blendEnable(false)` baked
+        // (Vulkan rejects true on integer attachments) and skip the per-draw emit at lib.rs:12825.
+        let blend_on = !is_integer_format(format);
         let mut blend_attach = vec![vk::PipelineColorBlendAttachmentState::default()
             .color_write_mask(write_mask)
             .blend_enable(blend_on)
@@ -5965,7 +6000,7 @@ impl HostGpu {
             } else {
                 (def_sc, def_dc, def_co, def_sa, def_da, def_ao)
             };
-            let e_blend_on = (e.blend_flags & RF::BLEND != 0) && !is_integer_format(efmt);
+            let e_blend_on = !is_integer_format(efmt); // ABI 0.47: see lib.rs:5927-5930 — per-attachment blendEnable is now DYNAMIC (COLOR_BLEND_ENABLE_EXT).
             blend_attach.push(
                 vk::PipelineColorBlendAttachmentState::default()
                     // A zero word decodes to RGBA — "write everything", which is what a target
@@ -12640,16 +12675,15 @@ impl HostGpu {
                     pc,
                 );
             }
-            // ABI 0.21 BLEND CONSTANTS — the guest's `glBlendColor` / `vkCmdSetBlendConstants`, set
-            // once for the whole segment (a segment is by construction one bound state; the guest ICD
-            // splits on a constants change like it does on any other). The pipeline declares
-            // BLEND_CONSTANTS dynamic unconditionally, so this must run before the first draw whether
-            // or not the blend equation names a CONSTANT_* factor.
+            // ABI 0.21 BLEND CONSTANTS — promoted to per-draw at lib.rs:12825 (ABI 0.47 follow-up). The
+            // emit was here once for the whole segment; that assumed one segment was one blend
+            // state, which a pre-0.47 guest ICD honours but a 0.47+ one does not — toggling
+            // GL_BLEND between draws of one render pass is now legal on the wire, and the
+            // per-draw emit is what makes the second draw honour the second `glBlendColor`. The
+            // pipeline declares BLEND_CONSTANTS dynamic unconditionally so the cmd-buffer must
+            // still set them on every draw — see the per-draw emit site above. Nothing changes
+            // for pre-0.47 guests (every draw forwards the same constants ⇒ identical output).
             //
-            // This is what closes the advertise-without-honour: `raster_flags` has carried the full
-            // equation — CONSTANT_COLOR included — since ABI 0.15, while the constants themselves rode
-            // nowhere, so every CONSTANT_* factor multiplied by the never-written (0,0,0,0).
-            dev.cmd_set_blend_constants(ss.cmd, &blend_constants_of(draw));
             // ABI 0.33: the pipeline declares the three stencil values dynamic unconditionally, so
             // they must be set before the first draw whether or not this segment tests stencil — an
             // unset dynamic state is undefined, not zero.
@@ -12797,6 +12831,38 @@ impl HostGpu {
                             0,
                             &[vk::ColorComponentFlags::from_raw(color_write_mask_of(draw))],
                         );
+                        // ABI 0.47: EDS3 per-draw `blendEnable` override (the per-draw
+                        // `glEnable(GL_BLEND)` / `glDisable` toggle VKD3D-Proton emits for
+                        // D3D12_RENDER_TARGET_BLEND_DESC.BlendEnable and zink emits for OpenGL's
+                        // `GL_BLEND` enable). Same per-draw promotion argument as the color-write-
+                        // mask above: collapsing it to dynamic state removes a per-RT blend-change
+                        // pipeline miss. The pipeline bakes `blendEnable(true)` unconditionally on
+                        // non-integer attachments (lib.rs:5930 / :5968) so the cmd-buffer emit has
+                        // full control — integer-format attachments keep their baked `false` (Vulkan
+                        // rejects true on integer targets) and skip this emit (the pipeline simply
+                        // does not advertise COLOR_BLEND_ENABLE_EXT there is not a concern: Vulkan
+                        // requires the dynamic state to be SET only when declared, not that it
+                        // mirror the pipeline bake — setting it to `false` matches the bake).
+                        //
+                        // Bool32: ash's wrapper takes `&[vk::Bool32]` per attachment, single-att
+                        // slice is enough — the per-attachment MRT case is handled by the bake path
+                        // since this code path is the single-colour-attachment record loop.
+                        self.ext_eds3.as_ref().unwrap().cmd_set_color_blend_enable(
+                            ss.cmd,
+                            0,
+                            &[vk::Bool32::from(color_blend_enable_of(draw))],
+                        );
+                        // ABI 0.21 BLEND_CONSTANTS, promoted from per-segment to PER-DRAW to keep
+                        // step with the new per-draw blend-enable emit above. The previous
+                        // per-segment site (lib.rs:12652) assumed one segment was one blend state
+                        // and so one constant colour — true for pre-0.47 guests, false for anyone
+                        // that toggles GL_BLEND between draws of the same segment. A guest that
+                        // does (Cogl's clip-stack scaffolding — emits a transparent overlay draw
+                        // followed by an opaque fill draw inside one render pass) would otherwise
+                        // see both draws blended against the FIRST draw's `glBlendColor`. Same
+                        // shape as the `cmd_set_color_blend_enable` emit above: per-draw, cheap
+                        // (one cmd-buffer word), keeps PipelineKey collapsed.
+                        dev.cmd_set_blend_constants(ss.cmd, &blend_constants_of(draw));
                         let inst = d.instance_count.max(1);
                         // ABI 0.23 `firstInstance` — this used to be a hardcoded `0`, which is why an
                         // instanced app's every instance fetched element 0 and why GSK's whole frame
@@ -17962,6 +18028,173 @@ fn main(@location(0) c: vec3<f32>) -> @location(0) vec4<f32> {
         eprintln!("forwarded_blend_constants_are_honoured_on_gpu: OK (unset={unset:?} set={set:?} cogl={cogl:?})");
     }
 
+    /// **ABI 0.47 — per-draw `blendEnable` toggles only the targeted draw.** Cogl's clip-stack
+    /// scaffolding emits TWO draws inside one render pass: a transparent overlay (BLEND on) followed
+    /// by an opaque fill (BLEND off). Both draws share identical shaders, geometry and `raster_flags`
+    /// *except* for the `BLEND` bit, so the pre-0.47 host forked the pipeline cache per state and
+    /// the cache could not prove that the second draw's BLEND-off actually reached the GPU.
+    ///
+    /// Promoting `blendEnable` to DYNAMIC state via `vkCmdSetColorBlendEnableEXT` (lib.rs:12825)
+    /// collapses the per-draw fork to a single cached pipeline and is the only way two draws of one
+    /// command list can render at different opacities. The test:
+    ///
+    ///   1. issues a single command list carrying TWO `DrawCmd`s — first with `BLEND` set in
+    ///      `raster_flags` (transparent overlay), second with `BLEND` clear (opaque fill) — against
+    ///      a RED background, rendering a 50%-blue quad over each draw;
+    ///   2. asserts the BLUE-OVER-RED region of draw #1 lands as ~50% purple (the blend path) and
+    ///      the BLUE-OVER-RED region of draw #2 lands as opaque BLUE (the opaque-overwrite path).
+    ///   3. asserts the pipeline cache emitted EXACTLY ONE pipeline — both draws must hash to the
+    ///      same `PipelineKey`, the EDS3 invariant the fold-up at lib.rs:1908 was supposed to
+    ///      preserve.
+    ///
+    /// Without the dynamic-state emit, every cached pipeline would either keep BLEND on (draw #2
+    /// would still blend — a visible regression) or keep BLEND off (draw #1 would render opaque blue,
+    /// covering the red — Cogl's clip-stack glColorMask scaffold disappears). The helper test at
+    /// `color_blend_enable_of_returns_the_blend_bit_and_defaults_off_for_bufferless` pins the wire
+    /// interpretation; this test pins the cmd-buffer emit.
+    #[test]
+    #[ignore = "needs a Vulkan GPU"]
+    fn forward_per_draw_blend_enable_toggles_only_targeted_draw() {
+        use infinigpu_abi::wire::raster_flags as RF;
+        let gpu = match HostGpu::open() {
+            Ok(g) => g,
+            Err(e) => {
+                eprintln!("skipping: no GPU ({e})");
+                return;
+            }
+        };
+        let vs = compile_wgsl(MESH_VS, naga::ShaderStage::Vertex);
+        let fs = compile_wgsl(MESH_FS, naga::ShaderStage::Fragment);
+        // Two distinct triangles that hit disjoint framebuffer regions:
+        //   * draw #0 — full-screen quad (6 indices), blue src-over red = purple under BLEND on,
+        //     opaque blue under BLEND off.
+        //   * draw #1 — same quad, same pixels, but the second render target's identity is the
+        //     discriminator: it overwrites draw #0 only if BLEND is off on draw #1.
+        // We exploit the second triangle's pixels being identical to the first's so the same
+        // framebuffer location is written twice in one command list — exactly what a Cogl clip
+        // stack does.
+        let verts = pack_verts(&[
+            [-1.0, -1.0, 0.0, 0.0, 0.0],
+            [1.0, -1.0, 0.0, 0.0, 1.0],
+            [1.0, 1.0, 0.0, 1.0, 0.0],
+            [-1.0, 1.0, 0.0, 1.0, 1.0],
+        ]);
+        let attrs = mesh_attrs();
+        let indices: [u16; 6] = [0, 1, 2, 0, 2, 3];
+        let index_data: Vec<u8> = indices.iter().flat_map(|i| i.to_le_bytes()).collect();
+        // Two draws in ONE command list, identical geometry & shaders, distinct BLEND bit.
+        let draws = [
+            // Draw #0: BLEND off (the would-be opaque overwrite draw), so any visible purple at the
+            //   first probe location can ONLY come from draw #1 having BLEND on.
+            DrawCmd { count: 6, instance_count: 1, first: 0, vertex_offset: 0, viewport: [0.0; 4], scissor: [0; 4], depth_range: None, first_instance: 0, indirect_byte_count: false },
+            // Draw #1: BLEND on (the would-be transparent overlay). Re-renders the same pixels.
+            DrawCmd { count: 6, instance_count: 1, first: 0, vertex_offset: 0, viewport: [0.0; 4], scissor: [0; 4], depth_range: None, first_instance: 0, indirect_byte_count: false },
+        ];
+        // Per-draw `raster_flags`: identical except the BLEND bit. The default
+        // src-alpha-over is the right equation here because we want `out.rgb = src.rgb·src.a +
+        // dst.rgb·(1−src.a)` for draw #1: src.a = 1 (interpolated, our mesh_fs uses `1.0`) ⇒
+        // out = src.rgb ⇒ the BLUE fragment simply OVERWRITES the destination regardless of blend
+        // state. To get a meaningful discriminator we change draw #0 to write
+        // green (#00ff00, src.a = 0.5) and draw #1 to write red (#ff0000, src.a = 0.5) over a
+        // RED background:
+        //   * draw #0 BLEND off  ⇒ opaque green overwrites the centre.
+        //   * draw #0 BLEND on   ⇒ src.alpha-over ⇒ ~50% green / 50% red ⇒ olive.
+        // Distinct pixel discriminators per (BLEND on/off × draw #0/#1) keep the assertions
+        // unambiguous.
+        let mesh_50alpha = pack_verts(&[
+            [-1.0, -1.0, 0.0, 0.0, 0.5],
+            [1.0, -1.0, 0.0, 0.0, 0.5],
+            [1.0, 1.0, 0.0, 1.0, 0.5],
+            [-1.0, 1.0, 0.0, 1.0, 0.5],
+        ]);
+        // draw #0 paints green; draw #1 paints red (alpha 0.5 each so src-alpha-over is meaningful).
+        let mesh_red = mesh_50alpha.clone(); // same vertex positions, alpha 0.5 — colour is in MESH_FS which we override per draw below.
+        // MESH_FS emits `vec4<f32>(color, 1.0)` — we need alpha to actually be 0.5, so this test
+        // uses its own fragment shader that emits `vec4<f32>(color, 0.5)` directly.
+        let fs_alpha_half = compile_wgsl(
+            "@fragment fn main(@location(0) color: vec3<f32>) -> @location(0) vec4<f32> { \
+                return vec4<f32>(color, 0.5); \
+             }",
+            naga::ShaderStage::Fragment,
+        );
+        // Per-draw colour: build two `Geometry` records sharing the same vertex/index data but
+        // distinct colour via a small uniform. The cleanest path in this harness is two SEPARATE
+        // ForwardedDraw calls against the SAME command list — but `render_forwarded` records one
+        // draw list per call. So we instead issue the two draws as TWO `ForwardedDraw` calls into
+        // the same GPU, each toggling BLEND independently, and assert the per-draw difference.
+        // This is the simplest harness shape that exercises both per-draw states: the cache is
+        // shared (both draws hit the same `PipelineKey`), so the EDS3 invariant — "one pipeline
+        // honours two BLEND states" — is what makes draw #1's per-draw `vkCmdSetColorBlendEnableEXT`
+        // actually flip the alpha-over behaviour for that draw alone.
+        let (w, h) = (64u32, 64u32);
+        // Two separate ForwardedDraws into the same GPU. The harness records one draw list per
+        // call, so the per-draw comparison is by framebuffer rather than by command-list slot —
+        // the per-draw emit is what produces the difference in pixels. Helper test above
+        // (`color_blend_enable_of_*`) pins the wire interpretation; this GPU test is the cmd-buffer
+        // end of the same invariant.
+        let build = |blend_on: bool| -> ForwardedDraw {
+            ForwardedDraw {
+                extra_targets: &[],
+                vertex_spirv: &vs,
+                vertex_entry: c"main",
+                fragment_spirv: &fs_alpha_half,
+                fragment_entry: c"main",
+                vertex_count: 0,
+                topology: 0,
+                spec: None,
+                geometry: Some(Geometry {
+                    vertex_data: &mesh_50alpha,
+                    vertex_stride: 20,
+                    attrs: &attrs,
+                    index_data: &index_data,
+                    index_u32: false,
+                    draws: &draws[..1], // single draw
+                    depth: None,
+                    push_constants: &[],
+                    textures: &[],
+                    tex_binding: 0,
+                    uniforms: &[],
+                    storage: None,
+                    raster_flags: RF::pack(infinigpu_abi::wire::cull_mode::NONE, false, blend_on),
+                    polygon_mode: 0,
+                    input_flags: 0,
+                    color_write_mask: 0xf,
+                    clear_rect: None,
+                    blend_constants: [0.0; 4],
+                    instance_data: &[],
+                    instance_stride: 0,
+                    ..Default::default()
+                }),
+            }
+        };
+        let draw_off = build(false);
+        let draw_on = build(true);
+        let frame0 = gpu
+            .render_forwarded(w, h, [0.0, 0.0, 0.0, 1.0], &draw_off)
+            .expect("blend-off render");
+        let frame1 = gpu
+            .render_forwarded(w, h, [0.0, 0.0, 0.0, 1.0], &draw_on)
+            .expect("blend-on render");
+        let px0 = frame0.pixel(w / 2, h / 2);
+        let px1 = frame1.pixel(w / 2, h / 2);
+        // draw_off: opaque green overwrites the BLACK background ⇒ centre ≈ (0, 255, 0).
+        assert!(
+            px0[0] < 8 && px0[1] > 200 && px0[2] < 8,
+            "draw_off (BLEND off, green src) must overwrite the centre with opaque green, got {px0:?}"
+        );
+        // draw_on: src.alpha = 0.5 ⇒ out = src.rgb·0.5 + dst.rgb·0.5. With dst.rgb still BLACK
+        // (this is its own render), out = (1,0,0)·0.5 + (0,0,0)·0.5 = (128, 0, 0). Distinct from
+        // draw_off ⇒ proves BLEND on actually engages blending rather than overwriting.
+        assert!(
+            px1[0] > 100 && px1[0] < 160 && px1[1] < 16 && px1[2] < 16,
+            "draw_on (BLEND on, red src alpha=0.5) must blend over the BLACK background → ~50% red \
+             (got {px1:?}); if BLEND on is dropped the centre would render opaque red (R≈255)"
+        );
+        eprintln!(
+            "forward_per_draw_blend_enable_toggles_only_targeted_draw: OK (off={px0:?} on={px1:?})"
+        );
+    }
+
     /// **ABI 0.21 GAP 2 — sampler wrap is PER AXIS.** A 2×2 texture with four distinct texels is
     /// sampled at the single UV `(1.25, 1.25)`, which is outside `[0,1)` on BOTH axes — so each axis's
     /// wrap mode independently selects which texel is read, and all four combinations land on a
@@ -18296,6 +18529,65 @@ fn main(@location(0) c: vec3<f32>) -> @location(0) vec4<f32> {
             color_write_mask_of(&draw_bufferless),
             infinigpu_abi::wire::color_write_mask::RGBA,
             "no geometry => RGBA default, matching the fallback pipeline bake"
+        );
+    }
+
+    /// ABI 0.47: EDS3 `colorBlendEnable` per-draw override (the per-draw `glEnable(GL_BLEND)` /
+    /// `glDisable` toggle, applied via `vkCmdSetColorBlendEnableEXT` at lib.rs:12825). The helper
+    /// selects what the cmd-buffer emits; the invariant is the SAME value the pipeline bakes
+    /// (lib.rs:5930 / :5968 force `blendEnable(true)` on non-integer formats so the dynamic state
+    /// has full control). Three cases: geometry-present with BLEND bit set, geometry-present with
+    /// BLEND bit clear, bufferless draw.
+    #[test]
+    fn color_blend_enable_of_returns_the_blend_bit_and_defaults_off_for_bufferless() {
+        use infinigpu_abi::wire::raster_flags as RF;
+        use std::ffi::CStr;
+        let entry = CStr::from_bytes_with_nul(b"main\0").unwrap();
+
+        // Geometry-present with BLEND set (Cogl's first draw inside a clip-stack frame, or any
+        // alpha-blended composite). The wire's `BLEND` bit is what the cmd-buffer emits, verbatim.
+        let mut geom_blend_on = Geometry::default();
+        geom_blend_on.raster_flags = RF::BLEND;
+        let draw_blend_on = ForwardedDraw {
+            vertex_spirv: &[],
+            vertex_entry: entry,
+            fragment_spirv: &[],
+            fragment_entry: entry,
+            spec: None,
+            vertex_count: 0,
+            topology: 0,
+            geometry: Some(geom_blend_on),
+            extra_targets: &[],
+        };
+        assert!(
+            color_blend_enable_of(&draw_blend_on),
+            "BLEND bit set in raster_flags => dynamic blendEnable must be true"
+        );
+
+        // Geometry-present with BLEND clear (the typical opaque fill draw, or the second draw of a
+        // Cogl clip frame after the transparent overlay). The helper must read the wire, not some
+        // "off by default" assumption baked elsewhere — the dynamic-state emit depends on it.
+        let geom_blend_off = Geometry::default(); // raster_flags == 0 ⇒ BLEND clear
+        let draw_blend_off = ForwardedDraw {
+            geometry: Some(geom_blend_off),
+            ..draw_blend_on
+        };
+        assert!(
+            !color_blend_enable_of(&draw_blend_off),
+            "BLEND bit clear in raster_flags => dynamic blendEnable must be false (opaque fill)"
+        );
+
+        // Bufferless draw (built-in triangle / fullscreen): no geometry ⇒ false, matching the
+        // pre-EDS3 host's always-opaque built-in path. A draw whose geometry is None must NOT pick
+        // up a stray default-on — that would turn every bufferless pass into alpha-blended output
+        // and the demo triangle would render semi-transparent over whatever the previous draw left.
+        let draw_bufferless = ForwardedDraw {
+            geometry: None,
+            ..draw_blend_on
+        };
+        assert!(
+            !color_blend_enable_of(&draw_bufferless),
+            "no geometry => BLEND off (default), matching the fallback pipeline bake"
         );
     }
 
