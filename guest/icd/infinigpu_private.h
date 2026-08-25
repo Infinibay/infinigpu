@@ -304,6 +304,47 @@ void infinigpu_gem_unref(struct infinigpu_physical_device *pdev, uint32_t handle
 VkResult infinigpu_init_wsi(struct infinigpu_physical_device *pdev);
 void infinigpu_finish_wsi(struct infinigpu_physical_device *pdev);
 
+/* Image limits are shared by capability queries and vkCreateImage so direct creation cannot exceed
+ * what this ICD advertises. */
+#define INFINIGPU_MAX_IMAGE_DIMENSION_2D 16384u
+#define INFINIGPU_MAX_IMAGE_MIP_LEVELS 1u
+#define INFINIGPU_MAX_IMAGE_RESOURCE_SIZE (1ull << 31)
+
+/* Image modes whose semantics cannot survive the single-BO, unprotected, exact-format, one-layer 2D
+ * transport. Keep one mask for capability queries and creation so skipping the query cannot bypass it. */
+#define INFINIGPU_UNSUPPORTED_IMAGE_CREATE_FLAGS \
+   (VK_IMAGE_CREATE_SPARSE_BINDING_BIT | VK_IMAGE_CREATE_SPARSE_RESIDENCY_BIT | \
+    VK_IMAGE_CREATE_SPARSE_ALIASED_BIT | VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT | \
+    VK_IMAGE_CREATE_ALIAS_BIT | VK_IMAGE_CREATE_PROTECTED_BIT)
+
+/* Buffer modes refused by vkCreateBuffer and therefore ineligible for external-memory capability.
+ * Keep these masks shared with GetPhysicalDeviceExternalBufferProperties to prevent query drift. */
+#define INFINIGPU_UNSUPPORTED_BUFFER_CREATE_FLAGS \
+   (VK_BUFFER_CREATE_SPARSE_BINDING_BIT | VK_BUFFER_CREATE_SPARSE_RESIDENCY_BIT | \
+    VK_BUFFER_CREATE_SPARSE_ALIASED_BIT | VK_BUFFER_CREATE_PROTECTED_BIT | \
+    VK_BUFFER_CREATE_DEVICE_ADDRESS_CAPTURE_REPLAY_BIT | \
+    VK_BUFFER_CREATE_DESCRIPTOR_BUFFER_CAPTURE_REPLAY_BIT_EXT)
+/* Every accepted usage has a concrete consumer: CPU transfer commands, forwarded UBO/SSBO,
+ * vertex/index and indirect draws, or transform-feedback capture/counters. Texel buffers are
+ * deliberately absent because CreateBufferView refuses them; extension/future usages fail closed. */
+#define INFINIGPU_SUPPORTED_BUFFER_USAGE \
+   ((VkBufferUsageFlags2)(VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT | \
+                          VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | \
+                          VK_BUFFER_USAGE_INDEX_BUFFER_BIT | VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | \
+                          VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT | \
+                          VK_BUFFER_USAGE_TRANSFORM_FEEDBACK_BUFFER_BIT_EXT | \
+                          VK_BUFFER_USAGE_TRANSFORM_FEEDBACK_COUNTER_BUFFER_BIT_EXT))
+#define INFINIGPU_UNSUPPORTED_BUFFER_USAGE \
+   ((VkBufferUsageFlags2)~INFINIGPU_SUPPORTED_BUFFER_USAGE)
+
+/* Shared by image capability queries and vkCreateImage so applications cannot bypass format,
+ * usage, sample-count, or size restrictions by skipping vkGetPhysicalDeviceImageFormatProperties2. */
+bool infinigpu_format_supports_image_usage(struct infinigpu_physical_device *pdev,
+                                            VkFormat format, VkImageTiling tiling,
+                                            VkImageUsageFlags usage);
+VkSampleCountFlags infinigpu_image_sample_counts(VkFormat format, VkImageTiling tiling,
+                                                  VkImageUsageFlags usage);
+
 struct infinigpu_queue {
    struct vk_queue vk;
    struct infinigpu_device *device;
@@ -351,6 +392,8 @@ struct infinigpu_device_memory {
    uint32_t gem_handle;          /* DRM_IOCTL_MODE_CREATE_DUMB result */
    void *map;                    /* mmap of the dumb buffer, kept for its lifetime */
    uint64_t map_size;            /* actual (page/stride-rounded) mapped bytes */
+   VkImage dedicated_image;      /* VkMemoryDedicatedAllocateInfo::image, or NULL */
+   VkBuffer dedicated_buffer;    /* VkMemoryDedicatedAllocateInfo::buffer, or NULL */
 };
 
 /* ---- VkImage: a single-plane LINEAR R8G8B8A8-style image ---- */
@@ -361,6 +404,7 @@ struct infinigpu_image {
    uint32_t alignment;           /* memory-requirements alignment */
    struct infinigpu_device_memory *mem;  /* bound backing (NULL until BindImageMemory2) */
    uint64_t mem_offset;          /* VkBindImageMemoryInfo::memoryOffset */
+   VkSwapchainKHR swapchain;     /* deferred-allocation owner, or NULL for ordinary images */
    uint32_t res_id;              /* host blob res_id for texture-by-reference (0 = not registered);
                                   * lazily set on first sampled use, released in vkDestroyImage */
 };
@@ -384,6 +428,7 @@ struct infinigpu_buffer {
    uint64_t offset;
    void *map;                    /* mem->map + offset, set in BindBufferMemory2 */
    uint64_t total_size;
+   VkExternalMemoryHandleTypeFlags external_handle_types;
 };
 
 /* ---- VkPipeline: captured forwarding state (never compiled) ---- */
@@ -656,10 +701,13 @@ struct infinigpu_sampler {
    float border_color[4];
 };
 
-/* The most DYNAMIC bindings one set can hold, per what the device advertises:
- * maxDescriptorSetUniformBuffersDynamic (8) + maxDescriptorSetStorageBuffersDynamic (8). A layout
- * declaring more than this is out of spec against our own limits; the tail is dropped and reported. */
-#define INFINIGPU_MAX_SET_DYNAMIC 16
+/* Dynamic bindings consume one metadata record each and are also bounded by the per-type limits the
+ * physical device advertises. Keep all three values shared so support queries cannot promise a layout
+ * that creation would truncate. */
+#define INFINIGPU_MAX_SET_DYNAMIC_UBOS 8
+#define INFINIGPU_MAX_SET_DYNAMIC_SSBOS 1
+#define INFINIGPU_MAX_SET_DYNAMIC \
+   (INFINIGPU_MAX_SET_DYNAMIC_UBOS + INFINIGPU_MAX_SET_DYNAMIC_SSBOS)
 
 /* One DYNAMIC binding a layout declares. `vkCmdBindDescriptorSets` consumes `pDynamicOffsets` in a
  * fixed order — set order, then ASCENDING BINDING NUMBER, then array element — and that order is a
@@ -682,35 +730,58 @@ struct infinigpu_layout_dynamic {
  * to close that gap: under-advertising forfeits GL 3.1, which is this stack's target. */
 #define INFINIGPU_MAX_SET_TEXTURES 32
 
-/* One IMAGE binding's declared array size (ABI 0.35). Only the image types are recorded, because they
- * are the only ones the forwarded wire can carry per array element — see `infinigpu_desc_texture`.
- *
- * WHY THE LAYOUT HAS TO KNOW. `vkUpdateDescriptorSets` defines a write whose `descriptorCount` exceeds
- * the elements left in `dstBinding` as CONTINUING into `dstBinding + 1` at element 0, and so on. The
- * write itself does not say where that boundary is; only the layout does. Without it a long write
- * would pile every element onto one binding and the descriptors past the boundary would land on the
- * wrong sampler — the same silently-wrong-pixels shape the identity on the wire exists to prevent. */
-struct infinigpu_layout_array {
+/* How many uniform buffers one forwarded draw carries, across every bound set. Defined here because
+ * descriptor-layout storage also needs the cap; the detailed rationale accompanies the UBO records. */
+#define INFINIGPU_MAX_SET_UBOS 32
+
+/* Every wire-representable binding's declared type and array size. Writes and descriptor copies may
+ * spill across consecutive bindings; copies additionally omit descriptorType entirely, so the source
+ * layout is the only authoritative place to recover it. */
+struct infinigpu_layout_binding {
    uint32_t binding;
    uint32_t count;   /* descriptorCount the layout declared for it; never 0 (0 is not recorded) */
+   VkDescriptorType type;
+   /* Index into descriptor_set_layout::immutable_samplers, or UINT32_MAX for a mutable sampler. */
+   uint32_t immutable_sampler_offset;
 };
+
+/* Images + UBOs + the one SSBO are the maximum distinct bindings one set can forward. */
+#define INFINIGPU_MAX_SET_BINDINGS \
+   (2 * INFINIGPU_MAX_SET_TEXTURES + INFINIGPU_MAX_SET_UBOS + 1)
+
+#define INFINIGPU_DESCRIPTOR_POOL_TYPE_COUNT 7
 
 struct infinigpu_descriptor_set_layout {
    struct vk_descriptor_set_layout vk;  /* MUST be first (runtime base, ref-counted) */
+   /* Number of descriptors of each wire-supported type consumed when one set is allocated. This is
+    * independent of the compact binding metadata below, which may hit its representational cap. */
+   uint64_t pool_descriptors[INFINIGPU_DESCRIPTOR_POOL_TYPE_COUNT];
    /* The layout's dynamic bindings, SORTED ASCENDING by binding number — the exact order
     * `pDynamicOffsets` is consumed in. Empty for the overwhelmingly common all-static layout. */
    struct infinigpu_layout_dynamic dynamic[INFINIGPU_MAX_SET_DYNAMIC];
    uint32_t dynamic_count;
-   /* Every image binding's array size, SORTED ASCENDING — the boundaries a long write spills across.
-    * Capped at the number of textures a set can forward, which is the point past which the extra
-    * bindings have nowhere to go anyway. */
-   struct infinigpu_layout_array arrays[INFINIGPU_MAX_SET_TEXTURES];
-   uint32_t array_count;
+   /* Every supported binding, SORTED ASCENDING. Besides spill boundaries, this records the descriptor
+    * type that VkCopyDescriptorSet deliberately does not repeat. */
+   struct infinigpu_layout_binding bindings[INFINIGPU_MAX_SET_BINDINGS];
+   uint32_t binding_count;
+   /* At most one immutable sampler per wire texture slot can affect a forwarded draw. Vulkan requires
+    * these sampler objects to remain valid for the layout's lifetime. */
+   struct infinigpu_sampler *immutable_samplers[INFINIGPU_MAX_SET_TEXTURES];
+   uint32_t immutable_sampler_count;
 };
 
 struct infinigpu_descriptor_pool {
    struct vk_object_base base;
    struct list_head sets;   /* infinigpu_descriptor_set::link — freed on reset/destroy */
+   /* Descriptor sets are children of the pool's allocation domain. Keep a value copy because the
+    * VkAllocationCallbacks structure passed to creation need not itself outlive the call. */
+   VkAllocationCallbacks allocator;
+   bool has_allocator;
+   VkDescriptorPoolCreateFlags flags;
+   uint32_t max_sets;
+   uint32_t allocated_sets;
+   uint64_t descriptor_capacity[INFINIGPU_DESCRIPTOR_POOL_TYPE_COUNT];
+   uint64_t descriptor_used[INFINIGPU_DESCRIPTOR_POOL_TYPE_COUNT];
 };
 
 /* One uniform buffer bound in a descriptor set: the buffer + write offset/range + the dstBinding. A set
@@ -722,7 +793,6 @@ struct infinigpu_descriptor_pool {
  * the advertised per-stage limit must exceed 12 (st/mesa spends one binding on the default uniform
  * block), so 16 per stage and 32 combined clear it with the headroom that makes the gate safe rather
  * than exact. */
-#define INFINIGPU_MAX_SET_UBOS 32
 /* One uniform buffer as a DESCRIPTOR SET holds it: the bytes, already resolved.
  *
  * WHY THIS HOLDS NO `struct infinigpu_buffer *`. A descriptor set does not OWN what it names.
@@ -1119,6 +1189,9 @@ struct infinigpu_cmd_buffer {
    /* accumulated recording state */
    struct infinigpu_pipeline *bound_pipeline;   /* CmdBindPipeline */
    struct infinigpu_image_view *color_att;      /* CmdBeginRendering color attachment 0 */
+   /* Explicit dynamic-rendering bracket state. Segment/pass fields alone cannot distinguish an empty
+    * active pass from no pass, so lifecycle validation must not infer this from `seg_open`. */
+   bool rendering_active;
    /* ABI 0.32: pColorAttachments[1..N-1] of the OPEN pass, captured at CmdBeginRendering and copied
     * into each segment it produces. Zero count ⇒ single-target, the pre-0.32 shape. */
    struct infinigpu_extra_color_att extra_color[INFINIGPU_MAX_COLOR_ATT - 1];
@@ -1212,6 +1285,9 @@ struct infinigpu_cmd_buffer {
     * accumulates in infinigpu_record_draw, so it counts exactly the draws inside the pair. */
    struct infinigpu_query_pool *query_pool;
    uint32_t query_index;
+   /* Whether the active bracket came from the indexed EXT pair. This is distinct from stream 0:
+    * indexed begin/end at stream 0 must not be closed accidentally by the plain end entrypoint. */
+   bool query_indexed;
    /* The xfb vertex stream an INDEXED query named at begin (VK_EXT_transform_feedback); 0 for the
     * plain CmdBeginQuery, and the only stream this driver can answer for. */
    uint32_t query_stream;

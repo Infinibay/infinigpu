@@ -9,6 +9,7 @@
  */
 
 #include "infinigpu_private.h"
+#include "infinigpu_copy_bounds.h"
 #include "infinigpu_forwarded.h"   /* INFINIGPU_TEX_SWIZZLE_* — the ABI 0.20 component-mapping mirror */
 #include "infinigpu_kmd.h"   /* infinigpu_unregister_blob — release a texture-by-reference res_id */
 
@@ -28,6 +29,51 @@ infinigpu_image_create(VkDevice _device, const VkImageCreateInfo *pCreateInfo,
                        const VkAllocationCallbacks *pAllocator, VkImage *pImage)
 {
    VK_FROM_HANDLE(infinigpu_device, device, _device);
+   *pImage = VK_NULL_HANDLE;
+
+   /* This driver binds each image to one contiguous packed BO and requires a dedicated allocation.
+    * It has no sparse-page binding/residency operation, protected memory or protected queues, and the
+    * host writeback cannot preserve Vulkan image aliasing semantics. Cube compatibility also requires at
+    * least six array layers and cube views, while this transport deliberately exposes one 2D layer/view.
+    * Reject these modes before allocating an image even when the application skipped the format query. */
+   if (!infinigpu_image_create_flags_supported(
+          pCreateInfo->flags, INFINIGPU_UNSUPPORTED_IMAGE_CREATE_FLAGS))
+      return IGPU_REFUSE(device, VK_ERROR_FORMAT_NOT_SUPPORTED,
+                         "image create flags 0x%x request an unsupported storage or view mode",
+                         pCreateInfo->flags);
+
+   /* Image views are transported as the backing image's exact format. Preserve the useful
+    * KHR_image_format_list subset needed by generic clients, but accept MUTABLE_FORMAT only when an
+    * explicit non-empty list contains that exact format and no reinterpretation candidates. */
+   const VkImageFormatListCreateInfo *format_list =
+      vk_find_struct_const(pCreateInfo->pNext, IMAGE_FORMAT_LIST_CREATE_INFO);
+   const VkExternalMemoryImageCreateInfo *external_memory =
+      vk_find_struct_const(pCreateInfo->pNext, EXTERNAL_MEMORY_IMAGE_CREATE_INFO);
+   if (external_memory && !infinigpu_external_memory_handle_types_supported(
+                             external_memory->handleTypes,
+                             VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT,
+                             VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT))
+      return IGPU_REFUSE(device, VK_ERROR_INVALID_EXTERNAL_HANDLE,
+                         "unsupported or incompatible external image handle mask 0x%x",
+                         external_memory->handleTypes);
+
+   bool all_view_formats_exact = format_list && format_list->pViewFormats;
+   if (all_view_formats_exact) {
+      for (uint32_t i = 0; i < format_list->viewFormatCount; i++)
+         all_view_formats_exact &= format_list->pViewFormats[i] == pCreateInfo->format;
+   }
+   if (!infinigpu_mutable_image_formats_supported(
+          (pCreateInfo->flags & VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT) != 0,
+          format_list != NULL, format_list ? format_list->viewFormatCount : 0,
+          format_list && format_list->pViewFormats, all_view_formats_exact))
+      return IGPU_REFUSE(device, VK_ERROR_FORMAT_NOT_SUPPORTED,
+                         "mutable image formats require a non-empty exact-format-only view list");
+
+   if (!infinigpu_image_tiling_supported(
+          pCreateInfo->tiling, VK_IMAGE_TILING_OPTIMAL, VK_IMAGE_TILING_LINEAR,
+          VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT))
+      return IGPU_REFUSE(device, VK_ERROR_FORMAT_NOT_SUPPORTED,
+                         "image tiling %d is not supported", (int)pCreateInfo->tiling);
 
    /* HONOUR OUR OWN ANSWER. GetPhysicalDeviceImageFormatProperties2 already refuses every
     * `imageType` but 2D, and this driver is 2D throughout: the size below is a single Z slice, the
@@ -40,60 +86,122 @@ infinigpu_image_create(VkDevice _device, const VkImageCreateInfo *pCreateInfo,
       return IGPU_REFUSE(device, VK_ERROR_FORMAT_NOT_SUPPORTED,
                          "imageType %d is not supported (this driver is 2D only)",
                          (int)pCreateInfo->imageType);
-   /* Level 0 is the only level this driver backs: the size below covers it alone, and every consumer
-    * already drops a write to a higher level (CmdBeginRendering, CmdCopyBufferToImage2). Creating the
-    * chain is allowed — refusing it would fail every ordinary mipmapped texture zink builds — but the
-    * app should know the chain will not be populated, because "no mipmaps" is a picture that is
-    * quietly softer than it asked for rather than a failure. */
-   if (pCreateInfo->mipLevels > 1)
-      IGPU_UNIMPLEMENTED_ONCE("mipmap levels above the base level",
-                              "only level 0 is stored and sampled; minified textures do not filter "
-                              "between levels");
+   /* Every remoting path addresses one level-0 plane and either drops or folds a non-zero array layer
+    * onto layer 0. Allocating additional layers therefore made inaccessible storage look supported and,
+    * worse, let direct vkCreateImage callers create images whose writes could alias layer 0. Match the
+    * image-format query's maxArrayLayers=1 here; applications may skip that query. */
+   if (pCreateInfo->arrayLayers != 1)
+      return IGPU_REFUSE(device, VK_ERROR_FORMAT_NOT_SUPPORTED,
+                         "arrayLayers %u is not supported (this driver backs one layer)",
+                         pCreateInfo->arrayLayers);
+
+   /* VkImageStencilUsageCreateInfo overrides the usage declaration for the stencil aspect. Resolve it
+    * into the complete backing semantics before validating feature support and sample counts, so direct
+    * creation cannot hide unsupported usage bits in pNext. Reject the metadata on non-stencil formats. */
+   const VkImageStencilUsageCreateInfo *stencil_usage_info =
+      vk_find_struct_const(pCreateInfo->pNext, IMAGE_STENCIL_USAGE_CREATE_INFO);
+   uint64_t combined_usage_u64 = 0;
+   if (!infinigpu_image_usage_with_stencil(
+          pCreateInfo->usage, stencil_usage_info != NULL,
+          stencil_usage_info ? stencil_usage_info->stencilUsage : 0,
+          (vk_format_aspects(pCreateInfo->format) & VK_IMAGE_ASPECT_STENCIL_BIT) != 0,
+          &combined_usage_u64))
+      return IGPU_REFUSE(device, VK_ERROR_FORMAT_NOT_SUPPORTED,
+                         "separate stencil usage is invalid for format %d",
+                         (int)pCreateInfo->format);
+   const VkImageUsageFlags combined_usage = (VkImageUsageFlags)combined_usage_u64;
+
+   /* An application is allowed to call vkCreateImage without first querying image-format properties.
+    * Require every sampled, storage, transfer, and attachment usage to have the matching advertised
+    * format feature. DRM-modifier images use the advertised optimal/modifier feature set; every
+    * modifier this ICD accepts is linear DRM_FORMAT_MOD_LINEAR. */
+   if (!infinigpu_format_supports_image_usage(
+          device->physical_device, pCreateInfo->format, pCreateInfo->tiling,
+          combined_usage))
+      return IGPU_REFUSE(device, VK_ERROR_FORMAT_NOT_SUPPORTED,
+                         "format %d does not support combined image usage 0x%x for tiling %d",
+                         (int)pCreateInfo->format, combined_usage,
+                         (int)pCreateInfo->tiling);
+
+   /* Keep direct creation in lockstep with ImageFormatProperties2::sampleCounts. Without this check an
+    * application that skipped the query could create, for example, a multisampled LINEAR, STORAGE,
+    * compressed, or integer image. Those shapes are deliberately advertised as 1x only because the
+    * remoting path cannot preserve their per-sample storage/read semantics. */
+   const VkSampleCountFlags sample_counts =
+      infinigpu_image_sample_counts(pCreateInfo->format, pCreateInfo->tiling,
+                                    combined_usage);
+   if (!(sample_counts & pCreateInfo->samples))
+      return IGPU_REFUSE(device, VK_ERROR_FORMAT_NOT_SUPPORTED,
+                         "sample count 0x%x is not supported for format %d, tiling %d, usage 0x%x",
+                         pCreateInfo->samples, (int)pCreateInfo->format,
+                         (int)pCreateInfo->tiling, pCreateInfo->usage);
+   /* Enforce the limits returned by GetPhysicalDeviceImageFormatProperties2 even when an application
+    * creates directly. Zero dimensions are invalid Vulkan input, and a 2D image must have depth 1. */
+   if (pCreateInfo->extent.width == 0 || pCreateInfo->extent.height == 0 ||
+       pCreateInfo->extent.width > INFINIGPU_MAX_IMAGE_DIMENSION_2D ||
+       pCreateInfo->extent.height > INFINIGPU_MAX_IMAGE_DIMENSION_2D ||
+       pCreateInfo->extent.depth != 1 ||
+       pCreateInfo->mipLevels != INFINIGPU_MAX_IMAGE_MIP_LEVELS)
+      return IGPU_REFUSE(device, VK_ERROR_FORMAT_NOT_SUPPORTED,
+                         "image extent %ux%ux%u or mipLevels %u exceeds advertised limits",
+                         pCreateInfo->extent.width, pCreateInfo->extent.height,
+                         pCreateInfo->extent.depth, pCreateInfo->mipLevels);
+
+   /* The packed backing, image views, layout queries, copy paths, and texture wire all address only
+    * level 0. Reject mip chains instead of accepting levels whose storage would be silently absent. */
+
+   /* VK_EXT_image_drm_format_modifier requires exactly one create-info form for modifier tiling. The
+    * LIST path lets the implementation choose from the application's candidates; with only LINEAR
+    * support that list must contain exactly LINEAR. The EXPLICIT import path must describe that same
+    * modifier as one plane at BO offset zero because image->mem_offset is the only base offset this
+    * backing model carries. Its row pitch is validated with the complete image layout below. */
+   const VkImageDrmFormatModifierListCreateInfoEXT *modl =
+      vk_find_struct_const(pCreateInfo->pNext,
+                           IMAGE_DRM_FORMAT_MODIFIER_LIST_CREATE_INFO_EXT);
+   const VkImageDrmFormatModifierExplicitCreateInfoEXT *modx =
+      vk_find_struct_const(pCreateInfo->pNext,
+                           IMAGE_DRM_FORMAT_MODIFIER_EXPLICIT_CREATE_INFO_EXT);
+   uint64_t explicit_row_pitch = 0;
+   if (pCreateInfo->tiling == VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT) {
+      const bool has_layout = modx && modx->pPlaneLayouts;
+      if (!infinigpu_drm_modifier_create_info_supported(
+             modl != NULL, modl ? modl->drmFormatModifierCount : 0,
+             modl ? modl->pDrmFormatModifiers : NULL, modx != NULL,
+             modx ? modx->drmFormatModifier : 0,
+             modx ? modx->drmFormatModifierPlaneCount : 0, has_layout,
+             has_layout ? modx->pPlaneLayouts[0].offset : 0,
+             DRM_FORMAT_MOD_LINEAR))
+         return IGPU_REFUSE(device, VK_ERROR_FORMAT_NOT_SUPPORTED,
+                            "DRM modifier images require exactly one coherent single-plane "
+                            "DRM_FORMAT_MOD_LINEAR description at offset zero");
+
+      if (modx)
+         explicit_row_pitch = modx->pPlaneLayouts[0].rowPitch;
+   } else if (modl || modx) {
+      return IGPU_REFUSE(device, VK_ERROR_FORMAT_NOT_SUPPORTED,
+                         "DRM modifier create metadata requires DRM modifier image tiling");
+   }
+
+   const uint32_t bpb = vk_format_get_blocksize(pCreateInfo->format);
+   const uint32_t bw = MAX2(vk_format_get_blockwidth(pCreateInfo->format), 1u);
+   const uint32_t bh = MAX2(vk_format_get_blockheight(pCreateInfo->format), 1u);
+   uint32_t row_pitch = 0;
+   uint64_t image_size = 0;
+   if (!infinigpu_image_layout_fits(
+          pCreateInfo->extent.width, pCreateInfo->extent.height, pCreateInfo->extent.depth,
+          pCreateInfo->arrayLayers, bpb, bw, bh, explicit_row_pitch, INFINIGPU_MEM_ALIGN,
+          INFINIGPU_MAX_IMAGE_RESOURCE_SIZE, &row_pitch, &image_size))
+      return IGPU_REFUSE(device, VK_ERROR_FORMAT_NOT_SUPPORTED,
+                         "image layout overflows or exceeds the advertised resource-size limit");
 
    struct infinigpu_image *image =
       vk_image_create(&device->vk, pCreateInfo, pAllocator, sizeof(*image));
    if (!image)
       return vk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
 
-   /* Packed rows: pitch == one row of BLOCKS so the host's tightly-packed DMA writeback lands
-    * exactly, and GetImageSubresourceLayout reports the same stride.
-    *
-    * `vk_format_get_blocksize` is bytes per BLOCK, not per pixel — they coincide only for the
-    * uncompressed formats where the block is 1x1. For the RGTC/BC4/BC5 families this ICD advertises
-    * as sampled (see `infinigpu_compressed_format_supported`), a block is 4x4 pixels, so a row holds
-    * ceil(width/4) blocks and the image holds ceil(height/4) block-rows. Multiplying by width and
-    * height instead gave a 4x-too-wide pitch and a 16x-too-large allocation, and — far worse — made
-    * `infinigpu_run_upload` read width*height*blocksize bytes out of a staging buffer holding only
-    * ceil(w/4)*ceil(h/4)*blocksize, i.e. a ~16x over-read past the end of the guest mapping.
-    *
-    * blockwidth/blockheight are 1 for every uncompressed format, so this is the identical arithmetic
-    * as before for everything that already worked. */
-   const uint32_t bpb = vk_format_get_blocksize(pCreateInfo->format);
-   const uint32_t bw = MAX2(vk_format_get_blockwidth(pCreateInfo->format), 1u);
-   const uint32_t bh = MAX2(vk_format_get_blockheight(pCreateInfo->format), 1u);
-   image->row_pitch = DIV_ROUND_UP(pCreateInfo->extent.width, bw) * bpb;
-   const uint32_t block_rows = DIV_ROUND_UP(pCreateInfo->extent.height, bh);
-
-   /* VK_EXT_image_drm_format_modifier import path: an EXPLICIT create info carries the exact
-    * plane layout (row pitch) the exporter used. Honour it so an imported dma-buf's stride
-    * matches what the other side wrote — otherwise the host DMA would land at the wrong pitch.
-    * We only ever back DRM_FORMAT_MOD_LINEAR, so a single plane 0 layout is all that applies. */
-   const VkImageDrmFormatModifierExplicitCreateInfoEXT *modx =
-      vk_find_struct_const(pCreateInfo->pNext,
-                           IMAGE_DRM_FORMAT_MODIFIER_EXPLICIT_CREATE_INFO_EXT);
-   if (pCreateInfo->tiling == VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT &&
-       modx && modx->drmFormatModifierPlaneCount >= 1 &&
-       modx->pPlaneLayouts && modx->pPlaneLayouts[0].rowPitch)
-      image->row_pitch = modx->pPlaneLayouts[0].rowPitch;
-
+   image->row_pitch = row_pitch;
    image->alignment = INFINIGPU_MEM_ALIGN;
-   /* `extent.depth` is 1 for the 2D images this driver accepts (enforced above), so it changes nothing
-    * today — it is in the formula so the allocation stays correct BY CONSTRUCTION rather than by the
-    * refusal remembering to be there. Sizing an image without the dimension it has is how the 3D case
-    * came to hand out a mapping one Z slice long in the first place. */
-   image->size = align64((uint64_t)image->row_pitch * block_rows * pCreateInfo->extent.depth *
-                            pCreateInfo->arrayLayers,
-                         INFINIGPU_MEM_ALIGN);
+   image->size = image_size;
 
    IGPU_TRACE("CreateImage: format=%d %ux%u usage=0x%x tiling=%d -> size=%llu",
               pCreateInfo->format, pCreateInfo->extent.width, pCreateInfo->extent.height,
@@ -102,10 +210,16 @@ infinigpu_image_create(VkDevice _device, const VkImageCreateInfo *pCreateInfo,
    return VK_SUCCESS;
 }
 
-/* Resolve a swapchain + index to the driver's real (WSI-created) VkImage. */
+/* Resolve a swapchain + index to the driver's real (WSI-created) VkImage without entering
+ * wsi_common_get_image's assertion on a guest-controlled out-of-range imageIndex. */
 static struct infinigpu_image *
 infinigpu_swapchain_get_image(VkSwapchainKHR swapchain, uint32_t index)
 {
+   uint32_t image_count = 0;
+   if (wsi_common_get_images(swapchain, &image_count, NULL) != VK_SUCCESS ||
+       index >= image_count)
+      return NULL;
+
    return infinigpu_image_from_handle(wsi_common_get_image(swapchain, index));
 }
 
@@ -123,11 +237,36 @@ infinigpu_CreateImage(VkDevice _device, const VkImageCreateInfo *pCreateInfo,
       vk_find_struct_const(pCreateInfo->pNext, IMAGE_SWAPCHAIN_CREATE_INFO_KHR);
    if (swapchain_info && swapchain_info->swapchain != VK_NULL_HANDLE) {
       VkImageCreateInfo local = *pCreateInfo;
-      local.pNext = NULL;
+      /* Preserve exact-format-list and external-memory declarations while removing the swapchain tag
+       * and other WSI-only metadata. Both declarations are validated by infinigpu_image_create, and the
+       * common VkImage initializer must still see the external handle type for later bind validation. */
+      VkImageFormatListCreateInfo local_format_list;
+      VkExternalMemoryImageCreateInfo local_external_memory;
+      const VkImageFormatListCreateInfo *format_list =
+         vk_find_struct_const(pCreateInfo->pNext, IMAGE_FORMAT_LIST_CREATE_INFO);
+      const VkExternalMemoryImageCreateInfo *external_memory =
+         vk_find_struct_const(pCreateInfo->pNext, EXTERNAL_MEMORY_IMAGE_CREATE_INFO);
+      const void *local_pnext = NULL;
+      if (external_memory) {
+         local_external_memory = *external_memory;
+         local_external_memory.pNext = local_pnext;
+         local_pnext = &local_external_memory;
+      }
+      if (format_list) {
+         local_format_list = *format_list;
+         local_format_list.pNext = local_pnext;
+         local_pnext = &local_format_list;
+      }
+      local.pNext = local_pnext;
       local.tiling = VK_IMAGE_TILING_LINEAR;
       local.samples = VK_SAMPLE_COUNT_1_BIT;
       local.usage |= VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
-      return infinigpu_image_create(_device, &local, pAllocator, pImage);
+      VkResult result = infinigpu_image_create(_device, &local, pAllocator, pImage);
+      if (result == VK_SUCCESS) {
+         VK_FROM_HANDLE(infinigpu_image, image, *pImage);
+         image->swapchain = swapchain_info->swapchain;
+      }
+      return result;
    }
 
    return infinigpu_image_create(_device, pCreateInfo, pAllocator, pImage);
@@ -188,24 +327,72 @@ VKAPI_ATTR VkResult VKAPI_CALL
 infinigpu_BindImageMemory2(VkDevice _device, uint32_t bindInfoCount,
                            const VkBindImageMemoryInfo *pBindInfos)
 {
+   VK_FROM_HANDLE(infinigpu_device, device, _device);
+
+   /* Validate the complete batch first. A failing multi-bind must not leave an earlier image mutated. */
    for (uint32_t i = 0; i < bindInfoCount; i++) {
       VK_FROM_HANDLE(infinigpu_image, image, pBindInfos[i].image);
       VK_FROM_HANDLE(infinigpu_device_memory, mem, pBindInfos[i].memory);
-
-      /* WSI deferred-alloc bind: alias this image onto a swapchain image's
-       * backing memory instead of `mem` (which is VK_NULL_HANDLE here). The
-       * WSI already allocated + bound that swapchain image via our normal path,
-       * so it has a live ->mem; we just point at the same BO/offset. */
       const VkBindImageMemorySwapchainInfoKHR *sw =
          vk_find_struct_const(pBindInfos[i].pNext,
                               BIND_IMAGE_MEMORY_SWAPCHAIN_INFO_KHR);
+
+      if (image->mem)
+         return vk_errorf(device, VK_ERROR_UNKNOWN,
+                          "infinigpu: image is already bound");
+
       if (sw && sw->swapchain != VK_NULL_HANDLE) {
          struct infinigpu_image *backing =
-            infinigpu_swapchain_get_image(sw->swapchain, sw->imageIndex);
+            image->swapchain == sw->swapchain
+               ? infinigpu_swapchain_get_image(sw->swapchain, sw->imageIndex)
+               : NULL;
+         /* A swapchain bind supplies its backing through the pNext structure; Vulkan requires the
+          * ordinary memory handle and offset to be null/zero. Validate the resolved WSI allocation
+          * under the same dedicated offset-zero contract before aliasing it. */
+         if (mem || pBindInfos[i].memoryOffset != 0 || !backing || !backing->mem ||
+             !infinigpu_image_memory_bind_fits(backing->mem->vk.size, backing->size,
+                                               backing->alignment, backing->mem_offset,
+                                               backing->mem->dedicated_image ==
+                                                  infinigpu_image_to_handle(backing)) ||
+             image->size > backing->size)
+            return vk_errorf(device, VK_ERROR_UNKNOWN,
+                             "infinigpu: invalid swapchain image memory binding");
+         if (!infinigpu_resource_memory_external_types_compatible(
+                image->vk.external_handle_types, backing->mem->vk.export_handle_types,
+                backing->mem->vk.import_handle_type))
+            return vk_errorf(device, VK_ERROR_INVALID_EXTERNAL_HANDLE,
+                             "infinigpu: swapchain image and backing allocation external handle types differ");
+      } else if (image->swapchain != VK_NULL_HANDLE || sw || !mem ||
+                 !infinigpu_image_memory_bind_fits(mem->vk.size, image->size,
+                                                   image->alignment,
+                                                   pBindInfos[i].memoryOffset,
+                                                   mem->dedicated_image == pBindInfos[i].image)) {
+         return vk_errorf(device, VK_ERROR_UNKNOWN,
+                          "infinigpu: image memory must be a matching dedicated allocation at offset zero");
+      } else if (!infinigpu_resource_memory_external_types_compatible(
+                    image->vk.external_handle_types, mem->vk.export_handle_types,
+                    mem->vk.import_handle_type)) {
+         return vk_errorf(device, VK_ERROR_INVALID_EXTERNAL_HANDLE,
+                          "infinigpu: image and allocation external handle types differ");
+      }
+   }
+
+   for (uint32_t i = 0; i < bindInfoCount; i++) {
+      VK_FROM_HANDLE(infinigpu_image, image, pBindInfos[i].image);
+      VK_FROM_HANDLE(infinigpu_device_memory, mem, pBindInfos[i].memory);
+      const VkBindImageMemorySwapchainInfoKHR *sw =
+         vk_find_struct_const(pBindInfos[i].pNext,
+                              BIND_IMAGE_MEMORY_SWAPCHAIN_INFO_KHR);
+
+      if (sw && sw->swapchain != VK_NULL_HANDLE) {
+         struct infinigpu_image *backing =
+            image->swapchain == sw->swapchain
+               ? infinigpu_swapchain_get_image(sw->swapchain, sw->imageIndex)
+               : NULL;
          image->mem = backing->mem;
          image->mem_offset = backing->mem_offset;
       } else {
-         image->mem = mem;                           /* the only backing step */
+         image->mem = mem;
          image->mem_offset = pBindInfos[i].memoryOffset;
       }
 
@@ -223,14 +410,17 @@ infinigpu_GetImageSubresourceLayout(VkDevice _device, VkImage _image,
                                     VkSubresourceLayout *pLayout)
 {
    VK_FROM_HANDLE(infinigpu_image, image, _image);
+   *pLayout = (VkSubresourceLayout){0};
 
-   pLayout->offset = 0;
+   if (!pSubresource ||
+       !infinigpu_image_subresource_supported(vk_format_aspects(image->vk.format),
+                                             pSubresource->aspectMask,
+                                             pSubresource->mipLevel,
+                                             pSubresource->arrayLayer))
+      return;
+
    pLayout->rowPitch = image->row_pitch;
    pLayout->size = image->size;
-   pLayout->depthPitch = 0;
-   pLayout->arrayPitch = image->vk.array_layers > 1
-                            ? (uint64_t)image->row_pitch * image->vk.extent.height
-                            : 0;
 }
 
 /* VK_EXT_image_drm_format_modifier's one command entrypoint. Advertising the extension without
@@ -288,6 +478,34 @@ infinigpu_CreateImageView(VkDevice _device, const VkImageViewCreateInfo *pCreate
                           const VkAllocationCallbacks *pAllocator, VkImageView *pView)
 {
    VK_FROM_HANDLE(infinigpu_device, device, _device);
+   VK_FROM_HANDLE(infinigpu_image, image, pCreateInfo->image);
+
+   /* The texture and render-target wires identify one packed 2D level-0 plane; they carry neither a
+    * view dimension nor a mip/layer range. Accepting another shape here would therefore make a cube,
+    * array, or higher-mip view silently alias the base 2D image. Reject it before vk_image_view_create
+    * allocates an object. Exact counts also reject VK_REMAINING_* when it expands beyond level/layer 0. */
+   const VkImageSubresourceRange *range = &pCreateInfo->subresourceRange;
+   if (!infinigpu_image_view_shape_supported(
+          pCreateInfo->viewType == VK_IMAGE_VIEW_TYPE_2D, range->baseMipLevel,
+          range->levelCount, range->baseArrayLayer, range->layerCount))
+      return IGPU_REFUSE(device, VK_ERROR_FORMAT_NOT_SUPPORTED,
+                         "image view type %d with mip range %u+%u and layer range %u+%u is not "
+                         "supported (this driver backs one 2D level-0 plane)",
+                         (int)pCreateInfo->viewType, range->baseMipLevel, range->levelCount,
+                         range->baseArrayLayer, range->layerCount);
+
+   /* The remoting records later use `view->image->vk.format`; neither a distinct view format nor an
+    * aspect mask exists on the texture/render-target wire. Accepting a compatible Vulkan format
+    * reinterpretation (or one plane of a multi-aspect format) would therefore succeed locally but be
+    * decoded as the underlying image on the host. Preserve only the exact semantics the wire carries. */
+   const VkImageAspectFlags format_aspects = vk_format_aspects(image->vk.format);
+   if (!infinigpu_image_view_semantics_supported(
+          image->vk.format, pCreateInfo->format, format_aspects, range->aspectMask))
+      return IGPU_REFUSE(device, VK_ERROR_FORMAT_NOT_SUPPORTED,
+                         "image view format %d/aspects 0x%x cannot be represented for image format "
+                         "%d/aspects 0x%x", (int)pCreateInfo->format, range->aspectMask,
+                         (int)image->vk.format, format_aspects);
+
    struct infinigpu_image_view *view =
       vk_image_view_create(&device->vk, false, pCreateInfo, pAllocator, sizeof(*view));
    if (!view)
@@ -329,12 +547,63 @@ infinigpu_CreateBuffer(VkDevice _device, const VkBufferCreateInfo *pCreateInfo,
                        const VkAllocationCallbacks *pAllocator, VkBuffer *pBuffer)
 {
    VK_FROM_HANDLE(infinigpu_device, device, _device);
+   *pBuffer = VK_NULL_HANDLE;
+
+   /* VK_KHR_maintenance5 replaces the legacy 32-bit usage field when usage2 metadata is present.
+    * Resolve it before every shape/mode check so a high or otherwise unsupported usage bit cannot
+    * bypass the same allowlist merely by arriving through pNext. */
+   const VkBufferUsageFlags2CreateInfo *usage2_info =
+      vk_find_struct_const(pCreateInfo->pNext, BUFFER_USAGE_FLAGS_2_CREATE_INFO);
+   const VkBufferUsageFlags2 effective_usage =
+      usage2_info ? usage2_info->usage : (VkBufferUsageFlags2)pCreateInfo->usage;
+
+   /* Memory requirements round size to INFINIGPU_MEM_ALIGN, and this device exposes only one queue
+    * family. Reject empty/unroundable ranges and concurrent sharing before Mesa records an object. */
+   if (!infinigpu_buffer_create_shape_supported(
+          pCreateInfo->size, effective_usage, INFINIGPU_MEM_ALIGN,
+          pCreateInfo->sharingMode, VK_SHARING_MODE_EXCLUSIVE))
+      return IGPU_REFUSE(device, VK_ERROR_INITIALIZATION_FAILED,
+                         "buffer size %llu, usage 0x%llx, or sharing mode %u cannot be represented",
+                         (unsigned long long)pCreateInfo->size, (unsigned long long)effective_usage,
+                         pCreateInfo->sharingMode);
+
+   /* Sparse buffers require page-granular binding/residency that this driver's eager, flat BO backing
+    * cannot represent. Protected memory/queues and buffer address capture replay are also disabled.
+    * Applications may skip feature queries, so reject those modes before Mesa allocates an object. */
+   if (!infinigpu_buffer_create_mode_supported(
+          pCreateInfo->flags, effective_usage,
+          INFINIGPU_UNSUPPORTED_BUFFER_CREATE_FLAGS,
+          INFINIGPU_UNSUPPORTED_BUFFER_USAGE))
+      return IGPU_REFUSE(device, VK_ERROR_FEATURE_NOT_PRESENT,
+                         "buffer flags 0x%x or usage 0x%llx request an unsupported mode",
+                         pCreateInfo->flags, (unsigned long long)effective_usage);
+
+   /* Non-zero replay metadata is another address capture-replay request. Zero capture metadata
+    * carries no replay request and remains harmless for generic pNext-preserving code. */
+
+   const VkBufferOpaqueCaptureAddressCreateInfo *capture_info =
+      vk_find_struct_const(pCreateInfo->pNext, BUFFER_OPAQUE_CAPTURE_ADDRESS_CREATE_INFO);
+   if (capture_info && capture_info->opaqueCaptureAddress != 0)
+      return IGPU_REFUSE(device, VK_ERROR_FEATURE_NOT_PRESENT,
+                         "non-zero buffer opaque capture addresses require capture replay support");
+
+   const VkExternalMemoryBufferCreateInfo *external_info =
+      vk_find_struct_const(pCreateInfo->pNext, EXTERNAL_MEMORY_BUFFER_CREATE_INFO);
+   if (external_info && !infinigpu_external_memory_handle_types_supported(
+                           external_info->handleTypes,
+                           VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT,
+                           VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT))
+      return IGPU_REFUSE(device, VK_ERROR_INVALID_EXTERNAL_HANDLE,
+                         "buffer external handle mask 0x%x is unsupported or incompatible",
+                         external_info->handleTypes);
+
    struct infinigpu_buffer *buffer =
       vk_buffer_create(&device->vk, pCreateInfo, pAllocator, sizeof(*buffer));
    if (!buffer)
       return vk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
 
    buffer->total_size = pCreateInfo->size;
+   buffer->external_handle_types = external_info ? external_info->handleTypes : 0;
    *pBuffer = infinigpu_buffer_to_handle(buffer);
    return VK_SUCCESS;
 }
@@ -411,15 +680,39 @@ VKAPI_ATTR VkResult VKAPI_CALL
 infinigpu_BindBufferMemory2(VkDevice _device, uint32_t bindInfoCount,
                             const VkBindBufferMemoryInfo *pBindInfos)
 {
+   VK_FROM_HANDLE(infinigpu_device, device, _device);
+
+   /* Validate the complete batch before changing any buffer or constructing a mapped pointer. */
+   for (uint32_t i = 0; i < bindInfoCount; i++) {
+      VK_FROM_HANDLE(infinigpu_buffer, buffer, pBindInfos[i].buffer);
+      VK_FROM_HANDLE(infinigpu_device_memory, mem, pBindInfos[i].memory);
+      const bool dedicated_compatible =
+         mem && mem->dedicated_image == VK_NULL_HANDLE &&
+         (mem->dedicated_buffer == VK_NULL_HANDLE ||
+          (mem->dedicated_buffer == pBindInfos[i].buffer &&
+           pBindInfos[i].memoryOffset == 0));
+
+      if (!buffer || buffer->mem || !mem || !mem->map ||
+          !infinigpu_buffer_memory_bind_fits(mem->vk.size, buffer->total_size,
+                                            INFINIGPU_MEM_ALIGN,
+                                            pBindInfos[i].memoryOffset,
+                                            dedicated_compatible))
+         return vk_errorf(device, VK_ERROR_UNKNOWN,
+                          "infinigpu: invalid buffer memory binding");
+      if (!infinigpu_resource_memory_external_types_compatible(
+             buffer->external_handle_types, mem->vk.export_handle_types,
+             mem->vk.import_handle_type))
+         return vk_errorf(device, VK_ERROR_INVALID_EXTERNAL_HANDLE,
+                          "infinigpu: buffer and allocation external handle types differ");
+   }
+
    for (uint32_t i = 0; i < bindInfoCount; i++) {
       VK_FROM_HANDLE(infinigpu_buffer, buffer, pBindInfos[i].buffer);
       VK_FROM_HANDLE(infinigpu_device_memory, mem, pBindInfos[i].memory);
 
       buffer->mem = mem;
       buffer->offset = pBindInfos[i].memoryOffset;
-      /* `mem` may be VK_NULL_HANDLE (→ NULL here); guard the deref so a null-memory bind
-       * can't segfault the ICD (Phase-1 audit). */
-      buffer->map = (mem && mem->map) ? (char *)mem->map + pBindInfos[i].memoryOffset : NULL;
+      buffer->map = (char *)mem->map + pBindInfos[i].memoryOffset;
 
       const VkBindMemoryStatusKHR *status =
          vk_find_struct_const(pBindInfos[i].pNext, BIND_MEMORY_STATUS_KHR);
@@ -436,8 +729,26 @@ infinigpu_GetDeviceBufferMemoryRequirements(VkDevice _device,
                                             const VkDeviceBufferMemoryRequirements *pInfo,
                                             VkMemoryRequirements2 *pMemoryRequirements)
 {
-   pMemoryRequirements->memoryRequirements.memoryTypeBits = 1;
-   pMemoryRequirements->memoryRequirements.alignment = INFINIGPU_MEM_ALIGN;
-   pMemoryRequirements->memoryRequirements.size =
-      align64(pInfo->pCreateInfo->size, INFINIGPU_MEM_ALIGN);
+   VkMemoryRequirements *requirements = &pMemoryRequirements->memoryRequirements;
+   *requirements = (VkMemoryRequirements){0};
+   if (!pInfo || !pInfo->pCreateInfo)
+      return;
+
+   const VkBufferUsageFlags2CreateInfo *usage2_info = vk_find_struct_const(
+      pInfo->pCreateInfo->pNext, BUFFER_USAGE_FLAGS_2_CREATE_INFO);
+   const VkBufferUsageFlags2 effective_usage = usage2_info
+      ? usage2_info->usage
+      : (VkBufferUsageFlags2)pInfo->pCreateInfo->usage;
+   if (!infinigpu_buffer_create_shape_supported(
+          pInfo->pCreateInfo->size, effective_usage, INFINIGPU_MEM_ALIGN,
+          pInfo->pCreateInfo->sharingMode, VK_SHARING_MODE_EXCLUSIVE) ||
+       !infinigpu_buffer_create_mode_supported(
+          pInfo->pCreateInfo->flags, effective_usage,
+          INFINIGPU_UNSUPPORTED_BUFFER_CREATE_FLAGS,
+          INFINIGPU_UNSUPPORTED_BUFFER_USAGE))
+      return;
+
+   requirements->memoryTypeBits = 1;
+   requirements->alignment = INFINIGPU_MEM_ALIGN;
+   requirements->size = align64(pInfo->pCreateInfo->size, INFINIGPU_MEM_ALIGN);
 }

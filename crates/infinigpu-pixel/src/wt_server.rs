@@ -24,11 +24,11 @@
 //!   `Hub::broadcast_control` path that the WebSocket rung already uses, so a
 //!   single encoder feeds both transports without a fork.
 //!
-//! ## What is **deliberately** NOT here yet (v1 surfaces — TODOs, no stubs)
+//! ## v1 transport surfaces and remaining extensions
 //!
-//! These are real work items, not silent partial implementations. Each one has
-//! a design note that names the next concrete file/symbol so the next agent
-//! can land it without re-deriving the constraint.
+//! The video, control, and bounded damage-tile send paths below are live. The
+//! remaining notes describe extensions to those paths rather than missing
+//! transport plumbing.
 //!
 //! 1. **Unreliable datagrams** for per-tile damage P-frames.
 //!    - The v0 video lane is TCP-shaped (tungstenite over TCP), which is the
@@ -44,10 +44,11 @@
 //!      prefix + payload bytes) lives at `lib.rs::proto::damage`, the per-client
 //!      damage FIFO lives at `lib.rs::ClientQueueInner::damage`, and the
 //!      hub fan-out method lives at `lib.rs::Hub::broadcast_with_damage`.
-//!      Producer-side tile slicing (encoder clamping each P-frame to its
-//!      damage rect and routing the resulting tile through `broadcast_with_damage`)
-//!      is audit 38 §4.1 and not in scope here; today the lane ships zero
-//!      tiles per session but the path is plumbed end-to-end.
+//!      Producer-side tile slicing is also live: the device passes its already-clamped
+//!      changed rectangle to `PixelStreamer::submit_bgra_hinted_damage`, which emits a
+//!      bounded, independently framed `XIPD` BGRA8 tile through
+//!      `broadcast_with_damage`. Full-frame and over-budget regions remain exclusively
+//!      on reliable video.
 //!    - File: this module (DamageLane task) and `lib.rs` (wire + hub method).
 //!
 //! 2. **Reliable bidirectional streams** for control + keyframe priming.
@@ -470,16 +471,16 @@ pub async fn serve(
                                 // each (rect, payload) pair to a writer task that ships it as a
                                 // [`proto::damage::Datagram::DamageTile`] on the QUIC unreliable
                                 // surface (`session.send_datagram`). The wire shape is 16 bytes of
-                                // `x, y, w, h` (LE u32 × 4) followed by the framed XIPI payload; the
+                                // `x, y, w, h` (LE u32 × 4) followed by the framed XIPD payload; the
                                 // browser reads the prefix and dispatches the remainder to its tile
                                 // decoder. Same per-session teardown contract as the other lanes
                                 // (mark alive=false + close the queue on the first write failure).
                                 //
-                                // Producer-side caller (the encoder calling `Hub::broadcast_with_damage`
-                                // with a real damage rect) does not exist yet — that is audit 38 §4.1.
-                                // The lane ships zero tiles per session today, but the path is plumbed
-                                // end-to-end so the next encoder-side commit does not have to re-derive
-                                // any of the transport glue.
+                                // The device's changed-region present path now calls
+                                // `PixelStreamer::submit_bgra_hinted_damage`; bounded raw-BGRA tiles
+                                // reach this queue while the complete encoded frame remains on the
+                                // reliable video lane. Oversized/full-frame regions deliberately fall
+                                // back to reliable video and never enter this task.
                                 let (dtx, mut drx) =
                                     tokio::sync::mpsc::channel::<(crate::damage::DamageRect, Arc<[u8]>)>(8);
                                 let dtx_clone = dtx.clone();
@@ -500,6 +501,24 @@ pub async fn serve(
                                          (conn={conn_idx}, peer={peer})"
                                     );
                                     while let Some((rect, payload)) = drx.recv().await {
+                                        let Some(encoded_len) = damage_datagram_len(payload.len()) else {
+                                            log::warn!(
+                                                "infiniPixel WebTransport: damage tile length overflow \
+                                                 (conn={conn_idx}, peer={peer}, rect={},{},{},{}) — dropping tile",
+                                                rect.x, rect.y, rect.w, rect.h
+                                            );
+                                            continue;
+                                        };
+                                        let max_datagram_size = session_dl.max_datagram_size();
+                                        if !datagram_fits(encoded_len, max_datagram_size) {
+                                            log::warn!(
+                                                "infiniPixel WebTransport: damage tile exceeds negotiated \
+                                                 datagram limit (conn={conn_idx}, peer={peer}, \
+                                                 rect={},{},{},{}, bytes={encoded_len}, max={:?}) — dropping tile",
+                                                rect.x, rect.y, rect.w, rect.h, max_datagram_size
+                                            );
+                                            continue;
+                                        }
                                         let dt = crate::proto::damage::Datagram::DamageTile {
                                             x: rect.x,
                                             y: rect.y,
@@ -508,6 +527,7 @@ pub async fn serve(
                                             payload,
                                         };
                                         let bytes = dt.encode();
+                                        debug_assert_eq!(bytes.len(), encoded_len);
                                         if session_dl.send_datagram(&bytes).is_err() {
                                             log::warn!(
                                                 "infiniPixel WebTransport: damage datagram \
@@ -549,19 +569,11 @@ pub async fn serve(
                         };
                         let _ = video_tx; // held by the bridge via clone
 
-                        // ---- v1 surface #1: unreliable datagrams (echo). ----
+                        // ---- v1 surface #1: inbound unreliable datagram router. ----
                         //
-                        // The DamageLane that turns damage P-frames into
-                        // per-tile datagrams does not exist yet — it is the
-                        // next milestone (file:
-                        // `crates/infinigpu-pixel/src/damage.rs`). Until it
-                        // lands, the echo below is the deterministic proof
-                        // that the QUIC unreliable surface is wired
-                        // end-to-end: each datagram received from the peer
-                        // is sent back, and a parseable log line records
-                        // `(peer, size, conn)` so a harness can assert a
-                        // round trip. Once the DamageLane lands it will
-                        // replace the echo body with a per-tile fan-out.
+                        // Outbound changed-region tiles are handled by the DamageLane above. This
+                        // independent receive loop classifies peer datagrams and preserves the
+                        // legacy bounded echo path for payloads that do not name a routed surface.
                         //
                         // The session is moved into the spawned task
                         // because `Connection` is not `Clone`; moving it
@@ -688,40 +700,39 @@ pub async fn serve(
                                         // docstring above for the rationale
                                         // and the natural self-suppression
                                         // argument).
-                                        if size >= crate::proto::plane::HEADER_LEN {
-                                            if let Some(plane_hdr) =
-                                                crate::PlaneHeader::parse(payload.as_ref())
-                                            {
-                                                if plane_hdr.op
-                                                    == crate::proto::plane::op::WEBGL_COMPOSITE
-                                                {
-                                                    // Fan-out via the Hub
-                                                    // (`broadcast_control`) instead of
-                                                    // `session.send_datagram`. The payload
-                                                    // is the already-framed wire bytes
-                                                    // (header + body) — we forward them
-                                                    // verbatim so WS clients' drain
-                                                    // threads see the same wire shape
-                                                    // they would from `send_plane`. See
-                                                    // the v1 surface #5 comment block
-                                                    // above for the self-suppression
-                                                    // argument.
-                                                    hub_idr_for_session.broadcast_control(
-                                                        plane_hdr.plane_id,
-                                                        plane_hdr.op,
-                                                        payload.as_ref().to_vec(),
-                                                    );
-                                                    log::info!(
-                                                        "infiniPixel WebTransport: webgl_composite broadcast \
-                                                         (peer={peer}, size={size}, conn={conn_idx}, \
-                                                         plane_id={}, payload_len={}, total clients={})",
-                                                        plane_hdr.plane_id,
-                                                        plane_hdr.payload_len,
-                                                        hub_idr_for_session.client_count()
-                                                    );
-                                                    continue;
-                                                }
-                                            }
+                                        if is_webgl_composite_datagram(payload.as_ref()) {
+                                            let Some((plane_hdr, _rgba)) =
+                                                crate::parse_webgl_composite_message(payload.as_ref())
+                                            else {
+                                                log::warn!(
+                                                    "infiniPixel WebTransport: rejected malformed \
+                                                     webgl_composite (peer={peer}, size={size}, \
+                                                     conn={conn_idx})"
+                                                );
+                                                continue;
+                                            };
+                                            // Fan-out via the Hub
+                                            // (`broadcast_control`) instead of
+                                            // `session.send_datagram`. The payload
+                                            // is the already-framed wire bytes
+                                            // (header + body) — we forward them
+                                            // verbatim so WS clients' drain
+                                            // threads see the same wire shape
+                                            // they would from `send_plane`. See
+                                            // the v1 surface #5 comment block
+                                            // above for the self-suppression
+                                            // argument.
+                                            hub_idr_for_session
+                                                .broadcast_control(payload.as_ref().to_vec());
+                                            log::info!(
+                                                "infiniPixel WebTransport: webgl_composite broadcast \
+                                                 (peer={peer}, size={size}, conn={conn_idx}, \
+                                                 plane_id={}, payload_len={}, total clients={})",
+                                                plane_hdr.plane_id,
+                                                plane_hdr.payload_len,
+                                                hub_idr_for_session.client_count()
+                                            );
+                                            continue;
                                         }
                                         // v1 surface #3: damage lanes. If
                                         // the payload parses as a
@@ -735,10 +746,23 @@ pub async fn serve(
                                             {
                                                 match router.classify(&rect) {
                                                     DamageClass::Dynamic => {
+                                                        let max_datagram_size =
+                                                            session.max_datagram_size();
+                                                        if !datagram_fits(size, max_datagram_size) {
+                                                            log::warn!(
+                                                                "infiniPixel WebTransport: dynamic damage exceeds \
+                                                                 negotiated datagram limit (peer={peer}, \
+                                                                 size={size}, max={max_datagram_size:?}, \
+                                                                 conn={conn_idx}, rect={},{},{},{}) — dropping",
+                                                                rect.x,
+                                                                rect.y,
+                                                                rect.w,
+                                                                rect.h
+                                                            );
+                                                            continue;
+                                                        }
                                                         if session
-                                                            .send_datagram(
-                                                                payload.as_ref(),
-                                                            )
+                                                            .send_datagram(payload.as_ref())
                                                             .is_ok()
                                                         {
                                                             log::info!("infiniPixel WebTransport: damage lane=ui_dynamic (peer={}, size={}, conn={}, rect={},{},{},{})", peer, size, conn_idx, rect.x, rect.y, rect.w, rect.h);
@@ -847,6 +871,15 @@ pub async fn serve(
                                         // Stage 3 so the v1 skeleton
                                         // harness keeps asserting the
                                         // unreliable surface end-to-end.
+                                        let max_datagram_size = session.max_datagram_size();
+                                        if !datagram_fits(size, max_datagram_size) {
+                                            log::warn!(
+                                                "infiniPixel WebTransport: echo exceeds negotiated \
+                                                 datagram limit (peer={peer}, size={size}, \
+                                                 max={max_datagram_size:?}, conn={conn_idx}) — dropping"
+                                            );
+                                            continue;
+                                        }
                                         if session
                                             .send_datagram(payload.as_ref())
                                             .is_ok()
@@ -904,6 +937,27 @@ pub async fn serve(
     Ok(bound)
 }
 
+/// Identify the WebGL-composite datagram family before strict header parsing, so malformed
+/// version/reserved encodings are dropped rather than falling through to the legacy echo path.
+fn is_webgl_composite_datagram(buf: &[u8]) -> bool {
+    buf.get(..4) == Some(crate::proto::plane::MAGIC.to_le_bytes().as_slice())
+        && buf.get(5) == Some(&crate::proto::plane::op::WEBGL_COMPOSITE)
+}
+
+/// Compute the complete damage datagram size without allocating its wire envelope.
+fn damage_datagram_len(payload_len: usize) -> Option<usize> {
+    DAMAGE_RECT_WIRE_LEN.checked_add(payload_len)
+}
+
+/// Whether an outgoing datagram fits this connection's currently negotiated QUIC limit.
+///
+/// Incoming and outgoing limits may be asymmetric, so even an echoed payload is checked here.
+/// `None` means outgoing datagram support is unavailable; callers drop unreliable work while
+/// leaving the session's reliable streams alive.
+fn datagram_fits(encoded_len: usize, max_datagram_size: Option<usize>) -> bool {
+    max_datagram_size.is_some_and(|max| encoded_len <= max)
+}
+
 /// Decode a 16-byte little-endian `DamageRect{x,y,w,h}` from a datagram
 /// payload. Returns `None` when the buffer is not exactly
 /// [`DAMAGE_RECT_WIRE_LEN`] bytes — the caller treats that as "not a
@@ -929,6 +983,85 @@ fn decode_damage_rect(buf: &[u8]) -> Option<DamageRect> {
 #[cfg(feature = "transport-webtransport")]
 mod tests {
     use super::*;
+
+    fn composite_message(flags: u8) -> Vec<u8> {
+        let hdr = crate::PlaneHeader {
+            op: crate::proto::plane::op::WEBGL_COMPOSITE,
+            plane_kind: crate::proto::plane::kind::VIDEO,
+            flags,
+            plane_id: 7,
+            codec_or_format: crate::proto::plane::webgl_composite::FORMAT_RGBA8,
+            z_order: 3,
+            width: 2,
+            height: 1,
+            hot_x: 0,
+            hot_y: 0,
+            pos_x: 0,
+            pos_y: 0,
+            payload_len: 8,
+        };
+        hdr.message(&[1, 2, 3, 255, 4, 5, 6, 255])
+    }
+
+    #[test]
+    fn webgl_composite_ingress_accepts_only_canonical_messages() {
+        for flags in [0, crate::proto::plane::flags::PREMULTIPLIED] {
+            let message = composite_message(flags);
+            assert_eq!(crate::parse_webgl_composite_message(&message).unwrap().0.flags, flags);
+        }
+
+        for (offset, bytes) in [
+            (5, vec![crate::proto::plane::op::DATA]),
+            (6, vec![crate::proto::plane::kind::CURSOR]),
+            (7, vec![crate::proto::plane::flags::VISIBLE]),
+            (12, vec![2]),
+            (16, 0u16.to_le_bytes().to_vec()),
+            (16, 4097u16.to_le_bytes().to_vec()),
+            (20, 1u16.to_le_bytes().to_vec()),
+            (24, 1i32.to_le_bytes().to_vec()),
+            (32, 7u32.to_le_bytes().to_vec()),
+        ] {
+            let mut message = composite_message(0);
+            message[offset..offset + bytes.len()].copy_from_slice(&bytes);
+            assert!(
+                crate::parse_webgl_composite_message(&message).is_none(),
+                "accepted mutation at {offset}"
+            );
+        }
+
+        let mut truncated = composite_message(0);
+        truncated.pop();
+        assert!(crate::parse_webgl_composite_message(&truncated).is_none());
+        let mut trailing = composite_message(0);
+        trailing.push(0);
+        assert!(crate::parse_webgl_composite_message(&trailing).is_none());
+
+        let mut bad_version = composite_message(0);
+        bad_version[4] = crate::proto::plane::VERSION.wrapping_add(1);
+        assert!(is_webgl_composite_datagram(&bad_version));
+        assert!(crate::parse_webgl_composite_message(&bad_version).is_none());
+        let mut reserved = composite_message(0);
+        reserved[14] = 1;
+        assert!(is_webgl_composite_datagram(&reserved));
+        assert!(crate::parse_webgl_composite_message(&reserved).is_none());
+        let data = {
+            let mut message = composite_message(0);
+            message[5] = crate::proto::plane::op::DATA;
+            message
+        };
+        assert!(!is_webgl_composite_datagram(&data));
+    }
+
+    #[test]
+    fn damage_lane_enforces_the_negotiated_datagram_ceiling() {
+        let payload_len = 1184;
+        let encoded_len = damage_datagram_len(payload_len).expect("small tile length");
+        assert_eq!(encoded_len, 1200);
+        assert!(datagram_fits(encoded_len, Some(1200)));
+        assert!(!datagram_fits(encoded_len, Some(1199)));
+        assert!(!datagram_fits(encoded_len, None));
+        assert_eq!(damage_datagram_len(usize::MAX), None);
+    }
 
     #[test]
     fn decode_damage_rect_round_trips_le() {

@@ -160,9 +160,101 @@ encodeable on the same ring.
 
 ---
 
-## 5. Documentation drift to fix when convenient
+## 5. Current-session guest ICD hardening
 
-Two docs describe the world **as it was before the WIP**. They will mislead a
+The latest autonomous work concentrated on making the guest Vulkan ICD fail closed when an
+application supplies state that the paravirtualized wire or backing model cannot preserve. The
+completed slices cover:
+
+- image format/usage/sample/tiling/mip/layer limits, checked allocation sizing, exact image-view
+  semantics, DRM modifier metadata, and dedicated offset-zero image binding;
+- buffer creation/usage/external-memory contracts, checked binding and mapping ranges, eager memory
+  commitment reporting, and disabled device-address/capture-replay behavior;
+- descriptor range validation, stale-capture clearing, descriptor copies, immutable samplers,
+  update-template structural checks, pool capacity/ownership/free/reset accounting, transactional
+  allocation rollback, and consistent pool allocator callbacks.
+
+Each coherent slice was validated after reinjecting the ICD with
+`INFINIGPU_NO_PROVISION=1 bash guest/icd/build.sh`; the focused
+`infinigpu-copy-bounds` Meson test and live Vulkan regressions were rerun for the relevant paths.
+The live descriptor harnesses currently live under `/tmp`, so their coverage is useful verification
+but is not yet a durable repository test.
+
+The command-buffer hardening frontier has advanced past descriptor-set binding, eager buffer
+commands, and the image-to-image transfer trio. `infinigpu_CmdBindDescriptorSets` preflights
+counted descriptor-set and dynamic-offset inputs and consumes the exact layout-derived dynamic-offset
+count before changing bound state. `CmdFillBuffer`, `CmdUpdateBuffer`, and `CmdCopyBuffer2` prove
+alignment, size, and complete buffer spans before eager writes; buffer copies also reject overlapping
+same-buffer source/destination unions.
+
+`CmdCopyImage2`, `CmdResolveImage2`, and `CmdBlitImage2` now preflight their complete region lists
+before reserving or recording the first deferred operation. They require resolved handles, exact
+format/aspect semantics, level 0 and one layer, representable 2D extents within both images, and the
+operation-specific sample roles (multisample-to-1x for resolve; 1x-to-1x for blit). A malformed late
+region therefore cannot leave earlier regions recorded. Fresh ICD reinjection/build, the focused
+`infinigpu-copy-bounds` Meson test, and corrected manifest-scoped Rust regressions passed.
+
+Transform-feedback lifecycle is now fail-closed as well. `CmdBeginTransformFeedbackEXT` rejects a
+nested Begin before staging counter slots, and `CmdEndTransformFeedbackEXT` rejects an unmatched End
+before touching counters or `xfb_active`; valid inactive→active and active→inactive transitions are
+covered by the focused pure-C regression.
+
+Dynamic-rendering lifecycle now has the same explicit contract. A recording-scoped
+`rendering_active` bit is cleared on command-buffer begin/reset; `CmdBeginRendering` rejects a nested
+Begin before attachment, render-area, clear, segment, pass, or residency state changes, while
+`CmdEndRendering` rejects an unmatched End before closing or stamping a segment. The focused pure-C
+regression pins both valid transitions and both invalid transitions. Fresh
+`INFINIGPU_NO_PROVISION=1 bash guest/icd/build.sh` and
+`meson test -C /home/andres/.cache/infinigpu/mesa/build-infinigpu infinigpu-copy-bounds` passed. The
+manifest-scoped ABI, device, and replay regressions each executed one named test and passed; the old
+`-p infinigpu-device` failure was only a nonexistent workspace package selector.
+
+The buffer↔image transfer pair now has the same all-or-nothing contract.
+`infinigpu_CmdCopyBufferToImage2` and `infinigpu_CmdCopyImageToBuffer2` preflight every region for
+exact aspect, level-0/single-layer subresources, bounded 2D image rectangles, and complete
+mapped-buffer row spans before the first coalesce, reserve, append, or operation mutation. A malformed
+late upload or download therefore cannot preserve earlier command state.
+
+`infinigpu_CmdClearAttachments` is now atomic as well. Before closing or appending any render
+segment, it validates the complete attachment/rectangle cross product against the implemented model:
+color aspect only, color attachment zero, base array layer zero, and one layer. Fully scissored valid
+rectangles remain no-ops. Fresh `INFINIGPU_NO_PROVISION=1 bash guest/icd/build.sh`, the focused
+`meson test -C /home/andres/.cache/infinigpu/mesa/build-infinigpu infinigpu-copy-bounds`, and the
+manifest-scoped ABI, device, and replay regressions passed.
+
+Command-buffer finalization now closes all three explicit recording-scoped lifecycle brackets.
+`infinigpu_EndCommandBuffer` calls the shared
+`infinigpu_command_buffer_finalization_allowed` predicate before Mesa finalization and returns
+`VK_ERROR_UNKNOWN` while dynamic rendering, transform feedback, or a query remains active. Query
+activity is the existing `cmd->query_pool != NULL` state, so both plain and indexed unmatched query
+Begins are covered. The rejection occurs before `vk_command_buffer_end`, so an invalid End does not
+finalize or otherwise mutate the recording. Focused coverage pins all eight combinations of the
+three lifecycle dimensions. Fresh `INFINIGPU_NO_PROVISION=1 bash guest/icd/build.sh`, the focused
+`infinigpu-copy-bounds` Meson test, and the three corrected manifest-scoped Rust regressions passed.
+
+Cross-bracket ordering at dynamic-rendering end is now fail-closed as well.
+`infinigpu_CmdEndRendering` calls the shared `infinigpu_rendering_end_allowed` predicate and rejects
+before clearing `rendering_active` or closing/stamping a segment while transform feedback remains
+active. A capture bracket therefore cannot span a dynamic-rendering boundary. Focused coverage pins
+the valid rendering-only transition and all three rejected rendering/transform-feedback state pairs;
+fresh ICD reinjection/build, the focused `infinigpu-copy-bounds` Meson test, and all three
+manifest-scoped Rust regressions passed.
+
+**Completed lifecycle path:** transform-feedback recording now begins only inside active dynamic
+rendering. `infinigpu_CmdBeginTransformFeedbackEXT` rejects both an inactive rendering scope and an
+already-active capture before staging counter slots or mutating command state. The shared transition
+predicate has focused coverage for the complete rendering/capture state matrix.
+
+---
+
+## 6. Documentation status
+
+The public [graphics API support matrix](docs/API-SUPPORT.md) now records an explicit workload-based
+scorecard for OpenGL via Zink, the bounded Vulkan ICD, and future DXVK/vkd3d-proton paths. Its
+percentages are engineering estimates rather than conformance claims; keep that distinction intact
+when new capability evidence changes a score.
+
+Two older docs describe the world **as it was before the WIP**. They will mislead a
 new reader (and they already misled earlier sessions).
 
 | File | Section | What it claims (stale) | Reality |
@@ -174,7 +266,7 @@ These are doc fixes, not code fixes.
 
 ---
 
-## 6. Real 3D frontier (genuinely not done)
+## 7. Real 3D frontier (genuinely not done)
 
 After the N-SSBO work lands, the genuinely-open items are:
 
@@ -191,7 +283,7 @@ the WIP.
 
 ---
 
-## 7. Recommended next session plan
+## 8. Recommended next session plan
 
 > **Pick ONE of these and execute; do not start all three.**
 
@@ -238,24 +330,21 @@ Owns the only piece of the puzzle nobody else can do. Needs the GPU VM lab.
 
 ### Option E — continue the VKD3D-Proton prerequisite chain on the host replay device
 
-The preceding slices (`ac8a976`, `9fe4ae6`, `9dd93e4`, `ac746a5`,
-`8c7b849` shader_integer_dot_product, and the current `1b104ba`
-`VK_KHR_create_renderpass2`) enabled a handful of 1.2/1.3 features
-that VKD3D-Proton assumes the host device has. The chain is not
-finished: each slice is a 3-touch patch (required-check,
-feature-bit builder, ext-name push for ash 0.38's loader
-resolution). The `1b104ba` slice collapses to 2 touches — the
-createRenderpass2 feature bit is NOT promoted to
-`PhysicalDeviceVulkan12Features` in ash 0.38 (verified by probing
-every snake_case / PascalCase / KHR-suffixed struct variant),
-and the Vulkan spec says the feature is implicitly enabled when
-`VK_KHR_create_renderpass2` is in `enabled_extension_names`. So
-the EXT name push is the single source of truth; no feature-bit
-builder is needed. **Do not pattern-match this slice for the
-remaining ones** unless they hit the same ash-binding gap.
+The VKD3D-Proton prerequisite chain is closed through
+`VK_KHR_synchronization2`. Most slices use a 3-touch patch: required support
+check, explicit feature-bit builder, and extension-name push for ash 0.38's
+loader resolution. `VK_KHR_create_renderpass2` and
+`VK_KHR_depth_stencil_resolve` are the exceptions because they have no
+corresponding feature bit in the ash 0.38 bindings used here. In contrast,
+`multiview` and `drawIndirectCount` are promoted feature bits on
+`PhysicalDeviceVulkan11Features` and `PhysicalDeviceVulkan12Features`; their
+KHR extension names load entry points but do **not** enable those bits. The
+current `HostGpu::open` implementation queries both promoted feature structs,
+rejects unsupported devices before `vkCreateDevice`, and explicitly enables
+the required bits in the device `pNext` chain.
 
-Next grounded candidates (each matches the same pattern, modulo
-the ash-binding caveat above):
+Completed prerequisite slices (the feature-bit treatment differs by
+extension as documented below):
 
 1. ✅ ~~**`VK_KHR_create_renderpass2`**~~ — closed at `1b104ba`:
    required-check + ext-name push (no feature-bit builder needed;
@@ -270,32 +359,22 @@ the ash-binding caveat above):
    sub-features are deliberately left OFF — zink + VKD3D-Proton never
    emit them, and enabling a capability nothing can reach would only
    widen what this device promises.
-3. ✅ ~~**`VK_KHR_multiview`**~~ — closed at next slice: required-check +
-   ext-name push (2 touches; same ash-binding gap as `create_renderpass2` /
-   `depth_stencil_resolve` — the `multiview` feature bit lives on
-   `PhysicalDeviceVulkan11Features` in ash 0.38, but the existing code only
-   uses `PhysicalDeviceVulkan12Features`, and the runtime required-check
-   against the listed-feature support guarantees the host advertises the bit
-   when the EXT is present, so the builder wire is a documentation gap, not a
-   runtime regression). The `multiviewGeometryShader` /
-   `multiviewTessellationShader` sub-features are deliberately left OFF —
-   VKD3D-Proton does not emit geometry/tessellation shaders that read
-   gl_ViewIndex, and the shader-visible path only needs the base `multiview`
-   bit.
-4. ✅ ~~**`VK_KHR_draw_indirect_count`**~~ — closed at `2170fa4`:
-   required-check + ext-name push (2 touches; same ash-binding gap as
-   `create_renderpass2` / `depth_stencil_resolve` / `multiview` — the
-   `drawIndirectCount` bit lives on `PhysicalDeviceVulkan12Features` in
-   ash 0.38, but the KHR module still owns the cmd-level dispatch
-   (`vkCmdDrawIndirectCountKHR` / `vkCmdDrawIndexedIndirectCountKHR`) on
-   the device; the EXT name push is required so the create_device loader
-   can resolve the entry points, and the runtime required-check is the
-   source of truth for the bit). The Vulkan spec also says the EXT name
-   alone does NOT implicitly enable the feature bit — it must be wired
-   through the `vk12` features builder, which is the documented runtime
-   contract. D3D12 ExecuteIndirect uses `DrawIndirect`-with-count; without
-   it VKD3D issues one ring entry per command and loses the GPU-side
-   fast path.
+3. ✅ ~~**`VK_KHR_multiview`**~~ — extension requirement and loader-name
+   push landed at `17b48a6`; the promoted Vulkan 1.1 feature wiring is now
+   complete in `HostGpu::open`. The host queries
+   `PhysicalDeviceVulkan11Features::multiview`, returns a clear error when it
+   is unsupported, and pushes a `PhysicalDeviceVulkan11Features` with the
+   base bit enabled into the device-create chain. The
+   `multiviewGeometryShader` / `multiviewTessellationShader` sub-features stay
+   OFF because the guest path does not advertise or consume them.
+4. ✅ ~~**`VK_KHR_draw_indirect_count`**~~ — extension requirement and
+   loader-name push landed at `2170fa4`; the promoted Vulkan 1.2 feature
+   wiring is now complete in `HostGpu::open`. The host queries
+   `PhysicalDeviceVulkan12Features::draw_indirect_count`, returns a clear
+   error when it is unsupported, and enables the bit on the existing `vk12`
+   device-create feature struct. The extension name remains necessary for
+   ash's KHR command dispatch; it does not implicitly enable the feature.
+   This preserves the GPU-side D3D12 ExecuteIndirect count-buffer path.
 5. ✅ ~~**`VK_KHR_synchronization2` extension entry-points**~~ — closed
    at `2c7aac1`: required-check + ext-name push (2 touches; same
    loader-resolution pattern as the four preceding slices in this chain;
@@ -310,21 +389,23 @@ the ash-binding caveat above):
    for the structured-pNext chain; without the KHR entry points VKD3D must
    fall back to the core 1.0 path and lose the structured future semantics.
 
-The pattern for each one is identical and self-contained. Pick one,
-execute it, commit, advance §7 here.
+The chain above is complete. Do not add another extension by analogy alone:
+first establish a concrete guest/replay consumer, then query and enable every
+required feature bit while retaining any extension name ash needs for KHR
+entry-point loading.
 
 Verification gate after every slice:
 
 ```sh
 cd /home/andres/lxd/repos/infinigpu
 cargo build -p infinigpu-replay                              # expect exit 0
-cargo test  -p infinigpu-replay --lib | tail -3              # expect "26 passed; 0 failed"
+cargo test  -p infinigpu-replay --lib | tail -3              # expect "28 passed; 0 failed"
 git rev-parse HEAD                                            # record in this file
 ```
 
 ---
 
-## 8. Working agreements (re-read these before editing)
+## 9. Working agreements (re-read these before editing)
 
 1. **No TODO / stub / placeholder.** Finish what you start. If a piece cannot
    be finished honestly, mark the step `blocked` and explain.
@@ -350,7 +431,7 @@ git rev-parse HEAD                                            # record in this f
 
 ---
 
-## 9. Quick-start for the next session
+## 10. Quick-start for the next session
 
 ```sh
 cd /home/andres/lxd/repos/infinigpu
@@ -365,41 +446,17 @@ If any of those expectations are wrong, fix that before resuming §7.
 
 ---
 
-## 10. One-paragraph TL;DR
+## 11. One-paragraph TL;DR
 
 > 2D/3D GPU paravirtualization is implemented and builds clean; physical
-> certification requires a GPU-VM lab the user owns. Latest sessions
-> wired N-SSBO + multi-descriptor-set end-to-end (encoder → wire →
-> decoder → replay → ICD, with `MAX_STORAGE_BUFFERS=32`), closed the
-> three pre-existing decoder test regressions at `18d3c28`, hardened
-> the production process boundary (`dde7cd1`), and started the
-> VKD3D-Proton prerequisite chain on the host replay device (9 slices:
-> `ac8a976` EDS, `9fe4ae6` vk12 memory model, `9dd93e4` vk12 buffer
-> device address, `ac746a5` maintenance4, `8c7b849` shader_integer_dot
-> product, `1b104ba` create_renderpass2, `c26f074` depth_stencil_resolve,
-> `17b48a6` multiview, `2170fa4` draw_indirect_count — last four collapsed
-> to 2 touches because the `createRenderpass2` / `depthStencilResolve` /
-> `multiview` / `drawIndirectCount` bits are not on
-> `PhysicalDeviceVulkan12Features` in ash 0.38 (or only own the feature
-> bit, not the entry points), and the spec says each is implicit when its
-> EXT is in `enabled_extension_names` — multiview is the lone 1.1 feature
-> in the chain, and the existing code uses Vulkan12Features rather than
-> Vulkan11Features, so the runtime required-check is the source of truth
-> for the bit there).
-> Next horizon: §7 Option E (VKD3D-Proton prerequisite chain) is closed
-> end-to-end (`ac8a976` EDS, `9fe4ae6` vk12 memory model, `9dd93e4` vk12
-> buffer device address, `ac746a5` maintenance4, `8c7b849`
-> shader_integer_dot_product, `1b104ba` create_renderpass2, `c26f074`
-> depth_stencil_resolve, `17b48a6` multiview, `2170fa4` draw_indirect_count,
-> `2c7aac1` synchronization2 — last five collapsed to 2 touches because the
-> `createRenderpass2` / `depthStencilResolve` / `drawIndirectCount` /
-> `synchronization2` bits are not on `PhysicalDeviceVulkan12Features` in
-> ash 0.38 (or only own the feature bit, not the entry points), and the
-> spec says each is implicit when its EXT is in `enabled_extension_names` —
-> multiview is the lone 1.1 feature in the chain, and the existing code
-> uses Vulkan12Features rather than Vulkan11Features, so the runtime
-> required-check is the source of truth for the bit there).
-> Pending-work.md item C (TODO(5) at `wt_server.rs:514`, WebGL composite
-> surface — `proto::plane::op::WEBGL_COMPOSITE` forward through the
-> per-session task) is the next concrete deliverable, or run physical-lab
-> validation (§7 Option D, needs the GPU VM lab).
+> certification still requires the owner's GPU-VM lab. N-SSBO and
+> multi-descriptor-set support are wired end-to-end, the decoder regressions
+> and production process boundary are fixed, and the VKD3D-Proton host-device
+> prerequisite chain is complete through synchronization2. The promoted
+> `multiview` (Vulkan 1.1) and `drawIndirectCount` (Vulkan 1.2) capabilities
+> are queried and explicitly enabled in `HostGpu::open`; their KHR extension
+> names are retained for ash's entry-point loading but do not enable the
+> feature bits. `cargo build -p infinigpu-replay` and the CPU-testable replay
+> suite (28 passed, 63 GPU-only ignored) validate the wiring. WebGL composite
+> fan-out is already closed in `docs/PENDING-WORK.md`; the remaining
+> environment-only gate is physical GPU-VM validation.

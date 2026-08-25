@@ -87,7 +87,7 @@ fn guest_ring_producer_interops_with_the_device_consumer() {
     // ---- HOST: drain with the tested device consumer, dispatch into a per-VM ResourceTable ----
     let drained = {
         let ring = unsafe { ring_over_shared(idx_base, desc_base, CAP as usize) }.unwrap();
-        pop_batch(&ring, CAP as usize)
+        pop_batch(&ring, CAP as usize).expect("valid guest ring must drain")
     };
     assert_eq!(drained.descriptors.len(), 4, "device drained all guest-published descriptors");
     assert_eq!(drained.highest_seqno, 4);
@@ -149,7 +149,8 @@ fn guest_ring_producer_respects_capacity_like_the_consumer() {
     // The device drains all CAP, and now the guest can push again.
     {
         let ring = unsafe { ring_over_shared(idx_base, desc_base, CAP as usize) }.unwrap();
-        let drained = pop_batch(&ring, CAP as usize);
+        let drained =
+            pop_batch(&ring, CAP as usize).expect("full but valid guest ring must drain");
         assert_eq!(drained.descriptors.len(), CAP as usize);
     }
     assert_ne!(unsafe { guest::push(idx_base, desc_base, CAP, MSG_RESOURCE_FLUSH, 0, 0) }, 0);

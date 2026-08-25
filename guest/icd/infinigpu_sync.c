@@ -14,6 +14,7 @@
 #include "infinigpu_private.h"
 #include "infinigpu_forwarded.h"
 #include "infinigpu_abi.h"    /* VertexAttrWire / DrawCmdWire — the cmdlist encoder's arrays */
+#include "infinigpu_copy_bounds.h"
 #include "infinigpu_kmd.h"
 
 #include <stdlib.h>
@@ -287,35 +288,6 @@ const struct vk_sync_type infinigpu_sync_type = {
 
 static void infinigpu_region_digest(const uint8_t *base, size_t bytes, char *out, size_t outlen);
 
-/* The last byte a strided row walk touches, as an EXCLUSIVE end offset from the start of the mapping:
- * `base` + (rows-1) full strides + one row's bytes. Saturating, so no product can wrap a bound into
- * looking satisfiable. `rows == 0` is a no-op walk and ends where it began. */
-static uint64_t
-infinigpu_row_walk_end(uint64_t base, uint64_t rows, uint64_t stride, uint64_t row_bytes)
-{
-   if (rows == 0)
-      return base;
-   const uint64_t span = (stride && (rows - 1) > (UINT64_MAX - row_bytes) / stride)
-                            ? UINT64_MAX
-                            : (rows - 1) * stride + row_bytes;
-   return (base > UINT64_MAX - span) ? UINT64_MAX : base + span;
-}
-
-/* Does a walk ending at `end` fit inside a mapping of `map_size` bytes?
- *
- * These three transfer helpers run on app-supplied `imageExtent`/`imageOffset`/`bufferOffset`/
- * `bufferRowLength` and used to check only that the pointers were non-null — no bound against the
- * mapping at either end, even though `map_size` is recorded for exactly this and the sibling
- * entrypoints (CmdCopyBuffer2, CmdUpdateBuffer, CmdFillBuffer) all check. A single out-of-range
- * region therefore read or wrote unrelated guest memory: past the end it faults the client, and
- * inside another sub-allocation of the same VkDeviceMemory it silently corrupts a neighbour. Skipping
- * the region loses one copy; not skipping it loses the process, or worse, loses nothing visibly. */
-static bool
-infinigpu_walk_fits(uint64_t end, uint64_t map_size)
-{
-   return end <= map_size;
-}
-
 /* Execute one deferred image->buffer copy now that the host has DMA-written the
  * image's dumb buffer. Both memories are host-mapped, so this is a CPU blit. */
 static void
@@ -336,32 +308,48 @@ infinigpu_run_copy(const struct infinigpu_pending_copy *pc)
    const uint32_t bh = MAX2(vk_format_get_blockheight(img->vk.format), 1u);
 
    const uint32_t w = pc->image_extent.width;
-   const uint32_t block_rows = DIV_ROUND_UP(pc->image_extent.height, bh);
-   const uint32_t row_bytes = DIV_ROUND_UP(w, bw) * bpb;
+   const uint64_t block_rows = ((uint64_t)pc->image_extent.height + bh - 1u) / bh;
+   const uint64_t row_bytes = (((uint64_t)w + bw - 1u) / bw) * bpb;
    const uint32_t dst_row_texels = pc->buffer_row_length ? pc->buffer_row_length : w;
-   const uint32_t dst_row_bytes = DIV_ROUND_UP(dst_row_texels, bw) * bpb;
+   const uint64_t dst_row_bytes = (((uint64_t)dst_row_texels + bw - 1u) / bw) * bpb;
+   uint64_t src_first, src_last, dst_first, dst_last;
 
-   const uint64_t src_base = img->mem_offset +
-                             (uint64_t)(pc->image_offset.y / bh) * img->row_pitch +
-                             (uint64_t)(pc->image_offset.x / bw) * bpb;
-   const uint64_t dst_base = buf->offset + pc->buffer_offset;
-   if (!infinigpu_walk_fits(
-          infinigpu_row_walk_end(src_base, block_rows, img->row_pitch, row_bytes),
-          img->mem->map_size) ||
-       !infinigpu_walk_fits(
-          infinigpu_row_walk_end(dst_base, block_rows, dst_row_bytes, row_bytes),
-          buf->mem->map_size)) {
+   if (block_rows == 0 || row_bytes > SIZE_MAX || pc->image_offset.x < 0 ||
+       pc->image_offset.y < 0 ||
+       !infinigpu_buffer_2d_row_offset(img->mem->map_size, img->mem_offset,
+                                      (uint32_t)pc->image_offset.x / bw, bpb,
+                                      (uint32_t)pc->image_offset.y / bh, 0,
+                                      img->row_pitch, row_bytes, &src_first) ||
+       !infinigpu_buffer_2d_row_offset(img->mem->map_size, img->mem_offset,
+                                      (uint32_t)pc->image_offset.x / bw, bpb,
+                                      (uint32_t)pc->image_offset.y / bh, block_rows - 1u,
+                                      img->row_pitch, row_bytes, &src_last) ||
+       !infinigpu_buffer_2d_row_offset(buf->mem->map_size, buf->offset,
+                                      pc->buffer_offset, 1, 0, 0,
+                                      dst_row_bytes, row_bytes, &dst_first) ||
+       !infinigpu_buffer_2d_row_offset(buf->mem->map_size, buf->offset,
+                                      pc->buffer_offset, 1, 0, block_rows - 1u,
+                                      dst_row_bytes, row_bytes, &dst_last)) {
       IGPU_TRACE("run_copy: region %ux%u at (%d,%d) does not fit its mapping — skipped",
                  w, pc->image_extent.height, pc->image_offset.x, pc->image_offset.y);
       return;
    }
 
-   const char *src = (const char *)img->mem->map + src_base;
-   char *dst = (char *)buf->mem->map + dst_base;
+   for (uint64_t y = 0; y < block_rows; y++) {
+      uint64_t src_row, dst_row;
+      if (!infinigpu_buffer_2d_row_offset(img->mem->map_size, img->mem_offset,
+                                         (uint32_t)pc->image_offset.x / bw, bpb,
+                                         (uint32_t)pc->image_offset.y / bh, y,
+                                         img->row_pitch, row_bytes, &src_row) ||
+          !infinigpu_buffer_2d_row_offset(buf->mem->map_size, buf->offset,
+                                         pc->buffer_offset, 1, 0, y,
+                                         dst_row_bytes, row_bytes, &dst_row))
+         return;
+      memcpy((char *)buf->mem->map + dst_row,
+             (const char *)img->mem->map + src_row, (size_t)row_bytes);
+   }
 
-   for (uint32_t y = 0; y < block_rows; y++)
-      memcpy(dst + (uint64_t)y * dst_row_bytes, src + (uint64_t)y * img->row_pitch,
-             (size_t)row_bytes);
+   const char *src = (const char *)img->mem->map + src_first;
 
    /* This copy is the LAST hop of a windowed present: Mesa's WSI renders into its own image and blits
     * into the buffer bound to the DRI3 dma-buf the compositor imports. Tracing what it moved — and
@@ -373,13 +361,12 @@ infinigpu_run_copy(const struct infinigpu_pending_copy *pc)
        * padding past the LAST row, which is one row's stride beyond what was bounds-checked — a
        * debug aid must not be the thing that reads out of range. */
       infinigpu_region_digest((const uint8_t *)src,
-                              (size_t)(infinigpu_row_walk_end(0, block_rows, img->row_pitch,
-                                                              row_bytes)),
+                              (size_t)(src_last - src_first + row_bytes),
                               dig, sizeof dig);
-      IGPU_TRACE("run_copy: img gem=%u %ux%u src_pitch=%u -> buf gem=%u off=%llu dst_pitch=%u %s",
+      IGPU_TRACE("run_copy: img gem=%u %ux%u src_pitch=%u -> buf gem=%u off=%llu dst_pitch=%llu %s",
                  img->mem->gem_handle, w, pc->image_extent.height, img->row_pitch,
-                 buf->mem->gem_handle, (unsigned long long)(buf->offset + pc->buffer_offset),
-                 dst_row_bytes, dig);
+                 buf->mem->gem_handle, (unsigned long long)dst_first,
+                 (unsigned long long)dst_row_bytes, dig);
    }
 }
 
@@ -409,32 +396,46 @@ infinigpu_run_upload(const struct infinigpu_pending_upload *pu)
    const uint32_t bh = MAX2(vk_format_get_blockheight(img->vk.format), 1u);
 
    const uint32_t w = pu->image_extent.width;
-   const uint32_t block_rows = DIV_ROUND_UP(pu->image_extent.height, bh);
-   const uint32_t row_bytes = DIV_ROUND_UP(w, bw) * bpb;
+   const uint64_t block_rows = ((uint64_t)pu->image_extent.height + bh - 1u) / bh;
+   const uint64_t row_bytes = (((uint64_t)w + bw - 1u) / bw) * bpb;
    const uint32_t src_row_texels = pu->buffer_row_length ? pu->buffer_row_length : w;
-   const uint32_t src_row_bytes = DIV_ROUND_UP(src_row_texels, bw) * bpb;
+   const uint64_t src_row_bytes = (((uint64_t)src_row_texels + bw - 1u) / bw) * bpb;
+   uint64_t src_first, src_last, dst_first, dst_last;
 
-   const uint64_t src_base = buf->offset + pu->buffer_offset;
-   const uint64_t dst_base = img->mem_offset +
-                             (uint64_t)(pu->image_offset.y / bh) * img->row_pitch +
-                             (uint64_t)(pu->image_offset.x / bw) * bpb;
-   if (!infinigpu_walk_fits(
-          infinigpu_row_walk_end(src_base, block_rows, src_row_bytes, row_bytes),
-          buf->mem->map_size) ||
-       !infinigpu_walk_fits(
-          infinigpu_row_walk_end(dst_base, block_rows, img->row_pitch, row_bytes),
-          img->mem->map_size)) {
+   if (block_rows == 0 || row_bytes > SIZE_MAX || pu->image_offset.x < 0 ||
+       pu->image_offset.y < 0 ||
+       !infinigpu_buffer_2d_row_offset(buf->mem->map_size, buf->offset,
+                                      pu->buffer_offset, 1, 0, 0,
+                                      src_row_bytes, row_bytes, &src_first) ||
+       !infinigpu_buffer_2d_row_offset(buf->mem->map_size, buf->offset,
+                                      pu->buffer_offset, 1, 0, block_rows - 1u,
+                                      src_row_bytes, row_bytes, &src_last) ||
+       !infinigpu_buffer_2d_row_offset(img->mem->map_size, img->mem_offset,
+                                      (uint32_t)pu->image_offset.x / bw, bpb,
+                                      (uint32_t)pu->image_offset.y / bh, 0,
+                                      img->row_pitch, row_bytes, &dst_first) ||
+       !infinigpu_buffer_2d_row_offset(img->mem->map_size, img->mem_offset,
+                                      (uint32_t)pu->image_offset.x / bw, bpb,
+                                      (uint32_t)pu->image_offset.y / bh, block_rows - 1u,
+                                      img->row_pitch, row_bytes, &dst_last)) {
       IGPU_TRACE("run_upload: region %ux%u at (%d,%d) does not fit its mapping — skipped",
                  w, pu->image_extent.height, pu->image_offset.x, pu->image_offset.y);
       return;
    }
 
-   const char *src = (const char *)buf->mem->map + src_base;
-   char *dst = (char *)img->mem->map + dst_base;
-
-   for (uint32_t y = 0; y < block_rows; y++)
-      memcpy(dst + (uint64_t)y * img->row_pitch, src + (uint64_t)y * src_row_bytes,
-             (size_t)row_bytes);
+   for (uint64_t y = 0; y < block_rows; y++) {
+      uint64_t src_row, dst_row;
+      if (!infinigpu_buffer_2d_row_offset(buf->mem->map_size, buf->offset,
+                                         pu->buffer_offset, 1, 0, y,
+                                         src_row_bytes, row_bytes, &src_row) ||
+          !infinigpu_buffer_2d_row_offset(img->mem->map_size, img->mem_offset,
+                                         (uint32_t)pu->image_offset.x / bw, bpb,
+                                         (uint32_t)pu->image_offset.y / bh, y,
+                                         img->row_pitch, row_bytes, &dst_row))
+         return;
+      memcpy((char *)img->mem->map + dst_row,
+             (const char *)buf->mem->map + src_row, (size_t)row_bytes);
+   }
 }
 
 /* Execute one deferred image->image copy (vkCmdCopyImage2) or blit (vkCmdBlitImage2) — a CPU transfer
@@ -468,40 +469,77 @@ infinigpu_run_image_copy(const struct infinigpu_pending_image_copy *pc)
    const uint32_t rows = pc->extent.height;
    const uint32_t sw = pc->src_extent.width;
    const uint32_t sh = pc->src_extent.height;
-   if (w == 0u || rows == 0u || sw == 0u || sh == 0u)
+   if (w == 0u || rows == 0u || sw == 0u || sh == 0u ||
+       pc->src_offset.x < 0 || pc->src_offset.y < 0 ||
+       pc->dst_offset.x < 0 || pc->dst_offset.y < 0)
       return;
-   const uint64_t s_base = src->mem_offset + (uint64_t)pc->src_offset.y * src->row_pitch +
-                           (uint64_t)pc->src_offset.x * sbpp;
-   const uint64_t d_base = dst->mem_offset + (uint64_t)pc->dst_offset.y * dst->row_pitch +
-                           (uint64_t)pc->dst_offset.x * dbpp;
-   /* Bound BOTH rectangles. The scaling branch below reads row `sh-1` and column `sw-1` of the source
-    * at most, and writes `rows` x `w` of the destination, so those are the walks to check — the
-    * 1:1 branch is the same check with sw/sh equal to w/rows. */
-   if (!infinigpu_walk_fits(infinigpu_row_walk_end(s_base, sh, src->row_pitch, (uint64_t)sw * sbpp),
-                            src->mem->map_size) ||
-       !infinigpu_walk_fits(infinigpu_row_walk_end(d_base, rows, dst->row_pitch, (uint64_t)w * dbpp),
-                            dst->mem->map_size)) {
+
+   const uint64_t src_row_bytes = (uint64_t)sw * sbpp;
+   const uint64_t dst_row_bytes = (uint64_t)w * dbpp;
+   uint64_t src_first, src_last, dst_first, dst_last;
+   /* Resolve both rectangle endpoints before forming any mapped-memory pointer. This proves the
+    * complete source and destination row walks, including memory suballocation bases, image offsets,
+    * pitches, and final-row byte spans, without an unchecked intermediate sum. */
+   if (!infinigpu_buffer_2d_row_offset(src->mem->map_size, src->mem_offset,
+                                      (uint32_t)pc->src_offset.x, sbpp,
+                                      (uint32_t)pc->src_offset.y, 0,
+                                      src->row_pitch, src_row_bytes, &src_first) ||
+       !infinigpu_buffer_2d_row_offset(src->mem->map_size, src->mem_offset,
+                                      (uint32_t)pc->src_offset.x, sbpp,
+                                      (uint32_t)pc->src_offset.y, sh - 1u,
+                                      src->row_pitch, src_row_bytes, &src_last) ||
+       !infinigpu_buffer_2d_row_offset(dst->mem->map_size, dst->mem_offset,
+                                      (uint32_t)pc->dst_offset.x, dbpp,
+                                      (uint32_t)pc->dst_offset.y, 0,
+                                      dst->row_pitch, dst_row_bytes, &dst_first) ||
+       !infinigpu_buffer_2d_row_offset(dst->mem->map_size, dst->mem_offset,
+                                      (uint32_t)pc->dst_offset.x, dbpp,
+                                      (uint32_t)pc->dst_offset.y, rows - 1u,
+                                      dst->row_pitch, dst_row_bytes, &dst_last) ||
+       src_last < src_first || dst_last < dst_first) {
       IGPU_TRACE("run_image_copy: %ux%u -> %ux%u does not fit its mapping — skipped", sw, sh, w, rows);
       return;
    }
-   const char *s = (const char *)src->mem->map + s_base;
-   char *d = (char *)dst->mem->map + d_base;
 
    if (sw == w && sh == rows) {
-      for (uint32_t y = 0; y < rows; y++)
-         memcpy(d + (uint64_t)y * dst->row_pitch, s + (uint64_t)y * src->row_pitch, (size_t)w * sbpp);
+      for (uint32_t y = 0; y < rows; y++) {
+         uint64_t src_row, dst_row;
+         if (!infinigpu_buffer_2d_row_offset(src->mem->map_size, src->mem_offset,
+                                            (uint32_t)pc->src_offset.x, sbpp,
+                                            (uint32_t)pc->src_offset.y, y,
+                                            src->row_pitch, src_row_bytes, &src_row) ||
+             !infinigpu_buffer_2d_row_offset(dst->mem->map_size, dst->mem_offset,
+                                            (uint32_t)pc->dst_offset.x, dbpp,
+                                            (uint32_t)pc->dst_offset.y, y,
+                                            dst->row_pitch, dst_row_bytes, &dst_row))
+            return;
+         memcpy((char *)dst->mem->map + dst_row,
+                (const char *)src->mem->map + src_row, (size_t)dst_row_bytes);
+      }
       return;
    }
 
    for (uint32_t y = 0; y < rows; y++) {
-      /* Texel centre (y + 0.5) mapped into the source, in integer arithmetic. */
-      const uint32_t sy = (uint32_t)(((uint64_t)y * 2u + 1u) * sh / (2u * (uint64_t)rows));
-      const char *srow = s + (uint64_t)(sy < sh ? sy : sh - 1u) * src->row_pitch;
-      char *drow = d + (uint64_t)y * dst->row_pitch;
+      uint32_t sy;
+      uint64_t src_row, dst_row;
+      if (!infinigpu_scaled_coordinate(y, sh, rows, &sy) ||
+          !infinigpu_buffer_2d_row_offset(src->mem->map_size, src->mem_offset,
+                                         (uint32_t)pc->src_offset.x, sbpp,
+                                         (uint32_t)pc->src_offset.y, sy,
+                                         src->row_pitch, src_row_bytes, &src_row) ||
+          !infinigpu_buffer_2d_row_offset(dst->mem->map_size, dst->mem_offset,
+                                         (uint32_t)pc->dst_offset.x, dbpp,
+                                         (uint32_t)pc->dst_offset.y, y,
+                                         dst->row_pitch, dst_row_bytes, &dst_row))
+         return;
+
+      const char *srow = (const char *)src->mem->map + src_row;
+      char *drow = (char *)dst->mem->map + dst_row;
       for (uint32_t x = 0; x < w; x++) {
-         const uint32_t sx = (uint32_t)(((uint64_t)x * 2u + 1u) * sw / (2u * (uint64_t)w));
-         memcpy(drow + (uint64_t)x * dbpp,
-                srow + (uint64_t)(sx < sw ? sx : sw - 1u) * sbpp, sbpp);
+         uint32_t sx;
+         if (!infinigpu_scaled_coordinate(x, sw, w, &sx))
+            return;
+         memcpy(drow + (uint64_t)x * dbpp, srow + (uint64_t)sx * sbpp, sbpp);
       }
    }
 }
@@ -560,11 +598,31 @@ infinigpu_image_renders_direct(const struct infinigpu_device *dev,
  * PRIVATE scratch BO at offset 0 and CPU-blit the tightly-packed result into the image's real,
  * row_pitch-strided rows — correct, and two full-frame memcpys per segment more expensive, which is
  * precisely the cost `bo_offset` removes. */
+static uint32_t infinigpu_vkformat_to_tex_format(VkFormat f);
+
 static VkResult
 infinigpu_forward_to_image(struct infinigpu_device *dev, struct infinigpu_image *img,
                            uint32_t width, uint32_t height, const uint8_t *payload, uint32_t n)
 {
    const int drm_fd = dev->physical_device->drm_fd;
+   const uint32_t target_tag = infinigpu_vkformat_to_tex_format(img->vk.format);
+   const uint32_t tgt_bpp = vk_format_get_blocksize(img->vk.format);
+   if (!infinigpu_tex_format_is_color_target(target_tag) || tgt_bpp == 0 ||
+       vk_format_get_blockwidth(img->vk.format) != 1 ||
+       vk_format_get_blockheight(img->vk.format) != 1)
+      return IGPU_REFUSE(dev, VK_ERROR_FORMAT_NOT_SUPPORTED,
+                         "cannot render into format %d (not an uncompressed colour target)",
+                         (int)img->vk.format);
+
+   /* Compute the byte geometry before either direct or scratch submission. Besides protecting scratch
+    * allocation and row copies, this keeps failure diagnostics from independently wrapping width ×
+    * height × bytes-per-pixel after a KMD error. */
+   size_t rb = 0;          /* packed bytes per row, both directions */
+   uint64_t fb_bytes = 0;
+   if (!infinigpu_framebuffer_size_fits(width, height, tgt_bpp, &rb, &fb_bytes))
+      return IGPU_REFUSE(dev, VK_ERROR_OUT_OF_DEVICE_MEMORY,
+                         "render target %ux%u format %d byte size overflows",
+                         width, height, (int)img->vk.format);
 
    if (infinigpu_image_renders_direct(dev, img, width)) {
       IGPU_PERF_COUNT(IGPU_CNT_DIRECT_PATH, 1);
@@ -583,11 +641,10 @@ infinigpu_forward_to_image(struct infinigpu_device *dev, struct infinigpu_image 
           * format next to the two byte counts makes that visible in the first log line instead of
           * after an afternoon of bisection. Note the loss is not local: the ICD turns this into
           * DEVICE_LOST, so ONE refused submit blacks out every later frame in the process. */
-         const uint32_t bpp_ = vk_format_get_blocksize(img->vk.format);
          IGPU_TRACE("SUBMIT_FORWARDED failed: errno=%d payload=%uB %ux%u gem=%u fmt=%d bpp=%u "
                     "(target needs %llu B)",
-                    ret, n, width, height, img->mem->gem_handle, (int)img->vk.format, bpp_,
-                    (unsigned long long)((uint64_t)width * height * bpp_));
+                    ret, n, width, height, img->mem->gem_handle, (int)img->vk.format, tgt_bpp,
+                    (unsigned long long)fb_bytes);
          return IGPU_REFUSE(dev, VK_ERROR_DEVICE_LOST, "SUBMIT_FORWARDED failed (%d)", ret);
       }
       return VK_SUCCESS;
@@ -615,14 +672,16 @@ infinigpu_forward_to_image(struct infinigpu_device *dev, struct infinigpu_image 
     * A zero blocksize (or a compressed format, whose blocksize counts a BLOCK rather than a pixel)
     * cannot be rasterized into and is refused rather than given a plausible byte count — the same
     * fail-closed rule `igpu_fwd_target_bpp` applies to the BC tags. */
-   const uint32_t tgt_bpp = vk_format_get_blocksize(img->vk.format);
-   if (tgt_bpp == 0 || vk_format_get_blockwidth(img->vk.format) != 1 ||
-       vk_format_get_blockheight(img->vk.format) != 1)
-      return IGPU_REFUSE(dev, VK_ERROR_FORMAT_NOT_SUPPORTED,
-                         "cannot render into format %d (not an uncompressed colour target)",
-                         (int)img->vk.format);
-   const size_t rb = (size_t)width * tgt_bpp;          /* packed bytes per row, both directions */
-   const uint64_t fb_bytes = (uint64_t)height * rb;
+   /* Preflight the COMPLETE target row walk before allocating or submitting. `row_pitch >= rb` alone
+    * says nothing about whether mem_offset + (height - 1) * row_pitch + rb remains in the persistent
+    * mapping; a hostile or stale layout could otherwise make LOAD read, or writeback overwrite, an
+    * adjacent allocation. The same proof covers both directions because they touch identical rows. */
+   if (!img->mem->map || !infinigpu_buffer_2d_span_fits(img->mem->map_size, img->mem_offset,
+                                                        0, 0, 0, height,
+                                                        img->row_pitch, rb))
+      return IGPU_REFUSE(dev, VK_ERROR_DEVICE_LOST,
+                         "scratch render target %ux%u does not fit its mapped backing", width, height);
+
    /* Take the device's CACHED scratch, growing it if this segment needs more. Held for the whole
     * submit so a concurrent submit cannot render into the same pixels — see
     * `infinigpu_device::fwd_scratch_bo` for why the churn this replaces mattered. */
@@ -653,9 +712,15 @@ infinigpu_forward_to_image(struct infinigpu_device *dev, struct infinigpu_image 
    }
    const uint32_t sh = dev->fwd_scratch_bo;
    void *const smap = dev->fwd_scratch_map;
-   /* The grow-if-smaller above is the whole size contract, so this can only fire if that logic
-    * is broken — and the blits below would run past the mapping if it did. */
-   assert(dev->fwd_scratch_size >= fb_bytes);
+   /* Validate the actual mapped BO, not merely the requested size. This also keeps every later scratch
+    * pointer derived through the same checked row resolver as the image pointer. */
+   if (!smap || !infinigpu_buffer_2d_span_fits(dev->fwd_scratch_size, 0,
+                                               0, 0, 0, height, rb, rb)) {
+      mtx_unlock(&dev->fwd_scratch_mtx);
+      return IGPU_REFUSE(dev, VK_ERROR_DEVICE_LOST,
+                         "scratch render BO does not cover %llu bytes",
+                         (unsigned long long)fb_bytes);
+   }
 
    /* SEED THE SCRATCH when the payload LOADs. The host reads its preload from the BO it is told to
     * render into — which here is this freshly-allocated scratch, i.e. ZEROS — so a LOAD submit on a
@@ -669,13 +734,20 @@ infinigpu_forward_to_image(struct infinigpu_device *dev, struct infinigpu_image 
       memcpy(&op_word, payload, sizeof op_word);
    const bool loads = (op_word & ~(uint32_t)INFINIGPU_PASS_FLAG_MASK) ==
                       INFINIGPU_VK_OP_FORWARDED_CMDLIST_LOAD;
-   /* The scratch is `rb` bytes per row by construction, so only seed from an image whose rows are at
-    * least that wide — otherwise the per-row copy would read past the image's backing. */
-   if (loads && smap && img->mem->map && (uint64_t)img->row_pitch >= (uint64_t)rb) {
-      const char *src = (const char *)img->mem->map + img->mem_offset;
-      char *dst = (char *)smap;
-      for (uint32_t y = 0; y < height; y++)
-         memcpy(dst + (uint64_t)y * rb, src + (uint64_t)y * img->row_pitch, rb);
+   if (loads) {
+      for (uint32_t y = 0; y < height; y++) {
+         uint64_t image_row, scratch_row;
+         if (!infinigpu_buffer_2d_row_offset(img->mem->map_size, img->mem_offset,
+                                             0, 0, 0, y, img->row_pitch, rb, &image_row) ||
+             !infinigpu_buffer_2d_row_offset(dev->fwd_scratch_size, 0,
+                                             0, 0, 0, y, rb, rb, &scratch_row)) {
+            mtx_unlock(&dev->fwd_scratch_mtx);
+            return IGPU_REFUSE(dev, VK_ERROR_DEVICE_LOST,
+                               "scratch seed row %u escaped its mapped backing", y);
+         }
+         memcpy((char *)smap + scratch_row,
+                (const char *)img->mem->map + image_row, rb);
+      }
    }
 
    IGPU_TRACE("forward: scratch gem=%u (image gem=%u off=%llu) %ux%u load=%d", sh,
@@ -686,15 +758,20 @@ infinigpu_forward_to_image(struct infinigpu_device *dev, struct infinigpu_image 
    const int ret = infinigpu_submit_forwarded(drm_fd, sh, 0, width, height, payload, n);
    IGPU_PERF_ADD(IGPU_PERF_IOCTL, t_ioctl2);
    IGPU_PERF_T0(t_scratch2);
-   /* Same `row_pitch >= rb` guard as the seed loop above. It was missing here, and this is the
-    * direction that WRITES: a target whose rows are narrower than the packed scratch had the extra
-    * bytes spilled into whatever followed each row — the neighbouring sub-allocations of the shared
-    * VkDeviceMemory this very branch exists to serve. */
-   if (ret == 0 && smap && img->mem->map && (uint64_t)img->row_pitch >= (uint64_t)rb) {
-      const char *src = (const char *)smap;                 /* tightly packed: `rb` per row */
-      char *dst = (char *)img->mem->map + img->mem_offset;  /* image: row_pitch per row */
-      for (uint32_t y = 0; y < height; y++)
-         memcpy(dst + (uint64_t)y * img->row_pitch, src + (uint64_t)y * rb, rb);
+   if (ret == 0) {
+      for (uint32_t y = 0; y < height; y++) {
+         uint64_t scratch_row, image_row;
+         if (!infinigpu_buffer_2d_row_offset(dev->fwd_scratch_size, 0,
+                                             0, 0, 0, y, rb, rb, &scratch_row) ||
+             !infinigpu_buffer_2d_row_offset(img->mem->map_size, img->mem_offset,
+                                             0, 0, 0, y, img->row_pitch, rb, &image_row)) {
+            mtx_unlock(&dev->fwd_scratch_mtx);
+            return IGPU_REFUSE(dev, VK_ERROR_DEVICE_LOST,
+                               "scratch writeback row %u escaped its mapped backing", y);
+         }
+         memcpy((char *)img->mem->map + image_row,
+                (const char *)smap + scratch_row, rb);
+      }
    }
    /* The scratch is the DEVICE'S, not this submit's: it stays mapped and alive for reuse. Only the
     * lock is released here. */
@@ -742,20 +819,16 @@ infinigpu_draw_stream_span(struct infinigpu_device *dev, const struct infinigpu_
       uint64_t need = 0;
 
       if (d->indexed) {
-         /* Clamp [first, first+count) to the forwarded span ONCE, as a k range, instead of testing
-          * both bounds on every element. */
-         uint64_t k0 = 0;
-         if ((uint64_t)d->first < idx_lo)
-            k0 = idx_lo - d->first;
-         uint64_t k1 = d->count;
-         const uint64_t span_end = (uint64_t)idx_lo + nfwd;
-         if ((uint64_t)d->first + k1 > span_end)
-            k1 = (span_end > (uint64_t)d->first) ? span_end - d->first : 0;
+         /* Use the same subtraction-safe intersection as wire encoding. This keeps the bytes scanned
+          * and the first/count pair sent to the host identical even at the u32 boundaries. */
+         uint32_t scan_first, scan_count;
+         if (!infinigpu_u32_index_span_rebase(d->first, d->count, idx_lo, nfwd,
+                                              &scan_first, &scan_count))
+            return IGPU_REFUSE(dev, VK_ERROR_UNKNOWN, "invalid indexed draw span outputs");
 
-         if (k1 > k0) {
-            const uint64_t base = (uint64_t)d->first - idx_lo;   /* >= 0 for k >= k0 */
+         if (scan_count > 0) {
             const int32_t voff = d->vertex_offset;
-            nscan += k1 - k0;
+            nscan += scan_count;
             /* PRIMITIVE RESTART (ABI 0.30): the type's maximum index is a strip terminator, not a
              * vertex reference, so it must not enter the span. Counting it did not render anything
              * wrong — it made `need` 65536 (or 4294967296), blew the capacity check below and refused
@@ -764,8 +837,8 @@ infinigpu_draw_stream_span(struct infinigpu_device *dev, const struct infinigpu_
              * that really reaches that far must still be caught. */
             if (istride == 4u) {
                const uint32_t *p32 = (const uint32_t *)idata;
-               for (uint64_t k = k0; k < k1; k++) {
-                  const uint32_t raw = p32[base + k];
+               for (uint32_t k = 0; k < scan_count; k++) {
+                  const uint32_t raw = p32[scan_first + k];
                   if (restart_on && raw == 0xFFFFFFFFu)
                      continue;
                   const int64_t vi = (int64_t)raw + voff;
@@ -774,8 +847,8 @@ infinigpu_draw_stream_span(struct infinigpu_device *dev, const struct infinigpu_
                }
             } else {
                const uint16_t *p16 = (const uint16_t *)idata;
-               for (uint64_t k = k0; k < k1; k++) {
-                  const uint16_t raw = p16[base + k];
+               for (uint32_t k = 0; k < scan_count; k++) {
+                  const uint16_t raw = p16[scan_first + k];
                   if (restart_on && raw == 0xFFFFu)
                      continue;
                   const int64_t vi = (int64_t)raw + voff;
@@ -858,8 +931,10 @@ infinigpu_has_gatherable_vertex_input(const struct infinigpu_cmd_buffer *cmd,
       const struct infinigpu_buffer *bb = cmd->vbufs[b];
       if (!bb || !bb->map)
          continue;
-      const uint64_t first_byte = (uint64_t)cmd->vbuf_offsets[b] + p->attrs[a].offset;
-      if (first_byte + p->attrs[a].size > bb->total_size)
+      uint64_t first_byte;
+      if (!infinigpu_buffer_strided_relative_offset(bb->total_size, cmd->vbuf_offsets[b],
+                                                     p->attrs[a].offset, 0, 0,
+                                                     p->attrs[a].size, &first_byte))
          continue;   /* not even one element fits — the gather zero-fills it, it bounds nothing */
       return true;
    }
@@ -1050,7 +1125,7 @@ infinigpu_render_target_format(VkFormat f)
     * neither we nor the A5000 can rasterize into compressed blocks. Fold it to the default rather than
     * naming it here, so that even if some path reached this with a compressed image the host is asked
     * for a target it can actually create instead of failing render-pass creation (DEVICE_LOST). */
-   if (tag == INFINIGPU_TEX_FORMAT_UNSUPPORTED || infinigpu_tex_format_is_block_compressed(tag))
+   if (!infinigpu_tex_format_is_color_target(tag))
       return INFINIGPU_TEX_FORMAT_RGBA8_UNORM;
    return tag;
 }
@@ -1221,7 +1296,9 @@ infinigpu_batch_reserve(struct infinigpu_device *dev, struct infinigpu_batch *b,
    if (b->seg_count > 0) {
       const bool boundary = b->closed || b->img != img || b->width != width || b->height != height;
       const bool full = b->seg_count >= b->max_segs;
-      const bool over = b->len + cap > b->budget;
+      size_t projected = 0;
+      const bool over = !infinigpu_size_aligned_append(b->len, cap, &projected) ||
+                        projected > b->budget;
       if (boundary || full || over) {
          if (!boundary) {
             /* Not a pass boundary — the batch is being cut by a LIMIT. Which one is the control
@@ -1236,11 +1313,14 @@ infinigpu_batch_reserve(struct infinigpu_device *dev, struct infinigpu_batch *b,
 
    /* A single segment larger than the whole budget still has to ship; it just ships alone (the batch
     * is empty at this point, so `len` is the header only and one segment always fits). */
-   const size_t need = (b->seg_count == 0 ? INFINIGPU_BATCH_DATA_OFFSET : b->len) + cap;
+   const size_t base = b->seg_count == 0 ? INFINIGPU_BATCH_DATA_OFFSET : b->len;
+   size_t need = 0;
+   if (!infinigpu_size_aligned_append(base, cap, &need))
+      return NULL;
    if (need > b->cap) {
-      size_t want = b->cap ? b->cap : (256u * 1024u);
-      while (want < need)
-         want *= 2u;
+      size_t want = 0;
+      if (!infinigpu_size_growth_capacity(b->cap, 256u * 1024u, need, &want))
+         return NULL;
       uint8_t *nb = realloc(b->buf, want);
       if (!nb)
          return NULL;
@@ -1259,17 +1339,23 @@ infinigpu_batch_reserve(struct infinigpu_device *dev, struct infinigpu_batch *b,
 
 /* Record the segment just encoded at the reserved offset. `last_in_pass` closes the batch: the next
  * segment belongs to a different pass and must not share this command buffer (invariant 1 above). */
-static void
+static bool
 infinigpu_batch_commit(struct infinigpu_batch *b, size_t n, bool last_in_pass)
 {
+   size_t end = 0;
+   if (b->seg_count >= INFINIGPU_MAX_BATCH_SEGMENTS || n > UINT32_MAX ||
+       !infinigpu_size_aligned_append(b->len, n, &end) || end > b->cap)
+      return false;
+
    b->seg_lens[b->seg_count++] = (uint32_t)n;
    /* Sub-payloads start 4-aligned so the host's zerocopy reads of each one's VulkanWorkload and tail
     * are aligned; a cmdlist payload's length is not a multiple of 4 in general (two NUL-terminated
     * entry-point names). The pad bytes are already zero-initialised only by luck, so they are left
     * as-is deliberately: the host never reads them (it walks by the length array). */
-   b->len = INFINIGPU_BATCH_ALIGN(b->len + n);
+   b->len = end;
    if (last_in_pass)
       b->closed = true;
+   return true;
 }
 
 /* Phase-2b/2c: forward a real mesh (bound vertex/index buffers + multi-draw) via the command-list
@@ -1489,9 +1575,15 @@ infinigpu_replay_cmdlist(struct infinigpu_device *dev, struct infinigpu_cmd_buff
          hi = navail;
       if (hi < lo)
          hi = lo;
+      size_t index_span_bytes;
+      if (lo > UINT32_MAX ||
+          !infinigpu_u32_wire_product_fits(hi - lo, istride, &index_span_bytes))
+         return IGPU_REFUSE(dev, VK_ERROR_UNKNOWN,
+                            "packed index span exceeds the u32 wire representation");
+
       idx_lo = (uint32_t)lo;
       idata = ibase + (size_t)lo * istride;
-      ilen = (uint32_t)((hi - lo) * istride);
+      ilen = (uint32_t)index_span_bytes;
       if (igpu_perf_on) {
          /* What the pre-span encoder would have sent, so the ratio is readable straight off the
           * report rather than inferred. */
@@ -1510,13 +1602,20 @@ infinigpu_replay_cmdlist(struct infinigpu_device *dev, struct infinigpu_cmd_buff
           * used to read nowhere at all. */
          per_inst[a] = p->binding_instance_rate[p->attrs[a].binding];
          asize[a] = p->attrs[a].size;
+         uint32_t next_stride;
          if (per_inst[a]) {
-            packed_off[a] = inst_stride;
-            inst_stride += (asize[a] + 3u) & ~3u;   /* keep each attribute 4-aligned */
+            if (!infinigpu_u32_aligned_stride_append(inst_stride, asize[a], &packed_off[a],
+                                                      &next_stride))
+               return IGPU_REFUSE(dev, VK_ERROR_UNKNOWN,
+                                  "instance attribute layout exceeds the u32 wire stride");
+            inst_stride = next_stride;
             inst_attr_count++;
          } else {
-            packed_off[a] = packed_stride;
-            packed_stride += (asize[a] + 3u) & ~3u;
+            if (!infinigpu_u32_aligned_stride_append(packed_stride, asize[a], &packed_off[a],
+                                                      &next_stride))
+               return IGPU_REFUSE(dev, VK_ERROR_UNKNOWN,
+                                  "vertex attribute layout exceeds the u32 wire stride");
+            packed_stride = next_stride;
             vert_attr_count++;
          }
       }
@@ -1547,8 +1646,10 @@ infinigpu_replay_cmdlist(struct infinigpu_device *dev, struct infinigpu_cmd_buff
          uint32_t bstride = cmd->vbuf_strides[b] ? cmd->vbuf_strides[b] : p->binding_stride[b];
          if (!bb || !bb->map)
             continue;
-         uint64_t first_byte = (uint64_t)cmd->vbuf_offsets[b] + p->attrs[a].offset;
-         if (first_byte + asize[a] > bb->total_size)
+         uint64_t first_byte;
+         if (!infinigpu_buffer_strided_relative_offset(bb->total_size, cmd->vbuf_offsets[b],
+                                                        p->attrs[a].offset, 0, 0,
+                                                        asize[a], &first_byte))
             continue;   /* not even one element of this attribute fits — zero-fill it */
          if (bstride == 0)
             continue;   /* constant attribute: supplies every element, bounds none */
@@ -1657,8 +1758,11 @@ infinigpu_replay_cmdlist(struct infinigpu_device *dev, struct infinigpu_cmd_buff
       if (!any_valid || (vert_attr_count && max_vert == 0) || (inst_attr_count && max_inst == 0))
          return IGPU_REFUSE(dev, VK_ERROR_UNKNOWN, "cmdlist draw without a valid vertex buffer");
 
-      const size_t total = (size_t)max_vert * packed_stride;
-      const size_t itotal = (size_t)max_inst * inst_stride;
+      size_t total, itotal;
+      if (!infinigpu_u32_wire_product_fits(max_vert, packed_stride, &total) ||
+          !infinigpu_u32_wire_product_fits(max_inst, inst_stride, &itotal))
+         return IGPU_REFUSE(dev, VK_ERROR_UNKNOWN,
+                            "packed vertex stream exceeds allocation or u32 wire length");
       IGPU_PERF_T0(t_vtx);
       /* unbound / clamped attributes read as zero (fail-safe, never garbage) */
       if (total) {
@@ -1696,8 +1800,7 @@ infinigpu_replay_cmdlist(struct infinigpu_device *dev, struct infinigpu_cmd_buff
                     per_inst[a] ? "instance" : "vertex", nelem);
          if (!bb || !bb->map || !dst)
             continue;   /* attribute left zeroed */
-         const uint8_t *base = (const uint8_t *)bb->map + cmd->vbuf_offsets[b];
-         const uint8_t *bend = (const uint8_t *)bb->map + bb->total_size;
+         const uint8_t *map = (const uint8_t *)bb->map;
          /* ATTRIBUTE DIVISOR: the packed instance stream always holds ONE element per instance (that
           * is what the host binds it as), so the divisor is applied on the READ side — instance `e`
           * fetches source element `e / D`, which is exactly the fetch the GPU would have done. D == 0
@@ -1707,10 +1810,13 @@ infinigpu_replay_cmdlist(struct infinigpu_device *dev, struct infinigpu_cmd_buff
           * replicates it into every packed element — exactly the fetch the GPU would have done. */
          for (uint32_t e = 0; e < nelem; e++) {
             const uint32_t se = (adiv == 0u) ? 0u : (adiv == 1u ? e : e / adiv);
-            const uint8_t *src = base + (uint64_t)se * bstride + p->attrs[a].offset;
-            if (src + asize[a] > bend)
-               continue;   /* clamp: never read past the source buffer */
-            memcpy(dst + (size_t)e * dstride + packed_off[a], src, asize[a]);
+            uint64_t src_offset;
+            if (!infinigpu_buffer_strided_relative_offset(bb->total_size,
+                                                           cmd->vbuf_offsets[b],
+                                                           p->attrs[a].offset, se, bstride,
+                                                           asize[a], &src_offset))
+               continue;   /* clamp: never form or read an address past the source buffer */
+            memcpy(dst + (size_t)e * dstride + packed_off[a], map + src_offset, asize[a]);
          }
          /* What the four corners of a composite quad ACTUALLY are, read back out of the packed
           * stream. A shader that derives its texture coordinates from the vertex position turns a
@@ -1734,7 +1840,7 @@ infinigpu_replay_cmdlist(struct infinigpu_device *dev, struct infinigpu_cmd_buff
       if (igpu_perf_on) {
          perf_vtx_ns = os_time_get_nano() - t_vtx;
          igpu_perf_record(IGPU_PERF_VTXPACK, perf_vtx_ns);
-         igpu_perf_count(IGPU_CNT_VTX_BYTES, vlen + instlen);
+         igpu_perf_count(IGPU_CNT_VTX_BYTES, (uint64_t)vlen + instlen);
       }
    }
 
@@ -1766,7 +1872,16 @@ infinigpu_replay_cmdlist(struct infinigpu_device *dev, struct infinigpu_cmd_buff
        * wrap into a huge firstIndex the host would then hand to the driver. */
       draws[i].first = cmd->draws[i].first;
       if (cmd->draws[i].indexed) {
-         draws[i].first = cmd->draws[i].first >= idx_lo ? cmd->draws[i].first - idx_lo : 0u;
+         const uint32_t original_count = draws[i].count;
+         const uint32_t nfwd = ilen / istride;
+         if (!infinigpu_u32_index_span_rebase(cmd->draws[i].first, original_count,
+                                              idx_lo, nfwd, &draws[i].first,
+                                              &draws[i].count)) {
+            free(draws);
+            free(packed);
+            free(packed_inst);
+            return IGPU_REFUSE(dev, VK_ERROR_UNKNOWN, "invalid indexed draw span outputs");
+         }
          /* ...and `count` follows it into that span. The span above is clamped to what the bound
           * index buffer actually holds (`navail`), so an app that draws past the end of its own
           * index buffer — a Vulkan VU violation, but one robustness makes survivable — leaves the
@@ -1779,19 +1894,16 @@ infinigpu_replay_cmdlist(struct infinigpu_device *dev, struct infinigpu_cmd_buff
           * actually contains — and it is not a loss of fidelity: the indices past the end were
           * never readable. It IS reported, once, because a draw silently losing its tail is the
           * kind of thing that turns into an afternoon of bisection. */
-         const uint32_t nfwd = ilen / istride;
-         const uint32_t avail = draws[i].first < nfwd ? nfwd - draws[i].first : 0u;
-         if (draws[i].count > avail) {
+         if (draws[i].count != original_count) {
             static bool reported = false;
             if (!reported) {
                reported = true;
                fprintf(stderr,
-                       "[infinigpu] indexed draw reaches past its own index buffer "
-                       "(firstIndex=%u indexCount=%u, the buffer supplies %u from there) — "
+                       "[infinigpu] indexed draw reaches outside its own index buffer "
+                       "(firstIndex=%u indexCount=%u, %u indices are readable) — "
                        "the draw is trimmed to what the buffer holds; the rest was never readable\n",
-                       draws[i].first, draws[i].count, avail);
+                       cmd->draws[i].first, original_count, draws[i].count);
             }
-            draws[i].count = avail;
          }
       }
       draws[i].vertex_offset = cmd->draws[i].vertex_offset;
@@ -1901,6 +2013,7 @@ infinigpu_replay_cmdlist(struct infinigpu_device *dev, struct infinigpu_cmd_buff
          uint8_t mode[INFINIGPU_MAX_SET_TEXTURES];   /* 0 placeholder (4 B), 1 inline (w*h*bpp), 2 by-resid (0 B) */
          uint32_t rid[INFINIGPU_MAX_SET_TEXTURES];
          uint32_t pitch[INFINIGPU_MAX_SET_TEXTURES];   /* wire row_pitch (ABI 0.27); 0 = packed */
+         size_t texture_bytes[INFINIGPU_MAX_SET_TEXTURES];
          for (uint32_t i = 0; i < n; i++) {
             /* A slot with no image is legal — the set was half-written while zink rebuilt it when the
              * segment was captured. It degrades to the placeholder rather than dereferencing NULL. */
@@ -1908,22 +2021,19 @@ infinigpu_replay_cmdlist(struct infinigpu_device *dev, struct infinigpu_cmd_buff
             uint32_t tag = ti ? infinigpu_vkformat_to_tex_format(ti->vk.format)
                               : INFINIGPU_TEX_FORMAT_UNSUPPORTED;
             uint32_t bpp = ti ? vk_format_get_blocksize(ti->vk.format) : 0u;
-            /* The tight-packing check has to be BLOCK-aware since ABI 0.25. For an uncompressed format
-             * `vk_format_get_blocksize` is bytes-per-pixel and a tightly packed row is `width * bpp`;
-             * for BC4/BC5 it is bytes-per-4x4-BLOCK and a packed row of blocks is `ceil(w/4) * bpp`.
-             * Comparing against `width * bpp` for a compressed image can never match, so without this
-             * every RGTC texture would silently degrade to the 1x1 placeholder — no crash and no memory
-             * corruption, but a flat-coloured texture, which is exactly the kind of quiet wrongness the
-             * extension is supposed to preclude. */
-            /* Derived from the SAME helper `infinigpu_image_create` uses to set `row_pitch`, so the
-             * two cannot drift: a hardcoded 4 here silently stopped matching the moment the layout
-             * side was block-aware and this side was not (and vice versa — that mismatch is exactly
-             * what made every RGTC texture fall back to the placeholder). */
-            uint32_t packed_pitch =
-               ti ? DIV_ROUND_UP(ti->vk.extent.width,
-                                 MAX2(vk_format_get_blockwidth(ti->vk.format), 1u)) *
-                       bpp
-                  : 0u;
+            uint32_t packed_pitch = 0;
+            size_t storage_bytes = 0;
+            /* Validate the complete physical layout before it can influence an allocation, pointer,
+             * memcpy length, blob registration, or u32 wire field. This is block-aware for RGTC and
+             * counts padded final rows because ABI 0.27 forwards the physical image region verbatim. */
+            const bool layout_ok =
+               ti && ti->mem && ti->mem->map &&
+               infinigpu_texture_layout_fits(
+                  ti->mem->map_size, ti->mem_offset, bpp,
+                  MAX2(vk_format_get_blockwidth(ti->vk.format), 1u),
+                  MAX2(vk_format_get_blockheight(ti->vk.format), 1u),
+                  ti->vk.extent.width, ti->vk.extent.height, ti->row_pitch,
+                  &packed_pitch, &storage_bytes);
             /* ABI 0.27 — a PADDED row is now forwardable, and that is what unblocked accelerated
              * client windows. Requiring `row_pitch == packed_pitch` was never a property of the
              * texture, only of the wire: an image the guest imported is somebody else's DRM
@@ -1937,15 +2047,13 @@ infinigpu_replay_cmdlist(struct infinigpu_device *dev, struct infinigpu_cmd_buff
              * host converts it to `VkBufferImageCopy::bufferRowLength`, which Vulkan counts in
              * TEXELS. Anything else degrades to the placeholder as before — visibly wrong beats
              * silently sheared. */
-            bool pitch_ok = ti && bpp != 0u && ti->row_pitch >= packed_pitch &&
-                            ti->row_pitch % bpp == 0u;
-            bool fwd = ti && ti->mem && ti->mem->map && tag != INFINIGPU_TEX_FORMAT_UNSUPPORTED &&
-                       pitch_ok;
+            bool fwd = tag != INFINIGPU_TEX_FORMAT_UNSUPPORTED && layout_ok;
             /* 0 on the wire means "tightly packed" — keep sending it for the common case so a payload
              * that could always be described stays byte-identical to its pre-0.27 self. */
             const uint32_t wire_pitch =
                (fwd && ti->row_pitch != packed_pitch) ? ti->row_pitch : 0u;
             pitch[i] = wire_pitch;
+            texture_bytes[i] = fwd ? storage_bytes : 4u;
             timg[i] = ti;
             tfmt[i] = tag;
             mode[i] = fwd ? 1 : 0;
@@ -1956,10 +2064,12 @@ infinigpu_replay_cmdlist(struct infinigpu_device *dev, struct infinigpu_cmd_buff
              * ceil(w/4)*ceil(h/4)*block_bytes, NOT w*h*bpp — and, since ABI 0.27, pitch-aware: a
              * padded texture spans `pitch * rows`, and registering only the packed length would leave
              * the host reading the tail rows out of whatever follows the buffer. */
-            if (fwd && drm_fd >= 0 && ti->mem->gem_handle != 0 && ti->mem_offset <= 0xffffffffull) {
+            const uint64_t blob_bytes = fwd ? storage_bytes : 0;
+            const bool blob_wire_ok =
+               fwd && infinigpu_buffer_u32_wire_range_fits(ti->mem_offset, 0, blob_bytes);
+            if (blob_wire_ok && drm_fd >= 0 && ti->mem->gem_handle != 0) {
                if (ti->res_id == 0) {
-                  uint32_t bytes = (uint32_t)infinigpu_tex_format_image_bytes_pitched(
-                     tag, ti->vk.extent.width, ti->vk.extent.height, wire_pitch);
+                  const uint32_t bytes = (uint32_t)blob_bytes;
                   uint32_t got = 0;
                   IGPU_PERF_COUNT(IGPU_CNT_BLOB_REG, 1);
                   if (infinigpu_register_blob(drm_fd, ti->mem->gem_handle,
@@ -1976,12 +2086,15 @@ infinigpu_replay_cmdlist(struct infinigpu_device *dev, struct infinigpu_cmd_buff
          }
          size_t total = 0;
          for (uint32_t i = 0; i < n; i++) {
-            if (mode[i] == 1) {
-               total += (size_t)infinigpu_tex_format_image_bytes_pitched(
-                  tfmt[i], timg[i]->vk.extent.width, timg[i]->vk.extent.height, pitch[i]);
-            } else if (mode[i] == 0) {
-               total += 4u;   /* the 1×1 RGBA8 placeholder */
+            const size_t bytes = mode[i] == 2 ? 0 : texture_bytes[i];
+            if (bytes > UINT32_MAX - total) {
+               free(draws);
+               free(packed);
+               free(packed_inst);
+               return IGPU_REFUSE(dev, VK_ERROR_UNKNOWN,
+                                  "sampled textures exceed allocation or u32 wire length");
             }
+            total += bytes;
          }
          texpix = malloc(total ? total : 1);
          if (texpix) {
@@ -2002,8 +2115,7 @@ infinigpu_replay_cmdlist(struct infinigpu_device *dev, struct infinigpu_cmd_buff
                   uint32_t th = ti->vk.extent.height;
                   /* Block-aware since ABI 0.25 — MUST match the size loop above and the host's read of
                    * this region byte for byte, or every later texture in the concatenation is skewed. */
-                  uint32_t bytes =
-                     (uint32_t)infinigpu_tex_format_image_bytes_pitched(tag, tw, th, pitch[i]);
+                  uint32_t bytes = (uint32_t)texture_bytes[i];
                   memcpy(texpix + off, (const uint8_t *)ti->mem->map + ti->mem_offset, bytes);
                   off += bytes;
                   texs[i].width = tw;
@@ -2125,9 +2237,7 @@ infinigpu_replay_cmdlist(struct infinigpu_device *dev, struct infinigpu_cmd_buff
                if (mode[i] == 2) {
                   igpu_perf_count(IGPU_CNT_TEX_RESID, 1);
                   /* What the host will pay to materialise it — see IGPU_CNT_TEX_RESID_BYTES. */
-                  igpu_perf_count(IGPU_CNT_TEX_RESID_BYTES,
-                                  (uint64_t)timg[i]->vk.extent.width * timg[i]->vk.extent.height *
-                                     vk_format_get_blocksize(timg[i]->vk.format));
+                  igpu_perf_count(IGPU_CNT_TEX_RESID_BYTES, texture_bytes[i]);
                } else if (mode[i] == 1)
                   igpu_perf_count(IGPU_CNT_TEX_INLINE, 1);
                else
@@ -2152,7 +2262,7 @@ infinigpu_replay_cmdlist(struct infinigpu_device *dev, struct infinigpu_cmd_buff
     * INFINIGPU_MAX_SET_UBOS, so an overflowing bind drops the tail exactly as before. */
    struct ForwardedUbo ubos[INFINIGPU_MAX_SET_UBOS];
    uint32_t ubo_count = cmd->desc_snap.ubo_count;
-   size_t ubo_total_bytes = 0;
+   uint64_t ubo_total_bytes = 0;
    for (uint32_t i = 0; i < ubo_count; i++) {
       const struct infinigpu_snap_ubo *du = &cmd->desc_snap.ubos[i];
       /* Already resolved and clamped at capture time — the map/offset/range validity that used to live
@@ -2181,7 +2291,7 @@ infinigpu_replay_cmdlist(struct infinigpu_device *dev, struct infinigpu_cmd_buff
        * encoder computes the same total honestly and refuses outright when it exceeds `cap`, so the
        * shortfall never overran anything — it silently DROPPED whole draw segments once the 256-byte
        * slack below stopped absorbing it, which for a compositor is a window that stops repainting. */
-      ubo_total_bytes += 12u + (size_t)du->len;
+      ubo_total_bytes += 12u + (uint64_t)du->len;
    }
 
    /* Phase-2c storage buffer (SSBO): STORAGE_BUFFER, read-only — the host never writes it back. Like
@@ -2202,25 +2312,43 @@ infinigpu_replay_cmdlist(struct infinigpu_device *dev, struct infinigpu_cmd_buff
       igpu_perf_count(IGPU_CNT_SSBO_BYTES, ssbo_len);
    }
 
-   const size_t cap = 256 + vs->spirv_size + fs->spirv_size +
-                      strlen(vs->entrypoint) + 1 + strlen(fs->entrypoint) + 1 +
-                      (size_t)p->attr_count * sizeof(struct VertexAttrWire) +
-                      (size_t)cmd->draw_count * sizeof(struct DrawCmdWire) +
-                      (size_t)tex_count * sizeof(struct TextureDescWire) +
-                      /* ABI 0.32: the extra colour attachments are on the wire too. Omitting them left
-                       * `cap` short by one ColorAttachmentWire per extra target — the same silent-drop
-                       * hazard as the UBO header above, and MRT is what made it reachable. Counted off
-                       * the pass's attachments rather than the encoded `extra_count`, which is not
-                       * built until further down; it is an upper bound on it, and `cap` is a
-                       * worst case by contract. */
-                      (size_t)cmd->extra_color_count * sizeof(struct ColorAttachmentWire) +
-                      /* ABI 0.34: the three transform-feedback arrays. Bounded by the advertised
-                       * maxTransformFeedbackBuffers rather than by a count computed below, for the
-                       * same reason the attachments above are — `cap` is a worst case by contract,
-                       * and a short one silently drops the tail of the payload. */
-                      3u * (size_t)INFINIGPU_MAX_XFB_BUFFERS * sizeof(struct XfbBufferWire) +
-                      vlen + instlen + ilen + cmd->push_const_len + ubo_total_bytes + ssbo_len +
-                      texpix_len;
+   const uint64_t cap_parts[] = {
+      256u,
+      vs->spirv_size,
+      fs->spirv_size,
+      strlen(vs->entrypoint) + 1u,
+      strlen(fs->entrypoint) + 1u,
+      (uint64_t)p->attr_count * sizeof(struct VertexAttrWire),
+      (uint64_t)cmd->draw_count * sizeof(struct DrawCmdWire),
+      (uint64_t)tex_count * sizeof(struct TextureDescWire),
+      /* ABI 0.32: the extra colour attachments are on the wire too. Omitting them left
+       * `cap` short by one ColorAttachmentWire per extra target — the same silent-drop
+       * hazard as the UBO header above, and MRT is what made it reachable. Counted off
+       * the pass's attachments rather than the encoded `extra_count`, which is not
+       * built until further down; it is an upper bound on it, and `cap` is a
+       * worst case by contract. */
+      (uint64_t)cmd->extra_color_count * sizeof(struct ColorAttachmentWire),
+      /* ABI 0.34: the three transform-feedback arrays. Bounded by the advertised
+       * maxTransformFeedbackBuffers rather than by a count computed below, for the
+       * same reason the attachments above are — `cap` is a worst case by contract,
+       * and a short one silently drops the tail of the payload. */
+      3u * (uint64_t)INFINIGPU_MAX_XFB_BUFFERS * sizeof(struct XfbBufferWire),
+      vlen,
+      instlen,
+      ilen,
+      cmd->push_const_len,
+      ubo_total_bytes,
+      ssbo_len,
+      texpix_len,
+   };
+   size_t cap = 0;
+   if (!infinigpu_u32_wire_sum_fits(cap_parts, ARRAY_SIZE(cap_parts), &cap)) {
+      free(draws);
+      free(texpix);
+      free(packed);
+      free(packed_inst);
+      return IGPU_REFUSE(dev, VK_ERROR_UNKNOWN, "cmdlist payload exceeds the u32 wire size");
+   }
    /* ABI 0.24: encode STRAIGHT INTO the open batch when this segment can join one, so batching costs
     * no second copy of a ~400 KiB payload. `infinigpu_batch_reserve` flushes the batch first if this
     * segment cannot join it, and returns NULL when the segment must ship alone — in which case we
@@ -2395,9 +2523,15 @@ infinigpu_replay_cmdlist(struct infinigpu_device *dev, struct infinigpu_cmd_buff
          break;
       }
       const uint32_t epitch = ei->row_pitch;
+      const uint64_t blob_bytes = infinigpu_tex_format_image_bytes_pitched(
+         etag, ei->vk.extent.width, ei->vk.extent.height, epitch);
+      if (!infinigpu_buffer_u32_wire_range_fits(ei->mem_offset, 0, blob_bytes)) {
+         att_refusal = "has a backing range the registration wire cannot represent";
+         att_refused = i + 1;
+         break;
+      }
       if (ei->res_id == 0) {
-         uint32_t bytes = (uint32_t)infinigpu_tex_format_image_bytes_pitched(
-            etag, ei->vk.extent.width, ei->vk.extent.height, epitch);
+         const uint32_t bytes = (uint32_t)blob_bytes;
          uint32_t got = 0;
          IGPU_PERF_COUNT(IGPU_CNT_BLOB_REG, 1);
          if (infinigpu_register_blob(att_drm_fd, ei->mem->gem_handle, (uint32_t)ei->mem_offset,
@@ -2472,6 +2606,17 @@ infinigpu_replay_cmdlist(struct infinigpu_device *dev, struct infinigpu_cmd_buff
              * draw used costs the host a bound buffer and a writeback for nothing. */
             if (k == 0 && !cmd->xfb_captured)
                continue;
+            if (!infinigpu_buffer_u32_wire_range_fits(b->mem_offset, b->offset, b->size)) {
+               free(draws);
+               free(texpix);
+               free(packed);
+               free(packed_inst);
+               free(owned);
+               return IGPU_REFUSE(dev, VK_ERROR_UNKNOWN,
+                                  "transform-feedback %s buffer %u has a backing range the "
+                                  "registration wire cannot represent",
+                                  k == 0 ? "output" : "counter", i);
+            }
             if (b->res_id == 0) {
                uint32_t got = 0;
                if (infinigpu_register_blob(xfb_fd, b->gem_handle, b->mem_offset + b->offset,
@@ -2661,7 +2806,8 @@ infinigpu_replay_cmdlist(struct infinigpu_device *dev, struct infinigpu_cmd_buff
        * (rather than lazily when the next segment arrives) keeps the ioctl attributed to the segment
        * that caused it, and guarantees nothing can slip between a pass's last segment and its
        * write-back. */
-      infinigpu_batch_commit(batch, n, cmd->last_in_pass);
+      if (!infinigpu_batch_commit(batch, n, cmd->last_in_pass))
+         return IGPU_REFUSE(dev, VK_ERROR_UNKNOWN, "cmdlist batch commit exceeds its reservation");
       fr = cmd->last_in_pass ? infinigpu_batch_flush(dev, batch) : VK_SUCCESS;
    } else {
       IGPU_PERF_COUNT(IGPU_CNT_IOCTLS, 1);
@@ -2812,7 +2958,8 @@ infinigpu_forward_clear_only(struct infinigpu_device *dev, struct infinigpu_cmd_
    IGPU_PERF_T0(t_cc);
    VkResult fr;
    if (owned == NULL) {
-      infinigpu_batch_commit(batch, n, cmd->last_in_pass);
+      if (!infinigpu_batch_commit(batch, n, cmd->last_in_pass))
+         return IGPU_REFUSE(dev, VK_ERROR_UNKNOWN, "clear batch commit exceeds its reservation");
       fr = cmd->last_in_pass ? infinigpu_batch_flush(dev, batch) : VK_SUCCESS;
    } else {
       IGPU_PERF_COUNT(IGPU_CNT_IOCTLS, 1);

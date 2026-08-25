@@ -183,6 +183,13 @@ impl SharedGpu {
         draw: &ForwardedDraw,
         color_format_tag: u32,
     ) -> Option<Frame> {
+        let color_format_tag = match validated_color_target_tag(color_format_tag) {
+            Some(tag) => tag,
+            None => {
+                log::error!("forwarded format-render rejected non-renderable format {color_format_tag}");
+                return None;
+            }
+        };
         let mut g = self.gpu.lock().unwrap_or_else(|e| e.into_inner());
         if !Self::ensure_open(&mut g) {
             return None;
@@ -1260,6 +1267,21 @@ pub fn decode_forwarded_cmdlist(payload: &[u8], max_bytes: usize) -> Option<Owne
     let tail_bytes = payload.get(size_of::<VulkanWorkload>()..)?;
     let (tail, rest) = ForwardedCmdListTail::read_from_prefix(tail_bytes).ok()?;
 
+    // Attachment 0 state uses marker bits so a zero-filled legacy tail keeps its historical defaults.
+    // Every other bit is reserved: accepting one would silently reinterpret state from a newer or
+    // compromised guest that this host cannot honour. Validate before either helper masks those bits
+    // away and turns a malformed payload into plausible Vulkan state. `raster_flags` allocates every
+    // bit, so its validator additionally enforces conditional equation bits and enum-value ranges.
+    if !infinigpu_abi::wire::raster_flags::is_valid(tail.raster_flags)
+        || tail.color_write_mask
+        & !(infinigpu_abi::wire::color_write_mask::SET
+            | infinigpu_abi::wire::color_write_mask::RGBA)
+        != 0
+        || tail.blend_flags & !infinigpu_abi::wire::blend_flags::CONSTANTS_SET != 0
+    {
+        return None;
+    }
+
     let vlen = tail.vertex_spirv_len as usize;
     let flen = tail.fragment_spirv_len as usize;
     let velen = tail.vertex_entry_len as usize;
@@ -1331,15 +1353,11 @@ pub fn decode_forwarded_cmdlist(payload: &[u8], max_bytes: usize) -> Option<Owne
     // extension word at SSBO_COUNT_OFFSET, which the legacy single-blob encoder never wrote — so the
     // decoder read garbage from `attrs[0].format` and rejected payloads that named zero SSBOs).
     let ssbo_count = tail.ssbo_count;
-    // ABI 0.45 N-SSBO validation: the count and the byte length MUST agree (both zero OR both > 0).
-    // Honour both the legacy single-blob path (`ssbo_count == 0 && ssbo_len > 0`) and the new
-    // N-record path (`ssbo_count > 0 && ssbo_len > 0`). Mismatches that are neither are rejected.
-    if (ssbo_count == 0) != (ssbo_len == 0)
-        && !(ssbo_count == 0 && ssbo_len > 0)
-        && !(ssbo_count > 0 && ssbo_len > 0)
-        && !(ssbo_count > 0 && ssbo_len == 0)
-    {
-        eprintln!("decoder-reject: ssbo_count={} ssbo_len={} (mismatch)", ssbo_count, ssbo_len);
+    // Zero count has two compatible meanings: no SSBO when the block is empty, or the historical
+    // single raw blob when it is non-empty. A positive count always selects the self-describing
+    // N-record shape and therefore requires a non-empty block.
+    if ssbo_count > 0 && ssbo_len == 0 {
+        eprintln!("decoder-reject: ssbo_count={} with an empty block", ssbo_count);
         return None;
     }
     if ssbo_count > infinigpu_abi::wire::MAX_STORAGE_BUFFERS {
@@ -1374,6 +1392,11 @@ pub fn decode_forwarded_cmdlist(payload: &[u8], max_bytes: usize) -> Option<Owne
         // binding + per-record 64 KiB len are validated as the block is parsed below). `ubo_len` is the
         // total block bytes — its upper bound is the payload-total check, no separate scalar cap needed.
         || ubo_count > 16
+        // The self-describing UBO block has no legacy raw-blob form after ABI 0.14: count and length
+        // must either both be zero or both be present, and every declared record needs its 12-byte
+        // header. Reject impossible shapes before allocating the record vector.
+        || (ubo_count == 0) != (ubo_len == 0)
+        || ubo_len < ubo_count.saturating_mul(12)
         // The SSBO's guaranteed range (`maxStorageBufferRange` ≥ 128 MiB) is far above the UBO's, so it
         // gets a much larger cap (`MAX_SSBO_BYTES`); `ssbo_len == 0` is valid (no SSBO). Bound its binding
         // like the others. `ssbo_len` is separately bounded ≤ `max_bytes` by the payload-total check below.
@@ -1389,10 +1412,10 @@ pub fn decode_forwarded_cmdlist(payload: &[u8], max_bytes: usize) -> Option<Owne
     let in_tex_range = |b: u32| {
         tex_count > 0 && b >= tex_binding && b < tex_binding.saturating_add(2 * tex_count as u32)
     };
-    // Per-UBO binding collisions (vs the texture range, vs each other, vs the SSBO) are checked as the
-    // self-describing UBO block is parsed below (each record carries its own binding now). Here we only
-    // reject an SSBO that lands in the texture range.
-    if ssbo_len > 0 && in_tex_range(ssbo_binding) {
+    // Per-record collisions are checked after textures, UBOs, and ABI 0.45 SSBO records have all been
+    // decoded. Only the legacy raw SSBO uses `tail.ssbo_binding`; for an N-record payload that field is
+    // compatibility padding and must not reject otherwise disjoint records.
+    if ssbo_count == 0 && ssbo_len > 0 && in_tex_range(ssbo_binding) {
         return None;
     }
     // A mesh carries a vertex buffer: a real stride, and vertex bytes that are a whole number of
@@ -1554,8 +1577,14 @@ pub fn decode_forwarded_cmdlist(payload: &[u8], max_bytes: usize) -> Option<Owne
         ab = next;
         // ABI 0.23: which vertex-input STREAM this attribute reads. Clear ⇒ per-vertex (binding 0),
         // the only thing this wire could express before the field existed, so a zero-filled attr
-        // decodes exactly as it always did. An attribute that claims the instance stream while the
-        // tail declares none is malformed — reject fail-closed rather than binding it to nothing.
+        // decodes exactly as it always did. Unknown bits are future vertex-input semantics (the ABI
+        // explicitly reserves them for features such as divisors); masking them here would silently
+        // replay a different fetch rate/stream. Reject before `per_instance` erases that distinction.
+        if a.flags & !infinigpu_abi::wire::attr_flags::KNOWN != 0 {
+            return None;
+        }
+        // An attribute that claims the instance stream while the tail declares none is malformed —
+        // reject fail-closed rather than binding it to nothing.
         let per_instance = infinigpu_abi::wire::attr_flags::per_instance(a.flags);
         if per_instance && inst_stride == 0 {
             return None;
@@ -1572,6 +1601,24 @@ pub fn decode_forwarded_cmdlist(payload: &[u8], max_bytes: usize) -> Option<Owne
     for _ in 0..draw_count {
         let (d, next) = DrawCmdWire::read_from_prefix(db).ok()?;
         db = next;
+        // Per-draw flags change replay semantics: unknown bits may name state added by a newer guest.
+        // Refuse them here rather than masking them away into an ordinary draw or default depth range.
+        if d.draw_flags & !draw_flags::KNOWN != 0 {
+            return None;
+        }
+        // `vp_w == 0` is the legacy "no viewport, use the full target" sentinel, so the other
+        // zero-filled fields remain ignored on that path. Once a viewport is active, however, every
+        // coordinate must be finite, width must be positive, and height must be non-zero (negative
+        // height is legal in Vulkan 1.1 and is used for Y inversion). Without this check NaN or a
+        // negative width made the `> 0` test in replay silently select the full target, while a
+        // zero/non-finite height reached vkCmdSetViewport as invalid host API state.
+        if d.vp_w != 0.0
+            && (![d.vp_x, d.vp_y, d.vp_w, d.vp_h].into_iter().all(f32::is_finite)
+                || d.vp_w < 0.0
+                || d.vp_h == 0.0)
+        {
+            return None;
+        }
         draws.push(DrawCmd {
             // ABI 0.34: a counter-driven draw's count comes from device memory, not from here — the
             // flag says so and the paired record says where. The cross-check that a flagged draw has
@@ -1638,6 +1685,17 @@ pub fn decode_forwarded_cmdlist(payload: &[u8], max_bytes: usize) -> Option<Owne
         return None;
     }
 
+    // `index_type` is ignored for non-indexed payloads by the ABI, preserving zero-filled and legacy
+    // tails. Once index bytes are present it is active state: reject unknown tags rather than silently
+    // treating every future or hostile value as U16 and changing both element count and GPU fetches.
+    if idata_len != 0
+        && !matches!(
+            tail.index_type,
+            infinigpu_abi::wire::index_type::U16 | infinigpu_abi::wire::index_type::U32
+        )
+    {
+        return None;
+    }
     let index_u32 = tail.index_type == infinigpu_abi::wire::index_type::U32;
     // A non-empty index buffer must be a whole number of indices of the declared width.
     let idx_stride = if index_u32 { 4 } else { 2 };
@@ -1697,9 +1755,14 @@ pub fn decode_forwarded_cmdlist(payload: &[u8], max_bytes: usize) -> Option<Owne
     }
 
     // Phase-2d: unpack the depth-test state (a `depth_flags` bitfield). `0` ⇒ no depth (2D path).
+    // Validate the raw word before masking: an unknown bit describes state this host cannot honour,
+    // and ignoring it would turn a newer or forged payload into plausible but incorrect Vulkan state.
     let depth = {
         use infinigpu_abi::wire::depth_flags as DF;
         let f = tail.depth_flags;
+        if f & !DF::KNOWN != 0 {
+            return None;
+        }
         let test = f & DF::TEST != 0;
         let write = f & DF::WRITE != 0;
         if test || write {
@@ -1725,12 +1788,34 @@ pub fn decode_forwarded_cmdlist(payload: &[u8], max_bytes: usize) -> Option<Owne
     // on any mismatch, so a hostile guest can't over-read.
     let textures = {
         use infinigpu_abi::wire::sampler_flags as SF;
-        let mut out = Vec::with_capacity(tex_count);
+        let mut out: Vec<OwnedTexture> = Vec::with_capacity(tex_count);
         let mut tb = texs_b; // texdesc array cursor
         let mut pix = r; // trailing concatenated-pixel cursor
         for _ in 0..tex_count {
             let (td, next) = TextureDescWire::read_from_prefix(tb).ok()?;
             tb = next;
+            // Validate the raw sampler word BEFORE extracting individual booleans. Unknown bits and
+            // value bits without their ABI marker would otherwise be silently erased and replayed as
+            // different state. Descriptor coordinates are conditional: zero-filled/pre-0.19 tails
+            // ignore them, while an asserted identity must fit the same set/count policy as shader
+            // reflection and the host's existing binding cap.
+            if !SF::is_valid(td.sampler_flags)
+                || (td.sampler_flags & SF::DESC_IDENTITY != 0
+                    && (td.set > SF::MAX_DESCRIPTOR_SET
+                        || td.binding > SF::MAX_DESCRIPTOR_BINDING
+                        || td.element > SF::MAX_DESCRIPTOR_ELEMENT))
+            {
+                return None;
+            }
+            let desc_id = (td.sampler_flags & SF::DESC_IDENTITY != 0)
+                .then_some((td.set, td.binding, td.element));
+            // An explicit descriptor element has one unambiguous owner. Accepting the same
+            // `(set, binding, element)` twice makes replay order decide which guest texture wins;
+            // reject that malformed payload instead. Legacy positional descriptors intentionally
+            // have no explicit identity and remain ordered by their array position.
+            if desc_id.is_some_and(|id| out.iter().any(|texture| texture.desc_id == Some(id))) {
+                return None;
+            }
             let w = td.width as usize;
             let h = td.height as usize;
             let data_len = td.data_len as usize;
@@ -1763,22 +1848,34 @@ pub fn decode_forwarded_cmdlist(payload: &[u8], max_bytes: usize) -> Option<Owne
             if !tex_format::row_pitch_is_valid(td.format, td.width, td.row_pitch) {
                 return None;
             }
+            // Derive the complete pitched span once for BOTH encodings. Maximal guest dimensions can
+            // overflow even u64; rejecting that geometry here keeps malformed state out of replay
+            // instead of normalizing it into a valid texture during resource resolution. Do not apply
+            // the inline payload cap here: by-resid exists specifically so a valid large texture need
+            // not fit inside the command payload.
+            let expect = usize::try_from(tex_format::image_bytes_pitched(
+                td.format, td.width, td.height, td.row_pitch,
+            ))
+            .ok()
+            .filter(|n| *n != 0)?;
             // ABI 0.14 texture-by-reference: when PIXELS_BY_RESID is set, `data_len` is a res_id (not a
             // pixel length) and NOTHING is carved from the trailing region — the caller fills `rgba` from
-            // the referenced blob's guest pages later (resolve_resid_textures). We still validate w/h/bpp
-            // (needed to size that read) but skip the inline-length/over-read checks.
+            // the referenced blob's guest pages later (resolve_resid_textures). Geometry and the complete
+            // pitched span were still validated above because they size that guest-memory mapping.
             let (rgba, res_id) = if td.sampler_flags & SF::PIXELS_BY_RESID != 0 {
+                // Resource id zero is the ABI's reserved/invalid identity (the resource-backed XFB and
+                // colour-attachment records enforce the same contract below). Letting it decode only
+                // defers a guaranteed lookup miss to resolution, where it is normalized to a white
+                // placeholder and turns malformed guest state into a plausible but incorrect draw.
+                if td.data_len == 0 {
+                    return None;
+                }
                 (Vec::new(), Some(td.data_len))
             } else {
                 // ABI 0.27: size the inline region at the DECLARED pitch. `image_bytes_pitched`
                 // collapses to the historical `w*h*bpp` when the pitch is 0, so an older payload is
                 // sized exactly as before; a padded one carries its padding inline and would otherwise
                 // be rejected here as the wrong length.
-                let expect = usize::try_from(tex_format::image_bytes_pitched(
-                    td.format, td.width, td.height, td.row_pitch,
-                ))
-                .ok()
-                .filter(|n| *n != 0)?;
                 if data_len != expect || data_len > max_bytes || data_len > pix.len() {
                     return None;
                 }
@@ -1833,17 +1930,38 @@ pub fn decode_forwarded_cmdlist(payload: &[u8], max_bytes: usize) -> Option<Owne
                 row_pitch: td.row_pitch,
             });
         }
+        // `r` is exclusively the declared inline-pixel block. Every inline descriptor consumes its
+        // exact pitched span above, while by-resid descriptors consume zero bytes. Anything left is
+        // therefore undeclared payload, not forward-compatible texture data: accepting it would let
+        // two encoders assign different meanings to the same command list.
+        if !pix.is_empty() {
+            return None;
+        }
         out
+    };
+
+    // Every texture occupies either its explicit descriptor identity (ABI 0.19+) or its legacy
+    // positional pair in set 0. Buffer descriptors share the same Vulkan binding namespace within
+    // each set, so compare the complete `(set, binding)` identity. Array elements intentionally do
+    // not make separate bindings: every element of one sampled-image array shares its descriptor type.
+    let texture_uses_binding = |set: u32, binding: u32| {
+        textures.iter().enumerate().any(|(index, texture)| match texture.desc_id {
+            Some((texture_set, texture_binding, _)) => {
+                texture_set == set && texture_binding == binding
+            }
+            None => {
+                let first = tex_binding.saturating_add((index as u32).saturating_mul(2));
+                set == 0 && (binding == first || binding == first.saturating_add(1))
+            }
+        })
     };
 
     // Phase-2c multi-UBO (ABI 0.14, `set` added in 0.31): `ubo_b` is `ubo_count` self-describing
     // records, each a 12-byte header `[set: u32][binding: u32][len: u32]` (native-endian, matching the
     // guest's `memcpy` of three u32s and the SPIR-V word decode above) followed by `len` bytes. Walk
-    // it, validating each record stays inside the block and each (set, binding) is distinct — and,
-    // within SET 0, does not collide with the texture range or the SSBO. Those two are set-0 concepts
-    // (the legacy positional layout), so qualifying the check is what lets a uniform live at the same
-    // binding number in another set instead of being refused. Fail-closed on any overrun or collision,
-    // so a hostile guest can neither over-read nor mis-bind.
+    // it, validating each record stays inside the block and each (set, binding) is distinct. Set 0
+    // shares its namespace with textures and storage buffers; storage collisions are checked after
+    // all ABI 0.45 records have been decoded. Fail closed on any overrun or collision.
     let mut uniforms: Vec<OwnedUniform> = Vec::with_capacity(ubo_count);
     let mut ub = ubo_b;
     for _ in 0..ubo_count {
@@ -1854,10 +1972,12 @@ pub fn decode_forwarded_cmdlist(payload: &[u8], max_bytes: usize) -> Option<Owne
         ub = &ub[12..];
         if set > MAX_DESC_SET
             || binding > 65535
+            // Vulkan buffer descriptors cannot name an empty range; replay rejects one later, but the
+            // guest trust boundary should fail before constructing ambiguous descriptor state.
+            || len == 0
             || len > 65536
             || len > ub.len()
-            || (set == 0 && in_tex_range(binding))
-            || (set == 0 && ssbo_len > 0 && binding == ssbo_binding)
+            || texture_uses_binding(set, binding)
             || uniforms.iter().any(|u| u.set == set && u.binding == binding)
         {
             return None;
@@ -1865,6 +1985,11 @@ pub fn decode_forwarded_cmdlist(payload: &[u8], max_bytes: usize) -> Option<Owne
         let (bytes, next) = ub.split_at(len);
         ub = next;
         uniforms.push(OwnedUniform { set, binding, bytes: bytes.to_vec() });
+    }
+    // `ubo_len` is the exact record-block length, not padding. Leftover bytes mean the declared count
+    // and the block disagree; accepting them would make two different payloads decode identically.
+    if !ub.is_empty() {
+        return None;
     }
 
     // Phase-2c SSBO + ABI 0.45 N-SSBO: walk `ssbo_count` records, each a `[binding:u32][size:u32][bytes:size]`
@@ -1900,16 +2025,42 @@ pub fn decode_forwarded_cmdlist(payload: &[u8], max_bytes: usize) -> Option<Owne
             }
             let binding = u32::from_le_bytes(sb[0..4].try_into().ok()?);
             let size = u32::from_le_bytes(sb[4..8].try_into().ok()?) as usize;
-            if 8 + size > sb.len() {
+            let record_len = 8usize.checked_add(size)?;
+            if size == 0
+                || binding > infinigpu_abi::wire::sampler_flags::MAX_DESCRIPTOR_BINDING
+                || record_len > sb.len()
+                || out.iter().any(|storage: &OwnedStorage| storage.binding == binding)
+            {
                 return None;
             }
-            out.push(OwnedStorage { binding, bytes: sb[8..8 + size].to_vec() });
-            sb = &sb[8 + size..];
+            out.push(OwnedStorage { binding, bytes: sb[8..record_len].to_vec() });
+            sb = &sb[record_len..];
+        }
+        // `ssbo_len` is the exact record-block length. Any suffix not named by `ssbo_count` would
+        // otherwise be silently ignored, allowing distinct (or truncated) payloads to replay alike.
+        if !sb.is_empty() {
+            return None;
         }
         out
     };
+    // UBOs, SSBOs and textures are different descriptor types but Vulkan still gives them one binding
+    // namespace per set. ABI 0.45 SSBO records carry only a binding, so they are set-0 records. Reject
+    // cross-type aliases only after parsing the complete record list; consulting `tail.ssbo_binding`
+    // while parsing UBOs would miss every non-first N-SSBO binding.
+    if storages.iter().any(|storage| {
+        texture_uses_binding(0, storage.binding)
+            || uniforms.iter().any(|uniform| uniform.set == 0 && uniform.binding == storage.binding)
+    }) {
+        return None;
+    }
     let storage = storages.first().cloned();
 
+    // ABI 0.25: 0 is the legacy spelling of single-sample; 1, 2 and 4 are the only counts the guest
+    // advertises and this wire can honour. Do not fold another value onto 1x: that silently changes an
+    // app's multisample contract, and the ABI explicitly requires an unknown count to fail closed.
+    if !matches!(tail.raster_samples, 0 | 1 | 2 | 4) {
+        return None;
+    }
     // ABI 0.28: a polygon mode neither side names is a disagreement about this field's encoding, not
     // a value to round off. Reject the whole submit rather than rasterize filled and call it success —
     // the same fail-closed rule the swizzle and the row pitch follow.
@@ -1930,7 +2081,22 @@ pub fn decode_forwarded_cmdlist(payload: &[u8], max_bytes: usize) -> Option<Owne
     if tail.stencil_flags & !infinigpu_abi::wire::stencil_flags::KNOWN != 0 {
         return None;
     }
+    // The face words are attacker-controlled too. Validate their complete packed representation before
+    // replay (or any helper) extracts the four 3-bit fields: extraction deliberately masks each field
+    // and would otherwise make reserved upper bits disappear into apparently valid stencil state.
+    if !infinigpu_abi::wire::stencil_flags::ops_are_valid(tail.stencil_front.ops)
+        || !infinigpu_abi::wire::stencil_flags::ops_are_valid(tail.stencil_back.ops)
+    {
+        return None;
+    }
     if tail.raster_flags2 & !infinigpu_abi::wire::raster_flags2::KNOWN != 0 {
+        return None;
+    }
+    // ABI 0.20 stores clear extents as u32 but the decoded/replay representation is `[i32; 4]`.
+    // Reject an active rectangle that cannot survive that conversion; `as i32` would otherwise wrap
+    // a hostile large extent negative and turn it into different clipping geometry. Width zero remains
+    // the legacy absence encoding, so every other clear field is deliberately ignored in that case.
+    if tail.clear_w != 0 && (tail.clear_w > i32::MAX as u32 || tail.clear_h > i32::MAX as u32) {
         return None;
     }
     // A003: the topology and every attribute format are bounded HERE, at the trust boundary, rather
@@ -2021,15 +2187,20 @@ pub fn decode_forwarded_cmdlist(payload: &[u8], max_bytes: usize) -> Option<Owne
             // cannot apply, and a pitch that cannot hold one row would shear every row it reads.
             if a.res_id == 0
                 || a.flags & !color_att_flags::KNOWN != 0
+                || a.blend_flags & !infinigpu_abi::wire::raster_flags::BLEND_BITS != 0
+                || a.write_mask
+                    & !(infinigpu_abi::wire::color_write_mask::SET
+                        | infinigpu_abi::wire::color_write_mask::RGBA)
+                    != 0
                 || a.width != wl.width
                 || a.height != wl.height
             {
                 return None;
             }
-            let bpp = tex_format::bytes_per_pixel(a.format);
-            if bpp == 0 {
+            if !tex_format::is_color_target(a.format) {
                 return None;
             }
+            let bpp = tex_format::bytes_per_pixel(a.format);
             if a.row_pitch != 0 && !tex_format::row_pitch_is_valid(a.format, a.width, a.row_pitch) {
                 return None;
             }
@@ -2060,15 +2231,9 @@ pub fn decode_forwarded_cmdlist(payload: &[u8], max_bytes: usize) -> Option<Owne
         fragment_entry: if clear_only { std::ffi::CString::default() } else { cstr(fentry_b)? },
         vertex_count: 0,
         topology: tail.topology,
-        // ABI 0.25. Clamp here, once, at the trust boundary: `raster_samples` is guest-controlled and
-        // feeds `vkCreateRenderPass`/`vkCreateGraphicsPipelines`, where an unsupported count fails
-        // creation and drops the frame. 0 (any pre-0.25 zero-filled tail) and anything unexpected mean
-        // single-sample, which is byte-for-byte the old behaviour.
-        raster_samples: match tail.raster_samples {
-            2 => 2,
-            4 => 4,
-            _ => 1,
-        },
+        // ABI 0.25. The raw field was validated above; only the legacy zero spelling needs
+        // normalization, so valid explicit sample counts reach replay unchanged.
+        raster_samples: tail.raster_samples.max(1),
         geometry: Some(OwnedGeometry {
             // Populated after the literal is built — see `OwnedDescriptorSet::populate_from_flat`.
             // We keep the literal self-consistent (no dangling sets) by building sets BEFORE the
@@ -2188,46 +2353,186 @@ struct ScanoutBuffer {
 
 /// Largest cursor sprite the device will DMA-read + forward (matches the guest's advertised
 /// `mode_config.cursor_width/height`). A `pitch*height` above this is rejected fail-closed.
-const CURSOR_MAX_DIM: usize = 256;
-const CURSOR_MAX_BYTES: usize = CURSOR_MAX_DIM * CURSOR_MAX_DIM * 4;
+const CURSOR_MAX_DIM: usize = infinigpu_pixel::proto::plane::cursor::MAX_DIMENSION as usize;
+const CURSOR_MAX_BYTES: usize = infinigpu_pixel::proto::plane::cursor::MAX_PAYLOAD_BYTES;
 /// Minimum spacing between cursor **shape** DMA-reads: coalesces a hostile DEFINE flood (the
 /// de-dup-alternation attack) to at most ~this rate so a guest can't peg the callback thread.
 const CURSOR_SHAPE_MIN_INTERVAL: std::time::Duration = std::time::Duration::from_millis(33);
 /// Minimum spacing between forwarded cursor **MOVE**s (position coalescing) — WARP moves bypass it.
 const CURSOR_MOVE_MIN_INTERVAL: std::time::Duration = std::time::Duration::from_millis(16);
 
-/// Per-VM cursor-plane state for the accelerated cursor path. De-dups unchanged shapes/positions,
-/// rate-limits shape reads (DoS), and remembers whether the guest must be re-solicited after a
-/// device (re)admission (the guest only emits `CURSOR_UPDATE` on a cursor *change*, so a re-adopted
-/// device would otherwise have no shape to prime a viewer with).
+/// Per-VM cursor-plane state for the accelerated cursor path. De-dups unchanged positions and
+/// rate-limits shape reads (DoS). A device reset destroys the remote overlay before clearing this
+/// state, so the viewer cannot retain a cursor from the previous device generation.
 #[derive(Default)]
 struct CursorState {
-    /// Last forwarded shape key `(shape_ref, width, height, pitch)` — skip an identical re-DEFINE.
-    last_shape: Option<(u64, u16, u16, u32)>,
     /// Last forwarded position — suppress redundant MOVEs.
     last_pos: Option<(i32, i32)>,
     /// Last forwarded VISIBLE state.
     last_visible: bool,
     /// Last shape DMA-read time (rate limit).
     last_shape_read: Option<Instant>,
+    /// Newest validated DEFINE coalesced while the shape DMA-read budget is unavailable.
+    /// The production ring poller retries it after the interval, so a one-shot guest update
+    /// cannot be lost; replacement is latest-wins and therefore bounded under a flood.
+    pending_shape: Option<infinigpu_abi::wire::CursorUpdate>,
     /// Last forwarded MOVE time (rate limit).
     last_move_sent: Option<Instant>,
+    /// Newest routine MOVE coalesced while the remote-viewer position budget is unavailable.
+    /// WARP never enters this slot; hide and DEFINE supersede it explicitly.
+    pending_move: Option<infinigpu_abi::wire::CursorUpdate>,
+}
+
+/// Admit one guest-issued shape DEFINE when its DMA-read budget is available.
+///
+/// A buffer address and geometry are not a content identity: DRM guests routinely recycle cursor
+/// BOs and overwrite their pixels in place. Therefore only elapsed time may coalesce DEFINEs; an
+/// address-based "same shape" shortcut would leave the viewer displaying stale pixels forever.
+#[inline]
+fn cursor_shape_read_due(last_read: Option<Instant>, now: Instant) -> bool {
+    last_read.is_none_or(|last| now.duration_since(last) >= CURSOR_SHAPE_MIN_INTERVAL)
+}
+
+/// Whether a MOVE may be forwarded now. WARP is an explicit pointer teleport and bypasses routine
+/// movement coalescing; all other movement observes the 16 ms remote-viewer cadence.
+#[inline]
+fn cursor_move_due(warp: bool, last_sent: Option<Instant>, now: Instant) -> bool {
+    warp || last_sent.is_none_or(|last| now.duration_since(last) >= CURSOR_MOVE_MIN_INTERVAL)
+}
+
+impl CursorState {
+    /// Keep only the newest throttled DEFINE. The descriptor itself is small and contains no owned
+    /// guest memory; pixels remain unread until the rate-limit budget is available.
+    fn defer_shape(&mut self, update: infinigpu_abi::wire::CursorUpdate) {
+        self.pending_shape = Some(update);
+    }
+
+    /// Release one pending DEFINE only when another shape DMA read is permitted.
+    fn take_due_shape(&mut self, now: Instant) -> Option<infinigpu_abi::wire::CursorUpdate> {
+        if cursor_shape_read_due(self.last_shape_read, now) {
+            self.pending_shape.take()
+        } else {
+            None
+        }
+    }
+
+    /// Keep only the newest routine remote-viewer MOVE while preserving a bounded queue.
+    fn defer_move(&mut self, update: infinigpu_abi::wire::CursorUpdate) {
+        self.pending_move = Some(update);
+    }
+
+    /// Release the final coalesced MOVE when another remote position may be emitted.
+    fn take_due_move(&mut self, now: Instant) -> Option<infinigpu_abi::wire::CursorUpdate> {
+        cursor_move_due(false, self.last_move_sent, now)
+            .then(|| self.pending_move.take())
+            .flatten()
+    }
+
+    /// Earliest pending cursor-maintenance deadline, shared by DEFINE and MOVE throttling.
+    fn maintenance_wait(&self, now: Instant) -> Option<std::time::Duration> {
+        let shape_wait = self.pending_shape.as_ref().map(|_| {
+            self.last_shape_read.map_or(std::time::Duration::ZERO, |last| {
+                CURSOR_SHAPE_MIN_INTERVAL.saturating_sub(now.duration_since(last))
+            })
+        });
+        let move_wait = self.pending_move.as_ref().map(|_| {
+            self.last_move_sent.map_or(std::time::Duration::ZERO, |last| {
+                CURSOR_MOVE_MIN_INTERVAL.saturating_sub(now.duration_since(last))
+            })
+        });
+        match (shape_wait, move_wait) {
+            (Some(shape), Some(movement)) => Some(shape.min(movement)),
+            (Some(wait), None) | (None, Some(wait)) => Some(wait),
+            (None, None) => None,
+        }
+    }
+}
+
+/// Whether a cursor update targets a scanout implemented by this single-head device.
+#[inline]
+fn cursor_scanout_ok(scanout_id: u32) -> bool {
+    scanout_id == 0
+}
+
+/// Header-only teardown for the cursor sideband. Device reset sends this before dropping local and
+/// Hub state so already-connected viewers remove the old generation's overlay immediately.
+fn cursor_destroy_header() -> infinigpu_pixel::PlaneHeader {
+    use infinigpu_pixel::{proto::plane, PlaneHeader};
+
+    PlaneHeader {
+        op: plane::op::DESTROY,
+        plane_kind: plane::kind::CURSOR,
+        flags: 0,
+        plane_id: 0,
+        codec_or_format: 0,
+        z_order: 0,
+        width: 0,
+        height: 0,
+        hot_x: 0,
+        hot_y: 0,
+        pos_x: 0,
+        pos_y: 0,
+        payload_len: 0,
+    }
+}
+
+/// Whether a guest cursor update uses a semantically valid combination of frozen ABI flags.
+/// Relative-pointer mode owns the pointer and hides the overlay, so advertising it as visible is
+/// contradictory. Other shape metadata remains tolerated on MOVE_ONLY updates because the Linux
+/// producer preserves PREMULTIPLIED while moving an unchanged cursor.
+#[inline]
+fn cursor_flags_ok(flags: u32) -> bool {
+    use infinigpu_abi::wire::cursor_flags;
+
+    flags & !cursor_flags::KNOWN == 0
+        && flags & (cursor_flags::RELATIVE | cursor_flags::VISIBLE)
+            != (cursor_flags::RELATIVE | cursor_flags::VISIBLE)
+}
+
+/// Whether the additive tail of a cursor update has its canonical current-ABI encoding.
+#[inline]
+fn cursor_reserved_ok(update: &infinigpu_abi::wire::CursorUpdate) -> bool {
+    update._reserved == 0
 }
 
 /// Whether a guest cursor-shape DEFINE is safe to DMA-read + forward: non-empty, within the
-/// 256×256 sprite bound, the only accepted pixel format ([`format::B8G8R8A8`]), and a `pitch` that
-/// covers a full row without overflowing the byte cap. Fail-closed — any hostile value (zero dims,
-/// oversized, wrong format, too-small or overflowing pitch) returns `false` and the cursor is
-/// dropped, never DMA-read.
-fn cursor_shape_ok(width: u16, height: u16, pitch: u32, format: u32) -> bool {
+/// 256×256 sprite bound, with its hotspot inside the sprite, the only accepted pixel format
+/// ([`format::B8G8R8A8`]), and a `pitch` that covers a full row without overflowing the byte cap.
+/// Fail-closed — any hostile value (zero dims, oversized, out-of-bounds hotspot, wrong format,
+/// too-small or overflowing pitch) returns `false` and the cursor is dropped, never DMA-read.
+fn cursor_shape_ok(
+    width: u16,
+    height: u16,
+    hot_x: u16,
+    hot_y: u16,
+    pitch: u32,
+    format: u32,
+) -> bool {
     let (w, h, pitch) = (width as usize, height as usize, pitch as usize);
     w != 0
         && h != 0
+        && hot_x < width
+        && hot_y < height
         && w <= CURSOR_MAX_DIM
         && h <= CURSOR_MAX_DIM
         && format == infinigpu_abi::wire::format::B8G8R8A8
         && pitch >= w * 4
         && pitch.checked_mul(h).is_some_and(|t| t <= CURSOR_MAX_BYTES)
+}
+
+/// Resolve a resource-backed cursor only when its complete pitched sprite fits the declared blob.
+/// The physical segment may be page-rounded beyond that contract and must not widen it.
+fn cursor_resource_addr(
+    resources: &resource::ResourceTable,
+    shape_ref: u64,
+    pitch: usize,
+    height: usize,
+) -> Option<u64> {
+    // Resource IDs are u32 on the ResourceTable/wire boundary. Reject non-canonical u64 values
+    // instead of truncating them onto an unrelated live resource with the same low 32 bits.
+    let res_id = u32::try_from(shape_ref).ok()?;
+    let need = pitch.checked_mul(height)? as u64;
+    resources.backing_range_for_len(res_id, need).map(|segment| segment.addr)
 }
 
 /// Repack one source scanout row (32-bpp) into a tightly-packed BGRA encoder row.
@@ -2361,9 +2666,6 @@ pub struct InfinigpuBackend {
     /// Per-VM cursor-plane state (client-side cursor overlay path). `None` until the first
     /// `CURSOR_UPDATE`; reset on device reset.
     cursor: CursorState,
-    /// Set on (re)admission: the guest must be re-solicited for its current cursor because the
-    /// device's `CursorState`/Hub cache was lost (the guest only emits on a cursor *change*).
-    cursor_needs_resolicit: bool,
     /// Whether this device advertises `caps::CURSOR_PLANE` (env `INFINIGPU_CURSOR_PLANE`).
     cursor_plane_enabled: bool,
     /// Monotonic count of 3D (`encoding::VULKAN_VENUSLIKE`) submissions seen on the ring. The
@@ -2626,7 +2928,6 @@ impl InfinigpuBackend {
             last_scanout: None,
             bytes_read_last: 0,
             cursor: CursorState::default(),
-            cursor_needs_resolicit: false,
             cursor_plane_enabled: std::env::var_os("INFINIGPU_CURSOR_PLANE").is_some(),
             vulkan_submits: 0,
             scanout_vram_dims: None,
@@ -2746,10 +3047,13 @@ impl InfinigpuBackend {
         // Drop the persistent damage surface: after a reset the guest re-negotiates and
         // sends a fresh full-frame present, so a retained buffer would only risk staleness.
         self.last_scanout = None;
-        // Cursor state is lost across a reset; the guest re-emits its cursor on the next change,
-        // and we flag a re-solicit so a viewer isn't left with a stale/empty overlay meanwhile.
+        // Tear down the old generation's overlay for connected viewers before forgetting the Hub
+        // cache. The guest may emit its next DEFINE only on a cursor change, so merely clearing local
+        // state would leave an already-connected viewer displaying stale pixels indefinitely.
+        if let Some(p) = &self.pixel {
+            p.send_plane(&cursor_destroy_header(), &[]);
+        }
         self.cursor = CursorState::default();
-        self.cursor_needs_resolicit = true;
         // 3D submit counter is per-attach observability; a fresh generation starts from zero.
         self.vulkan_submits = 0;
         // Guest RAM is being remapped/re-set — any cached forwarded-frame hash is now meaningless,
@@ -3070,7 +3374,22 @@ impl InfinigpuBackend {
                     return;
                 }
             };
-            drain::pop_batch(&ring, cap)
+            match drain::pop_batch(&ring, cap) {
+                Ok(drained) => drained,
+                Err(infinigpu_ring::RingError::CorruptDistance) => {
+                    ring.set_status(infinigpu_ring::status::TRANSPORT_FAULT);
+                    self.global_status |=
+                        regs::global_status::FATAL | regs::global_status::NEEDS_RESET;
+                    log::error!(
+                        "drain ctx={ctx}: corrupt producer distance — transport fault, reset required"
+                    );
+                    return;
+                }
+                Err(e) => {
+                    log::error!("drain ctx={ctx}: ring pop failed: {e:?}");
+                    return;
+                }
+            }
         };
 
         // Phase 2: execute each descriptor under &mut self (DMA reads, resource-table mutation,
@@ -3232,10 +3551,17 @@ impl InfinigpuBackend {
                 return;
             };
             let (width, height, pitch, format) = (b.width, b.height, b.stride, b.format);
-            // `attach_backing` refused anything but one contiguous segment, so this is `None` only
-            // for a resource that never got backing at all.
-            let Some(seg) = self.resources.backing_range(res_id) else {
-                log::warn!("flush ctx={ctx}: res {res_id} has no backing attached — skipped");
+            let Some(required) = (pitch as u64).checked_mul(height as u64) else {
+                log::warn!("flush ctx={ctx}: res {res_id} scanout byte size overflow — skipped");
+                return;
+            };
+            // Re-check at the point of DMA use, not merely when SET_SCANOUT_BLOB was accepted. The
+            // physical segment may be page-rounded beyond the resource, but that does not enlarge the
+            // declared blob or authorize exposing adjacent guest bytes.
+            let Some(seg) = self.resources.backing_range_for_len(res_id, required) else {
+                log::warn!(
+                    "flush ctx={ctx}: res {res_id} has no backing covering its declared {required}-byte scanout — skipped"
+                );
                 return;
             };
             (width, height, pitch, format, seg.addr)
@@ -3430,9 +3756,14 @@ impl InfinigpuBackend {
     /// single `unsafe` that turns it back into a slice lives in
     /// [`OwnedForwardedDraw::textures_view`], where the safety argument is written down.
     fn map_resource_pixels(&self, res_id: u32, len: usize) -> Option<usize> {
-        // One contiguous segment is guaranteed by `attach_backing`; the length check is the real one,
-        // and it is what stops a texture view from running past the backing the guest provided.
-        let seg = self.resources.backing_range(res_id).filter(|s| (s.len as usize) >= len)?;
+        // The requested view must fit BOTH the declared blob and its physical backing. A guest may
+        // attach a segment larger than the blob (page-rounded backing is ordinary); using only the
+        // segment length would let a forged texture geometry expose unrelated bytes after the blob.
+        let len_u64 = u64::try_from(len).ok()?;
+        let resource = self.resources.get(res_id).filter(|r| r.size >= len_u64)?;
+        // `attach_backing` guarantees exactly one contiguous segment, but retain the independent
+        // physical-coverage check so this accessor stays fail-closed if that invariant changes.
+        let seg = resource.backing.first().copied().filter(|s| s.len >= len_u64)?;
         let addr = seg.addr;
         // SAFETY: nothing is dereferenced here; the pointer is range-validated and handed on as an
         // address, and every deref site documents its own liveness argument.
@@ -3529,15 +3860,17 @@ impl InfinigpuBackend {
         };
         // Render-target colour format (ABI 0.16, ex-`_pad`). `0` = RGBA8, the historical default;
         // non-zero names the real format — a BGRA8 window scanout or an off-screen GLES3 FBO — and
-        // the host renders it and DMA-writes w*h*bpp back in that format. Every path below is
-        // format-parametric, the zero-copy scanout included. Fail-closed on an unknown tag (bpp 0).
+        // the host renders it and DMA-writes w*h*bpp back in that format. The tag table is shared with
+        // sampled textures, so byte size alone is not proof of colour-attachment support: tags 12/13
+        // are uncompressed but sampled-only, and BC4/BC5 are sampled-only compressed formats.
         let cfmt_tag = wl.color_format;
-        let cfmt_bpp = infinigpu_abi::wire::tex_format::bytes_per_pixel(cfmt_tag) as u64;
-        if cfmt_bpp == 0 {
-            log::error!("vulkan submit ctx={ctx}: unknown render-target format {cfmt_tag}");
+        if !infinigpu_abi::wire::tex_format::is_color_target(cfmt_tag) {
+            log::error!("vulkan submit ctx={ctx}: non-renderable color-target format {cfmt_tag}");
             self.ring_retired[ctx] = sc.seqno;
             return;
         }
+        let cfmt_bpp = infinigpu_abi::wire::tex_format::bytes_per_pixel(cfmt_tag) as u64;
+        debug_assert_ne!(cfmt_bpp, 0, "every render-target tag has a byte-per-pixel size");
         // Bytes the HOST writes per pixel of the render target. Anything sizing a GUEST-side buffer
         // for that target — the preload it reads, the buffer the write-back copies into — must use
         // this and never a hard-coded 4: end_frame_cmd copies the image in its REAL format, so an
@@ -4817,7 +5150,19 @@ impl InfinigpuBackend {
             // `None` hands the decision back to the streamer's full-surface hash — the pre-fix
             // behaviour, kept reachable so the two paths can be compared on one binary.
             let hint = if self.present_hint { Some(changed) } else { None };
-            if let Err(e) = p.submit_bgra_hinted(&b.bgra, b.w as u32, b.h as u32, hint) {
+            let submit = p.submit_bgra_hinted_damage(
+                &b.bgra,
+                b.w as u32,
+                b.h as u32,
+                hint,
+                (!need_full && changed).then_some(infinigpu_pixel::damage::DamageRect {
+                    x: dx as u32,
+                    y: dy as u32,
+                    w: dw as u32,
+                    h: dh as u32,
+                }),
+            );
+            if let Err(e) = submit {
                 if self.present_count.is_multiple_of(60) {
                     log::warn!("infiniPixel: frame submit failed ({e}); stream may be down");
                 }
@@ -4916,12 +5261,62 @@ impl InfinigpuBackend {
     /// its own local pointer) and coalesced otherwise. It **never** touches the encoder — the
     /// sideband is a separate Hub lane — so it can never stall the guest scanout doorbell.
     fn handle_cursor_update(&mut self, cu: &infinigpu_abi::wire::CursorUpdate) {
+        self.handle_cursor_update_inner(cu, true);
+    }
+
+    /// Retry cursor work retained by either rate limiter. The async production worker calls this on
+    /// the nearest bounded deadline even when no later guest doorbell arrives. DEFINE is serviced
+    /// first so a same-deadline MOVE cannot overtake the shape that establishes the overlay.
+    fn service_pending_cursor(&mut self, now: Instant) -> bool {
+        let mut serviced = false;
+        if let Some(update) = self.cursor.take_due_shape(now) {
+            self.handle_cursor_update_inner(&update, false);
+            serviced = true;
+        }
+        if let Some(update) = self.cursor.take_due_move(now) {
+            self.handle_cursor_update_inner(&update, false);
+            serviced = true;
+        }
+        serviced
+    }
+
+    /// Time until the nearest retained DEFINE or MOVE deadline. `None` lets the worker block
+    /// indefinitely when there is no cursor maintenance to perform.
+    fn pending_cursor_wait(&self, now: Instant) -> Option<std::time::Duration> {
+        self.cursor.maintenance_wait(now)
+    }
+
+    fn handle_cursor_update_inner(
+        &mut self,
+        cu: &infinigpu_abi::wire::CursorUpdate,
+        count_dispatch: bool,
+    ) {
         use infinigpu_abi::wire::{cursor_flags, format};
         use infinigpu_pixel::{proto::plane, PlaneHeader};
 
-        // Count the dispatch at entry (before any early-return) so a test can prove the production ring
-        // drainer routed this CURSOR_UPDATE here, independent of whether a PixelStreamer is attached.
-        self.cursor_updates = self.cursor_updates.wrapping_add(1);
+        // Count only actual ring dispatches. A timer retry is internal work, not another guest update.
+        if count_dispatch {
+            self.cursor_updates = self.cursor_updates.wrapping_add(1);
+        }
+
+        // Cursor state is single-head today. Reject unknown heads before visibility, movement, or shape
+        // semantics can mutate scanout 0's overlay state; do not silently alias every ID onto head 0.
+        if !cursor_scanout_ok(cu.scanout_id) {
+            log::warn!("cursor: unsupported scanout {} — dropped", cu.scanout_id);
+            return;
+        }
+
+        // Guest-controlled reserved fields must fail closed before MOVE_ONLY can skip shape validation,
+        // SHAPE_BY_RESID can reinterpret `shape_ref`, or a future producer's additive tail can acquire
+        // current-ABI semantics. Older short bodies remain compatible because decode zero-fills the tail.
+        if !cursor_reserved_ok(cu) {
+            log::warn!("cursor: nonzero reserved body word — dropped");
+            return;
+        }
+        if !cursor_flags_ok(cu.flags) {
+            log::warn!("cursor: invalid flags {:#x} — dropped", cu.flags);
+            return;
+        }
 
         if !self.ensure_admitted() || self.pixel.is_none() {
             return;
@@ -4967,6 +5362,10 @@ impl InfinigpuBackend {
         // and reverts to the baked stream cursor (the D4 compositor HW->SW handoff) — never a stale
         // overlay, never a double cursor.
         if !visible {
+            // A later hide supersedes any deferred visible DEFINE; replaying it would resurrect a
+            // cursor the guest has already hidden.
+            self.cursor.pending_shape = None;
+            self.cursor.pending_move = None;
             if let Some(p) = self.pixel.as_ref() {
                 p.send_plane(&move_hdr, &[]);
             }
@@ -4977,10 +5376,17 @@ impl InfinigpuBackend {
 
         if move_only {
             let pos = (cu.pos_x, cu.pos_y);
+            // Preserve a deferred shape across normal movement, but make its eventual DEFINE use the
+            // newest position rather than teleporting back to where the throttled update arrived.
+            if let Some(pending) = self.cursor.pending_shape.as_mut() {
+                pending.pos_x = cu.pos_x;
+                pending.pos_y = cu.pos_y;
+            }
             // A single driving viewer renders the cursor at its own local pointer → it needs no
             // MOVE. Suppress unless there are extra (view-only) viewers or this is a warp teleport.
             let extra_viewers = self.pixel.as_ref().is_some_and(|p| p.client_count() > 1);
             if !warp && !extra_viewers {
+                self.cursor.pending_move = None;
                 self.cursor.last_pos = Some(pos);
                 self.cursor.last_visible = true;
                 return;
@@ -4988,14 +5394,20 @@ impl InfinigpuBackend {
             let now = Instant::now();
             if !warp {
                 if self.cursor.last_pos == Some(pos) {
+                    self.cursor.pending_move = None;
                     return; // unchanged position
                 }
-                if let Some(t) = self.cursor.last_move_sent {
-                    if now.duration_since(t) < CURSOR_MOVE_MIN_INTERVAL {
-                        return; // coalesce routine moves
-                    }
+                if !cursor_move_due(false, self.cursor.last_move_sent, now) {
+                    // Do not lose the final position when a burst ends inside the interval. The
+                    // worker wakes at the deadline and re-enters this path; replacement is
+                    // latest-wins, so routine movement still consumes constant memory.
+                    self.cursor.defer_move(*cu);
+                    return;
                 }
             }
+            // An immediate routine MOVE or WARP supersedes any older deferred position. WARP bypasses
+            // the budget but still resets its cadence so a following routine flood remains bounded.
+            self.cursor.pending_move = None;
             if let Some(p) = self.pixel.as_ref() {
                 p.send_plane(&move_hdr, &[]);
             }
@@ -5005,10 +5417,19 @@ impl InfinigpuBackend {
             return;
         }
 
+        // A DEFINE carries an authoritative position and therefore supersedes any older deferred
+        // MOVE. If this shape itself is throttled, subsequent MOVEs update its retained position.
+        self.cursor.pending_move = None;
+
         // A shape DEFINE. Validate the guest-controlled geometry fail-closed (see `cursor_shape_ok`).
         let (w, h, pitch) = (cu.width as usize, cu.height as usize, cu.pitch as usize);
-        if !cursor_shape_ok(cu.width, cu.height, cu.pitch, cu.format) {
-            log::warn!("cursor: bad shape {w}x{h} pitch {pitch} fmt {} — dropped", cu.format);
+        if !cursor_shape_ok(cu.width, cu.height, cu.hot_x, cu.hot_y, cu.pitch, cu.format) {
+            log::warn!(
+                "cursor: bad shape {w}x{h} hotspot {},{} pitch {pitch} fmt {} — dropped",
+                cu.hot_x,
+                cu.hot_y,
+                cu.format
+            );
             return;
         }
         // WHERE THE SPRITE BYTES ARE. `shape_ref` is a guest-physical address, or — with
@@ -5022,13 +5443,13 @@ impl InfinigpuBackend {
         // the backing the guest attached. `cursor_shape_ok` above has already bounded the geometry
         // to 256×256 / CURSOR_MAX_BYTES, so `pitch * h` cannot overflow here.
         let sprite_addr = if cu.flags & cursor_flags::SHAPE_BY_RESID != 0 {
-            let res_id = cu.shape_ref as u32;
             let need = pitch * h;
-            match self.resources.backing_range(res_id).filter(|seg| (seg.len as usize) >= need) {
-                Some(seg) => seg.addr,
+            match cursor_resource_addr(&self.resources, cu.shape_ref, pitch, h) {
+                Some(addr) => addr,
                 None => {
                     log::warn!(
-                        "cursor: sprite res {res_id} unresolvable or shorter than {need} bytes —                          dropped"
+                        "cursor: sprite res {} is non-canonical, unresolvable, or shorter than {need} declared bytes — dropped",
+                        cu.shape_ref
                     );
                     return;
                 }
@@ -5037,28 +5458,16 @@ impl InfinigpuBackend {
             cu.shape_ref
         };
 
-        // Keyed by the RESOLVED address, so a res_id and a raw address that happen to share a
-        // numeric value cannot be mistaken for the same sprite. Two different sprites that land on
-        // one address are the pre-existing property of the inline path (a recycled guest page), and
-        // the same rate limit and re-DEFINE handling cover both.
-        let key = (sprite_addr, cu.width, cu.height, cu.pitch);
-        if self.cursor.last_shape == Some(key) {
-            // Same shape re-DEFINE (a move that re-sent the shape): treat as a move — don't re-read.
-            if let Some(p) = self.pixel.as_ref() {
-                p.send_plane(&move_hdr, &[]);
-            }
-            self.cursor.last_pos = Some((cu.pos_x, cu.pos_y));
-            self.cursor.last_visible = true;
+        // Every DEFINE is a content update even when address and geometry are unchanged: the guest
+        // may have overwritten a recycled cursor BO in place. Coalesce solely by time so a hostile
+        // flood remains bounded while a later same-address DEFINE refreshes the viewer's pixels.
+        let now = Instant::now();
+        if !cursor_shape_read_due(self.cursor.last_shape_read, now) {
+            self.cursor.defer_shape(*cu);
             return;
         }
-
-        // Rate-limit the DMA-read + repack so a hostile alternating-shape flood can't peg us.
-        let now = Instant::now();
-        if let Some(t) = self.cursor.last_shape_read {
-            if now.duration_since(t) < CURSOR_SHAPE_MIN_INTERVAL {
-                return; // coalesce: drop this read; a later one within budget will forward
-            }
-        }
+        // This DEFINE is newer than anything retained and is being consumed now.
+        self.cursor.pending_shape = None;
 
         // DMA-read the ARGB sprite and de-pitch it into a tightly-packed body. The DRM cursor
         // format ARGB8888 == our B8G8R8A8 byte order, so this strips pitch padding — no swap.
@@ -5089,7 +5498,6 @@ impl InfinigpuBackend {
         if let Some(p) = self.pixel.as_ref() {
             p.send_plane(&hdr, &bgra);
         }
-        self.cursor.last_shape = Some(key);
         self.cursor.last_shape_read = Some(now);
         self.cursor.last_pos = Some((cu.pos_x, cu.pos_y));
         self.cursor.last_visible = true;
@@ -5405,10 +5813,46 @@ pub fn serve_with_broker(
     server.run(&mut backend)
 }
 
+fn validated_color_target_tag(tag: u32) -> Option<u32> {
+    if infinigpu_abi::wire::tex_format::is_color_target(tag) {
+        Some(tag)
+    } else {
+        None
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use infinigpu_abi::regs::{ctrl, CMD_RING_STRIDE};
+
+    #[test]
+    fn forwarded_format_validation_accepts_only_renderable_wire_tags() {
+        use infinigpu_abi::wire::tex_format;
+
+        for tag in tex_format::RGBA8_UNORM..=tex_format::R32G32B32A32_SINT {
+            let expected = !matches!(
+                tag,
+                tex_format::E5B9G9R9_UFLOAT | tex_format::R8G8B8A8_SNORM
+            );
+            assert_eq!(
+                validated_color_target_tag(tag),
+                expected.then_some(tag),
+                "unexpected render-target classification for wire tag {tag}"
+            );
+        }
+        for tag in [
+            tex_format::E5B9G9R9_UFLOAT,
+            tex_format::R8G8B8A8_SNORM,
+            tex_format::BC4_UNORM,
+            tex_format::BC4_SNORM,
+            tex_format::BC5_UNORM,
+            tex_format::BC5_SNORM,
+            u32::MAX,
+        ] {
+            assert_eq!(validated_color_target_tag(tag), None, "wire tag {tag}");
+        }
+    }
 
     #[test]
     fn fnv1a_is_deterministic_and_sensitive() {
@@ -5482,6 +5926,42 @@ mod tests {
     }
 
     #[test]
+    fn device_reset_uses_an_observable_cursor_destroy_and_clears_pending_work() {
+        use infinigpu_pixel::proto::plane;
+
+        let destroy = cursor_destroy_header();
+        assert_eq!(destroy.op, plane::op::DESTROY);
+        assert_eq!(destroy.plane_kind, plane::kind::CURSOR);
+        assert_eq!(destroy.plane_id, 0);
+        assert_eq!(destroy.payload_len, 0);
+
+        let update = infinigpu_abi::wire::CursorUpdate {
+            scanout_id: 0,
+            flags: 0,
+            pos_x: 0,
+            pos_y: 0,
+            hot_x: 0,
+            hot_y: 0,
+            width: 0,
+            height: 0,
+            pitch: 0,
+            format: 0,
+            shape_ref: 0,
+            _reserved: 0,
+        };
+        let mut b = InfinigpuBackend::new();
+        b.cursor.last_visible = true;
+        b.cursor.pending_shape = Some(update);
+        b.cursor.pending_move = Some(update);
+        b.reset_state();
+
+        assert!(!b.cursor.last_visible);
+        assert!(b.cursor.pending_shape.is_none());
+        assert!(b.cursor.pending_move.is_none());
+        assert_eq!(b.pending_cursor_wait(Instant::now()), None);
+    }
+
+    #[test]
     fn advertises_2d_display_accel() {
         // The guest reads DEV_CAPS to decide whether to send DISPLAY_SCANOUT_DAMAGE.
         let mut b = InfinigpuBackend::new();
@@ -5495,22 +5975,259 @@ mod tests {
     }
 
     #[test]
+    fn cursor_reserved_word_must_use_the_canonical_zero_encoding() {
+        use infinigpu_abi::wire::CursorUpdate;
+
+        let mut update = CursorUpdate {
+            scanout_id: 0,
+            flags: 0,
+            pos_x: 0,
+            pos_y: 0,
+            hot_x: 0,
+            hot_y: 0,
+            width: 0,
+            height: 0,
+            pitch: 0,
+            format: 0,
+            shape_ref: 0,
+            _reserved: 0,
+        };
+        assert!(cursor_reserved_ok(&update), "the current canonical body was rejected");
+
+        for reserved in [1, 1u64 << 32, u64::MAX] {
+            update._reserved = reserved;
+            assert!(
+                !cursor_reserved_ok(&update),
+                "nonzero reserved body {reserved:#x} was accepted"
+            );
+        }
+    }
+
+    #[test]
+    fn cursor_scanout_must_identify_the_single_supported_head() {
+        assert!(cursor_scanout_ok(0), "scanout 0 was rejected");
+        for unsupported in [1, 2, u32::MAX] {
+            assert!(
+                !cursor_scanout_ok(unsupported),
+                "unsupported scanout {unsupported} aliased onto scanout 0"
+            );
+        }
+    }
+
+    #[test]
+    fn cursor_flags_reject_reserved_and_contradictory_combinations() {
+        use infinigpu_abi::wire::cursor_flags;
+
+        // Preserve all updates emitted by the Linux guest: hidden, DEFINE, MOVE_ONLY, and WARP.
+        for valid in [
+            0,
+            cursor_flags::VISIBLE | cursor_flags::PREMULTIPLIED,
+            cursor_flags::VISIBLE | cursor_flags::PREMULTIPLIED | cursor_flags::MOVE_ONLY,
+            cursor_flags::VISIBLE
+                | cursor_flags::PREMULTIPLIED
+                | cursor_flags::MOVE_ONLY
+                | cursor_flags::WARP,
+            cursor_flags::RELATIVE,
+            cursor_flags::RELATIVE | cursor_flags::MOVE_ONLY,
+            cursor_flags::SHAPE_BY_RESID | cursor_flags::PREMULTIPLIED,
+        ] {
+            assert!(cursor_flags_ok(valid), "valid cursor flags {valid:#x} were rejected");
+        }
+
+        // Relative mode is explicitly a hidden-overlay state in the ABI; VISIBLE cannot describe
+        // the same update. Shape-related bits remain tolerated independently for compatibility.
+        assert!(!cursor_flags_ok(cursor_flags::RELATIVE | cursor_flags::VISIBLE));
+        assert!(!cursor_flags_ok(cursor_flags::KNOWN));
+        assert!(!cursor_flags_ok(1 << 6), "the first reserved flag was accepted");
+        assert!(!cursor_flags_ok(cursor_flags::MOVE_ONLY | (1 << 31)));
+    }
+
+    #[test]
+    fn reused_cursor_buffer_is_reread_after_the_shape_rate_limit() {
+        let now = Instant::now();
+        assert!(cursor_shape_read_due(None, now), "the first DEFINE was throttled");
+        assert!(
+            !cursor_shape_read_due(Some(now), now),
+            "an immediate DEFINE bypassed the shape flood limit"
+        );
+
+        let budget_available = now
+            .checked_sub(CURSOR_SHAPE_MIN_INTERVAL)
+            .expect("Instant supports subtracting the 33ms cursor interval");
+        assert!(
+            cursor_shape_read_due(Some(budget_available), now),
+            "a DEFINE at a reused address would still be mistaken for an unchanged shape"
+        );
+    }
+
+    #[test]
+    fn cursor_shape_throttle_retains_only_the_latest_define_until_due() {
+        use infinigpu_abi::wire::{cursor_flags, format, CursorUpdate};
+
+        fn shape(shape_ref: u64, pos_x: i32) -> CursorUpdate {
+            CursorUpdate {
+                scanout_id: 0,
+                flags: cursor_flags::VISIBLE | cursor_flags::PREMULTIPLIED,
+                pos_x,
+                pos_y: 7,
+                hot_x: 0,
+                hot_y: 0,
+                width: 16,
+                height: 16,
+                pitch: 64,
+                format: format::B8G8R8A8,
+                shape_ref,
+                _reserved: 0,
+            }
+        }
+
+        let read_at = Instant::now();
+        let mut cursor = CursorState {
+            last_shape_read: Some(read_at),
+            ..CursorState::default()
+        };
+        for id in 1..=100 {
+            cursor.defer_shape(shape(id, id as i32));
+        }
+        assert!(
+            cursor.take_due_shape(read_at).is_none(),
+            "a DEFINE escaped the one-read-per-interval budget"
+        );
+        let due = read_at + CURSOR_SHAPE_MIN_INTERVAL;
+        let latest = cursor
+            .take_due_shape(due)
+            .expect("the latest throttled DEFINE was lost after its budget became available");
+        assert_eq!(latest.shape_ref, 100, "coalescing was not latest-wins");
+        assert_eq!(latest.pos_x, 100);
+        assert!(cursor.take_due_shape(due).is_none(), "one pending DEFINE replayed twice");
+    }
+
+    #[test]
+    fn cursor_move_throttle_retains_latest_position_and_uses_nearest_deadline() {
+        use infinigpu_abi::wire::{cursor_flags, CursorUpdate};
+
+        fn movement(pos_x: i32, warp: bool) -> CursorUpdate {
+            CursorUpdate {
+                scanout_id: 0,
+                flags: cursor_flags::VISIBLE
+                    | cursor_flags::MOVE_ONLY
+                    | if warp { cursor_flags::WARP } else { 0 },
+                pos_x,
+                pos_y: 17,
+                hot_x: 0,
+                hot_y: 0,
+                width: 0,
+                height: 0,
+                pitch: 0,
+                format: 0,
+                shape_ref: 0,
+                _reserved: 0,
+            }
+        }
+
+        let sent_at = Instant::now();
+        let mut cursor = CursorState {
+            last_move_sent: Some(sent_at),
+            ..CursorState::default()
+        };
+        for x in 1..=100 {
+            cursor.defer_move(movement(x, false));
+        }
+        assert_eq!(
+            cursor.maintenance_wait(sent_at),
+            Some(CURSOR_MOVE_MIN_INTERVAL),
+            "the worker was not scheduled for the pending MOVE deadline"
+        );
+        assert!(
+            cursor.take_due_move(sent_at).is_none(),
+            "routine movement escaped the one-send-per-interval budget"
+        );
+        assert!(
+            cursor_move_due(true, Some(sent_at), sent_at),
+            "WARP was incorrectly delayed by the routine MOVE budget"
+        );
+        assert!(
+            !cursor_move_due(false, Some(sent_at), sent_at),
+            "routine MOVE unexpectedly bypassed its cadence"
+        );
+
+        let due = sent_at + CURSOR_MOVE_MIN_INTERVAL;
+        let latest = cursor
+            .take_due_move(due)
+            .expect("the final coalesced MOVE was lost when its deadline arrived");
+        assert_eq!((latest.pos_x, latest.pos_y), (100, 17));
+        assert_eq!(latest.flags & cursor_flags::WARP, 0, "routine MOVE became a WARP");
+        assert!(cursor.take_due_move(due).is_none(), "one pending MOVE replayed twice");
+
+        // One worker timer serves both operations and always chooses the earlier deadline.
+        cursor.last_shape_read = Some(sent_at);
+        cursor.defer_shape(CursorUpdate { flags: cursor_flags::VISIBLE, ..movement(3, false) });
+        cursor.last_move_sent = Some(sent_at);
+        cursor.defer_move(movement(4, false));
+        assert_eq!(cursor.maintenance_wait(sent_at), Some(CURSOR_MOVE_MIN_INTERVAL));
+    }
+
+    #[test]
     fn cursor_shape_ok_is_fail_closed() {
         use infinigpu_abi::wire::format;
-        // A normal ARGB cursor (tight or padded pitch) is accepted.
-        assert!(cursor_shape_ok(32, 32, 32 * 4, format::B8G8R8A8));
-        assert!(cursor_shape_ok(24, 24, 128, format::B8G8R8A8));
+        // A normal ARGB cursor (tight or padded pitch) is accepted, including the last pixel as
+        // hotspot. Either coordinate at or beyond its corresponding dimension is invalid.
+        assert!(cursor_shape_ok(32, 32, 0, 0, 32 * 4, format::B8G8R8A8));
+        assert!(cursor_shape_ok(24, 24, 23, 23, 128, format::B8G8R8A8));
+        assert!(!cursor_shape_ok(24, 24, 24, 23, 128, format::B8G8R8A8));
+        assert!(!cursor_shape_ok(24, 24, 23, 24, 128, format::B8G8R8A8));
+        assert!(!cursor_shape_ok(24, 24, u16::MAX, 0, 128, format::B8G8R8A8));
+        assert!(!cursor_shape_ok(24, 24, 0, u16::MAX, 128, format::B8G8R8A8));
         // Exactly at the 256×256 byte cap is accepted; one row of padding past it is not.
-        assert!(cursor_shape_ok(256, 256, 256 * 4, format::B8G8R8A8));
-        assert!(!cursor_shape_ok(256, 256, 256 * 4 + 4, format::B8G8R8A8));
+        assert!(cursor_shape_ok(256, 256, 255, 255, 256 * 4, format::B8G8R8A8));
+        assert!(!cursor_shape_ok(
+            256,
+            256,
+            0,
+            0,
+            256 * 4 + 4,
+            format::B8G8R8A8
+        ));
         // Zero dims, oversized dims, wrong format, and a pitch too small for the row are rejected.
-        assert!(!cursor_shape_ok(0, 16, 64, format::B8G8R8A8));
-        assert!(!cursor_shape_ok(16, 0, 64, format::B8G8R8A8));
-        assert!(!cursor_shape_ok(257, 16, 257 * 4, format::B8G8R8A8));
-        assert!(!cursor_shape_ok(32, 32, 128, format::R8G8B8A8));
-        assert!(!cursor_shape_ok(32, 32, 32 * 4 - 1, format::B8G8R8A8));
+        assert!(!cursor_shape_ok(0, 16, 0, 0, 64, format::B8G8R8A8));
+        assert!(!cursor_shape_ok(16, 0, 0, 0, 64, format::B8G8R8A8));
+        assert!(!cursor_shape_ok(257, 16, 0, 0, 257 * 4, format::B8G8R8A8));
+        assert!(!cursor_shape_ok(32, 32, 0, 0, 128, format::R8G8B8A8));
+        assert!(!cursor_shape_ok(32, 32, 0, 0, 32 * 4 - 1, format::B8G8R8A8));
         // A hostile u32::MAX pitch must be rejected without overflowing (no panic).
-        assert!(!cursor_shape_ok(256, 256, u32::MAX, format::B8G8R8A8));
+        assert!(!cursor_shape_ok(
+            256,
+            256,
+            0,
+            0,
+            u32::MAX,
+            format::B8G8R8A8
+        ));
+    }
+
+    #[test]
+    fn by_resid_cursor_cannot_read_beyond_declared_blob() {
+        use resource::BackingSegment;
+
+        const RES_ID: u32 = 7;
+        const ADDR: u64 = 0x4000;
+        let mut resources = resource::ResourceTable::new();
+        resources.create_blob(RES_ID, 1, 128).unwrap();
+        resources
+            .attach_backing(RES_ID, &[BackingSegment { addr: ADDR, len: 4096 }])
+            .unwrap();
+
+        assert_eq!(cursor_resource_addr(&resources, RES_ID.into(), 32, 4), Some(ADDR));
+        assert_eq!(
+            cursor_resource_addr(&resources, RES_ID.into(), 32, 5),
+            None,
+            "page-rounded backing must not expose bytes beyond the declared cursor blob"
+        );
+        assert_eq!(
+            cursor_resource_addr(&resources, (1u64 << 32) | u64::from(RES_ID), 32, 4),
+            None,
+            "a non-canonical u64 identity must not alias the live low-u32 resource"
+        );
     }
 
     /// The change-detector must be EXACT in both directions, because it replaced the streamer's
@@ -5622,6 +6339,33 @@ mod tests {
         b.submit_vulkan(&mk(11, 8), &[0u8; 8], 1);
         assert_eq!(b.vulkan_submits, 1, "short payload is not counted");
         assert_eq!(b.ring_retired[1], 11, "short submit still retires its fence");
+
+        // Every uncompressed colour-attachment tag must pass the same decoder gate. The counter moves
+        // before GPU execution, so this remains hardware-independent even if Vulkan cannot open here.
+        let mut accepted = 1;
+        for tag in (1..=20).filter(|tag| !matches!(tag, 12 | 13)) {
+            let mut renderable = wl;
+            renderable.color_format = tag;
+            let renderable_payload = renderable.as_bytes();
+            let seqno = 20 + tag as u64;
+            b.submit_vulkan(&mk(seqno, renderable_payload.len() as u32), renderable_payload, 1);
+            accepted += 1;
+            assert_eq!(b.vulkan_submits, accepted, "renderable color tag {tag} was rejected");
+            assert_eq!(b.ring_retired[1], seqno, "renderable color tag {tag} stalled its fence");
+        }
+
+        // The format namespace is shared with sampled textures. These tags all describe real texture
+        // formats, but none may become a colour attachment: 12/13 are uncompressed sampled-only,
+        // 21-24 are BC4/BC5 compressed sampled-only, and an unknown tag must also fail closed.
+        for (seqno, tag) in [12u32, 13, 21, 22, 23, 24, u32::MAX].into_iter().enumerate() {
+            let mut rejected = wl;
+            rejected.color_format = tag;
+            let rejected_payload = rejected.as_bytes();
+            let seqno = 50 + seqno as u64;
+            b.submit_vulkan(&mk(seqno, rejected_payload.len() as u32), rejected_payload, 1);
+            assert_eq!(b.vulkan_submits, accepted, "non-renderable color tag {tag} reached replay");
+            assert_eq!(b.ring_retired[1], seqno, "rejected color tag {tag} stalled its fence");
+        }
         // A device reset zeroes the per-attach counter.
         b.reset_state();
         assert_eq!(b.vulkan_submits, 0);
@@ -5772,6 +6516,62 @@ mod tests {
 
         // Fail-closed: a flush on an unknown resource is a no-op (no panic, no present change).
         b.present_resource_flush(999, (0, 0, 1, 1), 5, CTX);
+
+        unsafe { libc::munmap(ram as *mut libc::c_void, SIZE) };
+    }
+
+    #[test]
+    fn corrupt_ring_distance_sets_transport_fault_without_consuming_or_retiring() {
+        use core::sync::atomic::{AtomicU32, Ordering};
+
+        const GUEST_BASE: u64 = 0x8f00_0000;
+        const SIZE: usize = 0x1000;
+        const IDX_OFF: usize = 0x0;
+        const DESC_OFF: usize = 0x40;
+        const CAP: usize = 4;
+        const CTX: usize = 0;
+
+        let fd = unsafe { libc::memfd_create(c"corrupt-ring".as_ptr(), 0) };
+        assert!(fd >= 0);
+        assert_eq!(unsafe { libc::ftruncate(fd, SIZE as libc::off_t) }, 0);
+        let ram = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                SIZE,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_SHARED,
+                fd,
+                0,
+            )
+        } as *mut u8;
+        assert_ne!(ram as *mut libc::c_void, libc::MAP_FAILED);
+
+        let mut b = InfinigpuBackend::new();
+        let file = unsafe { <std::fs::File as std::os::unix::io::FromRawFd>::from_raw_fd(fd) };
+        b.dma.map(GUEST_BASE, 0, SIZE as u64, file).unwrap();
+        b.ring_base[CTX] = GUEST_BASE + DESC_OFF as u64;
+        b.ring_cap[CTX] = CAP as u32;
+        b.ring_index[CTX] = GUEST_BASE + IDX_OFF as u64;
+
+        // tail@0 is guest-owned. Claim CAP+1 entries while head remains zero: no valid ring can
+        // contain that distance, and looking at slot zero would replay attacker-selected stale data.
+        unsafe { &*(ram.add(IDX_OFF).cast::<AtomicU32>()) }
+            .store(CAP as u32 + 1, Ordering::Release);
+
+        b.process_ring(CTX);
+
+        let ring = unsafe { drain::ring_over_shared(ram.add(IDX_OFF), ram.add(DESC_OFF), CAP) }
+            .unwrap();
+        assert!(matches!(
+            ring.try_pop(),
+            Err(infinigpu_ring::RingError::CorruptDistance)
+        ));
+        assert_eq!(ring.len(), CAP as u32 + 1, "consumer head must not advance");
+        assert_eq!(ring.retired(), 0, "unexecuted descriptors must not retire");
+        assert_eq!(ring.status(), infinigpu_ring::status::TRANSPORT_FAULT);
+        assert_eq!(b.ring_retired[CTX], 0, "host retirement mirror must stay unchanged");
+        assert_ne!(b.global_status & regs::global_status::FATAL, 0);
+        assert_ne!(b.global_status & regs::global_status::NEEDS_RESET, 0);
 
         unsafe { libc::munmap(ram as *mut libc::c_void, SIZE) };
     }
@@ -6562,9 +7362,9 @@ mod tests {
         let _draws: [infinigpu_abi::wire::DrawCmdWire; 0] = [];
         let texs: [infinigpu_abi::wire::TextureDescWire; 0] = [];
         let records = vec![
-            (0u32, vec![]),
-            (2u32, vec![]),
-            (5u32, vec![]),
+            (0u32, vec![0x10]),
+            (2u32, vec![0x20, 0x21]),
+            (5u32, vec![0x50, 0x51, 0x52]),
         ];
         // One draw so the !clear_only block accepts the payload (draw_count == 0 ⇒ rejected with
         // a clear-only-shape check, which a record-bearing payload cannot satisfy).
@@ -6584,16 +7384,16 @@ mod tests {
         let g = o.geometry.expect("cmdlist carries geometry");
         assert_eq!(g.storages.len(), 3, "all N records decode into OwnedStorage entries");
         assert_eq!(g.storages[0].binding, 0);
-        assert!(g.storages[0].bytes.is_empty());
+        assert_eq!(g.storages[0].bytes, [0x10]);
         assert_eq!(g.storages[1].binding, 2);
-        assert!(g.storages[1].bytes.is_empty());
+        assert_eq!(g.storages[1].bytes, [0x20, 0x21]);
         assert_eq!(g.storages[2].binding, 5);
-        assert!(g.storages[2].bytes.is_empty());
+        assert_eq!(g.storages[2].bytes, [0x50, 0x51, 0x52]);
         // Legacy single-storage slot: the first record, by design (the wire's first record IS the one
         // a pre-0.45 single-blob decoder would have carried).
         let s = g.storage.expect("legacy single-slot still surfaces the first record");
         assert_eq!(s.binding, 0);
-        assert!(s.bytes.is_empty());
+        assert_eq!(s.bytes, [0x10]);
     }
 
     /// N-SSBO variant of [`encode_forwarded_cmdlist`].
@@ -7084,8 +7884,16 @@ mod tests {
         let file = unsafe { <std::fs::File as FromRawFd>::from_raw_fd(fd) };
         b.dma.map(GUEST_BASE, 0, SIZE as u64, file).unwrap();
         b.resources.create_blob(RES_ID, 1, tex_bytes as u64).unwrap();
+        // Physical backing is deliberately one row larger than the declared blob. Page-rounded
+        // backing is valid, but bytes after `size` still belong to no part of this resource.
         b.resources
-            .attach_backing(RES_ID, &[BackingSegment { addr: GUEST_BASE + BLOB_OFF as u64, len: tex_bytes as u64 }])
+            .attach_backing(
+                RES_ID,
+                &[BackingSegment {
+                    addr: GUEST_BASE + BLOB_OFF as u64,
+                    len: (tex_bytes + (tw * 4) as usize) as u64,
+                }],
+            )
             .unwrap();
 
         let vspirv: [u32; 2] = [MAGIC, 0x11];
@@ -7146,10 +7954,12 @@ mod tests {
         let mut unknown = build(&[texdesc(tw, th, RES_ID + 1)]);
         assert_eq!(b.resolve_resid_textures(&mut unknown), 0);
         placeholder(&unknown, "unknown res_id");
-        // Backing is exactly w*h*4 for 8x4; asking for 8x5 needs more than the blob has.
+        // The attached physical segment has one extra row, but the declared blob is exactly
+        // w*h*4. Asking for 8x5 must not expose those adjacent guest bytes merely because DMA maps
+        // them and the page-rounded backing covers them.
         let mut short = build(&[texdesc(tw, th + 1, RES_ID)]);
         assert_eq!(b.resolve_resid_textures(&mut short), 0);
-        placeholder(&short, "backing shorter than the texture");
+        placeholder(&short, "declared blob shorter than the texture");
         // Same resource, but the guest RAM behind it is gone.
         b.dma.unmap(GUEST_BASE);
         let mut unmapped = build(&[texdesc(tw, th, RES_ID)]);
@@ -7236,13 +8046,15 @@ mod tests {
         let texpix: Vec<u8> = vec![7, 7, 7, 7, /**/ 9, 9, 9, 9];
         // Texture 0 carries the alpha-less-RGB swizzle (A = ONE); texture 1 carries none at all.
         let void_alpha = tex_swizzle::pack(tex_swizzle::R, tex_swizzle::G, tex_swizzle::B, tex_swizzle::ONE);
-        let mk = |swizzle| TextureDescWire {
+        let mk = |swizzle, element| TextureDescWire {
             width: 1, height: 1, data_len: 4,
             sampler_flags: sampler_flags::DESC_IDENTITY,
             format: tex_format::RGBA8_UNORM, set: 2, binding: 128, swizzle, row_pitch: 0,
-            border_color: [0.0; 4], element: 0,
+            border_color: [0.0; 4], element,
         };
-        let texs = [mk(void_alpha), mk(tex_swizzle::IDENTITY)];
+        // Two array elements share one binding but remain distinct descriptor identities. Reusing the
+        // same element for both would be an ambiguous payload and is correctly rejected by the decoder.
+        let texs = [mk(void_alpha, 0), mk(tex_swizzle::IDENTITY, 1)];
         let payload = encode_forwarded_cmdlist(
             8, 8, [0.0; 4], 0, &vspirv, &fspirv, c"m", c"m", 8, &attrs, &vdata, &[], false, 0, 0, &[],
             &draws, &texs, &texpix, &[], 0, /*tex_binding*/ 0, 0, /*ssbo*/ &[], 0,
@@ -7256,12 +8068,13 @@ mod tests {
 
         // An out-of-range channel code means the two sides disagree about the encoding. Fail the whole
         // submit rather than degrade a channel and sample the wrong thing while looking fine. The
-        // swizzle is the LAST word of the 32-byte texdesc, i.e. at texdesc offset 28.
         let tex0 = 40 + std::mem::size_of::<infinigpu_abi::wire::ForwardedCmdListTail>()
             + std::mem::size_of_val(&attrs)
             + std::mem::size_of_val(&draws);
+        let swizzle_off = std::mem::offset_of!(TextureDescWire, swizzle);
         let mut bad = payload.clone();
-        bad[tex0 + 28..tex0 + 32].copy_from_slice(&(tex_swizzle::MAX + 1).to_le_bytes());
+        bad[tex0 + swizzle_off..tex0 + swizzle_off + 4]
+            .copy_from_slice(&(tex_swizzle::MAX + 1).to_le_bytes());
         assert!(decode_forwarded_cmdlist(&bad, CAP).is_none(), "an unknown swizzle code is rejected");
     }
 

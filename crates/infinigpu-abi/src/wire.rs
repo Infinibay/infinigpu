@@ -141,6 +141,10 @@ pub mod cursor_flags {
     /// The guest entered pointer-lock / relative mode: the overlay hides and the viewer grabs the
     /// pointer, sending relative deltas. Runtime deferred (PR-C7); the bit is frozen now.
     pub const RELATIVE: u32 = 1 << 5;
+
+    /// Every flag defined by the frozen cursor ABI. Consumers must reject bits outside this mask
+    /// before interpreting shape references or movement semantics.
+    pub const KNOWN: u32 = VISIBLE | MOVE_ONLY | SHAPE_BY_RESID | PREMULTIPLIED | WARP | RELATIVE;
 }
 
 /// [`Descriptor::flags`] bits.
@@ -620,6 +624,9 @@ pub mod depth_flags {
     pub const COMPARE_SHIFT: u32 = 4;
     /// Mask (pre-shift applied) selecting the compare sub-field.
     pub const COMPARE_MASK: u32 = 0x7 << 4;
+    /// Every bit currently defined by this ABI. Hosts reject bits outside this mask before unpacking,
+    /// because masking an unknown bit would silently turn newer or forged state into plausible depth state.
+    pub const KNOWN: u32 = TEST | WRITE | LOAD | COMPARE_MASK;
     /// Pack a `(test, write, compare)` triple into the field.
     pub const fn pack(test: bool, write: bool, compare: u32) -> u32 {
         (test as u32) | ((write as u32) << 1) | ((compare & 0x7) << COMPARE_SHIFT)
@@ -696,6 +703,36 @@ pub mod raster_flags {
     /// rather than dropped (skyboxes, shadow/decal volumes). Bit 31, disjoint from the blend field
     /// (bits 4–30); survives the EDS1 repack like every other sub-field.
     pub const DEPTH_CLAMP: u32 = 1 << 31;
+
+    /// Highest core `VkBlendFactor` value represented by this ABI (`ONE_MINUS_SRC1_ALPHA`).
+    pub const BLEND_FACTOR_MAX: u32 = 18;
+    /// Highest basic `VkBlendOp` value represented by this ABI (`MAX`).
+    pub const BLEND_OP_MAX: u32 = 4;
+    /// Every bit assigned by this encoding. Semantic validity is stricter than this mask: equation
+    /// bits are reserved unless `BLEND_CUSTOM` is present, and custom fields have bounded values.
+    pub const KNOWN: u32 = CULL_MASK | FRONT_FACE_CW | BLEND | 0x7fff_fff0 | DEPTH_CLAMP;
+
+    /// Whether the complete raster word has a canonical encoding understood by this ABI.
+    ///
+    /// A plain `BLEND` keeps the legacy src-alpha-over path and therefore carries no equation bits.
+    /// A custom equation requires both marker bits and only core blend factors/operations. Rejecting
+    /// non-canonical words before field extraction prevents reserved bits from being masked into a
+    /// plausible pipeline state.
+    pub const fn is_valid(flags: u32) -> bool {
+        // This encoding assigns all 32 bits, so semantic validity (rather than an unknown-bit mask)
+        // is what distinguishes canonical state below.
+        let equation_bits = flags & (BLEND_BITS & !BLEND);
+        if flags & BLEND_CUSTOM == 0 {
+            return equation_bits == 0;
+        }
+        flags & BLEND != 0
+            && blend_src_color(flags) <= BLEND_FACTOR_MAX
+            && blend_dst_color(flags) <= BLEND_FACTOR_MAX
+            && blend_color_op(flags) <= BLEND_OP_MAX
+            && blend_src_alpha(flags) <= BLEND_FACTOR_MAX
+            && blend_dst_alpha(flags) <= BLEND_FACTOR_MAX
+            && blend_alpha_op(flags) <= BLEND_OP_MAX
+    }
 
     /// Pack a `(cull, front_face_cw, blend)` triple into the field.
     pub const fn pack(cull: u32, front_face_cw: bool, blend: bool) -> u32 {
@@ -1551,6 +1588,16 @@ pub mod stencil_flags {
     /// As with depth, a host honours it only while it still holds that target's image; otherwise it
     /// clears, because loading an undefined stencil buffer is worse than the bug it fixes.
     pub const LOAD: u32 = 1 << 1;
+    /// The four packed 3-bit fields in [`StencilFaceWire::ops`]. Bits outside this mask are reserved.
+    pub const OPS_MASK: u32 = 0x0fff;
+    /// `true` when a face-operation word has the canonical 12-bit encoding.
+    ///
+    /// Every 3-bit value is a defined core `VkStencilOp` or `VkCompareOp`, so validity is exactly the
+    /// absence of upper bits. Checking before [`unpack_ops`] is essential: unpacking would otherwise
+    /// erase malformed guest-controlled bits and turn the word into plausible state.
+    pub const fn ops_are_valid(ops: u32) -> bool {
+        ops & !OPS_MASK == 0
+    }
     /// Extract the three op fields and the compare op of one face — `(fail, pass, depth_fail, compare)`.
     pub const fn unpack_ops(ops: u32) -> (u32, u32, u32, u32) {
         (
@@ -2072,12 +2119,24 @@ pub mod tex_format {
     /// extent: a 6x6 BC4 image is 2x2 blocks = 32 B, not 18. Returns a `u64` because a 16 B/px
     /// RGBA32 target at 16384x16384 overflows `u32`.
     pub const fn image_bytes(tag: u32, width: u32, height: u32) -> u64 {
-        if is_block_compressed(tag) {
-            let bw = (width as u64).div_ceil(4);
-            let bh = (height as u64).div_ceil(4);
-            bw * bh * block_bytes(tag) as u64
+        let (rows, row_bytes) = if is_block_compressed(tag) {
+            (
+                (height as u64).div_ceil(4),
+                (width as u64).div_ceil(4) * block_bytes(tag) as u64,
+            )
         } else {
-            (width as u64) * (height as u64) * bytes_per_pixel(tag) as u64
+            (
+                height as u64,
+                width as u64 * bytes_per_pixel(tag) as u64,
+            )
+        };
+        // Both dimensions are guest-controlled u32s. Their product can still exceed u64 for the
+        // 16-byte formats (and for a maximal BC5 extent), so ordinary multiplication would panic in
+        // checked builds and wrap into a plausible short allocation in release builds. Zero is already
+        // this module's fail-closed spelling for an unknown/unrepresentable image.
+        match row_bytes.checked_mul(rows) {
+            Some(bytes) => bytes,
+            None => 0,
         }
     }
 
@@ -2153,6 +2212,16 @@ pub mod tex_format {
     /// [`R32G32B32A32_UINT`].
     pub const fn is_integer(tag: u32) -> bool {
         matches!(tag, R32G32B32A32_UINT | R32G32B32A32_SINT)
+    }
+
+    /// `true` when `tag` is valid as a render-target colour attachment.
+    ///
+    /// The wire table is shared with sampled textures, so a non-zero [`bytes_per_pixel`] is not enough:
+    /// `E5B9G9R9_UFLOAT` and `R8G8B8A8_SNORM` are sampled-only, while BC4/BC5 are block-compressed and
+    /// sampled-only. Keep this predicate at the ABI boundary so every host decoder applies the same
+    /// capability distinction instead of inferring renderability from storage size.
+    pub const fn is_color_target(tag: u32) -> bool {
+        tag <= R32G32B32A32_SINT && !matches!(tag, E5B9G9R9_UFLOAT | R8G8B8A8_SNORM)
     }
 
     /// Bytes per pixel for a `tex_format` tag; `0` ⇒ **unknown** (callers fail-closed on it rather than
@@ -2356,6 +2425,40 @@ pub mod sampler_flags {
             flags & LINEAR != 0
         }
     }
+
+    /// Largest descriptor set accepted by host shader reflection. Keeping the wire identity within
+    /// the same range prevents a texture from naming a set the replay path can never allocate.
+    pub const MAX_DESCRIPTOR_SET: u32 = 32;
+    /// Largest descriptor binding accepted from a forwarded texture identity. This matches the
+    /// existing host binding policy while leaving far more space than real zink/DXVK layouts use.
+    pub const MAX_DESCRIPTOR_BINDING: u32 = 65_535;
+    /// Largest descriptor-array element accepted by reflection (`MAX_DESCRIPTOR_COUNT == 4096`).
+    pub const MAX_DESCRIPTOR_ELEMENT: u32 = 4_095;
+
+    /// Every sampler bit this ABI revision defines.
+    pub const KNOWN: u32 = LINEAR
+        | REPEAT
+        | CLAMP_TO_BORDER
+        | (BORDER_MASK << BORDER_SHIFT)
+        | PIXELS_BY_RESID
+        | DESC_IDENTITY
+        | WRAP_V
+        | REPEAT_V
+        | CLAMP_TO_BORDER_V
+        | FILTER_MIN
+        | LINEAR_MIN;
+
+    /// Whether a sampler word has no reserved bits and every conditional value has its marker.
+    ///
+    /// Bare V-axis or min-filter value bits are not backwards-compatible: without their marker an
+    /// older encoding means "mirror U/mag", so accepting them would silently reinterpret state.
+    pub const fn is_valid(flags: u32) -> bool {
+        flags & !KNOWN == 0
+            && (flags & WRAP_V != 0 || flags & (REPEAT_V | CLAMP_TO_BORDER_V) == 0)
+            && (flags & FILTER_MIN != 0 || flags & LINEAR_MIN == 0)
+            && (flags & (CLAMP_TO_BORDER | CLAMP_TO_BORDER_V) != 0
+                || flags & (BORDER_MASK << BORDER_SHIFT) == 0)
+    }
 }
 
 /// One vertex attribute in a [`ForwardedCmdListTail`] (follows the tail). Describes one input the
@@ -2397,6 +2500,11 @@ pub mod attr_flags {
     /// and NOT the 0.21/0.22 situation, where the zero encoding was a legal value whose meaning
     /// differed from the historical default.
     pub const PER_INSTANCE: u32 = 1 << 0;
+
+    /// Every flag bit defined by this ABI version. A decoder must reject any other bit before
+    /// [`per_instance`] masks the word, or a future stream/divisor encoding would silently become a
+    /// per-vertex attribute on an older host.
+    pub const KNOWN: u32 = PER_INSTANCE;
 
     /// Which stream an attribute reads from: `true` ⇒ the per-instance stream (binding 1), `false` ⇒
     /// the per-vertex stream (binding 0) — the pre-0.23 reading of every attribute.

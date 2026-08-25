@@ -229,6 +229,18 @@
  * (⇒ forward a placeholder rather than mis-tagging). Never sent on the wire. */
 #define INFINIGPU_TEX_FORMAT_UNSUPPORTED 0xffffffffu
 
+/* The wire namespace is shared by sampled textures and colour attachments. Tags 12/13 are valid
+ * uncompressed sampled formats but cannot be rendered into; BC4/BC5 are sampled block formats.
+ * Keep this predicate aligned with infinigpu_abi::wire::tex_format::is_color_target so the guest
+ * refuses an unsupported target before issuing an ioctl the host must reject. */
+static inline bool
+infinigpu_tex_format_is_color_target(uint32_t tag)
+{
+   return tag <= INFINIGPU_TEX_FORMAT_R32G32B32A32_SINT &&
+          tag != INFINIGPU_TEX_FORMAT_E5B9G9R9_UFLOAT &&
+          tag != INFINIGPU_TEX_FORMAT_R8G8B8A8_SNORM;
+}
+
 /* Mirror of infinigpu_abi::wire::tex_swizzle (ABI 0.20 — TextureDescWire.swizzle). The sampled view's
  * VkImageViewCreateInfo::components, packed one byte per channel: r | g<<8 | b<<16 | a<<24. Each byte
  * is a VkComponentSwizzle value DIRECTLY (the same way the CULL field mirrors VkCullModeFlagBits), and

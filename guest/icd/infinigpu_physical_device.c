@@ -23,7 +23,10 @@
 
 #include "infinigpu_private.h"
 
-#include "infinigpu_kmd.h"   /* infinigpu_get_abi_version — the ABI gate below */
+#include "infinigpu_copy_bounds.h" /* testable image usage/format-feature pairing */
+#include "infinigpu_forwarded.h" /* shared wire-format color-target capability predicate */
+#include "infinigpu_kmd.h"       /* infinigpu_get_abi_version — the ABI gate below */
+#include "infinigpu_query_model.h" /* exact guest-side pipeline-statistics contract */
 
 #include <errno.h>
 #include <fcntl.h>
@@ -38,6 +41,7 @@
 #include <drm_fourcc.h>
 
 #include "vk_alloc.h"
+#include "vk_format.h"
 #include "vk_log.h"
 #include "vk_util.h"
 
@@ -468,9 +472,9 @@ infinigpu_get_properties(const struct infinigpu_physical_device *pdev,
                                               INFINIGPU_MAX_COLOR_ATT,
       .maxDescriptorSetSamplers             = INFINIGPU_MAX_SET_TEXTURES,
       .maxDescriptorSetUniformBuffers       = INFINIGPU_MAX_SET_UBOS,
-      .maxDescriptorSetUniformBuffersDynamic = 8,
+      .maxDescriptorSetUniformBuffersDynamic = INFINIGPU_MAX_SET_DYNAMIC_UBOS,
       .maxDescriptorSetStorageBuffers       = 1,
-      .maxDescriptorSetStorageBuffersDynamic = 1,
+      .maxDescriptorSetStorageBuffersDynamic = INFINIGPU_MAX_SET_DYNAMIC_SSBOS,
       .maxDescriptorSetSampledImages        = INFINIGPU_MAX_SET_TEXTURES,
       .maxDescriptorSetStorageImages        = 0,
       .maxDescriptorSetInputAttachments     = 0,
@@ -668,6 +672,11 @@ infinigpu_get_features(struct vk_features *f)
        * arm), so this changes no behaviour; it makes the report honest and stops a validation layer
        * flagging the limit. */
       .fullDrawIndexUint32 = true,
+
+      /* This Vulkan feature is all-or-nothing: true permits every core pipeline statistic. The guest
+       * query model accepts only the exact record-time subset used by zink's primitives-generated
+       * fallback, so advertising the full feature would expose counters it deliberately rejects. */
+      .pipelineStatisticsQuery = INFINIGPU_QUERY_PIPELINE_STATISTICS_FEATURE,
       .timelineSemaphore   = true,
       .imagelessFramebuffer = true,
       /* VK_EXT_robustness2. nullDescriptor is hard-required by Mesa zink screen creation
@@ -1244,8 +1253,11 @@ infinigpu_sampled_only_format_supported(VkFormat format)
 {
    switch (format) {
    case VK_FORMAT_E5B9G9R9_UFLOAT_PACK32:
+      return !infinigpu_tex_format_is_color_target(
+         INFINIGPU_TEX_FORMAT_E5B9G9R9_UFLOAT);
    case VK_FORMAT_R8G8B8A8_SNORM:
-      return true;
+      return !infinigpu_tex_format_is_color_target(
+         INFINIGPU_TEX_FORMAT_R8G8B8A8_SNORM);
    default:
       return false;
    }
@@ -1494,17 +1506,69 @@ infinigpu_GetPhysicalDeviceFormatProperties2(
    }
 }
 
+bool
+infinigpu_format_supports_image_usage(struct infinigpu_physical_device *pdev,
+                                      VkFormat format, VkImageTiling tiling,
+                                      VkImageUsageFlags usage)
+{
+   /* Vulkan ties these image usages directly to format features. Validate every requested mapped bit,
+    * not merely attachments: an application may skip ImageFormatProperties2 and create directly, and
+    * STORAGE in particular was previously accepted although this ICD advertises it for no format.
+    * INPUT_ATTACHMENT and TRANSIENT_ATTACHMENT are handled below because either colour or depth/stencil
+    * attachment capability satisfies them, unlike the one-to-one mappings in this table. */
+   const VkImageUsageFlags supported_usage =
+      VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+      VK_IMAGE_USAGE_TRANSFER_DST_BIT |
+      VK_IMAGE_USAGE_SAMPLED_BIT |
+      VK_IMAGE_USAGE_STORAGE_BIT |
+      VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
+      VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT |
+      VK_IMAGE_USAGE_TRANSIENT_ATTACHMENT_BIT |
+      VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT;
+   if (!infinigpu_image_usage_mask_supported(usage, supported_usage))
+      return false;
+
+   static const uint64_t usage_feature_pairs[][2] = {
+      { VK_IMAGE_USAGE_SAMPLED_BIT, VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT },
+      { VK_IMAGE_USAGE_STORAGE_BIT, VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT },
+      { VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT, VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT },
+      { VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT,
+        VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT },
+      { VK_IMAGE_USAGE_TRANSFER_SRC_BIT, VK_FORMAT_FEATURE_TRANSFER_SRC_BIT },
+      { VK_IMAGE_USAGE_TRANSFER_DST_BIT, VK_FORMAT_FEATURE_TRANSFER_DST_BIT },
+   };
+
+   VkFormatProperties2 props = {
+      .sType = VK_STRUCTURE_TYPE_FORMAT_PROPERTIES_2,
+   };
+   infinigpu_GetPhysicalDeviceFormatProperties2(
+      infinigpu_physical_device_to_handle(pdev), format, &props);
+   const VkFormatFeatureFlags features =
+      tiling == VK_IMAGE_TILING_LINEAR
+         ? props.formatProperties.linearTilingFeatures
+         : props.formatProperties.optimalTilingFeatures;
+
+   const VkFormatFeatureFlags attachment_features =
+      VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT |
+      VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT;
+   return infinigpu_image_usage_feature_pairs_supported(
+             usage, features, usage_feature_pairs, ARRAY_SIZE(usage_feature_pairs)) &&
+          infinigpu_image_attachment_usage_supported(
+             usage, features, VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT,
+             VK_IMAGE_USAGE_TRANSIENT_ATTACHMENT_BIT, attachment_features);
+}
+
 /* Sample counts offered for one concrete (format, tiling, usage) image shape. See the call site for why
  * this must agree with VkPhysicalDeviceLimits::framebuffer*SampleCounts rather than blanket-report. */
-static VkSampleCountFlags
-infinigpu_image_sample_counts(const VkPhysicalDeviceImageFormatInfo2 *info)
+VkSampleCountFlags
+infinigpu_image_sample_counts(VkFormat format, VkImageTiling tiling, VkImageUsageFlags usage)
 {
    const VkImageUsageFlags attachment =
       VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT;
 
-   if (info->tiling != VK_IMAGE_TILING_OPTIMAL)
+   if (tiling != VK_IMAGE_TILING_OPTIMAL)
       return VK_SAMPLE_COUNT_1_BIT;
-   if (!(info->usage & attachment))
+   if (!(usage & attachment))
       return VK_SAMPLE_COUNT_1_BIT;
    /* SAMPLED used to disqualify an image here, and that refused essentially EVERY multisampled
     * attachment zink ever asks for: zink sets SAMPLED on almost every image it creates, whether or
@@ -1530,13 +1594,13 @@ infinigpu_image_sample_counts(const VkPhysicalDeviceImageFormatInfo2 *info)
     * habit". Refusing on the bit traded a feature GL 3.0 requires for protection against a feature
     * GL 3.1 cannot reach. STORAGE still disqualifies: a multisampled storage image has no resolve
     * step at all, so there the objection holds. */
-   if (info->usage & VK_IMAGE_USAGE_STORAGE_BIT)
+   if (usage & VK_IMAGE_USAGE_STORAGE_BIT)
       return VK_SAMPLE_COUNT_1_BIT;
    /* Compressed and sampled-only families are never attachments; integer colour targets ARE renderable
     * but multisampling one would need sampledImageIntegerSampleCounts to resolve anywhere useful. */
-   if (infinigpu_compressed_format_supported(info->format) ||
-       infinigpu_sampled_only_format_supported(info->format) ||
-       infinigpu_integer_format_supported(info->format))
+   if (infinigpu_compressed_format_supported(format) ||
+       infinigpu_sampled_only_format_supported(format) ||
+       infinigpu_integer_format_supported(format))
       return VK_SAMPLE_COUNT_1_BIT;
 
    /* Moves in lockstep with framebufferColorSampleCounts above — see the block comment there. Both
@@ -1551,8 +1615,44 @@ infinigpu_GetPhysicalDeviceImageFormatProperties2(
    const VkPhysicalDeviceImageFormatInfo2 *pImageFormatInfo,
    VkImageFormatProperties2 *pImageFormatProperties)
 {
+   VK_FROM_HANDLE(infinigpu_physical_device, pdev, physicalDevice);
    bool sampled_only = infinigpu_sampled_only_format_supported(pImageFormatInfo->format) ||
                        infinigpu_compressed_format_supported(pImageFormatInfo->format);
+   if (!infinigpu_image_tiling_supported(
+          pImageFormatInfo->tiling, VK_IMAGE_TILING_OPTIMAL, VK_IMAGE_TILING_LINEAR,
+          VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT))
+      return VK_ERROR_FORMAT_NOT_SUPPORTED;
+   /* sparseProperties and sparse-image format properties are empty, images use one dedicated packed BO,
+    * and the transport exposes neither protected storage nor cube layers/views. Keep this query aligned
+    * exactly with vkCreateImage through the shared unsupported-mode mask. */
+   if (!infinigpu_image_create_flags_supported(
+          pImageFormatInfo->flags, INFINIGPU_UNSUPPORTED_IMAGE_CREATE_FLAGS))
+      return VK_ERROR_FORMAT_NOT_SUPPORTED;
+
+   /* This transport's image-view descriptor never carries a view format, so MUTABLE_FORMAT is truthful
+    * only when KHR_image_format_list explicitly narrows every legal view to the backing format itself.
+    * Reject an absent/empty/different list, and reject list metadata on an ordinary immutable image. */
+   const VkImageFormatListCreateInfo *format_list =
+      vk_find_struct_const(pImageFormatInfo->pNext, IMAGE_FORMAT_LIST_CREATE_INFO);
+   const VkPhysicalDeviceExternalImageFormatInfo *ext_info =
+      vk_find_struct_const(pImageFormatInfo->pNext, PHYSICAL_DEVICE_EXTERNAL_IMAGE_FORMAT_INFO);
+   if (ext_info && !infinigpu_external_memory_handle_types_supported(
+                      ext_info->handleType,
+                      VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT,
+                      VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT))
+      return VK_ERROR_FORMAT_NOT_SUPPORTED;
+
+   bool all_view_formats_exact = format_list && format_list->pViewFormats;
+   if (all_view_formats_exact) {
+      for (uint32_t i = 0; i < format_list->viewFormatCount; i++)
+         all_view_formats_exact &= format_list->pViewFormats[i] == pImageFormatInfo->format;
+   }
+   if (!infinigpu_mutable_image_formats_supported(
+          (pImageFormatInfo->flags & VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT) != 0,
+          format_list != NULL, format_list ? format_list->viewFormatCount : 0,
+          format_list && format_list->pViewFormats, all_view_formats_exact))
+      return VK_ERROR_FORMAT_NOT_SUPPORTED;
+
    if ((!infinigpu_format_supported(pImageFormatInfo->format) &&
         !infinigpu_depth_format_supported(pImageFormatInfo->format) &&
         !infinigpu_sampled_format_supported(pImageFormatInfo->format) &&
@@ -1560,63 +1660,50 @@ infinigpu_GetPhysicalDeviceImageFormatProperties2(
         !sampled_only) ||
        pImageFormatInfo->type != VK_IMAGE_TYPE_2D)
       return VK_ERROR_FORMAT_NOT_SUPPORTED;
-   /* ABI 0.16: the non-RGBA8 GLES3 formats are now full render targets (the host renders the guest's
-    * chosen format), so COLOR_ATTACHMENT usage is accepted — no longer rejected. The two sampled-only
-    * formats (RGB9_E5 / RGBA8_SNORM) are the exception: reject render-target usage the host can't back. */
-   if (sampled_only &&
-       (pImageFormatInfo->usage & (VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
-                                   VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT)))
+   /* VkImageStencilUsageCreateInfo overrides the usage declaration for the stencil aspect. Resolve it
+    * into the complete backing semantics before any mask/format/sample checks, so unsupported bits cannot
+    * hide in pNext. The metadata is invalid for formats without a stencil aspect. */
+   const VkImageStencilUsageCreateInfo *stencil_usage_info =
+      vk_find_struct_const(pImageFormatInfo->pNext, IMAGE_STENCIL_USAGE_CREATE_INFO);
+   uint64_t combined_usage_u64 = 0;
+   if (!infinigpu_image_usage_with_stencil(
+          pImageFormatInfo->usage, stencil_usage_info != NULL,
+          stencil_usage_info ? stencil_usage_info->stencilUsage : 0,
+          (vk_format_aspects(pImageFormatInfo->format) & VK_IMAGE_ASPECT_STENCIL_BIT) != 0,
+          &combined_usage_u64))
+      return VK_ERROR_FORMAT_NOT_SUPPORTED;
+   const VkImageUsageFlags combined_usage = (VkImageUsageFlags)combined_usage_u64;
+
+   /* Enforce every usage-to-feature requirement reported by GetPhysicalDeviceFormatProperties2.
+    * This covers sampled/storage/transfer support as well as colour/depth attachment domains. */
+   if (!infinigpu_format_supports_image_usage(
+          pdev, pImageFormatInfo->format, pImageFormatInfo->tiling,
+          combined_usage))
       return VK_ERROR_FORMAT_NOT_SUPPORTED;
 
-   /* VK_EXT_image_drm_format_modifier: the tiling may be DRM_FORMAT_MODIFIER_EXT, in which case a
-    * VkPhysicalDeviceImageDrmFormatModifierInfoEXT names the requested modifier. We back exactly one —
-    * DRM_FORMAT_MOD_LINEAR — so reject anything else (that is how zink's find_good_mod() learns which
-    * modifiers are usable). Non-modifier tilings (LINEAR/OPTIMAL) pass through unchanged. */
+   /* VK_EXT_image_drm_format_modifier: a modifier-tiling query is meaningful only when its required
+    * VkPhysicalDeviceImageDrmFormatModifierInfoEXT names the modifier. We back exactly one — LINEAR —
+    * so fail closed for absent metadata as well as any other modifier. Non-modifier tilings pass. */
    if (pImageFormatInfo->tiling == VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT) {
       const VkPhysicalDeviceImageDrmFormatModifierInfoEXT *modi =
          vk_find_struct_const(pImageFormatInfo->pNext,
                               PHYSICAL_DEVICE_IMAGE_DRM_FORMAT_MODIFIER_INFO_EXT);
-      if (modi && modi->drmFormatModifier != DRM_FORMAT_MOD_LINEAR)
+      if (!infinigpu_drm_modifier_query_supported(
+             modi != NULL, modi ? modi->drmFormatModifier : 0,
+             DRM_FORMAT_MOD_LINEAR))
          return VK_ERROR_FORMAT_NOT_SUPPORTED;
    }
 
    pImageFormatProperties->imageFormatProperties = (VkImageFormatProperties){
-      .maxExtent = { 16384, 16384, 1 },
-      /* THE COMPLETE MIP CHAIN for maxExtent (floor(log2(16384)) + 1 = 15) — which is also the only
-       * spec-legal answer: VkImageFormatProperties::maxMipLevels "must be equal to the number of levels
-       * in the complete mipmap chain" whenever the format/usage combination is supported at all.
-       *
-       * Reporting 1 was NOT a conservative under-promise, it was a hard failure switch. zink sets
-       * `ici->mipLevels = templ->last_level + 1` (zink_resource.c:723) and check_ici() rejects the image
-       * outright on `ici->mipLevels > image_props.maxMipLevels` (zink_resource.c:397). eval_ici()'s retry
-       * ladder only ever varies usage flags / MUTABLE_FORMAT / EXTENDED_USAGE / tiling / modifiers — it
-       * NEVER lowers mipLevels — so there is no fallback: resource_object_create returns NULL and
-       * st/mesa raises GL_OUT_OF_MEMORY for the texture. Nothing upstream sees it coming either:
-       * zink_is_format_supported() does not consult maxMipLevels, so st_choose_format happily picks the
-       * format first, and MaxTextureLevels is advertised as 15 from caps->max_texture_2d_size.
-       *
-       * On this desktop that lands on exactly one texture: THE WALLPAPER. It is the only texture GNOME
-       * mipmaps — meta-background-content.c:567 selects LINEAR_MIPMAP_NEAREST for the on-screen draw and
-       * meta-background.c:633 LINEAR_MIPMAP_LINEAR for the pre-render, which makes
-       * _cogl_texture_2d_pre_paint raise GL_TEXTURE_MAX_LEVEL and call glGenerateMipmap
-       * (cogl-texture-driver-gl.c:452-477), forcing st to reallocate the resource with the full chain.
-       * It is also the only texture mutter creates with META_TEXTURE_ALLOW_SLICING, so a failed
-       * allocation drops it onto cogl_texture_2d_sliced_new_with_size (cogl-utils.c:88-111) — the path
-       * mutter's own comment (meta-background-content.c:56-63) says breaks its GLSL pipeline. The GDM
-       * greeter is untouched by all of this because it creates no BackgroundManager at all
-       * (gnome-shell js/ui/layout.js:543-560), which matches the wallpaper being the one broken surface.
-       *
-       * ADVERTISE == IMPLEMENT, precisely: this promises the image can be CREATED with a mip chain, and
-       * it can — vkCreateImage never rejected mipLevels, memory binds, and level 0 (the only level any
-       * sampler here reads: TextureDescWire carries one level sized from vk.extent) renders, uploads and
-       * samples exactly as before. Levels above 0 are not backed, and since the paired change in
-       * infinigpu_cmd_buffer.c they are DROPPED rather than aliased onto level 0 — so a mip chain zink
-       * generates is discarded instead of scribbling over the base image. That is the same observable
-       * behaviour as GL_TEXTURE_MAX_LEVEL = 0, which is what mutter asks for at 1:1 scale anyway
-       * (get_best_mipmap_level returns 0 for a monitor-sized wallpaper, meta-background.c:739-756).
-       * The two changes are load-bearing on each other: do not raise this without that drop. */
-      .maxMipLevels = 15,
-      .maxArrayLayers = 2048,
+      .maxExtent = { INFINIGPU_MAX_IMAGE_DIMENSION_2D,
+                     INFINIGPU_MAX_IMAGE_DIMENSION_2D, 1 },
+      /* The packed backing and every remoting path represent level 0 only. Keep capability reporting
+       * consistent with vkCreateImage rather than promising mip levels whose writes are discarded. */
+      .maxMipLevels = INFINIGPU_MAX_IMAGE_MIP_LEVELS,
+      /* All guest-to-host image paths carry one packed layer-0 plane: rendering, copies, clears, and
+       * sampled TextureDescWire records have no layer selector. Do not advertise array storage that
+       * cannot be addressed and whose writes would otherwise fold onto layer 0. */
+      .maxArrayLayers = 1,
       /* The SECOND half of the MaxSamples >= 4 gate, and the one that is easy to miss: after zink has
        * checked framebufferColorSampleCounts it re-asks HERE and vetoes on
        * `!(sample_count & image_props.sampleCounts)` (zink_screen.c:1393-1406). Reporting 4x in
@@ -1624,12 +1711,14 @@ infinigpu_GetPhysicalDeviceImageFormatProperties2(
        *
        * Mirror the limits exactly rather than blanket-reporting 4x, so the answer stays truthful per
        * usage: multisampling is offered only for an ATTACHMENT (colour or depth/stencil) in OPTIMAL
-       * tiling, and never when the image is also to be SAMPLED — a >1-sample sampled image is a
-       * sampler2DMS, whose per-sample texels a resolve-on-writeback target does not retain (see the
-       * sampledImage*SampleCounts note in infinigpu_get_properties). LINEAR tiling is excluded because
-       * Vulkan has no multisample linear images at all. */
-      .sampleCounts = infinigpu_image_sample_counts(pImageFormatInfo),
-      .maxResourceSize = 1ULL << 31,
+       * tiling, and not for STORAGE or integer/sampled-only/compressed formats. A SAMPLED usage bit is
+       * tolerated because zink adds it to ordinary renderbuffers; actual sampler2DMS reads remain outside
+       * the advertised GL profile. LINEAR tiling is excluded because Vulkan has no multisample linear
+       * images at all. */
+      .sampleCounts = infinigpu_image_sample_counts(pImageFormatInfo->format,
+                                                     pImageFormatInfo->tiling,
+                                                     combined_usage),
+      .maxResourceSize = INFINIGPU_MAX_IMAGE_RESOURCE_SIZE,
    };
 
    /* External-handle query: when zink (or the WSI) asks whether it can create an image whose memory is
@@ -1637,15 +1726,15 @@ infinigpu_GetPhysicalDeviceImageFormatProperties2(
     * VkExternalImageFormatProperties filled with the EXPORTABLE|IMPORTABLE feature bits. We back dma-buf
     * via PRIME on the drm_gem_dma BO (infinigpu_GetMemoryFdKHR), so report both. Leaving this zero is
     * what made zink treat the buffer as non-exportable and refuse to hand the compositor a scanout FD. */
-   const VkPhysicalDeviceExternalImageFormatInfo *ext_info =
-      vk_find_struct_const(pImageFormatInfo->pNext, PHYSICAL_DEVICE_EXTERNAL_IMAGE_FORMAT_INFO);
    VkExternalImageFormatProperties *ext_props =
       vk_find_struct(pImageFormatProperties->pNext, EXTERNAL_IMAGE_FORMAT_PROPERTIES);
    if (ext_info && ext_props) {
       VkExternalMemoryFeatureFlags feats = 0;
       VkExternalMemoryHandleTypeFlags handles = 0;
-      if (ext_info->handleType == VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT ||
-          ext_info->handleType == VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT) {
+      if (infinigpu_external_memory_handle_types_supported(
+             ext_info->handleType,
+             VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT,
+             VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT)) {
          feats = VK_EXTERNAL_MEMORY_FEATURE_EXPORTABLE_BIT |
                  VK_EXTERNAL_MEMORY_FEATURE_IMPORTABLE_BIT;
          handles = ext_info->handleType;
@@ -1684,11 +1773,20 @@ infinigpu_GetPhysicalDeviceExternalBufferProperties(
    VkExternalBufferProperties *pExternalBufferProperties)
 {
    const VkExternalMemoryHandleTypeFlagBits ht = pExternalBufferInfo->handleType;
+   const VkBufferUsageFlags2CreateInfo *usage2_info = vk_find_struct_const(
+      pExternalBufferInfo->pNext, BUFFER_USAGE_FLAGS_2_CREATE_INFO);
+   const VkBufferUsageFlags2 effective_usage = usage2_info
+      ? usage2_info->usage
+      : (VkBufferUsageFlags2)pExternalBufferInfo->usage;
    VkExternalMemoryFeatureFlags feats = 0;
    VkExternalMemoryHandleTypeFlags handles = 0;
 
-   if (ht == VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT ||
-       ht == VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT) {
+   if (infinigpu_buffer_create_mode_supported(
+          pExternalBufferInfo->flags, effective_usage,
+          INFINIGPU_UNSUPPORTED_BUFFER_CREATE_FLAGS,
+          INFINIGPU_UNSUPPORTED_BUFFER_USAGE) &&
+       (ht == VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT ||
+        ht == VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT)) {
       feats = VK_EXTERNAL_MEMORY_FEATURE_EXPORTABLE_BIT |
               VK_EXTERNAL_MEMORY_FEATURE_IMPORTABLE_BIT;
       handles = ht;

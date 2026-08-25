@@ -7,7 +7,9 @@
 //! primed by the server with the last keyframe (SPS/PPS + IDR), so the decoder
 //! initialises on the first message.
 
-use infinigpu_pixel::{proto, FrameHeader, PlaneHeader};
+use infinigpu_pixel::{
+    parse_cursor_message, parse_webgl_composite_message, proto, FrameHeader, PlaneHeader,
+};
 use openh264::formats::YUVSource; // brings `dimensions()` into scope for DecodedYUV
 use std::error::Error;
 use std::sync::mpsc::Receiver;
@@ -30,6 +32,57 @@ pub struct DecodedFrame {
     pub height: u32,
     pub seq: u32,
     pub keyframe: bool,
+}
+
+/// Parse one complete video message and return its declared access unit.
+///
+/// [`FrameHeader::parse`] intentionally parses only the fixed header so callers can inspect it,
+/// but a decoder boundary must additionally require exact framing. Accepting a short body would
+/// feed a truncated Annex-B unit to openh264; accepting trailing bytes would silently merge
+/// undeclared data into that unit. Both cases fail closed here before decoder state can change.
+fn parse_video_message(data: &[u8]) -> Option<(FrameHeader, &[u8])> {
+    let header = FrameHeader::parse(data)?;
+    let payload_len = usize::try_from(header.payload_len).ok()?;
+    let message_len = proto::HEADER_LEN.checked_add(payload_len)?;
+    if data.len() != message_len {
+        return None;
+    }
+    Some((header, &data[proto::HEADER_LEN..]))
+}
+
+/// Parse one complete plane-sideband message and return its declared body.
+///
+/// The WebSocket boundary is one message per plane update. Requiring exact consumption prevents a
+/// truncated body or undeclared trailing bytes from changing cursor state.
+fn parse_plane_message(data: &[u8]) -> Option<(PlaneHeader, &[u8])> {
+    let header = PlaneHeader::parse(data)?;
+    let payload_len = usize::try_from(header.payload_len).ok()?;
+    let message_len = proto::plane::HEADER_LEN.checked_add(payload_len)?;
+    if data.len() != message_len {
+        return None;
+    }
+    Some((header, &data[proto::plane::HEADER_LEN..]))
+}
+
+/// Convert a validated RGBA8 composite into the viewer's BGRA staging format.
+///
+/// Canvas and the native renderer both display straight-alpha colour. A producer may supply the
+/// GPU-native premultiplied representation, so undo that multiplication while swapping R/B.
+fn write_composite_bgra(rgba: &[u8], premultiplied: bool, bgra: &mut [u8]) {
+    debug_assert_eq!(rgba.len(), bgra.len());
+    for (src, dst) in rgba.chunks_exact(4).zip(bgra.chunks_exact_mut(4)) {
+        let alpha = u32::from(src[3]);
+        let straight = |channel: u8| -> u8 {
+            if !premultiplied || alpha == 255 {
+                channel
+            } else if alpha == 0 {
+                0
+            } else {
+                ((u32::from(channel) * 255 + alpha / 2) / alpha).min(255) as u8
+            }
+        };
+        dst.copy_from_slice(&[straight(src[2]), straight(src[1]), straight(src[0]), src[3]]);
+    }
 }
 
 /// YUV (I420) → **BGRA**, tightly packed, alpha forced opaque.
@@ -295,42 +348,62 @@ pub fn run_stream(
         if data.len() >= 4
             && u32::from_le_bytes([data[0], data[1], data[2], data[3]]) == proto::plane::MAGIC
         {
-            if let (Some(ph), Some(cslot)) = (PlaneHeader::parse(&data), cursor.as_ref()) {
-                if ph.plane_kind == proto::plane::kind::CURSOR {
-                    let vis = ph.flags & proto::plane::flags::VISIBLE != 0;
-                    match ph.op {
-                        o if o == proto::plane::op::DEFINE => {
-                            let body = &data[proto::plane::HEADER_LEN..];
-                            let need = (ph.width as usize) * (ph.height as usize) * 4;
-                            // Trust the header only as far as the body actually reaches (M5).
-                            if ph.width > 0 && ph.height > 0 && body.len() >= need {
-                                cslot.define(
-                                    CursorShape {
-                                        bgra: body[..need].to_vec(),
-                                        w: ph.width,
-                                        h: ph.height,
-                                        hot_x: ph.hot_x,
-                                        hot_y: ph.hot_y,
-                                        premultiplied: ph.flags & proto::plane::flags::PREMULTIPLIED != 0,
-                                    },
-                                    vis,
-                                );
-                            }
+            if let Some((ph, _body)) = parse_plane_message(&data) {
+                if ph.op == proto::plane::op::WEBGL_COMPOSITE {
+                    if let Some((ph, rgba)) = parse_webgl_composite_message(&data) {
+                        let mut bgra = match &pool {
+                            Some(p) => p.take_buf(rgba.len()),
+                            None => vec![0; rgba.len()],
+                        };
+                        write_composite_bgra(
+                            rgba,
+                            ph.flags & proto::plane::flags::PREMULTIPLIED != 0,
+                            &mut bgra,
+                        );
+                        if !on_frame(DecodedFrame {
+                            bgra,
+                            width: u32::from(ph.width),
+                            height: u32::from(ph.height),
+                            seq: 0,
+                            keyframe: true,
+                        }) {
+                            break;
                         }
-                        o if o == proto::plane::op::MOVE || o == proto::plane::op::DESTROY => {
-                            // The driving viewer draws the cursor at its own local pointer, so a
-                            // MOVE only carries visibility here; DESTROY hides it.
-                            cslot.set_visible(vis && ph.op == proto::plane::op::MOVE);
-                        }
-                        _ => {}
                     }
-                    on_cursor();
+                } else if let Some((ph, body)) = parse_cursor_message(&data) {
+                    if let Some(cslot) = cursor.as_ref() {
+                        let vis = ph.flags & proto::plane::flags::VISIBLE != 0;
+                        match ph.op {
+                            o if o == proto::plane::op::DEFINE => cslot.define(
+                                CursorShape {
+                                    bgra: body.to_vec(),
+                                    w: ph.width,
+                                    h: ph.height,
+                                    hot_x: ph.hot_x,
+                                    hot_y: ph.hot_y,
+                                    premultiplied: ph.flags
+                                        & proto::plane::flags::PREMULTIPLIED
+                                        != 0,
+                                },
+                                vis,
+                            ),
+                            o if o == proto::plane::op::MOVE
+                                || o == proto::plane::op::DESTROY =>
+                            {
+                                // The driving viewer draws the cursor at its own local pointer, so a
+                                // MOVE only carries visibility here; DESTROY hides it.
+                                cslot.set_visible(vis && ph.op == proto::plane::op::MOVE);
+                            }
+                            _ => unreachable!("the shared cursor parser accepts only cursor ops"),
+                        }
+                        on_cursor();
+                    }
                 }
             }
             continue;
         }
-        let Some(hdr) = FrameHeader::parse(&data) else {
-            log::warn!("dropped a message with a bad/short infiniPixel header");
+        let Some((hdr, au)) = parse_video_message(&data) else {
+            log::warn!("dropped an infiniPixel frame with an invalid header or payload length");
             continue;
         };
         log::debug!(
@@ -344,7 +417,6 @@ pub fn run_stream(
         if !synced && !hdr.is_keyframe() {
             continue;
         }
-        let au = &data[proto::HEADER_LEN..];
         // openh264 takes Annex-B; our AUs are AUD-delimited Annex-B — feed directly.
         match decoder.decode(au) {
             Ok(Some(yuv)) => {
@@ -386,6 +458,194 @@ pub fn run_stream(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn video_message(payload: &[u8]) -> Vec<u8> {
+        FrameHeader {
+            flags: proto::flags::KEYFRAME,
+            codec: proto::codec::H264,
+            frame_seq: 7,
+            width: 64,
+            height: 48,
+            pts_us: 123,
+            payload_len: payload.len() as u32,
+        }
+        .message(payload)
+    }
+
+    #[test]
+    fn video_message_parser_requires_the_exact_declared_payload() {
+        let payload = [0, 0, 0, 1, 0x65, 0xaa, 0xbb];
+        let exact = video_message(&payload);
+        let (header, parsed) = parse_video_message(&exact).expect("exactly framed video message");
+        assert_eq!(header.payload_len, payload.len() as u32);
+        assert_eq!(parsed, payload);
+
+        assert!(parse_video_message(&exact[..exact.len() - 1]).is_none());
+
+        let mut trailing = exact.clone();
+        trailing.push(0xcc);
+        assert!(parse_video_message(&trailing).is_none());
+    }
+
+    #[test]
+    fn video_message_parser_rejects_declared_lengths_that_cannot_fit_the_message() {
+        let mut message = video_message(&[]);
+        message[24..28].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert!(parse_video_message(&message).is_none());
+    }
+
+    #[test]
+    fn video_message_parser_rejects_noncanonical_v1_headers() {
+        let valid = video_message(&[0, 0, 1, 0x65]);
+        assert!(parse_video_message(&valid).is_some());
+
+        let mut unsupported_version = valid.clone();
+        unsupported_version[4] = proto::VERSION.wrapping_add(1);
+        assert!(parse_video_message(&unsupported_version).is_none());
+
+        let mut unknown_flags = valid.clone();
+        unknown_flags[5] = proto::flags::KNOWN | 0x80;
+        assert!(parse_video_message(&unknown_flags).is_none());
+
+        for supported_codec in [proto::codec::H264, proto::codec::HEVC] {
+            let mut supported = valid.clone();
+            supported[6] = supported_codec;
+            assert_eq!(
+                parse_video_message(&supported)
+                    .expect("active v1 codec")
+                    .0
+                    .codec,
+                supported_codec
+            );
+        }
+        for unsupported_codec in [0, proto::codec::AV1, u8::MAX] {
+            let mut unsupported = valid.clone();
+            unsupported[6] = unsupported_codec;
+            assert!(parse_video_message(&unsupported).is_none());
+        }
+
+        for reserved_offset in [7, 28, 29, 30, 31] {
+            let mut noncanonical = valid.clone();
+            noncanonical[reserved_offset] = 1;
+            assert!(parse_video_message(&noncanonical).is_none());
+        }
+    }
+
+    fn composite_message(flags: u8) -> Vec<u8> {
+        PlaneHeader {
+            op: proto::plane::op::WEBGL_COMPOSITE,
+            plane_kind: proto::plane::kind::VIDEO,
+            flags,
+            plane_id: 7,
+            codec_or_format: proto::plane::webgl_composite::FORMAT_RGBA8,
+            z_order: 3,
+            width: 2,
+            height: 1,
+            hot_x: 0,
+            hot_y: 0,
+            pos_x: 0,
+            pos_y: 0,
+            payload_len: 8,
+        }
+        .message(&[100, 50, 25, 128, 4, 5, 6, 255])
+    }
+
+    #[test]
+    fn webgl_composite_accepts_only_canonical_metadata_before_conversion() {
+        for flags in [0, proto::plane::flags::PREMULTIPLIED] {
+            let message = composite_message(flags);
+            let (header, body) = parse_plane_message(&message).expect("framed composite");
+            assert_eq!(parse_webgl_composite_message(&message), Some((header, body)));
+        }
+
+        let mutations: &[(usize, &[u8])] = &[
+            (6, &[proto::plane::kind::CURSOR]),
+            (7, &[proto::plane::flags::VISIBLE]),
+            (12, &[2]),
+            (16, &0u16.to_le_bytes()),
+            (16, &4097u16.to_le_bytes()),
+            (20, &1u16.to_le_bytes()),
+            (22, &1u16.to_le_bytes()),
+            (24, &1i32.to_le_bytes()),
+            (28, &1i32.to_le_bytes()),
+        ];
+        for &(offset, replacement) in mutations {
+            let mut message = composite_message(0);
+            message[offset..offset + replacement.len()].copy_from_slice(replacement);
+            assert!(parse_plane_message(&message).is_some(), "generic plane framing");
+            assert!(parse_webgl_composite_message(&message).is_none());
+        }
+
+        let mut wrong_pixel_len = composite_message(0);
+        wrong_pixel_len.pop();
+        wrong_pixel_len[32..36].copy_from_slice(&7u32.to_le_bytes());
+        assert!(
+            parse_plane_message(&wrong_pixel_len).is_some(),
+            "short but exact generic plane"
+        );
+        assert!(parse_webgl_composite_message(&wrong_pixel_len).is_none());
+    }
+
+    #[test]
+    fn webgl_composite_converts_rgba_and_unpremultiplies_when_marked() {
+        let rgba = [50, 25, 100, 128, 4, 5, 6, 255, 9, 8, 7, 0];
+        let mut straight = [0; 12];
+        write_composite_bgra(&rgba, false, &mut straight);
+        assert_eq!(straight, [100, 25, 50, 128, 6, 5, 4, 255, 7, 8, 9, 0]);
+
+        let mut premultiplied = [0; 12];
+        write_composite_bgra(&rgba, true, &mut premultiplied);
+        assert_eq!(premultiplied, [199, 50, 100, 128, 6, 5, 4, 255, 0, 0, 0, 0]);
+    }
+
+    #[test]
+    fn plane_message_parser_requires_the_exact_declared_payload() {
+        let payload = [0x10, 0x20, 0x30, 0xff];
+        let header = PlaneHeader {
+            op: proto::plane::op::DEFINE,
+            plane_kind: proto::plane::kind::CURSOR,
+            flags: proto::plane::flags::VISIBLE,
+            plane_id: 0,
+            codec_or_format: 0,
+            z_order: 0,
+            width: 1,
+            height: 1,
+            hot_x: 0,
+            hot_y: 0,
+            pos_x: 3,
+            pos_y: 4,
+            payload_len: payload.len() as u32,
+        };
+        let exact = header.message(&payload);
+        let (parsed_header, parsed_body) =
+            parse_plane_message(&exact).expect("exactly framed plane message");
+        assert_eq!(parsed_header, header);
+        assert_eq!(parsed_body, payload);
+
+        assert!(parse_plane_message(&exact[..exact.len() - 1]).is_none());
+
+        let mut trailing = exact.clone();
+        trailing.push(0xee);
+        assert!(parse_plane_message(&trailing).is_none());
+
+        let mut impossible = header.message(&[]);
+        impossible[32..36].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert!(parse_plane_message(&impossible).is_none());
+
+        let mut unsupported_version = exact.clone();
+        unsupported_version[4] = proto::plane::VERSION.wrapping_add(1);
+        assert!(parse_plane_message(&unsupported_version).is_none());
+
+        let mut unknown_flags = exact.clone();
+        unknown_flags[7] = proto::plane::flags::KNOWN | 0x80;
+        assert!(parse_plane_message(&unknown_flags).is_none());
+
+        for reserved_offset in [14, 15] {
+            let mut noncanonical = exact.clone();
+            noncanonical[reserved_offset] = 1;
+            assert!(parse_plane_message(&noncanonical).is_none());
+        }
+    }
 
     /// [`write_bgra8`] must be openh264's own `write_rgba8` with the channels reordered and NOTHING
     /// else — same coefficients, same rounding, same alpha.

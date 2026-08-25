@@ -99,3 +99,9 @@ libvulkan_infinigpu = shared_library(
   gnu_symbol_visibility : 'hidden',
   install : true,
 )
+
+infinigpu_copy_bounds_test = executable(
+  'infinigpu_copy_bounds_test',
+  'infinigpu_copy_bounds_test.c',
+)
+test('infinigpu-copy-bounds', infinigpu_copy_bounds_test)

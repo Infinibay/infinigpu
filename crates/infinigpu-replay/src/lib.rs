@@ -1015,7 +1015,7 @@ fn map_blend_op(v: u32, default: vk::BlendOp) -> vk::BlendOp {
 
 /// Bytes per texel for the color formats the forwarded render path can target (roadmap item 9). The
 /// scanout is RGBA8 (4 B); GLES3 render targets add fp16 (8 B) and single/dual-channel variants.
-/// Unknown formats fall back to 4 (the RGBA8 scanout size) — a safe default for the present path.
+/// Unknown and block-compressed formats return 0 so no writeback size is ever guessed.
 fn format_bpp(format: vk::Format) -> u32 {
     match format {
         vk::Format::R8_UNORM | vk::Format::R8_UINT | vk::Format::R8_SINT => 1,
@@ -1048,7 +1048,7 @@ fn format_bpp(format: vk::Format) -> u32 {
         | vk::Format::BC4_SNORM_BLOCK
         | vk::Format::BC5_UNORM_BLOCK
         | vk::Format::BC5_SNORM_BLOCK => 0,
-        _ => 4,
+        _ => 0,
     }
 }
 
@@ -4260,12 +4260,83 @@ impl HostGpu {
         // OFF: capture-replay is a CHECKPOINT/Ray-tracing thing this stack does not use, and
         // multi-device is for cross-GPU shared BDA pointers this single-device path has no call to
         // make.
+        // VK_KHR_multiview was promoted to core 1.1, but enabling the extension name does not
+        // enable its feature bit. Query promoted feature support before requesting the bits: an
+        // extension name alone does not guarantee that its optional feature is supported, and
+        // blindly requesting either bit makes vkCreateDevice fail with ERROR_FEATURE_NOT_PRESENT.
+        let mut promoted11_supported = vk::PhysicalDeviceVulkan11Features::default();
+        let mut promoted12_supported = vk::PhysicalDeviceVulkan12Features::default();
+        let mut promoted13_supported = vk::PhysicalDeviceVulkan13Features::default();
+        let mut promoted_probe = vk::PhysicalDeviceFeatures2::default()
+            .push_next(&mut promoted11_supported)
+            .push_next(&mut promoted12_supported)
+            .push_next(&mut promoted13_supported);
+        unsafe { instance.get_physical_device_features2(physical, &mut promoted_probe) };
+        let required_promoted_features = [
+            (promoted11_supported.multiview, "Vulkan 1.1 multiview"),
+            (
+                promoted12_supported.scalar_block_layout,
+                "Vulkan 1.2 scalarBlockLayout",
+            ),
+            (
+                promoted12_supported.vulkan_memory_model,
+                "Vulkan 1.2 vulkanMemoryModel",
+            ),
+            (
+                promoted12_supported.vulkan_memory_model_device_scope,
+                "Vulkan 1.2 vulkanMemoryModelDeviceScope",
+            ),
+            (
+                promoted12_supported.separate_depth_stencil_layouts,
+                "Vulkan 1.2 separateDepthStencilLayouts",
+            ),
+            (
+                promoted12_supported.buffer_device_address,
+                "Vulkan 1.2 bufferDeviceAddress",
+            ),
+            (
+                promoted12_supported.draw_indirect_count,
+                "Vulkan 1.2 drawIndirectCount",
+            ),
+            (
+                promoted12_supported.timeline_semaphore,
+                "Vulkan 1.2 timelineSemaphore",
+            ),
+            (
+                promoted13_supported.dynamic_rendering,
+                "Vulkan 1.3 dynamicRendering",
+            ),
+            (
+                promoted13_supported.synchronization2,
+                "Vulkan 1.3 synchronization2",
+            ),
+            (promoted13_supported.maintenance4, "Vulkan 1.3 maintenance4"),
+            (
+                promoted13_supported.shader_integer_dot_product,
+                "Vulkan 1.3 shaderIntegerDotProduct",
+            ),
+        ];
+        if let Some((_, name)) = required_promoted_features
+            .iter()
+            .find(|(supported, _)| *supported != vk::TRUE)
+        {
+            return Err(format!(
+                "physical device does not support the {name} feature required by the guest replay path"
+            )
+            .into());
+        }
+        // Keep the base multiview bit in the device pNext chain; geometry/tessellation multiview
+        // remain disabled because no guest path advertises them.
+        let mut vk11 = vk::PhysicalDeviceVulkan11Features::default().multiview(true);
         let mut vk12 = vk::PhysicalDeviceVulkan12Features::default()
             .scalar_block_layout(true)
             .vulkan_memory_model(true)
             .vulkan_memory_model_device_scope(true)
             .separate_depth_stencil_layouts(true)
             .buffer_device_address(true)
+            // D3D12 ExecuteIndirect maps to vkCmdDrawIndirectCountKHR. The extension name loads
+            // the entry points, while this promoted core-1.2 bit authorizes their count-buffer path.
+            .draw_indirect_count(true)
             // VKD3D-Proton translates every D3D12 ID3D12Fence into a vkCreateSemaphore of type
             // VK_SEMAPHORE_TYPE_TIMELINE; without `timeline_semaphore` enabled the host would
             // have to emulate it via binary semaphores + wait fences, which works but loses the
@@ -4285,17 +4356,16 @@ impl HostGpu {
         // `VkPhysicalDeviceVulkan12Features` — only the KHR-EXT struct carries the bit. Universally
         // supported on Vulkan 1.2 drivers of the last several years (NVIDIA / RADV / ANV), so
         // requiring it narrows nothing this stack can otherwise run on.
-        // Zink's last two base requirements are the customBorderColor + lineRasterization EXT features.
-        // Query the device's SUPPORTED sub-features first and enable exactly those — enabling a
-        // sub-feature the driver does not report is a create-device error (never blindly-enable). The
-        // structs are query-filled then reused verbatim as the enable chain (supported == enabled).
-        let want_border = has_ext(ash::ext::custom_border_color::NAME);
-        let want_line = has_ext(ash::ext::line_rasterization::NAME);
+        // Custom-border color and line rasterization are optional guest paths. Extension-name
+        // presence only permits querying their feature structs; the individual bits still decide
+        // whether the complete path can be enabled.
+        let has_border_ext = has_ext(ash::ext::custom_border_color::NAME);
+        let has_line_ext = has_ext(ash::ext::line_rasterization::NAME);
         // ABI 0.34: VK_EXT_transform_feedback, the extension the guest ICD advertises to satisfy
         // Mesa's ES 3.0 gate. Without it enabled HERE the guest's capture would have nowhere to
         // replay: the forwarded model runs the app's pipeline on this device, so a feature the guest
         // claims and this device did not enable is a claim that cannot be honoured.
-        let want_xfb = has_ext(ash::ext::transform_feedback::NAME);
+        let has_xfb_ext = has_ext(ash::ext::transform_feedback::NAME);
         // **VK_EXT_extended_dynamic_state IS REQUIRED, so it is checked rather than gated.** The guest
         // ICD advertises it unconditionally (guest/icd/infinigpu_physical_device.c:118) for zink's
         // screen-creation check and the comment at infinigpu_cmd_buffer.c:1014 names EDS as the path
@@ -4569,22 +4639,100 @@ impl HostGpu {
                         advertises unconditionally (robustBufferAccess2 + robustImageAccess2)"
                 .into());
         }
-        // Query before enabling: the extension being present does not mean both sub-features are.
-        // Enabling an unreported one fails create_device with a bare ERROR_FEATURE_NOT_PRESENT, which
-        // says nothing about which feature or why it mattered.
+        // Query every extension Bool32 that may enter the device-creation pNext chain. Extension-name
+        // presence does not imply support for its feature bits; blindly requesting one turns a useful
+        // capability diagnosis into vkCreateDevice's bare ERROR_FEATURE_NOT_PRESENT.
+        let mut border_supported = vk::PhysicalDeviceCustomBorderColorFeaturesEXT::default();
+        let mut line_supported = vk::PhysicalDeviceLineRasterizationFeaturesEXT::default();
+        let mut xfb_supported = vk::PhysicalDeviceTransformFeedbackFeaturesEXT::default();
         let mut robust2_supported = vk::PhysicalDeviceRobustness2FeaturesEXT::default();
-        let mut robust2_probe =
-            vk::PhysicalDeviceFeatures2::default().push_next(&mut robust2_supported);
-        unsafe { instance.get_physical_device_features2(physical, &mut robust2_probe) };
-        if robust2_supported.robust_buffer_access2 != vk::TRUE
-            || robust2_supported.robust_image_access2 != vk::TRUE
-        {
-            return Err("physical device reports VK_EXT_robustness2 but not both of \
-                        robustBufferAccess2/robustImageAccess2, which the guest ICD advertises"
-                .into());
+        let mut eds_supported = vk::PhysicalDeviceExtendedDynamicStateFeaturesEXT::default();
+        let mut eds3_supported = vk::PhysicalDeviceExtendedDynamicState3FeaturesEXT::default();
+        let mut extension_probe = vk::PhysicalDeviceFeatures2::default()
+            .push_next(&mut robust2_supported)
+            .push_next(&mut eds_supported)
+            .push_next(&mut eds3_supported);
+        if has_border_ext {
+            extension_probe = extension_probe.push_next(&mut border_supported);
         }
-        // Enable the sub-features directly (the A5000 supports them); avoids a second
-        // get_physical_device_features2 query. create_device errors (not hangs) on an unsupported one.
+        if has_line_ext {
+            extension_probe = extension_probe.push_next(&mut line_supported);
+        }
+        if has_xfb_ext {
+            extension_probe = extension_probe.push_next(&mut xfb_supported);
+        }
+        unsafe { instance.get_physical_device_features2(physical, &mut extension_probe) };
+
+        let required_extension_features = [
+            (
+                robust2_supported.robust_buffer_access2,
+                "VK_EXT_robustness2 robustBufferAccess2",
+            ),
+            (
+                robust2_supported.robust_image_access2,
+                "VK_EXT_robustness2 robustImageAccess2",
+            ),
+            (
+                eds_supported.extended_dynamic_state,
+                "VK_EXT_extended_dynamic_state extendedDynamicState",
+            ),
+            (
+                eds3_supported.extended_dynamic_state3_alpha_to_coverage_enable,
+                "VK_EXT_extended_dynamic_state3 alphaToCoverageEnable",
+            ),
+            (
+                eds3_supported.extended_dynamic_state3_color_write_mask,
+                "VK_EXT_extended_dynamic_state3 colorWriteMask",
+            ),
+            (
+                eds3_supported.extended_dynamic_state3_color_blend_enable,
+                "VK_EXT_extended_dynamic_state3 colorBlendEnable",
+            ),
+            (
+                eds3_supported.extended_dynamic_state3_color_blend_equation,
+                "VK_EXT_extended_dynamic_state3 colorBlendEquation",
+            ),
+            (
+                eds3_supported.extended_dynamic_state3_polygon_mode,
+                "VK_EXT_extended_dynamic_state3 polygonMode",
+            ),
+            (
+                eds3_supported.extended_dynamic_state3_logic_op_enable,
+                "VK_EXT_extended_dynamic_state3 logicOpEnable",
+            ),
+            (
+                eds3_supported.extended_dynamic_state3_depth_clamp_enable,
+                "VK_EXT_extended_dynamic_state3 depthClampEnable",
+            ),
+            (
+                eds3_supported.extended_dynamic_state3_sample_mask,
+                "VK_EXT_extended_dynamic_state3 sampleMask",
+            ),
+            (
+                eds3_supported.extended_dynamic_state3_rasterization_samples,
+                "VK_EXT_extended_dynamic_state3 rasterizationSamples",
+            ),
+        ];
+        if let Some((_, name)) = required_extension_features
+            .iter()
+            .find(|(supported, _)| *supported != vk::TRUE)
+        {
+            return Err(format!(
+                "physical device does not support the {name} feature required by the guest replay path"
+            )
+            .into());
+        }
+
+        // Optional extension paths are enabled only when every bit this replay path requests is
+        // available. A partial feature set remains disabled rather than making device creation fail.
+        let want_border = has_border_ext
+            && border_supported.custom_border_colors == vk::TRUE
+            && border_supported.custom_border_color_without_format == vk::TRUE;
+        let want_line = has_line_ext
+            && line_supported.rectangular_lines == vk::TRUE
+            && line_supported.bresenham_lines == vk::TRUE;
+        let want_xfb = has_xfb_ext && xfb_supported.transform_feedback == vk::TRUE;
+
         let mut fborder = vk::PhysicalDeviceCustomBorderColorFeaturesEXT::default()
             .custom_border_colors(true)
             .custom_border_color_without_format(true);
@@ -4614,11 +4762,10 @@ impl HostGpu {
         // enables all of them at once; the per-state omission is declared in the pipeline below.
         let mut fxds = vk::PhysicalDeviceExtendedDynamicStateFeaturesEXT::default()
             .extended_dynamic_state(true);
-        // VK_EXT_extended_dynamic_state3 — per-attachment / per-sample dynamic state. The 30 fields
-        // below are public Bool32 fields (no builder methods in ash 0.38); the spec requires each
-        // one to be achievable on every device that exposes the EXT, so the required-check above
-        // is the gating contract. The same enum-name is the loader bound; the EXT name push below
-        // is what lets the create_device loader resolve the PFN table.
+        // VK_EXT_extended_dynamic_state3 — per-attachment / per-sample dynamic state. The requested
+        // fields below were individually verified by `eds3_supported`; the EXT name alone does not
+        // guarantee them. The same enum-name is the loader bound, so the EXT name push below is also
+        // required to resolve the PFN table.
         //
         // SELECTIVE ENABLE: only the bits that have a known driver, ICD, or replay consumer are
         // flipped on. The other 21 bits stay at their Default false values — same reasoning as the
@@ -4769,8 +4916,10 @@ impl HostGpu {
             .queue_priorities(&priorities);
         let qcis = [qci];
         // Features2 (core + the 1.2 + EXT chain) via pNext — mutually exclusive with `.enabled_features`.
-        let mut features2 =
-            vk::PhysicalDeviceFeatures2::default().features(core_features).push_next(&mut vk12);
+        let mut features2 = vk::PhysicalDeviceFeatures2::default()
+            .features(core_features)
+            .push_next(&mut vk11)
+            .push_next(&mut vk12);
         if want_border {
             features2 = features2.push_next(&mut fborder);
         }
@@ -14353,6 +14502,81 @@ fn cstr_from_arr(buf: &[c_char]) -> &CStr {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn guest_kernel_render_target_bpp_table_matches_replay() {
+        // Keep this table byte-for-byte equivalent to guest/linux/infinigpu.c::
+        // igpu_fwd_target_bpp. The kernel uses it to bound the guest BO before the host
+        // DMA-writes width*height*bpp bytes, so accepting a smaller value there than replay
+        // uses here would turn a format addition into an out-of-bounds write.
+        const KERNEL_TARGET_BPP: &[(u32, u32)] = &[
+            (0, 4),
+            (1, 1),
+            (2, 2),
+            (3, 2),
+            (4, 4),
+            (5, 8),
+            (6, 4),
+            (7, 8),
+            (8, 16),
+            (9, 4),
+            (10, 4),
+            (11, 4),
+            (14, 4),
+            (15, 4),
+            (16, 2),
+            (17, 4),
+            (18, 8),
+            (19, 16),
+            (20, 16),
+        ];
+
+        for &(tag, kernel_bpp) in KERNEL_TARGET_BPP {
+            let replay_bpp = super::format_bpp(super::map_tex_format(tag));
+            assert_eq!(
+                replay_bpp, kernel_bpp,
+                "guest kernel and host replay disagree for render-target tag {tag}"
+            );
+            assert_eq!(
+                infinigpu_abi::wire::tex_format::bytes_per_pixel(tag),
+                kernel_bpp,
+                "kernel table drifted from the wire ABI for render-target tag {tag}"
+            );
+        }
+
+        // Tags 12/13 have ordinary texel sizes but are sampled-only, while BC4/BC5 have no
+        // per-pixel size at all. The kernel target table must reject both families rather than
+        // accepting every texture format that replay can upload.
+        for tag in [12, 13] {
+            assert!(
+                !KERNEL_TARGET_BPP.iter().any(|&(target_tag, _)| target_tag == tag),
+                "sampled-only tag {tag} entered the kernel render-target table"
+            );
+            assert!(
+                !infinigpu_abi::wire::tex_format::is_color_target(tag),
+                "sampled-only tag {tag} became a wire render target"
+            );
+        }
+        for tag in 21..=24 {
+            assert!(
+                !KERNEL_TARGET_BPP.iter().any(|&(target_tag, _)| target_tag == tag),
+                "block-compressed tag {tag} entered the kernel render-target table"
+            );
+            assert!(
+                !infinigpu_abi::wire::tex_format::is_color_target(tag),
+                "block-compressed tag {tag} became a wire render target"
+            );
+        }
+        for tag in 21..=24 {
+            assert_eq!(super::format_bpp(super::map_tex_format(tag)), 0);
+            assert_eq!(infinigpu_abi::wire::tex_format::bytes_per_pixel(tag), 0);
+        }
+        assert_eq!(
+            super::format_bpp(ash::vk::Format::UNDEFINED),
+            0,
+            "host replay must not guess a writeback size for an unsupported VkFormat"
+        );
+    }
+
     #[test]
     fn convert_present_geometry_accepts_icd_scanout_with_row_padding() {
         super::validate_convert_present_geometry(1920, 1080, 8192, 8192 * 1080)

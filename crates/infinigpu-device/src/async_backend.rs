@@ -19,6 +19,7 @@ use std::array;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc::{self, SyncSender};
 use std::thread::{self, JoinHandle};
+use std::time::Instant;
 
 struct AsyncRegisters {
     global_status: AtomicU32,
@@ -520,7 +521,15 @@ fn run_worker(
 ) {
     let _alive = WorkerAlive(Arc::clone(&shared.alive));
     let mut shutdown = false;
-    while !shutdown && wake.recv().is_some() {
+    while !shutdown {
+        let now = Instant::now();
+        let woke = match engine.pending_cursor_wait(now) {
+            Some(wait) => wake.recv_timeout(wait),
+            None => wake.recv(),
+        };
+        if woke.is_none() && wake.is_closed() {
+            break;
+        }
         loop {
             let pending = shared.pending_contexts.swap(0, Ordering::AcqRel);
             if pending != 0 {
@@ -607,6 +616,13 @@ fn run_worker(
             if shutdown || shared.pending_contexts.load(Ordering::Acquire) == 0 {
                 break;
             }
+        }
+        if !shutdown {
+            // Drain freshly signalled guest work before timer maintenance: a hide, DEFINE, or WARP
+            // published at the deadline must supersede older coalesced state rather than be overtaken
+            // by it. On a timeout there is no ring work, so this still delivers the final MOVE/DEFINE
+            // without waiting for another doorbell.
+            engine.service_pending_cursor(Instant::now());
         }
     }
 }

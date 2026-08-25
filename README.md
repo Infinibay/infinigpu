@@ -17,6 +17,10 @@ Infinibay's `infinization` (hypervisor) and `infiniservice` (in-guest agent).
 > H2 sharing is best effort with no physical-isolation SLA. AMD/Intel, Windows/D3D, zero-copy,
 > complete Vulkan, 60 FPS and low latency are not certified without their own required bundles;
 > `INFRA_ERROR` never enables a claim.
+>
+> For an evidence-backed breakdown of what OpenGL, Vulkan, and DirectX workloads can use today, see
+> the [graphics API support matrix](docs/API-SUPPORT.md). Its percentages are engineering estimates,
+> not API conformance or certification scores.
 
 ## The problem it solves
 

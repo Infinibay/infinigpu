@@ -64,17 +64,31 @@
 <script type="module">
 // infiniPixel v0 browser client: parse the owned frame protocol off a WebSocket and
 // decode H.264 access units with WebCodecs (low-latency) onto a canvas.
-const MAGIC = 0x49504958, HDR = 32;
+const MAGIC = 0x49504958, HDR = 32, VIDEO_VERSION = 1;
+const VIDEO_FLAG_KEYFRAME = 1, VIDEO_FLAG_KNOWN = VIDEO_FLAG_KEYFRAME;
 // Plane-sideband magic ("XIPL"): cursor / future media on the same socket. Not a video frame —
 // routed to the cursor overlay below (never to WebCodecs). 36-byte header mirrors
 // `crates/infinigpu-pixel/src/lib.rs` PlaneHeader.
-const PLANE_MAGIC = 0x4c504958, PLANE_HDR = 36;
+const PLANE_MAGIC = 0x4c504958, PLANE_HDR = 36, PLANE_VERSION = 1;
 // WEBGL_COMPOSITE = 5 is v1 surface #5 (mirror of `infinigpu_pixel::proto::plane::op`):
 // an opaque GPU-composited frame the server forwards verbatim on the same datagram
 // surface the v0 echo uses; we promote its body into a separate <canvas id="composite">.
 const P_OP = { DEFINE: 1, MOVE: 2, DATA: 3, DESTROY: 4, WEBGL_COMPOSITE: 5 };
-const P_KIND_CURSOR = 1;
-const P_FLAG = { VISIBLE: 1, PREMULTIPLIED: 2 };
+const P_KIND_CURSOR = 1, P_KIND_VIDEO = 2;
+// Mirror infinigpu_pixel::proto::plane::cursor and the device DMA guard. Keep an explicit
+// payload ceiling as well as the geometry ceiling so malformed DEFINEs fail before allocation.
+const P_CURSOR_MAX_DIMENSION = 256;
+const P_CURSOR_MAX_PAYLOAD_BYTES = P_CURSOR_MAX_DIMENSION * P_CURSOR_MAX_DIMENSION * 4;
+// WebTransport DamageLane datagrams: outer x/y/w/h (u32 LE), then the independently
+// framed XIPD tile emitted by infinigpu_pixel::proto::damage. The datagram remains a
+// best-effort acceleration; reliable full video is always authoritative.
+const DAMAGE_RECT_HDR = 16, DAMAGE_PIXEL_HDR = 12, DAMAGE_MAX_DATAGRAM_BYTES = 1200;
+const DAMAGE_PIXEL_MAGIC = 0x44504958, DAMAGE_VERSION = 2, DAMAGE_FORMAT_BGRA8 = 1;
+// The current v1 WEBGL_COMPOSITE producer tags this raw RGBA8 surface with 1
+// (the same numeric value used for H.264 when this shared byte describes DATA).
+const P_COMPOSITE_FORMAT = 1;
+const P_FLAG = { VISIBLE: 1, PREMULTIPLIED: 2, WARP: 4, RELATIVE: 8 };
+const P_FLAG_KNOWN = P_FLAG.VISIBLE | P_FLAG.PREMULTIPLIED | P_FLAG.WARP | P_FLAG.RELATIVE;
 // 1-byte control-lane markers (mirror of `infinigpu_pixel::proto::control` in
 // crates/infinigpu-pixel/src/lib.rs). These arrive on the SAME sink as plane
 // sideband — WebSocket control merge, WebTransport control bidi — so we dispatch
@@ -84,9 +98,6 @@ const P_FLAG = { VISIBLE: 1, PREMULTIPLIED: 2 };
 // non-keyframe frames and wait for the keyframe rather than handing the
 // decoder stale deltas across its rebuild.
 const CONTROL_GDR_PRIME = 0xA1;
-const q = new URLSearchParams(location.search);
-const port = q.get('port') || '8090';
-const host = q.get('host') || location.hostname || '127.0.0.1';
 
 const dot = document.getElementById('dot');
 const canvas = document.getElementById('view');
@@ -140,7 +151,8 @@ function drawCursor() {
 // colors. Fail-closed: reject implausible dims or a body shorter than width*height*4.
 function buildSprite(u8, off, w, h, premultiplied) {
   const need = w * h * 4;
-  if (w <= 0 || h <= 0 || w > 1024 || h > 1024 || u8.length - off < need) return null;
+  if (w <= 0 || h <= 0 || w > P_CURSOR_MAX_DIMENSION || h > P_CURSOR_MAX_DIMENSION ||
+      need > P_CURSOR_MAX_PAYLOAD_BYTES || u8.length - off < need) return null;
   const img = new ImageData(w, h);
   const d = img.data;
   for (let i = 0; i < w * h; i++) {
@@ -162,38 +174,162 @@ function buildSprite(u8, off, w, h, premultiplied) {
   return c;
 }
 
+// Return the body only when this WebSocket message exactly matches PlaneHeader.payload_len.
+// Plane updates are atomic messages; accepting a prefix or undeclared suffix could otherwise mutate
+// cursor/composite state from malformed input.
+function exactPlanePayload(dv, u8) {
+  if (u8.length < PLANE_HDR) return null;
+  // Reject encodings this client cannot interpret before any plane state changes.
+  if (u8[4] !== PLANE_VERSION || (u8[7] & ~P_FLAG_KNOWN) !== 0 || u8[14] !== 0 || u8[15] !== 0) return null;
+  const plen = dv.getUint32(32, true);
+  if (u8.length !== PLANE_HDR + plen) return null;
+  return u8.subarray(PLANE_HDR);
+}
+
+// ImageData stores straight-alpha RGBA. Plane producers may instead send the
+// GPU-native premultiplied representation selected by PREMULTIPLIED; undo that
+// multiplication before putImageData or translucent colors are multiplied by
+// alpha a second time when the canvas is composited. Unmarked bodies are copied
+// byte-for-byte, preserving the straight-alpha wire path.
+function copyCompositeRgba(source, target, premultiplied) {
+  target.set(source);
+  if (!premultiplied) return;
+  for (let i = 0; i < target.length; i += 4) {
+    const a = target[i + 3];
+    if (a === 0) {
+      target[i] = 0;
+      target[i + 1] = 0;
+      target[i + 2] = 0;
+    } else if (a !== 255) {
+      target[i] = Math.min(255, Math.round(target[i] * 255 / a));
+      target[i + 1] = Math.min(255, Math.round(target[i + 1] * 255 / a));
+      target[i + 2] = Math.min(255, Math.round(target[i + 2] * 255 / a));
+    }
+  }
+}
+
+function canonicalCompositeGeometry(dv, u8, bodyLength) {
+  const flags = u8[7];
+  // Composite bodies are full-frame raw RGBA8 video planes. Cursor-only state
+  // (visibility, warp, relative motion, hotspot and position) is nonsensical here;
+  // reject it instead of silently assigning meaning to a future wire encoding.
+  // plane_id and z_order remain producer-selected for multiple composited surfaces;
+  // this v1 canvas renders the latest accepted surface regardless of those values.
+  if (u8[6] !== P_KIND_VIDEO || u8[12] !== P_COMPOSITE_FORMAT ||
+      (flags & ~P_FLAG.PREMULTIPLIED) !== 0 ||
+      dv.getUint16(20, true) !== 0 || dv.getUint16(22, true) !== 0 ||
+      dv.getInt32(24, true) !== 0 || dv.getInt32(28, true) !== 0) return null;
+  const w = dv.getUint16(16, true), h = dv.getUint16(18, true);
+  const need = w * h * 4;
+  if (w === 0 || h === 0 || w > 4096 || h > 4096 || bodyLength !== need) return null;
+  return { w, h };
+}
+
+// Mirror infinigpu_pixel::parse_cursor_message. Generic plane framing is not
+// enough: each cursor operation has a distinct canonical header. Validate it
+// before allocating a sprite or changing visibility/position state.
+function canonicalCursorMetadata(dv, u8, bodyLength) {
+  const op = u8[5], flags = u8[7];
+  if (u8[6] !== P_KIND_CURSOR || dv.getUint32(8, true) !== 0 || u8[13] !== 0 ||
+      (flags & (P_FLAG.VISIBLE | P_FLAG.RELATIVE)) ===
+        (P_FLAG.VISIBLE | P_FLAG.RELATIVE)) return null;
+
+  const w = dv.getUint16(16, true), h = dv.getUint16(18, true);
+  const hotX = dv.getUint16(20, true), hotY = dv.getUint16(22, true);
+  if (op === P_OP.DEFINE) {
+    if (u8[12] !== 1 || w === 0 || h === 0 ||
+        w > P_CURSOR_MAX_DIMENSION || h > P_CURSOR_MAX_DIMENSION ||
+        bodyLength > P_CURSOR_MAX_PAYLOAD_BYTES ||
+        hotX >= w || hotY >= h || bodyLength !== w * h * 4) return null;
+    return { op, w, h };
+  }
+  if (op === P_OP.MOVE) {
+    if (u8[12] !== 0 || w !== 0 || h !== 0 || bodyLength !== 0) return null;
+    return { op, w, h };
+  }
+  if (op === P_OP.DESTROY) {
+    if (flags !== 0 || u8[12] !== 0 || w !== 0 || h !== 0 || hotX !== 0 || hotY !== 0 ||
+        dv.getInt32(24, true) !== 0 || dv.getInt32(28, true) !== 0 || bodyLength !== 0) return null;
+    return { op, w, h };
+  }
+  return null;
+}
+
+// Parse one complete DamageLane datagram without mutating canvas state. The tile
+// must fit the currently decoded full frame; a stale/out-of-order tile from an old
+// resolution is therefore dropped rather than resizing the authoritative surface.
+function parseDamageDatagram(u8, frameWidth, frameHeight) {
+  if (!(u8 instanceof Uint8Array) || u8.length < DAMAGE_RECT_HDR + DAMAGE_PIXEL_HDR ||
+      u8.length > DAMAGE_MAX_DATAGRAM_BYTES || frameWidth <= 0 || frameHeight <= 0) return null;
+  const dv = new DataView(u8.buffer, u8.byteOffset, u8.byteLength);
+  const x = dv.getUint32(0, true), y = dv.getUint32(4, true);
+  const w = dv.getUint32(8, true), h = dv.getUint32(12, true);
+  if (w === 0 || h === 0 || x > frameWidth || y > frameHeight ||
+      w > frameWidth - x || h > frameHeight - y ||
+      dv.getUint32(DAMAGE_RECT_HDR, true) !== DAMAGE_PIXEL_MAGIC ||
+      u8[DAMAGE_RECT_HDR + 4] !== DAMAGE_VERSION ||
+      u8[DAMAGE_RECT_HDR + 5] !== DAMAGE_FORMAT_BGRA8 ||
+      u8[DAMAGE_RECT_HDR + 6] !== 0 || u8[DAMAGE_RECT_HDR + 7] !== 0) return null;
+  const pixels = w * h;
+  // Frame bounds above constrain the product to the canvas's finite dimensions;
+  // still require an exact integer byte count before accepting the body.
+  const pixelBytes = pixels * 4;
+  if (!Number.isSafeInteger(pixelBytes) ||
+      u8.length !== DAMAGE_RECT_HDR + DAMAGE_PIXEL_HDR + pixelBytes) return null;
+  const baseFrameSeq = dv.getUint32(DAMAGE_RECT_HDR + 8, true);
+  return { x, y, w, h, baseFrameSeq,
+    pixels: u8.subarray(DAMAGE_RECT_HDR + DAMAGE_PIXEL_HDR) };
+}
+
+function applyDamageDatagram(u8) {
+  // A tile is valid only while the exact reliable frame it was cut from still owns the canvas.
+  // QUIC datagrams may be delayed or reordered independently of the WebSocket video lane.
+  if (decoded === 0 || renderedFrameSeq === null) return false;
+  const tile = parseDamageDatagram(u8, canvas.width, canvas.height);
+  if (tile === null || tile.baseFrameSeq !== renderedFrameSeq) return false;
+  const img = ctx.createImageData(tile.w, tile.h);
+  for (let i = 0; i < tile.w * tile.h; i++) {
+    const s = i * 4;
+    img.data[s] = tile.pixels[s + 2];
+    img.data[s + 1] = tile.pixels[s + 1];
+    img.data[s + 2] = tile.pixels[s];
+    img.data[s + 3] = tile.pixels[s + 3];
+  }
+  ctx.putImageData(img, tile.x, tile.y);
+  return true;
+}
+
 function handlePlane(dv, u8) {
-  if (u8.length < PLANE_HDR) return;
+  const body = exactPlanePayload(dv, u8);
+  if (body === null) return;
   const op = u8[5], kind = u8[6], flags = u8[7];
-  // v1 surface #5 (WEBGL_COMPOSITE). BEFORE the kind filter — the body is an opaque
-  // GPU-composited frame, not a per-kind sprite. RGBA straight-alpha of w*h*4 bytes;
-  // premultiplied-blend handling is a follow-on (mirrors the cursor's PREMULTIPLIED
-  // flag). Fail-closed on implausible dims or a body shorter than width*height*4.
+  // v1 surface #5 (WEBGL_COMPOSITE). BEFORE the cursor-kind filter — the body is
+  // a GPU-composited frame, not a sprite. Validate every op-specific field before
+  // resizing the canvas, allocating ImageData, or otherwise mutating visual state.
   if (op === P_OP.WEBGL_COMPOSITE) {
-    const w = dv.getUint16(16, true), h = dv.getUint16(18, true);
-    const need = w * h * 4;
-    if (w > 0 && h > 0 && w <= 4096 && h <= 4096 && u8.length - PLANE_HDR >= need) {
+    const geometry = canonicalCompositeGeometry(dv, u8, body.length);
+    if (geometry !== null) {
+      const { w, h } = geometry;
       if (compositeCanvas.width !== w) compositeCanvas.width = w;
       if (compositeCanvas.height !== h) compositeCanvas.height = h;
       const img = ccomctx.createImageData(w, h);
-      img.data.set(u8.subarray(PLANE_HDR, PLANE_HDR + need));
+      copyCompositeRgba(body, img.data, (flags & P_FLAG.PREMULTIPLIED) !== 0);
       ccomctx.putImageData(img, 0, 0);
     }
     return;
   }
-  if (kind !== P_KIND_CURSOR) return;            // video plane (DATA) not handled here
+  const cursorMetadata = canonicalCursorMetadata(dv, u8, body.length);
+  if (cursorMetadata === null) return;            // video/DATA/unknown or malformed cursor op
   const visible = (flags & P_FLAG.VISIBLE) !== 0;
   const posX = dv.getInt32(24, true), posY = dv.getInt32(28, true);
-  if (op === P_OP.DEFINE) {
-    const w = dv.getUint16(16, true), h = dv.getUint16(18, true);
-    const sprite = buildSprite(u8, PLANE_HDR, w, h, (flags & P_FLAG.PREMULTIPLIED) !== 0);
+  if (cursorMetadata.op === P_OP.DEFINE) {
+    const { w, h } = cursorMetadata;
+    const sprite = buildSprite(body, 0, w, h, (flags & P_FLAG.PREMULTIPLIED) !== 0);
     if (sprite) cur = { sprite, posX, posY, visible };
-  } else if (op === P_OP.MOVE) {
+  } else if (cursorMetadata.op === P_OP.MOVE) {
     if (cur) { cur.posX = posX; cur.posY = posY; cur.visible = visible; }
-  } else if (op === P_OP.DESTROY) {
-    if (cur) cur.visible = false;
   } else {
-    return; // DATA / unknown — nothing to draw
+    if (cur) cur.visible = false;                 // canonical DESTROY
   }
   syncCursorCanvasSize();
   drawCursor();
@@ -205,8 +341,34 @@ if (!('VideoDecoder' in window)) {
   throw new Error('no WebCodecs');
 }
 
-let decoder = null, configured = false;
+let decoder = null, configured = false, activeCodecId = null;
 let bytes = 0, frames = 0, decoded = 0, dropped = 0;
+// Sequence of the full frame that currently owns the video canvas. Set only from decoder output,
+// not when an encoded chunk is queued, because WebCodecs may still be rendering an older frame.
+let renderedFrameSeq = null;
+// Correlate decoder output by the timestamp WebCodecs copies from EncodedVideoChunk to VideoFrame.
+// A FIFO is incorrect: a decoder may consume a chunk without producing an output frame, shifting
+// every later sequence. Keep the server PTS when available, disambiguate duplicates, and cap stale
+// entries left by suppressed outputs so a faulty decoder cannot grow browser memory indefinitely.
+const MAX_PENDING_FRAME_SEQS = 64;
+let pendingFrameSeqs = new Map();
+function rememberFrameSequence(preferredTimestamp, frameSeq) {
+  let timestamp = Number.isSafeInteger(preferredTimestamp) ? preferredTimestamp : 0;
+  while (pendingFrameSeqs.has(timestamp)) {
+    timestamp = timestamp === Number.MAX_SAFE_INTEGER ? Number.MIN_SAFE_INTEGER : timestamp + 1;
+  }
+  pendingFrameSeqs.set(timestamp, frameSeq);
+  while (pendingFrameSeqs.size > MAX_PENDING_FRAME_SEQS) {
+    pendingFrameSeqs.delete(pendingFrameSeqs.keys().next().value);
+  }
+  return timestamp;
+}
+function takeFrameSequence(timestamp) {
+  if (!pendingFrameSeqs.has(timestamp)) return null;
+  const frameSeq = pendingFrameSeqs.get(timestamp);
+  pendingFrameSeqs.delete(timestamp);
+  return frameSeq;
+}
 // Resync state. `dropping` mirrors the SERVER's ClientQueue discipline exactly (infinigpu-pixel:
 // shed the backlog, re-admit only at a keyframe) — see the comment on decodeGate() below.
 let dropping = false, lastSeq = -1;
@@ -224,24 +386,41 @@ const MAX_DECODE_QUEUE = 6;
 
 // Build the WebCodecs codec string from the SPS (profile/constraints/level).
 function codecFromSps(au) {
-  for (let i = 0; i + 5 < au.length; i++) {
-    if (au[i] === 0 && au[i + 1] === 0 && au[i + 2] === 1 && (au[i + 3] & 0x1f) === 7) {
+  // A complete SPS prefix is start-code + NAL header + profile/constraints/level.
+  // Four-byte Annex-B start codes are found at their second zero by this scan.
+  // Decode the complete one-byte H.264 NAL header: forbidden_zero_bit must be
+  // clear and an SPS must carry a nonzero nal_ref_idc (values 1 through 3).
+  for (let i = 0; i + 6 < au.length; i++) {
+    const nalHeader = au[i + 3];
+    const nalRefIdc = (nalHeader >>> 5) & 0x03;
+    const isSps = (nalHeader & 0x80) === 0 && nalRefIdc !== 0 && (nalHeader & 0x1f) === 7;
+    if (au[i] === 0 && au[i + 1] === 0 && au[i + 2] === 1 && isSps) {
       return 'avc1.' + hex2(au[i + 4]) + hex2(au[i + 5]) + hex2(au[i + 6]);
     }
   }
   return 'avc1.42e01e'; // baseline 3.0 fallback
 }
 
-// HEVC NAL header is 2 bytes; NAL type lives in bits [6:1] of byte 0, so type 33 (SPS)
-// is the byte 0x42. Same role as the H.264 SPS scan but with a 2-byte header.
-const HEVC_SPS_NAL_BYTE = 0x42;
+// HEVC NAL headers are 2 bytes: forbidden_zero_bit, nal_unit_type, nuh_layer_id,
+// and nuh_temporal_id_plus1. Select only base-layer SPS_NUT (type 33), but accept
+// every legal temporal ID (1..7); matching literal 0x42 0x01 incorrectly rejected
+// otherwise-canonical SPS units with temporal_id_plus1 greater than one.
+const HEVC_NAL_SPS = 33;
+const HEVC_CODEC_FALLBACK = 'hev1.1.6.L93.B0';
+function isBaseLayerHevcSpsHeader(byte0, byte1) {
+  const forbidden = byte0 >>> 7;
+  const nalType = (byte0 >>> 1) & 0x3f;
+  const layerId = ((byte0 & 1) << 5) | (byte1 >>> 3);
+  const temporalIdPlus1 = byte1 & 0x07;
+  return forbidden === 0 && nalType === HEVC_NAL_SPS && layerId === 0 && temporalIdPlus1 !== 0;
+}
 function findHevcSps(au) {
   for (let i = 0; i + 4 < au.length; i++) {
     let off;
     if (au[i] === 0 && au[i + 1] === 0 && au[i + 2] === 0 && au[i + 3] === 1) off = i + 4;
     else if (au[i] === 0 && au[i + 1] === 0 && au[i + 2] === 1)                 off = i + 3;
     else continue;
-    if (off + 1 < au.length && au[off] === HEVC_SPS_NAL_BYTE && au[off + 1] === 0x01) {
+    if (off + 1 < au.length && isBaseLayerHevcSpsHeader(au[off], au[off + 1])) {
       return off + 2; // skip the 2-byte NAL header, point at the SPS RBSP
     }
   }
@@ -251,36 +430,87 @@ function findHevcSps(au) {
 // Build the WebCodecs `hev1.*` codec string from the HEVC SPS profile_tier_level.
 // Mirrors codecFromSps: returns a sane main-profile fallback when no SPS is present,
 // so a missing-VPS stream still configures the decoder instead of failing closed.
+function hevcRbspFrom(au, off) {
+  const rbsp = [];
+  let zeroRun = 0;
+  for (let i = off; i < au.length; i++) {
+    const b = au[i];
+    // Annex-B inserts 0x03 after two zero bytes so an RBSP cannot accidentally
+    // contain a start code. It is transport syntax, not part of SPS fields.
+    if (zeroRun >= 2 && b === 0x03 && i + 1 < au.length && au[i + 1] <= 0x03) {
+      continue;
+    }
+    rbsp.push(b);
+    zeroRun = b === 0 ? zeroRun + 1 : 0;
+  }
+  return rbsp;
+}
+
 function hevcStringFromSps(au) {
   const sps = findHevcSps(au);
-  if (sps < 0) return 'hev1.1.6.L93.B0'; // main / L3.1 / constraint 0xB0 fallback
+  if (sps < 0) return HEVC_CODEC_FALLBACK; // main / L3.1 / constraint 0xB0 fallback
+  const rbsp = hevcRbspFrom(au, sps);
+  // profile_tier_level starts after the 8-bit SPS prefix and occupies 96 bits.
+  // Reject a truncated RBSP instead of letting undefined byte reads coerce to zero.
+  if (rbsp.length < 13) return HEVC_CODEC_FALLBACK;
   const bit = (pos) => {
-    const b = au[(pos >> 3) + sps];
+    const b = rbsp[pos >> 3];
     return (b >> (7 - (pos & 7))) & 1;
   };
   let p = 0;
-  const readBits = (n) => { let v = 0; for (let k = 0; k < n; k++) v = (v << 1) | bit(p + k); p += n; return v; };
+  // JavaScript bitwise operators coerce through a signed 32-bit integer. Keep
+  // every SPS field exact with BigInt so compatibility bit 31 and all 48
+  // constraint bits survive into the codec string.
+  const readBits = (n) => {
+    let v = 0n;
+    for (let k = 0; k < n; k++) v = (v << 1n) | BigInt(bit(p + k));
+    p += n;
+    return v;
+  };
   readBits(4);                              // sps_video_parameter_set_id
   readBits(3);                              // sps_max_sub_layers_minus1
   readBits(1);                              // sps_temporal_id_nesting_flag
-  readBits(2);                              // general_profile_space
+  const profileSpace = Number(readBits(2)); // general_profile_space: 0, A, B, or C
   const tier = readBits(1);                 // general_tier_flag
   const profileIdc = readBits(5);           // general_profile_idc
   const compat = readBits(32);              // general_profile_compatibility_flags
   const constraint = readBits(48);          // general_constraint_indicator_flags
   const levelIdc = readBits(8);             // general_level_idc
-  const hex = (n, w) => n.toString(16).padStart(w, '0').toUpperCase();
-  return 'hev1.' + profileIdc.toString(16).toUpperCase() + '.' + hex(compat, 8)
-       + '.' + (tier ? 'H' : 'L') + levelIdc + '.' + hex(constraint, 12);
+
+  // ISO/IEC 14496-15 writes compatibility flags in profile-number order:
+  // bit 31 (profile 1) becomes bit 0 of the hexadecimal codec parameter.
+  let canonicalCompat = 0n;
+  for (let i = 0n; i < 32n; i++) canonicalCompat |= ((compat >> i) & 1n) << (31n - i);
+  const profilePrefix = ['', 'A', 'B', 'C'][profileSpace];
+
+  // Constraint bytes stay in transmission order, but canonical codec strings
+  // omit trailing zero bytes. Each retained byte is a separate dot component.
+  const constraintBytes = [];
+  for (let shift = 40n; shift >= 0n; shift -= 8n) {
+    constraintBytes.push(Number((constraint >> shift) & 0xffn));
+  }
+  while (constraintBytes.length > 0 && constraintBytes.at(-1) === 0) constraintBytes.pop();
+  const constraints = constraintBytes.map((b) => b.toString(16).padStart(2, '0').toUpperCase());
+
+  return 'hev1.' + profilePrefix + profileIdc + '.' + canonicalCompat.toString(16).toUpperCase()
+       + '.' + (tier ? 'H' : 'L') + levelIdc
+       + (constraints.length ? '.' + constraints.join('.') : '');
 }
 
 // Wire codec ids — mirror of `infinigpu_pixel::proto::codec` (lib.rs:51-60).
 const WIRE_CODEC_H264 = 1, WIRE_CODEC_HEVC = 2;
+function isSupportedVideoCodec(codecId) {
+  return codecId === WIRE_CODEC_H264 || codecId === WIRE_CODEC_HEVC;
+}
 function codecStringFor(au, codecId) {
   if (codecId === WIRE_CODEC_HEVC) return hevcStringFromSps(au);
-  // WIRE_CODEC_H264 and any unknown id: H.264 is the safer default (avc1.42e01e is a
-  // valid baseline config that WebCodecs will accept; HEVC fallback is wrong).
-  return codecFromSps(au);
+  return codecFromSps(au); // exactVideoPayload has already proved this is H.264.
+}
+
+const CODEC_ACTION = { KEEP: 0, WAIT_FOR_KEYFRAME: 1, RESET_ON_KEYFRAME: 2 };
+function codecTransitionAction(activeCodecId, incomingCodecId, keyframe) {
+  if (activeCodecId === null || activeCodecId === incomingCodecId) return CODEC_ACTION.KEEP;
+  return keyframe ? CODEC_ACTION.RESET_ON_KEYFRAME : CODEC_ACTION.WAIT_FOR_KEYFRAME;
 }
 
 /* Tear the decoder down so the next keyframe builds a fresh one.
@@ -291,6 +521,11 @@ function codecStringFor(au, codecId) {
  * still holding the previous session's parameter sets and reference pictures. A decoder cannot
  * report that as an error — it decodes deltas against the wrong picture and returns frames. */
 function resetDecoder(why) {
+  activeCodecId = null;
+  // Invalidate damage ownership even if configuration failed or the decoder callback already
+  // cleared itself. No tile from the superseded generation may touch the surviving canvas.
+  renderedFrameSeq = null;
+  pendingFrameSeqs.clear();
   if (!configured) return;
   try { decoder.close(); } catch (e) { /* already closed by an error callback */ }
   decoder = null;
@@ -299,39 +534,329 @@ function resetDecoder(why) {
   show('Resyncing (' + why + ')…');
 }
 
-function ensureDecoder(codecString) {
-  if (configured) return;
-  configured = true;
-  el('codec').textContent = codecString;
-  decoder = new VideoDecoder({
-    output: (frame) => {
-      if (canvas.width !== frame.displayWidth) canvas.width = frame.displayWidth;
-      if (canvas.height !== frame.displayHeight) canvas.height = frame.displayHeight;
-      ctx.drawImage(frame, 0, 0);
-      frame.close();
-      // Keep the cursor overlay sized to the video; a resize clears it, so redraw.
-      if (syncCursorCanvasSize()) drawCursor();
-      decoded++;
-    },
-    error: (e) => {
-      dot.className = 'dot err';
-      show('Decoder error: ' + e.message);
-      // The decoder is dead after an error callback; without this the stream stays frozen forever
-      // because `configured` was latched and every later chunk goes to a closed decoder.
-      resetDecoder('decoder error');
-    },
-  });
-  // Annex-B input (no description); optimize for low latency.
-  decoder.configure({ codec: codecString, optimizeForLatency: true, hardwareAcceleration: 'prefer-hardware' });
+function decoderCallbackOwnsSession(candidate, activeDecoder) {
+  return candidate !== null && candidate === activeDecoder;
 }
 
-const ws = new WebSocket(`ws://${host}:${port}`);
-ws.binaryType = 'arraybuffer';
-ws.onopen = () => { dot.className = 'dot live'; show('Waiting for a keyframe…'); };
-ws.onclose = () => { dot.className = 'dot'; show('Disconnected. Is <code>infinigpu-pixel-demo</code> running on port ' + port + '?'); };
-ws.onerror = () => { dot.className = 'dot err'; show('Cannot reach <code>ws://' + host + ':' + port + '</code>.'); };
+function renderDecodedFrame(frame) {
+  try {
+    const frameSeq = takeFrameSequence(frame.timestamp);
+    if (canvas.width !== frame.displayWidth) canvas.width = frame.displayWidth;
+    if (canvas.height !== frame.displayHeight) canvas.height = frame.displayHeight;
+    ctx.drawImage(frame, 0, 0);
+    renderedFrameSeq = frameSeq ?? null;
+    // Keep the cursor overlay sized to the video; a resize clears the canvas → redraw.
+    if (syncCursorCanvasSize()) drawCursor();
+    decoded++;
+  } finally {
+    // WebCodecs frames own scarce decoder/GPU resources. Release them even when
+    // canvas rendering or cursor-overlay maintenance throws.
+    frame.close();
+  }
+}
 
-ws.onmessage = (ev) => {
+function ensureDecoder(codecString, codecId) {
+  if (configured) return true;
+
+  // Build the decoder transactionally. Both construction and configure() may throw
+  // synchronously (for example when the browser advertises WebCodecs but rejects the
+  // selected profile). Do not publish a half-configured decoder or latch its codec:
+  // the next keyframe must be able to retry with a fresh instance.
+  let candidate = null;
+  try {
+    candidate = new VideoDecoder({
+      output: (frame) => {
+        // A replaced decoder may still deliver an already-decoded frame. It no longer
+        // owns the canvas or counters, but every delivered VideoFrame must be closed.
+        if (!decoderCallbackOwnsSession(candidate, decoder)) {
+          frame.close();
+          return;
+        }
+        renderDecodedFrame(frame);
+      },
+      error: (e) => {
+        // close()/replacement can deliver an old decoder's error asynchronously. That
+        // callback no longer owns global session state and must not tear down its successor.
+        if (!decoderCallbackOwnsSession(candidate, decoder)) return;
+        dot.className = 'dot err';
+        show('Decoder error: ' + e.message);
+        // The active decoder is dead after an error callback; without this the stream stays frozen
+        // because `configured` was latched and every later chunk goes to a closed decoder.
+        resetDecoder('decoder error');
+      },
+    });
+    // Annex-B input (no description); optimize for low latency.
+    candidate.configure({ codec: codecString, optimizeForLatency: true, hardwareAcceleration: 'prefer-hardware' });
+  } catch (e) {
+    if (candidate) {
+      try { candidate.close(); } catch (closeError) { /* configure may already have closed it */ }
+    }
+    decoder = null;
+    configured = false;
+    activeCodecId = null;
+    dropping = false;
+    dot.className = 'dot err';
+    show('Decoder configuration failed: ' + e.message + '. Waiting for a keyframe to retry…');
+    return false;
+  }
+
+  decoder = candidate;
+  configured = true;
+  activeCodecId = codecId;
+  el('codec').textContent = codecString;
+  return true;
+}
+
+// Return the access unit only when this WebSocket message is exactly the canonical v1 frame
+// advertised by its header. Kept as a small pure function so the trust boundary can be tested
+// without a browser or decoder. Reject malformed encodings before sequence/decoder state changes.
+function exactVideoPayload(u8, plen) {
+  if (u8.length < HDR || u8[4] !== VIDEO_VERSION || (u8[5] & ~VIDEO_FLAG_KNOWN) !== 0 ||
+      !isSupportedVideoCodec(u8[6]) || u8[7] !== 0 ||
+      u8[28] !== 0 || u8[29] !== 0 || u8[30] !== 0 || u8[31] !== 0 ||
+      u8.length !== HDR + plen) return null;
+  return u8.subarray(HDR);
+}
+
+function canonicalEndpointHost(value) {
+  if (typeof value !== 'string' || value.length === 0 || value.trim() !== value ||
+      /[\s\\/?#@%]/u.test(value)) return null;
+
+  // URL.host needs brackets around an IPv6 literal. Accept either query spelling,
+  // but never interpret a colon as an embedded DNS port or user-info separator.
+  const candidate = value.includes(':') && !(value.startsWith('[') && value.endsWith(']'))
+    ? `[${value}]`
+    : value;
+  try {
+    const parsed = new URL(`https://${candidate}/`);
+    if (parsed.username || parsed.password || parsed.port || parsed.pathname !== '/' ||
+        parsed.search || parsed.hash) return null;
+  } catch (error) {
+    if (error instanceof TypeError) return null;
+    throw error;
+  }
+  return candidate;
+}
+
+function canonicalEndpointPort(value) {
+  if (typeof value !== 'string' || !/^[1-9][0-9]{0,4}$/.test(value)) return null;
+  return Number(value) <= 65535 ? value : null;
+}
+
+function canonicalWebTransportPath(value) {
+  if (typeof value !== 'string' || !/^\/[A-Za-z0-9._~!$&'()*+,;=:@/-]*$/.test(value) ||
+      value.startsWith('//') || /(?:^|\/)\.{1,2}(?:\/|$)/.test(value)) return null;
+  return value;
+}
+
+function canonicalSha256Fingerprint(value) {
+  return typeof value === 'string' && /^[0-9A-Fa-f]{64}$/.test(value) ? value : null;
+}
+
+function parseTransportQuery(params, pageLocation) {
+  for (const name of ['host', 'port', 'wtport', 'wtpath', 'fingerprint']) {
+    if (params.getAll(name).length > 1) throw new TypeError(`Repeated transport parameter: ${name}`);
+  }
+
+  const rawHost = params.has('host') ? params.get('host') : (pageLocation.hostname || '127.0.0.1');
+  const rawPort = params.has('port') ? params.get('port') : '8090';
+  const rawWtPort = params.has('wtport') ? params.get('wtport') : null;
+  const rawWtPath = params.has('wtpath') ? params.get('wtpath') : '/';
+  const rawFingerprint = params.has('fingerprint') ? params.get('fingerprint') : null;
+  const host = canonicalEndpointHost(rawHost);
+  const port = canonicalEndpointPort(rawPort);
+  const wtPort = rawWtPort === null ? null : canonicalEndpointPort(rawWtPort);
+  const wtPath = canonicalWebTransportPath(rawWtPath);
+  const wtFingerprint = rawFingerprint === null ? null : canonicalSha256Fingerprint(rawFingerprint);
+  if (host === null || port === null || (rawWtPort !== null && wtPort === null) ||
+      wtPath === null || (rawFingerprint !== null && wtFingerprint === null)) {
+    throw new TypeError('Invalid transport endpoint configuration');
+  }
+  return { host, port, wtPort, wtPath, wtFingerprint };
+}
+
+function websocketEndpoint(pageLocation, endpointHost, endpointPort) {
+  const scheme = pageLocation.protocol === 'https:' ? 'wss' : 'ws';
+  return `${scheme}://${endpointHost}:${endpointPort}`;
+}
+
+function webTransportEndpoint(endpointHost, endpointPort, endpointPath) {
+  return `https://${endpointHost}:${endpointPort}${endpointPath}`;
+}
+
+function escapeHtml(text) {
+  const entities = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' };
+  return text.replace(/[&<>"']/g, (character) => entities[character]);
+}
+
+function connectionErrorMessage(endpoint) {
+  return `Cannot reach <code>${escapeHtml(endpoint)}</code>.`;
+}
+
+function transportConfigurationErrorMessage(error) {
+  const detail = error instanceof Error ? error.message : String(error);
+  return `Invalid transport configuration: <code>${escapeHtml(detail)}</code>.`;
+}
+
+function disconnectMessage(endpointPort) {
+  return `Disconnected. Is <code>infinigpu-pixel-demo</code> running on port ${escapeHtml(endpointPort)}?`;
+}
+
+function bootstrapTransport(params, pageLocation, WebSocketConstructor, onConfigurationError) {
+  let transportQuery;
+  try {
+    transportQuery = parseTransportQuery(params, pageLocation);
+  } catch (error) {
+    if (!(error instanceof TypeError)) throw error;
+    onConfigurationError(transportConfigurationErrorMessage(error));
+    return null;
+  }
+
+  const wsEndpoint = websocketEndpoint(pageLocation, transportQuery.host, transportQuery.port);
+  let ws;
+  try {
+    ws = new WebSocketConstructor(wsEndpoint);
+  } catch (error) {
+    onConfigurationError(connectionErrorMessage(wsEndpoint));
+    return null;
+  }
+  return { transportQuery, wsEndpoint, ws };
+}
+
+// Supplying ?wtport=<port> opts into the supplemental QUIC DamageLane. The main
+// WebSocket remains connected for complete encoded frames; omitting wtport preserves
+// the v0 deployment exactly. Development self-signed certificates may be pinned with
+// an exact ?fingerprint=<64 hex chars>; ?wtpath defaults to '/'. Invalid configuration
+// is rendered before either transport is started.
+const transportBootstrap = bootstrapTransport(
+  new URLSearchParams(location.search),
+  window.location,
+  WebSocket,
+  (message) => {
+    dot.className = 'dot err';
+    show(message);
+  },
+);
+const { port, host, wtPort, wtPath, wtFingerprint } = transportBootstrap?.transportQuery ?? {
+  port: null, host: null, wtPort: null, wtPath: null, wtFingerprint: null,
+};
+const wsEndpoint = transportBootstrap?.wsEndpoint ?? null;
+const ws = transportBootstrap?.ws ?? null;
+if (ws !== null) {
+  ws.binaryType = 'arraybuffer';
+  ws.onopen = () => { dot.className = 'dot live'; show('Waiting for a keyframe…'); };
+  ws.onerror = () => { dot.className = 'dot err'; show(connectionErrorMessage(wsEndpoint)); };
+}
+
+function hexToBytes(hex) {
+  const out = new Uint8Array(hex.length / 2);
+  for (let i = 0; i < out.length; i++) out[i] = Number.parseInt(hex.slice(i * 2, i * 2 + 2), 16);
+  return out;
+}
+
+async function receiveDamageDatagrams(transport) {
+  const reader = transport.datagrams.readable.getReader();
+  try {
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) return;
+      if (value instanceof Uint8Array) applyDamageDatagram(value);
+    }
+  } finally {
+    reader.releaseLock();
+  }
+}
+
+async function drainWebTransportReadable(readable) {
+  const reader = readable.getReader();
+  try {
+    while (!(await reader.read()).done) {
+      // WebSocket remains the authoritative reliable video/control path. Reading and
+      // discarding this duplicate lane still returns QUIC flow-control credit.
+    }
+  } finally {
+    reader.releaseLock();
+  }
+}
+
+async function drainReliableWebTransportStreams(transport) {
+  const reader = transport.incomingBidirectionalStreams.getReader();
+  const active = new Set();
+  try {
+    while (true) {
+      const { value: stream, done } = await reader.read();
+      if (done) break;
+
+      // The server opens long-lived video and control streams. Drain each concurrently:
+      // awaiting the first stream here would leave the second unaccepted forever.
+      let task;
+      task = drainWebTransportReadable(stream.readable)
+        .catch((e) => console.warn('infiniPixel reliable WebTransport lane ended:', e))
+        .finally(() => active.delete(task));
+      active.add(task);
+    }
+  } finally {
+    reader.releaseLock();
+    await Promise.allSettled([...active]);
+  }
+}
+
+let damageTransport = null;
+let damageTransportStopped = false;
+
+function closeDamageTransport() {
+  damageTransportStopped = true;
+  const transport = damageTransport;
+  damageTransport = null;
+  if (!transport) return;
+  try {
+    transport.close({ closeCode: 0, reason: 'authoritative WebSocket closed' });
+  } catch (e) {
+    // Closing the optional acceleration path must not disrupt WebSocket teardown.
+    console.warn('infiniPixel DamageLane close failed:', e);
+  }
+}
+
+function handleWebSocketClose() {
+  closeDamageTransport();
+  dot.className = 'dot';
+  show(disconnectMessage(port));
+}
+
+async function startDamageTransport() {
+  if (!wtPort || damageTransportStopped || damageTransport !== null) return;
+  if (!('WebTransport' in window)) {
+    console.warn('infiniPixel DamageLane disabled: WebTransport API unavailable');
+    return;
+  }
+  const options = {};
+  if (wtFingerprint !== null) {
+    options.serverCertificateHashes = [{ algorithm: 'sha-256', value: hexToBytes(wtFingerprint) }];
+  }
+  let transport = null;
+  try {
+    transport = new WebTransport(webTransportEndpoint(host, wtPort, wtPath), options);
+    damageTransport = transport;
+    await transport.ready;
+    if (damageTransportStopped) return;
+    await Promise.all([
+      receiveDamageDatagrams(transport),
+      drainReliableWebTransportStreams(transport),
+    ]);
+  } catch (e) {
+    // Damage is explicitly best effort. Keep reliable WebSocket video alive and
+    // visible if QUIC setup, certificate pinning, or datagram reception fails.
+    if (!damageTransportStopped) console.warn('infiniPixel DamageLane unavailable:', e);
+  } finally {
+    if (damageTransport === transport) damageTransport = null;
+  }
+}
+
+if (ws !== null) {
+  ws.onclose = handleWebSocketClose;
+  void startDamageTransport();
+
+  ws.onmessage = (ev) => {
   const dv = new DataView(ev.data), u8 = new Uint8Array(ev.data);
   // Control-lane 1-byte markers (audit 36 + v1 surface #4 GDR priming). Dispatch on
   // length BEFORE the 4-byte magic check — a 1-byte message has no valid magic
@@ -346,9 +871,10 @@ ws.onmessage = (ev) => {
     }
     return;
   }
+  if (u8.length < 4) return;
   const magic = dv.getUint32(0, true);
   if (magic === PLANE_MAGIC) { handlePlane(dv, u8); return; }   // cursor sideband — never decoded
-  if (magic !== MAGIC) return;         // defense in depth: never offset-parse a non-XIPI message
+  if (magic !== MAGIC || u8.length < HDR) return; // never offset-parse a non-XIPI/short message
 
   const flags = u8[5];
   const codecId = u8[6];                          // 1=H.264, 2=HEVC; server writes it (lib.rs:1841-1843)
@@ -356,18 +882,33 @@ ws.onmessage = (ev) => {
   const w = dv.getUint16(12, true), h = dv.getUint16(14, true);
   const pts = Number(dv.getBigUint64(16, true));
   const plen = dv.getUint32(24, true);
-  const au = u8.subarray(HDR, HDR + plen);
-  const key = (flags & 1) !== 0;
+  // One WebSocket binary message is exactly one frame. `subarray` clamps an oversized end, so
+  // slicing first would make a truncated message look valid; accepting bytes beyond `plen` would
+  // instead merge undeclared data into the Annex-B unit. Reject both before decoder/sequence state.
+  const au = exactVideoPayload(u8, plen);
+  if (au === null) return;
+  const key = (flags & VIDEO_FLAG_KEYFRAME) !== 0;
 
-  // A frame_seq that goes BACKWARDS is a new encode session, not a late frame: the server restarts
-  // its encoder and starts counting from 0 again. Rebuild the decoder rather than hand the new
-  // session's chunks to one that still holds the old session's parameter sets and references.
-  if (lastSeq >= 0 && seq < lastSeq) resetDecoder('stream restarted');
+  // A codec transition is a new decode session. Never feed a delta from the new codec into
+  // the old decoder; wait for its first keyframe, then tear down WebCodecs before rebuilding.
+  // Kept pure so the state transition can be regression-tested without a browser decoder.
+  const codecAction = codecTransitionAction(activeCodecId, codecId, key);
+  if (codecAction === CODEC_ACTION.WAIT_FOR_KEYFRAME) return;
+  if (codecAction === CODEC_ACTION.RESET_ON_KEYFRAME) resetDecoder('codec changed');
+
+  // frame_seq is the low 32 bits of the producer's monotonic u64 sequence. A small positive
+  // modulo-2^32 delta is normal forward progress, including 0xFFFFFFFF -> 0. A numerically
+  // backward jump whose serial delta is at least half the sequence space is instead a restarted
+  // encode session; rebuild the decoder rather than retain its old references.
+  if (lastSeq >= 0) {
+    const serialDelta = (seq - lastSeq) >>> 0;
+    if (seq < lastSeq && serialDelta >= 0x80000000) resetDecoder('stream restarted');
+  }
   lastSeq = seq;
 
   if (!configured) {
     if (!key) return;             // must start on a keyframe
-    ensureDecoder(codecStringFor(au, codecId));
+    if (!ensureDecoder(codecStringFor(au, codecId), codecId)) return;
     el('res').textContent = w + '×' + h;
     msg.hidden = true;
   }
@@ -387,15 +928,20 @@ ws.onmessage = (ev) => {
     return;
   }
 
+  const decodeTimestamp = rememberFrameSequence(pts, seq);
   try {
-    decoder.decode(new EncodedVideoChunk({ type: key ? 'key' : 'delta', timestamp: pts, data: au }));
+    decoder.decode(new EncodedVideoChunk({
+      type: key ? 'key' : 'delta', timestamp: decodeTimestamp, data: au,
+    }));
   } catch (e) {
+    takeFrameSequence(decodeTimestamp);
     // A decode that throws has left the decoder in an unknown state; carrying on would feed deltas
     // to it anyway. Rebuild instead, and resync at the next keyframe.
     console.error(e);
     resetDecoder('decode error');
   }
-};
+  };
+}
 
 // Stats once per second.
 let lastBytes = 0, lastDecoded = 0;

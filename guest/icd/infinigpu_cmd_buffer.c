@@ -12,12 +12,15 @@
 
 #include "infinigpu_private.h"
 #include "infinigpu_forwarded.h"
+#include "infinigpu_copy_bounds.h"
+#include "infinigpu_query_model.h"
 
 #include <string.h>
 
 #include "vk_alloc.h"
 #include "vk_command_buffer.h"
 #include "vk_command_pool.h"
+#include "vk_format.h"
 
 static void
 infinigpu_cmd_reset_state(struct infinigpu_cmd_buffer *cmd)
@@ -47,6 +50,10 @@ infinigpu_cmd_reset_state(struct infinigpu_cmd_buffer *cmd)
    memset(cmd->xfb_buffers, 0, sizeof cmd->xfb_buffers);
    memset(cmd->xfb_counters, 0, sizeof cmd->xfb_counters);
    memset(cmd->xfb_indirect, 0, sizeof cmd->xfb_indirect);
+   /* Query brackets are recording-local too. In particular, beginning a re-record implicitly resets
+    * the command buffer in Vulkan; an unmatched old begin must not keep counting new draws or block
+    * the first query begin in this recording. */
+   INFINIGPU_QUERY_ACCUMULATOR_RESET(cmd);
    memset(cmd->dyn_blend_constants, 0, sizeof(cmd->dyn_blend_constants));
    cmd->draw_vertex_count = 0;
    cmd->draw_count = 0;
@@ -72,6 +79,7 @@ infinigpu_cmd_reset_state(struct infinigpu_cmd_buffer *cmd)
    cmd->op_count = 0;
    cmd->pass_count = 0;
    cmd->cur_pass_draw_start = 0;
+   cmd->rendering_active = false;
    cmd->seg_open = false;
    cmd->pass_seg_first = 0;
    cmd->pass_first_pending = true;
@@ -269,6 +277,12 @@ VKAPI_ATTR VkResult VKAPI_CALL
 infinigpu_EndCommandBuffer(VkCommandBuffer commandBuffer)
 {
    VK_FROM_HANDLE(infinigpu_cmd_buffer, cmd, commandBuffer);
+   if (!infinigpu_command_buffer_finalization_allowed(cmd->rendering_active,
+                                                       cmd->xfb_active,
+                                                       cmd->query_pool != NULL)) {
+      IGPU_TRACE("EndCommandBuffer: lifecycle bracket remains open");
+      return VK_ERROR_UNKNOWN;
+   }
    return vk_command_buffer_end(&cmd->vk);
 }
 
@@ -286,7 +300,19 @@ infinigpu_CmdBeginRendering(VkCommandBuffer commandBuffer,
                             const VkRenderingInfo *pRenderingInfo)
 {
    VK_FROM_HANDLE(infinigpu_cmd_buffer, cmd, commandBuffer);
+   if (!infinigpu_rendering_lifecycle_transition_allowed(cmd->rendering_active, true)) {
+      IGPU_TRACE("CmdBeginRendering: rendering is already active — failing the submit");
+      vk_command_buffer_set_error(&cmd->vk, VK_ERROR_UNKNOWN);
+      return;
+   }
+   if (!pRenderingInfo ||
+       !infinigpu_counted_payload_valid(pRenderingInfo->colorAttachmentCount,
+                                        pRenderingInfo->pColorAttachments != NULL) ||
+       !infinigpu_counted_range_fits(INFINIGPU_MAX_COLOR_ATT, 0,
+                                     pRenderingInfo->colorAttachmentCount))
+      return;
 
+   cmd->rendering_active = true;
    cmd->render_area = pRenderingInfo->renderArea;
    cmd->color_att = NULL;
    cmd->extra_color_count = 0;
@@ -454,16 +480,9 @@ infinigpu_slice_resolved(const uint8_t *base, uint32_t avail, uint32_t range, ui
                          uint32_t max_bytes, uint32_t *len_out)
 {
    *len_out = 0;
-   if (!base || dyn_off >= avail)
+   if (!base || !infinigpu_descriptor_slice_fits(avail, range, dyn_off,
+                                                 max_bytes, len_out))
       return NULL;
-   const uint32_t left = avail - dyn_off;
-   /* range == 0 spells VK_WHOLE_SIZE — everything from here to the end of the buffer. */
-   uint32_t len = (range == 0u) ? left : range;
-   if (len > left)
-      len = left;
-   if (len == 0u || len > max_bytes)
-      return NULL;
-   *len_out = len;
    return base + dyn_off;
 }
 
@@ -751,6 +770,13 @@ VKAPI_ATTR void VKAPI_CALL
 infinigpu_CmdEndRendering(VkCommandBuffer commandBuffer)
 {
    VK_FROM_HANDLE(infinigpu_cmd_buffer, cmd, commandBuffer);
+   if (!infinigpu_rendering_end_allowed(cmd->rendering_active, cmd->xfb_active)) {
+      IGPU_TRACE("CmdEndRendering: rendering is inactive or transform feedback is still active — "
+                 "failing the submit");
+      vk_command_buffer_set_error(&cmd->vk, VK_ERROR_UNKNOWN);
+      return;
+   }
+   cmd->rendering_active = false;
 
    /* Close this pass's last open draw segment so submit forwards it to THIS pass's attachment,
     * independently of later passes in the same command buffer (a compositor renders several offscreen
@@ -940,8 +966,8 @@ infinigpu_CmdDispatchIndirect(VkCommandBuffer commandBuffer, VkBuffer buffer, Vk
  * host and be fed from the replayed buffer rather than from guest memory.
  *
  * maxDrawIndirectCount is 1 and multiDrawIndirect is not advertised, so drawCount is 0 or 1 by
- * spec and st splits multi-draws for us. The loop below still honours drawCount/stride: it
- * costs four lines and turns a spec violation into correct output instead of lost geometry. */
+ * contract and st splits multi-draws for us. Reject an unsupported batch atomically rather than
+ * partially recording it: command-buffer state cannot represent rollback after an earlier draw. */
 static void
 infinigpu_record_indirect(struct infinigpu_cmd_buffer *cmd, VkBuffer _buffer,
                           VkDeviceSize offset, uint32_t drawCount, uint32_t stride,
@@ -960,18 +986,17 @@ infinigpu_record_indirect(struct infinigpu_cmd_buffer *cmd, VkBuffer _buffer,
 
    const size_t elem = indexed ? sizeof(VkDrawIndexedIndirectCommand)
                                : sizeof(VkDrawIndirectCommand);
-   /* A zero stride is legal when drawCount is 1; the spec only constrains it beyond that. */
-   const size_t step = (drawCount > 1) ? stride : elem;
+   if (!infinigpu_indirect_draw_span_fits(buf->total_size, offset, drawCount, stride,
+                                          elem, 1)) {
+      IGPU_TRACE("CmdDraw%sIndirect: invalid count/stride or batch exceeds the %llu-byte buffer — "
+                 "failing the submit", indexed ? "Indexed" : "",
+                 (unsigned long long)buf->total_size);
+      vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
+      return;
+   }
 
    for (uint32_t i = 0; i < drawCount; i++) {
-      const uint64_t at = (uint64_t)offset + (uint64_t)i * step;
-      if (at + elem > buf->total_size) {
-         IGPU_TRACE("CmdDraw%sIndirect: draw %u at +%llu overruns the %llu-byte buffer — dropped",
-                    indexed ? "Indexed" : "", i, (unsigned long long)at,
-                    (unsigned long long)buf->total_size);
-         vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
-         return;
-      }
+      const uint64_t at = offset + (uint64_t)i * stride;
       const void *src = (const char *)buf->map + at;
       if (indexed) {
          VkDrawIndexedIndirectCommand c;
@@ -1010,13 +1035,17 @@ infinigpu_CmdBindVertexBuffers2(VkCommandBuffer commandBuffer, uint32_t firstBin
                                 const VkDeviceSize *pStrides)
 {
    VK_FROM_HANDLE(infinigpu_cmd_buffer, cmd, commandBuffer);
+   if (!infinigpu_counted_payload_valid(bindingCount, pBuffers != NULL) ||
+       !infinigpu_counted_payload_valid(bindingCount, pOffsets != NULL) ||
+       !infinigpu_counted_range_fits(INFINIGPU_MAX_VBINDINGS, firstBinding, bindingCount))
+      return;
+
    /* Capture EVERY binding — the submit-time gather repacks them into the single interleaved wire buffer.
-    * pStrides (EDS/VK_EXT_extended_dynamic_state) overrides the pipeline's static stride when present. */
+    * pSizes and pStrides are optional; pStrides (EDS/VK_EXT_extended_dynamic_state) overrides the
+    * pipeline's static stride when present. */
    for (uint32_t i = 0; i < bindingCount; i++) {
-      uint32_t b = firstBinding + i;
-      if (b >= INFINIGPU_MAX_VBINDINGS)
-         continue;
-      cmd->vbufs[b] = pBuffers ? infinigpu_buffer_from_handle(pBuffers[i]) : NULL;
+      const uint32_t b = firstBinding + i;
+      cmd->vbufs[b] = infinigpu_buffer_from_handle(pBuffers[i]);
       cmd->vbuf_offsets[b] = pOffsets ? pOffsets[i] : 0;
       cmd->vbuf_strides[b] = pStrides ? (uint32_t)pStrides[i] : 0;
       if (b == 0) {
@@ -1042,8 +1071,11 @@ infinigpu_CmdSetViewport(VkCommandBuffer commandBuffer, uint32_t firstViewport,
                          uint32_t viewportCount, const VkViewport *pViewports)
 {
    VK_FROM_HANDLE(infinigpu_cmd_buffer, cmd, commandBuffer);
-   /* We forward a single viewport per draw; capture viewport 0. */
-   if (firstViewport == 0 && viewportCount >= 1) {
+   if (!infinigpu_counted_payload_valid(viewportCount, pViewports != NULL) ||
+       !infinigpu_counted_range_fits(1, firstViewport, viewportCount))
+      return;
+   /* We advertise and forward a single viewport per draw; capture viewport 0. */
+   if (viewportCount >= 1) {
       cmd->dyn_viewport[0] = pViewports[0].x;
       cmd->dyn_viewport[1] = pViewports[0].y;
       cmd->dyn_viewport[2] = pViewports[0].width;
@@ -1062,6 +1094,9 @@ infinigpu_CmdSetViewportWithCount(VkCommandBuffer commandBuffer, uint32_t viewpo
                                   const VkViewport *pViewports)
 {
    VK_FROM_HANDLE(infinigpu_cmd_buffer, cmd, commandBuffer);
+   if (!infinigpu_counted_payload_valid(viewportCount, pViewports != NULL) ||
+       !infinigpu_counted_range_fits(1, 0, viewportCount))
+      return;
    if (viewportCount >= 1) {
       cmd->dyn_viewport[0] = pViewports[0].x;
       cmd->dyn_viewport[1] = pViewports[0].y;
@@ -1151,7 +1186,10 @@ infinigpu_CmdSetScissor(VkCommandBuffer commandBuffer, uint32_t firstScissor,
                         uint32_t scissorCount, const VkRect2D *pScissors)
 {
    VK_FROM_HANDLE(infinigpu_cmd_buffer, cmd, commandBuffer);
-   if (firstScissor == 0 && scissorCount >= 1 && pScissors)
+   if (!infinigpu_counted_payload_valid(scissorCount, pScissors != NULL) ||
+       !infinigpu_counted_range_fits(1, firstScissor, scissorCount))
+      return;
+   if (scissorCount >= 1)
       infinigpu_set_scissor(cmd, &pScissors[0]);
 }
 
@@ -1160,7 +1198,10 @@ infinigpu_CmdSetScissorWithCount(VkCommandBuffer commandBuffer, uint32_t scissor
                                  const VkRect2D *pScissors)
 {
    VK_FROM_HANDLE(infinigpu_cmd_buffer, cmd, commandBuffer);
-   if (scissorCount >= 1 && pScissors)
+   if (!infinigpu_counted_payload_valid(scissorCount, pScissors != NULL) ||
+       !infinigpu_counted_range_fits(1, 0, scissorCount))
+      return;
+   if (scissorCount >= 1)
       infinigpu_set_scissor(cmd, &pScissors[0]);
 }
 
@@ -1353,6 +1394,29 @@ infinigpu_CmdBindDescriptorSets(VkCommandBuffer commandBuffer,
    VK_FROM_HANDLE(infinigpu_cmd_buffer, cmd, commandBuffer);
    if (pipelineBindPoint != VK_PIPELINE_BIND_POINT_GRAPHICS)
       return;
+
+   /* Preflight the COMPLETE call before changing any slot. Dynamic offsets form one flat counted array
+    * across every set/layout in bind order; accepting a short array as implicit zero used to shift or
+    * erase later bindings, while mutating early sets before discovering malformed later input made the
+    * call non-atomic. Null sets consume no offsets, matching the fail-closed tolerated-handle path. */
+   uint32_t required_dynamic_count = 0;
+   if (descriptorSetCount > 0 && !pDescriptorSets)
+      return;
+   for (uint32_t i = 0; i < descriptorSetCount; i++) {
+      struct infinigpu_descriptor_set *set =
+         infinigpu_descriptor_set_from_handle(pDescriptorSets[i]);
+      const struct infinigpu_descriptor_set_layout *lay = set ? set->layout : NULL;
+      for (uint32_t d = 0; lay && d < lay->dynamic_count; d++) {
+         if (!infinigpu_descriptor_bind_dynamic_count_add(&required_dynamic_count,
+                                                          lay->dynamic[d].count))
+            return;
+      }
+   }
+   if (!infinigpu_descriptor_bind_arrays_valid(descriptorSetCount, pDescriptorSets != NULL,
+                                                required_dynamic_count, dynamicOffsetCount,
+                                                pDynamicOffsets != NULL))
+      return;
+
    /* Record each set in ITS OWN slot, keyed by the set number it is bound at (firstSet + i) — the same
     * shape as CmdBindVertexBuffers2's per-binding capture. This used to collapse every set into one
     * pointer, which zink defeats: it binds the push set (set 0, the MVP uniform block) and the sampler
@@ -1385,11 +1449,10 @@ infinigpu_CmdBindDescriptorSets(VkCommandBuffer commandBuffer,
          /* Element 0's offset is the one that can land: the wire holds one record per binding, so a
           * dynamic ARRAY has nowhere to put elements 1..n — already reported by the descriptor-array
           * path in infinigpu_descriptor.c. The cursor still steps over all of them. */
-         const uint32_t off =
-            (dyn_used < dynamicOffsetCount) ? pDynamicOffsets[dyn_used] : 0u;
-         /* Saturating: a layout declaring an absurd descriptorCount must not wrap the cursor back
-          * into range, which would silently start re-reading offsets from the front of the array. */
-         dyn_used = (dyn->count > UINT32_MAX - dyn_used) ? UINT32_MAX : dyn_used + dyn->count;
+         const uint32_t off = pDynamicOffsets[dyn_used];
+         /* The complete layout-derived sum was proved representable and exactly equal to the input
+          * count above, so this cursor cannot wrap or walk beyond pDynamicOffsets. */
+         dyn_used += dyn->count;
          if (!in_range)
             continue;
          if (dyn->ssbo) {
@@ -1418,15 +1481,17 @@ infinigpu_CmdPushConstants(VkCommandBuffer commandBuffer, VkPipelineLayout layou
 {
    VK_FROM_HANDLE(infinigpu_cmd_buffer, cmd, commandBuffer);
    /* Place the bytes at their declared offset; the host applies the whole block at offset 0 to
-    * VERTEX|FRAGMENT. Bound to the 256 B hardware max (the host rejects anything larger). */
-   uint64_t end = (uint64_t)offset + size;
-   if (end > INFINIGPU_MAX_PUSH_CONST) {
+    * VERTEX|FRAGMENT. Preflight the complete payload before changing either bytes or captured length. */
+   uint32_t end = 0;
+   if (!infinigpu_push_constant_update_fits(INFINIGPU_MAX_PUSH_CONST, offset, size,
+                                            pValues != NULL, &end)) {
       vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
       return;
    }
-   memcpy(cmd->push_const + offset, pValues, size);
+   if (size > 0)
+      memcpy(cmd->push_const + offset, pValues, size);
    if (end > cmd->push_const_len)
-      cmd->push_const_len = (uint32_t)end;
+      cmd->push_const_len = end;
 }
 
 VKAPI_ATTR void VKAPI_CALL
@@ -1444,6 +1509,9 @@ infinigpu_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
 VKAPI_ATTR void VKAPI_CALL
 infinigpu_CmdCopyImage2(VkCommandBuffer commandBuffer, const VkCopyImageInfo2 *pInfo)
 {
+   if (!pInfo || !infinigpu_counted_payload_valid(pInfo->regionCount, pInfo->pRegions != NULL))
+      return;
+
    VK_FROM_HANDLE(infinigpu_cmd_buffer, cmd, commandBuffer);
    struct infinigpu_image *src = infinigpu_image_from_handle(pInfo->srcImage);
    struct infinigpu_image *dst = infinigpu_image_from_handle(pInfo->dstImage);
@@ -1452,21 +1520,41 @@ infinigpu_CmdCopyImage2(VkCommandBuffer commandBuffer, const VkCopyImageInfo2 *p
     * DMA-writeback once its forwarded render has completed, and a render recorded LATER in this same
     * command buffer may in turn sample the destination. zink emits vkCmdCopyImage for texture/resource
     * copies (e.g. a rendered surface into a sampled texture); without this the destination stays zero
-    * and the composite samples black. */
+    * and the composite samples black.
+    *
+    * Preflight the COMPLETE list before reserving or recording anything. Both images have one packed
+    * level-0 layer and run_image_copy addresses only x/y rows; accepting another mip/layer/aspect or an
+    * out-of-bounds rectangle would alias the base image, while rejecting it after earlier regions would
+    * leave a partially recorded Vulkan command. */
+   if (!src || !dst)
+      return;
+   const uint32_t src_aspects = vk_format_aspects(src->vk.format);
+   const uint32_t dst_aspects = vk_format_aspects(dst->vk.format);
+   for (uint32_t i = 0; i < pInfo->regionCount; i++) {
+      const VkImageCopy2 *r = &pInfo->pRegions[i];
+      if (!infinigpu_image_copy_subresource_supported(
+             r->srcSubresource.aspectMask, src_aspects, r->srcSubresource.mipLevel,
+             r->srcSubresource.baseArrayLayer, r->srcSubresource.layerCount) ||
+          !infinigpu_image_copy_subresource_supported(
+             r->dstSubresource.aspectMask, dst_aspects, r->dstSubresource.mipLevel,
+             r->dstSubresource.baseArrayLayer, r->dstSubresource.layerCount) ||
+          !infinigpu_image_copy_rectangle_fits(
+             src->vk.extent.width, src->vk.extent.height,
+             r->srcOffset.x, r->srcOffset.y, r->srcOffset.z,
+             r->extent.width, r->extent.height, r->extent.depth) ||
+          !infinigpu_image_copy_rectangle_fits(
+             dst->vk.extent.width, dst->vk.extent.height,
+             r->dstOffset.x, r->dstOffset.y, r->dstOffset.z,
+             r->extent.width, r->extent.height, r->extent.depth)) {
+         IGPU_TRACE("CopyImage2: rejecting unsupported region %u", i);
+         return;
+      }
+   }
+
    for (uint32_t i = 0; i < pInfo->regionCount; i++) {
       if (!IGPU_RESERVE(cmd, image_copies, image_copy_count, INFINIGPU_INIT_IMAGE_COPIES))
          return;
       const VkImageCopy2 *r = &pInfo->pRegions[i];
-      /* Level 0 only on the WRITE side — see the note in CmdBeginRendering. run_image_copy walks
-       * `row_pitch`-strided level-0 rows of both images, so a dstSubresource naming mip N > 0 (or a
-       * layer > 0) would blit over the base image. The SOURCE side is deliberately not filtered: a
-       * non-zero srcSubresource reads level 0's pixels, which is the wrong (unbacked) level but
-       * destroys nothing — failing the copy would lose a legitimate level-0 destination write. */
-      if (r->dstSubresource.mipLevel != 0 || r->dstSubresource.baseArrayLayer != 0) {
-         IGPU_TRACE("CopyImage2: skipping region writing mip %u / layer %u (level 0 only)",
-                    r->dstSubresource.mipLevel, r->dstSubresource.baseArrayLayer);
-         continue;
-      }
       struct infinigpu_pending_image_copy *pc = &cmd->image_copies[cmd->image_copy_count++];
       pc->src = src;
       pc->dst = dst;
@@ -1510,22 +1598,49 @@ infinigpu_CmdCopyImage2(VkCommandBuffer commandBuffer, const VkCopyImageInfo2 *p
 VKAPI_ATTR void VKAPI_CALL
 infinigpu_CmdResolveImage2(VkCommandBuffer commandBuffer, const VkResolveImageInfo2 *pInfo)
 {
+   if (!pInfo || !infinigpu_counted_payload_valid(pInfo->regionCount, pInfo->pRegions != NULL))
+      return;
+
    VK_FROM_HANDLE(infinigpu_cmd_buffer, cmd, commandBuffer);
    struct infinigpu_image *src = infinigpu_image_from_handle(pInfo->srcImage);
    struct infinigpu_image *dst = infinigpu_image_from_handle(pInfo->dstImage);
+
+   /* Validate the COMPLETE resolve before reserving command storage. The row runner addresses one
+    * packed level-0 layer and cannot encode aspects, while Vulkan resolve semantics require a
+    * multisampled source, a single-sampled destination, and matching formats. Rejecting a malformed
+    * late region only after earlier regions were recorded would leave a partial command behind. */
+   if (!src || !dst || src->vk.format != dst->vk.format ||
+       !infinigpu_image_resolve_sample_roles_supported(src->vk.samples, dst->vk.samples)) {
+      IGPU_TRACE("ResolveImage2: rejecting incompatible images or sample counts");
+      return;
+   }
+   const uint32_t src_aspects = vk_format_aspects(src->vk.format);
+   const uint32_t dst_aspects = vk_format_aspects(dst->vk.format);
+   for (uint32_t i = 0; i < pInfo->regionCount; i++) {
+      const VkImageResolve2 *r = &pInfo->pRegions[i];
+      if (!infinigpu_image_copy_subresource_supported(
+             r->srcSubresource.aspectMask, src_aspects, r->srcSubresource.mipLevel,
+             r->srcSubresource.baseArrayLayer, r->srcSubresource.layerCount) ||
+          !infinigpu_image_copy_subresource_supported(
+             r->dstSubresource.aspectMask, dst_aspects, r->dstSubresource.mipLevel,
+             r->dstSubresource.baseArrayLayer, r->dstSubresource.layerCount) ||
+          !infinigpu_image_copy_rectangle_fits(
+             src->vk.extent.width, src->vk.extent.height,
+             r->srcOffset.x, r->srcOffset.y, r->srcOffset.z,
+             r->extent.width, r->extent.height, r->extent.depth) ||
+          !infinigpu_image_copy_rectangle_fits(
+             dst->vk.extent.width, dst->vk.extent.height,
+             r->dstOffset.x, r->dstOffset.y, r->dstOffset.z,
+             r->extent.width, r->extent.height, r->extent.depth)) {
+         IGPU_TRACE("ResolveImage2: rejecting unsupported region %u", i);
+         return;
+      }
+   }
 
    for (uint32_t i = 0; i < pInfo->regionCount; i++) {
       if (!IGPU_RESERVE(cmd, image_copies, image_copy_count, INFINIGPU_INIT_IMAGE_COPIES))
          return;
       const VkImageResolve2 *r = &pInfo->pRegions[i];
-      /* Level 0 / layer 0 only on the WRITE side, identically to CmdCopyImage2 and for the identical
-       * reason: run_image_copy walks level-0 rows at `row_pitch`, so honouring a higher destination
-       * level would write through the wrong stride and scribble over the base image. */
-      if (r->dstSubresource.mipLevel != 0 || r->dstSubresource.baseArrayLayer != 0) {
-         IGPU_TRACE("ResolveImage2: skipping region writing mip %u / layer %u (level 0 only)",
-                    r->dstSubresource.mipLevel, r->dstSubresource.baseArrayLayer);
-         continue;
-      }
       struct infinigpu_pending_image_copy *pc = &cmd->image_copies[cmd->image_copy_count++];
       pc->src = src;
       pc->dst = dst;
@@ -1559,37 +1674,55 @@ infinigpu_CmdResolveImage2(VkCommandBuffer commandBuffer, const VkResolveImageIn
  * So the blit has to be real. It is: two LINEAR, host-mapped images and a resampling row copy.
  *
  * What is deliberately NOT backed, fail-closed and consistent with the rest of the driver:
- *   - A destination mip level or array layer other than 0 is DROPPED, exactly as vkCmdCopyImage2
- *     drops it and for the same reason — an infinigpu image is one packed-linear level-0 plane, and
- *     writing level N through level 0's row stride would scribble over the base image. This is what
- *     makes gsk_gpu_mipmap_op a no-op: GTK marks the image MIPMAP and samples it with a mipmap
- *     sampler, and the wire delivers level 0 for every LOD — i.e. no mipmapping, never wrong pixels.
- *   - A mirrored region (srcOffsets[1] < srcOffsets[0] on an axis, or the same on the destination) is
- *     dropped rather than silently drawn unflipped.
- *   - A format-converting blit is dropped by the runner's bytes-per-pixel guard. */
+ *   - Any mip level or array layer other than 0 is rejected: an infinigpu image is one packed-linear
+ *     level-0 plane, and addressing another subresource through level 0's stride would corrupt it.
+ *   - Mirrored, empty, out-of-bounds, or non-2D regions are rejected rather than silently transformed.
+ *   - Format conversion and multisample blits are rejected because the runner only resamples raw texels.
+ * The complete list is preflighted before reservation so an invalid late region cannot leave a partial
+ * command behind. */
 VKAPI_ATTR void VKAPI_CALL
 infinigpu_CmdBlitImage2(VkCommandBuffer commandBuffer, const VkBlitImageInfo2 *pInfo)
 {
+   if (!pInfo || !infinigpu_counted_payload_valid(pInfo->regionCount, pInfo->pRegions != NULL))
+      return;
+
    VK_FROM_HANDLE(infinigpu_cmd_buffer, cmd, commandBuffer);
    struct infinigpu_image *src = infinigpu_image_from_handle(pInfo->srcImage);
    struct infinigpu_image *dst = infinigpu_image_from_handle(pInfo->dstImage);
+
+   if (!src || !dst || src->vk.format != dst->vk.format ||
+       src->vk.samples != VK_SAMPLE_COUNT_1_BIT || dst->vk.samples != VK_SAMPLE_COUNT_1_BIT) {
+      IGPU_TRACE("BlitImage2: rejecting incompatible images, formats, or sample counts");
+      return;
+   }
+
+   const uint32_t src_aspects = vk_format_aspects(src->vk.format);
+   const uint32_t dst_aspects = vk_format_aspects(dst->vk.format);
+   for (uint32_t i = 0; i < pInfo->regionCount; i++) {
+      const VkImageBlit2 *r = &pInfo->pRegions[i];
+      if (!infinigpu_image_copy_subresource_supported(
+             r->srcSubresource.aspectMask, src_aspects, r->srcSubresource.mipLevel,
+             r->srcSubresource.baseArrayLayer, r->srcSubresource.layerCount) ||
+          !infinigpu_image_copy_subresource_supported(
+             r->dstSubresource.aspectMask, dst_aspects, r->dstSubresource.mipLevel,
+             r->dstSubresource.baseArrayLayer, r->dstSubresource.layerCount) ||
+          !infinigpu_image_blit_rectangle_fits(
+             src->vk.extent.width, src->vk.extent.height,
+             r->srcOffsets[0].x, r->srcOffsets[0].y, r->srcOffsets[0].z,
+             r->srcOffsets[1].x, r->srcOffsets[1].y, r->srcOffsets[1].z) ||
+          !infinigpu_image_blit_rectangle_fits(
+             dst->vk.extent.width, dst->vk.extent.height,
+             r->dstOffsets[0].x, r->dstOffsets[0].y, r->dstOffsets[0].z,
+             r->dstOffsets[1].x, r->dstOffsets[1].y, r->dstOffsets[1].z)) {
+         IGPU_TRACE("BlitImage2: rejecting unsupported region %u", i);
+         return;
+      }
+   }
 
    for (uint32_t i = 0; i < pInfo->regionCount; i++) {
       if (!IGPU_RESERVE(cmd, image_copies, image_copy_count, INFINIGPU_INIT_IMAGE_COPIES))
          return;
       const VkImageBlit2 *r = &pInfo->pRegions[i];
-
-      if (r->dstSubresource.mipLevel != 0 || r->dstSubresource.baseArrayLayer != 0) {
-         IGPU_TRACE("BlitImage2: dropping region writing mip %u / layer %u (level 0 only)",
-                    r->dstSubresource.mipLevel, r->dstSubresource.baseArrayLayer);
-         continue;
-      }
-      if (r->srcOffsets[1].x < r->srcOffsets[0].x || r->srcOffsets[1].y < r->srcOffsets[0].y ||
-          r->dstOffsets[1].x < r->dstOffsets[0].x || r->dstOffsets[1].y < r->dstOffsets[0].y) {
-         IGPU_TRACE("BlitImage2: dropping mirrored region (flips are not backed)");
-         continue;
-      }
-
       struct infinigpu_pending_image_copy *pc = &cmd->image_copies[cmd->image_copy_count++];
       pc->src = src;
       pc->dst = dst;
@@ -1602,6 +1735,34 @@ infinigpu_CmdBlitImage2(VkCommandBuffer commandBuffer, const VkBlitImageInfo2 *p
       pc->filter_linear = (pInfo->filter == VK_FILTER_LINEAR);
       infinigpu_record_op(cmd, INFINIGPU_OP_IMAGE_COPY, cmd->image_copy_count - 1);
    }
+}
+
+/* Validate the buffer side of a deferred buffer<->image copy while both Vulkan objects are still
+ * live. Submit performs a CPU row walk over the persistent mapping, so recording a range outside the
+ * logical VkBuffer would otherwise let malformed regions read or overwrite adjacent guest memory. */
+static bool
+infinigpu_buffer_image_region_fits(const struct infinigpu_buffer *buf,
+                                   const struct infinigpu_image *img,
+                                   const VkBufferImageCopy2 *region)
+{
+   if (!buf || !buf->map || !img || !region)
+      return false;
+
+   /* Mirror `infinigpu_run_copy/upload`: compressed formats count bytes per block and block rows,
+    * while uncompressed formats naturally have a 1x1 block. This validates the exact image plane and
+    * mapped-buffer walk that submit will perform rather than a pixel-sized approximation. */
+   const uint32_t bytes_per_block = vk_format_get_blocksize(img->vk.format);
+   const uint32_t block_width = vk_format_get_blockwidth(img->vk.format);
+   const uint32_t block_height = vk_format_get_blockheight(img->vk.format);
+   return infinigpu_buffer_image_copy_region_fits(
+      vk_format_aspects(img->vk.format), region->imageSubresource.aspectMask,
+      region->imageSubresource.mipLevel, region->imageSubresource.baseArrayLayer,
+      region->imageSubresource.layerCount, img->vk.extent.width, img->vk.extent.height,
+      region->imageOffset.x, region->imageOffset.y, region->imageOffset.z,
+      region->imageExtent.width, region->imageExtent.height, region->imageExtent.depth,
+      buf->total_size, region->bufferOffset, bytes_per_block,
+      block_width ? block_width : 1, block_height ? block_height : 1,
+      region->bufferRowLength, region->bufferImageHeight);
 }
 
 /* Can the buffer<->image region `(offset, row_length, img_off, img_ext)` be folded into the region
@@ -1646,9 +1807,22 @@ VKAPI_ATTR void VKAPI_CALL
 infinigpu_CmdCopyImageToBuffer2(VkCommandBuffer commandBuffer,
                                 const VkCopyImageToBufferInfo2 *pInfo)
 {
+   if (!pInfo || !infinigpu_counted_payload_valid(pInfo->regionCount, pInfo->pRegions != NULL))
+      return;
+
    VK_FROM_HANDLE(infinigpu_cmd_buffer, cmd, commandBuffer);
    struct infinigpu_image *src = infinigpu_image_from_handle(pInfo->srcImage);
    struct infinigpu_buffer *dst = infinigpu_buffer_from_handle(pInfo->dstBuffer);
+
+   /* Validate the complete list before touching copy/op state. A malformed late region must not leave
+    * an earlier destination write queued or folded into the preceding command. This is the download-side
+    * mirror of the upload preflight below. */
+   for (uint32_t i = 0; i < pInfo->regionCount; i++) {
+      if (!infinigpu_buffer_image_region_fits(dst, src, &pInfo->pRegions[i])) {
+         IGPU_TRACE("CopyImageToBuffer2: rejecting unsupported region %u", i);
+         return;
+      }
+   }
 
    /* Defer each region to submit, in record order — the host must render into the image first. */
    for (uint32_t i = 0; i < pInfo->regionCount; i++) {
@@ -1685,9 +1859,23 @@ VKAPI_ATTR void VKAPI_CALL
 infinigpu_CmdCopyBufferToImage2(VkCommandBuffer commandBuffer,
                                const VkCopyBufferToImageInfo2 *pInfo)
 {
+   if (!pInfo || !infinigpu_counted_payload_valid(pInfo->regionCount, pInfo->pRegions != NULL))
+      return;
+
    VK_FROM_HANDLE(infinigpu_cmd_buffer, cmd, commandBuffer);
    struct infinigpu_buffer *src = infinigpu_buffer_from_handle(pInfo->srcBuffer);
    struct infinigpu_image *dst = infinigpu_image_from_handle(pInfo->dstImage);
+
+   /* Validate the complete list before touching upload/op state. In particular, a malformed late
+    * region must not leave an earlier upload appended or folded into the preceding command. The shared
+    * predicate proves the exact level-0/single-layer aspect, bounded 2D image rectangle, and complete
+    * mapped-buffer row walk that submit will use. */
+   for (uint32_t i = 0; i < pInfo->regionCount; i++) {
+      if (!infinigpu_buffer_image_region_fits(src, dst, &pInfo->pRegions[i])) {
+         IGPU_TRACE("CopyBufferToImage2: rejecting unsupported region %u", i);
+         return;
+      }
+   }
 
    /* Defer each region to submit, in record order: an upload runs before every draw recorded AFTER
     * it, so a staged texture is in the image's LINEAR-packed memory when the draw samples it. (It no
@@ -1695,16 +1883,6 @@ infinigpu_CmdCopyBufferToImage2(VkCommandBuffer commandBuffer,
     * seen by the earlier passes that sampled the old contents.) */
    for (uint32_t i = 0; i < pInfo->regionCount; i++) {
       const VkBufferImageCopy2 *r = &pInfo->pRegions[i];
-      /* Level 0 only — see the note in CmdBeginRendering. The upload lands at
-       * `dst->mem->map + dst->mem_offset + y * dst->row_pitch`, i.e. LEVEL 0's plane at LEVEL 0's
-       * pitch, so a region targeting mip N > 0 (or array layer > 0) would write that level's smaller
-       * rows over the base image's top-left corner. Skip it: the level is unbacked either way, and a
-       * skipped upload leaves the base image correct. */
-      if (r->imageSubresource.mipLevel != 0 || r->imageSubresource.baseArrayLayer != 0) {
-         IGPU_TRACE("CopyBufferToImage2: skipping region for mip %u / layer %u (level 0 only)",
-                    r->imageSubresource.mipLevel, r->imageSubresource.baseArrayLayer);
-         continue;
-      }
       /* Same fold as the image→buffer path above, mirrored: a glyph/texture upload split into row
        * bands is one upload. Same "must be the last op" rule, for the same reason. */
       if (cmd->upload_count > 0 && cmd->op_count > 0 &&
@@ -1738,6 +1916,10 @@ infinigpu_CmdCopyBuffer2(VkCommandBuffer commandBuffer,
 {
    /* No command buffer needed: the copy below runs EAGERLY (see the note), so nothing is recorded. */
    (void)commandBuffer;
+   if (!pInfo ||
+       !infinigpu_counted_payload_valid(pInfo->regionCount, pInfo->pRegions != NULL))
+      return;
+
    struct infinigpu_buffer *src = infinigpu_buffer_from_handle(pInfo->srcBuffer);
    struct infinigpu_buffer *dst = infinigpu_buffer_from_handle(pInfo->dstBuffer);
 
@@ -1752,14 +1934,34 @@ infinigpu_CmdCopyBuffer2(VkCommandBuffer commandBuffer,
     * CmdCopyBuffer2 hook — an unimplemented slot is a call through NULL. Guard on both maps. */
    if (!src || !dst || !src->map || !dst->map)
       return;
+
+   /* Preflight the complete command before its first eager write. Vulkan forbids overlap between the
+    * union of source ranges and the union of destination ranges. Check allocation-relative spans when
+    * both buffers alias one allocation, including overlap between different region indices; rejecting
+    * it also keeps every subsequent memcpy within its non-overlap contract. */
+   for (uint32_t i = 0; i < pInfo->regionCount; i++) {
+      const VkBufferCopy2 *src_region = &pInfo->pRegions[i];
+      if (!infinigpu_buffer_copy_region_fits(src->total_size, dst->total_size,
+                                             src_region->srcOffset, src_region->dstOffset,
+                                             src_region->size))
+         return;
+
+      if (src->mem == dst->mem) {
+         for (uint32_t j = 0; j < pInfo->regionCount; j++) {
+            const VkBufferCopy2 *dst_region = &pInfo->pRegions[j];
+            if (!infinigpu_buffer_copy_ranges_disjoint(src->offset, src_region->srcOffset,
+                                                       src_region->size, dst->offset,
+                                                       dst_region->dstOffset,
+                                                       dst_region->size))
+               return;
+         }
+      }
+   }
+
    for (uint32_t i = 0; i < pInfo->regionCount; i++) {
       const VkBufferCopy2 *r = &pInfo->pRegions[i];
-      /* Skip an out-of-bounds region rather than corrupt host memory. */
-      if (r->srcOffset + r->size > src->total_size ||
-          r->dstOffset + r->size > dst->total_size)
-         continue;
       memcpy((char *)dst->map + r->dstOffset,
-             (const char *)src->map + r->srcOffset, r->size);
+             (const char *)src->map + r->srcOffset, (size_t)r->size);
    }
 }
 
@@ -1908,20 +2110,31 @@ infinigpu_CmdClearAttachments(VkCommandBuffer commandBuffer, uint32_t attachment
                               const VkClearRect *pRects)
 {
    VK_FROM_HANDLE(infinigpu_cmd_buffer, cmd, commandBuffer);
-   if (!cmd->color_att || !pAttachments || !pRects)
+   if (!infinigpu_counted_payload_valid(attachmentCount, pAttachments != NULL) ||
+       !infinigpu_counted_payload_valid(rectCount, pRects != NULL))
+      return;
+   if (!cmd->color_att)
       return;
    const VkRect2D area = infinigpu_effective_render_area(cmd);
    if (area.extent.width == 0 || area.extent.height == 0)
       return;
 
+   /* Validate the complete cross product before closing or appending any segment. A malformed late
+    * attachment/rectangle must not preserve clears recorded from earlier pairs. */
+   for (uint32_t i = 0; i < attachmentCount; i++) {
+      for (uint32_t r = 0; r < rectCount; r++) {
+         if (!infinigpu_clear_attachment_pair_supported(
+                pAttachments[i].aspectMask, pAttachments[i].colorAttachment,
+                pRects[r].baseArrayLayer, pRects[r].layerCount,
+                VK_IMAGE_ASPECT_COLOR_BIT))
+            return;
+      }
+   }
+
    for (uint32_t i = 0; i < attachmentCount; i++) {
       const VkClearAttachment *a = &pAttachments[i];
-      if (!(a->aspectMask & VK_IMAGE_ASPECT_COLOR_BIT) || a->colorAttachment != 0)
-         continue;
       for (uint32_t r = 0; r < rectCount; r++) {
          const VkClearRect *cr = &pRects[r];
-         if (cr->baseArrayLayer != 0 || cr->layerCount == 0)
-            continue;
          VkRect2D hit;
          if (!infinigpu_rect_intersect(&cr->rect, &area, &hit))
             continue;   /* fully scissored away — clearing nothing IS the correct result */
@@ -1955,14 +2168,13 @@ infinigpu_CmdFillBuffer(VkCommandBuffer commandBuffer, VkBuffer dstBuffer,
    VK_FROM_HANDLE(infinigpu_cmd_buffer, cmd, commandBuffer);
    (void)cmd;
    struct infinigpu_buffer *dst = infinigpu_buffer_from_handle(dstBuffer);
-   if (!dst || !dst->map || dstOffset > dst->total_size)
+   uint64_t fill_size = 0;
+   if (!dst || !dst->map ||
+       !infinigpu_fill_buffer_range_fits(dst->total_size, dstOffset, size,
+                                         size == VK_WHOLE_SIZE, &fill_size))
       return;
-   uint64_t end = (size == VK_WHOLE_SIZE) ? dst->total_size : dstOffset + size;
-   if (end > dst->total_size)
-      end = dst->total_size;
-   /* Vulkan requires dstOffset + fill size to be 4-byte multiples; write whole 32-bit words. */
    uint32_t *p = (uint32_t *)((char *)dst->map + dstOffset);
-   for (uint64_t w = 0, n = (end - dstOffset) / 4; w < n; w++)
+   for (uint64_t w = 0, n = fill_size / 4; w < n; w++)
       p[w] = data;
 }
 
@@ -1975,7 +2187,9 @@ infinigpu_CmdUpdateBuffer(VkCommandBuffer commandBuffer, VkBuffer dstBuffer,
    VK_FROM_HANDLE(infinigpu_cmd_buffer, cmd, commandBuffer);
    (void)cmd;
    struct infinigpu_buffer *dst = infinigpu_buffer_from_handle(dstBuffer);
-   if (!dst || !dst->map || !pData || dstOffset + dataSize > dst->total_size)
+   if (!dst || !dst->map ||
+       !infinigpu_update_buffer_range_fits(dst->total_size, dstOffset, dataSize,
+                                            pData != NULL))
       return;
    memcpy((char *)dst->map + dstOffset, pData, dataSize);
 }
@@ -2018,7 +2232,8 @@ infinigpu_xfb_slot(struct infinigpu_xfb_buffer *slot, VkBuffer _buf, VkDeviceSiz
    const uint64_t avail = (buf->total_size > offset) ? (buf->total_size - offset) : 0;
    const uint64_t want = (size == VK_WHOLE_SIZE) ? avail : size;
    const uint64_t len = (want < avail) ? want : avail;
-   if (len == 0 || len > UINT32_MAX)
+   if (len == 0 ||
+       !infinigpu_buffer_u32_wire_range_fits(buf->offset, offset, len))
       return false;
    slot->gem_handle = buf->mem->gem_handle;
    slot->mem_offset = (uint32_t)buf->offset;
@@ -2034,28 +2249,33 @@ infinigpu_CmdBindTransformFeedbackBuffersEXT(VkCommandBuffer commandBuffer, uint
                                              const VkDeviceSize *pOffsets, const VkDeviceSize *pSizes)
 {
    VK_FROM_HANDLE(infinigpu_cmd_buffer, cmd, commandBuffer);
-   if (!pBuffers || !pOffsets)
+   if (!infinigpu_counted_payload_valid(bindingCount, pBuffers != NULL) ||
+       !infinigpu_counted_payload_valid(bindingCount, pOffsets != NULL))
       return;
+
+   /* Resolve every slot into scratch storage before touching cmd state. A later invalid buffer must
+    * not leave the earlier bindings from the same Vulkan command installed. */
+   struct infinigpu_xfb_buffer staged[INFINIGPU_MAX_XFB_BUFFERS];
+   if (!infinigpu_counted_range_fits(INFINIGPU_MAX_XFB_BUFFERS, firstBinding, bindingCount)) {
+      IGPU_TRACE("CmdBindTransformFeedbackBuffers: range [%u, +%u) exceeds advertised "
+                 "maxTransformFeedbackBuffers=%u — failing the submit", firstBinding, bindingCount,
+                 INFINIGPU_MAX_XFB_BUFFERS);
+      vk_command_buffer_set_error(&cmd->vk, VK_ERROR_UNKNOWN);
+      return;
+   }
+
    for (uint32_t i = 0; i < bindingCount; i++) {
-      const uint32_t b = firstBinding + i;
-      /* The bound count is what this driver ADVERTISES as maxTransformFeedbackBuffers, so a
-       * conformant app cannot exceed it. Refuse rather than drop: a capture missing one of its
-       * streams is a wrong answer, and the whole point of this work is not to give one silently. */
-      if (b >= INFINIGPU_MAX_XFB_BUFFERS) {
-         IGPU_TRACE("CmdBindTransformFeedbackBuffers: binding %u is beyond the advertised "
-                    "maxTransformFeedbackBuffers=%u — failing the submit", b,
-                    INFINIGPU_MAX_XFB_BUFFERS);
-         vk_command_buffer_set_error(&cmd->vk, VK_ERROR_UNKNOWN);
-         return;
-      }
       const VkDeviceSize size = pSizes ? pSizes[i] : VK_WHOLE_SIZE;
-      if (!infinigpu_xfb_slot(&cmd->xfb_buffers[b], pBuffers[i], pOffsets[i], size)) {
-         IGPU_TRACE("CmdBindTransformFeedbackBuffers: binding %u has no bound memory — failing the "
-                    "submit rather than capturing nowhere", b);
+      if (!infinigpu_xfb_slot(&staged[i], pBuffers[i], pOffsets[i], size)) {
+         IGPU_TRACE("CmdBindTransformFeedbackBuffers: binding %u has no valid bound range — failing "
+                    "the submit rather than capturing nowhere", firstBinding + i);
          vk_command_buffer_set_error(&cmd->vk, VK_ERROR_UNKNOWN);
          return;
       }
    }
+
+   for (uint32_t i = 0; i < bindingCount; i++)
+      cmd->xfb_buffers[firstBinding + i] = staged[i];
 }
 
 /* Open the capture bracket. The counter buffers are OPTIONAL in Vulkan (pCounterBuffers may be NULL,
@@ -2067,25 +2287,44 @@ infinigpu_CmdBeginTransformFeedbackEXT(VkCommandBuffer commandBuffer, uint32_t f
                                        const VkDeviceSize *pCounterBufferOffsets)
 {
    VK_FROM_HANDLE(infinigpu_cmd_buffer, cmd, commandBuffer);
-   cmd->xfb_active = true;
-   if (!pCounterBuffers)
+   if (!infinigpu_xfb_begin_allowed(cmd->rendering_active, cmd->xfb_active)) {
+      IGPU_TRACE("CmdBeginTransformFeedback: rendering must be active and capture inactive — failing "
+                 "the submit");
+      vk_command_buffer_set_error(&cmd->vk, VK_ERROR_UNKNOWN);
       return;
-   for (uint32_t i = 0; i < counterBufferCount; i++) {
-      const uint32_t c = firstCounterBuffer + i;
-      if (c >= INFINIGPU_MAX_XFB_BUFFERS)
-         break;
-      if (pCounterBuffers[i] == VK_NULL_HANDLE)
-         continue;
-      const VkDeviceSize off = pCounterBufferOffsets ? pCounterBufferOffsets[i] : 0;
-      /* A counter is one uint32. Sizing it exactly is what lets the host bounds-check the write it
-       * makes at End without trusting a length the guest chose. */
-      if (!infinigpu_xfb_slot(&cmd->xfb_counters[c], pCounterBuffers[i], off, 4)) {
-         IGPU_TRACE("CmdBeginTransformFeedback: counter %u has no bound memory — failing the submit",
-                    c);
-         vk_command_buffer_set_error(&cmd->vk, VK_ERROR_UNKNOWN);
-         return;
+   }
+   if (!infinigpu_counted_range_fits(INFINIGPU_MAX_XFB_BUFFERS, firstCounterBuffer,
+                                     counterBufferCount)) {
+      IGPU_TRACE("CmdBeginTransformFeedback: counter range [%u, +%u) exceeds capacity %u",
+                 firstCounterBuffer, counterBufferCount, INFINIGPU_MAX_XFB_BUFFERS);
+      vk_command_buffer_set_error(&cmd->vk, VK_ERROR_UNKNOWN);
+      return;
+   }
+
+   struct infinigpu_xfb_buffer staged[INFINIGPU_MAX_XFB_BUFFERS];
+   bool replace[INFINIGPU_MAX_XFB_BUFFERS] = { false };
+   if (pCounterBuffers) {
+      for (uint32_t i = 0; i < counterBufferCount; i++) {
+         if (pCounterBuffers[i] == VK_NULL_HANDLE)
+            continue;
+         const VkDeviceSize off = pCounterBufferOffsets ? pCounterBufferOffsets[i] : 0;
+         /* A counter is one uint32. Sizing it exactly is what lets the host bounds-check the write it
+          * makes at End without trusting a length the guest chose. */
+         if (!infinigpu_xfb_slot(&staged[i], pCounterBuffers[i], off, 4)) {
+            IGPU_TRACE("CmdBeginTransformFeedback: counter %u has no valid bound range — failing the "
+                       "submit", firstCounterBuffer + i);
+            vk_command_buffer_set_error(&cmd->vk, VK_ERROR_UNKNOWN);
+            return;
+         }
+         replace[i] = true;
       }
    }
+
+   for (uint32_t i = 0; i < counterBufferCount; i++) {
+      if (replace[i])
+         cmd->xfb_counters[firstCounterBuffer + i] = staged[i];
+   }
+   cmd->xfb_active = true;
 }
 
 /* Close the bracket. The counter buffers named here are the ones the host writes the final byte
@@ -2097,21 +2336,40 @@ infinigpu_CmdEndTransformFeedbackEXT(VkCommandBuffer commandBuffer, uint32_t fir
                                      const VkDeviceSize *pCounterBufferOffsets)
 {
    VK_FROM_HANDLE(infinigpu_cmd_buffer, cmd, commandBuffer);
+   if (!infinigpu_xfb_lifecycle_transition_allowed(cmd->xfb_active, false)) {
+      IGPU_TRACE("CmdEndTransformFeedback: capture is not active — failing the submit");
+      vk_command_buffer_set_error(&cmd->vk, VK_ERROR_UNKNOWN);
+      return;
+   }
+   if (!infinigpu_counted_range_fits(INFINIGPU_MAX_XFB_BUFFERS, firstCounterBuffer,
+                                     counterBufferCount)) {
+      IGPU_TRACE("CmdEndTransformFeedback: counter range [%u, +%u) exceeds capacity %u",
+                 firstCounterBuffer, counterBufferCount, INFINIGPU_MAX_XFB_BUFFERS);
+      vk_command_buffer_set_error(&cmd->vk, VK_ERROR_UNKNOWN);
+      return;
+   }
+
+   struct infinigpu_xfb_buffer staged[INFINIGPU_MAX_XFB_BUFFERS];
+   bool replace[INFINIGPU_MAX_XFB_BUFFERS] = { false };
    if (pCounterBuffers) {
       for (uint32_t i = 0; i < counterBufferCount; i++) {
          const uint32_t c = firstCounterBuffer + i;
-         if (c >= INFINIGPU_MAX_XFB_BUFFERS || pCounterBuffers[i] == VK_NULL_HANDLE)
-            continue;
-         if (cmd->xfb_counters[c].gem_handle != 0)
+         if (pCounterBuffers[i] == VK_NULL_HANDLE || cmd->xfb_counters[c].gem_handle != 0)
             continue;   /* already named at Begin — same buffer, keep the slot */
          const VkDeviceSize off = pCounterBufferOffsets ? pCounterBufferOffsets[i] : 0;
-         if (!infinigpu_xfb_slot(&cmd->xfb_counters[c], pCounterBuffers[i], off, 4)) {
-            IGPU_TRACE("CmdEndTransformFeedback: counter %u has no bound memory — failing the submit",
-                       c);
+         if (!infinigpu_xfb_slot(&staged[i], pCounterBuffers[i], off, 4)) {
+            IGPU_TRACE("CmdEndTransformFeedback: counter %u has no valid bound range — failing the "
+                       "submit", c);
             vk_command_buffer_set_error(&cmd->vk, VK_ERROR_UNKNOWN);
             return;
          }
+         replace[i] = true;
       }
+   }
+
+   for (uint32_t i = 0; i < counterBufferCount; i++) {
+      if (replace[i])
+         cmd->xfb_counters[firstCounterBuffer + i] = staged[i];
    }
    cmd->xfb_active = false;
 }
@@ -2151,15 +2409,30 @@ infinigpu_CmdDrawIndirectByteCountEXT(VkCommandBuffer commandBuffer, uint32_t in
     * Begin/EndTransformFeedback in THIS recording named it — the capture that filled it may have
     * been a previous submit entirely, which is the normal glDrawTransformFeedback shape. Find its
     * slot or claim a free one. */
+   VK_FROM_HANDLE(infinigpu_buffer, counter_buf, counterBuffer);
+   uint64_t forwarded_size;
+   if (!counter_buf ||
+       !infinigpu_buffer_relative_range_fits(counter_buf->total_size, counterBufferOffset,
+                                             counterOffset, sizeof(uint32_t), &forwarded_size)) {
+      IGPU_TRACE("CmdDrawIndirectByteCountEXT: counterBufferOffset + counterOffset + 4 is outside "
+                 "the counter buffer — failing the submit");
+      vk_command_buffer_set_error(&cmd->vk, VK_ERROR_UNKNOWN);
+      return;
+   }
+
    struct infinigpu_xfb_buffer probe;
    memset(&probe, 0, sizeof probe);
-   if (!infinigpu_xfb_slot(&probe, counterBuffer, counterBufferOffset, 4)) {
-      IGPU_TRACE("CmdDrawIndirectByteCountEXT: the counter buffer has no bound memory — failing the "
-                 "submit rather than drawing an arbitrary vertex count");
+   /* The resource begins at counterBufferOffset, while Vulkan applies counterOffset inside it. The
+    * forwarded span must therefore include both the skipped prefix and the four-byte counter. */
+   if (!infinigpu_xfb_slot(&probe, counterBuffer, counterBufferOffset, forwarded_size)) {
+      IGPU_TRACE("CmdDrawIndirectByteCountEXT: the counter buffer has no bound memory or its range "
+                 "cannot be forwarded — failing the submit rather than drawing an arbitrary vertex "
+                 "count");
       vk_command_buffer_set_error(&cmd->vk, VK_ERROR_UNKNOWN);
       return;
    }
    uint32_t idx = UINT32_MAX;
+   bool claim_slot = false;
    for (uint32_t i = 0; i < INFINIGPU_MAX_XFB_BUFFERS; i++) {
       if (cmd->xfb_counters[i].gem_handle == probe.gem_handle &&
           cmd->xfb_counters[i].mem_offset == probe.mem_offset &&
@@ -2171,8 +2444,8 @@ infinigpu_CmdDrawIndirectByteCountEXT(VkCommandBuffer commandBuffer, uint32_t in
    if (idx == UINT32_MAX) {
       for (uint32_t i = 0; i < INFINIGPU_MAX_XFB_BUFFERS; i++) {
          if (cmd->xfb_counters[i].gem_handle == 0) {
-            cmd->xfb_counters[i] = probe;
             idx = i;
+            claim_slot = true;
             break;
          }
       }
@@ -2186,11 +2459,20 @@ infinigpu_CmdDrawIndirectByteCountEXT(VkCommandBuffer commandBuffer, uint32_t in
    /* Record the draw itself with a zero vertex count: the count is the one thing that does NOT come
     * from here. `infinigpu_record_draw` stamps the per-draw viewport/scissor/depth-range exactly as
     * it does for any other draw, so a counter-driven draw is clipped and transformed like its
-    * neighbours. */
+    * neighbours. Resolve the counter slot first, but do not claim or grow it until recording
+    * succeeds: an overflowing draw list must not leave unrelated transform-feedback state changed. */
    const uint32_t at = cmd->draw_count;
    infinigpu_record_draw(cmd, 0, instanceCount, 0, firstInstance, 0, false);
    if (cmd->draw_count == at)
       return;   /* the recorder refused it (overflow) and has already failed the buffer */
+
+   if (claim_slot) {
+      cmd->xfb_counters[idx] = probe;
+   } else if (cmd->xfb_counters[idx].size < probe.size) {
+      /* Begin/End may have registered only the first uint32 at this base. Grow the slot so this
+       * draw's relative counter read remains inside the host-visible VkBuffer. */
+      cmd->xfb_counters[idx].size = probe.size;
+   }
    cmd->draws[at].indirect_byte_count = true;
    struct infinigpu_xfb_indirect *ind = &cmd->xfb_indirect[cmd->xfb_indirect_count++];
    ind->draw_index = at;

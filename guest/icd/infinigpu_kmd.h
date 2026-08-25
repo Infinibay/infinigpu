@@ -40,9 +40,9 @@ void infinigpu_dumb_unmap(void *ptr, uint64_t size);
 void infinigpu_gem_close(int fd, uint32_t handle);
 
 /* PRIME-export a GEM handle to a dma-buf fd (DRM_CLOEXEC|DRM_RDWR). The KMD is
- * drm_gem_dma, so PRIME export is supported. Returns 0 and fills *out_fd (caller
- * owns it — close()) or a negative errno. Backs vkGetMemoryFdKHR, which WSI's
- * DRM/display present path uses to page-flip a swapchain image onto the scanout. */
+ * drm_gem_dma, so PRIME export is supported. Initializes *out_fd to -1, then returns 0 and fills it
+ * with an fd the caller owns (close()), or returns a negative errno. Backs vkGetMemoryFdKHR, which
+ * WSI's DRM/display present path uses to page-flip a swapchain image onto the scanout. */
 int infinigpu_prime_handle_to_fd(int fd, uint32_t handle, int *out_fd);
 
 /* PRIME-IMPORT a dma-buf fd back to a GEM handle on `fd` — the reverse of the

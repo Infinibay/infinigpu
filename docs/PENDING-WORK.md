@@ -75,10 +75,89 @@ None in source.
 
 Closed at this point in the audit log.
 
+- `docs/API-SUPPORT.md` — an explicit ten-family scorecard now distinguishes workload-completeness
+  estimates from API conformance and separates translated OpenGL, the bounded native Vulkan ICD,
+  and future DirectX translation paths. It is linked from the public README.
 - `docs/3D-COMPLETENESS-ROADMAP.md` — loadOp tri-state (single-segment
   L3774–3779, batch L4062–4069) and MSAA clamp `{1,2,4}` (L2017–2019)
   reconciled to source.
 - `docs/PERF-AUDIT.md` — B1 bind-offset has landed.
+
+## Current guest ICD hardening horizon
+
+The broad image, memory, buffer, and descriptor capability/bounds audit is now implemented in the
+working tree and has been repeatedly validated through fresh ICD reinjection/builds, the focused
+`infinigpu-copy-bounds` Meson test, and path-specific live Vulkan regressions. The latest completed
+slice makes descriptor-pool and descriptor-set lifetimes consistently use the pool's captured
+allocation callbacks, including rollback, individual free, reset, and destruction.
+
+The descriptor-set bind and eager fill/update command gaps are now closed in the working tree.
+`infinigpu_CmdBindDescriptorSets` preflights counted descriptor-set and dynamic-offset inputs and
+consumes the exact layout-derived dynamic-offset count before changing bound state. `CmdFillBuffer`
+and `CmdUpdateBuffer` now enforce Vulkan alignment/size rules and complete mapped-buffer bounds
+before any eager write; the update path also rejects missing payloads and sizes above 64 KiB.
+
+The eager buffer-copy gap is now closed. `infinigpu_CmdCopyBuffer2` preflights every region's source
+and destination span before the first write and rejects overlapping same-buffer source/destination
+unions, so malformed late regions cannot partially apply the command and no undefined `memcpy`
+overlap is possible.
+
+The deferred image-to-image transfer trio is also hardened. `infinigpu_CmdCopyImage2`,
+`infinigpu_CmdResolveImage2`, and `infinigpu_CmdBlitImage2` validate every region before the first
+reserve or record operation: handles and exact format/aspect semantics, level-0/single-layer
+subresources, nonempty bounded 2D rectangles, and operation-specific sample roles must all be
+representable. A malformed late region therefore rejects the whole command without leaving an
+earlier copy, resolve, or blit recorded. Fresh ICD reinjection/build and the focused
+`infinigpu-copy-bounds` Meson test passed, as did the corrected manifest-scoped Rust regressions.
+
+The buffer↔image transfer pair is now hardened as well. `infinigpu_CmdCopyBufferToImage2` and
+`infinigpu_CmdCopyImageToBuffer2` preflight every region for exact aspect, level-0/single-layer
+subresources, bounded 2D image rectangles, and complete mapped-buffer row spans before the first
+coalesce, reserve, append, or operation mutation. A malformed late upload or download therefore
+rejects the whole command instead of preserving earlier regions.
+
+`infinigpu_CmdClearAttachments` now validates its complete attachment/rectangle cross product before
+closing or appending any render segment. Only color aspect, color attachment zero, base array layer
+zero, and one layer are representable; fully scissored supported rectangles remain valid no-ops. Fresh
+`INFINIGPU_NO_PROVISION=1 bash guest/icd/build.sh`, the focused
+`meson test -C /home/andres/.cache/infinigpu/mesa/build-infinigpu infinigpu-copy-bounds`, and the
+manifest-scoped ABI, device, and replay regressions passed.
+
+Transform-feedback lifecycle validation is now closed. `infinigpu_CmdBeginTransformFeedbackEXT`
+rejects a nested Begin before staging counter slots, and `infinigpu_CmdEndTransformFeedbackEXT`
+rejects an unmatched End before touching counters or `xfb_active`. Focused tests pin all four valid
+and invalid transitions.
+
+Dynamic-rendering lifecycle validation is closed as well. A recording-scoped `rendering_active` bit
+is reset on command-buffer begin/reset. `infinigpu_CmdBeginRendering` rejects nested Begin before
+attachment, render-area, clear, segment, pass, or residency mutation, and
+`infinigpu_CmdEndRendering` rejects unmatched End before closing or stamping a segment. Focused tests
+pin both valid and invalid transitions. Fresh `INFINIGPU_NO_PROVISION=1 bash guest/icd/build.sh` and
+`meson test -C /home/andres/.cache/infinigpu/mesa/build-infinigpu infinigpu-copy-bounds` passed. The
+manifest-scoped ABI, device, and replay regressions each ran one named test and passed; the previous
+workspace command failed only because `infinigpu-device` is not a valid `-p` package ID.
+
+Command-buffer finalization now rejects all three explicit open lifecycle brackets.
+`infinigpu_EndCommandBuffer` checks the shared
+`infinigpu_command_buffer_finalization_allowed(rendering_active, xfb_active, query_active)` predicate
+and returns `VK_ERROR_UNKNOWN` before `vk_command_buffer_end` if dynamic rendering, transform
+feedback, or a plain/indexed query remains active. Query activity is derived from
+`cmd->query_pool != NULL`. Focused coverage pins all eight state combinations, and fresh ICD
+reinjection/build, the `infinigpu-copy-bounds` Meson test, and the corrected manifest-scoped ABI,
+device, and replay regressions passed.
+
+Cross-bracket ordering at `infinigpu_CmdEndRendering` is now closed. The command calls the shared
+`infinigpu_rendering_end_allowed` predicate and rejects before clearing `rendering_active` or
+closing/stamping a segment while `xfb_active` remains true. A transform-feedback capture therefore
+cannot span a dynamic-rendering boundary. Focused coverage pins the valid rendering-only transition
+and all rejected state pairs; fresh ICD reinjection/build, the focused `infinigpu-copy-bounds` Meson
+test, and all three manifest-scoped Rust regressions passed.
+
+The next unblocked adjacent lifecycle gap is `infinigpu_CmdBeginTransformFeedbackEXT` outside active
+dynamic rendering. It currently checks only `xfb_active`, then may stage counters and open the capture
+while `rendering_active` is false, although the implemented capture model consumes draws belonging to
+a render pass. Rejecting that transition before counter-slot staging will make the inverse bracket
+ordering fail closed while preserving the valid rendering-active/inactive-capture Begin.
 
 ## Owner-only
 

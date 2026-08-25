@@ -42,14 +42,6 @@ struct InputFrame {
 pub(crate) struct DirectNvencEncoder {
     input: Option<SyncSender<InputFrame>>,
     output: Option<Receiver<EncodedAu>>,
-    // Reserved surface-recv channel for the follow-up that wires the worker's recycle stream into
-    // the producer-side Mailbox's free pool. The worker already pushes finished `MailboxFrame`s
-    // through this receiver today; `FrameSink::Direct::drain_recycled_into` is the named seam that
-    // the producer side drains. Until that lands the worker bounces Vec<u8> through a separate
-    // channel rather than returning to the pool directly — keeping `recycled` field + method
-    // exposed so the next pass does not have to re-thread the receiver.
-    #[allow(dead_code)]
-    recycled: Receiver<MailboxFrame>,
     force_idr: Arc<AtomicBool>,
     alive: Arc<AtomicBool>,
     worker: Option<thread::JoinHandle<()>>,
@@ -67,12 +59,13 @@ impl DirectNvencEncoder {
 
         let (input_tx, input_rx) = mpsc::sync_channel(INPUT_QUEUE_DEPTH);
         let (output_tx, output_rx) = mpsc::sync_channel(OUTPUT_QUEUE_DEPTH);
-        let (recycle_tx, recycle_rx) = mpsc::channel();
         let (ready_tx, ready_rx) = mpsc::sync_channel(0);
         let force_idr = Arc::new(AtomicBool::new(true));
         let alive = Arc::new(AtomicBool::new(true));
+        let initialized = Arc::new(AtomicBool::new(false));
         let worker_force_idr = Arc::clone(&force_idr);
         let worker_alive = Arc::clone(&alive);
+        let worker_initialized = Arc::clone(&initialized);
         let worker_mailbox = Arc::clone(&mailbox);
         let codec = cfg.codec;
         let cfg = cfg.clone();
@@ -86,13 +79,13 @@ impl DirectNvencEncoder {
                         &cfg,
                         input_rx,
                         output_tx,
-                        recycle_tx,
                         worker_force_idr,
-                        worker_mailbox,
+                        Arc::clone(&worker_mailbox),
+                        Arc::clone(&worker_initialized),
                         ready_tx,
                     )
                 }));
-                worker_alive.store(false, Ordering::Release);
+                finish_worker_exit(&worker_mailbox, &worker_alive, &worker_initialized);
                 match result {
                     Ok(Ok(())) => {}
                     Ok(Err(e)) => {
@@ -115,7 +108,6 @@ impl DirectNvencEncoder {
             Ok(Ok(())) => Ok(Self {
                 input: Some(input_tx),
                 output: Some(output_rx),
-                recycled: recycle_rx,
                 force_idr,
                 alive,
                 worker: Some(worker),
@@ -151,15 +143,6 @@ impl DirectNvencEncoder {
             .ok_or_else(|| io::Error::new(io::ErrorKind::BrokenPipe, "direct NVENC input closed"))?
             .send(InputFrame { data })
             .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "direct NVENC input closed"))
-    }
-
-    /// Return every surface the worker has finished with so the caller can put its allocation back
-    /// into the frame mailbox's pool.
-    #[allow(dead_code)] // consumed by the planned `FrameSink::Direct::drain_recycled_into` seam
-    pub(crate) fn drain_recycled(&self, mut recycle: impl FnMut(MailboxFrame)) {
-        while let Ok(frame) = self.recycled.try_recv() {
-            recycle(frame);
-        }
     }
 
     pub(crate) fn take_rx(&mut self) -> Option<Receiver<EncodedAu>> {
@@ -227,14 +210,11 @@ fn run_worker(
     cfg: &EncoderConfig,
     input_rx: Receiver<InputFrame>,
     output_tx: SyncSender<EncodedAu>,
-    recycle_tx: mpsc::Sender<MailboxFrame>,
     force_idr: Arc<AtomicBool>,
-    // Producer-side Mailbox passed through `DirectNvencEncoder::spawn`. Today the worker uses
-    // its own `recycle_tx` channel rather than poking the Mailbox's free pool directly, so the
-    // parameter is intentionally held but unused — the `_` prefix keeps rustc from complaining,
-    // and the next refactor wires it into `FrameSink::Direct` so the producer's free list and
-    // the worker's recycle stream share one pool instead of bouncing through a channel.
+    // Producer-side mailbox passed through `DirectNvencEncoder::spawn`; completed owned frames
+    // return directly to its bounded free list before encoding begins.
     mailbox: Arc<Mailbox>,
+    initialized: Arc<AtomicBool>,
     ready_tx: SyncSender<Result<(), String>>,
 ) -> Result<(), String> {
     let cuda = CudaContext::new(0).map_err(|e| format!("CUDA device 0: {e:?}"))?;
@@ -282,6 +262,10 @@ fn run_worker(
         .create_output_bitstream()
         .map_err(|e| format!("output bitstream: {e}"))?;
 
+    // Publish this before the rendezvous send: after the creator receives `Ok`, every worker exit
+    // is terminal for this session and must close its mailbox. If the send itself fails, closing is
+    // also correct because there is no creator that could fall back using this mailbox.
+    initialized.store(true, Ordering::Release);
     ready_tx
         .send(Ok(()))
         .map_err(|_| "NVENC creator disappeared during initialization".to_string())?;
@@ -340,15 +324,10 @@ fn run_worker(
         // The passed mailbox is the producer-side one (`spawn_session` built it before calling
         // `Encoder::spawn_with_mailbox`). Its `recycle` is the bounded free list the feeder pulls
         // from via `take_buf`. Returning `frame.data` straight into it closes the recycling loop
-        // — steady-state allocator churn is zero. The channel fallback (`recycle_tx`) still exists
-        // for the test stub that constructs `DirectNvencEncoder` without a real mailbox; it is
-        // dead-on-arrival in production but kept so `drain_recycled` can still be exercised by
-        // unit tests.
-        if let MailboxFrame::Owned(bytes) = frame.data {
-            mailbox.recycle(bytes);
-        } else {
-            let _ = recycle_tx.send(MailboxFrame::Owned(Vec::new()));
-        }
+        // — steady-state allocator churn is zero. `MailboxFrame` currently has one owned variant,
+        // so destructure it directly rather than pretending another recycling path is reachable.
+        let MailboxFrame::Owned(bytes) = frame.data;
+        mailbox.recycle(bytes);
         // Mailbox wake is handled by the producer side (the feeder in `spawn_session`); the worker
         // is the consumer, not a producer of new BGRA frames, so the upstream condvar is not poked
         // from here.
@@ -462,6 +441,17 @@ fn apply_low_latency_config(config: &mut NV_ENC_CONFIG, cfg: &EncoderConfig) {
     }
 }
 
+fn finish_worker_exit(mailbox: &Mailbox, alive: &AtomicBool, initialized: &AtomicBool) {
+    // Initialization failures deliberately leave the mailbox open: `Encoder::spawn_with_mailbox`
+    // reuses it for the ffmpeg fallback. Once initialization succeeded, however, no replacement
+    // encoder can consume this session's queued/free buffers. Close first to drop them and wake the
+    // producer-side feeder, then publish the dead-worker state to direct submitters.
+    if initialized.load(Ordering::Acquire) {
+        mailbox.close();
+    }
+    alive.store(false, Ordering::Release);
+}
+
 fn panic_message(payload: &Box<dyn Any + Send>) -> String {
     payload
         .downcast_ref::<&str>()
@@ -547,6 +537,39 @@ mod tests {
     }
 
     #[test]
+    fn terminal_worker_exit_closes_mailbox_and_releases_session_buffers() {
+        let mailbox = Mailbox::new_recycling();
+        mailbox.recycle(vec![1; 16]);
+        let waiter_mailbox = Arc::clone(&mailbox);
+        let waiter = thread::spawn(move || waiter_mailbox.take());
+        let alive = AtomicBool::new(true);
+        let initialized = AtomicBool::new(true);
+
+        finish_worker_exit(&mailbox, &alive, &initialized);
+
+        assert!(!alive.load(Ordering::Acquire));
+        assert!(waiter.join().unwrap().is_none());
+        let slot = mailbox.slot.lock().unwrap_or_else(|e| e.into_inner());
+        assert!(slot.closed);
+        assert!(slot.frame.is_none());
+        assert!(slot.free.is_empty());
+    }
+
+    #[test]
+    fn initialization_failure_keeps_mailbox_open_for_ffmpeg_fallback() {
+        let mailbox = Mailbox::new_recycling();
+        mailbox.put(vec![3; 16]);
+        let alive = AtomicBool::new(true);
+        let initialized = AtomicBool::new(false);
+
+        finish_worker_exit(&mailbox, &alive, &initialized);
+
+        assert!(!alive.load(Ordering::Acquire));
+        assert_eq!(mailbox.take(), Some(vec![3; 16]));
+        assert!(!mailbox.slot.lock().unwrap_or_else(|e| e.into_inner()).closed);
+    }
+
+    #[test]
     fn panic_payload_is_reported_without_crashing_the_caller() {
         let payload = panic::catch_unwind(|| panic!("nvenc init failed")).unwrap_err();
         assert_eq!(panic_message(&payload), "nvenc init failed");
@@ -558,48 +581,4 @@ mod tests {
         assert_media_encoder::<DirectNvencEncoder>();
     }
 
-    /// Build a stub [`DirectNvencEncoder`] whose only live field is the `recycled` receiver. Lets
-    /// the producer-side `drain_recycled` seam be exercised without spinning the real NVENC worker
-    /// (which requires CUDA + a physical encoder the test harness does not have).
-    #[cfg(test)]
-    fn stub_with_recycled(recycled: Receiver<MailboxFrame>) -> DirectNvencEncoder {
-        DirectNvencEncoder {
-            input: None,
-            output: None,
-            recycled,
-            force_idr: Arc::new(AtomicBool::new(false)),
-            alive: Arc::new(AtomicBool::new(true)),
-            worker: None,
-            codec: Codec::H264,
-        }
-    }
-
-    #[test]
-    fn drain_recycled_returns_each_frame_in_arrival_order_and_then_stops() {
-        let (tx, rx) = mpsc::channel::<MailboxFrame>();
-        let mut enc = stub_with_recycled(rx);
-        tx.send(MailboxFrame::Owned(vec![1, 2, 3])).unwrap();
-        tx.send(MailboxFrame::Owned(vec![4, 5, 6, 7])).unwrap();
-        tx.send(MailboxFrame::Owned(vec![8])).unwrap();
-        drop(tx);
-
-        let mut collected: Vec<Vec<u8>> = Vec::new();
-        enc.drain_recycled(|frame| match frame {
-            MailboxFrame::Owned(bytes) => collected.push(bytes),
-        });
-        assert_eq!(
-            collected,
-            vec![vec![1u8, 2, 3], vec![4u8, 5, 6, 7], vec![8u8]],
-            "drain_recycled must return every pushed frame in send order and stop at channel close"
-        );
-    }
-
-    #[test]
-    fn drain_recycled_is_a_noop_when_the_worker_has_pushed_nothing_yet() {
-        let (_tx, rx) = mpsc::channel::<MailboxFrame>();
-        let enc = stub_with_recycled(rx);
-        let mut calls = 0u32;
-        enc.drain_recycled(|_| calls += 1);
-        assert_eq!(calls, 0, "drain_recycled must not invent frames");
-    }
 }

@@ -10,6 +10,7 @@
 
 #include "infinigpu_private.h"
 #include "infinigpu_kmd.h"
+#include "infinigpu_copy_bounds.h"
 
 #include "vk_log.h"
 #include "vk_util.h"
@@ -77,6 +78,63 @@ infinigpu_AllocateMemory(VkDevice _device,
               (unsigned long long)pAllocateInfo->allocationSize,
               pAllocateInfo->memoryTypeIndex);
 
+   *pMemory = VK_NULL_HANDLE;
+
+   /* There is exactly one advertised memory type. Validate this before the common runtime records
+    * the index, so a direct call that skipped the physical-device query cannot create an object
+    * whose type the driver does not implement. */
+   if (pAllocateInfo->memoryTypeIndex != 0)
+      return vk_error(dev, VK_ERROR_FEATURE_NOT_PRESENT);
+
+   const VkExportMemoryAllocateInfo *export_info =
+      vk_find_struct_const(pAllocateInfo->pNext, EXPORT_MEMORY_ALLOCATE_INFO);
+   const VkImportMemoryFdInfoKHR *imp =
+      vk_find_struct_const(pAllocateInfo->pNext, IMPORT_MEMORY_FD_INFO_KHR);
+   const VkMemoryAllocateFlagsInfo *flags_info =
+      vk_find_struct_const(pAllocateInfo->pNext, MEMORY_ALLOCATE_FLAGS_INFO);
+   const VkMemoryOpaqueCaptureAddressAllocateInfo *capture_address_info =
+      vk_find_struct_const(pAllocateInfo->pNext, MEMORY_OPAQUE_CAPTURE_ADDRESS_ALLOCATE_INFO);
+   const VkExternalMemoryHandleTypeFlags export_types =
+      export_info ? export_info->handleTypes : 0;
+   const VkExternalMemoryHandleTypeFlagBits import_type =
+      imp ? imp->handleType : 0;
+   const VkMemoryAllocateFlags unsupported_address_flags =
+      VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT |
+      VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_CAPTURE_REPLAY_BIT;
+
+   /* bufferDeviceAddress and bufferDeviceAddressCaptureReplay are both absent from the advertised
+    * feature table, and this ICD has no guest or wire implementation for device addresses. Reject
+    * their allocation-side contract before the common runtime records flags on otherwise usable
+    * memory. DEVICE_MASK remains legal for this single-device implementation. */
+   if (flags_info && (flags_info->flags & unsupported_address_flags))
+      return vk_errorf(dev, VK_ERROR_FEATURE_NOT_PRESENT,
+                       "infinigpu: unsupported memory allocation address flags 0x%x",
+                       flags_info->flags & unsupported_address_flags);
+   if (capture_address_info && capture_address_info->opaqueCaptureAddress != 0)
+      return vk_errorf(dev, VK_ERROR_FEATURE_NOT_PRESENT,
+                       "infinigpu: opaque memory capture addresses are unsupported");
+
+   /* External-memory queries advertise DMA_BUF and OPAQUE_FD independently: each is compatible
+    * only with itself. Enforce that declaration here, before vk_device_memory_create parses the
+    * chain (and, critically, before a successful fd import could consume the caller's descriptor).
+    * This also prevents unsupported fd handle types from reaching assertions in Mesa's common
+    * parser. A zero handle type is the specified no-import/no-export sentinel. */
+   if (export_types != 0 &&
+       export_types != VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT &&
+       export_types != VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT)
+      return vk_errorf(dev, VK_ERROR_INVALID_EXTERNAL_HANDLE,
+                       "infinigpu: unsupported or incompatible export handle mask 0x%x",
+                       export_types);
+   if (import_type != 0 &&
+       import_type != VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT &&
+       import_type != VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT)
+      return vk_errorf(dev, VK_ERROR_INVALID_EXTERNAL_HANDLE,
+                       "infinigpu: unsupported import handle type 0x%x", import_type);
+   if (import_type != 0 && export_types != 0 && export_types != import_type)
+      return vk_errorf(dev, VK_ERROR_INVALID_EXTERNAL_HANDLE,
+                       "infinigpu: import type 0x%x is incompatible with export mask 0x%x",
+                       import_type, export_types);
+
    /* allocationSize==0 is legal — vk_device_memory_create would assert. */
    if (pAllocateInfo->allocationSize == 0) {
       *pMemory = VK_NULL_HANDLE;
@@ -84,10 +142,18 @@ infinigpu_AllocateMemory(VkDevice _device,
    }
 
    /* vk_device_memory_create zallocs the whole struct and auto-parses the alloc
-    * pNext (size/type_index/flags/import+export handle types). Do not re-parse. */
+    * pNext (size/type_index/flags/import+export handle types). Retain the dedicated image separately:
+    * the common runtime does not store VkMemoryDedicatedAllocateInfo, while BindImageMemory2 must
+    * enforce the image's requiresDedicatedAllocation contract before accepting this backing. */
    mem = vk_device_memory_create(&dev->vk, pAllocateInfo, pAllocator, sizeof(*mem));
    if (!mem)
       return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
+   const VkMemoryDedicatedAllocateInfo *dedicated =
+      vk_find_struct_const(pAllocateInfo->pNext, MEMORY_DEDICATED_ALLOCATE_INFO);
+   if (dedicated) {
+      mem->dedicated_image = dedicated->image;
+      mem->dedicated_buffer = dedicated->buffer;
+   }
 
    /* ---- VkImportMemoryFdInfoKHR: adopt an EXISTING buffer instead of making a new one.
     *
@@ -114,8 +180,6 @@ infinigpu_AllocateMemory(VkDevice _device,
     * Fail LOUDLY (VK_ERROR_INVALID_EXTERNAL_HANDLE) rather than falling through to a fresh
     * allocation: a silent empty buffer is precisely the failure that cost this investigation,
     * and a caller that gets an error can fall back, while one that gets zeros cannot tell. */
-   const VkImportMemoryFdInfoKHR *imp =
-      vk_find_struct_const(pAllocateInfo->pNext, IMPORT_MEMORY_FD_INFO_KHR);
    if (imp && imp->handleType != 0) {
       if (imp->handleType != VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT &&
           imp->handleType != VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT) {
@@ -234,13 +298,21 @@ infinigpu_MapMemory2KHR(VkDevice _device,
                         const VkMemoryMapInfoKHR *pMemoryMapInfo,
                         void **ppData)
 {
+   VK_FROM_HANDLE(infinigpu_device, dev, _device);
    VK_FROM_HANDLE(infinigpu_device_memory, mem, pMemoryMapInfo->memory);
 
-   if (mem == NULL) {
-      *ppData = NULL;
-      return VK_SUCCESS;
-   }
-   /* The whole BO is mmapped for its lifetime; just offset into it. */
+   *ppData = NULL;
+   uint64_t mapped_size = 0;
+   if (mem == NULL || mem->map == NULL ||
+       !infinigpu_memory_map_range_fits(mem ? mem->vk.size : 0,
+                                        mem ? mem->map_size : 0,
+                                        pMemoryMapInfo->offset,
+                                        pMemoryMapInfo->size,
+                                        pMemoryMapInfo->size == VK_WHOLE_SIZE,
+                                        &mapped_size))
+      return vk_error(dev, VK_ERROR_MEMORY_MAP_FAILED);
+
+   /* The whole BO is persistently mmapped; expose only the validated requested subrange. */
    *ppData = (char *)mem->map + pMemoryMapInfo->offset;
    return VK_SUCCESS;
 }
@@ -272,8 +344,37 @@ VKAPI_ATTR void VKAPI_CALL
 infinigpu_GetDeviceMemoryCommitment(VkDevice _device, VkDeviceMemory _mem,
                                     VkDeviceSize *pCommittedMemoryInBytes)
 {
-   /* No lazily-allocated memory. */
-   *pCommittedMemoryInBytes = 0;
+   VK_FROM_HANDLE(infinigpu_device_memory, mem, _mem);
+
+   /* Every allocation is fully backed at AllocateMemory time; only a defensive null handle has
+    * no committed storage. */
+   *pCommittedMemoryInBytes = mem ? mem->vk.size : 0;
+}
+
+VKAPI_ATTR uint64_t VKAPI_CALL
+infinigpu_GetDeviceMemoryOpaqueCaptureAddress(
+   VkDevice _device, const VkDeviceMemoryOpaqueCaptureAddressInfo *pInfo)
+{
+   /* bufferDeviceAddressCaptureReplay is not advertised, and allocation rejects every nonzero
+    * VkMemoryOpaqueCaptureAddressAllocateInfo value. Keep the core-1.2 query deterministic if an
+    * application resolves it by API version despite the disabled feature. */
+   return 0;
+}
+
+VKAPI_ATTR VkDeviceAddress VKAPI_CALL
+infinigpu_GetBufferDeviceAddress(VkDevice _device, const VkBufferDeviceAddressInfo *pInfo)
+{
+   /* bufferDeviceAddress is disabled, so no buffer has a device address. The core 1.2 command can
+    * still be resolved by API version; return the Vulkan-defined unavailable-address sentinel. */
+   return 0;
+}
+
+VKAPI_ATTR uint64_t VKAPI_CALL
+infinigpu_GetBufferOpaqueCaptureAddress(VkDevice _device,
+                                        const VkBufferDeviceAddressInfo *pInfo)
+{
+   /* bufferDeviceAddressCaptureReplay is disabled and allocation rejects capture-replay flags. */
+   return 0;
 }
 
 VKAPI_ATTR VkResult VKAPI_CALL
@@ -284,6 +385,9 @@ infinigpu_GetMemoryFdKHR(VkDevice _device,
    VK_FROM_HANDLE(infinigpu_device, dev, _device);
    VK_FROM_HANDLE(infinigpu_device_memory, mem, pGetFdInfo->memory);
 
+   /* A failed export must not leave a descriptor supplied by the caller looking valid. */
+   *pFd = -1;
+
    /* We only export dma-buf (the WSI DRM/display present path asks for exactly this
     * to page-flip a swapchain image onto the infinigpu scanout). The backing is a
     * drm_gem_dma dumb buffer; PRIME-export its GEM handle. */
@@ -292,13 +396,19 @@ infinigpu_GetMemoryFdKHR(VkDevice _device,
       return vk_error(dev, VK_ERROR_FEATURE_NOT_PRESENT);
 
    if (mem == NULL || mem->gem_handle == 0 || dev->physical_device->drm_fd < 0)
-      return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
+      return vk_error(dev, VK_ERROR_INVALID_EXTERNAL_HANDLE);
+
+   const VkExternalMemoryHandleTypeFlags exportable =
+      mem->vk.export_handle_types |
+      (mem->vk.import_handle_type == pGetFdInfo->handleType ? mem->vk.import_handle_type : 0);
+   if (!(exportable & pGetFdInfo->handleType))
+      return vk_error(dev, VK_ERROR_INVALID_EXTERNAL_HANDLE);
 
    int fd = -1;
    int ret = infinigpu_prime_handle_to_fd(dev->physical_device->drm_fd,
                                           mem->gem_handle, &fd);
    if (ret != 0)
-      return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
+      return vk_error(dev, VK_ERROR_INVALID_EXTERNAL_HANDLE);
 
    *pFd = fd;
    return VK_SUCCESS;
@@ -312,8 +422,19 @@ infinigpu_GetMemoryFdPropertiesKHR(VkDevice _device,
 {
    VK_FROM_HANDLE(infinigpu_device, dev, _device);
 
-   if (handleType != VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT)
+   pMemoryFdProperties->memoryTypeBits = 0;
+   if (handleType != VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT ||
+       fd < 0 || dev->physical_device->drm_fd < 0)
       return vk_error(dev, VK_ERROR_INVALID_EXTERNAL_HANDLE);
+
+   /* Prove that this is an importable dma-buf rather than trusting an arbitrary open fd. PRIME may
+    * return a handle already owned by another VkDeviceMemory, so route the temporary name through
+    * the shared reference table instead of closing it unconditionally. */
+   uint32_t handle = 0;
+   if (infinigpu_prime_fd_to_handle(dev->physical_device->drm_fd, fd, &handle) != 0 || handle == 0)
+      return vk_error(dev, VK_ERROR_INVALID_EXTERNAL_HANDLE);
+   infinigpu_gem_ref(dev->physical_device, handle);
+   infinigpu_gem_unref(dev->physical_device, handle);
 
    /* Single memory type (index 0) backs every allocation on this driver. */
    pMemoryFdProperties->memoryTypeBits = 1u;

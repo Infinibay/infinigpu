@@ -283,6 +283,367 @@ fn c_cmdlist_encoder_no_clear_rect_is_absent() {
     assert_eq!(g.clear_rect, None, "no rect clear ⇒ the load-op is the whole story (pre-0.20)");
 }
 
+/// ABI 0.20 clear extents cross from unsigned wire fields into the host's signed rectangle. Active
+/// rectangles must be exactly representable; otherwise a forged large extent would wrap negative.
+/// Width zero remains the absence encoding, so ignored fields retain legacy zero-tail compatibility.
+#[test]
+fn host_decoder_rejects_clear_rect_extents_that_do_not_fit_i32() {
+    use infinigpu_abi::wire::{DrawCmdWire, ForwardedCmdListTail, VertexAttrWire, VulkanWorkload};
+
+    let vspirv = [0x0723_0203u32, 0x0001_0000, 0, 1, 0];
+    let fspirv = [0x0723_0203u32, 0x0001_0000, 0, 2, 0];
+    let attrs = [VertexAttrWire { location: 0, format: 0, offset: 0, flags: 0 }];
+    let draws = [DrawCmdWire {
+        count: 3, instance_count: 1, first: 0, vertex_offset: 0,
+        vp_x: 0.0, vp_y: 0.0, vp_w: 0.0, vp_h: 0.0, sc_x: 0, sc_y: 0, sc_w: 0, sc_h: 0,
+        vp_min_depth: 0.0, vp_max_depth: 0.0, draw_flags: 0, first_instance: 0 }];
+    let vertex_data = vec![0u8; 12];
+    let encode = |rect| {
+        guest::encode_forwarded_cmdlist(
+            64, 64, [0.0; 4], 0, 0, &vspirv, &fspirv, c"m", c"m", 4, &attrs, &vertex_data,
+            /*instance*/ 0, &[], &[], false, 0, 0, &[], &draws, &[], &[], &[], 0, /*ssbo*/ &[], 0,
+            /*tex_binding*/ 0, 0, /*color_write_mask*/ 0, rect, /*blend_constants*/ None,
+            /*extras*/ &[], /*stencil*/ None, /*raster_flags2*/ 0, /*xfb*/ (&[], &[], &[]),
+        )
+    };
+
+    let valid = decode_forwarded_cmdlist(&encode(Some([-7, 9, i32::MAX, 1])), CAP)
+        .expect("largest representable clear extent decodes")
+        .geometry
+        .expect("geometry");
+    assert_eq!(valid.clear_rect, Some([-7, 9, i32::MAX, 1]));
+
+    let tail_at = std::mem::size_of::<VulkanWorkload>();
+    let width_at = tail_at + std::mem::offset_of!(ForwardedCmdListTail, clear_w);
+    let height_at = tail_at + std::mem::offset_of!(ForwardedCmdListTail, clear_h);
+
+    let mut oversized_width = encode(Some([0, 0, 1, 1]));
+    oversized_width[width_at..width_at + 4]
+        .copy_from_slice(&((i32::MAX as u32) + 1).to_ne_bytes());
+    assert!(
+        decode_forwarded_cmdlist(&oversized_width, CAP).is_none(),
+        "an active clear width that would wrap negative is rejected"
+    );
+
+    let mut oversized_height = encode(Some([0, 0, 1, 1]));
+    oversized_height[height_at..height_at + 4]
+        .copy_from_slice(&((i32::MAX as u32) + 1).to_ne_bytes());
+    assert!(
+        decode_forwarded_cmdlist(&oversized_height, CAP).is_none(),
+        "an active clear height that would wrap negative is rejected"
+    );
+
+    let mut absent = encode(None);
+    absent[height_at..height_at + 4].copy_from_slice(&u32::MAX.to_ne_bytes());
+    let absent = decode_forwarded_cmdlist(&absent, CAP)
+        .expect("zero-width legacy absence ignores the other clear fields")
+        .geometry
+        .expect("geometry");
+    assert_eq!(absent.clear_rect, None);
+}
+
+/// ABI 0.25 accepts only the sample counts the guest advertises. Zero remains the legacy spelling
+/// for single-sample, but an unknown count must not be silently rendered at 1x.
+#[test]
+fn host_decoder_rejects_unknown_raster_sample_counts() {
+    use infinigpu_abi::wire::{DrawCmdWire, ForwardedCmdListTail, VertexAttrWire, VulkanWorkload};
+
+    let vspirv = [0x0723_0203u32, 0x0001_0000, 0, 1, 0];
+    let fspirv = [0x0723_0203u32, 0x0001_0000, 0, 2, 0];
+    let attrs = [VertexAttrWire { location: 0, format: 0, offset: 0, flags: 0 }];
+    let draws = [DrawCmdWire {
+        count: 3, instance_count: 1, first: 0, vertex_offset: 0,
+        vp_x: 0.0, vp_y: 0.0, vp_w: 0.0, vp_h: 0.0, sc_x: 0, sc_y: 0, sc_w: 0, sc_h: 0,
+        vp_min_depth: 0.0, vp_max_depth: 0.0, draw_flags: 0, first_instance: 0 }];
+    let vertex_data = vec![0u8; 12];
+    let encoded = guest::encode_forwarded_cmdlist(
+        64, 64, [0.0; 4], 0, 0, &vspirv, &fspirv, c"m", c"m", 4, &attrs, &vertex_data,
+        /*instance*/ 0, &[], &[], false, 0, 0, &[], &draws, &[], &[], &[], 0, /*ssbo*/ &[], 0,
+        /*tex_binding*/ 0, 0, /*color_write_mask*/ 0, None, /*blend_constants*/ None,
+        /*extras*/ &[], /*stencil*/ None, /*raster_flags2*/ 0, /*xfb*/ (&[], &[], &[]),
+    );
+    let samples_at = std::mem::size_of::<VulkanWorkload>()
+        + std::mem::offset_of!(ForwardedCmdListTail, raster_samples);
+    let with_samples = |samples: u32| {
+        let mut payload = encoded.clone();
+        payload[samples_at..samples_at + 4].copy_from_slice(&samples.to_ne_bytes());
+        payload
+    };
+
+    for (wire, decoded) in [(0, 1), (1, 1), (2, 2), (4, 4)] {
+        let draw = decode_forwarded_cmdlist(&with_samples(wire), CAP)
+            .unwrap_or_else(|| panic!("valid raster sample count {wire} was rejected"));
+        assert_eq!(draw.raster_samples, decoded);
+    }
+    for invalid in [3, 8, u32::MAX] {
+        assert!(
+            decode_forwarded_cmdlist(&with_samples(invalid), CAP).is_none(),
+            "unknown raster sample count {invalid} was silently accepted"
+        );
+    }
+}
+
+/// An active index buffer has an explicit two-value element-width enum. Unknown tags must not fall
+/// through as U16; when there are no index bytes, the ABI documents the field as ignored so legacy
+/// payloads remain compatible regardless of its contents.
+#[test]
+fn host_decoder_rejects_unknown_active_index_types() {
+    use infinigpu_abi::wire::{index_type, DrawCmdWire, ForwardedCmdListTail, VertexAttrWire, VulkanWorkload};
+
+    let vspirv = [0x0723_0203u32, 0x0001_0000, 0, 1, 0];
+    let fspirv = [0x0723_0203u32, 0x0001_0000, 0, 2, 0];
+    let attrs = [VertexAttrWire { location: 0, format: 0, offset: 0, flags: 0 }];
+    let draws = [DrawCmdWire {
+        count: 3, instance_count: 1, first: 0, vertex_offset: 0,
+        vp_x: 0.0, vp_y: 0.0, vp_w: 0.0, vp_h: 0.0, sc_x: 0, sc_y: 0, sc_w: 0, sc_h: 0,
+        vp_min_depth: 0.0, vp_max_depth: 0.0, draw_flags: 0, first_instance: 0 }];
+    let vertex_data = vec![0u8; 12];
+    let encode = |index_data: &[u8]| {
+        guest::encode_forwarded_cmdlist(
+            64, 64, [0.0; 4], 0, 0, &vspirv, &fspirv, c"m", c"m", 4, &attrs, &vertex_data,
+            /*instance*/ 0, &[], index_data, false, 0, 0, &[], &draws, &[], &[], &[], 0,
+            /*ssbo*/ &[], 0, /*tex_binding*/ 0, 0, /*color_write_mask*/ 0, None,
+            /*blend_constants*/ None, /*extras*/ &[], /*stencil*/ None, /*raster_flags2*/ 0,
+            /*xfb*/ (&[], &[], &[]),
+        )
+    };
+    let index_type_at = std::mem::size_of::<VulkanWorkload>()
+        + std::mem::offset_of!(ForwardedCmdListTail, index_type);
+    let with_index_type = |mut payload: Vec<u8>, ty: u32| {
+        payload[index_type_at..index_type_at + 4].copy_from_slice(&ty.to_ne_bytes());
+        payload
+    };
+
+    let indexed = encode(&[0, 0, 1, 0, 2, 0]);
+    assert!(
+        decode_forwarded_cmdlist(&with_index_type(indexed.clone(), index_type::U16), CAP).is_some(),
+        "U16 indices were rejected"
+    );
+    let indexed_u32 = encode(&[0, 0, 0, 0, 1, 0, 0, 0, 2, 0, 0, 0]);
+    assert!(
+        decode_forwarded_cmdlist(&with_index_type(indexed_u32, index_type::U32), CAP).is_some(),
+        "U32 indices were rejected"
+    );
+    for invalid in [2, 7, u32::MAX] {
+        assert!(
+            decode_forwarded_cmdlist(&with_index_type(indexed.clone(), invalid), CAP).is_none(),
+            "unknown active index type {invalid} was silently accepted"
+        );
+    }
+
+    let non_indexed = with_index_type(encode(&[]), u32::MAX);
+    assert!(
+        decode_forwarded_cmdlist(&non_indexed, CAP).is_some(),
+        "an ignored index_type broke a non-indexed legacy payload"
+    );
+}
+
+/// `VertexAttrWire.flags` is an ABI bitfield, not an open-ended hint. The only defined bit selects
+/// the per-instance stream; if an older host masks a future divisor/stream bit away, it replays the
+/// attribute per vertex and silently renders different geometry.
+#[test]
+fn host_decoder_rejects_reserved_vertex_attribute_flags() {
+    use infinigpu_abi::wire::{attr_flags, DrawCmdWire, ForwardedCmdListTail, VertexAttrWire, VulkanWorkload};
+
+    let vspirv = [0x0723_0203u32, 0x0001_0000, 0, 1, 0];
+    let fspirv = [0x0723_0203u32, 0x0001_0000, 0, 2, 0];
+    let draws = [DrawCmdWire {
+        count: 3, instance_count: 1, first: 0, vertex_offset: 0,
+        vp_x: 0.0, vp_y: 0.0, vp_w: 0.0, vp_h: 0.0, sc_x: 0, sc_y: 0, sc_w: 0, sc_h: 0,
+        vp_min_depth: 0.0, vp_max_depth: 0.0, draw_flags: 0, first_instance: 0,
+    }];
+    let encode = |attrs: &[VertexAttrWire], vertex_stride, vertex_data: &[u8], instance_stride, instance_data: &[u8]| {
+        guest::encode_forwarded_cmdlist(
+            64, 64, [0.0; 4], 0, 0, &vspirv, &fspirv, c"m", c"m",
+            vertex_stride, attrs, vertex_data, instance_stride, instance_data, &[], false, 0, 0,
+            &[], &draws, &[], &[], &[], 0, /*ssbo*/ &[], 0, /*tex_binding*/ 0, 0,
+            /*color_write_mask*/ 0, None, /*blend_constants*/ None, /*extras*/ &[],
+            /*stencil*/ None, /*raster_flags2*/ 0, /*xfb*/ (&[], &[], &[]),
+        )
+    };
+
+    let per_vertex = [VertexAttrWire { location: 0, format: 0, offset: 0, flags: 0 }];
+    let payload = encode(&per_vertex, 4, &[0; 12], 0, &[]);
+    assert!(decode_forwarded_cmdlist(&payload, CAP).is_some(), "legacy zero flags were rejected");
+
+    let per_instance = [VertexAttrWire {
+        location: 0, format: 0, offset: 0, flags: attr_flags::PER_INSTANCE,
+    }];
+    let payload = encode(&per_instance, 0, &[], 4, &[0; 4]);
+    assert!(decode_forwarded_cmdlist(&payload, CAP).is_some(), "PER_INSTANCE was rejected");
+
+    let flags_at = std::mem::size_of::<VulkanWorkload>()
+        + std::mem::size_of::<ForwardedCmdListTail>()
+        + std::mem::offset_of!(VertexAttrWire, flags);
+    for invalid in [1 << 1, attr_flags::PER_INSTANCE | (1 << 31), u32::MAX] {
+        let mut malformed = encode(&per_vertex, 4, &[0; 12], 0, &[]);
+        malformed[flags_at..flags_at + 4].copy_from_slice(&invalid.to_ne_bytes());
+        assert!(
+            decode_forwarded_cmdlist(&malformed, CAP).is_none(),
+            "reserved vertex attribute flags {invalid:#x} were silently accepted"
+        );
+    }
+}
+
+/// Per-draw marker bits are semantic ABI, not hints: masking a future bit away could replay new state
+/// with old defaults. Zero remains the legacy encoding, and both currently defined markers survive.
+#[test]
+fn host_decoder_rejects_reserved_draw_flags() {
+    use infinigpu_abi::wire::{
+        draw_flags, DrawCmdWire, ForwardedCmdListTail, VertexAttrWire, VulkanWorkload,
+        XfbBufferWire, XfbIndirectDrawWire,
+    };
+
+    let vspirv = [0x0723_0203u32, 0x0001_0000, 0, 1, 0];
+    let fspirv = [0x0723_0203u32, 0x0001_0000, 0, 2, 0];
+    let attrs = [VertexAttrWire { location: 0, format: 0, offset: 0, flags: 0 }];
+    let draw = |flags| DrawCmdWire {
+        count: 3, instance_count: 1, first: 0, vertex_offset: 0,
+        vp_x: 0.0, vp_y: 0.0, vp_w: 0.0, vp_h: 0.0, sc_x: 0, sc_y: 0, sc_w: 0, sc_h: 0,
+        vp_min_depth: 0.25, vp_max_depth: 0.75, draw_flags: flags, first_instance: 0,
+    };
+    let draws = [
+        draw(0),
+        draw(draw_flags::DEPTH_RANGE_SET | draw_flags::INDIRECT_BYTE_COUNT),
+    ];
+    let vertex_data = vec![0u8; 12];
+    let counters = [XfbBufferWire { res_id: 21, offset: 0, size: 16, binding: 0 }];
+    let indirect = [XfbIndirectDrawWire {
+        draw_index: 1, counter_index: 0, counter_offset: 0, vertex_stride: 4,
+    }];
+    let encode = || {
+        guest::encode_forwarded_cmdlist(
+            64, 64, [0.0; 4], 0, 0, &vspirv, &fspirv, c"m", c"m", 4, &attrs, &vertex_data,
+            /*instance*/ 0, &[], &[], false, 0, 0, &[], &draws, &[], &[], &[], 0,
+            /*ssbo*/ &[], 0, /*tex_binding*/ 0, 0, /*color_write_mask*/ 0, None,
+            /*blend_constants*/ None, /*extras*/ &[], /*stencil*/ None, /*raster_flags2*/ 0,
+            /*xfb*/ (&[], &counters, &indirect),
+        )
+    };
+
+    let valid = encode();
+    let decoded = decode_forwarded_cmdlist(&valid, CAP).expect("all defined draw flags decode");
+    let geometry = decoded.geometry.as_ref().expect("payload carries geometry");
+    assert_eq!(geometry.draws[0].depth_range, None, "zero flags lost legacy semantics");
+    assert_eq!(geometry.draws[1].depth_range, Some([0.25, 0.75]));
+    assert!(geometry.draws[1].indirect_byte_count, "indirect marker was dropped");
+
+    let second_flags_at = std::mem::size_of::<VulkanWorkload>()
+        + std::mem::size_of::<ForwardedCmdListTail>()
+        + std::mem::size_of_val(&attrs)
+        + std::mem::size_of::<DrawCmdWire>()
+        + std::mem::offset_of!(DrawCmdWire, draw_flags);
+    for invalid in [1 << 2, draw_flags::KNOWN | (1 << 31), u32::MAX] {
+        let mut malformed = encode();
+        malformed[second_flags_at..second_flags_at + 4].copy_from_slice(&invalid.to_ne_bytes());
+        assert!(
+            decode_forwarded_cmdlist(&malformed, CAP).is_none(),
+            "reserved draw flags {invalid:#x} were silently accepted"
+        );
+    }
+}
+
+/// Active viewport values become Vulkan dynamic state, so malformed floats must fail at the wire
+/// boundary. The zero-width legacy sentinel still selects the full target, valid negative-height
+/// Vulkan viewports survive, and oversized unsigned scissor extents are normalized without wrapping.
+#[test]
+fn host_decoder_validates_per_draw_viewport_and_scissor_numbers() {
+    use infinigpu_abi::wire::{DrawCmdWire, VertexAttrWire};
+
+    let vspirv = [0x0723_0203u32, 0x0001_0000, 0, 1, 0];
+    let fspirv = [0x0723_0203u32, 0x0001_0000, 0, 2, 0];
+    let attrs = [VertexAttrWire { location: 0, format: 0, offset: 0, flags: 0 }];
+    let vertex_data = vec![0u8; 12];
+    let base = DrawCmdWire {
+        count: 3,
+        instance_count: 1,
+        first: 0,
+        vertex_offset: 0,
+        vp_x: 2.0,
+        vp_y: 3.0,
+        vp_w: 16.0,
+        vp_h: -8.0,
+        sc_x: -7,
+        sc_y: 9,
+        sc_w: u32::MAX,
+        sc_h: u32::MAX,
+        vp_min_depth: 0.0,
+        vp_max_depth: 0.0,
+        draw_flags: 0,
+        first_instance: 0,
+    };
+    let encode = |draw: DrawCmdWire| {
+        guest::encode_forwarded_cmdlist(
+            64,
+            64,
+            [0.0; 4],
+            0,
+            0,
+            &vspirv,
+            &fspirv,
+            c"m",
+            c"m",
+            4,
+            &attrs,
+            &vertex_data,
+            /*instance*/ 0,
+            &[],
+            &[],
+            false,
+            0,
+            0,
+            &[],
+            &[draw],
+            &[],
+            &[],
+            &[],
+            0,
+            /*ssbo*/ &[],
+            0,
+            /*tex_binding*/ 0,
+            0,
+            /*color_write_mask*/ 0,
+            None,
+            /*blend_constants*/ None,
+            /*extras*/ &[],
+            /*stencil*/ None,
+            /*raster_flags2*/ 0,
+            /*xfb*/ (&[], &[], &[]),
+        )
+    };
+
+    let decoded = decode_forwarded_cmdlist(&encode(base), CAP).expect("valid signed viewport decodes");
+    let draw = &decoded.geometry.as_ref().expect("geometry").draws[0];
+    assert_eq!(draw.viewport, [2.0, 3.0, 16.0, -8.0]);
+    assert_eq!(
+        draw.scissor,
+        [-7, 9, i32::MAX, i32::MAX],
+        "unsigned scissor extents must clamp rather than wrap negative"
+    );
+
+    let legacy = DrawCmdWire { vp_x: f32::NAN, vp_y: f32::INFINITY, vp_w: 0.0, vp_h: 0.0, ..base };
+    assert!(
+        decode_forwarded_cmdlist(&encode(legacy), CAP).is_some(),
+        "zero viewport width must retain the legacy full-target sentinel"
+    );
+
+    let invalid = [
+        DrawCmdWire { vp_x: f32::NAN, ..base },
+        DrawCmdWire { vp_y: f32::INFINITY, ..base },
+        DrawCmdWire { vp_w: f32::NAN, ..base },
+        DrawCmdWire { vp_w: -1.0, ..base },
+        DrawCmdWire { vp_h: 0.0, ..base },
+        DrawCmdWire { vp_h: f32::NEG_INFINITY, ..base },
+    ];
+    for malformed in invalid {
+        assert!(
+            decode_forwarded_cmdlist(&encode(malformed), CAP).is_none(),
+            "malformed active viewport was accepted: {:?}",
+            [malformed.vp_x, malformed.vp_y, malformed.vp_w, malformed.vp_h]
+        );
+    }
+}
+
 /// **ABI 0.21 — the three no-size-change fields + the blend-constants absence rule, C↔Rust.**
 ///
 /// The 0.21 tail growth (100 → 120 B) gates the whole payload on `negotiated_minor >= 21`, but three of
@@ -477,13 +838,17 @@ fn c_encoder_carries_a_descriptor_array_element_per_texture() {
         element,
     };
     let texs = [tex(0, 0.25), tex(1, 0.5), tex(2, 0.75)];
-    let payload = guest::encode_forwarded_cmdlist(
-        64, 64, [0.0; 4], 0, 0, &vspirv, &fspirv, c"m", c"m", 8, &attrs, &vertex_data, /*instance*/ 0, &[], &[], false, 0, 0,
-        &[], &draws, &texs, &px, &[], 0, /*ssbo*/ &[], 0, /*tex_binding*/ 0, 0,
-        /*color_write_mask*/ 0, /*clear_rect*/ None, /*blend_constants*/ None,
-        /*extras*/ &[],
-        /*stencil*/ None, /*raster_flags2*/ 0, /*xfb*/ (&[], &[], &[]),
-    );
+    let encode_with_pixels = |descs: &[TextureDescWire], pixels: &[u8]| {
+        guest::encode_forwarded_cmdlist(
+            64, 64, [0.0; 4], 0, 0, &vspirv, &fspirv, c"m", c"m", 8, &attrs, &vertex_data, /*instance*/ 0, &[], &[], false, 0, 0,
+            &[], &draws, descs, pixels, &[], 0, /*ssbo*/ &[], 0, /*tex_binding*/ 0, 0,
+            /*color_write_mask*/ 0, /*clear_rect*/ None, /*blend_constants*/ None,
+            /*extras*/ &[],
+            /*stencil*/ None, /*raster_flags2*/ 0, /*xfb*/ (&[], &[], &[]),
+        )
+    };
+    let encode = |descs: &[TextureDescWire]| encode_with_pixels(descs, &px);
+    let payload = encode(&texs);
     let g = decode_forwarded_cmdlist(&payload, CAP)
         .expect("C descriptor-array cmdlist must decode")
         .geometry
@@ -498,6 +863,331 @@ fn c_encoder_carries_a_descriptor_array_element_per_texture() {
     assert_eq!(g.textures[1].rgba, &px[4..8], "element 1's texel");
     assert_eq!(g.textures[2].rgba, &px[8..12], "element 2's texel");
     assert_eq!(g.textures[1].border_color, [0.5; 4], "the word before `element` decodes intact");
+
+    // An explicit element has exactly one owner. A duplicate would otherwise be resolved by input
+    // order during replay, while distinct array elements and identical bindings in different sets
+    // are independent descriptors and must remain valid.
+    let mut duplicate = texs;
+    duplicate[2].element = 1;
+    assert!(
+        decode_forwarded_cmdlist(&encode(&duplicate), CAP).is_none(),
+        "duplicate explicit (set, binding, element) decoded"
+    );
+    let mut different_set = texs;
+    different_set[2].set = 1;
+    different_set[2].element = 1;
+    assert!(
+        decode_forwarded_cmdlist(&encode(&different_set), CAP).is_some(),
+        "the same binding and element in a different set must remain valid"
+    );
+    let mut positional = texs;
+    for desc in &mut positional {
+        desc.sampler_flags &= !sampler_flags::DESC_IDENTITY;
+        desc.set = u32::MAX;
+        desc.binding = u32::MAX;
+        desc.element = u32::MAX;
+    }
+    assert!(
+        decode_forwarded_cmdlist(&encode(&positional), CAP).is_some(),
+        "legacy positional textures must not be treated as duplicate explicit identities"
+    );
+
+    // Raw sampler words are guest input. Unknown bits and conditional values without their marker
+    // must fail before the decoder masks them into plausible-but-different Vulkan state.
+    for flags in [
+        sampler_flags::KNOWN | (1 << 31),
+        sampler_flags::REPEAT_V,
+        sampler_flags::CLAMP_TO_BORDER_V,
+        sampler_flags::LINEAR_MIN,
+        sampler_flags::BORDER_OPAQUE_WHITE << sampler_flags::BORDER_SHIFT,
+    ] {
+        let mut malformed = [tex(0, 0.25), tex(1, 0.5), tex(2, 0.75)];
+        malformed[0].sampler_flags = flags;
+        assert!(
+            decode_forwarded_cmdlist(&encode(&malformed), CAP).is_none(),
+            "malformed sampler word {flags:#x} decoded"
+        );
+    }
+
+    // Identity coordinates are ignored without DESC_IDENTITY (legacy zero/default semantics), but
+    // once the marker is present they must be reachable by the same limits replay reflection uses.
+    let mut legacy = [tex(0, 0.25), tex(1, 0.5), tex(2, 0.75)];
+    legacy[0].sampler_flags = 0;
+    legacy[0].set = u32::MAX;
+    legacy[0].binding = u32::MAX;
+    legacy[0].element = u32::MAX;
+    let legacy_decoded = decode_forwarded_cmdlist(&encode(&legacy), CAP)
+        .expect("identity fields stay ignored without their marker")
+        .geometry
+        .expect("geometry");
+    assert_eq!(legacy_decoded.textures[0].desc_id, None);
+
+    for (set, binding, element) in [
+        (sampler_flags::MAX_DESCRIPTOR_SET + 1, 0, 0),
+        (0, sampler_flags::MAX_DESCRIPTOR_BINDING + 1, 0),
+        (0, 0, sampler_flags::MAX_DESCRIPTOR_ELEMENT + 1),
+    ] {
+        let mut malformed = [tex(0, 0.25), tex(1, 0.5), tex(2, 0.75)];
+        malformed[0].set = set;
+        malformed[0].binding = binding;
+        malformed[0].element = element;
+        assert!(
+            decode_forwarded_cmdlist(&encode(&malformed), CAP).is_none(),
+            "out-of-range descriptor identity ({set}, {binding}, {element}) decoded"
+        );
+    }
+
+    // Pin all conditional capabilities together at their exact identity limits. This also proves
+    // descriptor arrays remain valid rather than being collapsed to element zero.
+    let mut maximal = [tex(0, 0.25), tex(1, 0.5), tex(2, 0.75)];
+    maximal[0].sampler_flags = sampler_flags::DESC_IDENTITY
+        | sampler_flags::PIXELS_BY_RESID
+        | sampler_flags::CLAMP_TO_BORDER
+        | (sampler_flags::BORDER_CUSTOM << sampler_flags::BORDER_SHIFT)
+        | sampler_flags::pack_wrap_v(true, false)
+        | sampler_flags::pack_filter_min(true);
+    maximal[0].data_len = 42;
+    maximal[0].set = sampler_flags::MAX_DESCRIPTOR_SET;
+    maximal[0].binding = sampler_flags::MAX_DESCRIPTOR_BINDING;
+    maximal[0].element = sampler_flags::MAX_DESCRIPTOR_ELEMENT;
+    // The first descriptor is by-resid and therefore contributes no inline bytes; only elements 1
+    // and 2 remain in the declared pixel suffix.
+    let maximal_decoded = decode_forwarded_cmdlist(&encode_with_pixels(&maximal, &px[4..]), CAP)
+        .expect("valid sampler capabilities and boundary identity must decode")
+        .geometry
+        .expect("geometry");
+    assert_eq!(
+        maximal_decoded.textures[0].desc_id,
+        Some((
+            sampler_flags::MAX_DESCRIPTOR_SET,
+            sampler_flags::MAX_DESCRIPTOR_BINDING,
+            sampler_flags::MAX_DESCRIPTOR_ELEMENT,
+        ))
+    );
+    assert_eq!(maximal_decoded.textures[0].res_id, Some(42));
+    assert_eq!(maximal_decoded.textures[0].linear_min, Some(true));
+    assert!(maximal_decoded.textures[0].repeat_v);
+
+    let mut trailing = px.to_vec();
+    trailing.push(0xEE);
+    assert!(
+        decode_forwarded_cmdlist(&encode_with_pixels(&texs, &trailing), CAP).is_none(),
+        "undeclared trailing inline texture byte decoded"
+    );
+
+    let mut all_by_resid = texs;
+    for (index, desc) in all_by_resid.iter_mut().enumerate() {
+        desc.sampler_flags |= sampler_flags::PIXELS_BY_RESID;
+        desc.data_len = 100 + index as u32;
+    }
+    let decoded = decode_forwarded_cmdlist(&encode_with_pixels(&all_by_resid, &[]), CAP)
+        .expect("all-by-resid texture list with an empty inline block must decode")
+        .geometry
+        .expect("geometry");
+    assert!(decoded.textures.iter().all(|texture| texture.rgba.is_empty()));
+    assert_eq!(
+        decoded.textures.iter().map(|texture| texture.res_id).collect::<Vec<_>>(),
+        vec![Some(100), Some(101), Some(102)]
+    );
+}
+
+/// ABI 0.31 UBO records are self-describing and route by `(set, binding)`. Pin the exact-block
+/// contract at the host boundary: valid records may span sets, while empty, unreachable, duplicate,
+/// under-declared, or trailing records must not collapse into plausible descriptor writes.
+#[test]
+fn host_decoder_validates_self_describing_ubo_records() {
+    use infinigpu_abi::wire::{
+        sampler_flags, tex_format, DrawCmdWire, ForwardedCmdListTail, TextureDescWire,
+        VertexAttrWire, VulkanWorkload,
+    };
+
+    let vspirv = [SPIRV_MAGIC, 0x11];
+    let fspirv = [SPIRV_MAGIC, 0x22];
+    let attrs = [VertexAttrWire { location: 0, format: 0, offset: 0, flags: 0 }];
+    let vertices = [0u8; 12];
+    // Two elements of one sampled-image array claim one descriptor binding. That is valid; a UBO may
+    // reuse binding 4 in another set, but must not claim this exact `(set=2, binding=4)` identity.
+    let textures = [0, 1].map(|element| TextureDescWire {
+        width: 1,
+        height: 1,
+        data_len: 42 + element,
+        sampler_flags: sampler_flags::PIXELS_BY_RESID | sampler_flags::DESC_IDENTITY,
+        format: tex_format::RGBA8_UNORM,
+        set: 2,
+        binding: 4,
+        swizzle: 0,
+        row_pitch: 0,
+        border_color: [0.0; 4],
+        element,
+    });
+    let draws = [DrawCmdWire {
+        count: 3, instance_count: 1, first: 0, vertex_offset: 0,
+        vp_x: 0.0, vp_y: 0.0, vp_w: 0.0, vp_h: 0.0,
+        sc_x: 0, sc_y: 0, sc_w: 0, sc_h: 0,
+        vp_min_depth: 0.0, vp_max_depth: 0.0, draw_flags: 0, first_instance: 0,
+    }];
+    let base = guest::encode_forwarded_cmdlist(
+        64, 64, [0.0; 4], 0, 0, &vspirv, &fspirv, c"m", c"m", 4, &attrs, &vertices,
+        /*instance*/ 0, &[], &[], false, 0, 0, &[], &draws, &textures, &[], &[0xAA], 0,
+        /*ssbo*/ &[], 0, /*tex_binding*/ 8, 0, /*color_write_mask*/ 0,
+        /*clear_rect*/ None, /*blend_constants*/ None, /*extras*/ &[], /*stencil*/ None,
+        /*raster_flags2*/ 0, /*xfb*/ (&[], &[], &[]),
+    );
+
+    let tail_at = std::mem::size_of::<VulkanWorkload>();
+    let len_at = tail_at + std::mem::offset_of!(ForwardedCmdListTail, ubo_len);
+    let count_at = tail_at + std::mem::offset_of!(ForwardedCmdListTail, ubo_count);
+    // The fixture has no SSBO or inline texture pixels, so its one `[header][byte]` UBO is the suffix.
+    let ubo_at = base.len() - 13;
+    let record = |set: u32, binding: u32, bytes: &[u8]| {
+        let mut out = Vec::with_capacity(12 + bytes.len());
+        out.extend_from_slice(&set.to_ne_bytes());
+        out.extend_from_slice(&binding.to_ne_bytes());
+        out.extend_from_slice(&(bytes.len() as u32).to_ne_bytes());
+        out.extend_from_slice(bytes);
+        out
+    };
+    let with_records = |records: &[Vec<u8>], declared_count: u32| {
+        let mut payload = base[..ubo_at].to_vec();
+        for record in records {
+            payload.extend_from_slice(record);
+        }
+        let block_len = (payload.len() - ubo_at) as u32;
+        payload[len_at..len_at + 4].copy_from_slice(&block_len.to_ne_bytes());
+        payload[count_at..count_at + 4].copy_from_slice(&declared_count.to_ne_bytes());
+        payload
+    };
+
+    let first = record(0, 4, &[1, 2, 3, 4]);
+    let boundary = record(7, 65_535, &[9, 8, 7]);
+    let valid = decode_forwarded_cmdlist(&with_records(&[first.clone(), boundary], 2), CAP)
+        .expect("same binding in a different set and texture array elements decode")
+        .geometry
+        .expect("geometry");
+    assert_eq!(
+        valid.uniforms.iter().map(|u| (u.set, u.binding, u.bytes.as_slice())).collect::<Vec<_>>(),
+        vec![(0, 4, &[1, 2, 3, 4][..]), (7, 65_535, &[9, 8, 7][..])]
+    );
+    assert_eq!(
+        valid.textures.iter().map(|texture| texture.desc_id).collect::<Vec<_>>(),
+        vec![Some((2, 4, 0)), Some((2, 4, 1))],
+        "array elements at one explicit texture binding remain valid"
+    );
+
+    for (payload, reason) in [
+        (with_records(&[record(8, 0, &[1])], 1), "unreachable descriptor set"),
+        (with_records(&[record(0, 65_536, &[1])], 1), "unreachable binding"),
+        (with_records(&[record(0, 0, &[])], 1), "empty Vulkan descriptor range"),
+        (
+            with_records(&[record(2, 4, &[1])], 1),
+            "UBO colliding with an explicit texture outside set 0",
+        ),
+        (with_records(&[first.clone(), first.clone()], 2), "duplicate descriptor identity"),
+        (with_records(&[first.clone(), record(1, 0, &[2])], 1), "undeclared trailing record"),
+        (with_records(&[first], 0), "non-empty block with zero count"),
+    ] {
+        assert!(decode_forwarded_cmdlist(&payload, CAP).is_none(), "accepted {reason}");
+    }
+}
+
+/// ABI 0.45 SSBO records are self-describing by binding, while count zero retains the historical raw
+/// single-SSBO blob. Pin both shapes and require the N-record block to be consumed exactly once.
+#[test]
+fn host_decoder_validates_self_describing_ssbo_records() {
+    use infinigpu_abi::wire::{
+        sampler_flags, tex_format, DrawCmdWire, ForwardedCmdListTail, TextureDescWire,
+        VertexAttrWire, VulkanWorkload,
+    };
+
+    let vspirv = [SPIRV_MAGIC, 0x11];
+    let fspirv = [SPIRV_MAGIC, 0x22];
+    let attrs = [VertexAttrWire { location: 0, format: 0, offset: 0, flags: 0 }];
+    let vertices = [0u8; 12];
+    let draws = [DrawCmdWire {
+        count: 3, instance_count: 1, first: 0, vertex_offset: 0,
+        vp_x: 0.0, vp_y: 0.0, vp_w: 0.0, vp_h: 0.0,
+        sc_x: 0, sc_y: 0, sc_w: 0, sc_h: 0,
+        vp_min_depth: 0.0, vp_max_depth: 0.0, draw_flags: 0, first_instance: 0,
+    }];
+    let legacy_bytes = [0xAA, 0xBB, 0xCC];
+    let texture = [TextureDescWire {
+        width: 1,
+        height: 1,
+        data_len: 42,
+        sampler_flags: sampler_flags::PIXELS_BY_RESID | sampler_flags::DESC_IDENTITY,
+        format: tex_format::RGBA8_UNORM,
+        set: 0,
+        binding: 6,
+        swizzle: 0,
+        row_pitch: 0,
+        border_color: [0.0; 4],
+        element: 0,
+    }];
+    let base = guest::encode_forwarded_cmdlist(
+        64, 64, [0.0; 4], 0, 0, &vspirv, &fspirv, c"m", c"m", 4, &attrs, &vertices,
+        /*instance*/ 0, &[], &[], false, 0, 0, &[], &draws, &texture, &[], &[0xDD], 2,
+        &legacy_bytes, 9, /*tex_binding*/ 20, 0, /*color_write_mask*/ 0,
+        /*clear_rect*/ None, /*blend_constants*/ None, /*extras*/ &[], /*stencil*/ None,
+        /*raster_flags2*/ 0, /*xfb*/ (&[], &[], &[]),
+    );
+
+    let legacy = decode_forwarded_cmdlist(&base, CAP)
+        .expect("legacy raw SSBO blob decodes")
+        .geometry
+        .expect("geometry");
+    let legacy = legacy.storage.expect("legacy storage");
+    assert_eq!((legacy.binding, legacy.bytes.as_slice()), (9, legacy_bytes.as_slice()));
+
+    let tail_at = std::mem::size_of::<VulkanWorkload>();
+    let len_at = tail_at + std::mem::offset_of!(ForwardedCmdListTail, ssbo_len);
+    let count_at = tail_at + std::mem::offset_of!(ForwardedCmdListTail, ssbo_count);
+    // The by-resid texture contributes no trailing pixel bytes. UBO bytes precede the SSBO block,
+    // so the legacy storage bytes remain the payload suffix and can be replaced in-place.
+    let ssbo_at = base.len() - legacy_bytes.len();
+    let record = |binding: u32, bytes: &[u8]| {
+        let mut out = Vec::with_capacity(8 + bytes.len());
+        out.extend_from_slice(&binding.to_le_bytes());
+        out.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
+        out.extend_from_slice(bytes);
+        out
+    };
+    let with_records = |records: &[Vec<u8>], declared_count: u32| {
+        let mut payload = base[..ssbo_at].to_vec();
+        for record in records {
+            payload.extend_from_slice(record);
+        }
+        let block_len = (payload.len() - ssbo_at) as u32;
+        payload[len_at..len_at + 4].copy_from_slice(&block_len.to_ne_bytes());
+        payload[count_at..count_at + 4].copy_from_slice(&declared_count.to_ne_bytes());
+        payload
+    };
+
+    let first = record(4, &[1, 2, 3, 4]);
+    let boundary = record(65_535, &[9, 8, 7]);
+    let valid = decode_forwarded_cmdlist(&with_records(&[first.clone(), boundary], 2), CAP)
+        .expect("SSBO records disjoint from UBO@2 and texture@6 decode")
+        .geometry
+        .expect("geometry");
+    assert_eq!(
+        valid.storages.iter().map(|s| (s.binding, s.bytes.as_slice())).collect::<Vec<_>>(),
+        vec![(4, &[1, 2, 3, 4][..]), (65_535, &[9, 8, 7][..])]
+    );
+
+    let mut missing_block = base[..ssbo_at].to_vec();
+    missing_block[len_at..len_at + 4].copy_from_slice(&0u32.to_ne_bytes());
+    missing_block[count_at..count_at + 4].copy_from_slice(&1u32.to_ne_bytes());
+    for (payload, reason) in [
+        (missing_block, "positive count with no record block"),
+        (with_records(&[record(0, &[])], 1), "empty Vulkan descriptor range"),
+        (with_records(&[record(65_536, &[1])], 1), "unreachable binding"),
+        (with_records(&[record(2, &[1])], 1), "SSBO colliding with set-0 UBO"),
+        (with_records(&[record(6, &[1])], 1), "SSBO colliding with explicit set-0 texture"),
+        (with_records(&[first.clone(), first.clone()], 2), "duplicate binding"),
+        (with_records(&[first.clone(), record(5, &[2])], 1), "undeclared trailing record"),
+        (with_records(&[first], 2), "declared record missing from block"),
+    ] {
+        assert!(decode_forwarded_cmdlist(&payload, CAP).is_none(), "accepted {reason}");
+    }
 }
 
 /// ABI 0.14 texture-by-reference: a `sampler_flags::PIXELS_BY_RESID` texture carries a `res_id` in the
@@ -561,6 +1251,72 @@ fn c_cmdlist_encoder_pixels_by_resid_decode() {
     assert_eq!(g.textures[1].res_id, None, "inline texture has no res_id");
     assert_eq!(g.textures[1].rgba, t1, "inline texture after a by-resid one still decodes at offset 0");
     assert!(g.textures[1].repeat, "inline sampler flags survive");
+
+    // Resource id zero is reserved: accepting it can never resolve a blob and used to degrade the
+    // malformed texture into a plausible white placeholder later. Reject it at the wire boundary,
+    // while the valid nonzero by-resid descriptor and inline neighbour above prove both forms survive.
+    let mut zero_res_id = texs;
+    zero_res_id[0].data_len = 0;
+    let malformed = guest::encode_forwarded_cmdlist(
+        64, 64, [0.0; 4], 0, 0, &vspirv, &fspirv, c"m", c"m", 8, &attrs, &vertex_data, /*instance*/ 0, &[], &[], false, 0, 0,
+        &[], &draws, &zero_res_id, &texpix, &[], 0, /*ssbo*/ &[], 0, /*tex_binding*/ 0, 0,
+        /*color_write_mask*/ 0, /*clear_rect*/ None, /*blend_constants*/ None,
+        /*extras*/ &[],
+        /*stencil*/ None, /*raster_flags2*/ 0, /*xfb*/ (&[], &[], &[]),
+    );
+    assert!(
+        decode_forwarded_cmdlist(&malformed, CAP).is_none(),
+        "by-resid texture with reserved resource id zero decoded"
+    );
+
+    // A by-resid descriptor used to skip image-length validation entirely. Maximal guest dimensions
+    // overflow `width * height * bytes_per_pixel` even in u64; in release that could wrap to a plausible
+    // short mapping and in debug it panicked inside the shared sizing helper. It must now fail at decode,
+    // before resource resolution can normalize it into the benign 1x1 placeholder.
+    let mut oversized = texs;
+    oversized[0].width = u32::MAX;
+    oversized[0].height = u32::MAX;
+    let malformed = guest::encode_forwarded_cmdlist(
+        64, 64, [0.0; 4], 0, 0, &vspirv, &fspirv, c"m", c"m", 8, &attrs, &vertex_data, /*instance*/ 0, &[], &[], false, 0, 0,
+        &[], &draws, &oversized, &texpix, &[], 0, /*ssbo*/ &[], 0, /*tex_binding*/ 0, 0,
+        /*color_write_mask*/ 0, /*clear_rect*/ None, /*blend_constants*/ None,
+        /*extras*/ &[],
+        /*stencil*/ None, /*raster_flags2*/ 0, /*xfb*/ (&[], &[], &[]),
+    );
+    assert!(
+        decode_forwarded_cmdlist(&malformed, CAP).is_none(),
+        "overflowing by-resid texture geometry reached resource resolution"
+    );
+
+    // The overflow fix lives in the format-generic sizing helper, so pin its non-byte-per-pixel path
+    // through the real C encoder and host decoder too. A 6x6 BC4 image rounds up to four 4x4 blocks:
+    // 2 block columns × 2 block rows × 8 bytes = 32 bytes.
+    let compressed_pixels = vec![0x5au8; 32];
+    let compressed = [TextureDescWire {
+        width: 6,
+        height: 6,
+        data_len: compressed_pixels.len() as u32,
+        sampler_flags: 0,
+        format: tex_format::BC4_UNORM,
+        set: 0,
+        binding: 0,
+        swizzle: 0,
+        row_pitch: 0,
+        border_color: [0.0; 4],
+        element: 0,
+    }];
+    let compressed_payload = guest::encode_forwarded_cmdlist(
+        64, 64, [0.0; 4], 0, 0, &vspirv, &fspirv, c"m", c"m", 8, &attrs, &vertex_data,
+        /*instance*/ 0, &[], &[], false, 0, 0, &[], &draws, &compressed,
+        &compressed_pixels, &[], 0, /*ssbo*/ &[], 0, /*tex_binding*/ 0, 0,
+        /*color_write_mask*/ 0, /*clear_rect*/ None, /*blend_constants*/ None,
+        /*extras*/ &[], /*stencil*/ None, /*raster_flags2*/ 0, /*xfb*/ (&[], &[], &[]),
+    );
+    let decoded = decode_forwarded_cmdlist(&compressed_payload, CAP)
+        .expect("valid block-compressed texture geometry decodes")
+        .geometry
+        .expect("geometry");
+    assert_eq!(decoded.textures[0].rgba, compressed_pixels);
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -906,12 +1662,142 @@ fn c_cmdlist_encoder_without_extras_is_the_pre_032_payload() {
     );
 }
 
+/// Primary attachment and depth state have the same fail-closed bitfield contract as every MRT
+/// record: defined bits are accepted, while reserved bits must not be masked into plausible state.
+#[test]
+fn host_decoder_rejects_reserved_primary_attachment_state_bits() {
+    use infinigpu_abi::wire::{
+        blend_flags, color_write_mask, cull_mode, depth_compare, depth_flags, raster_flags,
+        DrawCmdWire, ForwardedCmdListTail, VertexAttrWire, VulkanWorkload,
+    };
+    let vspirv = [0x0723_0203u32, 0x0001_0000, 0, 1, 0];
+    let fspirv = [0x0723_0203u32, 0x0001_0000, 0, 2, 0];
+    let attrs = [VertexAttrWire { location: 0, format: 0, offset: 0, flags: 0 }];
+    let draws = [DrawCmdWire {
+        count: 3, instance_count: 1, first: 0, vertex_offset: 0,
+        vp_x: 0.0, vp_y: 0.0, vp_w: 0.0, vp_h: 0.0, sc_x: 0, sc_y: 0, sc_w: 0, sc_h: 0,
+        vp_min_depth: 0.0, vp_max_depth: 0.0, draw_flags: 0, first_instance: 0 }];
+    let vertex_data = vec![0u8; 12];
+    let encode = |mask, constants| {
+        guest::encode_forwarded_cmdlist(
+            64, 64, [0.0; 4], 0, 0, &vspirv, &fspirv, c"m", c"m", 4, &attrs, &vertex_data,
+            /*instance*/ 0, &[], &[], false, 0, 0, &[], &draws, &[], &[], &[], 0, /*ssbo*/ &[], 0,
+            /*tex_binding*/ 0, 0, mask, /*clear_rect*/ None, constants, /*extras*/ &[],
+            /*stencil*/ None, /*raster_flags2*/ 0, /*xfb*/ (&[], &[], &[]),
+        )
+    };
+
+    let legacy = decode_forwarded_cmdlist(&encode(0, None), CAP)
+        .expect("zero-filled legacy attachment state decodes")
+        .geometry
+        .expect("geometry");
+    assert_eq!(legacy.color_write_mask, color_write_mask::RGBA);
+    assert_eq!(legacy.blend_constants, [0.0; 4]);
+    assert!(legacy.depth.is_none(), "zero-filled legacy depth state stays disabled");
+
+    let valid = decode_forwarded_cmdlist(
+        &encode(
+            color_write_mask::pack(color_write_mask::R | color_write_mask::B),
+            Some([0.25, 0.5, 0.75, 1.0]),
+        ),
+        CAP,
+    )
+    .expect("valid explicit attachment state decodes")
+    .geometry
+    .expect("geometry");
+    assert_eq!(valid.color_write_mask, color_write_mask::R | color_write_mask::B);
+    assert_eq!(valid.blend_constants, [0.25, 0.5, 0.75, 1.0]);
+
+    let tail_at = std::mem::size_of::<VulkanWorkload>();
+    let raster_at = tail_at + std::mem::offset_of!(ForwardedCmdListTail, raster_flags);
+    let valid_raster_flags = raster_flags::pack(cull_mode::BACK, true, true)
+        | raster_flags::pack_blend(1, 0, 0, 1, 0, 0);
+    let mut valid_raster = encode(0, None);
+    valid_raster[raster_at..raster_at + 4].copy_from_slice(&valid_raster_flags.to_ne_bytes());
+    let raster = decode_forwarded_cmdlist(&valid_raster, CAP)
+        .expect("defined raster-state bits decode")
+        .geometry
+        .expect("geometry")
+        .raster_flags;
+    assert_eq!(raster, valid_raster_flags);
+
+    let mut orphaned_equation = encode(0, None);
+    orphaned_equation[raster_at..raster_at + 4]
+        .copy_from_slice(&(raster_flags::BLEND | (1 << raster_flags::SRC_COLOR_SHIFT)).to_ne_bytes());
+    assert!(
+        decode_forwarded_cmdlist(&orphaned_equation, CAP).is_none(),
+        "blend-equation bits without BLEND_CUSTOM are rejected"
+    );
+
+    let mut invalid_factor = valid_raster;
+    let invalid_factor_flags = (valid_raster_flags & !(raster_flags::FACTOR_MASK
+        << raster_flags::SRC_COLOR_SHIFT))
+        | (19 << raster_flags::SRC_COLOR_SHIFT);
+    invalid_factor[raster_at..raster_at + 4].copy_from_slice(&invalid_factor_flags.to_ne_bytes());
+    assert!(
+        decode_forwarded_cmdlist(&invalid_factor, CAP).is_none(),
+        "unsupported custom blend factors are rejected"
+    );
+
+    let mut invalid_op = encode(0, None);
+    let invalid_op_flags = raster_flags::pack(cull_mode::NONE, false, true)
+        | raster_flags::pack_blend(1, 0, 5, 1, 0, 0);
+    invalid_op[raster_at..raster_at + 4].copy_from_slice(&invalid_op_flags.to_ne_bytes());
+    assert!(
+        decode_forwarded_cmdlist(&invalid_op, CAP).is_none(),
+        "unsupported custom blend operations are rejected"
+    );
+
+    let depth_at = tail_at + std::mem::offset_of!(ForwardedCmdListTail, depth_flags);
+    let valid_depth_flags = depth_flags::pack(true, true, depth_compare::GREATER_OR_EQUAL)
+        | depth_flags::LOAD;
+    let mut valid_depth = encode(0, None);
+    valid_depth[depth_at..depth_at + 4].copy_from_slice(&valid_depth_flags.to_ne_bytes());
+    let depth = decode_forwarded_cmdlist(&valid_depth, CAP)
+        .expect("defined depth-state bits decode")
+        .geometry
+        .expect("geometry")
+        .depth
+        .expect("depth enabled");
+    assert!(depth.test);
+    assert!(depth.write);
+    assert!(depth.load);
+    assert_eq!(depth.compare, depth_compare::GREATER_OR_EQUAL);
+
+    let mut reserved_depth = valid_depth;
+    reserved_depth[depth_at..depth_at + 4]
+        .copy_from_slice(&(valid_depth_flags | (1 << 31)).to_ne_bytes());
+    assert!(
+        decode_forwarded_cmdlist(&reserved_depth, CAP).is_none(),
+        "reserved primary depth-state bits are rejected"
+    );
+    let mut reserved_mask = encode(0, None);
+    let mask_at = tail_at + std::mem::offset_of!(ForwardedCmdListTail, color_write_mask);
+    reserved_mask[mask_at..mask_at + 4].copy_from_slice(&(1u32 << 31).to_ne_bytes());
+    assert!(
+        decode_forwarded_cmdlist(&reserved_mask, CAP).is_none(),
+        "reserved primary colour-write-mask bits are rejected"
+    );
+
+    let mut reserved_blend = encode(0, None);
+    let blend_at = tail_at + std::mem::offset_of!(ForwardedCmdListTail, blend_flags);
+    reserved_blend[blend_at..blend_at + 4]
+        .copy_from_slice(&(blend_flags::CONSTANTS_SET | (1 << 31)).to_ne_bytes());
+    assert!(
+        decode_forwarded_cmdlist(&reserved_blend, CAP).is_none(),
+        "reserved primary blend-marker bits are rejected"
+    );
+}
+
 /// ABI 0.32: the host decoder fails CLOSED on every guest-controlled word in a colour-attachment
 /// record. These are the bytes a compromised guest would forge to make the host render into memory
 /// it does not own, so each rejection is checked one mutation at a time.
 #[test]
 fn host_decoder_rejects_malformed_extra_colour_attachments() {
-    use infinigpu_abi::wire::{color_att_flags, tex_format, ColorAttachmentWire, DrawCmdWire, VertexAttrWire};
+    use infinigpu_abi::wire::{
+        color_att_flags, color_write_mask, raster_flags, tex_format, ColorAttachmentWire,
+        DrawCmdWire, VertexAttrWire,
+    };
     let vspirv = [0x0723_0203u32, 0x0001_0000, 0, 1, 0];
     let fspirv = [0x0723_0203u32, 0x0001_0000, 0, 2, 0];
     let attrs = [VertexAttrWire { location: 0, format: 0, offset: 0, flags: 0 }];
@@ -953,10 +1839,55 @@ fn host_decoder_rejects_malformed_extra_colour_attachments() {
     fmt.format = 0xDEAD;
     assert!(decode_forwarded_cmdlist(&encode(&[fmt]), CAP).is_none(), "unknown tex_format rejected");
 
+    // The texture table also contains formats that are valid for sampling but not as colour targets.
+    // A byte size alone cannot distinguish these from renderable formats, so MRT must apply the same
+    // capability predicate as attachment 0.
+    let mut sampled_only = good;
+    sampled_only.format = tex_format::E5B9G9R9_UFLOAT;
+    assert!(
+        decode_forwarded_cmdlist(&encode(&[sampled_only]), CAP).is_none(),
+        "sampled-only uncompressed format rejected as an MRT attachment"
+    );
+    let mut compressed = good;
+    compressed.format = tex_format::BC4_UNORM;
+    assert!(
+        decode_forwarded_cmdlist(&encode(&[compressed]), CAP).is_none(),
+        "sampled-only compressed format rejected as an MRT attachment"
+    );
+
     // An unknown flag bit means the encoder is describing state this decoder cannot apply.
     let mut flg = good;
     flg.flags = color_att_flags::CLEAR | 0x8000_0000;
     assert!(decode_forwarded_cmdlist(&encode(&[flg]), CAP).is_none(), "unknown flag bit rejected");
+
+    // Secondary attachments may vary their blend equation independently, but they cannot smuggle in
+    // pass-level raster state or reserved bits. A complete custom equation plus BLEND is valid.
+    let mut blend = good;
+    blend.blend_flags = raster_flags::BLEND
+        | raster_flags::pack_blend(1, 2, 3, 4, 5, 0);
+    blend.write_mask = color_write_mask::pack(color_write_mask::R | color_write_mask::B);
+    assert!(
+        decode_forwarded_cmdlist(&encode(&[blend]), CAP).is_some(),
+        "valid independent blend state decodes"
+    );
+    let mut pass_raster = good;
+    pass_raster.blend_flags = raster_flags::FRONT_FACE_CW;
+    assert!(
+        decode_forwarded_cmdlist(&encode(&[pass_raster]), CAP).is_none(),
+        "pass-level raster bits are invalid in per-attachment blend state"
+    );
+    let mut reserved_blend = good;
+    reserved_blend.blend_flags = 1 << 31;
+    assert!(
+        decode_forwarded_cmdlist(&encode(&[reserved_blend]), CAP).is_none(),
+        "reserved blend bits are rejected"
+    );
+    let mut reserved_write = good;
+    reserved_write.write_mask = color_write_mask::SET | color_write_mask::RGBA | (1 << 5);
+    assert!(
+        decode_forwarded_cmdlist(&encode(&[reserved_write]), CAP).is_none(),
+        "reserved colour-write-mask bits are rejected"
+    );
 
     // Vulkan renders ONE framebuffer at ONE extent: an attachment that disagrees is malformed, not
     // something to letterbox.
@@ -1061,6 +1992,34 @@ fn stencil_block_and_raster_flags2_round_trip_through_the_c_encoder() {
         raster_flags2::line_mode(g.raster_flags2),
         infinigpu_abi::wire::line_mode::BRESENHAM,
         "the line mode sub-field must not shift"
+    );
+
+    // All four fields occupy exactly 12 bits. Mutate each face independently to prove the host checks
+    // the complete words before unpacking can erase a reserved bit into otherwise valid operations.
+    assert!(stencil_flags::ops_are_valid(front.ops));
+    assert!(stencil_flags::ops_are_valid(back.ops));
+    let tail_at = std::mem::size_of::<infinigpu_abi::wire::VulkanWorkload>();
+    let front_ops_at = tail_at
+        + std::mem::offset_of!(infinigpu_abi::wire::ForwardedCmdListTail, stencil_front)
+        + std::mem::offset_of!(StencilFaceWire, ops);
+    let back_ops_at = tail_at
+        + std::mem::offset_of!(infinigpu_abi::wire::ForwardedCmdListTail, stencil_back)
+        + std::mem::offset_of!(StencilFaceWire, ops);
+
+    let mut reserved_front = payload.clone();
+    reserved_front[front_ops_at..front_ops_at + 4]
+        .copy_from_slice(&(front.ops | (1 << 12)).to_ne_bytes());
+    assert!(
+        decode_forwarded_cmdlist(&reserved_front, CAP).is_none(),
+        "reserved front-face operation bits are rejected"
+    );
+
+    let mut reserved_back = payload.clone();
+    reserved_back[back_ops_at..back_ops_at + 4]
+        .copy_from_slice(&(back.ops | (1 << 31)).to_ne_bytes());
+    assert!(
+        decode_forwarded_cmdlist(&reserved_back, CAP).is_none(),
+        "reserved back-face operation bits are rejected"
     );
 
     // And the zero case is genuinely the pre-0.33 payload: no stencil block, no raster state.

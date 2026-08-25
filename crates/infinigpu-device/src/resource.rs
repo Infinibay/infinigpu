@@ -156,6 +156,19 @@ impl ResourceTable {
         self.resources.get(&res_id)?.backing.first().copied()
     }
 
+    /// Resolve at least `len` bytes of a blob's contiguous backing.
+    ///
+    /// Both limits matter: the physical segment may legitimately be page-rounded beyond the blob,
+    /// while the blob's declared size is the guest/host contract. Checking only the segment would
+    /// expose adjacent guest bytes to a resource-backed scanout or render target.
+    pub fn backing_range_for_len(&self, res_id: u32, len: u64) -> Option<BackingSegment> {
+        let resource = self.resources.get(&res_id)?;
+        if len > resource.size {
+            return None;
+        }
+        resource.backing.first().copied().filter(|segment| len <= segment.len)
+    }
+
     /// `SET_SCANOUT_BLOB`: bind a scanout head to a resource. Fail-closed on unknown resource,
     /// zero/oversized dims, and a stride that can't cover a `width`-pixel BGRA row.
     #[allow(clippy::too_many_arguments)]
@@ -352,6 +365,25 @@ mod tests {
         assert!(t.attach_backing(1, &[BackingSegment { addr: 0x1000, len: 8192 }]).is_ok());
         assert!(t.attach_backing(1, &[BackingSegment { addr: 0x1000, len: 16384 }]).is_ok());
         assert_eq!(t.get(1).unwrap().backing.len(), 1);
+    }
+
+    #[test]
+    fn bounded_backing_resolution_stops_at_the_declared_blob() {
+        let mut t = ResourceTable::new();
+        t.create_blob(1, 1, 4096).unwrap();
+        // Page-rounded or allocator-rounded backing is legal, but does not enlarge the blob.
+        t.attach_backing(1, &[BackingSegment { addr: 0x1000, len: 8192 }]).unwrap();
+
+        assert_eq!(
+            t.backing_range_for_len(1, 4096),
+            Some(BackingSegment { addr: 0x1000, len: 8192 })
+        );
+        assert_eq!(
+            t.backing_range_for_len(1, 4097),
+            None,
+            "the oversized physical backing exposed bytes beyond the declared blob"
+        );
+        assert_eq!(t.backing_range_for_len(99, 1), None);
     }
 
 

@@ -41,7 +41,7 @@ pub struct Drained {
 /// capacity) so a hostile producer that keeps publishing cannot make one call unbounded — the next
 /// poll picks up the rest. The `Ring` borrow is released when this returns, so the caller is then
 /// free to execute the batch under `&mut self`.
-pub fn pop_batch(ring: &Ring<'_, Descriptor>, max: usize) -> Drained {
+pub fn pop_batch(ring: &Ring<'_, Descriptor>, max: usize) -> Result<Drained, RingError> {
     let cap = ring.capacity() as usize;
     let bound = max.min(cap);
     let mut out = Drained {
@@ -49,7 +49,7 @@ pub fn pop_batch(ring: &Ring<'_, Descriptor>, max: usize) -> Drained {
         highest_seqno: 0,
     };
     while out.descriptors.len() < bound {
-        match ring.pop() {
+        match ring.try_pop()? {
             Some(d) => {
                 // seqno is monotonic with the producer index, but take the max defensively —
                 // the descriptor slot is guest-writable (TOCTOU) and we never trust its order.
@@ -61,7 +61,7 @@ pub fn pop_batch(ring: &Ring<'_, Descriptor>, max: usize) -> Drained {
             None => break,
         }
     }
-    out
+    Ok(out)
 }
 
 /// Build a [`Ring`] view over the guest-shared index page + descriptor array. `cap` must be a
@@ -159,7 +159,7 @@ mod tests {
         for i in 1..=5u64 {
             ring.push(desc(msg_type::RESOURCE_FLUSH, i)).unwrap();
         }
-        let drained = pop_batch(&ring, 8);
+        let drained = pop_batch(&ring, 8).unwrap();
         assert_eq!(drained.descriptors.len(), 5);
         assert_eq!(drained.highest_seqno, 5);
         // FIFO order preserved.
@@ -177,15 +177,15 @@ mod tests {
             ring.push(desc(msg_type::SUBMIT_CMD, i)).unwrap();
         }
         // A drain bounded at 3 takes only the first 3; the producer's work isn't lost.
-        let first = pop_batch(&ring, 3);
+        let first = pop_batch(&ring, 3).unwrap();
         assert_eq!(first.descriptors.len(), 3);
         assert_eq!(first.highest_seqno, 3);
         assert_eq!(ring.len(), 5);
         // The next poll picks up the remainder (still bounded).
-        let second = pop_batch(&ring, 3);
+        let second = pop_batch(&ring, 3).unwrap();
         assert_eq!(second.descriptors.len(), 3);
         assert_eq!(second.highest_seqno, 6);
-        let third = pop_batch(&ring, 3);
+        let third = pop_batch(&ring, 3).unwrap();
         assert_eq!(third.descriptors.len(), 2);
         assert_eq!(third.highest_seqno, 8);
         assert!(ring.is_empty());
@@ -196,16 +196,35 @@ mod tests {
         let r = OwnedRing::new(4);
         let ring = r.ring();
         // Empty ring → nothing drained, no seqno.
-        let empty = pop_batch(&ring, 999);
+        let empty = pop_batch(&ring, 999).unwrap();
         assert!(empty.descriptors.is_empty());
         assert_eq!(empty.highest_seqno, 0);
         // Fill it, then ask for more than capacity — clamped to what's there (never over-reads).
         for i in 1..=4u64 {
             ring.push(desc(msg_type::CURSOR_UPDATE, i)).unwrap();
         }
-        let drained = pop_batch(&ring, usize::MAX);
+        let drained = pop_batch(&ring, usize::MAX).unwrap();
         assert_eq!(drained.descriptors.len(), 4);
         assert_eq!(drained.highest_seqno, 4);
+    }
+
+    #[test]
+    fn corrupt_distance_aborts_the_whole_batch_without_advancing_or_retiring() {
+        let r = OwnedRing::new(4);
+        let ring = r.ring();
+        ring.push(desc(msg_type::SUBMIT_CMD, 1)).unwrap();
+        assert_eq!(ring.pop().unwrap().seqno, 1);
+        ring.retire(1);
+
+        // Guest-owned tail claims five unpublished entries while capacity is four.
+        unsafe {
+            let indices = (&*r.idx as *const Indices).cast_mut();
+            let tail = indices.cast::<core::sync::atomic::AtomicU32>();
+            (*tail).store(6, core::sync::atomic::Ordering::Release);
+        }
+        assert_eq!(pop_batch(&ring, 4).unwrap_err(), RingError::CorruptDistance);
+        assert_eq!(ring.len(), 5, "fault must not advance the consumer head");
+        assert_eq!(ring.retired(), 1, "fault must not retire unexecuted work");
     }
 
     #[test]
@@ -229,7 +248,7 @@ mod tests {
         // Phase 1: view the shared page, pop a bounded batch, drop the view.
         let drained = {
             let ring = unsafe { ring_over_shared(index_ptr, desc_ptr, CAP) }.unwrap();
-            pop_batch(&ring, CAP)
+            pop_batch(&ring, CAP).unwrap()
         };
         assert_eq!(drained.descriptors.len() as u64, N);
         assert_eq!(drained.highest_seqno, N);

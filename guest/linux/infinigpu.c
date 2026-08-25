@@ -34,6 +34,7 @@
 #include <linux/uaccess.h>   /* copy_from_user, u64_to_user_ptr (forwarded-submit ioctl) */
 #include <linux/ktime.h>     /* the retire wait's deadline (igpu_wait_retire) */
 #include <linux/list.h>      /* the staging quarantine (igpu_device::fwd_quarantine) */
+#include <linux/overflow.h>  /* check_mul_overflow — forwarded target byte sizing */
 #include <linux/slab.h>
 #include <linux/spinlock.h>
 #include <linux/sched/signal.h>   /* fatal_signal_pending — a killed task must leave the retire wait */
@@ -913,7 +914,7 @@ static u32 igpu_fwd_target_bpp(u32 tag)
 	case 2: case 3: case 16:      return 2;  /* R8G8_UNORM, R16_SFLOAT, R16_UNORM */
 	case 0: case 4: case 6:                  /* RGBA8_UNORM, R16G16_SFLOAT, R32_SFLOAT */
 	case 9: case 10: case 11:                /* R8G8B8A8_SRGB, B10G11R11, A2B10G10R10 */
-	case 12: case 13: case 14:               /* E5B9G9R9, R8G8B8A8_SNORM, B8G8R8A8_UNORM */
+	case 14:                                /* B8G8R8A8_UNORM; 12/13 are sampled-only */
 	case 15: case 17:             return 4;  /* B8G8R8A8_SRGB, R16G16_UNORM */
 	case 5: case 7: case 18:      return 8;  /* R16G16B16A16_SFLOAT, R32G32_SFLOAT, R16G16B16A16_UNORM */
 	case 8: case 19: case 20:     return 16; /* R32G32B32A32 SFLOAT/UINT/SINT */
@@ -938,7 +939,7 @@ static int igpu_ioctl_submit_forwarded(struct drm_device *dev, void *data, struc
 	dma_addr_t staging_dma;
 	void *staging;
 	u32 total_len, bpp;
-	u64 need;
+	u64 pixels, need;
 	u64 submitted_seqno = 0;
 	int ret;
 
@@ -1003,7 +1004,11 @@ static int igpu_ioctl_submit_forwarded(struct drm_device *dev, void *data, struc
 		ret = -EINVAL;
 		goto out;
 	}
-	need = (u64)args->width * args->height * bpp;
+	if (check_mul_overflow((u64)args->width, (u64)args->height, &pixels) ||
+	    check_mul_overflow(pixels, (u64)bpp, &need)) {
+		ret = -EOVERFLOW;
+		goto out;
+	}
 	/* THE SUB-BUFFER BOUND. `bo_offset` lets a sub-allocated colour image be rendered into
 	 * DIRECTLY, which is the whole point of the field — but it also lets userspace name where in the
 	 * buffer the host's DMA lands, so it is checked with the same care as the geometry: the render

@@ -325,6 +325,19 @@ mod tests {
         assert!(!TF::is_block_compressed(TF::R32G32B32A32_UINT));
     }
 
+    #[test]
+    fn color_target_tags_exclude_sampled_only_formats() {
+        use wire::tex_format as TF;
+
+        for tag in 0..=TF::R32G32B32A32_SINT {
+            let sampled_only = matches!(tag, TF::E5B9G9R9_UFLOAT | TF::R8G8B8A8_SNORM);
+            assert_eq!(TF::is_color_target(tag), !sampled_only, "wrong capability for tag {tag}");
+        }
+        for tag in [TF::BC4_UNORM, TF::BC4_SNORM, TF::BC5_UNORM, TF::BC5_SNORM, u32::MAX] {
+            assert!(!TF::is_color_target(tag), "sampled-only or unknown tag {tag} became renderable");
+        }
+    }
+
     /// ABI 0.24 SEGMENT BATCHING. The new op has to sit in the range the residency bits leave free:
     /// `pass_flags` lives in bits 30/31 of the SAME `op` word, so a batch op that collided with them
     /// would decode as a different op with different residency — and the two setters that write that

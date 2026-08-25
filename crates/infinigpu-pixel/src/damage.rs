@@ -77,14 +77,10 @@ impl DamageRect {
         (self.w as u64) * (self.h as u64)
     }
 
-    /// Full-frame rect `(0, 0, w, h)`. The encoder drain thread uses this as the
-    /// damage source until encoder-side tile slicing lands (audit 38 §4.1). At
-    /// access-unit granularity the wire carries one `DamageTile` per access
-    /// unit with rect = full frame, which the receiver's classifier classifies
-    /// as [`DamageClass::Dynamic`] (`area() > STATIC_MAX_AREA`) and re-emits
-    /// verbatim on the QUIC unreliable surface — functionally identical to
-    /// the reliable-bidi video FIFO copy, but written through the new path
-    /// so the per-session `DamageLane` task is no longer parked.
+    /// Full-frame rect `(0, 0, w, h)`. Producer-side damage publication rejects this shape:
+    /// complete encoded frames remain authoritative on the reliable video lane, while only
+    /// independently framed bounded subregions use the unreliable damage lane. This constructor
+    /// remains useful to classifiers and tests that need to identify full-surface damage.
     #[inline]
     pub fn full_frame(w: u32, h: u32) -> Self {
         Self { x: 0, y: 0, w, h }

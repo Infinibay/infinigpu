@@ -182,6 +182,14 @@ pub enum RingError {
     BadGeometry,
     /// The ring is full (producer) — retry after the consumer drains.
     Full,
+    /// The guest-published producer index is more than one capacity ahead of the consumer.
+    CorruptDistance,
+}
+
+/// Per-ring status bits published by the consumer in [`Indices::status`].
+pub mod status {
+    /// The producer published an impossible tail/head distance; reset is required.
+    pub const TRANSPORT_FAULT: u32 = 1 << 0;
 }
 
 /// An SPSC descriptor ring viewed over caller-provided `slots` + `indices`.
@@ -274,12 +282,19 @@ impl<'a, T: Copy> Ring<'a, T> {
 
     // ---- Consumer side (host) — owns `head`, `seqno_retired`, `status` ----
 
-    /// Consume one entry, or `None` if empty. Consumer-only.
-    pub fn pop(&self) -> Option<T> {
+    /// Consume one entry, distinguish an empty ring from corrupt producer indices. Consumer-only.
+    pub fn try_pop(&self) -> Result<Option<T>, RingError> {
         let head = self.idx.head.load(Ordering::Relaxed); // consumer owns head
         let tail = self.idx.tail.load(Ordering::Acquire); // observe published slots
-        if head == tail {
-            return None;
+        let available = tail.wrapping_sub(head);
+        if available == 0 {
+            return Ok(None);
+        }
+        if available > self.capacity() {
+            // A guest owns `tail` and can publish an impossible distance. Do not replay stale slots:
+            // even a stale descriptor can be structurally valid, so downstream validation cannot
+            // detect it. Leave `head` untouched and require the transport to reset the ring.
+            return Err(RingError::CorruptDistance);
         }
 
         let slot = &self.slots[(head & self.mask) as usize];
@@ -299,7 +314,14 @@ impl<'a, T: Copy> Ring<'a, T> {
 
         // Release: the slot read happens-before the producer sees the slot freed.
         self.idx.head.store(head.wrapping_add(1), Ordering::Release);
-        Some(item)
+        Ok(Some(item))
+    }
+
+    /// Consume one entry, or `None` if empty or corrupt. Prefer [`Ring::try_pop`] in transports
+    /// that can surface corruption; this compatibility wrapper preserves the original API.
+    #[inline]
+    pub fn pop(&self) -> Option<T> {
+        self.try_pop().ok().flatten()
     }
 
     /// Publish the highest retired seqno (completion). Consumer-only. Signalling
@@ -400,6 +422,26 @@ mod tests {
         r.retire(next);
         assert!(r.is_fence_signaled(next), "retired work reported incomplete");
         assert!(r.is_fence_signaled(last), "an earlier seqno regressed to incomplete");
+    }
+
+    #[test]
+    fn corrupt_tail_cannot_replay_stale_slots() {
+        let (slots, idx) = make(4);
+        let ring = Ring::from_parts(&slots, &idx).unwrap();
+        ring.push(0xCAFE).unwrap();
+        assert_eq!(ring.pop(), Some(0xCAFE));
+
+        // A hostile guest advances its producer-owned tail beyond the ring capacity without
+        // publishing slots. Before the bound check, pop() returned the stale 0xCAFE descriptor
+        // again and advanced head, allowing a valid-looking command to execute repeatedly.
+        idx.tail.store(6, Ordering::Release);
+        assert_eq!(ring.try_pop(), Err(RingError::CorruptDistance));
+        assert_eq!(ring.pop(), None, "compatibility API must also fail closed");
+        assert_eq!(
+            idx.head.load(Ordering::Relaxed),
+            1,
+            "corrupt input must not advance head"
+        );
     }
 
     #[test]

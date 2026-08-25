@@ -40,8 +40,59 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
+#[cfg(test)]
+mod allocation_measurement {
+    use std::alloc::{GlobalAlloc, Layout, System};
+    use std::cell::Cell;
+
+    pub struct CountingAllocator;
+
+    thread_local! {
+        static ENABLED: Cell<bool> = const { Cell::new(false) };
+        static COUNT: Cell<usize> = const { Cell::new(0) };
+    }
+
+    unsafe impl GlobalAlloc for CountingAllocator {
+        unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+            ENABLED.with(|enabled| {
+                if enabled.get() {
+                    COUNT.with(|count| count.set(count.get() + 1));
+                }
+            });
+            unsafe { System.alloc(layout) }
+        }
+
+        unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+            unsafe { System.dealloc(ptr, layout) }
+        }
+
+        unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+            ENABLED.with(|enabled| {
+                if enabled.get() {
+                    COUNT.with(|count| count.set(count.get() + 1));
+                }
+            });
+            unsafe { System.realloc(ptr, layout, new_size) }
+        }
+    }
+
+    #[cfg(feature = "transport-webtransport")]
+    pub fn count_allocations<T>(f: impl FnOnce() -> T) -> (T, usize) {
+        COUNT.with(|count| count.set(0));
+        ENABLED.with(|enabled| enabled.set(true));
+        let value = f();
+        ENABLED.with(|enabled| enabled.set(false));
+        let count = COUNT.with(Cell::get);
+        (value, count)
+    }
+}
+
+#[cfg(test)]
+#[global_allocator]
+static TEST_ALLOCATOR: allocation_measurement::CountingAllocator =
+    allocation_measurement::CountingAllocator;
+
 /// The infiniPixel wire protocol constants (kept byte-identical with the JS client).
-#[cfg(feature = "transport-webtransport")]
 pub mod damage;
 #[cfg(feature = "transport-webtransport")]
 pub mod wt_server;
@@ -71,6 +122,16 @@ pub mod proto {
     pub mod codec {
         pub const H264: u8 = 1;
         pub const HEVC: u8 = 2;
+
+        /// Whether a codec identifier is active in video protocol version 1.
+        ///
+        /// AV1 has a reserved wire value below, but remains unsupported until its OBU framing and
+        /// encoder path are implemented. Consumers must fail closed rather than reinterpret any
+        /// reserved or unknown value as H.264.
+        #[inline]
+        pub const fn is_supported(codec: u8) -> bool {
+            matches!(codec, H264 | HEVC)
+        }
         /// Reserved for AV1. Two blockers before it's wired: (1) AV1 is OBU-framed (no
         /// Annex-B start codes / AUDs), so it needs an OBU splitter — temporal-delimiter
         /// OBU (type 2) splits temporal units, SEQ_HDR OBU (type 1) marks keyframes —
@@ -83,6 +144,8 @@ pub mod proto {
         /// This access unit is a keyframe (contains SPS/PPS + IDR) — a client may
         /// start decoding here.
         pub const KEYFRAME: u8 = 1 << 0;
+        /// Every flag bit defined by video protocol version 1.
+        pub const KNOWN: u8 = KEYFRAME;
     }
 
     /// The **control-lane wire markers**. These are 1-byte messages on the SAME
@@ -141,6 +204,25 @@ pub mod proto {
             pub const PREMULTIPLIED: u8 = 1 << 1;
             pub const WARP: u8 = 1 << 2;
             pub const RELATIVE: u8 = 1 << 3;
+            /// Every flag bit defined by plane protocol version 1.
+            pub const KNOWN: u8 = VISIBLE | PREMULTIPLIED | WARP | RELATIVE;
+        }
+
+        /// Operation-specific constants for cursor [`op::DEFINE`] messages.
+        pub mod cursor {
+            /// Maximum cursor width or height accepted by the device and every receiver.
+            pub const MAX_DIMENSION: u16 = 256;
+            /// Maximum tightly-packed BGRA8 sprite body (`MAX_DIMENSION² × 4`).
+            pub const MAX_PAYLOAD_BYTES: usize =
+                MAX_DIMENSION as usize * MAX_DIMENSION as usize * 4;
+        }
+
+        /// Operation-specific constants for [`op::WEBGL_COMPOSITE`].
+        pub mod webgl_composite {
+            /// Complete raw RGBA8 surface payload.
+            pub const FORMAT_RGBA8: u8 = 1;
+            /// Allocation guard shared by every Rust receiver.
+            pub const MAX_DIMENSION: u16 = 4096;
         }
     }
 
@@ -151,10 +233,10 @@ pub mod proto {
     /// prefix. The receiver dispatches on the prefix length: any datagram whose first 16 bytes
     /// decode as `x, y, w, h` is a [`Datagram::DamageTile`] whose remainder is the payload;
     /// payloads that don't match fall through to the v0 datagram-echo path (audit 38 §7.1
-    /// verified state). Today the only caller-side counterpart is `Hub::broadcast_with_damage`
-    /// and the per-session `DamageLane` task in [`crate::wt_server`]; producer-side tile
-    /// slicing (encoder clamping each P-frame to its damage rect) is a separate commitment
-    /// deferred to audit 38 §4.1.
+    /// verified state). `PixelStreamer::submit_bgra_hinted_damage` now slices bounded changed
+    /// regions into independently framed raw-BGRA tiles for `Hub::broadcast_with_damage` and the
+    /// per-session [`crate::wt_server::DamageLane`]. Complete encoded access units remain exclusive
+    /// to the reliable video lane.
     #[cfg(feature = "transport-webtransport")]
     pub mod damage {
         use std::sync::Arc;
@@ -163,12 +245,175 @@ pub mod proto {
         /// the field order in [`crate::damage::DamageRect`] and the receiver-side decoder at
         /// [`crate::wt_server::decode_damage_rect`] (16 bytes, big rect prefix only).
         pub const HEADER_LEN: usize = 16;
-        pub const VERSION: u8 = 1;
+        pub const VERSION: u8 = 2;
+        /// Conservative producer ceiling for one complete QUIC damage datagram. The transport
+        /// still checks the actual negotiated limit before sending.
+        pub const MAX_DATAGRAM_BYTES: usize = 1200;
+        /// Raw-tile payload magic (`"XIPD"` little-endian), following the outer damage rect.
+        pub const PIXEL_MAGIC: u32 = 0x4450_4958;
+        /// Header preceding tightly packed tile pixels: magic, version, format, reserved,
+        /// and the latest reliable `FrameHeader.frame_seq` on which this tile is based.
+        pub const PIXEL_HEADER_LEN: usize = 12;
+        pub const PIXEL_FORMAT_BGRA8: u8 = 1;
+        /// Maximum number of independently useful tiles emitted for one changed region. This is
+        /// aligned with the per-client damage FIFO so publishing one region cannot evict its own
+        /// first tiles; larger regions fall back to the authoritative reliable frame.
+        pub const MAX_TILES_PER_REGION: usize = 32;
+
+        /// Build a bounded raw-BGRA tile payload. The outer [`Datagram::DamageTile`] rect supplies
+        /// geometry and placement, while this header makes the body self-identifying. Returns
+        /// `None` for malformed geometry or a tile that would exceed the conservative datagram
+        /// ceiling; the reliable full-frame video path remains authoritative in those cases.
+        pub fn bgra_tile_payload(
+            frame: &[u8],
+            frame_w: u32,
+            frame_h: u32,
+            rect: crate::damage::DamageRect,
+            base_frame_seq: u32,
+        ) -> Option<Vec<u8>> {
+            let x_end = rect.x.checked_add(rect.w)?;
+            let y_end = rect.y.checked_add(rect.h)?;
+            if rect.is_empty()
+                || x_end > frame_w
+                || y_end > frame_h
+                || (rect.x == 0 && rect.y == 0 && rect.w == frame_w && rect.h == frame_h)
+            {
+                return None;
+            }
+            let frame_stride = usize::try_from(frame_w).ok()?.checked_mul(4)?;
+            let row_bytes = usize::try_from(rect.w).ok()?.checked_mul(4)?;
+            let pixel_bytes = row_bytes.checked_mul(usize::try_from(rect.h).ok()?)?;
+            let payload_len = PIXEL_HEADER_LEN.checked_add(pixel_bytes)?;
+            if HEADER_LEN.checked_add(payload_len)? > MAX_DATAGRAM_BYTES {
+                return None;
+            }
+            let frame_len = frame_stride.checked_mul(usize::try_from(frame_h).ok()?)?;
+            if frame.len() != frame_len {
+                return None;
+            }
+
+            let mut payload = Vec::with_capacity(payload_len);
+            payload.extend_from_slice(&PIXEL_MAGIC.to_le_bytes());
+            payload.push(VERSION);
+            payload.push(PIXEL_FORMAT_BGRA8);
+            payload.extend_from_slice(&0u16.to_le_bytes());
+            payload.extend_from_slice(&base_frame_seq.to_le_bytes());
+            let x_bytes = usize::try_from(rect.x).ok()?.checked_mul(4)?;
+            for y in rect.y..y_end {
+                let row = usize::try_from(y).ok()?.checked_mul(frame_stride)?;
+                let start = row.checked_add(x_bytes)?;
+                let end = start.checked_add(row_bytes)?;
+                payload.extend_from_slice(frame.get(start..end)?);
+            }
+            Some(payload)
+        }
+
+        /// Visit the bounded, non-overlapping raw-BGRA tiles for one valid changed region.
+        ///
+        /// Geometry and the complete tile count are validated before the first callback, so an
+        /// excessively fragmented region still fails atomically. Visiting avoids the aggregate
+        /// `Vec` allocation on the publication hot path; each payload remains independently owned
+        /// because client queues retain it after this call returns.
+        pub fn visit_bgra_tile_payloads(
+            frame: &[u8],
+            frame_w: u32,
+            frame_h: u32,
+            rect: crate::damage::DamageRect,
+            base_frame_seq: u32,
+            mut visit: impl FnMut(crate::damage::DamageRect, Vec<u8>),
+        ) -> Option<()> {
+            let x_end = rect.x.checked_add(rect.w)?;
+            let y_end = rect.y.checked_add(rect.h)?;
+            let frame_len = usize::try_from(frame_w)
+                .ok()?
+                .checked_mul(usize::try_from(frame_h).ok()?)?
+                .checked_mul(4)?;
+            if rect.is_empty()
+                || x_end > frame_w
+                || y_end > frame_h
+                || frame.len() != frame_len
+                || (rect.x == 0 && rect.y == 0 && rect.w == frame_w && rect.h == frame_h)
+            {
+                return None;
+            }
+
+            let max_pixels = MAX_DATAGRAM_BYTES
+                .checked_sub(HEADER_LEN)?
+                .checked_sub(PIXEL_HEADER_LEN)?
+                .checked_div(4)?;
+            let max_width = u32::try_from(max_pixels).ok()?;
+            if max_width == 0 {
+                return None;
+            }
+
+            let band_width = rect.w.min(max_width);
+            let rows_per_band = u32::try_from(
+                max_pixels / usize::try_from(band_width).ok()?,
+            )
+            .ok()?
+            .max(1);
+            let tile_columns = rect.w.checked_add(max_width - 1)?.checked_div(max_width)?;
+            let tile_rows = rect
+                .h
+                .checked_add(rows_per_band - 1)?
+                .checked_div(rows_per_band)?;
+            let tile_count = usize::try_from(tile_columns.checked_mul(tile_rows)?).ok()?;
+            if tile_count > MAX_TILES_PER_REGION {
+                return None;
+            }
+
+            let mut y = rect.y;
+            while y < y_end {
+                let tile_h = (y_end - y).min(rows_per_band);
+                let mut x = rect.x;
+                while x < x_end {
+                    let tile_w = (x_end - x).min(max_width);
+                    let tile = crate::damage::DamageRect {
+                        x,
+                        y,
+                        w: tile_w,
+                        h: tile_h,
+                    };
+                    let payload = bgra_tile_payload(
+                        frame,
+                        frame_w,
+                        frame_h,
+                        tile,
+                        base_frame_seq,
+                    )?;
+                    visit(tile, payload);
+                    x = x.checked_add(tile_w)?;
+                }
+                y = y.checked_add(tile_h)?;
+            }
+            Some(())
+        }
+
+        /// Collect bounded damage tiles for callers that need ownership of the complete set.
+        /// Publication uses [`visit_bgra_tile_payloads`] directly to avoid this aggregate allocation.
+        pub fn bgra_tile_payloads(
+            frame: &[u8],
+            frame_w: u32,
+            frame_h: u32,
+            rect: crate::damage::DamageRect,
+            base_frame_seq: u32,
+        ) -> Option<Vec<(crate::damage::DamageRect, Vec<u8>)>> {
+            let mut tiles = Vec::new();
+            visit_bgra_tile_payloads(
+                frame,
+                frame_w,
+                frame_h,
+                rect,
+                base_frame_seq,
+                |tile, payload| tiles.push((tile, payload)),
+            )?;
+            Some(tiles)
+        }
 
         /// One damage-tile datagram — what the server sends over the QUIC unreliable surface
         /// when a per-rect tile needs delivery instead of a full P-frame on the reliable bidi
-        /// lane. `payload` is the framed wire bytes the tile covers (today a complete XIPI
-        /// access unit; in a future encoder-side slice a sub-AU chunk).
+        /// lane. `payload` is an independently framed bounded tile (currently the `XIPD` raw-BGRA8
+        /// payload built by [`bgra_tile_payload`]), never a duplicate full-frame XIPI access unit.
         ///
         /// The variant count is intentionally a `match`-exhaustive enum so adding a new tile
         /// kind (e.g. `KeyframeSentinel`, `UiSpriteBitPlane`) is a typed change rather than a
@@ -213,7 +458,7 @@ pub mod proto {
                 }
             }
 
-            /// The payload bytes this tile covers (the framed XIPI access unit).
+            /// The independently framed payload bytes this tile covers.
             pub fn payload(&self) -> &[u8] {
                 match self {
                     Self::DamageTile { payload, .. } => payload.as_ref(),
@@ -294,7 +539,7 @@ pub struct EncodedAu {
 ///   5    1    flags (bit0 = keyframe)
 ///   6    1    codec (1=H264, 2=HEVC)
 ///   7    1    reserved
-///   8    4    frame_seq (LE u32)
+///   8    4    frame_seq (LE u32, producer sequence modulo 2^32)
 ///  12    2    width  (LE u16)
 ///  14    2    height (LE u16)
 ///  16    8    pts_us (LE u64)
@@ -305,6 +550,8 @@ pub struct EncodedAu {
 pub struct FrameHeader {
     pub flags: u8,
     pub codec: u8,
+    /// Low 32 bits of the producer's monotonic sequence. This wraps from `u32::MAX` to zero;
+    /// compare successive values with wrapping serial-number arithmetic, not ordinary `<`.
     pub frame_seq: u32,
     pub width: u16,
     pub height: u16,
@@ -339,14 +586,21 @@ impl FrameHeader {
     /// Parse a [`FrameHeader`] from the first [`proto::HEADER_LEN`] bytes of a wire
     /// message (the access unit follows). The **client** side of the same contract
     /// [`to_bytes`](Self::to_bytes) writes — kept here so both ends share one source of
-    /// truth. Returns `None` if the buffer is too short or the magic doesn't match.
+    /// truth. Returns `None` if the buffer is too short, the magic/version is unsupported,
+    /// or reserved header encodings are non-canonical.
     pub fn parse(buf: &[u8]) -> Option<FrameHeader> {
         if buf.len() < proto::HEADER_LEN {
             return None;
         }
         let u32le = |o: usize| u32::from_le_bytes([buf[o], buf[o + 1], buf[o + 2], buf[o + 3]]);
         let u16le = |o: usize| u16::from_le_bytes([buf[o], buf[o + 1]]);
-        if u32le(0) != proto::MAGIC {
+        if u32le(0) != proto::MAGIC
+            || buf[4] != proto::VERSION
+            || buf[5] & !proto::flags::KNOWN != 0
+            || !proto::codec::is_supported(buf[6])
+            || buf[7] != 0
+            || u32le(28) != 0
+        {
             return None;
         }
         Some(FrameHeader {
@@ -439,9 +693,30 @@ impl PlaneHeader {
         m
     }
 
+    /// Build a complete message only when its body has the exact length declared on the wire.
+    fn checked_message(&self, body: &[u8]) -> Option<Vec<u8>> {
+        if usize::try_from(self.payload_len).ok()? != body.len() {
+            return None;
+        }
+        Some(self.message(body))
+    }
+
+    /// Build a producer message only when the complete operation-specific v1 encoding is canonical.
+    fn checked_producer_message(&self, body: &[u8]) -> Option<Vec<u8>> {
+        if !self.producer_semantics_are_canonical(body) {
+            return None;
+        }
+        self.checked_message(body)
+    }
+
+    fn producer_semantics_are_canonical(&self, body: &[u8]) -> bool {
+        cursor_semantics_are_canonical(self, body.len())
+            || webgl_composite_semantics_are_canonical(self, body.len())
+    }
+
     /// Parse from the first [`proto::plane::HEADER_LEN`] bytes of a wire message — the client half
     /// of the same contract [`to_bytes`](Self::to_bytes) writes. Returns `None` if the buffer is too
-    /// short or the magic isn't [`proto::plane::MAGIC`] (so a video frame is never misread as a plane).
+    /// short, the magic/version is unsupported, or reserved header encodings are non-canonical.
     pub fn parse(buf: &[u8]) -> Option<PlaneHeader> {
         if buf.len() < proto::plane::HEADER_LEN {
             return None;
@@ -449,7 +724,12 @@ impl PlaneHeader {
         let u32le = |o: usize| u32::from_le_bytes([buf[o], buf[o + 1], buf[o + 2], buf[o + 3]]);
         let i32le = |o: usize| i32::from_le_bytes([buf[o], buf[o + 1], buf[o + 2], buf[o + 3]]);
         let u16le = |o: usize| u16::from_le_bytes([buf[o], buf[o + 1]]);
-        if u32le(0) != proto::plane::MAGIC {
+        if u32le(0) != proto::plane::MAGIC
+            || buf[4] != proto::plane::VERSION
+            || buf[7] & !proto::plane::flags::KNOWN != 0
+            || buf[14] != 0
+            || buf[15] != 0
+        {
             return None;
         }
         Some(PlaneHeader {
@@ -468,6 +748,119 @@ impl PlaneHeader {
             payload_len: u32le(32),
         })
     }
+}
+
+/// Parse and validate one complete v1 cursor `DEFINE`, `MOVE`, or `DESTROY` message.
+///
+/// Cursor messages use plane zero and canonical BGRA8 metadata. `DEFINE` carries exactly one
+/// tightly-packed sprite with an in-bounds hotspot; `MOVE` and `DESTROY` are header-only. Device
+/// flags such as `PREMULTIPLIED`, `WARP`, and `RELATIVE` remain valid where the v1 producer contract
+/// permits them. Keeping this operation-specific contract here prevents receivers from accepting
+/// metadata that the producer itself refuses to publish.
+pub fn parse_cursor_message(buf: &[u8]) -> Option<(PlaneHeader, &[u8])> {
+    let header = PlaneHeader::parse(buf)?;
+    let body = buf.get(proto::plane::HEADER_LEN..)?;
+    if !cursor_semantics_are_canonical(&header, body.len())
+        || header.payload_len != u32::try_from(body.len()).ok()?
+    {
+        return None;
+    }
+    Some((header, body))
+}
+
+fn cursor_semantics_are_canonical(header: &PlaneHeader, body_len: usize) -> bool {
+    use proto::plane::{flags, kind, op};
+
+    if header.flags & !flags::KNOWN != 0 {
+        return false;
+    }
+
+    match header.op {
+        op::DEFINE => {
+            header.plane_kind == kind::CURSOR
+                && header.plane_id == 0
+                && header.codec_or_format == 1
+                && header.z_order == 0
+                && header.width != 0
+                && header.height != 0
+                && header.width <= proto::plane::cursor::MAX_DIMENSION
+                && header.height <= proto::plane::cursor::MAX_DIMENSION
+                && body_len <= proto::plane::cursor::MAX_PAYLOAD_BYTES
+                && header.hot_x < header.width
+                && header.hot_y < header.height
+                && header.flags & (flags::VISIBLE | flags::RELATIVE)
+                    != (flags::VISIBLE | flags::RELATIVE)
+                && usize::from(header.width)
+                    .checked_mul(usize::from(header.height))
+                    .and_then(|pixels| pixels.checked_mul(4))
+                    == Some(body_len)
+        }
+        op::MOVE => {
+            header.plane_kind == kind::CURSOR
+                && header.plane_id == 0
+                && header.codec_or_format == 0
+                && header.z_order == 0
+                && header.width == 0
+                && header.height == 0
+                && header.flags & (flags::VISIBLE | flags::RELATIVE)
+                    != (flags::VISIBLE | flags::RELATIVE)
+                && body_len == 0
+        }
+        op::DESTROY => {
+            header.plane_kind == kind::CURSOR
+                && header.flags == 0
+                && header.plane_id == 0
+                && header.codec_or_format == 0
+                && header.z_order == 0
+                && header.width == 0
+                && header.height == 0
+                && header.hot_x == 0
+                && header.hot_y == 0
+                && header.pos_x == 0
+                && header.pos_y == 0
+                && body_len == 0
+        }
+        _ => false,
+    }
+}
+
+/// Parse and validate one complete v1 [`proto::plane::op::WEBGL_COMPOSITE`] message.
+///
+/// Composite payloads are full raw RGBA8 video surfaces. Only `PREMULTIPLIED` is meaningful;
+/// cursor-only metadata is forbidden, dimensions are bounded, and the message must contain exactly
+/// `width * height * 4` declared bytes. Unlike the cursor's reserved plane zero, `plane_id` and
+/// `z_order` intentionally remain producer-selected: the Hub keys sideband state by plane identity,
+/// and the v1 wire format reserves ordering for multiple composited surfaces. Keeping this
+/// operation-specific contract here prevents the WebTransport ingress and native viewer from
+/// drifting apart.
+pub fn parse_webgl_composite_message(buf: &[u8]) -> Option<(PlaneHeader, &[u8])> {
+    let header = PlaneHeader::parse(buf)?;
+    let body = buf.get(proto::plane::HEADER_LEN..)?;
+    if !webgl_composite_semantics_are_canonical(&header, body.len())
+        || header.payload_len != u32::try_from(body.len()).ok()?
+    {
+        return None;
+    }
+    Some((header, body))
+}
+
+fn webgl_composite_semantics_are_canonical(header: &PlaneHeader, body_len: usize) -> bool {
+    header.op == proto::plane::op::WEBGL_COMPOSITE
+        && header.plane_kind == proto::plane::kind::VIDEO
+        && header.codec_or_format == proto::plane::webgl_composite::FORMAT_RGBA8
+        && header.flags & !proto::plane::flags::PREMULTIPLIED == 0
+        && header.hot_x == 0
+        && header.hot_y == 0
+        && header.pos_x == 0
+        && header.pos_y == 0
+        && header.width != 0
+        && header.height != 0
+        && header.width <= proto::plane::webgl_composite::MAX_DIMENSION
+        && header.height <= proto::plane::webgl_composite::MAX_DIMENSION
+        && usize::from(header.width)
+            .checked_mul(usize::from(header.height))
+            .and_then(|pixels| pixels.checked_mul(4))
+            == Some(body_len)
 }
 
 // ------------------------------- Annex-B AU splitting -------------------------------
@@ -573,7 +966,7 @@ pub struct Encoder {
 /// `direct-nvenc` Cargo feature — when the feature is off the variant is unreachable and the
 /// `Encoder::spawn` dispatch falls through to ffmpeg only. The split keeps the
 /// process-boundary + ffmpeg-stderr story on the ffmpeg variant and moves the in-process NVENC
-/// worker / mailbox-recycle story onto the Direct variant, neither paying for the other.
+/// worker / direct bounded-mailbox recycling onto the Direct variant, neither paying for the other.
 enum Backend {
     /// Default backend: an `ffmpeg` subprocess feeding raw BGRA in on stdin, with the
     /// reader thread splitting Annex-B AUs out on stdout.
@@ -681,26 +1074,24 @@ impl Encoder {
     }
 
     /// Like [`Encoder::spawn`], but lets a caller that already owns a producer-side
-    /// [`Mailbox`] hand it in. The Direct-NVENC backend wires the worker's recycled-frame stream
-    /// into that mailbox's free pool (no second bounce channel), so the steady-state allocator
-    /// churn for a Direct session drops to zero. When `mailbox` is `None` (the default
-    /// [`Encoder::spawn`] path, used by tests / one-shot callers), a stub mailbox is constructed
-    /// so the worker thread still has a `recycle_tx` target. The stub is dead-on-arrival — the
-    /// caller never produces into it, so the worker's recycle stream is observed by no one and the
-    /// allocator cost is one `Mutex` + one `Condvar` per session, which is invisible at 1 NVENC
-    /// session per VM.
+    /// [`Mailbox`] hand it in. The Direct-NVENC worker returns each completed owned frame directly
+    /// to that mailbox's bounded free pool, so there is no recycle side channel and steady-state
+    /// frame allocation drops to zero. When `mailbox` is `None` (the default [`Encoder::spawn`]
+    /// path used by tests and one-shot callers), a private mailbox owns any returned buffers for
+    /// that encoder's lifetime; dropping the encoder drops that session-local pool.
     pub(crate) fn spawn_with_mailbox(cfg: &EncoderConfig, mailbox: Option<Arc<Mailbox>>) -> io::Result<Self> {
+        #[cfg(not(feature = "direct-nvenc"))]
+        let _ = mailbox;
+
         // Hardware paths first: prefer the in-process NVENC session when the feature is on and
         // its preconditions are met (`prefer_hardware && !intra_refresh`); otherwise fall through
         // to ffmpeg. A failure to initialize the direct path is logged and recovered via the
         // ffmpeg path so a non-NVIDIA / no-driver host still runs.
         #[cfg(feature = "direct-nvenc")]
         if cfg.prefer_hardware && !cfg.intra_refresh {
-            // The producer-side mailbox in `spawn_session` is what frames get driven into AND what
-            // the worker recycles back into. Pass it through when supplied so the worker's
-            // `recycle_tx` lands directly in that mailbox's free list (no second bounce channel).
-            // Otherwise spin a stub: the worker still needs *some* `Arc<Mailbox>` to hold the
-            // recycle stream until the producer side is wired (see comment in `DirectNvencEncoder`).
+            // The producer-side mailbox in `spawn_session` both supplies frames and owns the
+            // bounded pool to which the worker directly returns completed buffers. If no caller
+            // supplies one, create a private, session-local mailbox for the standalone encoder.
             let worker_mailbox = mailbox
                 .clone()
                 .unwrap_or_else(crate::Mailbox::new);
@@ -708,10 +1099,8 @@ impl Encoder {
                 Ok(mut enc) => {
                     log::info!("infiniPixel: using direct NVENC backend");
                     let rx = enc.take_rx();
-                    // Handed-off Mailbox (real or stub) outlives the worker; the worker now writes
-                    // its `recycle_tx` straight into it, so dropping it here would close the worker's
-                    // recycle channel mid-flight and force the worker onto its dead-on-arrival path.
-                    // Keep it alive until `take_rx` finishes borrowing, then drop it at end of fn.
+                    // `DirectNvencEncoder` retains its own Arc, so this local clone can be dropped;
+                    // the mailbox and its session-local buffer pool live until the worker exits.
                     drop(worker_mailbox);
                     let _ = rx;
                     let log: Arc<Mutex<VecDeque<String>>> =
@@ -730,7 +1119,7 @@ impl Encoder {
                     log::warn!(
                         "infiniPixel: direct NVENC unavailable ({e}); falling back to ffmpeg"
                     );
-                    // drop the stub mailbox
+                    // Initialization failed; release this session-local mailbox and its free pool.
                     drop(worker_mailbox);
                 }
             }
@@ -1151,6 +1540,8 @@ fn idr_interval_secs() -> f32 {
 struct ClientQueue {
     inner: Mutex<ClientQueueInner>,
     cv: Condvar,
+    #[cfg(all(test, feature = "transport-webtransport"))]
+    damage_lock_acquisitions: AtomicU64,
 }
 
 struct ClientQueueInner {
@@ -1160,25 +1551,28 @@ struct ClientQueueInner {
     // AU once per connected client plus once more into `last_keyframe`, on the drain thread, every
     // frame. `Arc<[u8]>` makes that a refcount bump.
     items: VecDeque<Arc<[u8]>>,
-    /// Plane-sideband (cursor / future media) control messages on a SEPARATE FIFO from video.
-    /// Audit 36 (`docs/research/36-tracker-c-wt-protocol-fanout.md`) closed the storage-side bug
-    /// where `push_control` wrote into the same `items` VecDeque as video — so a video overflow
-    /// shed (`q.items.clear()` at the push() shed gate) dropped the cursor alongside the P-frames,
-    /// contradicting the doc at `push_control`. Now control is genuinely independent: it bypasses
-    /// the video shed gate, is not counted against the video `cap`, and a video shed cannot touch
-    /// it. The transport-specific drain task (WebSocket send thread, WebTransport per-session task)
-    /// reads each FIFO on its own sink — control first, so a cursor move that arrives between two
-    /// P-frames is delivered before the next video frame, not behind it.
+    /// Plane-sideband messages on a separate, bounded FIFO. State-like messages are coalesced in
+    /// [`ClientQueue::push_control`]: cursor DEFINE/DESTROY supersede older state, cursor MOVE and
+    /// WEBGL_COMPOSITE are latest-wins per plane, and the GDR sentinel is unique. This keeps the
+    /// lane independent of video shedding without letting a stalled viewer grow memory forever.
     control: VecDeque<Arc<[u8]>>,
+    /// Sum of canonical WEBGL_COMPOSITE bodies retained in `control`. Headers and small cursor/
+    /// terminal messages remain covered by `MAX_CONTROL_QUEUE`; this separately bounds the large
+    /// producer-selected RGBA payloads.
+    control_composite_payload_bytes: usize,
     /// Per-tile damage messages on a THIRD FIFO (audit 38 horizon δ, surface #1/#3 sender-side).
     /// Each entry pairs the [`crate::damage::DamageRect`] the tile covers with the framed payload
     /// it carries. Independent of the video shed gate so a damage tile never blocks on (and never
     /// is dropped by) the video P-frame keyframe chain. Independent of `control` because the
     /// unreliable QUIC surface (`send_datagram`) is a different sink than the reliable control
-    /// bidi. Bounded by `MAX_DAMAGE_QUEUE` so a stale-bits producer cannot bloat the per-session
-    /// queue — overflow drops old tails (latest-wins on damage rects).
+    /// bidi. Bounded by `MAX_DAMAGE_QUEUE` and `MAX_DAMAGE_QUEUE_BYTES` so a stale-bits producer
+    /// cannot bloat the per-session queue — overflow drops old tails (latest-wins on damage rects).
     #[cfg(feature = "transport-webtransport")]
     damage: VecDeque<(crate::damage::DamageRect, Arc<[u8]>)>,
+    /// Sum of framed payload bytes retained in `damage`. The fixed-size rect metadata is covered by
+    /// `MAX_DAMAGE_QUEUE`; this separately bounds large encoded tiles.
+    #[cfg(feature = "transport-webtransport")]
+    damage_payload_bytes: usize,
     closed: bool,
     /// After an overflow shed: skip every frame until the next keyframe re-establishes a
     /// contiguous, decodable run (mirrors the viewer's own keyframe-gated resync).
@@ -1194,19 +1588,73 @@ struct ClientQueueInner {
 #[cfg(feature = "transport-webtransport")]
 pub(crate) const MAX_DAMAGE_QUEUE: usize = 32;
 
+/// Aggregate framed damage-tile payload budget per stalled client. Reuse the established maximum
+/// retained-surface budget: it admits one largest canonical 4096² RGBA surface while preventing the
+/// count cap from multiplying that footprint by 32.
+#[cfg(feature = "transport-webtransport")]
+pub(crate) const MAX_DAMAGE_QUEUE_BYTES: usize = MAX_CACHED_COMPOSITE_PAYLOAD_BYTES;
+
+/// Independent per-client bound for reliable plane/control traffic. Normal cursor traffic occupies
+/// at most DEFINE + MOVE, while composite updates collapse to the newest complete surface per plane.
+const MAX_CONTROL_QUEUE: usize = 64;
+
+/// Bound the Hub's late-join plane identities to what one control queue can actually prime. Two
+/// queue slots are reserved because plane zero may simultaneously carry cursor DEFINE + MOVE and a
+/// valid composite surface; the cursor identity is never evicted by producer-selected IDs.
+const MAX_CACHED_PLANE_IDENTITIES: usize = MAX_CONTROL_QUEUE - 2;
+
+/// Aggregate retained RGBA body budget for late-join composite priming. A single largest valid
+/// surface always fits; admitting another surface evicts older composite state instead of retaining
+/// up to `MAX_CACHED_PLANE_IDENTITIES` individually valid 64 MiB payloads.
+const MAX_CACHED_COMPOSITE_PAYLOAD_BYTES: usize =
+    proto::plane::webgl_composite::MAX_DIMENSION as usize
+        * proto::plane::webgl_composite::MAX_DIMENSION as usize
+        * 4;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ControlMessageKind {
+    GdrPrime,
+    Cursor { op: u8, plane_id: u32 },
+    Composite { plane_id: u32 },
+    Other,
+}
+
+fn control_message_kind(msg: &[u8]) -> ControlMessageKind {
+    if msg == [proto::control::GDR_PRIME] {
+        return ControlMessageKind::GdrPrime;
+    }
+    if let Some((header, _)) = parse_cursor_message(msg) {
+        return ControlMessageKind::Cursor {
+            op: header.op,
+            plane_id: header.plane_id,
+        };
+    }
+    if let Some((header, _)) = parse_webgl_composite_message(msg) {
+        return ControlMessageKind::Composite {
+            plane_id: header.plane_id,
+        };
+    }
+    ControlMessageKind::Other
+}
+
 impl ClientQueue {
     fn new() -> Arc<Self> {
         Arc::new(ClientQueue {
             inner: Mutex::new(ClientQueueInner {
                 items: VecDeque::new(),
                 control: VecDeque::new(),
+                control_composite_payload_bytes: 0,
                 #[cfg(feature = "transport-webtransport")]
                 damage: VecDeque::new(),
+                #[cfg(feature = "transport-webtransport")]
+                damage_payload_bytes: 0,
                 closed: false,
                 dropping: false,
                 cap: max_client_queue(),
             }),
             cv: Condvar::new(),
+            #[cfg(all(test, feature = "transport-webtransport"))]
+            damage_lock_acquisitions: AtomicU64::new(0),
         })
     }
 
@@ -1249,20 +1697,112 @@ impl ClientQueue {
         false
     }
 
-    /// Enqueue a **control** (plane-sideband) message. Independent of the video keyframe chain:
-    /// it bypasses the overflow-shed gate (a shed video backlog must never drop the cursor) and is
-    /// not counted against the video `cap`. Plane control is low-rate and coalesced upstream (the
-    /// device caps MOVE forwarding), so it cannot bloat the queue in practice.
-    ///
-    /// Storage is a SEPARATE `control` VecDeque from `items` (audit 36). A video overflow shed
-    /// clears `items` only — a control message already in `items` would be lost; after this split
-    /// control messages live in `control` and are unaffected by any video shed. Transport-specific
-    /// drains read `items` via `pop()` (video) and `control` via `pop_control()` (control).
+    /// Enqueue a **control** message independently of the video keyframe chain, but with bounded
+    /// state-aware backlog. Cursor shape/terminal state is never evicted by composite pressure:
+    /// DEFINE and DESTROY supersede all queued cursor state for their plane, MOVE replaces only an
+    /// older MOVE, and WEBGL_COMPOSITE replaces an older complete frame for the same plane. Both the
+    /// entry count and aggregate composite body bytes are bounded; oldest composites yield first so
+    /// the newest complete surface remains useful.
     fn push_control(&self, msg: Arc<[u8]>) {
+        self.push_control_with_composite_budget(msg, MAX_CACHED_COMPOSITE_PAYLOAD_BYTES);
+    }
+
+    fn push_control_with_composite_budget(&self, msg: Arc<[u8]>, composite_budget: usize) {
         let mut q = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if q.closed {
             return;
         }
+
+        let incoming = control_message_kind(&msg);
+        let incoming_composite_bytes = parse_webgl_composite_message(&msg)
+            .map(|(_, body)| body.len())
+            .unwrap_or(0);
+        q.control.retain(|queued| {
+            let current = control_message_kind(queued);
+            match incoming {
+                ControlMessageKind::GdrPrime => current != ControlMessageKind::GdrPrime,
+                ControlMessageKind::Cursor { op, plane_id }
+                    if op == proto::plane::op::DEFINE || op == proto::plane::op::DESTROY =>
+                {
+                    !matches!(
+                        current,
+                        ControlMessageKind::Cursor {
+                            plane_id: current_plane,
+                            ..
+                        } if current_plane == plane_id
+                    )
+                }
+                ControlMessageKind::Cursor { op, plane_id }
+                    if op == proto::plane::op::MOVE =>
+                {
+                    !matches!(
+                        current,
+                        ControlMessageKind::Cursor {
+                            op: proto::plane::op::MOVE,
+                            plane_id: current_plane,
+                        } if current_plane == plane_id
+                    )
+                }
+                ControlMessageKind::Composite { plane_id } => !matches!(
+                    current,
+                    ControlMessageKind::Composite {
+                        plane_id: current_plane,
+                    } if current_plane == plane_id
+                ),
+                _ => true,
+            }
+        });
+        q.control_composite_payload_bytes = q
+            .control
+            .iter()
+            .filter_map(|queued| parse_webgl_composite_message(queued).map(|(_, body)| body.len()))
+            .sum();
+
+        while q
+            .control_composite_payload_bytes
+            .checked_add(incoming_composite_bytes)
+            .map_or(true, |total| total > composite_budget)
+        {
+            let Some(index) = q.control.iter().position(|queued| {
+                matches!(control_message_kind(queued), ControlMessageKind::Composite { .. })
+            }) else {
+                // A canonical incoming composite fits the production budget by itself. Keep this
+                // fail-closed guard for reduced test budgets or noncanonical internal callers.
+                return;
+            };
+            if let Some(removed) = q.control.remove(index) {
+                let removed_bytes = parse_webgl_composite_message(&removed)
+                    .map(|(_, body)| body.len())
+                    .unwrap_or(0);
+                q.control_composite_payload_bytes = q
+                    .control_composite_payload_bytes
+                    .saturating_sub(removed_bytes);
+            }
+        }
+
+        if q.control.len() >= MAX_CONTROL_QUEUE {
+            if let Some(index) = q.control.iter().position(|queued| {
+                matches!(
+                    control_message_kind(queued),
+                    ControlMessageKind::Composite { .. } | ControlMessageKind::Other
+                )
+            }) {
+                if let Some(removed) = q.control.remove(index) {
+                    let removed_bytes = parse_webgl_composite_message(&removed)
+                        .map(|(_, body)| body.len())
+                        .unwrap_or(0);
+                    q.control_composite_payload_bytes = q
+                        .control_composite_payload_bytes
+                        .saturating_sub(removed_bytes);
+                }
+            } else {
+                // Canonical cursor v1 uses one fixed plane and coalesces to at most DEFINE + MOVE,
+                // so this is reachable only for noncanonical internal callers. Preserve terminal
+                // cursor state and refuse the extra message rather than violating the hard bound.
+                return;
+            }
+        }
+        q.control_composite_payload_bytes += incoming_composite_bytes;
         q.control.push_back(msg);
         self.cv.notify_one();
     }
@@ -1289,6 +1829,11 @@ impl ClientQueue {
         let mut q = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         loop {
             if let Some(m) = q.control.pop_front() {
+                if let Some((_, body)) = parse_webgl_composite_message(&m) {
+                    q.control_composite_payload_bytes = q
+                        .control_composite_payload_bytes
+                        .saturating_sub(body.len());
+                }
                 return Some(m);
             }
             if q.closed {
@@ -1301,27 +1846,64 @@ impl ClientQueue {
     /// Producer (broadcast side): enqueue one damage tile (audit 38 horizon δ). Returns `true`
     /// if this client just shed its damage backlog. Like `push_control`, this FIFO is independent
     /// of the video shed gate — damage tiles never depend on the video keyframe chain, and a
-    /// video overflow cannot drop a damage tile. Oversize is bounded by [`MAX_DAMAGE_QUEUE`]:
-    /// when full, the OLDEST entry is evicted (drop newest on full? no — drop the older tile and
-    /// keep the freshest, because the browser stitches tiles via `damage_rect_overlap` and an
-    /// old tile outside the new one's overlap has already been overwritten by the new rect).
+    /// video overflow cannot drop a damage tile. Both entry count and aggregate payload bytes are
+    /// bounded: the OLDEST entries are evicted first so useful fresh tiles survive. An individual
+    /// payload larger than the byte budget is rejected without discarding already queued tiles.
     #[cfg(feature = "transport-webtransport")]
     fn push_damage(&self, rect: crate::damage::DamageRect, msg: Arc<[u8]>) -> bool {
+        self.push_damage_with_budget(rect, msg, MAX_DAMAGE_QUEUE_BYTES)
+    }
+
+    #[cfg(feature = "transport-webtransport")]
+    fn push_damage_with_budget(
+        &self,
+        rect: crate::damage::DamageRect,
+        msg: Arc<[u8]>,
+        byte_budget: usize,
+    ) -> bool {
+        #[cfg(test)]
+        self.damage_lock_acquisitions.fetch_add(1, Ordering::Relaxed);
         let mut q = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        if q.closed {
-            return false;
+        let (shed, queued) = Self::push_damage_locked(&mut q, rect, msg, byte_budget);
+        if queued {
+            self.cv.notify_one();
         }
-        // FIFO is bounded; on overflow evict the OLDEST entry so the freshest damage rect lands
-        // first (the browser's tile decoder overwrites older tiles inside the new rect's bbox).
-        let shed = if q.damage.len() >= MAX_DAMAGE_QUEUE {
-            q.damage.pop_front();
-            true
-        } else {
-            false
-        };
-        q.damage.push_back((rect, msg));
-        self.cv.notify_one();
         shed
+    }
+
+    /// Apply one tile to an already-locked queue. Keeping the count/byte eviction policy here lets
+    /// region fan-out lock each client once without changing the standalone insertion contract.
+    #[cfg(feature = "transport-webtransport")]
+    fn push_damage_locked(
+        q: &mut ClientQueueInner,
+        rect: crate::damage::DamageRect,
+        msg: Arc<[u8]>,
+        byte_budget: usize,
+    ) -> (bool, bool) {
+        if q.closed {
+            return (false, false);
+        }
+        let incoming_bytes = msg.len();
+        if incoming_bytes > byte_budget {
+            return (true, false);
+        }
+
+        let mut shed = false;
+        while q.damage.len() >= MAX_DAMAGE_QUEUE
+            || q
+                .damage_payload_bytes
+                .checked_add(incoming_bytes)
+                .map_or(true, |total| total > byte_budget)
+        {
+            let Some((_, removed)) = q.damage.pop_front() else {
+                return (true, false);
+            };
+            q.damage_payload_bytes = q.damage_payload_bytes.saturating_sub(removed.len());
+            shed = true;
+        }
+        q.damage_payload_bytes += incoming_bytes;
+        q.damage.push_back((rect, msg));
+        (shed, true)
     }
 
     /// Consumer (damage-lane drain): block for the next (rect, payload) pair; `None` once closed
@@ -1333,6 +1915,7 @@ impl ClientQueue {
         let mut q = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         loop {
             if let Some(m) = q.damage.pop_front() {
+                q.damage_payload_bytes = q.damage_payload_bytes.saturating_sub(m.1.len());
                 return Some(m);
             }
             if q.closed {
@@ -1349,7 +1932,10 @@ impl ClientQueue {
         q.items.clear();
         q.control.clear();
         #[cfg(feature = "transport-webtransport")]
-        q.damage.clear();
+        {
+            q.damage.clear();
+            q.damage_payload_bytes = 0;
+        }
         self.cv.notify_all();
     }
 }
@@ -1372,6 +1958,8 @@ struct PlaneCache {
     last_define: Option<Arc<[u8]>>,
     /// Last `MOVE` (server position / visibility), latest-wins.
     last_move: Option<Arc<[u8]>>,
+    /// Last complete composited surface, latest-wins.
+    last_composite: Option<Arc<[u8]>>,
 }
 
 /// Client list + the last keyframe + per-plane sideband cache, under **one** lock so that priming
@@ -1380,8 +1968,105 @@ struct PlaneCache {
 struct HubState {
     clients: Vec<Client>,
     last_keyframe: Option<Arc<[u8]>>,
+    /// Sequence of the newest full frame published on the authoritative reliable lane.
+    latest_frame_seq: Option<u32>,
+    /// Producer identity of the exact BGRA surface encoded into `latest_frame_seq`.
+    latest_frame_source_id: Option<u64>,
     /// Per-plane sideband cache keyed by `plane_id` (0 = cursor).
     planes: HashMap<u32, PlaneCache>,
+    /// Least-recently-updated to most-recently-updated plane identities. This makes cache pressure
+    /// deterministic and preserves the newest useful composite state for late joiners.
+    plane_lru: VecDeque<u32>,
+    /// Sum of retained WEBGL_COMPOSITE bodies (headers excluded).
+    cached_composite_payload_bytes: usize,
+}
+
+impl HubState {
+    fn composite_payload_len(message: &[u8]) -> usize {
+        message.len().saturating_sub(proto::plane::HEADER_LEN)
+    }
+
+    fn cached_plane_mut(&mut self, plane_id: u32) -> &mut PlaneCache {
+        if !self.planes.contains_key(&plane_id) && self.planes.len() >= MAX_CACHED_PLANE_IDENTITIES {
+            if let Some(evict_at) = self.plane_lru.iter().position(|&id| id != 0) {
+                if let Some(evicted) = self.plane_lru.remove(evict_at) {
+                    if let Some(cache) = self.planes.remove(&evicted) {
+                        if let Some(composite) = cache.last_composite {
+                            self.cached_composite_payload_bytes = self
+                                .cached_composite_payload_bytes
+                                .saturating_sub(Self::composite_payload_len(&composite));
+                        }
+                    }
+                }
+            }
+        }
+        self.plane_lru.retain(|&id| id != plane_id);
+        self.plane_lru.push_back(plane_id);
+        self.planes.entry(plane_id).or_default()
+    }
+
+    fn cache_composite(
+        &mut self,
+        plane_id: u32,
+        message: Arc<[u8]>,
+        payload_len: usize,
+        byte_budget: usize,
+    ) {
+        let old_payload_len = self
+            .cached_plane_mut(plane_id)
+            .last_composite
+            .replace(message)
+            .as_deref()
+            .map(Self::composite_payload_len)
+            .unwrap_or(0);
+        self.cached_composite_payload_bytes = self
+            .cached_composite_payload_bytes
+            .saturating_sub(old_payload_len)
+            .saturating_add(payload_len);
+
+        while self.cached_composite_payload_bytes > byte_budget {
+            let Some(evict_at) = self.plane_lru.iter().position(|&id| {
+                id != plane_id
+                    && self
+                        .planes
+                        .get(&id)
+                        .is_some_and(|cache| cache.last_composite.is_some())
+            }) else {
+                break;
+            };
+            let evicted_id = self.plane_lru[evict_at];
+            let (evicted_len, cache_is_empty) = {
+                let cache = self.planes.get_mut(&evicted_id).expect("LRU plane must exist");
+                let evicted_len = cache
+                    .last_composite
+                    .take()
+                    .as_deref()
+                    .map(Self::composite_payload_len)
+                    .unwrap_or(0);
+                (
+                    evicted_len,
+                    cache.last_define.is_none() && cache.last_move.is_none(),
+                )
+            };
+            self.cached_composite_payload_bytes =
+                self.cached_composite_payload_bytes.saturating_sub(evicted_len);
+            if cache_is_empty {
+                self.planes.remove(&evicted_id);
+                self.plane_lru.remove(evict_at);
+            }
+        }
+    }
+
+    fn remove_cached_plane(&mut self, plane_id: u32) {
+        if let Some(cache) = self.planes.remove(&plane_id) {
+            if let Some(composite) = cache.last_composite {
+                self.cached_composite_payload_bytes = self
+                    .cached_composite_payload_bytes
+                    .saturating_sub(Self::composite_payload_len(&composite));
+            }
+        }
+        self.plane_lru.retain(|&id| id != plane_id);
+    }
 }
 
 /// Fan-out of encoded frames to all connected WebSocket clients. A newly-connected
@@ -1394,6 +2079,8 @@ struct HubState {
 /// strictly before or strictly after any given keyframe broadcast.
 pub struct Hub {
     state: Mutex<HubState>,
+    #[cfg(all(test, feature = "transport-webtransport"))]
+    damage_lock_acquisitions: AtomicU64,
     /// Set when a client connects so the producer can force a fresh IDR on the next frame.
     /// A late client is primed with the cached keyframe (instant image), but the live
     /// P-frames reference frames it never received, so it loses decode sync until the next
@@ -1407,6 +2094,8 @@ impl Hub {
     pub fn new() -> Arc<Self> {
         Arc::new(Hub {
             state: Mutex::new(HubState::default()),
+            #[cfg(all(test, feature = "transport-webtransport"))]
+            damage_lock_acquisitions: AtomicU64::new(0),
             keyframe_requested: AtomicBool::new(false),
         })
     }
@@ -1425,10 +2114,24 @@ impl Hub {
     /// this AU is a keyframe, cache it for priming future clients — atomically with the
     /// send, so no joining client can straddle the store/send boundary.
     pub fn broadcast(&self, msg: Vec<u8>, keyframe: bool) {
+        self.broadcast_from_source(msg, keyframe, None);
+    }
+
+    fn broadcast_from_source(&self, msg: Vec<u8>, keyframe: bool, source_id: Option<u64>) {
+        // Record the authoritative generation before sharing the message. Damage tiles name this
+        // exact base frame, so a receiver can reject a datagram that arrives after newer video.
+        let frame_seq = FrameHeader::parse(&msg).and_then(|header| {
+            let body_len = msg.len().checked_sub(proto::HEADER_LEN)?;
+            (usize::try_from(header.payload_len).ok() == Some(body_len)).then_some(header.frame_seq)
+        });
         // Taken by value and shared ONCE. Every `clone` below is a refcount bump, not a copy of
         // the access unit — see `ClientQueueInner::items`.
         let msg: Arc<[u8]> = Arc::from(msg.into_boxed_slice());
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(seq) = frame_seq {
+            st.latest_frame_seq = Some(seq);
+            st.latest_frame_source_id = source_id;
+        }
         if keyframe {
             st.last_keyframe = Some(Arc::clone(&msg));
         }
@@ -1464,13 +2167,37 @@ impl Hub {
 
     /// Broadcast one already-framed **plane-sideband** message (`XIPL`) to every client, and
     /// update the per-plane cache so a future joiner is primed with the current cursor state.
-    /// `op`/`plane_id` come from the message's `PlaneHeader`.
+    /// Cache identity and operation are always decoded from the framed [`PlaneHeader`]; callers
+    /// cannot supply parallel metadata that disagrees with the bytes delivered to clients.
     ///
     /// Control messages ride a separate lane from video: they **never** touch the encoder, never
     /// force an IDR, and bypass the video shed gate — so this is safe to call on the single
     /// vfio-user callback thread (it only enqueues into each client's non-blocking queue). Dead
     /// clients are evicted here too, so a static screen (plane traffic only, no video) still reaps.
-    pub fn broadcast_control(&self, plane_id: u32, op: u8, msg: Vec<u8>) {
+    pub fn broadcast_control(&self, msg: Vec<u8>) {
+        let Some(header) = PlaneHeader::parse(&msg) else {
+            return;
+        };
+        let Some(body_len) = msg.len().checked_sub(proto::plane::HEADER_LEN) else {
+            return;
+        };
+        if usize::try_from(header.payload_len).ok() != Some(body_len) {
+            return;
+        }
+        let plane_id = header.plane_id;
+        let op = header.op;
+        if header.plane_kind == proto::plane::kind::CURSOR
+            && matches!(
+                op,
+                proto::plane::op::DEFINE
+                    | proto::plane::op::MOVE
+                    | proto::plane::op::DESTROY
+            )
+            && parse_cursor_message(&msg).is_none()
+        {
+            return;
+        }
+
         // Shared once, exactly like `broadcast` — a cursor DEFINE carries a whole sprite bitmap.
         let msg: Arc<[u8]> = Arc::from(msg.into_boxed_slice());
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -1479,15 +2206,23 @@ impl Hub {
         // DESTROY drops the plane. DATA (media) isn't primed in v1.
         match op {
             o if o == proto::plane::op::DEFINE => {
-                let e = st.planes.entry(plane_id).or_default();
+                let e = st.cached_plane_mut(plane_id);
                 e.last_define = Some(Arc::clone(&msg));
                 e.last_move = None;
             }
             o if o == proto::plane::op::MOVE => {
-                st.planes.entry(plane_id).or_default().last_move = Some(Arc::clone(&msg));
+                st.cached_plane_mut(plane_id).last_move = Some(Arc::clone(&msg));
             }
             o if o == proto::plane::op::DESTROY => {
-                st.planes.remove(&plane_id);
+                st.remove_cached_plane(plane_id);
+            }
+            o if o == proto::plane::op::WEBGL_COMPOSITE => {
+                st.cache_composite(
+                    plane_id,
+                    Arc::clone(&msg),
+                    body_len,
+                    MAX_CACHED_COMPOSITE_PAYLOAD_BYTES,
+                );
             }
             _ => {}
         }
@@ -1501,19 +2236,14 @@ impl Hub {
         });
     }
 
-    /// Broadcast one already-framed access unit to every client, **tagged with the damage rect** the
-    /// tile covers so the per-session `DamageLane` task in [`crate::wt_server`] can ship it as a
-    /// [`proto::damage::Datagram::DamageTile`] on the QUIC unreliable surface instead of as a
-    /// full P-frame on the reliable bidi. Mirrors [`Hub::broadcast`] semantically — same lock,
-    /// same `last_keyframe` cache update for `keyframe=true`, same dead-client eviction — but
-    /// lands the message in each client's damage FIFO (`push_damage`), not the video FIFO.
+    /// Broadcast one independently framed bounded tile to every client's damage FIFO. The
+    /// per-session `DamageLane` wraps it in [`proto::damage::Datagram::DamageTile`] and applies the
+    /// negotiated QUIC datagram ceiling before sending. Full-frame encoded access units use
+    /// [`Hub::broadcast`] instead and are never duplicated here.
     ///
-    /// Today this method has **no production caller**. Producer-side tile slicing (the encoder
-    /// clamping each AU to its damage rect and routing the resulting tile through here) is the
-    /// next v1 milestone and is tracked under audit 38 §4.1; this method exists now so the
-    /// per-session task and the wire type can be exercised end-to-end without an encoder-side
-    /// prototype. The unit test in `tests::broadcast_with_damage_enqueues_to_subscribers` calls
-    /// it directly with a synthetic tile and asserts both subscribers receive the rect+payload.
+    /// `keyframe` remains for compatibility with callers that carry independently decodable encoded
+    /// tiles. Raw BGRA tiles produced by [`PixelStreamer::submit_bgra_hinted_damage`] pass `false`
+    /// because they must not replace the full-frame video keyframe cache.
     #[cfg(feature = "transport-webtransport")]
     pub fn broadcast_with_damage(
         &self,
@@ -1521,22 +2251,73 @@ impl Hub {
         rect: crate::damage::DamageRect,
         keyframe: bool,
     ) {
-        let msg: Arc<[u8]> = Arc::from(msg.into_boxed_slice());
+        self.broadcast_damage_batch(|emit| emit(rect, msg, keyframe));
+    }
+
+    /// Generate and fan out a related group of damage tiles while holding the Hub state lock once.
+    /// Each emitted tile still enters every client's independently bounded damage FIFO, so batching
+    /// changes synchronization cost only—not queue limits, ordering, or drop-oldest behavior.
+    #[cfg(feature = "transport-webtransport")]
+    fn broadcast_damage_batch(
+        &self,
+        produce: impl FnOnce(&mut dyn FnMut(crate::damage::DamageRect, Vec<u8>, bool)),
+    ) {
+        #[cfg(test)]
+        self.damage_lock_acquisitions.fetch_add(1, Ordering::Relaxed);
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        if keyframe {
-            st.last_keyframe = Some(Arc::clone(&msg));
-        }
-        let mut shed = false;
+        // Reap dead clients once for the whole region, then hold each surviving damage queue once
+        // while tiles stream through. This avoids both an aggregate tile buffer and N queue locks
+        // per client; the shared insertion helper preserves FIFO order and oldest-first bounds.
         st.clients.retain(|c| {
             if !c.alive.load(Ordering::Acquire) {
                 c.q.close();
                 return false;
             }
-            if c.q.push_damage(rect, Arc::clone(&msg)) {
-                shed = true;
-            }
             true
         });
+        debug_assert!(st.clients.len() <= MAX_WS_CLIENTS);
+        let client_count = st.clients.len();
+        let mut queues: [Option<std::sync::MutexGuard<'_, ClientQueueInner>>; MAX_WS_CLIENTS] =
+            std::array::from_fn(|_| None);
+        let mut queued = [false; MAX_WS_CLIENTS];
+        for (index, client) in st.clients.iter().enumerate() {
+            #[cfg(test)]
+            client
+                .q
+                .damage_lock_acquisitions
+                .fetch_add(1, Ordering::Relaxed);
+            queues[index] = Some(client.q.inner.lock().unwrap_or_else(|e| e.into_inner()));
+        }
+        let mut shed = false;
+        let mut latest_keyframe = None;
+        produce(&mut |rect, msg, keyframe| {
+            let msg: Arc<[u8]> = Arc::from(msg.into_boxed_slice());
+            if keyframe {
+                latest_keyframe = Some(Arc::clone(&msg));
+            }
+            for (index, queue) in queues[..client_count].iter_mut().enumerate() {
+                let (did_shed, did_queue) = ClientQueue::push_damage_locked(
+                    queue.as_deref_mut().expect("live client queue must be locked"),
+                    rect,
+                    Arc::clone(&msg),
+                    MAX_DAMAGE_QUEUE_BYTES,
+                );
+                shed |= did_shed;
+                queued[index] |= did_queue;
+            }
+        });
+        for queue in &mut queues[..client_count] {
+            *queue = None;
+        }
+        drop(queues);
+        for (client, did_queue) in st.clients.iter().zip(queued[..client_count].iter().copied()) {
+            if did_queue {
+                client.q.cv.notify_one();
+            }
+        }
+        if let Some(keyframe) = latest_keyframe {
+            st.last_keyframe = Some(keyframe);
+        }
         drop(st);
         // The damage FIFO has its own bounded cap (`MAX_DAMAGE_QUEUE`) and shed policy
         // (drop-oldest-to-make-room). Forcing an IDR on a shed damage queue would mean respawning
@@ -1547,16 +2328,29 @@ impl Hub {
         }
     }
 
-    /// Forget the cached keyframe (call when the encoder is re-created for a new
-    /// resolution, so a newly-connecting client isn't primed with a stale-size frame).
+    /// Sequence of the newest full frame published on the authoritative reliable lane.
+    #[cfg(feature = "transport-webtransport")]
+    fn latest_frame_base(&self) -> Option<(u32, u64)> {
+        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        Some((state.latest_frame_seq?, state.latest_frame_source_id?))
+    }
+
+    /// Forget the cached keyframe and its generation (call when the encoder is re-created for a new
+    /// resolution, so a newly-connecting client isn't primed with stale-size frame state).
     pub fn reset_keyframe(&self) {
-        self.state.lock().unwrap_or_else(|e| e.into_inner()).last_keyframe = None;
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.last_keyframe = None;
+        state.latest_frame_seq = None;
+        state.latest_frame_source_id = None;
     }
 
     /// Forget all cached plane state (e.g. on VM re-adoption, so a stale cursor shape isn't
     /// primed into a new client before the device re-solicits a fresh `CURSOR_UPDATE`).
     pub fn reset_planes(&self) {
-        self.state.lock().unwrap_or_else(|e| e.into_inner()).planes.clear();
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.planes.clear();
+        state.plane_lru.clear();
+        state.cached_composite_payload_bytes = 0;
     }
 
     pub fn client_count(&self) -> usize {
@@ -1581,15 +2375,24 @@ impl Hub {
         let alive = Arc::new(AtomicBool::new(true));
         {
             let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            // The earlier check avoids needless allocation in the common full case; this locked
+            // check makes MAX_WS_CLIENTS a real invariant when sessions register concurrently.
+            if st.clients.len() >= MAX_WS_CLIENTS {
+                return None;
+            }
             if let Some(k) = st.last_keyframe.as_ref().map(Arc::clone) {
                 let _ = q.push(k, true);
             }
-            for cache in st.planes.values() {
+            for plane_id in &st.plane_lru {
+                let cache = &st.planes[plane_id];
                 if let Some(def) = &cache.last_define {
                     q.push_control(Arc::clone(def));
                 }
                 if let Some(mv) = &cache.last_move {
                     q.push_control(Arc::clone(mv));
+                }
+                if let Some(composite) = &cache.last_composite {
+                    q.push_control(Arc::clone(composite));
                 }
             }
             st.clients.push(Client {
@@ -1664,12 +2467,16 @@ impl Hub {
             }
             // Prime current plane state (cursor shape, then its last position) so a late/reconnecting
             // client shows the cursor immediately instead of waiting for the next shape change.
-            for cache in st.planes.values() {
+            for plane_id in &st.plane_lru {
+                let cache = &st.planes[plane_id];
                 if let Some(def) = &cache.last_define {
                     q.push_control(Arc::clone(def));
                 }
                 if let Some(mv) = &cache.last_move {
                     q.push_control(Arc::clone(mv));
+                }
+                if let Some(composite) = &cache.last_composite {
+                    q.push_control(Arc::clone(composite));
                 }
             }
             st.clients.push(Client { q: Arc::clone(&q), alive: Arc::clone(&alive) });
@@ -1748,12 +2555,27 @@ impl Hub {
 const MAX_PENDING_STAMPS: usize = 240;
 
 /// Record the moment a frame goes into the encoder, for the access unit that will come back out.
-fn push_feed_stamp(q: &Mutex<VecDeque<u64>>, us: u64) {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct FeedStamp {
+    pts_us: u64,
+    source_id: u64,
+}
+
+#[derive(Debug, Default)]
+struct FeedStampQueue {
+    stamps: VecDeque<FeedStamp>,
+    /// Outputs whose stamps were evicted from the front under pressure. These outputs must consume
+    /// the timestamp fallback without consuming a newer stamp, or source ownership shifts by one.
+    missing_front: usize,
+}
+
+fn push_feed_stamp(q: &Mutex<FeedStampQueue>, stamp: FeedStamp) {
     let mut q = q.lock().unwrap_or_else(|e| e.into_inner());
-    if q.len() >= MAX_PENDING_STAMPS {
-        q.pop_front();
+    if q.stamps.len() >= MAX_PENDING_STAMPS {
+        q.stamps.pop_front();
+        q.missing_front = q.missing_front.saturating_add(1);
     }
-    q.push_back(us);
+    q.stamps.push_back(stamp);
 }
 
 /// The timestamp an access unit carries on the wire: **when its frame was actually fed**, in session
@@ -1773,12 +2595,21 @@ fn push_feed_stamp(q: &Mutex<VecDeque<u64>>, us: u64) {
 /// the drain had lost their correspondence, which this configuration forbids — but a stream with an
 /// undefined timestamp is worse than one carrying the old estimate, so it is defined rather than a
 /// panic.
-fn au_pts(stamps: &Mutex<VecDeque<u64>>, seq: u64, us_per_frame: u64) -> u64 {
+fn take_feed_stamp(
+    stamps: &Mutex<FeedStampQueue>,
+    seq: u64,
+    us_per_frame: u64,
+) -> (u64, Option<u64>) {
+    let fallback_pts = seq.saturating_mul(us_per_frame);
+    let mut stamps = stamps.lock().unwrap_or_else(|e| e.into_inner());
+    if stamps.missing_front != 0 {
+        stamps.missing_front -= 1;
+        return (fallback_pts, None);
+    }
     stamps
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .stamps
         .pop_front()
-        .unwrap_or(seq * us_per_frame)
+        .map_or((fallback_pts, None), |stamp| (stamp.pts_us, Some(stamp.source_id)))
 }
 
 /// Fast FNV-1a-style hash over 64-bit words — used to detect an unchanged framebuffer.
@@ -1838,8 +2669,13 @@ impl Deduper {
 /// would freeze the guest vCPU (verify finding). Display streaming is inherently lossy,
 /// so coalescing intermediate frames under a slow encoder is the correct behavior.
 /// Result of a deadlined [`Mailbox::take_timeout`].
+struct QueuedFrame {
+    data: Vec<u8>,
+    source_id: u64,
+}
+
 enum MailboxTake {
-    Frame(Vec<u8>),
+    Frame(QueuedFrame),
     Timeout,
     Closed,
 }
@@ -1873,7 +2709,7 @@ impl MailboxFrame {
 }
 
 struct MailboxSlot {
-    frame: Option<Vec<u8>>,
+    frame: Option<QueuedFrame>,
     closed: bool,
     /// Frame buffers handed back for reuse. A 1080p frame is 8 MB, so allocating one per
     /// present means an 8 MB `mmap`/page-fault/free cycle at up to 60 Hz on the submitting
@@ -1926,7 +2762,8 @@ impl Mailbox {
         })
     }
 
-    /// Producer: publish the newest frame (dropping any still-pending one). Non-blocking.
+    /// Test producer path for exercising latest-wins ownership without copying.
+    #[cfg(test)]
     fn put(&self, frame: Vec<u8>) {
         let mut s = self.slot.lock().unwrap_or_else(|e| e.into_inner());
         if s.closed {
@@ -1935,37 +2772,76 @@ impl Mailbox {
         // A coalesced frame's buffer goes back on the free list rather than to the allocator —
         // under a slow encoder this is the hot path, and it is exactly when we least want to be
         // freeing and re-mapping 8 MB per present.
-        if let Some(dropped) = s.frame.replace(frame) {
+        if let Some(dropped) = s.frame.replace(QueuedFrame { data: frame, source_id: 0 }) {
             if self.recycle && s.free.len() < MAX_FREE_FRAMES {
-                s.free.push(dropped);
+                s.free.push(dropped.data);
             }
         }
         self.cv.notify_one();
     }
 
     /// Producer: borrow a buffer of exactly `len` bytes, recycling one when possible.
+    /// Returns `None` once the session is closed, before allocating a replacement.
     ///
     /// Buffers of a different length (a resolution change) are dropped rather than resized —
     /// a session is fixed-size, so any survivor from the old size is dead weight.
-    fn take_buf(&self, len: usize) -> Vec<u8> {
+    #[cfg(test)]
+    fn take_buf(&self, len: usize) -> Option<Vec<u8>> {
+        let mut s = self.slot.lock().unwrap_or_else(|e| e.into_inner());
+        if s.closed {
+            return None;
+        }
         if self.recycle {
-            let mut s = self.slot.lock().unwrap_or_else(|e| e.into_inner());
             while let Some(b) = s.free.pop() {
                 if b.len() == len {
-                    return b;
+                    return Some(b);
                 }
             }
         }
-        vec![0u8; len]
+        Some(vec![0u8; len])
     }
 
-    /// Hand a buffer back for reuse (bounded; surplus buffers are freed).
+    /// Copy and publish one producer frame while holding the mailbox lifecycle lock.
+    ///
+    /// Serialising the closed check, buffer acquisition, copy, and publication means a close racing
+    /// with submission has only two outcomes: the complete frame is published before close clears it,
+    /// or submission observes the closed session and returns without allocating or copying.
+    fn put_copy(&self, frame: &[u8], source_id: u64) -> bool {
+        let mut s = self.slot.lock().unwrap_or_else(|e| e.into_inner());
+        if s.closed {
+            return false;
+        }
+
+        let mut buf = if self.recycle {
+            let mut matching = None;
+            while let Some(candidate) = s.free.pop() {
+                if candidate.len() == frame.len() {
+                    matching = Some(candidate);
+                    break;
+                }
+            }
+            matching.unwrap_or_else(|| vec![0u8; frame.len()])
+        } else {
+            vec![0u8; frame.len()]
+        };
+        buf.copy_from_slice(frame);
+
+        if let Some(dropped) = s.frame.replace(QueuedFrame { data: buf, source_id }) {
+            if self.recycle && s.free.len() < MAX_FREE_FRAMES {
+                s.free.push(dropped.data);
+            }
+        }
+        self.cv.notify_one();
+        true
+    }
+
+    /// Hand a buffer back for reuse (bounded; surplus or post-close buffers are freed).
     fn recycle(&self, buf: Vec<u8>) {
         if !self.recycle {
             return;
         }
         let mut s = self.slot.lock().unwrap_or_else(|e| e.into_inner());
-        if s.free.len() < MAX_FREE_FRAMES {
+        if !s.closed && s.free.len() < MAX_FREE_FRAMES {
             s.free.push(buf);
         }
     }
@@ -1976,7 +2852,7 @@ impl Mailbox {
         let mut s = self.slot.lock().unwrap_or_else(|e| e.into_inner());
         loop {
             if let Some(f) = s.frame.take() {
-                return Some(f);
+                return Some(f.data);
             }
             if s.closed {
                 return None;
@@ -2048,11 +2924,21 @@ impl EncoderSession {
         self.alive.load(Ordering::Acquire)
     }
 
-    /// Publish a frame to the encoder without blocking the caller (latest-wins).
-    fn submit(&self, bgra: &[u8]) {
-        let mut buf = self.mailbox.take_buf(bgra.len());
-        buf.copy_from_slice(bgra);
-        self.mailbox.put(buf);
+    /// Publish one complete, tightly-packed BGRA frame without blocking the caller (latest-wins).
+    ///
+    /// A session has fixed dimensions. Validate the complete byte count before entering the mailbox
+    /// so malformed callers cannot allocate, copy, or publish a partial/oversized encoder frame.
+    fn submit(&self, bgra: &[u8], source_id: u64) -> bool {
+        let Some(expected_len) = (self.w as usize)
+            .checked_mul(self.h as usize)
+            .and_then(|pixels| pixels.checked_mul(4))
+        else {
+            return false;
+        };
+        if bgra.len() != expected_len {
+            return false;
+        }
+        self.mailbox.put_copy(bgra, source_id)
     }
 
     /// Whether this session ever put an access unit on the wire, readable WITHOUT consuming it.
@@ -2157,6 +3043,9 @@ pub struct PixelStreamer {
     /// Reap old encoder sessions off the caller's thread. `INFINIGPU_ENC_ASYNC_RESPAWN=0` restores
     /// the synchronous teardown for an A/B on one binary.
     async_respawn: bool,
+    /// Identity of the newest logically changed submitted surface. Unlike encoder sequence numbers,
+    /// this advances before mailbox coalescing and therefore survives delayed/suppressed output.
+    surface_source_id: u64,
     sent: u64,
     skipped: u64,
 }
@@ -2201,6 +3090,7 @@ impl PixelStreamer {
             async_respawn: std::env::var("INFINIGPU_ENC_ASYNC_RESPAWN")
                 .map(|v| v != "0" && !v.eq_ignore_ascii_case("false"))
                 .unwrap_or(true),
+            surface_source_id: 0,
             sent: 0,
             skipped: 0,
         })
@@ -2227,14 +3117,16 @@ impl PixelStreamer {
 
     /// Convenience for a fixed-size producer: bind + prime the encoder for `w`×`h`.
     pub fn start(w: u32, h: u32, fps: u32, bitrate_kbps: u32, port: u16) -> io::Result<Self> {
+        frame_header_dimensions(w, h)?;
         let mut s = Self::new(fps, bitrate_kbps, port)?;
         s.ensure_encoder(w, h)?;
         Ok(s)
     }
 
-    /// Spawn a fresh encoder session for `w`×`h`, wiring its feeder (mailbox → ffmpeg
-    /// stdin) and drain (ffmpeg AUs → hub) threads. Does not touch `self.enc`.
+    /// Spawn a fresh encoder session for `w`×`h`, wiring its feeder (mailbox → encoder)
+    /// and drain (encoded AUs → hub) threads. Does not touch `self.enc`.
     fn spawn_session(&self, w: u32, h: u32, hardware: bool) -> io::Result<EncoderSession> {
+        let (wire_w, wire_h) = frame_header_dimensions(w, h)?;
         let cfg = EncoderConfig {
             width: w,
             height: h,
@@ -2245,9 +3137,10 @@ impl PixelStreamer {
             // Intra-refresh is a hardware-only NVENC feature; software falls back to IDRs.
             intra_refresh: self.intra_refresh && hardware,
         };
-        // The producer-side Mailbox is built BEFORE the encoder so the Direct-NVENC worker can
-        // write its recycle stream straight into this Mailbox's free list (no second bounce
-        // channel). The Ffmpeg variant ignores the mailbox parameter — it has its own stdin pipe.
+        // Build the session-owned Mailbox before the encoder so Direct-NVENC can return completed
+        // owned buffers directly to its bounded free pool. `EncoderSession::reap` closes it and
+        // clears pending/free buffers; a replacement session receives a new pool. The Ffmpeg
+        // variant ignores this parameter because its feeder writes through a stdin pipe.
         let mailbox = Mailbox::new();
         let mut enc = Encoder::spawn_with_mailbox(&cfg, Some(Arc::clone(&mailbox)))?;
         // Take the rx OUT FIRST — `take_sink` calls `std::mem::replace` on the backend to move
@@ -2289,7 +3182,7 @@ impl PixelStreamer {
         // consuming, which means the session is already dead. Dropping the oldest keeps a dying
         // session from growing memory, and the drain falls back to the old synthetic step if it
         // ever finds the queue empty, so the field is always defined.
-        let stamps: Arc<Mutex<VecDeque<u64>>> = Arc::new(Mutex::new(VecDeque::new()));
+        let stamps = Arc::new(Mutex::new(FeedStampQueue::default()));
         let session_start = Instant::now();
 
         // Feeder: own the sink; blocking-write the newest frame; die (marking !alive) if
@@ -2300,8 +3193,15 @@ impl PixelStreamer {
             let stamps = Arc::clone(&stamps);
             let mut sink = sink;
             thread::spawn(move || {
-                let stamp =
-                    |q: &Mutex<VecDeque<u64>>| push_feed_stamp(q, session_start.elapsed().as_micros() as u64);
+                let stamp = |q: &Mutex<FeedStampQueue>, source_id| {
+                    push_feed_stamp(
+                        q,
+                        FeedStamp {
+                            pts_us: session_start.elapsed().as_micros() as u64,
+                            source_id,
+                        },
+                    )
+                };
                 // The AUD-delimited AU splitter downstream can only emit an access unit once
                 // the NEXT frame's AUD arrives, so ffmpeg holds the last frame's AU (incl. a
                 // keyframe's SPS/PPS+IDR) until another frame is fed. A guest that presents a
@@ -2312,13 +3212,13 @@ impl PixelStreamer {
                 // splitter emit the held AU; the re-fed (identical) frame costs ~0 and its own
                 // AU is flushed by the next real frame. One extra frame per idle period keeps
                 // the "idle ⇒ ~0 bits" property intact.
-                let mut last: Option<Vec<u8>> = None;
+                let mut last: Option<QueuedFrame> = None;
                 let mut needs_flush = false;
                 loop {
                     match mailbox.take_timeout(Duration::from_millis(80)) {
                         MailboxTake::Frame(frame) => {
-                            stamp(&stamps);
-                            if sink.submit_bgra(&frame).is_err() {
+                            stamp(&stamps, frame.source_id);
+                            if sink.submit_bgra(&frame.data).is_err() {
                                 alive.store(false, Ordering::Release);
                                 break;
                             }
@@ -2326,15 +3226,15 @@ impl PixelStreamer {
                             // is what closes the recycling loop and keeps steady state at zero
                             // allocations.
                             if let Some(old) = last.replace(frame) {
-                                mailbox.recycle(old);
+                                mailbox.recycle(old.data);
                             }
                             needs_flush = true;
                         }
                         MailboxTake::Timeout => {
                             if needs_flush {
                                 if let Some(f) = &last {
-                                    stamp(&stamps);
-                                    if sink.submit_bgra(f).is_err() {
+                                    stamp(&stamps, f.source_id);
+                                    if sink.submit_bgra(&f.data).is_err() {
                                         alive.store(false, Ordering::Release);
                                         break;
                                     }
@@ -2370,31 +3270,28 @@ impl PixelStreamer {
                     if epoch.load(Ordering::Acquire) != my_epoch {
                         continue;
                     }
+                    let Some(payload_len) = frame_header_payload_len(au.data.len()) else {
+                        // The wire length is u32. Dropping an impossible access unit is safer than
+                        // advertising a wrapped length and desynchronising every client parser.
+                        continue;
+                    };
                     let flags = if au.keyframe { proto::flags::KEYFRAME } else { 0 };
+                    let (pts_us, source_id) = take_feed_stamp(&stamps, au.seq, us_per_frame);
                     let hdr = FrameHeader {
                         flags,
                         codec,
-                        frame_seq: au.seq as u32,
-                        width: w as u16,
-                        height: h as u16,
-                        pts_us: au_pts(&stamps, au.seq, us_per_frame),
-                        payload_len: au.data.len() as u32,
+                        frame_seq: frame_header_sequence(au.seq),
+                        width: wire_w,
+                        height: wire_h,
+                        pts_us,
+                        payload_len,
                     };
                     let bytes = hdr.message(&au.data);
-                    hub.broadcast(bytes.clone(), au.keyframe);
-                    // Audit 39 horizon δ: also publish a full-frame `DamageTile` on the QUIC
-                    // unreliable surface when the WebTransport rung is compiled in. At access-unit
-                    // granularity this duplicates the access unit on the unreliable lane; the receiver
-                    // discards the duplicate because the reliable-bidi copy has already advanced its
-                    // decoder. When encoder-side tile slicing lands (audit 38 §4.1), this becomes the
-                    // path that actually saves wire bytes; until then it is the path that proves the
-                    // wire envelope is exercised end-to-end.
-                    #[cfg(feature = "transport-webtransport")]
-                    hub.broadcast_with_damage(
-                        bytes,
-                        crate::damage::DamageRect::full_frame(w, h),
-                        au.keyframe,
-                    );
+                    // Full-frame access units always stay on the reliable video lane. Publishing the
+                    // same bytes as a full-frame damage datagram duplicated every encoded frame and,
+                    // on normal QUIC paths, exceeded the negotiated datagram ceiling anyway. The
+                    // damage lane is reserved for independently encoded, bounded regions.
+                    hub.broadcast_from_source(bytes, au.keyframe, source_id);
                 }
                 alive.store(false, Ordering::Release);
             })
@@ -2519,6 +3416,19 @@ impl PixelStreamer {
         h: u32,
         changed: Option<bool>,
     ) -> io::Result<()> {
+        frame_header_dimensions(w, h)?;
+        let expected_len = usize::try_from(w)
+            .ok()
+            .and_then(|w| usize::try_from(h).ok().and_then(|h| w.checked_mul(h)))
+            .and_then(|pixels| pixels.checked_mul(4))
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "BGRA frame geometry overflows"))?;
+        if bgra.len() != expected_len {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("BGRA frame length {} does not match {w}x{h}x4 ({expected_len})", bgra.len()),
+            ));
+        }
+
         // A client just connected: respawn the encoder so its next AU is a fresh IDR the
         // late client can decode forward from, and push this frame past idle-skip so that IDR
         // is produced now (not one GOP later). The respawn KEEPS the cached keyframe (same
@@ -2544,6 +3454,7 @@ impl PixelStreamer {
                     Some(_) => self.dedup.forget(),
                 }
                 self.pending_flush = true;
+                self.advance_surface_source();
                 self.push(bgra);
                 return Ok(());
             }
@@ -2572,15 +3483,98 @@ impl PixelStreamer {
         }
         self.ensure_encoder(w, h)?;
         self.pending_flush = true;
+        self.advance_surface_source();
         self.push(bgra);
         Ok(())
     }
 
+    /// Submit a full frame on the reliable video path and, when the caller already knows a small
+    /// changed region, publish that region immediately on the low-latency damage lane.
+    ///
+    /// Only a truthful `Some(true)` hint may produce a tile. Empty, out-of-frame, full-frame, or
+    /// regions that need more than the bounded tile budget simply fall back to reliable video; they
+    /// never duplicate the full access unit on the datagram lane. Each tile is raw tightly-packed
+    /// BGRA8 and independently framed by [`proto::damage::bgra_tile_payloads`].
+    pub fn submit_bgra_hinted_damage(
+        &mut self,
+        bgra: &[u8],
+        w: u32,
+        h: u32,
+        changed: Option<bool>,
+        damage: Option<crate::damage::DamageRect>,
+    ) -> io::Result<()> {
+        let base_source_id = self.surface_source_id;
+        self.submit_bgra_hinted(bgra, w, h, changed)?;
+        self.publish_damage_tile(bgra, w, h, changed, damage, base_source_id);
+        Ok(())
+    }
+
+    #[cfg(feature = "transport-webtransport")]
+    fn publish_damage_tile(
+        &self,
+        bgra: &[u8],
+        w: u32,
+        h: u32,
+        changed: Option<bool>,
+        damage: Option<crate::damage::DamageRect>,
+        base_source_id: u64,
+    ) {
+        if changed != Some(true) {
+            return;
+        }
+        let Some((base_frame_seq, reliable_source_id)) = self.hub.latest_frame_base() else {
+            // A tile is only meaningful relative to an authoritative full frame already on the
+            // reliable lane. Before that baseline exists, fail closed and let video establish it.
+            return;
+        };
+        if reliable_source_id != base_source_id {
+            // This rect is incremental from the immediately preceding submitted surface. If that
+            // surface was coalesced or is still in the encoder, applying it to an older reliable
+            // frame would produce a hybrid image. Wait for video to establish the right baseline.
+            return;
+        }
+        let Some(rect) = damage else {
+            return;
+        };
+        self.hub.broadcast_damage_batch(|emit| {
+            let _ = proto::damage::visit_bgra_tile_payloads(
+                bgra,
+                w,
+                h,
+                rect,
+                base_frame_seq,
+                |tile, payload| emit(tile, payload, false),
+            );
+        });
+    }
+
+    #[cfg(not(feature = "transport-webtransport"))]
+    fn publish_damage_tile(
+        &self,
+        _bgra: &[u8],
+        _w: u32,
+        _h: u32,
+        _changed: Option<bool>,
+        _damage: Option<crate::damage::DamageRect>,
+        _base_source_id: u64,
+    ) {
+    }
+
+    fn advance_surface_source(&mut self) {
+        self.surface_source_id = self.surface_source_id.wrapping_add(1);
+        if self.surface_source_id == 0 {
+            self.surface_source_id = 1;
+        }
+    }
+
     /// Hand a frame to the current session (non-blocking) and count it.
     fn push(&mut self, bgra: &[u8]) {
-        if let Some(sess) = self.enc.as_ref() {
+        if self
+            .enc
+            .as_ref()
+            .is_some_and(|sess| sess.submit(bgra, self.surface_source_id))
+        {
             self.sent += 1;
-            sess.submit(bgra);
         }
     }
 
@@ -2596,13 +3590,17 @@ impl PixelStreamer {
     /// Forward one plane-sideband op (cursor / future media) to every connected client on the
     /// **control lane**. Builds the `XIPL` wire message from `hdr` + `body` and hands it to the
     /// Hub, which caches it for late-joiner priming and enqueues it non-blocking per client.
+    /// A length mismatch or noncanonical operation-specific header is dropped before either cache
+    /// or client state changes.
     ///
     /// This **never** touches the encoder (no `ensure_encoder`, no ffmpeg spawn, no IDR) — the
     /// whole point of the sideband is that it is safe to call from the single vfio-user callback
     /// thread without risking the guest-scanout/BQL stall a re-encode would cause.
     pub fn send_plane(&self, hdr: &PlaneHeader, body: &[u8]) {
-        self.hub
-            .broadcast_control(hdr.plane_id, hdr.op, hdr.message(body));
+        let Some(message) = hdr.checked_producer_message(body) else {
+            return;
+        };
+        self.hub.broadcast_control(message);
     }
 
     /// Drop all cached plane state (e.g. on VM re-adoption) so a stale cursor shape isn't primed
@@ -2610,6 +3608,40 @@ impl PixelStreamer {
     pub fn reset_planes(&self) {
         self.hub.reset_planes();
     }
+}
+
+/// Return an encoded access-unit length only when the video wire header can represent it.
+fn frame_header_payload_len(len: usize) -> Option<u32> {
+    u32::try_from(len).ok()
+}
+
+/// Encode the producer-owned monotonic sequence in the fixed-width wire field.
+///
+/// The v1 header reserves 32 bits, while encoders use a `u64` counter that does not restart.
+/// Therefore the wire value is deliberately the counter modulo 2^32. Consumers distinguish
+/// forward wrap (`u32::MAX -> 0`) from a session restart with wrapping serial-number arithmetic;
+/// ordinary numeric `<` is not a valid ordering operation on this field.
+fn frame_header_sequence(seq: u64) -> u32 {
+    seq as u32
+}
+
+/// Validate dimensions at the boundary shared by encoder creation and frame submission.
+/// The video wire header stores each dimension as `u16`; accepting a larger public `u32`
+/// value would advertise a wrapped size even if the encoder accepted the original geometry.
+fn frame_header_dimensions(w: u32, h: u32) -> io::Result<(u16, u16)> {
+    let width = u16::try_from(w).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("frame width {w} exceeds the wire limit {}", u16::MAX),
+        )
+    })?;
+    let height = u16::try_from(h).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("frame height {h} exceeds the wire limit {}", u16::MAX),
+        )
+    })?;
+    Ok((width, height))
 }
 
 // ------------------------------- Test frame source ----------------------------------
@@ -2752,6 +3784,26 @@ mod tests {
     use super::*;
 
     #[test]
+    fn frame_header_payload_length_preserves_the_exact_wire_boundary() {
+        assert_eq!(
+            frame_header_payload_len(u32::MAX as usize),
+            Some(u32::MAX)
+        );
+        if usize::BITS > u32::BITS {
+            assert_eq!(frame_header_payload_len(u32::MAX as usize + 1), None);
+        }
+    }
+
+    #[test]
+    fn frame_header_sequence_wraps_at_the_exact_u32_boundary() {
+        assert_eq!(frame_header_sequence(0), 0);
+        assert_eq!(frame_header_sequence(u32::MAX as u64), u32::MAX);
+        assert_eq!(frame_header_sequence(u32::MAX as u64 + 1), 0);
+        assert_eq!(frame_header_sequence(u32::MAX as u64 + 2), 1);
+        assert_eq!(frame_header_sequence(u64::MAX), u32::MAX);
+    }
+
+    #[test]
     fn header_round_trips_little_endian() {
         let h = FrameHeader {
             flags: proto::flags::KEYFRAME,
@@ -2790,6 +3842,32 @@ mod tests {
         // Bad magic / short buffer → None.
         assert!(FrameHeader::parse(&[0u8; proto::HEADER_LEN]).is_none());
         assert!(FrameHeader::parse(&b[..10]).is_none());
+
+        let mut unsupported_version = b;
+        unsupported_version[4] = proto::VERSION.wrapping_add(1);
+        assert!(FrameHeader::parse(&unsupported_version).is_none());
+
+        let mut unknown_flags = b;
+        unknown_flags[5] = proto::flags::KNOWN | 0x80;
+        assert!(FrameHeader::parse(&unknown_flags).is_none());
+
+        let mut hevc = b;
+        hevc[6] = proto::codec::HEVC;
+        assert_eq!(
+            FrameHeader::parse(&hevc).expect("HEVC is an active v1 codec").codec,
+            proto::codec::HEVC
+        );
+        for unsupported_codec in [0, proto::codec::AV1, u8::MAX] {
+            let mut unsupported = b;
+            unsupported[6] = unsupported_codec;
+            assert!(FrameHeader::parse(&unsupported).is_none());
+        }
+
+        for reserved_offset in [7, 28, 29, 30, 31] {
+            let mut noncanonical = b;
+            noncanonical[reserved_offset] = 1;
+            assert!(FrameHeader::parse(&noncanonical).is_none());
+        }
     }
 
     /// A forced respawn must retire the old session IMMEDIATELY, even though it is now reaped on a
@@ -2864,18 +3942,23 @@ mod tests {
     fn au_pts_reports_feed_time_not_a_timeline_invented_from_the_configured_rate() {
         const FPS: u64 = 10;
         let us_per_frame = 1_000_000 / FPS; // 100 ms — what the synthetic rule would claim
-        let q: Mutex<VecDeque<u64>> = Mutex::new(VecDeque::new());
+        let q = Mutex::new(FeedStampQueue::default());
 
         // 24 frames arriving 12 ms apart: ~83 fps against a configured 10.
         let arrivals: Vec<u64> = (0..24u64).map(|i| i * 12_000).collect();
         {
             let mut g = q.lock().unwrap();
-            for a in &arrivals {
-                g.push_back(*a);
+            for (source_id, &pts_us) in arrivals.iter().enumerate() {
+                g.stamps.push_back(FeedStamp {
+                    pts_us,
+                    source_id: source_id as u64 + 1,
+                });
             }
         }
 
-        let got: Vec<u64> = (0..arrivals.len() as u64).map(|seq| au_pts(&q, seq, us_per_frame)).collect();
+        let got: Vec<u64> = (0..arrivals.len() as u64)
+            .map(|seq| take_feed_stamp(&q, seq, us_per_frame).0)
+            .collect();
         assert_eq!(got, arrivals, "each access unit must carry the time its frame was fed");
 
         let span = got.last().unwrap() - got[0];
@@ -2890,7 +3973,53 @@ mod tests {
         // only happen if the feeder and the drain lose their one-to-one correspondence, which this
         // encoder configuration forbids, and a stream with an undefined timestamp is worse than one
         // that falls back to the old estimate.
-        assert_eq!(au_pts(&q, 7, us_per_frame), 7 * us_per_frame);
+        assert_eq!(take_feed_stamp(&q, 7, us_per_frame), (7 * us_per_frame, None));
+    }
+
+    #[test]
+    fn feed_stamp_pressure_cannot_shift_source_ownership() {
+        const EVICTED: usize = 3;
+        const US_PER_FRAME: u64 = 1_000;
+        let q = Mutex::new(FeedStampQueue::default());
+
+        for index in 0..(MAX_PENDING_STAMPS + EVICTED) {
+            push_feed_stamp(
+                &q,
+                FeedStamp {
+                    pts_us: 10_000 + index as u64,
+                    source_id: 1_000 + index as u64,
+                },
+            );
+        }
+        {
+            let queued = q.lock().unwrap();
+            assert_eq!(queued.stamps.len(), MAX_PENDING_STAMPS);
+            assert_eq!(queued.missing_front, EVICTED);
+            assert_eq!(queued.stamps.front().unwrap().source_id, 1_000 + EVICTED as u64);
+        }
+
+        // Each access unit whose front stamp was evicted is explicitly uncorrelated. In particular,
+        // it must not consume and inherit the first retained surface's identity.
+        for seq in 0..EVICTED as u64 {
+            assert_eq!(
+                take_feed_stamp(&q, seq, US_PER_FRAME),
+                (seq * US_PER_FRAME, None),
+                "an access unit with an evicted stamp acquired another surface's source identity",
+            );
+        }
+
+        // Once the missing-front debt is consumed, every retained access unit resumes at the exact
+        // corresponding stamp rather than at a source shifted by the overflow count.
+        for index in EVICTED..(MAX_PENDING_STAMPS + EVICTED) {
+            let seq = index as u64;
+            assert_eq!(
+                take_feed_stamp(&q, seq, US_PER_FRAME),
+                (10_000 + seq, Some(1_000 + seq)),
+            );
+        }
+        let queued = q.lock().unwrap();
+        assert_eq!(queued.missing_front, 0);
+        assert!(queued.stamps.is_empty());
     }
 
     /// The mailbox must recycle frame buffers, because the producer is the device's vfio-user
@@ -2903,7 +4032,7 @@ mod tests {
         const LEN: usize = 4096;
 
         // Warm-up: nothing to recycle yet, so this allocates.
-        let first = mb.take_buf(LEN);
+        let first = mb.take_buf(LEN).expect("live mailbox must provide a buffer");
         assert_eq!(first.len(), LEN);
         let first_ptr = first.as_ptr();
         mb.put(first);
@@ -2911,25 +4040,25 @@ mod tests {
         // Consumer takes it and hands it back — exactly what the feeder does with the frame a
         // newer one displaces.
         let taken = match mb.take_timeout(Duration::from_millis(50)) {
-            MailboxTake::Frame(f) => f,
+            MailboxTake::Frame(f) => f.data,
             _ => panic!("the published frame must be available"),
         };
         mb.recycle(taken);
 
         // Steady state: the next borrow reuses that very allocation.
-        let second = mb.take_buf(LEN);
+        let second = mb.take_buf(LEN).expect("live mailbox must reuse a buffer");
         assert_eq!(second.as_ptr(), first_ptr, "a recycled buffer must be reused, not reallocated");
 
         // Coalescing also recycles: publishing over a still-pending frame keeps the displaced
         // buffer, which is precisely the slow-encoder case where allocation hurts most.
         mb.put(second);
-        let third = mb.take_buf(LEN);
+        let third = mb.take_buf(LEN).expect("live mailbox must provide a buffer");
         mb.put(third);
-        let pooled = mb.take_buf(LEN);
+        let pooled = mb.take_buf(LEN).expect("coalesced buffer must remain reusable");
         assert_eq!(pooled.len(), LEN, "the coalesced frame's buffer came back to the pool");
 
         // A different size (resolution change) must NOT hand back a wrongly-sized buffer.
-        let other = mb.take_buf(LEN * 2);
+        let other = mb.take_buf(LEN * 2).expect("live mailbox must provide the new size");
         assert_eq!(other.len(), LEN * 2);
 
         // The pool is bounded — a burst of returns cannot pin memory without limit.
@@ -2938,6 +4067,145 @@ mod tests {
         }
         let s = mb.slot.lock().unwrap();
         assert!(s.free.len() <= MAX_FREE_FRAMES, "the free list must stay bounded");
+    }
+
+    #[test]
+    fn mailbox_close_rejects_late_recycled_buffers() {
+        let mb = Mailbox::new_recycling();
+        const LEN: usize = 4096;
+
+        // Model a buffer already owned by the encoder while shutdown clears pending and pooled
+        // allocations. Its later return must not recreate a pool for the dead session.
+        let in_flight = mb.take_buf(LEN).expect("live mailbox must provide a buffer");
+        mb.recycle(vec![0u8; LEN]);
+        mb.put(vec![0u8; LEN]);
+        mb.close();
+        mb.recycle(in_flight);
+
+        let s = mb.slot.lock().unwrap();
+        assert!(s.closed, "the mailbox must remain closed");
+        assert!(s.frame.is_none(), "close must release the pending frame");
+        assert!(s.free.is_empty(), "a late recycle must not repopulate a closed mailbox");
+    }
+
+    #[test]
+    fn mailbox_close_rejects_late_frame_production() {
+        let mb = Mailbox::new_recycling();
+        mb.recycle(vec![0u8; 4096]);
+        mb.close();
+
+        assert!(mb.take_buf(4096).is_none(), "closed mailbox must not lend or allocate buffers");
+        assert!(!mb.put_copy(&vec![0x5a; 4096], 1), "closed mailbox must reject copying a frame");
+
+        let s = mb.slot.lock().unwrap();
+        assert!(s.frame.is_none(), "a rejected producer must not publish a frame");
+        assert!(s.free.is_empty(), "a rejected producer must not recreate the buffer pool");
+    }
+
+    fn test_encoder_session(w: u32, h: u32, mailbox: Arc<Mailbox>) -> EncoderSession {
+        EncoderSession {
+            w,
+            h,
+            hardware: false,
+            mailbox,
+            child: None,
+            alive: Arc::new(AtomicBool::new(true)),
+            produced: Arc::new(AtomicU64::new(0)),
+            feeder: None,
+            drain: None,
+        }
+    }
+
+    #[test]
+    fn encoder_session_accepts_only_its_complete_bgra_frame() {
+        let mailbox = Mailbox::new_recycling();
+        let session = test_encoder_session(2, 2, Arc::clone(&mailbox));
+        mailbox.recycle(vec![0u8; 16]);
+
+        assert!(!session.submit(&[0x11; 15], 1), "a partial frame must be rejected");
+        assert!(!session.submit(&[0x22; 17], 2), "an oversized frame must be rejected");
+        {
+            let slot = mailbox.slot.lock().unwrap();
+            assert!(slot.frame.is_none(), "malformed frames must not be published");
+            assert_eq!(slot.free.len(), 1, "malformed frames must not acquire a pooled buffer");
+        }
+
+        assert!(session.submit(&[0x33; 16], 3), "an exact width*height*4 frame must be accepted");
+        let slot = mailbox.slot.lock().unwrap();
+        assert_eq!(slot.frame.as_ref().map(|frame| frame.data.as_slice()), Some([0x33; 16].as_slice()));
+        assert_eq!(slot.frame.as_ref().map(|frame| frame.source_id), Some(3));
+        assert!(slot.free.is_empty(), "the accepted frame should consume the pooled buffer");
+    }
+
+    #[test]
+    fn encoder_session_rejects_unrepresentable_bgra_frame_size() {
+        let mailbox = Mailbox::new_recycling();
+        let session = test_encoder_session(u32::MAX, u32::MAX, Arc::clone(&mailbox));
+        mailbox.recycle(vec![0u8; 4]);
+
+        assert!(!session.submit(&[0x44; 4], 1), "overflowed frame geometry must be rejected");
+        let slot = mailbox.slot.lock().unwrap();
+        assert!(slot.frame.is_none(), "overflowed geometry must not publish a frame");
+        assert_eq!(slot.free.len(), 1, "overflowed geometry must not acquire a pooled buffer");
+    }
+
+    #[test]
+    fn frame_header_dimensions_preserve_the_exact_wire_boundary() {
+        assert_eq!(
+            frame_header_dimensions(u16::MAX as u32, u16::MAX as u32).unwrap(),
+            (u16::MAX, u16::MAX)
+        );
+        for (w, h) in [(u16::MAX as u32 + 1, 1), (1, u16::MAX as u32 + 1)] {
+            assert_eq!(
+                frame_header_dimensions(w, h).unwrap_err().kind(),
+                io::ErrorKind::InvalidInput
+            );
+        }
+    }
+
+    #[test]
+    fn streamer_start_rejects_unrepresentable_dimensions_before_binding() {
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let occupied_port = listener.local_addr().unwrap().port();
+        let result = PixelStreamer::start(u16::MAX as u32 + 1, 1, 30, 2_000, occupied_port);
+        assert!(result.is_err(), "unrepresentable dimensions must be rejected");
+        assert_eq!(result.err().unwrap().kind(), io::ErrorKind::InvalidInput);
+    }
+
+    #[test]
+    fn streamer_rejects_malformed_bgra_before_mutating_state() {
+        let mut streamer = PixelStreamer::new(30, 2_000, 0).expect("bind an ephemeral test port");
+        let valid = [0x5au8; 16];
+        assert!(streamer.dedup.changed(&valid), "seed a known dedup baseline");
+        streamer.pending_flush = true;
+
+        for (frame, w, h) in [
+            (&[0x11u8; 15][..], 2, 2),
+            (&[0x22u8; 17][..], 2, 2),
+            (&[0x33u8; 4][..], u32::MAX, u32::MAX),
+            (&[][..], u16::MAX as u32 + 1, 0),
+            (&[][..], 0, u16::MAX as u32 + 1),
+        ] {
+            streamer.hub.request_keyframe();
+            let before_stats = streamer.stats();
+            let err = streamer
+                .submit_bgra_hinted(frame, w, h, Some(true))
+                .expect_err("malformed BGRA input must be rejected");
+
+            assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+            assert_eq!(streamer.stats(), before_stats, "invalid input must not affect accounting");
+            assert!(streamer.enc.is_none(), "invalid input must not create an encoder");
+            assert!(streamer.pending_flush, "invalid input must not consume pending flush state");
+            assert!(!streamer.force_respawn, "invalid input must not arm a respawn");
+            assert!(
+                streamer.hub.take_keyframe_request(),
+                "invalid input must not consume a pending keyframe request"
+            );
+            assert!(
+                !streamer.dedup.changed(&valid),
+                "invalid input must not replace or forget the dedup baseline"
+            );
+        }
     }
 
     #[test]
@@ -2968,6 +4236,175 @@ mod tests {
         // Too-short / wrong-magic → None.
         assert!(PlaneHeader::parse(&b[..20]).is_none());
         assert!(PlaneHeader::parse(&[0u8; proto::plane::HEADER_LEN]).is_none());
+    }
+
+    #[test]
+    fn cursor_message_enforces_the_shared_contract() {
+        let sprite = [0x80; 2 * 2 * 4];
+        let define = PlaneHeader {
+            op: proto::plane::op::DEFINE,
+            plane_kind: proto::plane::kind::CURSOR,
+            flags: proto::plane::flags::VISIBLE | proto::plane::flags::PREMULTIPLIED,
+            plane_id: 0,
+            codec_or_format: 1,
+            z_order: 0,
+            width: 2,
+            height: 2,
+            hot_x: 1,
+            hot_y: 1,
+            pos_x: -4,
+            pos_y: 9,
+            payload_len: sprite.len() as u32,
+        };
+        let canonical_define = define.message(&sprite);
+        assert_eq!(
+            parse_cursor_message(&canonical_define),
+            Some((define, sprite.as_slice()))
+        );
+
+        let max_dim = proto::plane::cursor::MAX_DIMENSION;
+        let max_sprite = vec![0x80; proto::plane::cursor::MAX_PAYLOAD_BYTES];
+        let max_define = PlaneHeader {
+            width: max_dim,
+            height: max_dim,
+            hot_x: max_dim - 1,
+            hot_y: max_dim - 1,
+            payload_len: max_sprite.len() as u32,
+            ..define
+        };
+        assert!(
+            max_define.checked_producer_message(&max_sprite).is_some(),
+            "the producer must publish the device's exact cursor limit"
+        );
+        assert!(
+            parse_cursor_message(&max_define.message(&max_sprite)).is_some(),
+            "receivers must accept the producer's exact cursor limit"
+        );
+        let oversized_sprite = vec![0x80; usize::from(max_dim + 1) * 4];
+        let oversized_define = PlaneHeader {
+            width: max_dim + 1,
+            height: 1,
+            hot_x: max_dim,
+            hot_y: 0,
+            payload_len: oversized_sprite.len() as u32,
+            ..define
+        };
+        assert!(
+            oversized_define.checked_producer_message(&oversized_sprite).is_none(),
+            "the producer must not publish a sprite wider than the device supports"
+        );
+        assert!(
+            parse_cursor_message(&oversized_define.message(&oversized_sprite)).is_none(),
+            "receivers must reject a sprite wider than the device supports"
+        );
+        let hub = Hub::new();
+        hub.broadcast_control(oversized_define.message(&oversized_sprite));
+        assert!(
+            hub.state.lock().unwrap().planes.is_empty(),
+            "an oversized DEFINE must not enter the cache before fan-out"
+        );
+
+        let mut movement = define;
+        movement.op = proto::plane::op::MOVE;
+        movement.codec_or_format = 0;
+        movement.width = 0;
+        movement.height = 0;
+        movement.flags = proto::plane::flags::VISIBLE
+            | proto::plane::flags::PREMULTIPLIED
+            | proto::plane::flags::WARP;
+        movement.payload_len = 0;
+        assert_eq!(parse_cursor_message(&movement.message(&[])), Some((movement, &[][..])));
+
+        for (label, mutate) in [
+            ("wrong kind", (6, vec![proto::plane::kind::VIDEO])),
+            ("wrong format", (12, vec![2])),
+            ("nonzero z order", (13, vec![1])),
+            ("zero width", (16, 0u16.to_le_bytes().to_vec())),
+            ("hotspot outside shape", (20, 2u16.to_le_bytes().to_vec())),
+            ("wrong declared length", (32, 15u32.to_le_bytes().to_vec())),
+        ] {
+            let (offset, replacement) = mutate;
+            let mut malformed = canonical_define.clone();
+            malformed[offset..offset + replacement.len()].copy_from_slice(&replacement);
+            assert!(parse_cursor_message(&malformed).is_none(), "accepted {label}");
+        }
+
+        let mut visible_relative = canonical_define.clone();
+        visible_relative[7] = proto::plane::flags::VISIBLE | proto::plane::flags::RELATIVE;
+        assert!(parse_cursor_message(&visible_relative).is_none());
+
+        let mut destroy = movement;
+        destroy.op = proto::plane::op::DESTROY;
+        destroy.flags = 0;
+        destroy.hot_x = 0;
+        destroy.hot_y = 0;
+        destroy.pos_x = 0;
+        destroy.pos_y = 0;
+        assert!(parse_cursor_message(&destroy.message(&[])).is_some());
+        destroy.pos_x = 1;
+        assert!(parse_cursor_message(&destroy.message(&[])).is_none());
+    }
+
+    #[test]
+    fn webgl_composite_message_enforces_the_shared_contract() {
+        let body = [1, 2, 3, 255, 4, 5, 6, 255];
+        let canonical = PlaneHeader {
+            op: proto::plane::op::WEBGL_COMPOSITE,
+            plane_kind: proto::plane::kind::VIDEO,
+            flags: proto::plane::flags::PREMULTIPLIED,
+            plane_id: 7,
+            codec_or_format: proto::plane::webgl_composite::FORMAT_RGBA8,
+            z_order: 3,
+            width: 2,
+            height: 1,
+            hot_x: 0,
+            hot_y: 0,
+            pos_x: 0,
+            pos_y: 0,
+            payload_len: body.len() as u32,
+        }
+        .message(&body);
+        let (header, parsed_body) =
+            parse_webgl_composite_message(&canonical).expect("canonical composite");
+        assert_eq!(header.flags, proto::plane::flags::PREMULTIPLIED);
+        assert_eq!(header.plane_id, 7);
+        assert_eq!(header.z_order, 3);
+        assert_eq!(parsed_body, body);
+
+        // Composite identity and stacking are extensible wire fields, not reserved-zero words.
+        // Preserve nonzero values through the shared parser used by WebTransport and the viewer.
+        let mut alternate_surface = canonical.clone();
+        alternate_surface[8..12].copy_from_slice(&u32::MAX.to_le_bytes());
+        alternate_surface[13] = u8::MAX;
+        let (alternate_header, _) = parse_webgl_composite_message(&alternate_surface)
+            .expect("alternate composite surface identity");
+        assert_eq!(alternate_header.plane_id, u32::MAX);
+        assert_eq!(alternate_header.z_order, u8::MAX);
+
+        for (offset, replacement) in [
+            (6, vec![proto::plane::kind::CURSOR]),
+            (7, vec![proto::plane::flags::VISIBLE]),
+            (12, vec![2]),
+            (16, 0u16.to_le_bytes().to_vec()),
+            (16, 4097u16.to_le_bytes().to_vec()),
+            (20, 1u16.to_le_bytes().to_vec()),
+            (24, 1i32.to_le_bytes().to_vec()),
+            (32, 7u32.to_le_bytes().to_vec()),
+        ] {
+            let mut malformed = canonical.clone();
+            malformed[offset..offset + replacement.len()].copy_from_slice(&replacement);
+            assert!(
+                parse_webgl_composite_message(&malformed).is_none(),
+                "accepted mutation at {offset}"
+            );
+        }
+
+        let mut truncated = canonical.clone();
+        truncated.pop();
+        assert!(parse_webgl_composite_message(&truncated).is_none());
+        let mut trailing = canonical;
+        trailing.push(0);
+        assert!(parse_webgl_composite_message(&trailing).is_none());
     }
 
     #[test]
@@ -3044,21 +4481,170 @@ mod tests {
     }
 
     fn cursor_hdr(op: u8, payload_len: u32) -> PlaneHeader {
+        let is_define = op == proto::plane::op::DEFINE;
+        let is_destroy = op == proto::plane::op::DESTROY;
+        let dimension = if is_define {
+            match payload_len {
+                4 => 1,
+                1024 => 16,
+                _ => 0,
+            }
+        } else {
+            0
+        };
         PlaneHeader {
             op,
             plane_kind: proto::plane::kind::CURSOR,
-            flags: proto::plane::flags::VISIBLE,
+            flags: if is_destroy { 0 } else { proto::plane::flags::VISIBLE },
             plane_id: 0,
-            codec_or_format: 1,
+            codec_or_format: u8::from(is_define),
             z_order: 0,
-            width: 16,
-            height: 16,
+            width: dimension,
+            height: dimension,
             hot_x: 0,
             hot_y: 0,
-            pos_x: 5,
-            pos_y: 6,
+            pos_x: if is_destroy { 0 } else { 5 },
+            pos_y: if is_destroy { 0 } else { 6 },
             payload_len,
         }
+    }
+
+    #[test]
+    fn checked_plane_message_requires_exact_declared_body_length() {
+        let body = [1, 2, 3, 4];
+        let cursor = cursor_hdr(proto::plane::op::DEFINE, body.len() as u32);
+        let message = cursor.checked_message(&body).expect("canonical cursor DEFINE");
+        assert_eq!(message.len(), proto::plane::HEADER_LEN + body.len());
+        assert_eq!(&message[proto::plane::HEADER_LEN..], &body);
+        assert!(cursor.checked_message(&body[..3]).is_none());
+
+        let composite_body = [10, 20, 30, 255, 40, 50, 60, 255];
+        let composite = PlaneHeader {
+            op: proto::plane::op::WEBGL_COMPOSITE,
+            plane_kind: proto::plane::kind::VIDEO,
+            flags: proto::plane::flags::PREMULTIPLIED,
+            plane_id: 7,
+            codec_or_format: proto::plane::webgl_composite::FORMAT_RGBA8,
+            z_order: 0,
+            width: 2,
+            height: 1,
+            hot_x: 0,
+            hot_y: 0,
+            pos_x: 0,
+            pos_y: 0,
+            payload_len: composite_body.len() as u32,
+        };
+        let message = composite
+            .checked_message(&composite_body)
+            .expect("canonical WEBGL_COMPOSITE");
+        assert!(parse_webgl_composite_message(&message).is_some());
+        assert!(composite.checked_message(&composite_body[..4]).is_none());
+    }
+
+    #[test]
+    fn send_plane_rejects_noncanonical_headers_before_hub_mutation() {
+        let hub = Hub::new();
+        let q = ClientQueue::new();
+        hub.state.lock().unwrap().clients.push(Client {
+            q: Arc::clone(&q),
+            alive: Arc::new(AtomicBool::new(true)),
+        });
+        let streamer = PixelStreamer {
+            hub: Arc::clone(&hub),
+            fps: 30,
+            bitrate_kbps: 2_000,
+            codec: Codec::H264,
+            intra_refresh: false,
+            enc: None,
+            hardware_failed: false,
+            dedup: Deduper::default(),
+            pending_flush: false,
+            force_respawn: false,
+            last_forced_idr: None,
+            enc_epoch: Arc::new(AtomicU64::new(1)),
+            async_respawn: false,
+            surface_source_id: 0,
+            sent: 0,
+            skipped: 0,
+        };
+
+        let sprite = vec![0x80; 16 * 16 * 4];
+        let define = cursor_hdr(proto::plane::op::DEFINE, sprite.len() as u32);
+        let mut wrong_kind = define;
+        wrong_kind.plane_kind = proto::plane::kind::VIDEO;
+        streamer.send_plane(&wrong_kind, &sprite);
+        assert!(hub.state.lock().unwrap().planes.is_empty());
+        assert!(q.inner.lock().unwrap().control.is_empty());
+
+        streamer.send_plane(&define, &sprite);
+        assert!(hub.state.lock().unwrap().planes.get(&0).unwrap().last_define.is_some());
+        assert_eq!(q.inner.lock().unwrap().control.len(), 1);
+
+        // The Linux cursor producer preserves PREMULTIPLIED on MOVE_ONLY updates.
+        let mut movement = cursor_hdr(proto::plane::op::MOVE, 0);
+        movement.codec_or_format = 0;
+        movement.width = 0;
+        movement.height = 0;
+        movement.flags |= proto::plane::flags::PREMULTIPLIED;
+        streamer.send_plane(&movement, &[]);
+        assert!(hub.state.lock().unwrap().planes.get(&0).unwrap().last_move.is_some());
+        assert_eq!(q.inner.lock().unwrap().control.len(), 2);
+
+        let destroy = PlaneHeader {
+            op: proto::plane::op::DESTROY,
+            plane_kind: proto::plane::kind::CURSOR,
+            flags: 0,
+            plane_id: 0,
+            codec_or_format: 0,
+            z_order: 0,
+            width: 0,
+            height: 0,
+            hot_x: 0,
+            hot_y: 0,
+            pos_x: 0,
+            pos_y: 0,
+            payload_len: 0,
+        };
+        streamer.send_plane(&destroy, &[]);
+        assert!(hub.state.lock().unwrap().planes.is_empty());
+        {
+            let queued = q.inner.lock().unwrap();
+            assert_eq!(queued.control.len(), 1, "DESTROY supersedes queued DEFINE/MOVE");
+            assert_eq!(PlaneHeader::parse(&queued.control[0]).unwrap().op, proto::plane::op::DESTROY);
+        }
+
+        let composite_body = [10, 20, 30, 255, 40, 50, 60, 255];
+        let composite = PlaneHeader {
+            op: proto::plane::op::WEBGL_COMPOSITE,
+            plane_kind: proto::plane::kind::VIDEO,
+            flags: proto::plane::flags::PREMULTIPLIED,
+            plane_id: 7,
+            codec_or_format: proto::plane::webgl_composite::FORMAT_RGBA8,
+            z_order: 3,
+            width: 2,
+            height: 1,
+            hot_x: 0,
+            hot_y: 0,
+            pos_x: 0,
+            pos_y: 0,
+            payload_len: composite_body.len() as u32,
+        };
+        streamer.send_plane(&composite, &composite_body);
+        assert_eq!(q.inner.lock().unwrap().control.len(), 2);
+
+        let mut malformed_composite = composite;
+        malformed_composite.flags = proto::plane::flags::VISIBLE;
+        streamer.send_plane(&malformed_composite, &composite_body);
+        assert_eq!(q.inner.lock().unwrap().control.len(), 2);
+        let st = hub.state.lock().unwrap();
+        assert_eq!(st.planes.len(), 1);
+        assert_eq!(
+            st.planes
+                .get(&composite.plane_id)
+                .and_then(|cache| cache.last_composite.as_deref()),
+            Some(composite.message(&composite_body).as_slice()),
+            "malformed replacement must not mutate the canonical cached composite",
+        );
     }
 
     #[test]
@@ -3106,8 +4692,7 @@ mod tests {
 
     #[test]
     fn pop_control_returns_fifo_order() {
-        // Multiple control messages enqueued; pop_control returns them in insertion order,
-        // independent of any video traffic.
+        // Multiple opaque control messages enqueued; pop_control preserves their insertion order.
         let q = ClientQueue::new();
         q.push_control(Arc::from([0xC0u8].as_slice()));
         q.push_control(Arc::from([0xC1u8].as_slice()));
@@ -3118,6 +4703,175 @@ mod tests {
         assert_eq!(q.pop_control().as_deref(), Some([0xC1u8].as_slice()));
         assert_eq!(q.pop_control().as_deref(), Some([0xC2u8].as_slice()));
         assert_eq!(q.pop().as_deref(), Some([0xAAu8].as_slice()));
+    }
+
+    #[test]
+    fn control_backlog_is_bounded_and_keeps_latest_cursor_and_composite_state() {
+        let q = ClientQueue::new();
+
+        let define_body = vec![0xA5; 16 * 16 * 4];
+        let define = cursor_hdr(proto::plane::op::DEFINE, define_body.len() as u32);
+        q.push_control(Arc::from(define.message(&define_body)));
+
+        let mut movement = cursor_hdr(proto::plane::op::MOVE, 0);
+        movement.codec_or_format = 0;
+        movement.width = 0;
+        movement.height = 0;
+        movement.hot_x = 0;
+        movement.hot_y = 0;
+        movement.pos_x = 10;
+        q.push_control(Arc::from(movement.message(&[])));
+        movement.pos_x = 20;
+        q.push_control(Arc::from(movement.message(&[])));
+
+        // One DEFINE plus only the newest MOVE survives coalescing.
+        {
+            let queued = q.inner.lock().unwrap();
+            assert_eq!(queued.control.len(), 2);
+            assert_eq!(PlaneHeader::parse(&queued.control[1]).unwrap().pos_x, 20);
+        }
+
+        let mut destroy = movement;
+        destroy.op = proto::plane::op::DESTROY;
+        destroy.flags = 0;
+        destroy.pos_x = 0;
+        destroy.pos_y = 0;
+        q.push_control(Arc::from(destroy.message(&[])));
+        {
+            let queued = q.inner.lock().unwrap();
+            assert_eq!(queued.control.len(), 1, "DESTROY must supersede stale cursor state");
+            assert_eq!(PlaneHeader::parse(&queued.control[0]).unwrap().op, proto::plane::op::DESTROY);
+        }
+
+        // A new DEFINE supersedes the queued terminal state: the final state is visible again.
+        q.push_control(Arc::from(define.message(&define_body)));
+        // The resynchronization sentinel is unique and protected from composite pressure.
+        let gdr: Arc<[u8]> = Arc::from([proto::control::GDR_PRIME].as_slice());
+        q.push_control(Arc::clone(&gdr));
+        q.push_control(gdr);
+
+        let composite_body = [1, 2, 3, 255];
+        for plane_id in 0..(MAX_CONTROL_QUEUE as u32 + 8) {
+            let composite = PlaneHeader {
+                op: proto::plane::op::WEBGL_COMPOSITE,
+                plane_kind: proto::plane::kind::VIDEO,
+                flags: 0,
+                plane_id,
+                codec_or_format: proto::plane::webgl_composite::FORMAT_RGBA8,
+                z_order: 0,
+                width: 1,
+                height: 1,
+                hot_x: 0,
+                hot_y: 0,
+                pos_x: 0,
+                pos_y: 0,
+                payload_len: composite_body.len() as u32,
+            };
+            q.push_control(Arc::from(composite.message(&composite_body)));
+            let mut newer_body = composite_body;
+            newer_body[0] = plane_id as u8;
+            q.push_control(Arc::from(composite.message(&newer_body)));
+        }
+
+        let queued = q.inner.lock().unwrap();
+        assert_eq!(queued.control.len(), MAX_CONTROL_QUEUE);
+        assert!(queued.control.iter().any(|msg| msg.as_ref() == [proto::control::GDR_PRIME]));
+        assert!(queued.control.iter().any(|msg| {
+            matches!(
+                control_message_kind(msg),
+                ControlMessageKind::Cursor {
+                    op: proto::plane::op::DEFINE,
+                    ..
+                }
+            )
+        }));
+        let latest_plane = MAX_CONTROL_QUEUE as u32 + 7;
+        let latest = queued
+            .control
+            .iter()
+            .find(|msg| {
+                control_message_kind(msg)
+                    == ControlMessageKind::Composite {
+                        plane_id: latest_plane,
+                    }
+            })
+            .expect("newest composite plane remains queued");
+        assert_eq!(latest[proto::plane::HEADER_LEN], latest_plane as u8);
+    }
+
+    #[test]
+    fn control_queue_bounds_aggregate_composite_bytes_and_preserves_protected_state() {
+        let q = ClientQueue::new();
+        let cursor_body = vec![0xC0; 4];
+        q.push_control(Arc::from(
+            cursor_hdr(proto::plane::op::DEFINE, cursor_body.len() as u32)
+                .message(&cursor_body),
+        ));
+        q.push_control(Arc::from([proto::control::GDR_PRIME].as_slice()));
+
+        let composite_message = |plane_id: u32, marker: u8| -> Arc<[u8]> {
+            Arc::from(
+                PlaneHeader {
+                    op: proto::plane::op::WEBGL_COMPOSITE,
+                    plane_kind: proto::plane::kind::VIDEO,
+                    flags: 0,
+                    plane_id,
+                    codec_or_format: proto::plane::webgl_composite::FORMAT_RGBA8,
+                    z_order: 0,
+                    width: 1,
+                    height: 1,
+                    hot_x: 0,
+                    hot_y: 0,
+                    pos_x: 0,
+                    pos_y: 0,
+                    payload_len: 4,
+                }
+                .message(&[marker, 2, 3, 255]),
+            )
+        };
+
+        q.push_control_with_composite_budget(composite_message(1, 1), 8);
+        q.push_control_with_composite_budget(composite_message(2, 2), 8);
+        q.push_control_with_composite_budget(composite_message(3, 3), 8);
+
+        {
+            let queued = q.inner.lock().unwrap();
+            assert_eq!(queued.control_composite_payload_bytes, 8);
+            assert_eq!(queued.control.len(), 4, "cursor + GDR + two composites survive");
+            assert!(queued.control.iter().any(|msg| {
+                matches!(
+                    control_message_kind(msg),
+                    ControlMessageKind::Cursor {
+                        op: proto::plane::op::DEFINE,
+                        ..
+                    }
+                )
+            }));
+            assert!(queued
+                .control
+                .iter()
+                .any(|msg| msg.as_ref() == [proto::control::GDR_PRIME]));
+            assert!(!queued.control.iter().any(|msg| {
+                control_message_kind(msg) == ControlMessageKind::Composite { plane_id: 1 }
+            }));
+            assert!(queued.control.iter().any(|msg| {
+                control_message_kind(msg) == ControlMessageKind::Composite { plane_id: 3 }
+                    && msg[proto::plane::HEADER_LEN] == 3
+            }));
+        }
+
+        // Replacing the same identity updates accounting instead of accumulating stale payloads.
+        q.push_control_with_composite_budget(composite_message(3, 9), 8);
+        let queued = q.inner.lock().unwrap();
+        assert_eq!(queued.control_composite_payload_bytes, 8);
+        let newest = queued
+            .control
+            .iter()
+            .find(|msg| {
+                control_message_kind(msg) == ControlMessageKind::Composite { plane_id: 3 }
+            })
+            .expect("replacement composite remains queued");
+        assert_eq!(newest[proto::plane::HEADER_LEN], 9);
     }
 
     #[test]
@@ -3208,6 +4962,70 @@ mod tests {
 
     #[test]
     #[cfg(feature = "transport-webtransport")]
+    fn push_damage_byte_budget_keeps_newest_tiles_and_tracks_drain() {
+        let q = ClientQueue::new();
+        let rect = |x| crate::damage::DamageRect {
+            x,
+            y: 0,
+            w: 1,
+            h: 1,
+        };
+
+        assert!(!q.push_damage_with_budget(rect(1), Arc::from([1u8; 3]), 8));
+        assert!(!q.push_damage_with_budget(rect(2), Arc::from([2u8; 3]), 8));
+        assert!(q.push_damage_with_budget(rect(3), Arc::from([3u8; 4]), 8));
+        {
+            let inner = q.inner.lock().unwrap();
+            assert_eq!(inner.damage.len(), 2);
+            assert_eq!(inner.damage_payload_bytes, 7);
+            assert_eq!(inner.damage.front().map(|(rect, _)| rect.x), Some(2));
+            assert_eq!(inner.damage.back().map(|(rect, _)| rect.x), Some(3));
+        }
+
+        let (oldest_rect, oldest_payload) = q.pop_damage().expect("newest useful tail remains");
+        assert_eq!(oldest_rect.x, 2);
+        assert_eq!(oldest_payload.as_ref(), &[2u8; 3]);
+        assert_eq!(q.inner.lock().unwrap().damage_payload_bytes, 4);
+
+        let (newest_rect, newest_payload) = q.pop_damage().expect("newest tile remains");
+        assert_eq!(newest_rect.x, 3);
+        assert_eq!(newest_payload.as_ref(), &[3u8; 4]);
+        assert_eq!(q.inner.lock().unwrap().damage_payload_bytes, 0);
+    }
+
+    #[test]
+    #[cfg(feature = "transport-webtransport")]
+    fn push_damage_rejects_individually_oversized_tile_without_shedding_queue() {
+        let q = ClientQueue::new();
+        let queued_rect = crate::damage::DamageRect {
+            x: 7,
+            y: 0,
+            w: 1,
+            h: 1,
+        };
+        let rejected_rect = crate::damage::DamageRect {
+            x: 8,
+            y: 0,
+            w: 1,
+            h: 1,
+        };
+
+        assert!(!q.push_damage_with_budget(queued_rect, Arc::from([7u8; 3]), 4));
+        assert!(q.push_damage_with_budget(rejected_rect, Arc::from([8u8; 5]), 4));
+        {
+            let inner = q.inner.lock().unwrap();
+            assert_eq!(inner.damage.len(), 1);
+            assert_eq!(inner.damage_payload_bytes, 3);
+            assert_eq!(inner.damage.front().map(|(rect, _)| *rect), Some(queued_rect));
+        }
+
+        let (rect, payload) = q.pop_damage().expect("pre-existing tile must survive rejection");
+        assert_eq!(rect, queued_rect);
+        assert_eq!(payload.as_ref(), &[7u8; 3]);
+    }
+
+    #[test]
+    #[cfg(feature = "transport-webtransport")]
     fn close_after_push_damage_ends_pop_damage_with_none() {
         // `close()` must wake every blocking pop on every FIFO and make them return None.
         // The damage FIFO's `pop_damage` is a blocking Condvar wait; closing must not deadlock.
@@ -3256,6 +5074,396 @@ mod tests {
 
     #[test]
     #[cfg(feature = "transport-webtransport")]
+    fn coalesced_mailbox_source_owns_reliable_generation_and_gates_damage() {
+        use crate::damage::DamageRect;
+
+        let mailbox = Mailbox::new_recycling();
+        let older_surface = [0x11; 16];
+        let emitted_surface = [0x22; 16];
+        assert!(mailbox.put_copy(&older_surface, 10));
+        assert!(mailbox.put_copy(&emitted_surface, 11));
+
+        // Latest-wins coalescing must keep the source identity beside the bytes. The displaced
+        // source never reaches the feeder and therefore must never acquire a FeedStamp.
+        let queued = match mailbox.take_timeout(Duration::from_millis(50)) {
+            MailboxTake::Frame(frame) => frame,
+            _ => panic!("coalesced mailbox must expose its newest frame"),
+        };
+        assert_eq!(queued.data, emitted_surface);
+        assert_eq!(queued.source_id, 11);
+
+        let stamps = Mutex::new(FeedStampQueue::default());
+        push_feed_stamp(
+            &stamps,
+            FeedStamp {
+                pts_us: 123,
+                source_id: queued.source_id,
+            },
+        );
+        let emitted_stamp = take_feed_stamp(&stamps, 7, 1_000);
+        assert_eq!(emitted_stamp, (123, Some(11)));
+        assert!(stamps.lock().unwrap().stamps.is_empty());
+
+        let hub = Hub::new();
+        let q = ClientQueue::new();
+        hub.state.lock().unwrap().clients.push(Client {
+            q: Arc::clone(&q),
+            alive: Arc::new(AtomicBool::new(true)),
+        });
+        hub.broadcast_from_source(
+            FrameHeader {
+                flags: proto::flags::KEYFRAME,
+                codec: Codec::H264.wire(),
+                frame_seq: 7,
+                width: 2,
+                height: 2,
+                pts_us: emitted_stamp.0,
+                payload_len: 1,
+            }
+            .message(&[0]),
+            true,
+            emitted_stamp.1,
+        );
+        assert_eq!(hub.latest_frame_base(), Some((7, 11)));
+
+        let streamer = PixelStreamer {
+            hub: Arc::clone(&hub),
+            fps: 60,
+            bitrate_kbps: 1_000,
+            codec: Codec::H264,
+            intra_refresh: false,
+            enc: None,
+            hardware_failed: false,
+            dedup: Deduper::default(),
+            pending_flush: false,
+            force_respawn: false,
+            last_forced_idr: None,
+            enc_epoch: Arc::new(AtomicU64::new(1)),
+            async_respawn: false,
+            surface_source_id: 0,
+            sent: 0,
+            skipped: 0,
+        };
+        let rect = DamageRect {
+            x: 0,
+            y: 0,
+            w: 1,
+            h: 1,
+        };
+
+        // Damage based on the coalesced-away source 10 cannot be relabeled as reliable frame 7.
+        streamer.publish_damage_tile(&emitted_surface, 2, 2, Some(true), Some(rect), 10);
+        assert!(
+            q.inner.lock().unwrap().damage.is_empty(),
+            "mismatched pending damage must stay off the XIPD lane"
+        );
+
+        // The exact emitted source is a valid base for the next incremental surface.
+        streamer.publish_damage_tile(&emitted_surface, 2, 2, Some(true), Some(rect), 11);
+        let (_, payload) = q.pop_damage().expect("matching source publishes one XIPD tile");
+        assert_eq!(
+            u32::from_le_bytes(payload[8..12].try_into().unwrap()),
+            7,
+            "tile must name the frame emitted from the same source identity"
+        );
+    }
+
+    #[test]
+    #[cfg(feature = "transport-webtransport")]
+    fn bounded_changed_region_produces_damage_tile_without_replacing_reliable_video() {
+        use crate::damage::DamageRect;
+        use crate::proto::damage::{
+            PIXEL_FORMAT_BGRA8, PIXEL_HEADER_LEN, PIXEL_MAGIC, VERSION,
+        };
+
+        let hub = Hub::new();
+        let q = ClientQueue::new();
+        hub.state.lock().unwrap().clients.push(Client {
+            q: Arc::clone(&q),
+            alive: Arc::new(AtomicBool::new(true)),
+        });
+        let streamer = PixelStreamer {
+            hub: Arc::clone(&hub),
+            fps: 60,
+            bitrate_kbps: 1_000,
+            codec: Codec::H264,
+            intra_refresh: false,
+            enc: None,
+            hardware_failed: false,
+            dedup: Deduper::default(),
+            pending_flush: false,
+            force_respawn: false,
+            last_forced_idr: None,
+            enc_epoch: Arc::new(AtomicU64::new(1)),
+            async_respawn: false,
+            surface_source_id: 0,
+            sent: 0,
+            skipped: 0,
+        };
+        // Avoid spawning an encoder in this producer-boundary test. Exercise the exact private
+        // publication helper used after a successful reliable-video submit.
+        let w = 8u32;
+        let h = 4u32;
+        let frame: Vec<u8> = (0..w * h * 4).map(|v| v as u8).collect();
+        let rect = DamageRect { x: 2, y: 1, w: 3, h: 2 };
+        let base_frame_seq = 41;
+        let reliable_source_id = 7;
+        hub.broadcast_from_source(
+            FrameHeader {
+                flags: proto::flags::KEYFRAME,
+                codec: Codec::H264.wire(),
+                frame_seq: base_frame_seq,
+                width: w as u16,
+                height: h as u16,
+                pts_us: 0,
+                payload_len: 1,
+            }
+            .message(&[0]),
+            true,
+            Some(reliable_source_id),
+        );
+
+        // Model a newer submitted surface whose encoder output is delayed or suppressed. Its damage
+        // is relative to source 8, not reliable source 7, and must not be mislabeled as frame 41.
+        streamer.publish_damage_tile(&frame, w, h, Some(true), Some(rect), reliable_source_id + 1);
+        assert!(q.inner.lock().unwrap().damage.is_empty());
+
+        streamer.publish_damage_tile(&frame, w, h, Some(true), Some(rect), reliable_source_id);
+        let (got_rect, got) = q.pop_damage().expect("changed region queued");
+        assert_eq!(got_rect, rect);
+        assert_eq!(&got[..4], &PIXEL_MAGIC.to_le_bytes());
+        assert_eq!(got[4], VERSION);
+        assert_eq!(got[5], PIXEL_FORMAT_BGRA8);
+        assert_eq!(&got[6..8], &[0, 0]);
+        assert_eq!(u32::from_le_bytes(got[8..PIXEL_HEADER_LEN].try_into().unwrap()), base_frame_seq);
+        let row0 = ((rect.y * w + rect.x) * 4) as usize;
+        let row1 = (((rect.y + 1) * w + rect.x) * 4) as usize;
+        let row_bytes = (rect.w * 4) as usize;
+        assert_eq!(&got[PIXEL_HEADER_LEN..PIXEL_HEADER_LEN + row_bytes], &frame[row0..row0 + row_bytes]);
+        assert_eq!(&got[PIXEL_HEADER_LEN + row_bytes..], &frame[row1..row1 + row_bytes]);
+        let cached_keyframe = hub.state.lock().unwrap().last_keyframe.clone();
+        assert_eq!(cached_keyframe.as_deref(), Some(
+            FrameHeader {
+                flags: proto::flags::KEYFRAME,
+                codec: Codec::H264.wire(),
+                frame_seq: base_frame_seq,
+                width: w as u16,
+                height: h as u16,
+                pts_us: 0,
+                payload_len: 1,
+            }
+            .message(&[0])
+            .as_slice()
+        ), "raw damage tiles must not replace the reliable full-frame keyframe cache");
+
+        // False hints and full-frame damage stay off the datagram lane.
+        streamer.publish_damage_tile(&frame, w, h, Some(false), Some(rect), reliable_source_id);
+        streamer.publish_damage_tile(
+            &frame,
+            w,
+            h,
+            Some(true),
+            Some(DamageRect::full_frame(w, h)),
+            reliable_source_id,
+        );
+        assert!(q.inner.lock().unwrap().damage.is_empty());
+
+        // A region larger than one datagram is partitioned without gaps or overlap. Reconstruct it
+        // from queued production payloads and verify every tile names the same reliable base.
+        let large_w = 400u32;
+        let large_h = 12u32;
+        let large: Vec<u8> = (0..large_w * large_h)
+            .flat_map(|pixel| {
+                let marker = (pixel % 251) as u8;
+                [marker, marker.wrapping_add(1), marker.wrapping_add(2), 255]
+            })
+            .collect();
+        let large_rect = DamageRect {
+            x: 3,
+            y: 2,
+            w: 350,
+            h: 8,
+        };
+        streamer.publish_damage_tile(
+            &large,
+            large_w,
+            large_h,
+            Some(true),
+            Some(large_rect),
+            reliable_source_id,
+        );
+
+        let inner = q.inner.lock().unwrap();
+        assert!(inner.damage.len() > 1, "large region must be split into multiple tiles");
+        let mut coverage = vec![0u8; (large_rect.w * large_rect.h) as usize];
+        for (tile, payload) in &inner.damage {
+            assert!(crate::proto::damage::HEADER_LEN + payload.len()
+                <= crate::proto::damage::MAX_DATAGRAM_BYTES);
+            assert_eq!(
+                u32::from_le_bytes(payload[8..PIXEL_HEADER_LEN].try_into().unwrap()),
+                base_frame_seq,
+                "all tiles must name the verified reliable base",
+            );
+            let pixels = &payload[PIXEL_HEADER_LEN..];
+            let tile_row_bytes = (tile.w * 4) as usize;
+            assert_eq!(pixels.len(), tile_row_bytes * tile.h as usize);
+            for local_y in 0..tile.h {
+                for local_x in 0..tile.w {
+                    let region_x = tile.x + local_x - large_rect.x;
+                    let region_y = tile.y + local_y - large_rect.y;
+                    let coverage_index = (region_y * large_rect.w + region_x) as usize;
+                    coverage[coverage_index] += 1;
+                    let source = ((tile.y + local_y) * large_w + tile.x + local_x) as usize * 4;
+                    let payload_at = (local_y * tile.w + local_x) as usize * 4;
+                    assert_eq!(&pixels[payload_at..payload_at + 4], &large[source..source + 4]);
+                }
+            }
+        }
+        assert!(coverage.iter().all(|&count| count == 1), "tiles must cover each requested pixel exactly once");
+    }
+
+    #[test]
+    #[cfg(feature = "transport-webtransport")]
+    fn damage_tile_visitor_removes_the_aggregate_publication_allocation() {
+        use crate::allocation_measurement::count_allocations;
+        use crate::damage::DamageRect;
+
+        let frame_w = 400u32;
+        let frame_h = 12u32;
+        let frame = vec![0x5au8; (frame_w * frame_h * 4) as usize];
+        let rect = DamageRect {
+            x: 3,
+            y: 2,
+            w: 350,
+            h: 8,
+        };
+
+        // Warm thread-local accounting and allocator paths before the measured identical workload.
+        let _ = count_allocations(|| ());
+        let (collected, collecting_allocations) = count_allocations(|| {
+            crate::proto::damage::bgra_tile_payloads(&frame, frame_w, frame_h, rect, 41)
+                .expect("representative changed region")
+        });
+        let mut visited_tiles = 0usize;
+        let mut visited_bytes = 0usize;
+        let (visited, visitor_allocations) = count_allocations(|| {
+            crate::proto::damage::visit_bgra_tile_payloads(
+                &frame,
+                frame_w,
+                frame_h,
+                rect,
+                41,
+                |_tile, payload| {
+                    visited_tiles += 1;
+                    visited_bytes += payload.len();
+                },
+            )
+        });
+        assert_eq!(visited, Some(()));
+        assert_eq!(visited_tiles, collected.len());
+        assert_eq!(
+            visited_bytes,
+            collected.iter().map(|(_, payload)| payload.len()).sum::<usize>(),
+            "the optimized path must copy the identical framed pixel bytes",
+        );
+        assert_eq!(
+            visitor_allocations, visited_tiles,
+            "publication should allocate exactly one retained payload per tile",
+        );
+        assert!(
+            collecting_allocations > visitor_allocations,
+            "baseline={collecting_allocations}, visitor={visitor_allocations}",
+        );
+        eprintln!(
+            "XIPD allocation baseline: {collecting_allocations}; streaming publication: \
+             {visitor_allocations}; tiles: {visited_tiles}; copied bytes: {visited_bytes}"
+        );
+    }
+
+    #[test]
+    #[cfg(feature = "transport-webtransport")]
+    fn damage_region_batch_takes_one_hub_lock_for_identical_tiles() {
+        use crate::damage::DamageRect;
+
+        let frame_w = 400u32;
+        let frame_h = 12u32;
+        let frame = vec![0x5au8; (frame_w * frame_h * 4) as usize];
+        let rect = DamageRect {
+            x: 3,
+            y: 2,
+            w: 350,
+            h: 8,
+        };
+        let tiles = crate::proto::damage::bgra_tile_payloads(&frame, frame_w, frame_h, rect, 41)
+            .expect("representative changed region");
+        assert_eq!(tiles.len(), 16, "representative workload must exercise 16-tile fan-out");
+
+        let per_tile_hub = Hub::new();
+        let per_tile_q = ClientQueue::new();
+        per_tile_hub.state.lock().unwrap().clients.push(Client {
+            q: Arc::clone(&per_tile_q),
+            alive: Arc::new(AtomicBool::new(true)),
+        });
+        for (tile, payload) in &tiles {
+            per_tile_hub.broadcast_with_damage(payload.clone(), *tile, false);
+        }
+
+        let batched_hub = Hub::new();
+        let batched_q = ClientQueue::new();
+        batched_hub.state.lock().unwrap().clients.push(Client {
+            q: Arc::clone(&batched_q),
+            alive: Arc::new(AtomicBool::new(true)),
+        });
+        // Isolate publication costs: reserve the retained FIFO once, then compare against the same
+        // tile production with no clients. Payload cloning and Vec→Arc conversion still allocate;
+        // queue-guard/notification bookkeeping must add nothing on top of that unavoidable baseline.
+        batched_q.inner.lock().unwrap().damage.reserve(tiles.len());
+        let _ = crate::allocation_measurement::count_allocations(|| ());
+        let baseline_hub = Hub::new();
+        let (_, payload_allocations) = crate::allocation_measurement::count_allocations(|| {
+            baseline_hub.broadcast_damage_batch(|emit| {
+                for (tile, payload) in &tiles {
+                    emit(*tile, payload.clone(), false);
+                }
+            });
+        });
+        let (_, batched_allocations) = crate::allocation_measurement::count_allocations(|| {
+            batched_hub.broadcast_damage_batch(|emit| {
+                for (tile, payload) in &tiles {
+                    emit(*tile, payload.clone(), false);
+                }
+            });
+        });
+
+        let per_tile_locks = per_tile_hub.damage_lock_acquisitions.load(Ordering::Relaxed);
+        let batched_locks = batched_hub.damage_lock_acquisitions.load(Ordering::Relaxed);
+        let per_tile_queue_locks = per_tile_q.damage_lock_acquisitions.load(Ordering::Relaxed);
+        let batched_queue_locks = batched_q.damage_lock_acquisitions.load(Ordering::Relaxed);
+        assert_eq!(per_tile_locks, tiles.len() as u64);
+        assert_eq!(batched_locks, 1);
+        assert_eq!(per_tile_queue_locks, tiles.len() as u64);
+        assert_eq!(batched_queue_locks, 1);
+        assert_eq!(
+            batched_allocations,
+            payload_allocations,
+            "one-client fan-out must add no guard/notification bookkeeping allocations",
+        );
+        assert_eq!(
+            per_tile_q.inner.lock().unwrap().damage,
+            batched_q.inner.lock().unwrap().damage,
+            "batching must preserve tile order and payloads",
+        );
+        eprintln!(
+            "XIPD synchronization: Hub per-tile={per_tile_locks}, Hub batched={batched_locks}, \
+             queue per-tile={per_tile_queue_locks}, queue batched={batched_queue_locks}, \
+             bookkeeping allocations={}, tiles={}",
+            batched_allocations.saturating_sub(payload_allocations),
+            tiles.len(),
+        );
+    }
+
+    #[test]
+    #[cfg(feature = "transport-webtransport")]
     fn broadcast_with_damage_skips_dead_client() {
         // A dead client (alive=false) must be evicted on broadcast_with_damage just like
         // broadcast / broadcast_control. The remaining client still receives the tile.
@@ -3285,7 +5493,7 @@ mod tests {
         });
 
         let def = cursor_hdr(proto::plane::op::DEFINE, 4);
-        hub.broadcast_control(def.plane_id, def.op, def.message(&[1, 2, 3, 4]));
+        hub.broadcast_control(def.message(&[1, 2, 3, 4]));
         let got = q.pop_control().expect("client received the DEFINE");
         assert_eq!(&got[0..4], &proto::plane::MAGIC.to_le_bytes());
         {
@@ -3296,14 +5504,154 @@ mod tests {
         }
 
         let mv = cursor_hdr(proto::plane::op::MOVE, 0);
-        hub.broadcast_control(mv.plane_id, mv.op, mv.message(&[]));
+        hub.broadcast_control(mv.message(&[]));
         let _ = q.pop_control().unwrap();
         assert!(hub.state.lock().unwrap().planes.get(&0).unwrap().last_move.is_some());
 
         let de = cursor_hdr(proto::plane::op::DESTROY, 0);
-        hub.broadcast_control(de.plane_id, de.op, de.message(&[]));
+        hub.broadcast_control(de.message(&[]));
         let _ = q.pop_control().unwrap();
         assert!(!hub.state.lock().unwrap().planes.contains_key(&0), "DESTROY drops the plane");
+    }
+
+    #[test]
+    fn broadcast_control_derives_cache_key_from_framed_header() {
+        let hub = Hub::new();
+        let q = ClientQueue::new();
+        hub.state.lock().unwrap().clients.push(Client {
+            q: Arc::clone(&q),
+            alive: Arc::new(AtomicBool::new(true)),
+        });
+
+        let mut define = cursor_hdr(proto::plane::op::DEFINE, 4);
+        // This fixture exercises generic/future plane cache identity rather than the canonical
+        // cursor plane, whose identity is fixed to zero by the v1 cursor contract.
+        define.plane_kind = proto::plane::kind::VIDEO;
+        define.plane_id = 17;
+        let framed = define.message(&[7, 8, 9, 10]);
+        hub.broadcast_control(framed.clone());
+
+        assert_eq!(q.pop_control().as_deref(), Some(framed.as_slice()));
+        let st = hub.state.lock().unwrap();
+        assert!(st.planes.contains_key(&17), "framed plane identity was not cached");
+        assert_eq!(st.planes.len(), 1, "control message was cached under a second identity");
+    }
+
+    #[test]
+    fn broadcast_control_bounds_composite_cache_and_preserves_cursor() {
+        let hub = Hub::new();
+        let cursor_body = [9, 8, 7, 255];
+        hub.broadcast_control(cursor_hdr(proto::plane::op::DEFINE, 4).message(&cursor_body));
+
+        let composite_message = |plane_id: u32, marker: u8| {
+            PlaneHeader {
+                op: proto::plane::op::WEBGL_COMPOSITE,
+                plane_kind: proto::plane::kind::VIDEO,
+                flags: 0,
+                plane_id,
+                codec_or_format: proto::plane::webgl_composite::FORMAT_RGBA8,
+                z_order: 0,
+                width: 1,
+                height: 1,
+                hot_x: 0,
+                hot_y: 0,
+                pos_x: 0,
+                pos_y: 0,
+                payload_len: 4,
+            }
+            .message(&[marker, 2, 3, 255])
+        };
+
+        for plane_id in 1..=MAX_CACHED_PLANE_IDENTITIES as u32 {
+            hub.broadcast_control(composite_message(plane_id, plane_id as u8));
+        }
+
+        let st = hub.state.lock().unwrap();
+        assert_eq!(st.planes.len(), MAX_CACHED_PLANE_IDENTITIES);
+        assert!(st.planes.contains_key(&0), "composite pressure evicted cursor state");
+        assert!(!st.planes.contains_key(&1), "oldest composite identity was not evicted");
+        let newest = st
+            .planes
+            .get(&(MAX_CACHED_PLANE_IDENTITIES as u32))
+            .and_then(|cache| cache.last_composite.as_deref())
+            .expect("newest complete composite remains cached");
+        assert_eq!(newest[proto::plane::HEADER_LEN], MAX_CACHED_PLANE_IDENTITIES as u8);
+        assert_eq!(st.plane_lru.front(), Some(&0), "protected cursor remains canonical first state");
+        assert_eq!(st.plane_lru.back(), Some(&(MAX_CACHED_PLANE_IDENTITIES as u32)));
+    }
+
+    #[test]
+    fn composite_cache_bounds_retained_bytes_and_preserves_other_plane_state() {
+        let mut state = HubState::default();
+        state.cached_plane_mut(0).last_define = Some(Arc::from([0xC0]));
+        state.cached_plane_mut(1).last_define = Some(Arc::from([0xD1]));
+
+        let composite_message = |plane_id: u32, marker: u8| -> Arc<[u8]> {
+            Arc::from(
+                PlaneHeader {
+                    op: proto::plane::op::WEBGL_COMPOSITE,
+                    plane_kind: proto::plane::kind::VIDEO,
+                    flags: 0,
+                    plane_id,
+                    codec_or_format: proto::plane::webgl_composite::FORMAT_RGBA8,
+                    z_order: 0,
+                    width: 1,
+                    height: 1,
+                    hot_x: 0,
+                    hot_y: 0,
+                    pos_x: 0,
+                    pos_y: 0,
+                    payload_len: 4,
+                }
+                .message(&[marker, 2, 3, 255])
+                .into_boxed_slice(),
+            )
+        };
+
+        state.cache_composite(1, composite_message(1, 1), 4, 4);
+        state.cache_composite(2, composite_message(2, 2), 4, 4);
+
+        assert_eq!(state.cached_composite_payload_bytes, 4);
+        assert!(state.planes.get(&0).unwrap().last_define.is_some(), "cursor state was evicted");
+        assert!(state.planes.get(&1).unwrap().last_define.is_some(), "non-composite state was evicted");
+        assert!(state.planes.get(&1).unwrap().last_composite.is_none(), "oldest composite survived byte pressure");
+        assert_eq!(
+            state
+                .planes
+                .get(&2)
+                .and_then(|cache| cache.last_composite.as_deref())
+                .map(|message| message[proto::plane::HEADER_LEN]),
+            Some(2),
+            "newest complete composite was not retained",
+        );
+
+        state.cache_composite(2, composite_message(2, 3), 4, 4);
+        assert_eq!(state.cached_composite_payload_bytes, 4, "replacement bytes were double-counted");
+        state.remove_cached_plane(2);
+        assert_eq!(state.cached_composite_payload_bytes, 0, "plane removal leaked byte accounting");
+    }
+
+    #[test]
+    fn broadcast_control_rejects_malformed_framing_before_side_effects() {
+        let hub = Hub::new();
+        let q = ClientQueue::new();
+        hub.state.lock().unwrap().clients.push(Client {
+            q: Arc::clone(&q),
+            alive: Arc::new(AtomicBool::new(true)),
+        });
+
+        let mut malformed = cursor_hdr(proto::plane::op::DEFINE, 4).message(&[1, 2, 3, 4]);
+        malformed.pop();
+        hub.broadcast_control(malformed);
+
+        assert!(
+            q.inner.lock().unwrap().control.is_empty(),
+            "malformed control message was delivered"
+        );
+        assert!(
+            hub.state.lock().unwrap().planes.is_empty(),
+            "malformed control message mutated the cache"
+        );
     }
 
     #[test]
@@ -3311,9 +5659,9 @@ mod tests {
         let hub = Hub::new();
         // Cache a shape then a position with no clients connected.
         let def = cursor_hdr(proto::plane::op::DEFINE, 4);
-        hub.broadcast_control(def.plane_id, def.op, def.message(&[9, 9, 9, 9]));
+        hub.broadcast_control(def.message(&[9, 9, 9, 9]));
         let mv = cursor_hdr(proto::plane::op::MOVE, 0);
-        hub.broadcast_control(mv.plane_id, mv.op, mv.message(&[]));
+        hub.broadcast_control(mv.message(&[]));
 
         // Replay register()'s prime step into a fresh queue.
         let q = ClientQueue::new();

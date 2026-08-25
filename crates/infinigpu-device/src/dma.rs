@@ -235,4 +235,29 @@ mod tests {
         t.clear();
         assert_eq!(t.len(), 0);
     }
+
+    /// `read` is an all-or-nothing operation over one DMA mapping. Cursor DEFINE relies on this:
+    /// a pitched sprite that crosses a mapping boundary must be rejected rather than partially copied,
+    /// even when an adjacent mapping covers the remaining guest addresses.
+    #[test]
+    fn read_rejects_partial_cross_mapping_and_address_overflow() {
+        const PAGE: u64 = 4096;
+        let mut t = DmaTable::new();
+        t.map(0x1000, 0, PAGE, memfd(PAGE)).expect("first page");
+        t.map(0x2000, 0, PAGE, memfd(PAGE)).expect("adjacent page");
+
+        let mut exact = vec![0xA5; PAGE as usize];
+        assert!(t.read(0x1000, &mut exact), "an exact mapped range was rejected");
+
+        let mut crossing = vec![0xA5; 2];
+        assert!(
+            !t.read(0x1fff, &mut crossing),
+            "a read spanning two mappings was partially accepted"
+        );
+        assert_eq!(crossing, [0xA5; 2], "a rejected read modified its destination");
+
+        let mut wrapped = [0xA5; 2];
+        assert!(!t.read(u64::MAX, &mut wrapped), "an overflowing guest range was accepted");
+        assert_eq!(wrapped, [0xA5; 2], "an overflowing read modified its destination");
+    }
 }

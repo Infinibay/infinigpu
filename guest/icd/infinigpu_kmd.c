@@ -74,6 +74,10 @@ infinigpu_gem_close(int fd, uint32_t handle)
 int
 infinigpu_prime_handle_to_fd(int fd, uint32_t handle, int *out_fd)
 {
+   *out_fd = -1;
+   if (fd < 0 || handle == 0)
+      return -EINVAL;
+
    /* PRIME-export a GEM handle to a dma-buf fd. The infinigpu KMD is drm_gem_dma
     * (CMA), so DRM_CAP_PRIME advertises EXPORT and drmPrimeHandleToFD works out of
     * the box — this is what WSI's DRM/display present path re-imports (drmModeAddFB2)
@@ -89,6 +93,10 @@ infinigpu_prime_handle_to_fd(int fd, uint32_t handle, int *out_fd)
 int
 infinigpu_prime_fd_to_handle(int fd, int dmabuf_fd, uint32_t *out_handle)
 {
+   *out_handle = 0;
+   if (fd < 0 || dmabuf_fd < 0)
+      return -EINVAL;
+
    uint32_t handle = 0;
    int ret = drmPrimeFDToHandle(fd, dmabuf_fd, &handle);
    if (ret != 0)

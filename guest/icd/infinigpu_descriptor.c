@@ -9,13 +9,15 @@
  * list; the host binds them through its own real descriptor set.
  *
  * Descriptor-set LAYOUTs use the runtime `vk_descriptor_set_layout` object (ref-
- * counted); we store no per-binding state because vkUpdateDescriptorSets carries
- * the descriptorType directly. Samplers subclass the runtime `vk_sampler`, keeping
- * only the filter/address mode the wire needs. Pools + sets are driver-owned
+ * counted) plus compact metadata for wire-supported bindings. Writes use it for
+ * array spill boundaries and copies use it to recover their omitted descriptorType.
+ * Samplers subclass the runtime `vk_sampler`, keeping only the filter/address mode
+ * the wire needs. Pools + sets are driver-owned
  * (no vk_common backfill); a pool tracks its sets so reset/destroy frees them.
  */
 
 #include "infinigpu_private.h"
+#include "infinigpu_copy_bounds.h"
 #include "infinigpu_forwarded.h" /* INFINIGPU_SAMPLER_BORDER_* presets */
 
 #include "vk_alloc.h"
@@ -28,6 +30,152 @@
 
 /* ------------------------------------------------------------ descriptor set layout */
 
+/* Dense accounting index for every descriptor type this ICD can carry on the wire. Unsupported pool
+ * types remain legal to declare but cannot be consumed by one of our supported set layouts. */
+static int
+infinigpu_descriptor_pool_type_index(VkDescriptorType type)
+{
+   switch (type) {
+   case VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER: return 0;
+   case VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE: return 1;
+   case VK_DESCRIPTOR_TYPE_SAMPLER: return 2;
+   case VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER: return 3;
+   case VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC: return 4;
+   case VK_DESCRIPTOR_TYPE_STORAGE_BUFFER: return 5;
+   case VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC: return 6;
+   default: return -1;
+   }
+}
+
+static uint64_t
+infinigpu_u64_add_saturate(uint64_t a, uint64_t b)
+{
+   return b > UINT64_MAX - a ? UINT64_MAX : a + b;
+}
+
+/* Descriptor indexing, push descriptors, and update-after-bind all require descriptor state whose
+ * shape or lifetime can change after allocation/bind. The wire captures a fixed set snapshot, so
+ * accept only ordinary layouts and all-zero binding metadata (some generic callers attach it even
+ * when no indexing mode is requested). Preflight every fixed capture table here as well: support
+ * queries and creation call this same predicate, and construction below may therefore fill without
+ * truncation checks or partially initialized layout state. */
+static bool
+infinigpu_descriptor_layout_mode_supported(
+   const VkDescriptorSetLayoutCreateInfo *info)
+{
+   if (info->flags != 0 || (info->bindingCount > 0 && !info->pBindings))
+      return false;
+
+   const VkDescriptorSetLayoutBindingFlagsCreateInfo *binding_flags =
+      vk_find_struct_const(info->pNext,
+                           DESCRIPTOR_SET_LAYOUT_BINDING_FLAGS_CREATE_INFO);
+   if (binding_flags) {
+      if (binding_flags->bindingCount != info->bindingCount ||
+          (binding_flags->bindingCount > 0 && !binding_flags->pBindingFlags))
+         return false;
+      for (uint32_t i = 0; i < binding_flags->bindingCount; i++)
+         if (binding_flags->pBindingFlags[i] != 0)
+            return false;
+   }
+
+   uint64_t dynamic_bindings = 0;
+   uint64_t dynamic_ubos = 0;
+   uint64_t dynamic_ssbos = 0;
+   uint64_t represented_bindings = 0;
+   uint64_t immutable_samplers = 0;
+   uint64_t texture_slots = 0;
+   uint64_t ubo_slots = 0;
+   uint64_t ssbo_slots = 0;
+   for (uint32_t i = 0; i < info->bindingCount; i++) {
+      const VkDescriptorSetLayoutBinding *binding = &info->pBindings[i];
+      const uint64_t count = binding->descriptorCount;
+      /* Updates and the forwarded workload implement exactly the seven types indexed above. Accepting
+       * any other class would create a layout successfully and then silently drop every write to it. */
+      if (infinigpu_descriptor_pool_type_index(binding->descriptorType) < 0)
+         return false;
+      /* Vulkan requires every declared binding to contain at least one descriptor. Silently omitting an
+       * empty declaration would also let a second declaration reuse its binding number while lookup and
+       * immutable-sampler metadata see only the nonempty one, so reject it before constructing metadata. */
+      if (count == 0)
+         return false;
+
+      /* A binding number identifies exactly one declaration. Duplicate declarations would make layout
+       * lookup choose whichever happened to be inserted first while pool accounting counted both, so
+       * reject the ambiguous shape before either support reporting or object construction. */
+      for (uint32_t prior = 0; prior < i; prior++) {
+         if (info->pBindings[prior].binding == binding->binding)
+            return false;
+      }
+
+      represented_bindings++;
+      switch (binding->descriptorType) {
+      case VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER:
+      case VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE:
+         texture_slots = infinigpu_u64_add_saturate(texture_slots, count);
+         if (binding->pImmutableSamplers &&
+             binding->descriptorType == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER)
+            immutable_samplers = infinigpu_u64_add_saturate(immutable_samplers, count);
+         break;
+      case VK_DESCRIPTOR_TYPE_SAMPLER: {
+         /* A separate sampler at binding N shares the image capture keyed by N-1. Binding zero has no
+          * representable image key, matching the update path's fail-closed behavior. */
+         if (binding->binding == 0)
+            return false;
+         uint64_t shared_slots = 0;
+         for (uint32_t image_i = 0; image_i < info->bindingCount; image_i++) {
+            const VkDescriptorSetLayoutBinding *image = &info->pBindings[image_i];
+            if (image->binding + 1u != binding->binding || image->binding == UINT32_MAX ||
+                (image->descriptorType != VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE &&
+                 image->descriptorType != VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER))
+               continue;
+            shared_slots = MIN2(count, (uint64_t)image->descriptorCount);
+            break;
+         }
+         texture_slots = infinigpu_u64_add_saturate(texture_slots, count - shared_slots);
+         if (binding->pImmutableSamplers)
+            immutable_samplers = infinigpu_u64_add_saturate(immutable_samplers, count);
+         break;
+      }
+      case VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC:
+         dynamic_bindings++;
+         dynamic_ubos = infinigpu_u64_add_saturate(dynamic_ubos, count);
+         /* fall through */
+      case VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER:
+         /* UBO records are keyed by binding; descriptor arrays have no element field on the wire. */
+         if (count != 1)
+            return false;
+         ubo_slots++;
+         break;
+      case VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC:
+         dynamic_bindings++;
+         dynamic_ssbos = infinigpu_u64_add_saturate(dynamic_ssbos, count);
+         /* fall through */
+      case VK_DESCRIPTOR_TYPE_STORAGE_BUFFER:
+         /* The forwarded workload carries one storage-buffer record total. */
+         if (count != 1)
+            return false;
+         ssbo_slots++;
+         break;
+      default:
+         unreachable("wire-supported descriptor type");
+      }
+   }
+
+   return dynamic_bindings <= INFINIGPU_MAX_SET_DYNAMIC &&
+          dynamic_ubos <= INFINIGPU_MAX_SET_DYNAMIC_UBOS &&
+          dynamic_ssbos <= INFINIGPU_MAX_SET_DYNAMIC_SSBOS &&
+          represented_bindings <= INFINIGPU_MAX_SET_BINDINGS &&
+          immutable_samplers <= INFINIGPU_MAX_SET_TEXTURES &&
+          texture_slots <= INFINIGPU_MAX_SET_TEXTURES &&
+          ubo_slots <= INFINIGPU_MAX_SET_UBOS && ssbo_slots <= 1;
+}
+
+static bool
+infinigpu_descriptor_pool_mode_supported(const VkDescriptorPoolCreateInfo *info)
+{
+   return (info->flags & ~VK_DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT) == 0;
+}
+
 VKAPI_ATTR VkResult VKAPI_CALL
 infinigpu_CreateDescriptorSetLayout(VkDevice _device,
                                     const VkDescriptorSetLayoutCreateInfo *pCreateInfo,
@@ -35,8 +183,15 @@ infinigpu_CreateDescriptorSetLayout(VkDevice _device,
                                     VkDescriptorSetLayout *pSetLayout)
 {
    VK_FROM_HANDLE(infinigpu_device, dev, _device);
+   if (!pSetLayout)
+      return vk_error(dev, VK_ERROR_FEATURE_NOT_PRESENT);
+
    IGPU_TRACE("CreateDescriptorSetLayout: bindings=%u flags=0x%x",
               pCreateInfo->bindingCount, pCreateInfo->flags);
+   *pSetLayout = VK_NULL_HANDLE;
+   if (!infinigpu_descriptor_layout_mode_supported(pCreateInfo))
+      return vk_error(dev, VK_ERROR_FEATURE_NOT_PRESENT);
+
    /* Ref-counted runtime object. Resource TYPES still come from the writes — the one thing that cannot
     * is the DYNAMIC binding order, because `pDynamicOffsets` is consumed per the layout's declaration
     * (ascending binding, then array element) whether or not those bindings were ever written. */
@@ -44,6 +199,14 @@ infinigpu_CreateDescriptorSetLayout(VkDevice _device,
       vk_descriptor_set_layout_zalloc(&dev->vk, sizeof(*l));
    if (!l)
       return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
+
+   for (uint32_t i = 0; i < pCreateInfo->bindingCount; i++) {
+      const VkDescriptorSetLayoutBinding *b = &pCreateInfo->pBindings[i];
+      const int type_index = infinigpu_descriptor_pool_type_index(b->descriptorType);
+      if (type_index >= 0)
+         l->pool_descriptors[type_index] =
+            infinigpu_u64_add_saturate(l->pool_descriptors[type_index], b->descriptorCount);
+   }
 
    /* Record the dynamic bindings, insertion-sorted ascending — `pBindings` is NOT required to be
     * ordered, and the offset-consumption order is defined in terms of the binding NUMBER. */
@@ -54,13 +217,6 @@ infinigpu_CreateDescriptorSetLayout(VkDevice _device,
          continue;
       if (b->descriptorCount == 0)
          continue;
-      if (l->dynamic_count >= INFINIGPU_MAX_SET_DYNAMIC) {
-         /* Past our own advertised maxDescriptorSet*BuffersDynamic. Dropping the tail silently would
-          * misalign every offset after it, so this is the one thing worth saying out loud. */
-         IGPU_UNIMPLEMENTED_ONCE("more dynamic bindings in one set than the device advertises",
-                                 "the extra bindings read at offset 0");
-         break;
-      }
       uint32_t at = l->dynamic_count;
       while (at > 0 && l->dynamic[at - 1].binding > b->binding) {
          l->dynamic[at] = l->dynamic[at - 1];
@@ -74,53 +230,224 @@ infinigpu_CreateDescriptorSetLayout(VkDevice _device,
       l->dynamic_count++;
    }
 
-   /* Record every IMAGE binding's array size, insertion-sorted ascending for the same reason: a write
-    * that overflows one binding continues into the NEXT binding number, so the lookup walks upwards.
-    * Only the image types, because they are the only descriptors this wire carries per array element. */
+   /* Record every wire-representable binding. A write needs the array boundary when it spills into the
+    * next binding; a descriptor copy also needs the source type because VkCopyDescriptorSet omits it. */
    for (uint32_t i = 0; i < pCreateInfo->bindingCount; i++) {
       const VkDescriptorSetLayoutBinding *b = &pCreateInfo->pBindings[i];
-      if (b->descriptorType != VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER &&
-          b->descriptorType != VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE &&
-          b->descriptorType != VK_DESCRIPTOR_TYPE_SAMPLER)
+      switch (b->descriptorType) {
+      case VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER:
+      case VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE:
+      case VK_DESCRIPTOR_TYPE_SAMPLER:
+      case VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER:
+      case VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC:
+      case VK_DESCRIPTOR_TYPE_STORAGE_BUFFER:
+      case VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC:
+         break;
+      default:
          continue;
+      }
       if (b->descriptorCount == 0)
          continue;
-      if (l->array_count >= INFINIGPU_MAX_SET_TEXTURES) {
-         /* More distinct image bindings in one set than a forwarded draw can carry textures, so the
-          * ones past the cap have no slot on the wire either. Missing their SIZE only costs the spill
-          * boundary, which is why this is a weaker report than the dynamic-binding one above. */
-         IGPU_UNIMPLEMENTED_ONCE("more image bindings in one set than a forwarded draw can carry",
-                                 "a write spilling past the last recorded binding stays on it");
-         break;
-      }
-      uint32_t at = l->array_count;
-      while (at > 0 && l->arrays[at - 1].binding > b->binding) {
-         l->arrays[at] = l->arrays[at - 1];
+      uint32_t at = l->binding_count;
+      while (at > 0 && l->bindings[at - 1].binding > b->binding) {
+         l->bindings[at] = l->bindings[at - 1];
          at--;
       }
-      l->arrays[at] = (struct infinigpu_layout_array){
+      uint32_t immutable_sampler_offset = UINT32_MAX;
+      if ((b->descriptorType == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER ||
+           b->descriptorType == VK_DESCRIPTOR_TYPE_SAMPLER) &&
+          b->pImmutableSamplers) {
+         immutable_sampler_offset = l->immutable_sampler_count;
+         for (uint32_t element = 0; element < b->descriptorCount; element++)
+            l->immutable_samplers[l->immutable_sampler_count++] =
+               infinigpu_sampler_from_handle(b->pImmutableSamplers[element]);
+      }
+      l->bindings[at] = (struct infinigpu_layout_binding){
          .binding = b->binding,
          .count = b->descriptorCount,
+         .type = b->descriptorType,
+         .immutable_sampler_offset = immutable_sampler_offset,
       };
-      l->array_count++;
+      l->binding_count++;
    }
 
    *pSetLayout = vk_descriptor_set_layout_to_handle(&l->vk);
    return VK_SUCCESS;
 }
 
-/* The array size `binding` was DECLARED with, or 0 if this layout never mentioned it (or the set was
- * allocated without one). 0 means "unknown", and every caller treats that as "no boundary here" —
- * which is right: with no declared size there is nothing to spill past. */
-static uint32_t
-infinigpu_layout_array_size(const struct infinigpu_descriptor_set_layout *l, uint32_t binding)
+/* The supported binding metadata the layout declared, or NULL when the wire cannot represent it. */
+static const struct infinigpu_layout_binding *
+infinigpu_layout_binding(const struct infinigpu_descriptor_set_layout *l, uint32_t binding)
 {
    if (!l)
+      return NULL;
+   for (uint32_t i = 0; i < l->binding_count; i++)
+      if (l->bindings[i].binding == binding)
+         return &l->bindings[i];
+   return NULL;
+}
+
+/* Immutable samplers belong to the layout, not to update payloads. Return the layout-owned sampler for
+ * one declared array element; NULL means this binding has mutable sampler state. */
+static struct infinigpu_sampler *
+infinigpu_layout_immutable_sampler(const struct infinigpu_descriptor_set_layout *layout,
+                                    uint32_t binding, uint32_t element)
+{
+   const struct infinigpu_layout_binding *meta = infinigpu_layout_binding(layout, binding);
+   if (!meta || element >= meta->count || meta->immutable_sampler_offset == UINT32_MAX ||
+       meta->immutable_sampler_offset > layout->immutable_sampler_count ||
+       element >= layout->immutable_sampler_count - meta->immutable_sampler_offset)
+      return NULL;
+   return layout->immutable_samplers[meta->immutable_sampler_offset + element];
+}
+
+/* Resolve one location while advancing a descriptor run. Crossing an array boundary is permitted only
+ * through immediately consecutive declared bindings; a hole is not an implicit unbounded array. The
+ * caller separately verifies that the run's initial array element belongs to its initial binding. */
+static bool
+infinigpu_descriptor_location(const struct infinigpu_descriptor_set_layout *layout,
+                              uint32_t *binding, uint32_t *element)
+{
+   while (true) {
+      const struct infinigpu_layout_binding *meta =
+         infinigpu_layout_binding(layout, *binding);
+      if (!meta)
+         return false;
+      if (*element < meta->count)
+         return true;
+      *element -= meta->count;
+      if (*binding == UINT32_MAX)
+         return false;
+      (*binding)++;
+   }
+}
+
+/* Validate a complete write/template run before touching captured state. Vulkan requires every binding
+ * crossed by a descriptor run to have the same descriptor type; checking the whole run up front makes
+ * malformed updates fail atomically instead of rewriting a valid prefix before encountering a hole or
+ * a different descriptor class. */
+static bool
+infinigpu_descriptor_run_supported(const struct infinigpu_descriptor_set_layout *layout,
+                                   VkDescriptorType type, uint32_t binding,
+                                   uint32_t element, uint32_t count)
+{
+   if (count == 0)
+      return true;
+   const struct infinigpu_layout_binding *initial =
+      infinigpu_layout_binding(layout, binding);
+   if (infinigpu_descriptor_pool_type_index(type) < 0 || !initial ||
+       element >= initial->count)
+      return false;
+
+   for (uint32_t i = 0; i < count; i++) {
+      if (!infinigpu_descriptor_location(layout, &binding, &element))
+         return false;
+      const struct infinigpu_layout_binding *meta =
+         infinigpu_layout_binding(layout, binding);
+      if (!meta || meta->type != type)
+         return false;
+      if (element == UINT32_MAX)
+         return i + 1u == count;
+      element++;
+   }
+   return true;
+}
+
+static size_t
+infinigpu_descriptor_payload_size(VkDescriptorType type)
+{
+   switch (type) {
+   case VK_DESCRIPTOR_TYPE_SAMPLER:
+   case VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER:
+   case VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE:
+      return sizeof(VkDescriptorImageInfo);
+   case VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER:
+   case VK_DESCRIPTOR_TYPE_STORAGE_BUFFER:
+   case VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC:
+   case VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC:
+      return sizeof(VkDescriptorBufferInfo);
+   default:
       return 0;
-   for (uint32_t i = 0; i < l->array_count; i++)
-      if (l->arrays[i].binding == binding)
-         return l->arrays[i].count;
-   return 0;
+   }
+}
+
+/* Compare two declaration-time destination runs after each has been validated against the layout. */
+static bool
+infinigpu_descriptor_template_declarations_overlap(
+   const struct infinigpu_descriptor_set_layout *layout,
+   const VkDescriptorUpdateTemplateEntry *a,
+   const VkDescriptorUpdateTemplateEntry *b)
+{
+   uint32_t a_binding = a->dstBinding;
+   uint32_t a_element = a->dstArrayElement;
+   for (uint32_t a_i = 0; a_i < a->descriptorCount; a_i++) {
+      if (!infinigpu_descriptor_location(layout, &a_binding, &a_element))
+         return true;
+
+      uint32_t b_binding = b->dstBinding;
+      uint32_t b_element = b->dstArrayElement;
+      for (uint32_t b_i = 0; b_i < b->descriptorCount; b_i++) {
+         if (!infinigpu_descriptor_location(layout, &b_binding, &b_element))
+            return true;
+         if (a_binding == b_binding && a_element == b_element)
+            return true;
+         b_element++;
+      }
+      a_element++;
+   }
+   return false;
+}
+
+/* The common Vulkan runtime accepts every template mode and merely stores its declarations. This
+ * driver has no push-descriptor state and can only replay entries into its fixed captured set layout,
+ * so reject incompatible or structurally unsafe templates before allocating a persistent object. */
+VKAPI_ATTR VkResult VKAPI_CALL
+infinigpu_CreateDescriptorUpdateTemplate(
+   VkDevice _device, const VkDescriptorUpdateTemplateCreateInfo *pCreateInfo,
+   const VkAllocationCallbacks *pAllocator,
+   VkDescriptorUpdateTemplate *pDescriptorUpdateTemplate)
+{
+   VK_FROM_HANDLE(infinigpu_device, dev, _device);
+   if (!pDescriptorUpdateTemplate)
+      return vk_error(dev, VK_ERROR_FEATURE_NOT_PRESENT);
+
+   *pDescriptorUpdateTemplate = VK_NULL_HANDLE;
+   if (pCreateInfo->descriptorUpdateEntryCount &&
+       !pCreateInfo->pDescriptorUpdateEntries)
+      return vk_error(dev, VK_ERROR_FEATURE_NOT_PRESENT);
+
+   /* Push-template creation ignores descriptorSetLayout, so do not even decode that field until the
+    * supported ordinary-set mode has been established. */
+   if (pCreateInfo->templateType != VK_DESCRIPTOR_UPDATE_TEMPLATE_TYPE_DESCRIPTOR_SET)
+      return vk_error(dev, VK_ERROR_FEATURE_NOT_PRESENT);
+
+   VK_FROM_HANDLE(infinigpu_descriptor_set_layout, layout,
+                  pCreateInfo->descriptorSetLayout);
+   if (!layout)
+      return vk_error(dev, VK_ERROR_FEATURE_NOT_PRESENT);
+
+   for (uint32_t i = 0; i < pCreateInfo->descriptorUpdateEntryCount; i++) {
+      const VkDescriptorUpdateTemplateEntry *entry =
+         &pCreateInfo->pDescriptorUpdateEntries[i];
+      const size_t payload_size =
+         infinigpu_descriptor_payload_size(entry->descriptorType);
+      if (!infinigpu_descriptor_run_supported(layout, entry->descriptorType,
+                                              entry->dstBinding,
+                                              entry->dstArrayElement,
+                                              entry->descriptorCount) ||
+          !infinigpu_descriptor_template_entry_fits(
+             entry->offset, entry->stride, entry->descriptorCount, payload_size))
+         return vk_error(dev, VK_ERROR_FEATURE_NOT_PRESENT);
+
+      for (uint32_t prior = 0; prior < i; prior++) {
+         if (infinigpu_descriptor_template_declarations_overlap(
+                layout, &pCreateInfo->pDescriptorUpdateEntries[prior], entry))
+            return vk_error(dev, VK_ERROR_FEATURE_NOT_PRESENT);
+      }
+   }
+
+   return vk_common_CreateDescriptorUpdateTemplate(
+      _device, pCreateInfo, pAllocator, pDescriptorUpdateTemplate);
 }
 
 VKAPI_ATTR void VKAPI_CALL
@@ -134,33 +461,19 @@ infinigpu_DestroyDescriptorSetLayout(VkDevice _device, VkDescriptorSetLayout _la
    vk_descriptor_set_layout_unref(&dev->vk, layout);
 }
 
-/* Core Vulkan 1.1.  zink calls this UNCHECKED when it builds a set layout for a
- * shader's resources at first draw — leaving it NULL is a jump-to-0 SIGSEGV on
- * the zink thread.  We back layouts with runtime bookkeeping only (types come
- * from the writes, our per-stage limits are all 1024), so every layout zink can
- * describe is supported; just report that and echo any variable-count request. */
+/* Core Vulkan 1.1. zink calls this unchecked when it builds a set layout for a shader's resources.
+ * Keep the entrypoint present, but report only the fixed layouts CreateDescriptorSetLayout accepts. */
 VKAPI_ATTR void VKAPI_CALL
 infinigpu_GetDescriptorSetLayoutSupport(VkDevice _device,
                                         const VkDescriptorSetLayoutCreateInfo *pCreateInfo,
                                         VkDescriptorSetLayoutSupport *pSupport)
 {
-   const VkDescriptorSetLayoutBindingFlagsCreateInfo *variable_flags =
-      vk_find_struct_const(pCreateInfo->pNext,
-                           DESCRIPTOR_SET_LAYOUT_BINDING_FLAGS_CREATE_INFO);
    VkDescriptorSetVariableDescriptorCountLayoutSupport *variable_count =
       vk_find_struct(pSupport->pNext,
                      DESCRIPTOR_SET_VARIABLE_DESCRIPTOR_COUNT_LAYOUT_SUPPORT);
-   if (variable_count) {
+   if (variable_count)
       variable_count->maxVariableDescriptorCount = 0;
-      if (variable_flags) {
-         for (unsigned i = 0; i < variable_flags->bindingCount; i++) {
-            if (variable_flags->pBindingFlags[i] &
-                VK_DESCRIPTOR_BINDING_VARIABLE_DESCRIPTOR_COUNT_BIT)
-               variable_count->maxVariableDescriptorCount = 1024;
-         }
-      }
-   }
-   pSupport->supported = VK_TRUE;
+   pSupport->supported = infinigpu_descriptor_layout_mode_supported(pCreateInfo);
 }
 
 /* ------------------------------------------------------------ sampler */
@@ -170,6 +483,10 @@ infinigpu_CreateSampler(VkDevice _device, const VkSamplerCreateInfo *pCreateInfo
                         const VkAllocationCallbacks *pAllocator, VkSampler *pSampler)
 {
    VK_FROM_HANDLE(infinigpu_device, dev, _device);
+   if (!pSampler)
+      return vk_error(dev, VK_ERROR_FEATURE_NOT_PRESENT);
+
+   *pSampler = VK_NULL_HANDLE;
    struct infinigpu_sampler *s =
       vk_sampler_create(&dev->vk, pCreateInfo, pAllocator, sizeof(*s));
    if (!s)
@@ -320,6 +637,10 @@ infinigpu_CreateSamplerYcbcrConversion(VkDevice _device,
                                        VkSamplerYcbcrConversion *pYcbcrConversion)
 {
    VK_FROM_HANDLE(infinigpu_device, dev, _device);
+   if (!pYcbcrConversion)
+      return vk_error(dev, VK_ERROR_FORMAT_NOT_SUPPORTED);
+
+   *pYcbcrConversion = VK_NULL_HANDLE;
    const VkComponentMapping *m = &pCreateInfo->components;
 
    /* format == UNDEFINED is the Android external-format case (VkExternalFormatANDROID carries the
@@ -369,13 +690,49 @@ infinigpu_DestroySampler(VkDevice _device, VkSampler _sampler,
 
 /* ------------------------------------------------------------ descriptor pool + sets */
 
+static bool
+infinigpu_descriptor_pool_capacities(
+   const VkDescriptorPoolCreateInfo *info,
+   uint64_t capacities[INFINIGPU_DESCRIPTOR_POOL_TYPE_COUNT])
+{
+   memset(capacities, 0,
+          sizeof(uint64_t) * INFINIGPU_DESCRIPTOR_POOL_TYPE_COUNT);
+   if (info->poolSizeCount > 0 && !info->pPoolSizes)
+      return false;
+
+   for (uint32_t i = 0; i < info->poolSizeCount; i++) {
+      const VkDescriptorPoolSize *size = &info->pPoolSizes[i];
+      const int type_index = infinigpu_descriptor_pool_type_index(size->type);
+      if (type_index < 0 || size->descriptorCount == 0 ||
+          size->descriptorCount > UINT64_MAX - capacities[type_index])
+         return false;
+      capacities[type_index] += size->descriptorCount;
+   }
+   return true;
+}
+
+static const VkAllocationCallbacks *
+infinigpu_descriptor_pool_allocator(const struct infinigpu_descriptor_pool *pool)
+{
+   return pool->has_allocator ? &pool->allocator : NULL;
+}
+
 static void
 infinigpu_free_set(struct infinigpu_device *dev, struct infinigpu_descriptor_set *set)
 {
+   struct infinigpu_descriptor_pool *pool = set->pool;
    list_del(&set->link);
-   if (set->layout)
+   if (pool->allocated_sets > 0)
+      pool->allocated_sets--;
+   if (set->layout) {
+      for (uint32_t type = 0; type < INFINIGPU_DESCRIPTOR_POOL_TYPE_COUNT; type++) {
+         const uint64_t count = set->layout->pool_descriptors[type];
+         pool->descriptor_used[type] =
+            count <= pool->descriptor_used[type] ? pool->descriptor_used[type] - count : 0;
+      }
       vk_descriptor_set_layout_unref(&dev->vk, &set->layout->vk);
-   vk_object_free(&dev->vk, NULL, set);
+   }
+   vk_object_free(&dev->vk, infinigpu_descriptor_pool_allocator(pool), set);
 }
 
 VKAPI_ATTR VkResult VKAPI_CALL
@@ -385,14 +742,30 @@ infinigpu_CreateDescriptorPool(VkDevice _device,
                                VkDescriptorPool *pDescriptorPool)
 {
    VK_FROM_HANDLE(infinigpu_device, dev, _device);
+   if (!pDescriptorPool)
+      return vk_error(dev, VK_ERROR_FEATURE_NOT_PRESENT);
+
    IGPU_TRACE("CreateDescriptorPool: maxSets=%u flags=0x%x", pCreateInfo->maxSets,
               pCreateInfo->flags);
+   *pDescriptorPool = VK_NULL_HANDLE;
+   uint64_t capacities[INFINIGPU_DESCRIPTOR_POOL_TYPE_COUNT];
+   if (!infinigpu_descriptor_pool_mode_supported(pCreateInfo) ||
+       !infinigpu_descriptor_pool_capacities(pCreateInfo, capacities))
+      return vk_error(dev, VK_ERROR_FEATURE_NOT_PRESENT);
+
    struct infinigpu_descriptor_pool *pool =
       vk_object_zalloc(&dev->vk, pAllocator, sizeof(*pool), VK_OBJECT_TYPE_DESCRIPTOR_POOL);
    if (!pool)
       return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
 
    list_inithead(&pool->sets);
+   if (pAllocator) {
+      pool->allocator = *pAllocator;
+      pool->has_allocator = true;
+   }
+   pool->flags = pCreateInfo->flags;
+   pool->max_sets = pCreateInfo->maxSets;
+   memcpy(pool->descriptor_capacity, capacities, sizeof(capacities));
    *pDescriptorPool = infinigpu_descriptor_pool_to_handle(pool);
    return VK_SUCCESS;
 }
@@ -408,7 +781,13 @@ infinigpu_DestroyDescriptorPool(VkDevice _device, VkDescriptorPool _pool,
 
    list_for_each_entry_safe(struct infinigpu_descriptor_set, set, &pool->sets, link)
       infinigpu_free_set(dev, set);
-   vk_object_free(&dev->vk, pAllocator, pool);
+
+   /* The pool object and all of its child sets belong to the creation allocator. Copy callbacks to the
+    * stack before freeing the pool because their stored value lives inside the object being released. */
+   const bool has_allocator = pool->has_allocator;
+   const VkAllocationCallbacks allocator = pool->allocator;
+   (void)pAllocator;
+   vk_object_free(&dev->vk, has_allocator ? &allocator : NULL, pool);
 }
 
 VKAPI_ATTR VkResult VKAPI_CALL
@@ -418,9 +797,14 @@ infinigpu_ResetDescriptorPool(VkDevice _device, VkDescriptorPool _pool,
    VK_FROM_HANDLE(infinigpu_device, dev, _device);
    VK_FROM_HANDLE(infinigpu_descriptor_pool, pool, _pool);
 
+   if (flags != 0)
+      return vk_error(dev, VK_ERROR_FEATURE_NOT_PRESENT);
+
    list_for_each_entry_safe(struct infinigpu_descriptor_set, set, &pool->sets, link)
       infinigpu_free_set(dev, set);
    list_inithead(&pool->sets);
+   pool->allocated_sets = 0;
+   memset(pool->descriptor_used, 0, sizeof(pool->descriptor_used));
    return VK_SUCCESS;
 }
 
@@ -432,18 +816,54 @@ infinigpu_AllocateDescriptorSets(VkDevice _device,
    VK_FROM_HANDLE(infinigpu_device, dev, _device);
    VK_FROM_HANDLE(infinigpu_descriptor_pool, pool, pAllocateInfo->descriptorPool);
 
+   const VkDescriptorSetVariableDescriptorCountAllocateInfo *variable_counts =
+      vk_find_struct_const(pAllocateInfo->pNext,
+                           DESCRIPTOR_SET_VARIABLE_DESCRIPTOR_COUNT_ALLOCATE_INFO);
+   if (variable_counts)
+      return vk_error(dev, VK_ERROR_FEATURE_NOT_PRESENT);
+   if (pAllocateInfo->descriptorSetCount > 0 &&
+       (!pAllocateInfo->pSetLayouts || !pDescriptorSets))
+      return vk_error(dev, VK_ERROR_OUT_OF_POOL_MEMORY);
+
+   uint64_t required[INFINIGPU_DESCRIPTOR_POOL_TYPE_COUNT] = {0};
+   if (pAllocateInfo->descriptorSetCount > pool->max_sets - pool->allocated_sets)
+      return vk_error(dev, VK_ERROR_OUT_OF_POOL_MEMORY);
+   for (uint32_t i = 0; i < pAllocateInfo->descriptorSetCount; i++) {
+      struct infinigpu_descriptor_set_layout *layout =
+         infinigpu_descriptor_set_layout_from_handle(pAllocateInfo->pSetLayouts[i]);
+      if (!layout)
+         return vk_error(dev, VK_ERROR_OUT_OF_POOL_MEMORY);
+      for (uint32_t type = 0; type < INFINIGPU_DESCRIPTOR_POOL_TYPE_COUNT; type++) {
+         if (layout->pool_descriptors[type] > UINT64_MAX - required[type])
+            return vk_error(dev, VK_ERROR_OUT_OF_POOL_MEMORY);
+         required[type] += layout->pool_descriptors[type];
+      }
+   }
+   for (uint32_t type = 0; type < INFINIGPU_DESCRIPTOR_POOL_TYPE_COUNT; type++) {
+      if (required[type] > pool->descriptor_capacity[type] - pool->descriptor_used[type])
+         return vk_error(dev, VK_ERROR_OUT_OF_POOL_MEMORY);
+   }
+
+   /* Keep the output deterministic on every failure path. More importantly, this makes the handles
+    * themselves a transaction log: only entries installed by this call can participate in rollback. */
+   for (uint32_t i = 0; i < pAllocateInfo->descriptorSetCount; i++)
+      pDescriptorSets[i] = VK_NULL_HANDLE;
+
    uint32_t i;
    for (i = 0; i < pAllocateInfo->descriptorSetCount; i++) {
       struct infinigpu_descriptor_set *set =
-         vk_object_zalloc(&dev->vk, NULL, sizeof(*set), VK_OBJECT_TYPE_DESCRIPTOR_SET);
+         vk_object_zalloc(&dev->vk, infinigpu_descriptor_pool_allocator(pool), sizeof(*set),
+                          VK_OBJECT_TYPE_DESCRIPTOR_SET);
       if (!set) {
-         /* Roll back the sets allocated so far, per the spec's all-or-nothing contract. */
+         /* `infinigpu_free_set` reverses the list insertion, layout reference, maxSets charge, and every
+          * per-type descriptor charge. Walk only the successfully installed prefix so a failed batch is
+          * indistinguishable from one that was never attempted. */
          for (uint32_t j = 0; j < i; j++) {
             VK_FROM_HANDLE(infinigpu_descriptor_set, s, pDescriptorSets[j]);
             infinigpu_free_set(dev, s);
             pDescriptorSets[j] = VK_NULL_HANDLE;
          }
-         return vk_error(dev, VK_ERROR_OUT_OF_POOL_MEMORY);
+         return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
       }
       set->pool = pool;
       set->texture_count = 0;
@@ -460,6 +880,9 @@ infinigpu_AllocateDescriptorSets(VkDevice _device,
       if (set->layout)
          vk_descriptor_set_layout_ref(&set->layout->vk);
       list_addtail(&set->link, &pool->sets);
+      pool->allocated_sets++;
+      for (uint32_t type = 0; type < INFINIGPU_DESCRIPTOR_POOL_TYPE_COUNT; type++)
+         pool->descriptor_used[type] += set->layout->pool_descriptors[type];
       pDescriptorSets[i] = infinigpu_descriptor_set_to_handle(set);
    }
    return VK_SUCCESS;
@@ -471,10 +894,27 @@ infinigpu_FreeDescriptorSets(VkDevice _device, VkDescriptorPool _pool,
                              const VkDescriptorSet *pDescriptorSets)
 {
    VK_FROM_HANDLE(infinigpu_device, dev, _device);
+   VK_FROM_HANDLE(infinigpu_descriptor_pool, pool, _pool);
+   if (!(pool->flags & VK_DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT))
+      return vk_error(dev, VK_ERROR_FEATURE_NOT_PRESENT);
+   if (descriptorSetCount > 0 && !pDescriptorSets)
+      return vk_error(dev, VK_ERROR_FEATURE_NOT_PRESENT);
+
+   /* Validate the complete batch before unlinking anything: a foreign, null, or repeated set must not
+    * partially free an earlier entry and corrupt either pool's accounting. */
    for (uint32_t i = 0; i < descriptorSetCount; i++) {
       VK_FROM_HANDLE(infinigpu_descriptor_set, set, pDescriptorSets[i]);
-      if (set)
-         infinigpu_free_set(dev, set);
+      if (!set || set->pool != pool)
+         return vk_error(dev, VK_ERROR_FEATURE_NOT_PRESENT);
+      for (uint32_t j = 0; j < i; j++) {
+         if (pDescriptorSets[j] == pDescriptorSets[i])
+            return vk_error(dev, VK_ERROR_FEATURE_NOT_PRESENT);
+      }
+   }
+
+   for (uint32_t i = 0; i < descriptorSetCount; i++) {
+      VK_FROM_HANDLE(infinigpu_descriptor_set, set, pDescriptorSets[i]);
+      infinigpu_free_set(dev, set);
    }
    return VK_SUCCESS;
 }
@@ -490,11 +930,21 @@ infinigpu_FreeDescriptorSets(VkDevice _device, VkDescriptorPool _pool,
  * unmissable: GSK's Vulkan shaders declare `set=0/binding=0` and `set=1/binding=0` as arrays of three
  * combined image samplers, so two thirds of the descriptors the shader indexes were never written. */
 static struct infinigpu_desc_texture *
-infinigpu_tex_slot(struct infinigpu_descriptor_set *set, uint32_t binding, uint32_t element)
+infinigpu_find_tex_slot(struct infinigpu_descriptor_set *set, uint32_t binding, uint32_t element)
 {
    for (uint32_t i = 0; i < set->texture_count; i++)
       if (set->textures[i].binding == binding && set->textures[i].element == element)
          return &set->textures[i];
+   return NULL;
+}
+
+static struct infinigpu_desc_texture *
+infinigpu_tex_slot(struct infinigpu_descriptor_set *set, uint32_t binding, uint32_t element)
+{
+   struct infinigpu_desc_texture *existing =
+      infinigpu_find_tex_slot(set, binding, element);
+   if (existing)
+      return existing;
    if (set->texture_count >= INFINIGPU_MAX_SET_TEXTURES)
       return NULL;
    struct infinigpu_desc_texture *t = &set->textures[set->texture_count++];
@@ -509,11 +959,20 @@ infinigpu_tex_slot(struct infinigpu_descriptor_set *set, uint32_t binding, uint3
  * INFINIGPU_MAX_SET_UBOS distinct UBO bindings (fail-safe drop). Keyed by binding so re-writing the same
  * binding updates in place and distinct bindings (MVP@0, colour@4) each keep their own slot. */
 static struct infinigpu_desc_ubo *
-infinigpu_ubo_slot(struct infinigpu_descriptor_set *set, uint32_t binding)
+infinigpu_find_ubo_slot(struct infinigpu_descriptor_set *set, uint32_t binding)
 {
    for (uint32_t i = 0; i < set->ubo_count; i++)
       if (set->ubos[i].binding == binding)
          return &set->ubos[i];
+   return NULL;
+}
+
+static struct infinigpu_desc_ubo *
+infinigpu_ubo_slot(struct infinigpu_descriptor_set *set, uint32_t binding)
+{
+   struct infinigpu_desc_ubo *existing = infinigpu_find_ubo_slot(set, binding);
+   if (existing)
+      return existing;
    if (set->ubo_count >= INFINIGPU_MAX_SET_UBOS)
       return NULL;
    struct infinigpu_desc_ubo *u = &set->ubos[set->ubo_count++];
@@ -530,8 +989,9 @@ infinigpu_ubo_slot(struct infinigpu_descriptor_set *set, uint32_t binding)
  * path may dereference it: a set outlives the buffers it names, and `struct infinigpu_desc_ubo`
  * carries the crash that proves it.
  *
- * Returns false when the write names no readable bytes, which every caller treats as "leave the slot
- * as it was" rather than recording a half-resolved descriptor. */
+ * Returns false when the descriptor is unbound, empty, or escapes either its logical VkBuffer or the
+ * actual allocation/mapping. Callers clear an existing matching slot before resolving a replacement,
+ * so failure cannot silently keep forwarding bytes captured by an older descriptor write. */
 static bool
 infinigpu_resolve_desc_buffer(const VkDescriptorBufferInfo *buf, const uint8_t **base_out,
                               uint32_t *avail_out, uint32_t *range_out)
@@ -540,17 +1000,22 @@ infinigpu_resolve_desc_buffer(const VkDescriptorBufferInfo *buf, const uint8_t *
    *avail_out = 0;
    *range_out = 0;
    const struct infinigpu_buffer *b = infinigpu_buffer_from_handle(buf->buffer);
-   if (!b || !b->map || buf->offset >= b->total_size)
+   if (!b || !b->mem || !b->map || !b->mem->map)
       return false;
+
+   uint64_t avail = 0;
+   uint64_t range = 0;
+   if (!infinigpu_descriptor_buffer_range_fits(
+          b->total_size, b->mem->vk.size, b->mem->map_size, b->offset,
+          buf->offset, buf->range, buf->range == VK_WHOLE_SIZE, &avail, &range) ||
+       range > UINT32_MAX)
+      return false;
+
    /* b->map already includes the BindBufferMemory bind offset, so add ONLY the write's offset —
-    * never double-count. */
-   const uint64_t avail = b->total_size - buf->offset;
+    * never double-count. The predicate above proved that complete range is inside both mappings. */
    *base_out = (const uint8_t *)b->map + buf->offset;
-   *avail_out = (avail > UINT32_MAX) ? UINT32_MAX : (uint32_t)avail;
-   /* VK_WHOLE_SIZE and an explicit range reaching the end of the buffer mean the same thing to every
-    * reader downstream, and both spell themselves 0 ⇒ "all of avail". A range WIDER than the buffer is
-    * a non-conformant app: it clamps against `avail` at capture, and is never forwarded verbatim. */
-   *range_out = (buf->range == VK_WHOLE_SIZE || buf->range > UINT32_MAX) ? 0u : (uint32_t)buf->range;
+   *avail_out = avail > UINT32_MAX ? UINT32_MAX : (uint32_t)avail;
+   *range_out = buf->range == VK_WHOLE_SIZE ? 0u : (uint32_t)range;
    return true;
 }
 
@@ -614,36 +1079,62 @@ infinigpu_apply_descriptor(struct infinigpu_descriptor_set *set, VkDescriptorTyp
 {
    switch (type) {
    case VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER: {
-      if (!img)
-         break;
-      struct infinigpu_desc_texture *t = infinigpu_tex_slot(set, dstBinding, element);
-      if (!t)
-         break;
-      if (img->imageView)
-         t->image = infinigpu_image_view_from_handle(img->imageView);
-      if (img->sampler)
-         t->sampler = infinigpu_sampler_from_handle(img->sampler);
+      struct infinigpu_image_view *image =
+         img && img->imageView ? infinigpu_image_view_from_handle(img->imageView) : NULL;
+      struct infinigpu_sampler *sampler =
+         img && img->sampler ? infinigpu_sampler_from_handle(img->sampler) : NULL;
+      struct infinigpu_sampler *immutable =
+         infinigpu_layout_immutable_sampler(set->layout, dstBinding, element);
+      sampler = infinigpu_descriptor_sampler_capture_rewrite(sampler, immutable);
+      struct infinigpu_desc_texture *t =
+         infinigpu_find_tex_slot(set, dstBinding, element);
+      if (!t && (image || sampler))
+         t = infinigpu_tex_slot(set, dstBinding, element);
+      if (t) {
+         t->image = infinigpu_descriptor_image_capture_rewrite(t->image, image, true);
+         t->sampler = infinigpu_descriptor_image_capture_rewrite(t->sampler, sampler, true);
+      }
       break;
    }
    case VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE: {
-      if (!img || !img->imageView)
-         break;
-      struct infinigpu_desc_texture *t = infinigpu_tex_slot(set, dstBinding, element);
-      if (t)
-         t->image = infinigpu_image_view_from_handle(img->imageView);
+      struct infinigpu_image_view *image =
+         img && img->imageView ? infinigpu_image_view_from_handle(img->imageView) : NULL;
+      struct infinigpu_desc_texture *t =
+         infinigpu_find_tex_slot(set, dstBinding, element);
+      if (!t && image)
+         t = infinigpu_tex_slot(set, dstBinding, element);
+      if (t) {
+         t->image = infinigpu_descriptor_image_capture_rewrite(t->image, image, true);
+         /* A separate immutable sampler at the next binding supplies this sampled image's sampler
+          * without ever appearing in a VkWriteDescriptorSet payload. */
+         if (dstBinding != UINT32_MAX) {
+            struct infinigpu_sampler *immutable =
+               infinigpu_layout_immutable_sampler(set->layout, dstBinding + 1u, element);
+            if (immutable)
+               t->sampler = immutable;
+         }
+      }
       break;
    }
    case VK_DESCRIPTOR_TYPE_SAMPLER: {
       /* A separate sampler pairs with the image one binding lower (host layout: image@b, sampler@b+1). */
-      if (!img || !img->sampler || dstBinding == 0)
+      if (dstBinding == 0)
          break;
-      struct infinigpu_desc_texture *t = infinigpu_tex_slot(set, dstBinding - 1, element);
+      struct infinigpu_sampler *sampler =
+         img && img->sampler ? infinigpu_sampler_from_handle(img->sampler) : NULL;
+      struct infinigpu_sampler *immutable =
+         infinigpu_layout_immutable_sampler(set->layout, dstBinding, element);
+      sampler = infinigpu_descriptor_sampler_capture_rewrite(sampler, immutable);
+      struct infinigpu_desc_texture *t =
+         infinigpu_find_tex_slot(set, dstBinding - 1, element);
+      if (!t && sampler)
+         t = infinigpu_tex_slot(set, dstBinding - 1, element);
       if (t)
-         t->sampler = infinigpu_sampler_from_handle(img->sampler);
+         t->sampler = infinigpu_descriptor_image_capture_rewrite(t->sampler, sampler, true);
       break;
    }
    case VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER:
-   case VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC:
+   case VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC: {
       /* The buffer slots are keyed by binding alone: `infinigpu_desc_ubo` has no element, and the
        * wire's UBO record has no array index either. Element 0 is therefore the only one with a home,
        * and a higher element would land on top of it. Say so — an array of uniform blocks resolving
@@ -657,23 +1148,37 @@ infinigpu_apply_descriptor(struct infinigpu_descriptor_set *set, VkDescriptorTyp
       /* A UBO (per-frame matrices, a material/colour block, etc.). Keyed by binding so a set with
        * several (zink binds an MVP@0 for the VS + a colour@4 for the FS) keeps them all. The DYNAMIC
        * form differs only in where the final offset comes from: this write supplies the base, and
-       * CmdBindDescriptorSets adds the per-bind offset on top (see infinigpu_desc_ubo::dynamic). */
-      if (buf && buf->buffer) {
-         const uint8_t *base;
-         uint32_t avail, range;
-         if (!infinigpu_resolve_desc_buffer(buf, &base, &avail, &range))
+       * CmdBindDescriptorSets adds the per-bind offset on top (see infinigpu_desc_ubo::dynamic).
+       *
+       * Clear an existing slot before resolving its replacement. Invalid application input is not
+       * forwardable, but retaining the prior bytes would turn that bad write into a stale valid UBO.
+       * Do not allocate a slot for an invalid first write: that would consume the wire's binding cap. */
+      struct infinigpu_desc_ubo *u = NULL;
+      for (uint32_t i = 0; i < set->ubo_count; i++) {
+         if (set->ubos[i].binding == dstBinding) {
+            u = &set->ubos[i];
+            infinigpu_descriptor_capture_clear(&u->base, &u->avail, &u->range,
+                                               &u->dynamic);
             break;
-         struct infinigpu_desc_ubo *u = infinigpu_ubo_slot(set, dstBinding);
-         if (u) {
-            u->base = base;
-            u->avail = avail;
-            u->range = range;
-            u->dynamic = type == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC;
          }
       }
+      const uint8_t *base;
+      uint32_t avail, range;
+      if (!buf || !buf->buffer ||
+          !infinigpu_resolve_desc_buffer(buf, &base, &avail, &range))
+         break;
+      if (!u)
+         u = infinigpu_ubo_slot(set, dstBinding);
+      if (u) {
+         u->base = base;
+         u->avail = avail;
+         u->range = range;
+         u->dynamic = type == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC;
+      }
       break;
+   }
    case VK_DESCRIPTOR_TYPE_STORAGE_BUFFER:
-   case VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC:
+   case VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC: {
       /* A read-only SSBO (a DXVK structured/raw SRV, a skinning palette, per-instance data).
        * Forwarded as bytes, never written back. The DYNAMIC form, as for the UBO above, takes its
        * final offset from this write's base plus the per-bind offset CmdBindDescriptorSets supplies.
@@ -690,23 +1195,28 @@ infinigpu_apply_descriptor(struct infinigpu_descriptor_set *set, VkDescriptorTyp
                                  "every element after the first is dropped");
          break;
       }
-      if (buf && buf->buffer) {
-         if (set->ssbo_base && set->ssbo_binding != dstBinding) {
-            IGPU_UNIMPLEMENTED_ONCE("more than one STORAGE_BUFFER in a descriptor set",
-                                    "the shader reads the first one bound; the rest are ignored");
-            break;
-         }
-         const uint8_t *base;
-         uint32_t avail, range;
-         if (!infinigpu_resolve_desc_buffer(buf, &base, &avail, &range))
-            break;
-         set->ssbo_base = base;
-         set->ssbo_avail = avail;
-         set->ssbo_range = range;
-         set->ssbo_binding = dstBinding;
-         set->ssbo_dynamic = type == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC;
+      /* Preserve first-binding-wins for a different binding, but clear a matching binding before
+       * resolving its replacement so an invalid rewrite cannot leave the old SSBO active. */
+      if (set->ssbo_base && set->ssbo_binding != dstBinding) {
+         IGPU_UNIMPLEMENTED_ONCE("more than one STORAGE_BUFFER in a descriptor set",
+                                 "the shader reads the first one bound; the rest are ignored");
+         break;
       }
+      if (set->ssbo_binding == dstBinding)
+         infinigpu_descriptor_capture_clear(&set->ssbo_base, &set->ssbo_avail,
+                                            &set->ssbo_range, &set->ssbo_dynamic);
+      const uint8_t *base;
+      uint32_t avail, range;
+      if (!buf || !buf->buffer ||
+          !infinigpu_resolve_desc_buffer(buf, &base, &avail, &range))
+         break;
+      set->ssbo_base = base;
+      set->ssbo_avail = avail;
+      set->ssbo_range = range;
+      set->ssbo_binding = dstBinding;
+      set->ssbo_dynamic = type == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC;
       break;
+   }
    default:
       /* Types the forwarded wire has no record for: STORAGE_IMAGE, the texel buffers,
        * INPUT_ATTACHMENT. The shader will read whatever the binding held before — announce it rather
@@ -716,34 +1226,220 @@ infinigpu_apply_descriptor(struct infinigpu_descriptor_set *set, VkDescriptorTyp
    }
 }
 
-/* Apply ONE write's whole run of `count` descriptors, starting at (`dstBinding`, `dstArrayElement`).
- *
- * Vulkan does not define a write as landing on a single binding. `descriptorCount` elements are
- * consumed from `dstArrayElement` onwards, and when they run past the END of `dstBinding`'s declared
- * array the remainder CONTINUES at element 0 of `dstBinding + 1`, and so on — so one write can cover
- * several bindings. The layout is the only thing that knows where those boundaries are, which is why
- * `infinigpu_layout_array_size` exists; a binding it has no size for has no boundary either, so the
- * run simply keeps counting up inside it.
- *
- * `pImageInfo` and `pBufferInfo` are arrays of `count` when the descriptor type reads them, so element
- * `i` of the run reads element `i` of the array. Only the one matching the type is dereferenced. */
+/* Vulkan forbids overlapping source and destination ranges when a copy stays in one set. Detect
+ * overlap by logical (binding, array element), rather than binding-number arithmetic: a legal run may
+ * cross adjacent bindings whose descriptor counts differ. Both runs have already been preflighted, so
+ * every location walk below must succeed and their bounded layout capacities keep this comparison tiny. */
+static bool
+infinigpu_descriptor_runs_overlap(const struct infinigpu_descriptor_set_layout *layout,
+                                  uint32_t src_binding, uint32_t src_element,
+                                  uint32_t dst_binding, uint32_t dst_element,
+                                  uint32_t count)
+{
+   for (uint32_t src_i = 0; src_i < count; src_i++) {
+      if (!infinigpu_descriptor_location(layout, &src_binding, &src_element))
+         return true;
+
+      uint32_t candidate_binding = dst_binding;
+      uint32_t candidate_element = dst_element;
+      for (uint32_t dst_i = 0; dst_i < count; dst_i++) {
+         if (!infinigpu_descriptor_location(layout, &candidate_binding, &candidate_element))
+            return true;
+         if (src_binding == candidate_binding && src_element == candidate_element)
+            return true;
+         candidate_element++;
+      }
+      src_element++;
+   }
+   return false;
+}
+
+static bool
+infinigpu_descriptor_write_payload_present(VkDescriptorType type, uint32_t count,
+                                            const VkDescriptorImageInfo *img,
+                                            const VkDescriptorBufferInfo *buf)
+{
+   if (count == 0)
+      return true;
+
+   switch (type) {
+   case VK_DESCRIPTOR_TYPE_SAMPLER:
+   case VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER:
+   case VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE:
+      return img != NULL;
+   case VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER:
+   case VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC:
+   case VK_DESCRIPTOR_TYPE_STORAGE_BUFFER:
+   case VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC:
+      return buf != NULL;
+   default:
+      return false;
+   }
+}
+
+/* Apply ONE already-validated write run starting at (`dstBinding`, `dstArrayElement`). Vulkan permits
+ * a run to continue through consecutive bindings, but only when every crossed binding has the same
+ * descriptor type. `pImageInfo` and `pBufferInfo` are arrays of `count`; only the one matching `type`
+ * is dereferenced. */
 static void
 infinigpu_apply_descriptor_run(struct infinigpu_descriptor_set *set, VkDescriptorType type,
                                uint32_t dstBinding, uint32_t dstArrayElement, uint32_t count,
                                const VkDescriptorImageInfo *img,
                                const VkDescriptorBufferInfo *buf)
 {
+   if (!infinigpu_descriptor_run_supported(set->layout, type, dstBinding,
+                                           dstArrayElement, count))
+      return;
+
    uint32_t binding = dstBinding;
    uint32_t element = dstArrayElement;
    for (uint32_t i = 0; i < count; i++) {
-      uint32_t size;
-      while ((size = infinigpu_layout_array_size(set->layout, binding)) != 0 && element >= size) {
-         binding++;
-         element = 0;
-      }
+      if (!infinigpu_descriptor_location(set->layout, &binding, &element))
+         return;
       infinigpu_apply_descriptor(set, type, binding, element, img ? &img[i] : NULL,
                                  buf ? &buf[i] : NULL);
+      if (element == UINT32_MAX)
+         return;
       element++;
+   }
+}
+
+/* Copy one already-resolved capture. No VkBuffer/VkImageView handle is dereferenced here: descriptor
+ * copies remain valid after the source write's resource handle was destroyed, just like ordinary set
+ * use. A missing source capture is a null descriptor and therefore clears the destination component. */
+static void
+infinigpu_copy_descriptor(struct infinigpu_descriptor_set *dst,
+                          uint32_t dst_binding, uint32_t dst_element,
+                          struct infinigpu_descriptor_set *src,
+                          uint32_t src_binding, uint32_t src_element,
+                          VkDescriptorType type)
+{
+   switch (type) {
+   case VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER:
+   case VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE:
+   case VK_DESCRIPTOR_TYPE_SAMPLER: {
+      if (type == VK_DESCRIPTOR_TYPE_SAMPLER && (src_binding == 0 || dst_binding == 0))
+         return;
+      const uint32_t src_key = type == VK_DESCRIPTOR_TYPE_SAMPLER ? src_binding - 1u : src_binding;
+      const uint32_t dst_key = type == VK_DESCRIPTOR_TYPE_SAMPLER ? dst_binding - 1u : dst_binding;
+      struct infinigpu_desc_texture *src_tex =
+         infinigpu_find_tex_slot(src, src_key, src_element);
+      struct infinigpu_sampler *immutable =
+         type != VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE ?
+            infinigpu_layout_immutable_sampler(dst->layout, dst_binding, dst_element) : NULL;
+      struct infinigpu_desc_texture *dst_tex =
+         infinigpu_find_tex_slot(dst, dst_key, dst_element);
+      if (!dst_tex && (src_tex || immutable))
+         dst_tex = infinigpu_tex_slot(dst, dst_key, dst_element);
+      if (!dst_tex)
+         return;
+      if (type != VK_DESCRIPTOR_TYPE_SAMPLER)
+         dst_tex->image = src_tex ? src_tex->image : NULL;
+      if (type != VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE)
+         dst_tex->sampler = infinigpu_descriptor_sampler_capture_rewrite(
+            src_tex ? src_tex->sampler : NULL, immutable);
+      else if (dst_binding != UINT32_MAX) {
+         /* Copying a separate sampled image does not copy its adjacent sampler binding, but an immutable
+          * sampler there is layout state and therefore already applies to the destination image. */
+         immutable = infinigpu_layout_immutable_sampler(
+            dst->layout, dst_binding + 1u, dst_element);
+         if (immutable)
+            dst_tex->sampler = immutable;
+      }
+      break;
+   }
+   case VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER:
+   case VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC: {
+      if (src_element != 0 || dst_element != 0) {
+         IGPU_UNIMPLEMENTED_ONCE("an ARRAY of uniform buffers in a descriptor copy",
+                                 "every element after the first is dropped");
+         return;
+      }
+      const struct infinigpu_desc_ubo *src_ubo =
+         infinigpu_find_ubo_slot(src, src_binding);
+      const uint8_t *src_base = src_ubo ? src_ubo->base : NULL;
+      const uint32_t src_avail = src_ubo ? src_ubo->avail : 0;
+      const uint32_t src_range = src_ubo ? src_ubo->range : 0;
+      const bool src_dynamic = src_ubo && src_ubo->dynamic;
+      struct infinigpu_desc_ubo *dst_ubo = infinigpu_find_ubo_slot(dst, dst_binding);
+      if (!dst_ubo && src_base)
+         dst_ubo = infinigpu_ubo_slot(dst, dst_binding);
+      if (dst_ubo)
+         infinigpu_descriptor_capture_copy(&dst_ubo->base, &dst_ubo->avail,
+                                           &dst_ubo->range, &dst_ubo->dynamic,
+                                           src_base, src_avail, src_range, src_dynamic);
+      break;
+   }
+   case VK_DESCRIPTOR_TYPE_STORAGE_BUFFER:
+   case VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC:
+      if (src_element != 0 || dst_element != 0) {
+         IGPU_UNIMPLEMENTED_ONCE("an ARRAY of storage buffers in a descriptor copy",
+                                 "every element after the first is dropped");
+         return;
+      }
+      if (dst->ssbo_base && dst->ssbo_binding != dst_binding) {
+         IGPU_UNIMPLEMENTED_ONCE("more than one STORAGE_BUFFER in a descriptor set",
+                                 "the shader reads the first one bound; the rest are ignored");
+         return;
+      }
+      const bool has_source = src->ssbo_base && src->ssbo_binding == src_binding;
+      const uint8_t *src_base = has_source ? src->ssbo_base : NULL;
+      const uint32_t src_avail = has_source ? src->ssbo_avail : 0;
+      const uint32_t src_range = has_source ? src->ssbo_range : 0;
+      const bool src_dynamic = has_source && src->ssbo_dynamic;
+      if (dst->ssbo_binding == dst_binding || has_source) {
+         infinigpu_descriptor_capture_copy(&dst->ssbo_base, &dst->ssbo_avail,
+                                           &dst->ssbo_range, &dst->ssbo_dynamic,
+                                           src_base, src_avail, src_range, src_dynamic);
+         if (has_source)
+            dst->ssbo_binding = dst_binding;
+      }
+      break;
+   default:
+      infinigpu_report_unsupported_descriptor(type);
+      break;
+   }
+}
+
+static void
+infinigpu_apply_descriptor_copy(const VkCopyDescriptorSet *copy)
+{
+   VK_FROM_HANDLE(infinigpu_descriptor_set, src, copy->srcSet);
+   VK_FROM_HANDLE(infinigpu_descriptor_set, dst, copy->dstSet);
+   if (!src || !dst || copy->descriptorCount == 0)
+      return;
+
+   /* A copy is one update operation, not a sequence of independently committed elements. Resolve its
+    * declared type from the source start and preflight BOTH complete runs before touching the
+    * destination. This rejects an out-of-range starting element, a binding hole, or a type transition
+    * on either side without leaving a copied prefix installed. */
+   const struct infinigpu_layout_binding *initial =
+      infinigpu_layout_binding(src->layout, copy->srcBinding);
+   if (!initial ||
+       !infinigpu_descriptor_run_supported(src->layout, initial->type, copy->srcBinding,
+                                           copy->srcArrayElement, copy->descriptorCount) ||
+       !infinigpu_descriptor_run_supported(dst->layout, initial->type, copy->dstBinding,
+                                           copy->dstArrayElement, copy->descriptorCount) ||
+       (src == dst &&
+        infinigpu_descriptor_runs_overlap(src->layout, copy->srcBinding,
+                                          copy->srcArrayElement, copy->dstBinding,
+                                          copy->dstArrayElement, copy->descriptorCount)))
+      return;
+
+   uint32_t src_binding = copy->srcBinding;
+   uint32_t src_element = copy->srcArrayElement;
+   uint32_t dst_binding = copy->dstBinding;
+   uint32_t dst_element = copy->dstArrayElement;
+   for (uint32_t i = 0; i < copy->descriptorCount; i++) {
+      if (!infinigpu_descriptor_location(src->layout, &src_binding, &src_element) ||
+          !infinigpu_descriptor_location(dst->layout, &dst_binding, &dst_element))
+         return;
+      infinigpu_copy_descriptor(dst, dst_binding, dst_element, src, src_binding, src_element,
+                                initial->type);
+      if (src_element == UINT32_MAX || dst_element == UINT32_MAX)
+         return;
+      src_element++;
+      dst_element++;
    }
 }
 
@@ -753,6 +1449,24 @@ infinigpu_UpdateDescriptorSets(VkDevice _device, uint32_t descriptorWriteCount,
                                uint32_t descriptorCopyCount,
                                const VkCopyDescriptorSet *pDescriptorCopies)
 {
+   if ((descriptorWriteCount > 0 && !pDescriptorWrites) ||
+       (descriptorCopyCount > 0 && !pDescriptorCopies))
+      return;
+
+   /* The write array is one API call. Preflight every nonempty run and its type-specific payload before
+    * installing any capture, so a malformed later write cannot leave an earlier prefix committed. */
+   for (uint32_t w = 0; w < descriptorWriteCount; w++) {
+      const VkWriteDescriptorSet *wr = &pDescriptorWrites[w];
+      VK_FROM_HANDLE(infinigpu_descriptor_set, set, wr->dstSet);
+      if (!set || wr->descriptorCount == 0)
+         continue;
+      if (!infinigpu_descriptor_run_supported(set->layout, wr->descriptorType, wr->dstBinding,
+                                              wr->dstArrayElement, wr->descriptorCount) ||
+          !infinigpu_descriptor_write_payload_present(wr->descriptorType, wr->descriptorCount,
+                                                      wr->pImageInfo, wr->pBufferInfo))
+         return;
+   }
+
    for (uint32_t w = 0; w < descriptorWriteCount; w++) {
       const VkWriteDescriptorSet *wr = &pDescriptorWrites[w];
       VK_FROM_HANDLE(infinigpu_descriptor_set, set, wr->dstSet);
@@ -762,9 +1476,37 @@ infinigpu_UpdateDescriptorSets(VkDevice _device, uint32_t descriptorWriteCount,
                                      wr->descriptorCount, wr->pImageInfo, wr->pBufferInfo);
    }
 
-   /* Descriptor copies would move bindings between sets; unused by the apps we forward today. */
-   (void)descriptorCopyCount;
-   (void)pDescriptorCopies;
+   for (uint32_t c = 0; c < descriptorCopyCount; c++)
+      infinigpu_apply_descriptor_copy(&pDescriptorCopies[c]);
+}
+
+/* Updating one descriptor slot through multiple entries has no useful ordering guarantee for our
+ * captured snapshot. Compare logical locations after each run has been validated and reject the whole
+ * template before mutation when two entries alias the same destination. */
+static bool
+infinigpu_descriptor_template_entries_overlap(
+   const struct infinigpu_descriptor_set_layout *layout,
+   const struct vk_descriptor_template_entry *a,
+   const struct vk_descriptor_template_entry *b)
+{
+   uint32_t a_binding = a->binding;
+   uint32_t a_element = a->array_element;
+   for (uint32_t a_i = 0; a_i < a->array_count; a_i++) {
+      if (!infinigpu_descriptor_location(layout, &a_binding, &a_element))
+         return true;
+
+      uint32_t b_binding = b->binding;
+      uint32_t b_element = b->array_element;
+      for (uint32_t b_i = 0; b_i < b->array_count; b_i++) {
+         if (!infinigpu_descriptor_location(layout, &b_binding, &b_element))
+            return true;
+         if (a_binding == b_binding && a_element == b_element)
+            return true;
+         b_element++;
+      }
+      a_element++;
+   }
+   return false;
 }
 
 /* Core Vulkan 1.1.  zink's DEFAULT descriptor path: it bakes a set's writes into a template once and
@@ -780,26 +1522,47 @@ infinigpu_UpdateDescriptorSetWithTemplate(VkDevice _device, VkDescriptorSet desc
 {
    VK_FROM_HANDLE(infinigpu_descriptor_set, set, descriptorSet);
    VK_FROM_HANDLE(vk_descriptor_update_template, templ, descriptorUpdateTemplate);
-   if (!set || !templ)
+   if (!set || !templ || (templ->entry_count != 0 && !pData))
       return;
+
+   /* A template is one update operation. Validate all entries first so a malformed later entry cannot
+    * leave captures from an earlier entry installed. The common template object records payload types,
+    * but those are caller declarations and must still match this destination set's actual layout. */
+   for (uint32_t e = 0; e < templ->entry_count; e++) {
+      const struct vk_descriptor_template_entry *entry = &templ->entries[e];
+      const size_t payload_size = infinigpu_descriptor_payload_size(entry->type);
+      if (!infinigpu_descriptor_run_supported(set->layout, entry->type, entry->binding,
+                                              entry->array_element, entry->array_count) ||
+          !infinigpu_descriptor_template_entry_fits(entry->offset, entry->stride,
+                                                     entry->array_count, payload_size))
+         return;
+      if (entry->array_count != 0) {
+         const size_t last_offset = entry->offset +
+                                    (size_t)(entry->array_count - 1u) * entry->stride;
+         const size_t last_byte = last_offset + payload_size - 1u;
+         if (last_byte > UINTPTR_MAX || !pData ||
+             (uintptr_t)pData > UINTPTR_MAX - last_byte)
+            return;
+      }
+      for (uint32_t prior = 0; prior < e; prior++) {
+         if (infinigpu_descriptor_template_entries_overlap(
+                set->layout, &templ->entries[prior], entry))
+            return;
+      }
+   }
 
    for (uint32_t e = 0; e < templ->entry_count; e++) {
       const struct vk_descriptor_template_entry *entry = &templ->entries[e];
       if (entry->array_count == 0)
          continue;
       /* An entry's elements are NOT contiguous in `pData` the way a write's `pImageInfo` array is:
-       * element `i` lives at `offset + i * stride`, the caller's own packing. So the run is walked
-       * here and each element applied individually, rather than handed to
-       * `infinigpu_apply_descriptor_run` as an array — but the spill rule is the same one, so the
-       * binding/element bookkeeping mirrors it exactly. */
+       * element `i` lives at `offset + i * stride`, the caller's own packing. Walk the prevalidated run
+       * here and apply each element individually. */
       uint32_t binding = entry->binding;
       uint32_t element = entry->array_element;
       for (uint32_t i = 0; i < entry->array_count; i++) {
-         uint32_t size;
-         while ((size = infinigpu_layout_array_size(set->layout, binding)) != 0 && element >= size) {
-            binding++;
-            element = 0;
-         }
+         if (!infinigpu_descriptor_location(set->layout, &binding, &element))
+            return;
          const char *p = (const char *)pData + entry->offset + (size_t)i * entry->stride;
          infinigpu_apply_descriptor(set, entry->type, binding, element,
                                     (const VkDescriptorImageInfo *)p,

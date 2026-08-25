@@ -74,23 +74,40 @@
 
 #include "infinigpu_private.h"
 
+#include "infinigpu_copy_bounds.h"
+#include "infinigpu_query_model.h"
+
 #include "vk_alloc.h"
 #include "vk_log.h"
 
 #include <string.h>
 
-/* Vulkan writes pipeline-statistics counters in ascending bit order, one uint64 per requested
- * bit, so the number of result words is the popcount of the mask. */
-static uint32_t
-infinigpu_query_words(VkQueryType type, VkQueryPipelineStatisticFlags stats)
+/* Vulkan writes pipeline-statistics counters in ascending bit order, one uint64 per requested bit. Reject
+ * every query shape that the record-time model cannot represent before deriving allocation dimensions. */
+static bool
+infinigpu_query_pool_shape_supported(const VkQueryPoolCreateInfo *info, uint32_t *words)
 {
-   switch (type) {
+   if (!info || !words || info->flags != 0 || info->queryCount == 0)
+      return false;
+
+   switch (info->queryType) {
+   case VK_QUERY_TYPE_OCCLUSION:
+      if (info->pipelineStatistics != 0)
+         return false;
+      *words = 1;
+      return true;
    case VK_QUERY_TYPE_PIPELINE_STATISTICS:
-      return util_bitcount(stats);
+      if (!infinigpu_query_pipeline_stats_supported(info->pipelineStatistics))
+         return false;
+      *words = util_bitcount(info->pipelineStatistics);
+      return true;
    case VK_QUERY_TYPE_TRANSFORM_FEEDBACK_STREAM_EXT:
-      return 2;   /* numPrimitivesWritten, numPrimitivesNeeded */
+      if (info->pipelineStatistics != 0)
+         return false;
+      *words = 2;   /* numPrimitivesWritten, numPrimitivesNeeded */
+      return true;
    default:
-      return 1;
+      return false;
    }
 }
 
@@ -132,7 +149,8 @@ infinigpu_query_count_draw(struct infinigpu_cmd_buffer *cmd, VkPrimitiveTopology
 {
    if (!cmd->query_pool)
       return;
-   cmd->query_prims += infinigpu_primitives(topo, vertices) * (instances ? instances : 1);
+   cmd->query_prims +=
+      infinigpu_query_instanced_primitives(infinigpu_primitives(topo, vertices), instances);
 }
 
 VKAPI_ATTR VkResult VKAPI_CALL
@@ -141,19 +159,27 @@ infinigpu_CreateQueryPool(VkDevice _device, const VkQueryPoolCreateInfo *pCreate
 {
    VK_FROM_HANDLE(infinigpu_device, dev, _device);
 
-   const uint32_t words = infinigpu_query_words(pCreateInfo->queryType,
-                                                pCreateInfo->pipelineStatistics);
-   const uint32_t count = MAX2(pCreateInfo->queryCount, 1u);
+   if (!pQueryPool)
+      return vk_error(dev, VK_ERROR_INITIALIZATION_FAILED);
+   *pQueryPool = VK_NULL_HANDLE;
 
+   uint32_t words = 0;
+   size_t values_size = 0;
+   size_t availability_size = 0;
+   if (!infinigpu_query_pool_shape_supported(pCreateInfo, &words) ||
+       !infinigpu_query_pool_allocation_sizes(pCreateInfo->queryCount, words,
+                                              &values_size, &availability_size))
+      return vk_error(dev, VK_ERROR_FEATURE_NOT_PRESENT);
+
+   const uint32_t count = pCreateInfo->queryCount;
    struct infinigpu_query_pool *pool =
       vk_object_zalloc(&dev->vk, pAllocator, sizeof(*pool), VK_OBJECT_TYPE_QUERY_POOL);
    if (!pool)
       return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
 
-   pool->values = vk_zalloc2(&dev->vk.alloc, pAllocator,
-                             (size_t)count * words * sizeof(uint64_t), 8,
+   pool->values = vk_zalloc2(&dev->vk.alloc, pAllocator, values_size, 8,
                              VK_SYSTEM_ALLOCATION_SCOPE_OBJECT);
-   pool->available = vk_zalloc2(&dev->vk.alloc, pAllocator, count * sizeof(bool), 8,
+   pool->available = vk_zalloc2(&dev->vk.alloc, pAllocator, availability_size, 8,
                                 VK_SYSTEM_ALLOCATION_SCOPE_OBJECT);
    if (!pool->values || !pool->available) {
       vk_free2(&dev->vk.alloc, pAllocator, pool->values);
@@ -194,9 +220,8 @@ infinigpu_DestroyQueryPool(VkDevice _device, VkQueryPool _pool,
 static void
 infinigpu_query_reset(struct infinigpu_query_pool *pool, uint32_t first, uint32_t count)
 {
-   if (first >= pool->count)
+   if (!infinigpu_counted_range_fits(pool->count, first, count))
       return;
-   count = MIN2(count, pool->count - first);
    memset(&pool->values[(size_t)first * pool->words], 0,
           (size_t)count * pool->words * sizeof(uint64_t));
    memset(&pool->available[first], 0, count * sizeof(bool));
@@ -215,10 +240,14 @@ VKAPI_ATTR void VKAPI_CALL
 infinigpu_CmdResetQueryPool(VkCommandBuffer commandBuffer, VkQueryPool _pool,
                             uint32_t firstQuery, uint32_t queryCount)
 {
+   VK_FROM_HANDLE(infinigpu_cmd_buffer, cmd, commandBuffer);
    VK_FROM_HANDLE(infinigpu_query_pool, pool, _pool);
    /* The results are produced at record time, so the reset takes effect at record time too —
-    * the same point in the stream the GPU would have applied it. */
-   if (pool)
+    * the same point in the stream the GPU would have applied it. Do not clear the slot whose
+    * accumulator is open: a later matching end must publish one coherent begin/end bracket. */
+   if (cmd && pool &&
+       infinigpu_query_reset_allowed(cmd->query_pool != NULL, cmd->query_pool == pool,
+                                     cmd->query_index, firstQuery, queryCount))
       infinigpu_query_reset(pool, firstQuery, queryCount);
 }
 
@@ -227,12 +256,14 @@ infinigpu_CmdResetQueryPool(VkCommandBuffer commandBuffer, VkQueryPool _pool,
  * stream anything here can answer for (see the end helper). */
 static void
 infinigpu_query_begin(struct infinigpu_cmd_buffer *cmd, struct infinigpu_query_pool *pool,
-                      uint32_t query, uint32_t stream)
+                      uint32_t query, bool indexed, uint32_t stream)
 {
-   if (!cmd || !pool || query >= pool->count)
+   if (!cmd || !pool || query >= pool->count ||
+       !infinigpu_query_begin_allowed(cmd->query_pool != NULL))
       return;
    cmd->query_pool = pool;
    cmd->query_index = query;
+   cmd->query_indexed = indexed;
    cmd->query_stream = stream;
    cmd->query_prims = 0;
 }
@@ -243,7 +274,7 @@ infinigpu_CmdBeginQuery(VkCommandBuffer commandBuffer, VkQueryPool _pool, uint32
 {
    VK_FROM_HANDLE(infinigpu_cmd_buffer, cmd, commandBuffer);
    VK_FROM_HANDLE(infinigpu_query_pool, pool, _pool);
-   infinigpu_query_begin(cmd, pool, query, 0);
+   infinigpu_query_begin(cmd, pool, query, false, 0);
 }
 
 /* VK_EXT_transform_feedback's indexed begin — what zink uses for xfb-stream and primitives-generated
@@ -258,14 +289,17 @@ infinigpu_CmdBeginQueryIndexedEXT(VkCommandBuffer commandBuffer, VkQueryPool _po
 {
    VK_FROM_HANDLE(infinigpu_cmd_buffer, cmd, commandBuffer);
    VK_FROM_HANDLE(infinigpu_query_pool, pool, _pool);
-   infinigpu_query_begin(cmd, pool, query, index);
+   infinigpu_query_begin(cmd, pool, query, true, index);
 }
 
 static void
 infinigpu_query_end(struct infinigpu_cmd_buffer *cmd, struct infinigpu_query_pool *pool,
-                    uint32_t query)
+                    uint32_t query, bool indexed, uint32_t stream)
 {
-   if (!cmd || !pool || query >= pool->count || cmd->query_pool != pool)
+   if (!cmd || !pool || query >= pool->count ||
+       !infinigpu_query_end_matches(cmd->query_pool != NULL, cmd->query_pool == pool,
+                                    cmd->query_index, query, cmd->query_indexed, indexed,
+                                    cmd->query_stream, stream))
       return;
 
    uint64_t *out = &pool->values[(size_t)query * pool->words];
@@ -282,8 +316,7 @@ infinigpu_query_end(struct infinigpu_cmd_buffer *cmd, struct infinigpu_query_poo
          if (!(pool->stats & f))
             continue;
          if (f == VK_QUERY_PIPELINE_STATISTIC_INPUT_ASSEMBLY_PRIMITIVES_BIT ||
-             f == VK_QUERY_PIPELINE_STATISTIC_CLIPPING_INVOCATIONS_BIT ||
-             f == VK_QUERY_PIPELINE_STATISTIC_CLIPPING_PRIMITIVES_BIT)
+             f == VK_QUERY_PIPELINE_STATISTIC_CLIPPING_INVOCATIONS_BIT)
             out[w] = prims;
          w++;
       }
@@ -315,6 +348,8 @@ infinigpu_query_end(struct infinigpu_cmd_buffer *cmd, struct infinigpu_query_poo
 
    pool->available[query] = true;
    cmd->query_pool = NULL;
+   cmd->query_index = 0;
+   cmd->query_indexed = false;
    cmd->query_prims = 0;
    cmd->query_stream = 0;
 }
@@ -324,19 +359,18 @@ infinigpu_CmdEndQuery(VkCommandBuffer commandBuffer, VkQueryPool _pool, uint32_t
 {
    VK_FROM_HANDLE(infinigpu_cmd_buffer, cmd, commandBuffer);
    VK_FROM_HANDLE(infinigpu_query_pool, pool, _pool);
-   infinigpu_query_end(cmd, pool, query);
+   infinigpu_query_end(cmd, pool, query, false, 0);
 }
 
-/* The indexed end — see infinigpu_CmdBeginQueryIndexedEXT. The stream was recorded at begin, so this
- * is the same close as the plain form; `index` is not re-read, because a mismatched begin/end pair is
- * invalid usage and honouring the end's index would answer for a stream the begin never opened. */
+/* The indexed end — see infinigpu_CmdBeginQueryIndexedEXT. The pool, query, indexed form, and stream
+ * must all match the active begin before its accumulator can be published. */
 VKAPI_ATTR void VKAPI_CALL
 infinigpu_CmdEndQueryIndexedEXT(VkCommandBuffer commandBuffer, VkQueryPool _pool, uint32_t query,
                                 uint32_t index)
 {
    VK_FROM_HANDLE(infinigpu_cmd_buffer, cmd, commandBuffer);
    VK_FROM_HANDLE(infinigpu_query_pool, pool, _pool);
-   infinigpu_query_end(cmd, pool, query);
+   infinigpu_query_end(cmd, pool, query, true, index);
 }
 
 VKAPI_ATTR VkResult VKAPI_CALL
@@ -353,31 +387,36 @@ infinigpu_GetQueryPoolResults(VkDevice _device, VkQueryPool _pool, uint32_t firs
    const bool w64 = (flags & VK_QUERY_RESULT_64_BIT) != 0;
    const size_t esz = w64 ? sizeof(uint64_t) : sizeof(uint32_t);
    const bool with_avail = (flags & VK_QUERY_RESULT_WITH_AVAILABILITY_BIT) != 0;
+   const size_t result_size = esz * (pool->words + (with_avail ? 1u : 0u));
+   if (!pData || !infinigpu_query_result_span_fits(pool->count, firstQuery, queryCount,
+                                                   dataSize, 0, stride, result_size))
+      return vk_error(dev, VK_ERROR_UNKNOWN);
+
    VkResult ret = VK_SUCCESS;
 
    for (uint32_t i = 0; i < queryCount; i++) {
       const uint32_t q = firstQuery + i;
-      if (q >= pool->count)
-         break;
       char *dst = (char *)pData + (size_t)i * stride;
-      if ((size_t)(dst - (char *)pData) + esz * (pool->words + (with_avail ? 1 : 0)) > dataSize)
-         break;
 
       const bool avail = pool->available[q];
-      if (!avail && !with_avail && !(flags & VK_QUERY_RESULT_PARTIAL_BIT)) {
+      const bool partial = (flags & VK_QUERY_RESULT_PARTIAL_BIT) != 0;
+      if (!avail && !partial) {
          /* Results are known at record time, so WAIT_BIT is already satisfied for anything that
-          * was ended; an unavailable query here was never ended and waiting cannot change that. */
+          * was ended; an unavailable query here was never ended and waiting cannot change that.
+          * WITH_AVAILABILITY still writes its status word below, but does not make counter bytes
+          * writable or turn the aggregate host result into success. */
          ret = VK_NOT_READY;
-         continue;
       }
 
-      for (uint32_t w = 0; w < pool->words; w++) {
-         const uint64_t v = avail ? pool->values[(size_t)q * pool->words + w] : 0;
-         if (w64)
-            memcpy(dst + (size_t)w * esz, &v, sizeof(uint64_t));
-         else {
-            const uint32_t v32 = (uint32_t)MIN2(v, (uint64_t)UINT32_MAX);
-            memcpy(dst + (size_t)w * esz, &v32, sizeof(uint32_t));
+      if (infinigpu_query_result_values_writable(avail, partial)) {
+         for (uint32_t w = 0; w < pool->words; w++) {
+            const uint64_t v = avail ? pool->values[(size_t)q * pool->words + w] : 0;
+            if (w64)
+               memcpy(dst + (size_t)w * esz, &v, sizeof(uint64_t));
+            else {
+               const uint32_t v32 = (uint32_t)MIN2(v, (uint64_t)UINT32_MAX);
+               memcpy(dst + (size_t)w * esz, &v32, sizeof(uint32_t));
+            }
          }
       }
       if (with_avail) {
@@ -412,24 +451,27 @@ infinigpu_CmdCopyQueryPoolResults(VkCommandBuffer commandBuffer, VkQueryPool _po
    const size_t esz = w64 ? sizeof(uint64_t) : sizeof(uint32_t);
    const bool with_avail = (flags & VK_QUERY_RESULT_WITH_AVAILABILITY_BIT) != 0;
    const uint32_t words = pool->words + (with_avail ? 1 : 0);
+   const uint64_t result_size = (uint64_t)words * esz;
+   if (!infinigpu_query_result_span_fits(pool->count, firstQuery, queryCount,
+                                         dst->total_size, dstOffset, stride, result_size))
+      return;
 
    for (uint32_t i = 0; i < queryCount; i++) {
       const uint32_t q = firstQuery + i;
-      if (q >= pool->count)
-         break;
       const uint64_t at = (uint64_t)dstOffset + (uint64_t)i * stride;
-      if (at + (uint64_t)words * esz > dst->total_size)
-         break;
       char *out = (char *)dst->map + at;
       const bool avail = pool->available[q];
+      const bool partial = (flags & VK_QUERY_RESULT_PARTIAL_BIT) != 0;
 
-      for (uint32_t w = 0; w < pool->words; w++) {
-         const uint64_t v = avail ? pool->values[(size_t)q * pool->words + w] : 0;
-         if (w64)
-            memcpy(out + (size_t)w * esz, &v, sizeof(uint64_t));
-         else {
-            const uint32_t v32 = (uint32_t)MIN2(v, (uint64_t)UINT32_MAX);
-            memcpy(out + (size_t)w * esz, &v32, sizeof(uint32_t));
+      if (infinigpu_query_result_values_writable(avail, partial)) {
+         for (uint32_t w = 0; w < pool->words; w++) {
+            const uint64_t v = avail ? pool->values[(size_t)q * pool->words + w] : 0;
+            if (w64)
+               memcpy(out + (size_t)w * esz, &v, sizeof(uint64_t));
+            else {
+               const uint32_t v32 = (uint32_t)MIN2(v, (uint64_t)UINT32_MAX);
+               memcpy(out + (size_t)w * esz, &v32, sizeof(uint32_t));
+            }
          }
       }
       if (with_avail) {

@@ -18,6 +18,7 @@
 //! from the GPU convert body (which needs the A5000) it will eventually drive.
 
 use std::sync::{Arc, Condvar, Mutex};
+use std::time::Duration;
 
 struct Slot<T> {
     item: Option<T>,
@@ -96,6 +97,39 @@ impl<T> Receiver<T> {
         }
     }
 
+    /// Wait up to `timeout` for an item. Returns `None` on timeout or once closed; callers that need
+    /// to distinguish those cases can query [`Receiver::is_closed`]. A posted item always wins over
+    /// a simultaneous timeout, preserving latest-wins wake semantics for bounded worker timers.
+    pub fn recv_timeout(&self, timeout: Duration) -> Option<T> {
+        let mut slot = self.inner.slot.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(deadline) = std::time::Instant::now().checked_add(timeout) else {
+            return None;
+        };
+        loop {
+            if let Some(item) = slot.item.take() {
+                return Some(item);
+            }
+            if slot.closed {
+                return None;
+            }
+            let Some(remaining) = deadline.checked_duration_since(std::time::Instant::now()) else {
+                return None;
+            };
+            if remaining.is_zero() {
+                return None;
+            }
+            let (next, wait) = self
+                .inner
+                .cv
+                .wait_timeout(slot, remaining)
+                .unwrap_or_else(|e| e.into_inner());
+            slot = next;
+            if wait.timed_out() && slot.item.is_none() {
+                return None;
+            }
+        }
+    }
+
     /// Non-blocking take of the current item, if any. Never blocks; ignores closed-ness (drains any
     /// last item first).
     pub fn try_take(&self) -> Option<T> {
@@ -124,6 +158,17 @@ mod tests {
     use std::sync::atomic::{AtomicU32, Ordering};
     use std::sync::Arc;
     use std::time::Duration;
+
+    #[test]
+    fn timed_receive_wakes_for_work_and_expires_without_it() {
+        let (tx, rx) = mailbox();
+        let start = std::time::Instant::now();
+        assert_eq!(rx.recv_timeout(Duration::from_millis(2)), None);
+        assert!(start.elapsed() >= Duration::from_millis(1), "timed wait returned immediately");
+
+        tx.post(42);
+        assert_eq!(rx.recv_timeout(Duration::from_secs(1)), Some(42));
+    }
 
     #[test]
     fn latest_wins_coalesces_unconsumed_items() {
