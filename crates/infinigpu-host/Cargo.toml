@@ -1,0 +1,24 @@
+[package]
+name = "infinigpu-host"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[dependencies]
+infinigpu-proto = { path = "../infinigpu-proto" }
+ash = "0.38"
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+log = { workspace = true }
+env_logger = { workspace = true }
+rsa = { version = "0.9", features = ["sha1"] }
+sha1 = "0.10"
+rand = "0.8"
+libc = "0.2"
+rusty_nvenc = "0.6"
+qemu-display = "0.2.1"
+zbus = { version = "5.0", features = ["p2p", "serde_bytes"] }
+async-trait = "0.1"
+futures-lite = "2"

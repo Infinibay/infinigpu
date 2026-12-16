@@ -1,0 +1,622 @@
+use crate::audio::AudioPlayer;
+use crate::cli::ClientConfig;
+use crate::stats::{validate_video_packet, ComputeVerifyReport, SessionMetrics};
+use infinigpu_proto::{
+    now_us, AudioPacket, AuthAck, AuthHello, ClientKind, CursorShapePacket, Frame, GpuRpcRequest,
+    GpuRpcResponse, InputEvent, MsgType, PingPong, ProtoError, VideoFramePacket, VramReclaimAck,
+    VramReclaimRequest,
+};
+use std::io::BufReader;
+use std::net::{TcpStream, ToSocketAddrs};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::{mpsc, Arc, Mutex};
+use std::thread;
+use std::time::{Duration, Instant};
+use thiserror::Error;
+
+#[derive(Debug, Error)]
+pub enum ProtocolError {
+    #[error("connection failed to {endpoint}: {source}")]
+    Connect {
+        endpoint: String,
+        #[source]
+        source: std::io::Error,
+    },
+    #[error("I/O error: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("protocol error: {0}")]
+    Proto(#[from] ProtoError),
+    #[error("authentication rejected: {0}")]
+    AuthRejected(String),
+    #[error("unexpected frame during handshake: {0:?}")]
+    UnexpectedHandshakeFrame(MsgType),
+    #[error("RPC timed out waiting for {0}")]
+    RpcTimeout(String),
+    #[error("disconnected: {0}")]
+    Disconnected(String),
+}
+
+impl ProtocolError {
+    /// Returns true if the error is transient and eligible for automatic reconnection.
+    pub fn is_transient(&self) -> bool {
+        !matches!(self, ProtocolError::AuthRejected(_))
+    }
+}
+
+#[derive(Debug)]
+pub enum ServerEvent {
+    VideoFrame(VideoFramePacket),
+    CursorShape(CursorShapePacket),
+    ClipboardUpdate(String),
+    Pong {
+        pong: PingPong,
+        received_us: u64,
+    },
+    GpuRpcResponse(GpuRpcResponse),
+    Disconnected(String),
+}
+
+#[derive(Clone)]
+pub struct ClientWriter {
+    stream: Arc<Mutex<TcpStream>>,
+    seq: Arc<AtomicU32>,
+}
+
+impl ClientWriter {
+    fn next_seq(&self) -> u32 {
+        self.seq.fetch_add(1, Ordering::Relaxed)
+    }
+
+    pub fn send_frame(&self, frame: &Frame) -> Result<(), ProtocolError> {
+        let mut guard = self
+            .stream
+            .lock()
+            .map_err(|_| ProtocolError::Disconnected("writer mutex poisoned".into()))?;
+        frame.write_to(&mut *guard)?;
+        Ok(())
+    }
+
+    pub fn send_ping(&self) -> Result<u32, ProtocolError> {
+        let seq = self.next_seq();
+        let ping = PingPong {
+            client_ts_us: now_us(),
+            server_ts_us: 0,
+        };
+        let frame = Frame::json(MsgType::Ping, seq, &ping)?;
+        self.send_frame(&frame)?;
+        Ok(seq)
+    }
+
+    pub fn send_input(&self, event: &InputEvent) -> Result<u32, ProtocolError> {
+        let seq = self.next_seq();
+        let frame = Frame::json(MsgType::InputEvent, seq, event)?;
+        self.send_frame(&frame)?;
+        Ok(seq)
+    }
+
+    pub fn send_gpu_rpc(&self, req: &GpuRpcRequest) -> Result<u32, ProtocolError> {
+        let seq = self.next_seq();
+        let frame = Frame::json(MsgType::GpuRpcRequest, seq, req)?;
+        self.send_frame(&frame)?;
+        Ok(seq)
+    }
+
+    #[allow(dead_code)]
+    pub fn request_vram(&self, context_id: u64, target_mb: u64) -> Result<u32, ProtocolError> {
+        self.send_gpu_rpc(&GpuRpcRequest::RequestVram {
+            context_id,
+            target_mb,
+        })
+    }
+
+    #[allow(dead_code)]
+    pub fn release_vram(&self, context_id: u64, target_mb: u64) -> Result<u32, ProtocolError> {
+        self.send_gpu_rpc(&GpuRpcRequest::ReleaseVram {
+            context_id,
+            target_mb,
+        })
+    }
+
+    pub fn send_vram_reclaim_ack(
+        &self,
+        seq: u32,
+        ack: &VramReclaimAck,
+    ) -> Result<(), ProtocolError> {
+        let frame = Frame::json(MsgType::VramReclaimAck, seq, ack)?;
+        self.send_frame(&frame)
+    }
+
+    pub fn shutdown(&self) {
+        if let Ok(guard) = self.stream.lock() {
+            let _ = guard.shutdown(std::net::Shutdown::Both);
+        }
+    }
+}
+
+pub struct ClientConnection {
+    pub ack: AuthAck,
+    pub writer: ClientWriter,
+    pub rx: mpsc::Receiver<ServerEvent>,
+    pub audio: Arc<AudioPlayer>,
+    stop_flag: Arc<AtomicBool>,
+    reader_handle: Option<thread::JoinHandle<()>>,
+}
+
+impl ClientConnection {
+    pub fn connect(cfg: &ClientConfig) -> Result<Self, ProtocolError> {
+        let endpoint = cfg.endpoint();
+        let addrs: Vec<_> = endpoint
+            .to_socket_addrs()
+            .map_err(|e| ProtocolError::Connect {
+                endpoint: endpoint.clone(),
+                source: e,
+            })?
+            .collect();
+
+        let mut last_err = None;
+        let mut connected = None;
+        for addr in addrs {
+            match TcpStream::connect_timeout(&addr, Duration::from_secs(10)) {
+                Ok(stream) => {
+                    connected = Some(stream);
+                    break;
+                }
+                Err(e) => last_err = Some(e),
+            }
+        }
+
+        let mut stream = connected.ok_or_else(|| ProtocolError::Connect {
+            endpoint: endpoint.clone(),
+            source: last_err.unwrap_or_else(|| {
+                std::io::Error::new(std::io::ErrorKind::AddrNotAvailable, "no resolved address")
+            }),
+        })?;
+
+        stream.set_nodelay(true)?;
+        stream.set_read_timeout(Some(Duration::from_secs(10)))?;
+        stream.set_write_timeout(Some(Duration::from_secs(10)))?;
+
+        let hello = AuthHello {
+            ticket: cfg.ticket.clone(),
+            client_kind: ClientKind::Viewer,
+            vm_id: cfg.vm_id.clone(),
+            preferred_gpu: cfg.preferred_gpu,
+            preferred_codec: cfg.preferred_codec,
+            width: cfg.width,
+            height: cfg.height,
+            fps: cfg.fps,
+            vram_min_mb: cfg.vram_min_mb,
+            vram_max_mb: cfg.vram_max_mb,
+        };
+        let hello_frame = Frame::json(MsgType::AuthHello, 1, &hello)?;
+        hello_frame.write_to(&mut stream)?;
+
+        let ack_frame = Frame::read_from(&mut stream)?;
+        if ack_frame.msg_type != MsgType::AuthAck {
+            return Err(ProtocolError::UnexpectedHandshakeFrame(ack_frame.msg_type));
+        }
+        let ack: AuthAck = serde_json::from_slice(&ack_frame.payload).map_err(ProtoError::from)?;
+        if !ack.ok {
+            return Err(ProtocolError::AuthRejected(
+                ack.error
+                    .unwrap_or_else(|| "host rejected authentication".to_string()),
+            ));
+        }
+
+        // Clear read timeout for continuous streaming; reader thread exits on EOF or shutdown.
+        stream.set_read_timeout(None)?;
+        stream.set_write_timeout(Some(Duration::from_secs(5)))?;
+
+        let read_stream = stream.try_clone()?;
+        let writer = ClientWriter {
+            stream: Arc::new(Mutex::new(stream)),
+            seq: Arc::new(AtomicU32::new(2)),
+        };
+
+        let (tx, rx) = mpsc::sync_channel::<ServerEvent>(8);
+        let stop_flag = Arc::new(AtomicBool::new(false));
+        let stop_clone = Arc::clone(&stop_flag);
+        let reader_writer = writer.clone();
+        let audio = AudioPlayer::start(!cfg.headless);
+        let reader_audio = Arc::clone(&audio);
+
+        let reader_handle = thread::Builder::new()
+            .name("infinigpu-reader".into())
+            .spawn(move || {
+                let mut reader = BufReader::with_capacity(256 * 1024, read_stream);
+                loop {
+                    if stop_clone.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    match Frame::read_from(&mut reader) {
+                        Ok(frame) => match frame.msg_type {
+                            MsgType::VideoFrame => match VideoFramePacket::decode(&frame.payload) {
+                                Ok(pkt) => {
+                                    if pkt.is_keyframe {
+                                        if tx.send(ServerEvent::VideoFrame(pkt)).is_err() {
+                                            break;
+                                        }
+                                    } else {
+                                        match tx.try_send(ServerEvent::VideoFrame(pkt)) {
+                                            Ok(()) => {}
+                                            Err(mpsc::TrySendError::Full(_)) => {
+                                                log::debug!(
+                                                    "dropping stale non-keyframe video packet (channel full)"
+                                                );
+                                            }
+                                            Err(mpsc::TrySendError::Disconnected(_)) => break,
+                                        }
+                                    }
+                                }
+                                Err(e) => {
+                                    log::warn!("failed to decode VideoFramePacket: {e}");
+                                }
+                            },
+                            MsgType::Pong => {
+                                let received_us = now_us();
+                                match serde_json::from_slice::<PingPong>(&frame.payload) {
+                                    Ok(pong) => {
+                                        if tx
+                                            .send(ServerEvent::Pong { pong, received_us })
+                                            .is_err()
+                                        {
+                                            break;
+                                        }
+                                    }
+                                    Err(e) => {
+                                        log::warn!("failed to decode Pong payload: {e}");
+                                    }
+                                }
+                            }
+                            MsgType::GpuRpcResponse => {
+                                match serde_json::from_slice::<GpuRpcResponse>(&frame.payload) {
+                                    Ok(response) => {
+                                        if tx.send(ServerEvent::GpuRpcResponse(response)).is_err() {
+                                            break;
+                                        }
+                                    }
+                                    Err(e) => {
+                                        log::warn!("failed to decode GpuRpcResponse: {e}");
+                                    }
+                                }
+                            }
+                            MsgType::VramReclaimRequest => {
+                                match serde_json::from_slice::<VramReclaimRequest>(&frame.payload) {
+                                    Ok(req) => {
+                                        let ack = VramReclaimAck {
+                                            context_id: req.context_id,
+                                            released_mb: req.reclaim_mb,
+                                            new_current_mb: req.target_mb,
+                                        };
+                                        if let Err(e) =
+                                            reader_writer.send_vram_reclaim_ack(frame.seq, &ack)
+                                        {
+                                            log::warn!("failed to send VramReclaimAck: {e}");
+                                        }
+                                    }
+                                    Err(e) => {
+                                        log::warn!("failed to decode VramReclaimRequest: {e}");
+                                    }
+                                }
+                            }
+                            MsgType::AudioPacket => match AudioPacket::decode_owned(frame.payload) {
+                                Ok(pkt) => {
+                                    reader_audio.push_packet(&pkt);
+                                }
+                                Err(e) => {
+                                    log::debug!("failed to decode AudioPacket: {e}");
+                                }
+                            },
+                            MsgType::CursorShape => {
+                                match CursorShapePacket::decode_owned(frame.payload) {
+                                    Ok(pkt) => {
+                                        let _ = tx.try_send(ServerEvent::CursorShape(pkt));
+                                    }
+                                    Err(e) => {
+                                        log::debug!("failed to decode CursorShapePacket: {e}");
+                                    }
+                                }
+                            }
+                            MsgType::ClipboardUpdate => {
+                                if let Ok(text) = String::from_utf8(frame.payload) {
+                                    let _ = tx.try_send(ServerEvent::ClipboardUpdate(text));
+                                }
+                            }
+                            other => {
+                                log::debug!("ignoring unexpected server message: {other:?}");
+                            }
+                        },
+                        Err(e) => {
+                            if !stop_clone.load(Ordering::Relaxed) {
+                                let _ = tx.send(ServerEvent::Disconnected(e.to_string()));
+                            }
+                            break;
+                        }
+                    }
+                }
+            })?;
+
+        Ok(Self {
+            ack,
+            writer,
+            rx,
+            audio,
+            stop_flag,
+            reader_handle: Some(reader_handle),
+        })
+    }
+
+    pub fn close(&mut self) {
+        self.stop_flag.store(true, Ordering::Relaxed);
+        self.writer.shutdown();
+        while self.rx.try_recv().is_ok() {}
+        if let Some(handle) = self.reader_handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+impl Drop for ClientConnection {
+    fn drop(&mut self) {
+        self.close();
+    }
+}
+
+/// Sends a synthetic input validation sequence (mouse move, button, wheel, key, resize).
+pub fn send_synthetic_input_sequence(
+    writer: &ClientWriter,
+    metrics: &mut SessionMetrics,
+    width: u16,
+    height: u16,
+) -> Result<(), ProtocolError> {
+    let cx = (width as i32) / 2;
+    let cy = (height as i32) / 2;
+    let events = [
+        InputEvent::MouseMove {
+            x: cx,
+            y: cy,
+            absolute: true,
+        },
+        InputEvent::MouseButton {
+            button: 1,
+            pressed: true,
+        },
+        InputEvent::MouseButton {
+            button: 1,
+            pressed: false,
+        },
+        InputEvent::MouseWheel { dx: 0, dy: 1 },
+        InputEvent::Key {
+            scancode: 0x1E, // 'A'
+            pressed: true,
+        },
+        InputEvent::Key {
+            scancode: 0x1E,
+            pressed: false,
+        },
+        InputEvent::Resize { width, height },
+    ];
+    for ev in &events {
+        writer.send_input(ev)?;
+        metrics.input_events_sent += 1;
+    }
+    Ok(())
+}
+
+/// Waits for a `GpuRpcResponse` while still accounting for any interleaved `VideoFrame`
+/// or `Pong` messages arriving on the same stream.
+fn wait_for_rpc_response(
+    conn: &ClientConnection,
+    metrics: &mut SessionMetrics,
+    label: &str,
+    timeout: Duration,
+) -> Result<GpuRpcResponse, ProtocolError> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(ProtocolError::RpcTimeout(label.to_string()));
+        }
+        match conn.rx.recv_timeout(remaining) {
+            Ok(ServerEvent::GpuRpcResponse(response)) => return Ok(response),
+            Ok(ServerEvent::VideoFrame(pkt)) => {
+                let valid = validate_video_packet(&pkt).is_ok();
+                metrics.record_frame(&pkt, valid);
+            }
+            Ok(ServerEvent::CursorShape(_)) | Ok(ServerEvent::ClipboardUpdate(_)) => {}
+            Ok(ServerEvent::Pong { pong, received_us }) => {
+                metrics.record_rtt(received_us.saturating_sub(pong.client_ts_us));
+            }
+            Ok(ServerEvent::Disconnected(reason)) => {
+                return Err(ProtocolError::Disconnected(reason));
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                return Err(ProtocolError::RpcTimeout(label.to_string()));
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                return Err(ProtocolError::Disconnected(
+                    "reader channel closed".to_string(),
+                ));
+            }
+        }
+    }
+}
+
+/// Executes the end-to-end remote Vulkan compute verification RPC sequence:
+/// `EnumeratePhysicalDevices` -> `CreateContext` -> `RunComputeVerify` -> `DestroyContext`.
+pub fn run_compute_verification(
+    conn: &ClientConnection,
+    metrics: &mut SessionMetrics,
+    preferred_gpu: Option<u32>,
+) -> ComputeVerifyReport {
+    let rpc_timeout = Duration::from_secs(15);
+    let mut report = ComputeVerifyReport {
+        ok: false,
+        devices_found: 0,
+        selected_gpu_index: preferred_gpu.unwrap_or(conn.ack.gpu_index),
+        gpu_name: conn.ack.gpu_name.clone(),
+        context_id: 0,
+        elements: 65_536,
+        checksum: 0.0,
+        hardware_vulkan: false,
+        enumerate_exec_us: 0,
+        create_ctx_exec_us: 0,
+        compute_exec_us: 0,
+        destroy_ctx_exec_us: 0,
+        error: None,
+    };
+
+    // 1. EnumeratePhysicalDevices
+    if let Err(e) = conn
+        .writer
+        .send_gpu_rpc(&GpuRpcRequest::EnumeratePhysicalDevices)
+    {
+        report.error = Some(format!("EnumeratePhysicalDevices send error: {e}"));
+        return report;
+    }
+    match wait_for_rpc_response(conn, metrics, "EnumeratePhysicalDevices", rpc_timeout) {
+        Ok(GpuRpcResponse::Devices { devices, exec_us }) => {
+            report.devices_found = devices.len();
+            report.enumerate_exec_us = exec_us;
+            if let Some(dev) = devices
+                .iter()
+                .find(|d| d.gpu_index == report.selected_gpu_index)
+                .or_else(|| devices.first())
+            {
+                report.selected_gpu_index = dev.gpu_index;
+                report.gpu_name = dev.device_name.clone();
+            }
+        }
+        Ok(GpuRpcResponse::Error { vk_result, message }) => {
+            report.error = Some(format!(
+                "EnumeratePhysicalDevices error (vk={vk_result}): {message}"
+            ));
+            return report;
+        }
+        Ok(other) => {
+            report.error = Some(format!(
+                "EnumeratePhysicalDevices unexpected response: {other:?}"
+            ));
+            return report;
+        }
+        Err(e) => {
+            report.error = Some(e.to_string());
+            return report;
+        }
+    }
+
+    // 2. CreateContext
+    if let Err(e) = conn.writer.send_gpu_rpc(&GpuRpcRequest::CreateContext {
+        gpu_index: report.selected_gpu_index,
+        vram_quota_mb: None,
+        vram_min_mb: None,
+        vram_max_mb: None,
+    }) {
+        report.error = Some(format!("CreateContext send error: {e}"));
+        return report;
+    }
+    let context_id = match wait_for_rpc_response(conn, metrics, "CreateContext", rpc_timeout) {
+        Ok(GpuRpcResponse::ContextCreated {
+            context_id,
+            gpu_index,
+            gpu_name,
+            exec_us,
+            ..
+        }) => {
+            report.context_id = context_id;
+            report.selected_gpu_index = gpu_index;
+            report.gpu_name = gpu_name;
+            report.create_ctx_exec_us = exec_us;
+            context_id
+        }
+        Ok(GpuRpcResponse::Error { vk_result, message }) => {
+            report.error = Some(format!("CreateContext error (vk={vk_result}): {message}"));
+            return report;
+        }
+        Ok(other) => {
+            report.error = Some(format!("CreateContext unexpected response: {other:?}"));
+            return report;
+        }
+        Err(e) => {
+            report.error = Some(e.to_string());
+            return report;
+        }
+    };
+
+    // 3. RunComputeVerify
+    let elements = report.elements;
+    let multiplier = 2.5_f32;
+    let mut compute_err: Option<String> = None;
+    if let Err(e) = conn.writer.send_gpu_rpc(&GpuRpcRequest::RunComputeVerify {
+        context_id,
+        elements,
+        multiplier,
+    }) {
+        compute_err = Some(format!("RunComputeVerify send error: {e}"));
+    } else {
+        match wait_for_rpc_response(conn, metrics, "RunComputeVerify", rpc_timeout) {
+            Ok(GpuRpcResponse::ComputeVerified {
+                gpu_name,
+                elements,
+                checksum,
+                hardware_vulkan,
+                exec_us,
+            }) => {
+                report.gpu_name = gpu_name;
+                report.elements = elements;
+                report.checksum = checksum;
+                report.hardware_vulkan = hardware_vulkan;
+                report.compute_exec_us = exec_us;
+            }
+            Ok(GpuRpcResponse::Error { vk_result, message }) => {
+                compute_err = Some(format!("RunComputeVerify error (vk={vk_result}): {message}"));
+            }
+            Ok(other) => {
+                compute_err = Some(format!("RunComputeVerify unexpected response: {other:?}"));
+            }
+            Err(e) => {
+                compute_err = Some(e.to_string());
+            }
+        }
+    }
+
+    // 4. DestroyContext (always attempt cleanup)
+    if let Err(e) = conn
+        .writer
+        .send_gpu_rpc(&GpuRpcRequest::DestroyContext { context_id })
+    {
+        if compute_err.is_none() {
+            compute_err = Some(format!("DestroyContext send error: {e}"));
+        }
+    } else {
+        match wait_for_rpc_response(conn, metrics, "DestroyContext", rpc_timeout) {
+            Ok(GpuRpcResponse::Ok { exec_us }) => {
+                report.destroy_ctx_exec_us = exec_us;
+            }
+            Ok(GpuRpcResponse::Error { vk_result, message }) => {
+                if compute_err.is_none() {
+                    compute_err = Some(format!("DestroyContext error (vk={vk_result}): {message}"));
+                }
+            }
+            Ok(other) => {
+                if compute_err.is_none() {
+                    compute_err = Some(format!("DestroyContext unexpected response: {other:?}"));
+                }
+            }
+            Err(e) => {
+                if compute_err.is_none() {
+                    compute_err = Some(e.to_string());
+                }
+            }
+        }
+    }
+
+    if let Some(err) = compute_err {
+        report.error = Some(err);
+        report.ok = false;
+    } else {
+        report.ok = true;
+    }
+
+    report
+}

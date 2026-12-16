@@ -1,0 +1,61 @@
+use infinigpu_host::server::{run_servers, HostState, ServerConfig};
+use infinigpu_host::vulkan_engine::{VulkanEngine, DEFAULT_HOST_VRAM_RESERVE_MB};
+use log::{error, info, warn};
+use std::env;
+use std::sync::Arc;
+
+fn main() {
+    if env::var("RUST_LOG").is_err() {
+        env::set_var("RUST_LOG", "info");
+    }
+    env_logger::init();
+
+    let args: Vec<String> = env::args().collect();
+    let dev_no_auth = args.iter().any(|a| a == "--dev-no-auth");
+
+    let bind_addr = env::var("INFINIGPU_BIND").unwrap_or_else(|_| "0.0.0.0:9443".to_string());
+    let http_bind_addr =
+        env::var("INFINIGPU_HTTP_BIND").unwrap_or_else(|_| "0.0.0.0:9444".to_string());
+    let secret = env::var("INFINIGPU_SECRET").ok().filter(|s| !s.is_empty());
+    let host_vram_reserve_mb = env::var("INFINIGPU_HOST_VRAM_RESERVE_MB")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        .unwrap_or(DEFAULT_HOST_VRAM_RESERVE_MB);
+
+    if dev_no_auth {
+        info!("InfiniGPU auth mode: dev/open (--dev-no-auth; no HMAC ticket enforcement)");
+    } else if secret.is_some() {
+        info!("InfiniGPU auth mode: HMAC-SHA256 ticket verification enabled");
+    } else {
+        warn!(
+            "InfiniGPU auth mode: fail-closed (INFINIGPU_SECRET missing; TCP clients will be rejected until configured or --dev-no-auth is passed)"
+        );
+    }
+
+    let engine = match VulkanEngine::new(host_vram_reserve_mb) {
+        Ok(e) => Arc::new(e),
+        Err(e) => {
+            error!("Failed to initialize VulkanEngine: {}", e);
+            std::process::exit(1);
+        }
+    };
+
+    info!(
+        "Initialized InfiniGPU Host with {} hardware GPU(s), elastic VRAM ballooning (host reserve={} MiB)",
+        engine.gpu_count(),
+        engine.host_vram_reserve_mb()
+    );
+
+    let state = Arc::new(HostState::new(engine, secret, dev_no_auth));
+    let config = ServerConfig {
+        bind_addr,
+        http_bind_addr,
+        secret: state.secret.clone(),
+        dev_no_auth,
+    };
+
+    if let Err(e) = run_servers(config, state) {
+        error!("Server error: {}", e);
+        std::process::exit(1);
+    }
+}

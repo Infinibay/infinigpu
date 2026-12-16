@@ -1,0 +1,6 @@
+# InfiniGPU PCI hardware database override for Linux guests.
+# Replaces Red Hat VirtIO 1.0 GPU (1af4:1050) display labels in udev,
+# GNOME Resources, GNOME Settings, and lspci with Infinibay InfiniGPU branding.
+pci:v00001AF4d00001050*
+ ID_VENDOR_FROM_DATABASE=Infinibay
+ ID_MODEL_FROM_DATABASE=InfiniGPU Shared Accelerator
