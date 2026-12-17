@@ -1,17 +1,21 @@
+use gpu_video::parameters::{
+    ColorRange, EncoderOutputParameters, EncoderParametersH264, EncoderParametersH265,
+    EncoderPreset, EncoderUsage, ProfileH264, ProfileH265, RateControl, VideoDeviceDescriptor,
+    VideoInstanceDescriptor, VideoParameters,
+};
+use gpu_video::{BytesEncoderH264, BytesEncoderH265, InputFrame, RawFrameRef, VideoInstance};
 use infinigpu_proto::VideoCodec;
 use log::{info, warn};
 use serde::Serialize;
-use std::io::{Read, Write};
-use std::process::{Child, ChildStdin, Command, Stdio};
+use std::num::NonZeroU32;
 use std::sync::mpsc::{self, Receiver};
 use std::sync::{Arc, Condvar, Mutex};
-use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 use thiserror::Error;
 
 #[derive(Debug, Error)]
 pub enum EncoderError {
-    #[error("failed to spawn ffmpeg encoder: {0}")]
+    #[error("failed to initialize hardware encoder: {0}")]
     Spawn(String),
     #[error("invalid frame size: expected {expected} bytes, got {actual}")]
     InvalidFrameSize { expected: usize, actual: usize },
@@ -181,335 +185,321 @@ impl ExternalFrameSlot {
     }
 }
 
-struct FfmpegWorker {
-    child: Child,
-    stdin: ChildStdin,
-    rx: Option<Receiver<Vec<u8>>>,
-    reader_thread: Option<JoinHandle<()>>,
+enum VulkanEncoderInner {
+    H264(BytesEncoderH264),
+    Hevc(BytesEncoderH265),
 }
 
-impl FfmpegWorker {
-    fn spawn(
+/// Native multi-vendor hardware encoder powered by `gpu-video`
+/// (Vulkan Video on Linux/Windows for AMD, Intel, NVIDIA; VideoToolbox on macOS).
+/// Used as the hardware fallback when NVIDIA NVENC is unavailable or on non-NVIDIA GPUs.
+struct VulkanVideoEncoderWorker {
+    encoder: VulkanEncoderInner,
+    rx: Receiver<Vec<u8>>,
+    nv12_buf: Vec<u8>,
+    width: u32,
+    height: u32,
+    pts: u64,
+    adapter_name: String,
+}
+
+impl VulkanVideoEncoderWorker {
+    fn new(
         gpu_index: u32,
         width: u16,
         height: u16,
         fps: u16,
         codec: VideoCodec,
-        use_nvenc: bool,
     ) -> Result<Self, EncoderError> {
-        let size_arg = format!("{}x{}", width, height);
-        let fps_val = fps.max(1);
-        let fps_arg = fps_val.to_string();
-        let gop_arg = (fps_val.saturating_mul(4)).to_string();
-        let gpu_arg = gpu_index.to_string();
-        let pixels = (width as u64) * (height as u64);
-        let (maxrate_arg, bufsize_arg) = if pixels <= 1280 * 800 {
-            ("8M", "2M")
+        let w = width as u32;
+        let h = height as u32;
+        let w_nz = NonZeroU32::new(w).ok_or_else(|| EncoderError::Spawn("width is 0".into()))?;
+        let h_nz = NonZeroU32::new(h).ok_or_else(|| EncoderError::Spawn("height is 0".into()))?;
+        let fps_u32 = (fps.max(1)) as u32;
+        let pixels = (w as u64) * (h as u64);
+        let (avg_bps, max_bps) = if pixels <= 1280 * 800 {
+            (8_000_000u64, 12_000_000u64)
         } else if pixels <= 1920 * 1200 {
-            ("14M", "3500k")
+            (14_000_000u64, 20_000_000u64)
         } else {
-            ("22M", "5500k")
+            (22_000_000u64, 30_000_000u64)
         };
 
-        let mut cmd = Command::new("ffmpeg");
-        cmd.args([
-            "-hide_banner",
-            "-loglevel",
-            "error",
-            "-threads",
-            "4",
-            "-filter_threads",
-            "4",
-            "-probesize",
-            "32",
-            "-analyzeduration",
-            "0",
-            "-avioflags",
-            "direct",
-            "-fflags",
-            "+nobuffer",
-            "-flags",
-            "low_delay",
-            "-f",
-            "rawvideo",
-            "-pix_fmt",
-            "bgra",
-            "-s",
-            &size_arg,
-            "-r",
-            &fps_arg,
-            "-i",
-            "pipe:0",
-        ]);
+        let instance = VideoInstance::new(&VideoInstanceDescriptor::default())
+            .map_err(|e| EncoderError::Spawn(format!("Vulkan Video instance init failed: {e}")))?;
 
-        match (codec, use_nvenc) {
-            (VideoCodec::H264, true) => {
-                cmd.args([
-                    "-c:v",
-                    "h264_nvenc",
-                    "-pix_fmt",
-                    "nv12",
-                    "-profile:v",
-                    "baseline",
-                    "-gpu",
-                    &gpu_arg,
-                    "-preset",
-                    "p1",
-                    "-tune",
-                    "ull",
-                    "-zerolatency",
-                    "1",
-                    "-delay",
-                    "0",
-                    "-rc-lookahead",
-                    "0",
-                    "-no-scenecut",
-                    "1",
-                    "-spatial-aq",
-                    "0",
-                    "-temporal-aq",
-                    "0",
-                    "-surfaces",
-                    "1",
-                    "-rc",
-                    "vbr",
-                    "-cq",
-                    "23",
-                    "-b:v",
-                    "0",
-                    "-maxrate",
-                    maxrate_arg,
-                    "-bufsize",
-                    bufsize_arg,
-                    "-g",
-                    &gop_arg,
-                    "-bf",
-                    "0",
-                    "-flush_packets",
-                    "1",
-                    "-avioflags",
-                    "direct",
-                    "-f",
-                    "h264",
-                    "pipe:1",
-                ]);
-            }
-            (VideoCodec::H264, false) => {
-                cmd.args([
-                    "-c:v",
-                    "libx264",
-                    "-pix_fmt",
-                    "yuv420p",
-                    "-profile:v",
-                    "baseline",
-                    "-preset",
-                    "ultrafast",
-                    "-tune",
-                    "zerolatency",
-                    "-b:v",
-                    "8M",
-                    "-g",
-                    &fps_arg,
-                    "-bf",
-                    "0",
-                    "-flush_packets",
-                    "1",
-                    "-avioflags",
-                    "direct",
-                    "-f",
-                    "h264",
-                    "pipe:1",
-                ]);
-            }
-            (VideoCodec::Hevc, true) => {
-                cmd.args([
-                    "-c:v",
-                    "hevc_nvenc",
-                    "-gpu",
-                    &gpu_arg,
-                    "-preset",
-                    "p1",
-                    "-tune",
-                    "ull",
-                    "-zerolatency",
-                    "1",
-                    "-delay",
-                    "0",
-                    "-rc-lookahead",
-                    "0",
-                    "-no-scenecut",
-                    "1",
-                    "-spatial-aq",
-                    "0",
-                    "-temporal-aq",
-                    "0",
-                    "-surfaces",
-                    "1",
-                    "-rc",
-                    "vbr",
-                    "-cq",
-                    "23",
-                    "-b:v",
-                    "0",
-                    "-maxrate",
-                    maxrate_arg,
-                    "-bufsize",
-                    bufsize_arg,
-                    "-g",
-                    &gop_arg,
-                    "-bf",
-                    "0",
-                    "-flush_packets",
-                    "1",
-                    "-f",
-                    "hevc",
-                    "pipe:1",
-                ]);
-            }
-            (VideoCodec::Hevc, false) => {
-                cmd.args([
-                    "-c:v",
-                    "libx265",
-                    "-preset",
-                    "ultrafast",
-                    "-tune",
-                    "zerolatency",
-                    "-b:v",
-                    "8M",
-                    "-g",
-                    &fps_arg,
-                    "-bf",
-                    "0",
-                    "-flush_packets",
-                    "1",
-                    "-f",
-                    "hevc",
-                    "pipe:1",
-                ]);
-            }
-            (VideoCodec::RawBgra, _) => {
-                return Err(EncoderError::Spawn("RawBgra does not use ffmpeg".into()));
-            }
-        }
-
-        let mut child = cmd
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()
-            .map_err(|e| EncoderError::Spawn(e.to_string()))?;
-
-        let mut stdin = child
-            .stdin
-            .take()
-            .ok_or_else(|| EncoderError::Spawn("missing ffmpeg stdin".into()))?;
-        let stdout = child
-            .stdout
-            .take()
-            .ok_or_else(|| EncoderError::Spawn("missing ffmpeg stdout".into()))?;
-
-        // Raise Linux pipe capacity to 1 MiB so 1080p/4K IDR keyframes (>64 KiB)
-        // are written and read atomically instead of splitting mid-NAL across chunks.
-        #[cfg(target_os = "linux")]
-        {
-            use std::os::unix::io::AsRawFd;
-            let _ = unsafe { libc::fcntl(stdout.as_raw_fd(), libc::F_SETPIPE_SZ, 1024 * 1024) };
-        }
-        let mut stdout = stdout;
-
-        // Prime FFmpeg's 1-frame rawvideo/NVENC pipeline so the very first `encode_frame`
-        // call receives its encoded IDR keyframe immediately without blocking.
-        if use_nvenc {
-            let prime = vec![0u8; (width as usize) * (height as usize) * 4];
-            let _ = stdin.write_all(&prime);
-            let _ = stdin.flush();
-        }
-
-        let (tx, rx) = mpsc::sync_channel::<Vec<u8>>(16);
-        let reader_thread = thread::spawn(move || {
-            let mut buf = vec![0u8; 1024 * 1024];
-            loop {
-                match stdout.read(&mut buf) {
-                    Ok(0) => break,
-                    Ok(n) => {
-                        if tx.send(buf[..n].to_vec()).is_err() {
-                            break;
-                        }
+        let mut adapters: Vec<_> = instance
+            .iter_adapters()
+            .map_err(|e| EncoderError::Spawn(format!("Vulkan Video adapter enum failed: {e}")))?
+            .filter(|a| {
+                a.supports_encoding()
+                    && match codec {
+                        VideoCodec::H264 => a.info().encode_capabilities.h264.is_some(),
+                        VideoCodec::Hevc => a.info().encode_capabilities.h265.is_some(),
+                        VideoCodec::RawBgra => false,
                     }
-                    Err(_) => break,
+            })
+            .collect();
+
+        if adapters.is_empty() {
+            return Err(EncoderError::Spawn(format!(
+                "no GPU adapter supports Vulkan Video {codec:?} encoding"
+            )));
+        }
+
+        let idx = (gpu_index as usize).min(adapters.len() - 1);
+        let adapter = adapters.swap_remove(idx);
+        let info = adapter.info().clone();
+        let adapter_name = format!("{} ({})", info.name, info.driver_name);
+
+        let device = adapter.create_device(&VideoDeviceDescriptor::default()).map_err(|e| {
+            EncoderError::Spawn(format!(
+                "Vulkan Video device init failed on {adapter_name}: {e}"
+            ))
+        })?;
+
+        let input_parameters = VideoParameters {
+            width: w_nz,
+            height: h_nz,
+            target_framerate: fps_u32.into(),
+        };
+        let idr_period = NonZeroU32::new(fps_u32.saturating_mul(2).max(30));
+        let max_references = NonZeroU32::new(1);
+        let rate_controls = [
+            RateControl::VariableBitrate {
+                average_bitrate: avg_bps,
+                max_bitrate: max_bps,
+                virtual_buffer_size: Duration::from_millis(100),
+            },
+            RateControl::ConstantBitrate {
+                bitrate: avg_bps,
+                virtual_buffer_size: Duration::from_millis(100),
+            },
+            RateControl::Disabled,
+        ];
+
+        let mut last_err = String::new();
+        for rc in rate_controls {
+            let (tx, rx) = mpsc::channel();
+            let created = match codec {
+                VideoCodec::H264 => {
+                    let output_parameters = EncoderOutputParameters {
+                        profile: ProfileH264::Baseline,
+                        idr_period,
+                        max_references,
+                        rate_control: rc,
+                        preset: EncoderPreset::LowLatency,
+                        usage_flags: Some(EncoderUsage::Streaming),
+                        inline_stream_params: Some(true),
+                        color_space: None,
+                        color_range: Some(ColorRange::Limited),
+                    };
+                    device
+                        .create_bytes_encoder_h264(
+                            EncoderParametersH264 {
+                                input_parameters,
+                                output_parameters,
+                                max_in_flight_submissions: Some(0),
+                            },
+                            move |chunk| {
+                                let _ = tx.send(chunk.data);
+                            },
+                        )
+                        .map(VulkanEncoderInner::H264)
+                }
+                VideoCodec::Hevc => {
+                    let output_parameters = EncoderOutputParameters {
+                        profile: ProfileH265::Main,
+                        idr_period,
+                        max_references,
+                        rate_control: rc,
+                        preset: EncoderPreset::LowLatency,
+                        usage_flags: Some(EncoderUsage::Streaming),
+                        inline_stream_params: Some(true),
+                        color_space: None,
+                        color_range: Some(ColorRange::Limited),
+                    };
+                    device
+                        .create_bytes_encoder_h265(
+                            EncoderParametersH265 {
+                                input_parameters,
+                                output_parameters,
+                                max_in_flight_submissions: Some(0),
+                            },
+                            move |chunk| {
+                                let _ = tx.send(chunk.data);
+                            },
+                        )
+                        .map(VulkanEncoderInner::Hevc)
+                }
+                VideoCodec::RawBgra => {
+                    return Err(EncoderError::Spawn(
+                        "RawBgra does not use Vulkan Video".into(),
+                    ));
+                }
+            };
+
+            match created {
+                Ok(encoder) => {
+                    return Ok(Self {
+                        encoder,
+                        rx,
+                        nv12_buf: vec![0u8; (w as usize) * (h as usize) * 3 / 2],
+                        width: w,
+                        height: h,
+                        pts: 0,
+                        adapter_name,
+                    });
+                }
+                Err(e) => {
+                    last_err = format!("{e}");
                 }
             }
-        });
-
-        Ok(Self {
-            child,
-            stdin,
-            rx: Some(rx),
-            reader_thread: Some(reader_thread),
-        })
-    }
-
-    fn shutdown(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-        // Drop receiver first so a reader_thread blocked on bounded sync_channel::send exits cleanly.
-        self.rx.take();
-        if let Some(handle) = self.reader_thread.take() {
-            let _ = handle.join();
         }
+
+        Err(EncoderError::Spawn(format!(
+            "Vulkan Video {codec:?} encoder init failed on {adapter_name}: {last_err}"
+        )))
+    }
+
+    fn encode(&mut self, bgra: &[u8], force_keyframe: bool) -> Result<Vec<u8>, EncoderError> {
+        bgra_to_nv12(bgra, self.width as usize, self.height as usize, &mut self.nv12_buf);
+        let frame = InputFrame {
+            data: RawFrameRef {
+                frame: &self.nv12_buf,
+                width: self.width,
+                height: self.height,
+            },
+            pts: Some(self.pts),
+        };
+        self.pts = self.pts.wrapping_add(1);
+
+        let res = match &mut self.encoder {
+            VulkanEncoderInner::H264(enc) => enc.encode(&frame, force_keyframe),
+            VulkanEncoderInner::Hevc(enc) => enc.encode(&frame, force_keyframe),
+        };
+        res.map_err(|e| EncoderError::Write(e.to_string()))?;
+
+        let mut data = match self.rx.recv_timeout(Duration::from_millis(500)) {
+            Ok(chunk) => chunk,
+            Err(mpsc::RecvTimeoutError::Timeout) => return Err(EncoderError::Timeout),
+            Err(mpsc::RecvTimeoutError::Disconnected) => return Err(EncoderError::ProcessExited),
+        };
+        while let Ok(chunk) = self.rx.try_recv() {
+            data.extend_from_slice(&chunk);
+        }
+        Ok(data)
     }
 }
 
-impl Drop for FfmpegWorker {
-    fn drop(&mut self) {
-        self.shutdown();
-    }
-}
-
-/// Fast integer BT.601 BGRA8 -> NV12 conversion directly into `dst` (Y plane then interleaved UV).
+/// Fast parallel integer BT.601 BGRA8 -> NV12 conversion directly into `dst` (Y plane then interleaved UV).
 /// Processes 2x2 pixel blocks in one pass so chroma subsampling and luma writes share cache lines.
-fn bgra_to_nv12(bgra: &[u8], width: usize, height: usize, dst: &mut [u8]) {
-    let y_plane_len = width * height;
-    let (y_plane, uv_plane) = dst.split_at_mut(y_plane_len);
+fn bgra_to_nv12_rows(
+    bgra_rows: &[u8],
+    width: usize,
+    y_rows: &mut [u8],
+    uv_rows: &mut [u8],
+) {
     let row_bytes = width * 4;
+    let pair_rows = y_rows.len() / (width * 2);
+    for pair in 0..pair_rows {
+        let s_off = pair * 2 * row_bytes;
+        let src0 = bgra_rows[s_off..s_off + row_bytes].as_chunks::<8>().0;
+        let src1 = bgra_rows[s_off + row_bytes..s_off + 2 * row_bytes].as_chunks::<8>().0;
+        let y_off = pair * 2 * width;
+        let (y_r0, y_r1) = y_rows[y_off..y_off + 2 * width].split_at_mut(width);
+        let y_row0 = y_r0.as_chunks_mut::<2>().0;
+        let y_row1 = y_r1.as_chunks_mut::<2>().0;
+        let uv_row = uv_rows[pair * width..(pair + 1) * width].as_chunks_mut::<2>().0;
 
-    for y in (0..height).step_by(2) {
-        let src0 = &bgra[y * row_bytes..(y + 1) * row_bytes];
-        let src1 = &bgra[(y + 1) * row_bytes..(y + 2) * row_bytes];
-        let (y_row0, y_row1) = y_plane[y * width..(y + 2) * width].split_at_mut(width);
-        let uv_row = &mut uv_plane[(y >> 1) * width..((y >> 1) + 1) * width];
+        for ((((p0, p1), dy0), dy1), duv) in src0
+            .iter()
+            .zip(src1.iter())
+            .zip(y_row0.iter_mut())
+            .zip(y_row1.iter_mut())
+            .zip(uv_row.iter_mut())
+        {
+            let b00 = p0[0] as i32;
+            let g00 = p0[1] as i32;
+            let r00 = p0[2] as i32;
 
-        for x in (0..width).step_by(2) {
-            let p00 = x * 4;
-            let p01 = p00 + 4;
+            let b01 = p0[4] as i32;
+            let g01 = p0[5] as i32;
+            let r01 = p0[6] as i32;
 
-            let b00 = src0[p00] as i32;
-            let g00 = src0[p00 + 1] as i32;
-            let r00 = src0[p00 + 2] as i32;
+            let b10 = p1[0] as i32;
+            let g10 = p1[1] as i32;
+            let r10 = p1[2] as i32;
 
-            let b01 = src0[p01] as i32;
-            let g01 = src0[p01 + 1] as i32;
-            let r01 = src0[p01 + 2] as i32;
+            let b11 = p1[4] as i32;
+            let g11 = p1[5] as i32;
+            let r11 = p1[6] as i32;
 
-            let b10 = src1[p00] as i32;
-            let g10 = src1[p00 + 1] as i32;
-            let r10 = src1[p00 + 2] as i32;
-
-            let b11 = src1[p01] as i32;
-            let g11 = src1[p01 + 1] as i32;
-            let r11 = src1[p01 + 2] as i32;
-
-            y_row0[x] = (((66 * r00 + 129 * g00 + 25 * b00 + 128) >> 8) + 16) as u8;
-            y_row0[x + 1] = (((66 * r01 + 129 * g01 + 25 * b01 + 128) >> 8) + 16) as u8;
-            y_row1[x] = (((66 * r10 + 129 * g10 + 25 * b10 + 128) >> 8) + 16) as u8;
-            y_row1[x + 1] = (((66 * r11 + 129 * g11 + 25 * b11 + 128) >> 8) + 16) as u8;
+            dy0[0] = (((66 * r00 + 129 * g00 + 25 * b00 + 128) >> 8) + 16) as u8;
+            dy0[1] = (((66 * r01 + 129 * g01 + 25 * b01 + 128) >> 8) + 16) as u8;
+            dy1[0] = (((66 * r10 + 129 * g10 + 25 * b10 + 128) >> 8) + 16) as u8;
+            dy1[1] = (((66 * r11 + 129 * g11 + 25 * b11 + 128) >> 8) + 16) as u8;
 
             let r_avg = (r00 + r01 + r10 + r11 + 2) >> 2;
             let g_avg = (g00 + g01 + g10 + g11 + 2) >> 2;
             let b_avg = (b00 + b01 + b10 + b11 + 2) >> 2;
 
-            uv_row[x] = (((-38 * r_avg - 74 * g_avg + 112 * b_avg + 128) >> 8) + 128) as u8;
-            uv_row[x + 1] = (((112 * r_avg - 94 * g_avg - 18 * b_avg + 128) >> 8) + 128) as u8;
+            duv[0] = (((-38 * r_avg - 74 * g_avg + 112 * b_avg + 128) >> 8) + 128) as u8;
+            duv[1] = (((112 * r_avg - 94 * g_avg - 18 * b_avg + 128) >> 8) + 128) as u8;
+        }
+    }
+}
+
+fn bgra_to_nv12(bgra: &[u8], width: usize, height: usize, dst: &mut [u8]) {
+    let y_plane_len = width * height;
+    let (y_plane, uv_plane) = dst.split_at_mut(y_plane_len);
+    let total_pairs = height / 2;
+    let n_threads = if width * height >= 640 * 480 {
+        std::thread::available_parallelism()
+            .map(|n| n.get().clamp(1, 8))
+            .unwrap_or(1)
+    } else {
+        1
+    };
+
+    if n_threads <= 1 || total_pairs < 32 {
+        bgra_to_nv12_rows(bgra, width, y_plane, uv_plane);
+        return;
+    }
+
+    let pairs_per_chunk = total_pairs.div_ceil(n_threads);
+    let src_chunk_bytes = pairs_per_chunk * 2 * width * 4;
+    let y_chunk_bytes = pairs_per_chunk * 2 * width;
+    let uv_chunk_bytes = pairs_per_chunk * width;
+
+    std::thread::scope(|s| {
+        for ((src_c, y_c), uv_c) in bgra
+            .chunks(src_chunk_bytes)
+            .zip(y_plane.chunks_mut(y_chunk_bytes))
+            .zip(uv_plane.chunks_mut(uv_chunk_bytes))
+        {
+            s.spawn(move || bgra_to_nv12_rows(src_c, width, y_c, uv_c));
+        }
+    });
+}
+
+enum Nv12Staging {
+    Pinned(rusty_nvenc::PinnedBuffer<u8>),
+    Heap(Vec<u8>),
+}
+
+impl Nv12Staging {
+    fn as_slice(&self) -> &[u8] {
+        match self {
+            Self::Pinned(b) => b,
+            Self::Heap(v) => v,
+        }
+    }
+
+    fn as_mut_slice(&mut self) -> &mut [u8] {
+        match self {
+            Self::Pinned(b) => b,
+            Self::Heap(v) => v,
         }
     }
 }
@@ -518,7 +508,7 @@ fn bgra_to_nv12(bgra: &[u8], width: usize, height: usize, dst: &mut [u8]) {
 /// Eliminates the FFmpeg subprocess, OS pipes, and 32 KiB AVIO chunk splitting completely.
 struct NativeNvencWorker {
     encoder: rusty_nvenc::Encoder,
-    nv12_buf: Vec<u8>,
+    nv12_buf: Nv12Staging,
     width: u32,
     height: u32,
     pts: u64,
@@ -572,7 +562,10 @@ impl NativeNvencWorker {
 
         let encoder =
             rusty_nvenc::Encoder::new(&cfg).map_err(|e| EncoderError::Spawn(e.to_string()))?;
-        let nv12_buf = vec![0u8; (w as usize) * (h as usize) * 3 / 2];
+        let nv12_buf = match encoder.alloc_pinned_frame::<u8>() {
+            Ok(pinned) => Nv12Staging::Pinned(pinned),
+            Err(_) => Nv12Staging::Heap(vec![0u8; (w as usize) * (h as usize) * 3 / 2]),
+        };
 
         Ok(Self {
             encoder,
@@ -588,10 +581,10 @@ impl NativeNvencWorker {
             bgra,
             self.width as usize,
             self.height as usize,
-            &mut self.nv12_buf,
+            self.nv12_buf.as_mut_slice(),
         );
         let mut frame = rusty_nvenc::Frame::from_nv12(
-            &self.nv12_buf,
+            self.nv12_buf.as_slice(),
             self.width,
             self.height,
             self.pts,
@@ -613,12 +606,12 @@ impl NativeNvencWorker {
     }
 }
 
-/// Active hardware or software encoder backend.
-/// Designed so AMD (AMF/VA-API) and Intel (QuickSync/VA-API) native Rust backends
-/// can be added as additional variants alongside `NativeNvenc`.
+/// Active native hardware encoder backend (zero subprocesses, zero FFmpeg).
+/// - `NativeNvenc`: NVIDIA NVENC via `libnvidia-encode.so.1` + CUDA pinned memory.
+/// - `VulkanVideo`: Multi-vendor Vulkan Video (AMD, Intel, NVIDIA) via `gpu-video`.
 enum EncoderBackend {
     NativeNvenc(Box<NativeNvencWorker>),
-    Ffmpeg(FfmpegWorker),
+    VulkanVideo(Box<VulkanVideoEncoderWorker>),
 }
 
 pub struct NvencEncoder {
@@ -661,23 +654,15 @@ impl NvencEncoder {
                     }
                     Err(native_err) => {
                         warn!(
-                            "Native NVENC init failed on GPU {} ({}), falling back to FFmpeg",
+                            "Native NVENC init failed on GPU {} ({}), falling back to Vulkan Video",
                             gpu_index, native_err
                         );
-                        match FfmpegWorker::spawn(gpu_index, w, h, fps, codec, true) {
-                            Ok(wkr) => {
-                                info!(
-                                    "Spawned FFmpeg NVENC {:?} worker on GPU {} ({}x{}@{}fps)",
-                                    codec, gpu_index, w, h, fps
-                                );
-                                (Some(EncoderBackend::Ffmpeg(wkr)), true)
-                            }
-                            Err(e) => {
-                                warn!("NVENC spawn failed ({}), falling back to CPU encoder", e);
-                                let wkr = FfmpegWorker::spawn(gpu_index, w, h, fps, codec, false)?;
-                                (Some(EncoderBackend::Ffmpeg(wkr)), false)
-                            }
-                        }
+                        let vk = VulkanVideoEncoderWorker::new(gpu_index, w, h, fps, codec)?;
+                        info!(
+                            "Spawned Vulkan Video {:?} encoder on {} ({}x{}@{}fps)",
+                            codec, vk.adapter_name, w, h, fps
+                        );
+                        (Some(EncoderBackend::VulkanVideo(Box::new(vk))), true)
                     }
                 }
             }
@@ -768,28 +753,24 @@ impl NvencEncoder {
                     data,
                 })
             }
-            Err(err) if self.using_nvenc => {
+            Err(err) if matches!(self.worker, Some(EncoderBackend::NativeNvenc(_))) => {
                 warn!(
-                    "NVENC encode failed on GPU {} ({}), falling back to CPU software encoder",
+                    "Native NVENC encode failed on GPU {} ({}), falling back to Vulkan Video",
                     self.gpu_index, err
                 );
-                if let Some(ref s) = self.stats {
-                    s.unregister_encoder(true);
-                }
                 self.worker = None;
-                self.using_nvenc = false;
-                let fallback = FfmpegWorker::spawn(
+                let fallback = VulkanVideoEncoderWorker::new(
                     self.gpu_index,
                     self.width,
                     self.height,
                     self.fps,
                     self.codec,
-                    false,
                 )?;
-                self.worker = Some(EncoderBackend::Ffmpeg(fallback));
-                if let Some(ref s) = self.stats {
-                    s.register_encoder(false);
-                }
+                info!(
+                    "Switched to Vulkan Video {:?} encoder on {} ({}x{}@{}fps)",
+                    self.codec, fallback.adapter_name, self.width, self.height, self.fps
+                );
+                self.worker = Some(EncoderBackend::VulkanVideo(Box::new(fallback)));
 
                 let t1 = Instant::now();
                 let data = self.encode_via_worker(bgra, true)?;
@@ -805,7 +786,7 @@ impl NvencEncoder {
                     height: self.height,
                     encode_us,
                     is_keyframe,
-                    using_nvenc: false,
+                    using_nvenc: self.using_nvenc,
                     data,
                 })
             }
@@ -815,63 +796,10 @@ impl NvencEncoder {
 
     fn encode_via_worker(&mut self, bgra: &[u8], first_frame: bool) -> Result<Vec<u8>, EncoderError> {
         let backend = self.worker.as_mut().ok_or(EncoderError::ProcessExited)?;
-        let wkr = match backend {
-            EncoderBackend::NativeNvenc(native) => return native.encode(bgra, first_frame),
-            EncoderBackend::Ffmpeg(wkr) => wkr,
-        };
-        wkr.stdin
-            .write_all(bgra)
-            .and_then(|_| wkr.stdin.flush())
-            .map_err(|e| EncoderError::Write(e.to_string()))?;
-
-        let first_timeout = if first_frame {
-            Duration::from_millis(3000)
-        } else {
-            Duration::from_millis(500)
-        };
-
-        let rx = wkr.rx.as_ref().ok_or(EncoderError::ProcessExited)?;
-        let first_chunk = match rx.recv_timeout(first_timeout) {
-            Ok(chunk) => chunk,
-            Err(mpsc::RecvTimeoutError::Timeout) => return Err(EncoderError::Timeout),
-            Err(mpsc::RecvTimeoutError::Disconnected) => return Err(EncoderError::ProcessExited),
-        };
-        let mut last_chunk_len = first_chunk.len();
-        let mut encoded = first_chunk;
-
-        // Wait briefly for the VCL (slice) NAL unit if only SPS/PPS arrived in the first read.
-        let deadline = Instant::now() + Duration::from_millis(200);
-        while !has_vcl_nal(&encoded, self.codec) && Instant::now() < deadline {
-            match rx.recv_timeout(Duration::from_millis(10)) {
-                Ok(chunk) => {
-                    last_chunk_len = chunk.len();
-                    encoded.extend_from_slice(&chunk);
-                }
-                Err(mpsc::RecvTimeoutError::Timeout) => continue,
-                Err(mpsc::RecvTimeoutError::Disconnected) => break,
-            }
+        match backend {
+            EncoderBackend::NativeNvenc(native) => native.encode(bgra, first_frame),
+            EncoderBackend::VulkanVideo(vk) => vk.encode(bgra, first_frame),
         }
-
-        // FFmpeg's output AVIOContext flushes large frames (e.g. 1080p IDR keyframes > 32 KiB)
-        // in 32,768-byte writes. If the last read was an exact multiple of 32 KiB, wait briefly
-        // for the remaining tail chunk(s) so we never emit a truncated half-IDR frame.
-        const FFMPEG_AVIO_CHUNK: usize = 32_768;
-        while last_chunk_len >= FFMPEG_AVIO_CHUNK && last_chunk_len % FFMPEG_AVIO_CHUNK == 0 {
-            match rx.recv_timeout(Duration::from_millis(15)) {
-                Ok(chunk) => {
-                    last_chunk_len = chunk.len();
-                    encoded.extend_from_slice(&chunk);
-                }
-                Err(_) => break,
-            }
-        }
-
-        // Drain any immediately buffered continuation bytes for this frame.
-        while let Ok(chunk) = rx.try_recv() {
-            encoded.extend_from_slice(&chunk);
-        }
-
-        Ok(encoded)
     }
 }
 
@@ -982,21 +910,6 @@ pub fn detect_keyframe(data: &[u8], codec: VideoCodec) -> bool {
     }
 }
 
-/// Returns true if the bitstream contains at least one VCL (coded slice) NAL unit.
-fn has_vcl_nal(data: &[u8], codec: VideoCodec) -> bool {
-    match codec {
-        VideoCodec::RawBgra => !data.is_empty(),
-        VideoCodec::H264 => any_annexb_nal_header(data, |h| {
-            let nal_type = h & 0x1F;
-            (1..=5).contains(&nal_type)
-        }),
-        VideoCodec::Hevc => any_annexb_nal_header(data, |h| {
-            let nal_type = (h >> 1) & 0x3F;
-            nal_type <= 21
-        }),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1036,6 +949,78 @@ mod tests {
         let pkt = enc.encode_frame(&bgra).expect("passthrough");
         assert_eq!(pkt.data.len(), 128 * 128 * 4);
         assert!(pkt.is_keyframe);
+    }
+
+    #[test]
+    fn vulkan_video_h264_encodes_live_frames() {
+        let mut vk = match VulkanVideoEncoderWorker::new(0, 640, 360, 60, VideoCodec::H264) {
+            Ok(w) => w,
+            Err(e) => {
+                eprintln!("Skipping Vulkan Video encode test (no adapter): {e}");
+                return;
+            }
+        };
+        for idx in 0..3u64 {
+            let bgra = generate_test_frame_bgra(640, 360, idx, 0);
+            let t0 = Instant::now();
+            let data = vk.encode(&bgra, idx == 0).expect("vulkan video encode");
+            assert!(!data.is_empty(), "frame {idx} must be non-empty");
+            if idx == 0 {
+                assert!(detect_keyframe(&data, VideoCodec::H264), "first frame must be keyframe");
+            }
+            eprintln!("vk encode frame {idx}: {} bytes in {:?}", data.len(), t0.elapsed());
+        }
+    }
+
+    #[test]
+    fn nvenc_to_vulkan_video_decode_zero_frame_delay() {
+        let mut enc = NvencEncoder::new(0, 640, 360, 60, VideoCodec::H264, None)
+            .expect("NvencEncoder::new");
+
+        let instance = VideoInstance::new(&VideoInstanceDescriptor::default()).unwrap();
+        let adapter = match instance
+            .iter_adapters()
+            .unwrap()
+            .find(|a| a.supports_decoding() && a.info().decode_capabilities.h264.is_some())
+        {
+            Some(a) => a,
+            None => return,
+        };
+        let device = adapter.create_device(&VideoDeviceDescriptor::default()).unwrap();
+        let (tx, rx) = mpsc::channel::<(u32, u32, usize)>();
+        let mut dec = device
+            .create_bytes_decoder_h264(
+                gpu_video::parameters::DecoderParameters {
+                    usage_flags: gpu_video::parameters::DecoderUsage::Streaming,
+                    max_in_flight_submissions: 0,
+                    ..Default::default()
+                },
+                move |out| {
+                    let _ = tx.send((out.data.width, out.data.height, out.data.frame.len()));
+                },
+            )
+            .expect("create_bytes_decoder_h264");
+
+        for idx in 0..5u64 {
+            let bgra = generate_test_frame_bgra(640, 360, idx, 0);
+            let pkt = enc.encode_frame(&bgra).expect("encode_frame");
+            let t0 = Instant::now();
+            dec.process_event(gpu_video::DecoderEvent::DecodeChunk(
+                gpu_video::EncodedInputChunk {
+                    data: &pkt.data,
+                    pts: Some(idx),
+                },
+            ))
+            .expect("decode chunk");
+            dec.process_event(gpu_video::DecoderEvent::SignalFrameEnd)
+                .expect("signal frame end");
+            let (w, h, len) = rx
+                .recv_timeout(Duration::from_millis(200))
+                .unwrap_or_else(|e| panic!("frame {idx} did not decode immediately: {e}"));
+            assert_eq!((w, h), (640, 360));
+            assert_eq!(len, 640 * 360 * 3 / 2);
+            eprintln!("nvenc->vk decode frame {idx}: encode={}us decode={:?}", pkt.encode_us, t0.elapsed());
+        }
     }
 
     #[test]

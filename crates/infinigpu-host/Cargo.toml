@@ -18,6 +18,7 @@ sha1 = "0.10"
 rand = "0.8"
 libc = "0.2"
 rusty_nvenc = "0.6"
+gpu-video = { version = "0.5", default-features = false }
 qemu-display = "0.2.1"
 zbus = { version = "5.0", features = ["p2p", "serde_bytes"] }
 async-trait = "0.1"

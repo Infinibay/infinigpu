@@ -26,6 +26,8 @@ case "${1:-status}" in
         export INFINIGPU_SECRET="$TOKENKEY_VAL"
       fi
     fi
+    export RUST_LOG="${RUST_LOG:-info,infinigpu_host::dbus_bridge=debug,zbus=warn,tracing=warn}"
+    rm -f "$LOG_FILE"
     nohup "$HOST_BIN" >"$LOG_FILE" 2>&1 &
     echo $! > "$PID_FILE"
     sleep 1

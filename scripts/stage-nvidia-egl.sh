@@ -17,7 +17,7 @@ copy_lib() {
   for dir in "${LIB_DIRS[@]}"; do
     for match in "$dir"/$pattern; do
       if [ -e "$match" ]; then
-        cp -fL "$match" "$dest/$(basename "$match")"
+        cp --remove-destination -L "$match" "$dest/$(basename "$match")"
       fi
     done
   done
@@ -34,6 +34,17 @@ copy_lib "libnvidia-gpucomp.so.*" "$OUT_DIR"
 copy_lib "libnvidia-glcore.so.*" "$OUT_DIR"
 copy_lib "libnvidia-glvkspirv.so.*" "$OUT_DIR"
 copy_lib "libnvidia-tls.so.*" "$OUT_DIR"
+# CUDA / NVENC / NVML userspace libraries for containerized infinigpu-host
+copy_lib "libcuda.so.1" "$OUT_DIR"
+copy_lib "libnvcuvid.so.1" "$OUT_DIR"
+copy_lib "libnvidia-encode.so.1" "$OUT_DIR"
+copy_lib "libnvidia-ml.so.1" "$OUT_DIR"
+copy_lib "libnvidia-ptxjitcompiler.so.1" "$OUT_DIR"
+
+mkdir -p "$OUT_DIR/bin"
+if command -v nvidia-smi >/dev/null 2>&1; then
+  cp -fL "$(command -v nvidia-smi)" "$OUT_DIR/bin/nvidia-smi"
+fi
 
 for dir in "${LIB_DIRS[@]}"; do
   if [ -e "$dir/gbm/nvidia-drm_gbm.so" ]; then

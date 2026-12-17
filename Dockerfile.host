@@ -1,0 +1,46 @@
+# syntax=docker/dockerfile:1
+
+FROM rust:1-slim-trixie AS builder
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    g++ \
+    pkg-config \
+    libusb-1.0-0-dev \
+    libusbredirhost-dev \
+    libusbredirparser-dev \
+    && rm -rf /var/lib/apt/lists/*
+
+WORKDIR /src
+
+# Copy workspace manifests and crate sources (excluding target/runtime via .dockerignore)
+COPY Cargo.toml Cargo.lock ./
+COPY crates ./crates
+
+RUN cargo build --release --locked -p infinigpu-host
+
+FROM debian:trixie-slim AS runtime
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    ca-certificates \
+    curl \
+    libegl1 \
+    libvulkan1 \
+    libxext6 \
+    && rm -rf /var/lib/apt/lists/*
+
+COPY --from=builder /src/target/release/infinigpu-host /usr/local/bin/infinigpu-host
+
+ENV PATH="/usr/local/lib/nvidia-egl/bin:${PATH}" \
+    LD_LIBRARY_PATH="/usr/local/lib/nvidia-egl" \
+    VK_ICD_FILENAMES="/usr/share/vulkan/icd.d/nvidia_icd.json" \
+    INFINIGPU_BIND="0.0.0.0:9443" \
+    INFINIGPU_HTTP_BIND="0.0.0.0:9444" \
+    INFINIGPU_HOST_DBUS_DIR="/run/infinigpu-dbus" \
+    RUST_LOG="info,infinigpu_host::dbus_bridge=debug,zbus=warn,tracing=warn"
+
+EXPOSE 9443 9444
+
+HEALTHCHECK --interval=10s --timeout=3s --start-period=10s --retries=3 \
+    CMD curl -fsS http://127.0.0.1:9444/health >/dev/null || exit 1
+
+ENTRYPOINT ["/usr/local/bin/infinigpu-host"]

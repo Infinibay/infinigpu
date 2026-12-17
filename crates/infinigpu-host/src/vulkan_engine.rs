@@ -222,7 +222,7 @@ impl GpuContext {
 }
 
 struct EngineState {
-    contexts: HashMap<u64, GpuContext>,
+    contexts: HashMap<u64, Arc<Mutex<GpuContext>>>,
     /// Active session-level VRAM leases (superseded once a session creates a GpuContext).
     session_leases: HashMap<u64, SessionLease>,
     /// Live TCP donor notification callbacks keyed by `context_id`.
@@ -240,7 +240,8 @@ impl EngineState {
         let mut allocated_current_mb: u64 = 0;
         let mut ctx_count: u32 = 0;
 
-        for ctx in self.contexts.values() {
+        for ctx_arc in self.contexts.values() {
+            let Ok(ctx) = ctx_arc.lock() else { continue };
             if ctx.gpu_index == gpu_index {
                 reserved_min_mb = reserved_min_mb.saturating_add(ctx.vram_min_mb);
                 allocated_current_mb = allocated_current_mb.saturating_add(ctx.vram_current_mb);
@@ -288,8 +289,10 @@ unsafe impl Sync for VulkanEngine {}
 impl Drop for VulkanEngine {
     fn drop(&mut self) {
         if let Ok(mut st) = self.state.lock() {
-            for (_, mut ctx) in st.contexts.drain() {
-                ctx.destroy_all();
+            for (_, ctx_arc) in st.contexts.drain() {
+                if let Ok(mut ctx) = ctx_arc.lock() {
+                    ctx.destroy_all();
+                }
             }
         }
         unsafe {
@@ -500,12 +503,14 @@ impl VulkanEngine {
     /// and waking up any blocked requester waiting for this donor.
     pub fn handle_reclaim_ack(&self, ack: VramReclaimAck) {
         if let Ok(mut st) = self.state.lock() {
-            if let Some(ctx) = st.contexts.get_mut(&ack.context_id) {
-                let new_current = ack
-                    .new_current_mb
-                    .clamp(ctx.vram_min_mb, ctx.vram_current_mb);
-                ctx.vram_current_mb = new_current;
-                ctx.vram_quota_bytes = new_current.saturating_mul(1024 * 1024);
+            if let Some(ctx_arc) = st.contexts.get(&ack.context_id) {
+                if let Ok(mut ctx) = ctx_arc.lock() {
+                    let new_current = ack
+                        .new_current_mb
+                        .clamp(ctx.vram_min_mb, ctx.vram_current_mb);
+                    ctx.vram_current_mb = new_current;
+                    ctx.vram_quota_bytes = new_current.saturating_mul(1024 * 1024);
+                }
             }
             if let Some(tx) = st.pending_reclaims.remove(&ack.context_id) {
                 let _ = tx.send(ack);
@@ -516,9 +521,11 @@ impl VulkanEngine {
     /// Returns `(min_mb, max_mb, current_mb)` for a live context.
     pub fn get_context_vram(&self, context_id: u64) -> Option<(u64, u64, u64)> {
         self.state.lock().ok().and_then(|st| {
-            st.contexts
-                .get(&context_id)
-                .map(|c| (c.vram_min_mb, c.vram_max_mb, c.vram_current_mb))
+            st.contexts.get(&context_id).and_then(|c| {
+                c.lock()
+                    .ok()
+                    .map(|g| (g.vram_min_mb, g.vram_max_mb, g.vram_current_mb))
+            })
         })
     }
 
@@ -558,19 +565,22 @@ impl VulkanEngine {
             let mut donors: Vec<(u64, u64, u64, u64, u64)> = st
                 .contexts
                 .values()
-                .filter(|c| {
-                    c.gpu_index == gpu_index
+                .filter_map(|c_arc| {
+                    let c = c_arc.lock().ok()?;
+                    if c.gpu_index == gpu_index
                         && Some(c.context_id) != exclude_ctx_id
                         && c.vram_current_mb > c.vram_min_mb
-                })
-                .map(|c| {
-                    (
-                        c.context_id,
-                        c.vram_current_mb - c.vram_min_mb,
-                        c.last_activity_us,
-                        c.vram_current_mb,
-                        c.vram_min_mb,
-                    )
+                    {
+                        Some((
+                            c.context_id,
+                            c.vram_current_mb - c.vram_min_mb,
+                            c.last_activity_us,
+                            c.vram_current_mb,
+                            c.vram_min_mb,
+                        ))
+                    } else {
+                        None
+                    }
                 })
                 .collect();
 
@@ -647,14 +657,16 @@ impl VulkanEngine {
         let mut total_reclaimed: u64 = 0;
         for donor in &plan {
             st.pending_reclaims.remove(&donor.context_id);
-            if let Some(ctx) = st.contexts.get_mut(&donor.context_id) {
-                let floor_target = donor.target_mb.max(ctx.vram_min_mb);
-                if ctx.vram_current_mb > floor_target {
-                    ctx.vram_current_mb = floor_target;
-                    ctx.vram_quota_bytes = ctx.vram_current_mb.saturating_mul(1024 * 1024);
+            if let Some(ctx_arc) = st.contexts.get(&donor.context_id) {
+                if let Ok(mut ctx) = ctx_arc.lock() {
+                    let floor_target = donor.target_mb.max(ctx.vram_min_mb);
+                    if ctx.vram_current_mb > floor_target {
+                        ctx.vram_current_mb = floor_target;
+                        ctx.vram_quota_bytes = ctx.vram_current_mb.saturating_mul(1024 * 1024);
+                    }
+                    let released = donor.initial_current_mb.saturating_sub(ctx.vram_current_mb);
+                    total_reclaimed = total_reclaimed.saturating_add(released);
                 }
-                let released = donor.initial_current_mb.saturating_sub(ctx.vram_current_mb);
-                total_reclaimed = total_reclaimed.saturating_add(released);
             } else {
                 // Donor disconnected/destroyed its context while reclaiming, freeing all its VRAM.
                 let released = donor.initial_current_mb.saturating_sub(donor.target_mb);
@@ -859,12 +871,14 @@ impl VulkanEngine {
                 updated += 1;
             }
 
-            for ctx in st.contexts.values_mut() {
-                if ctx.session_lease_id == Some(lease_id) {
-                    ctx.vram_min_mb = vram_min_mb;
-                    ctx.vram_max_mb = clamped_max;
-                    ctx.vram_current_mb = ctx.vram_current_mb.clamp(vram_min_mb, clamped_max);
-                    ctx.vram_quota_bytes = ctx.vram_current_mb.saturating_mul(1024 * 1024);
+            for ctx_arc in st.contexts.values() {
+                if let Ok(mut ctx) = ctx_arc.lock() {
+                    if ctx.session_lease_id == Some(lease_id) {
+                        ctx.vram_min_mb = vram_min_mb;
+                        ctx.vram_max_mb = clamped_max;
+                        ctx.vram_current_mb = ctx.vram_current_mb.clamp(vram_min_mb, clamped_max);
+                        ctx.vram_quota_bytes = ctx.vram_current_mb.saturating_mul(1024 * 1024);
+                    }
                 }
             }
         }
@@ -1004,22 +1018,37 @@ impl VulkanEngine {
                 usable_vram_mb,
             });
         }
-        st.contexts.insert(context_id, ctx);
+        st.contexts.insert(context_id, Arc::new(Mutex::new(ctx)));
 
         Ok((context_id, gpu.info.clone(), min_mb))
     }
 
-    pub fn destroy_context(&self, context_id: u64) -> Result<(), EngineError> {
-        let mut st = self
+    fn get_context_arc(&self, context_id: u64) -> Result<Arc<Mutex<GpuContext>>, EngineError> {
+        let st = self
             .state
             .lock()
             .map_err(|_| EngineError::Internal("lock poisoned".into()))?;
-        st.reclaim_notifiers.remove(&context_id);
-        st.pending_reclaims.remove(&context_id);
-        let mut ctx = st
-            .contexts
-            .remove(&context_id)
-            .ok_or(EngineError::ContextNotFound(context_id))?;
+        st.contexts
+            .get(&context_id)
+            .cloned()
+            .ok_or(EngineError::ContextNotFound(context_id))
+    }
+
+    pub fn destroy_context(&self, context_id: u64) -> Result<(), EngineError> {
+        let ctx_arc = {
+            let mut st = self
+                .state
+                .lock()
+                .map_err(|_| EngineError::Internal("lock poisoned".into()))?;
+            st.reclaim_notifiers.remove(&context_id);
+            st.pending_reclaims.remove(&context_id);
+            st.contexts
+                .remove(&context_id)
+                .ok_or(EngineError::ContextNotFound(context_id))?
+        };
+        let mut ctx = ctx_arc
+            .lock()
+            .map_err(|_| EngineError::Internal("context lock poisoned".into()))?;
         ctx.destroy_all();
         Ok(())
     }
@@ -1029,15 +1058,18 @@ impl VulkanEngine {
     /// cooperatively reclaiming excess above `min_mb` from peer contexts on the same GPU.
     pub fn request_vram(&self, context_id: u64, target_mb: u64) -> Result<VramAdjustment, EngineError> {
         let (gpu_index, min_mb, max_mb, needed, shortfall) = {
-            let mut st = self
+            let st = self
                 .state
                 .lock()
                 .map_err(|_| EngineError::Internal("lock poisoned".into()))?;
             let (gpu_index, min_mb, max_mb, cur_mb) = {
-                let ctx = st
+                let ctx_arc = st
                     .contexts
-                    .get_mut(&context_id)
+                    .get(&context_id)
                     .ok_or(EngineError::ContextNotFound(context_id))?;
+                let mut ctx = ctx_arc
+                    .lock()
+                    .map_err(|_| EngineError::Internal("context lock poisoned".into()))?;
                 ctx.last_activity_us = now_us();
                 (ctx.gpu_index, ctx.vram_min_mb, ctx.vram_max_mb, ctx.vram_current_mb)
             };
@@ -1061,10 +1093,13 @@ impl VulkanEngine {
             let burst_free = usable.saturating_sub(alloc_cur);
 
             if burst_free >= needed {
-                let ctx = st
+                let ctx_arc = st
                     .contexts
-                    .get_mut(&context_id)
+                    .get(&context_id)
                     .ok_or(EngineError::ContextNotFound(context_id))?;
+                let mut ctx = ctx_arc
+                    .lock()
+                    .map_err(|_| EngineError::Internal("context lock poisoned".into()))?;
                 ctx.vram_current_mb = cur_mb + needed;
                 ctx.vram_quota_bytes = ctx.vram_current_mb.saturating_mul(1024 * 1024);
                 return Ok(VramAdjustment {
@@ -1085,7 +1120,7 @@ impl VulkanEngine {
         let reclaimed_from_peers_mb =
             self.reclaim_from_peers(gpu_index, Some(context_id), shortfall, 1)?;
 
-        let mut st = self
+        let st = self
             .state
             .lock()
             .map_err(|_| EngineError::Internal("lock poisoned".into()))?;
@@ -1093,10 +1128,13 @@ impl VulkanEngine {
         let (_, alloc_cur, _) = st.gpu_vram_accounting(gpu_index, None);
         let avail = usable.saturating_sub(alloc_cur);
 
-        let ctx = st
+        let ctx_arc = st
             .contexts
-            .get_mut(&context_id)
+            .get(&context_id)
             .ok_or(EngineError::ContextNotFound(context_id))?;
+        let mut ctx = ctx_arc
+            .lock()
+            .map_err(|_| EngineError::Internal("context lock poisoned".into()))?;
         let max_add = ctx.vram_max_mb.saturating_sub(ctx.vram_current_mb);
         let granted_mb = needed.min(avail).min(max_add);
         ctx.vram_current_mb = ctx.vram_current_mb.saturating_add(granted_mb);
@@ -1127,14 +1165,10 @@ impl VulkanEngine {
     /// Cooperatively shrinks `context_id`'s current VRAM soft-cap toward `target_mb`
     /// (clamped to `[min_mb, current_mb]`), returning freed capacity to the GPU burst pool.
     pub fn release_vram(&self, context_id: u64, target_mb: u64) -> Result<VramAdjustment, EngineError> {
-        let mut st = self
-            .state
+        let ctx_arc = self.get_context_arc(context_id)?;
+        let mut ctx = ctx_arc
             .lock()
-            .map_err(|_| EngineError::Internal("lock poisoned".into()))?;
-        let ctx = st
-            .contexts
-            .get_mut(&context_id)
-            .ok_or(EngineError::ContextNotFound(context_id))?;
+            .map_err(|_| EngineError::Internal("context lock poisoned".into()))?;
         ctx.last_activity_us = now_us();
 
         let new_current = target_mb.clamp(ctx.vram_min_mb, ctx.vram_current_mb);
@@ -1154,11 +1188,10 @@ impl VulkanEngine {
     }
 
     pub fn allocate_buffer(&self, context_id: u64, size_bytes: u64, usage: u32) -> Result<u64, EngineError> {
-        let mut st = self.state.lock().map_err(|_| EngineError::Internal("lock poisoned".into()))?;
-        let ctx = st
-            .contexts
-            .get_mut(&context_id)
-            .ok_or(EngineError::ContextNotFound(context_id))?;
+        let ctx_arc = self.get_context_arc(context_id)?;
+        let mut ctx = ctx_arc
+            .lock()
+            .map_err(|_| EngineError::Internal("context lock poisoned".into()))?;
 
         let alloc_size = size_bytes.max(16);
         if ctx.allocated_bytes.saturating_add(alloc_size) > ctx.vram_quota_bytes {
@@ -1198,11 +1231,10 @@ impl VulkanEngine {
     }
 
     pub fn free_buffer(&self, context_id: u64, buffer_id: u64) -> Result<(), EngineError> {
-        let mut st = self.state.lock().map_err(|_| EngineError::Internal("lock poisoned".into()))?;
-        let ctx = st
-            .contexts
-            .get_mut(&context_id)
-            .ok_or(EngineError::ContextNotFound(context_id))?;
+        let ctx_arc = self.get_context_arc(context_id)?;
+        let mut ctx = ctx_arc
+            .lock()
+            .map_err(|_| EngineError::Internal("context lock poisoned".into()))?;
         let buf = ctx
             .buffers
             .remove(&buffer_id)
@@ -1218,11 +1250,10 @@ impl VulkanEngine {
     }
 
     pub fn upload_buffer(&self, context_id: u64, buffer_id: u64, offset: u64, data: &[u8]) -> Result<(), EngineError> {
-        let st = self.state.lock().map_err(|_| EngineError::Internal("lock poisoned".into()))?;
-        let ctx = st
-            .contexts
-            .get(&context_id)
-            .ok_or(EngineError::ContextNotFound(context_id))?;
+        let ctx_arc = self.get_context_arc(context_id)?;
+        let ctx = ctx_arc
+            .lock()
+            .map_err(|_| EngineError::Internal("context lock poisoned".into()))?;
         let buf = ctx
             .buffers
             .get(&buffer_id)
@@ -1248,11 +1279,10 @@ impl VulkanEngine {
     }
 
     pub fn read_buffer(&self, context_id: u64, buffer_id: u64, offset: u64, size: u64) -> Result<Vec<u8>, EngineError> {
-        let st = self.state.lock().map_err(|_| EngineError::Internal("lock poisoned".into()))?;
-        let ctx = st
-            .contexts
-            .get(&context_id)
-            .ok_or(EngineError::ContextNotFound(context_id))?;
+        let ctx_arc = self.get_context_arc(context_id)?;
+        let ctx = ctx_arc
+            .lock()
+            .map_err(|_| EngineError::Internal("context lock poisoned".into()))?;
         let buf = ctx
             .buffers
             .get(&buffer_id)
@@ -1290,11 +1320,10 @@ impl VulkanEngine {
         let count = elements.clamp(1, 16 * 1024 * 1024);
         let byte_len = (count as u64) * std::mem::size_of::<f32>() as u64;
 
-        let st = self.state.lock().map_err(|_| EngineError::Internal("lock poisoned".into()))?;
-        let ctx = st
-            .contexts
-            .get(&context_id)
-            .ok_or(EngineError::ContextNotFound(context_id))?;
+        let ctx_arc = self.get_context_arc(context_id)?;
+        let ctx = ctx_arc
+            .lock()
+            .map_err(|_| EngineError::Internal("context lock poisoned".into()))?;
 
         if ctx.allocated_bytes.saturating_add(byte_len) > ctx.vram_quota_bytes {
             return Err(EngineError::VramQuotaExceeded {

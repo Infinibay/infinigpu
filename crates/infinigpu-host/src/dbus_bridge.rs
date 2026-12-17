@@ -13,7 +13,7 @@ use crate::vulkan_dmabuf::VulkanDmabufImporter;
 use infinigpu_proto::{
     now_us, AudioCodec, AudioPacket, CursorShapePacket, InputEvent, MAX_CURSOR_DIM,
 };
-use log::{debug, info, warn};
+use log::{info, warn};
 use qemu_display::{
     Audio, AudioInHandler, AudioOutHandler, Console, ConsoleListenerHandler, Cursor, MouseButton,
     MouseSet, PCMInfo, Scanout, ScanoutDMABUF, Update, UpdateDMABUF, Volume,
@@ -44,16 +44,16 @@ struct ListenerImpl {
 }
 
 impl ListenerImpl {
-    fn push_frame(&self, bgra: &[u8], w: u16, h: u16) {
+    fn push_frame(&self, bgra: Vec<u8>, w: u16, h: u16) {
         if w == 0 || h == 0 || bgra.len() < (w as usize) * (h as usize) * 4 {
             return;
         }
         let tgt = self.target_size.lock().map(|g| *g).unwrap_or((0, 0));
         if tgt.0 > 0 && tgt.1 > 0 && (tgt.0 != w || tgt.1 != h) {
-            let scaled = scale_bgra_nearest(bgra, w, h, tgt.0, tgt.1);
+            let scaled = scale_bgra_nearest(&bgra, w, h, tgt.0, tgt.1);
             self.slot.push(tgt.0, tgt.1, scaled);
         } else {
-            self.slot.push(w, h, bgra.to_vec());
+            self.slot.push(w, h, bgra);
         }
         self.frames_captured.fetch_add(1, Ordering::Relaxed);
     }
@@ -83,7 +83,7 @@ impl ConsoleListenerHandler for ListenerImpl {
                     .copy_from_slice(&scanout.data[src_off..src_off + w * 4]);
             }
         }
-        self.push_frame(&self.local_fb, self.fb_w, self.fb_h);
+        self.push_frame(self.local_fb.clone(), self.fb_w, self.fb_h);
     }
 
     async fn update(&mut self, update: Update) {
@@ -112,7 +112,7 @@ impl ConsoleListenerHandler for ListenerImpl {
                     .copy_from_slice(&update.data[src_off..src_off + copy_px * 4]);
             }
         }
-        self.push_frame(&self.local_fb, self.fb_w, self.fb_h);
+        self.push_frame(self.local_fb.clone(), self.fb_w, self.fb_h);
     }
 
     async fn scanout_dmabuf(&mut self, scanout: ScanoutDMABUF) {
@@ -138,8 +138,12 @@ impl ConsoleListenerHandler for ListenerImpl {
                 if let Ok(mut g) = self.fb_size.lock() {
                     *g = (self.fb_w, self.fb_h);
                 }
-                if let Ok((w, h)) = importer.readback_bgra(&mut self.local_fb) {
-                    self.push_frame(&self.local_fb, w, h);
+                match importer.readback_bgra(&mut self.local_fb) {
+                    Ok((w, h)) => {
+                        let buf = std::mem::take(&mut self.local_fb);
+                        self.push_frame(buf, w, h);
+                    }
+                    Err(e) => warn!("DMA-BUF scanout readback error: {e}"),
                 }
             }
             Err(e) => {
@@ -154,10 +158,11 @@ impl ConsoleListenerHandler for ListenerImpl {
         };
         match importer.readback_bgra(&mut self.local_fb) {
             Ok((w, h)) => {
-                self.push_frame(&self.local_fb, w, h);
+                let buf = std::mem::take(&mut self.local_fb);
+                self.push_frame(buf, w, h);
             }
             Err(e) => {
-                debug!("DMA-BUF readback error: {e}");
+                warn!("DMA-BUF update readback error: {e}");
             }
         }
     }
@@ -482,7 +487,7 @@ async fn run_dbus_loop(
                 if stop.load(Ordering::Relaxed) {
                     break;
                 }
-                debug!("QEMU D-Bus display ({dbus_addr}) disconnected: {e} — retrying in 500ms");
+                warn!("QEMU D-Bus display ({dbus_addr}) disconnected: {e} — retrying in 500ms");
                 thread::sleep(Duration::from_millis(500));
             }
         }
@@ -543,39 +548,81 @@ async fn run_dbus_session(
 
     // Optional `-audiodev dbus` out & in (microphone) listeners.
     let mut _audio_holder: Option<Audio> = None;
-    if let Ok(mut audio) = Audio::new(&conn, None::<&str>).await {
-        let mut any_registered = false;
-        if let Some(ref pub_fn) = audio_publish {
-            let handler = DbusAudioHandler {
-                publish: pub_fn.clone(),
-                sample_rate: 48_000,
-                channels: 2,
+    match Audio::new(&conn, None::<&str>).await {
+        Ok(mut audio) => {
+            let mut any_registered = false;
+            if let Some(ref pub_fn) = audio_publish {
+                let handler = DbusAudioHandler {
+                    publish: pub_fn.clone(),
+                    sample_rate: 48_000,
+                    channels: 2,
+                };
+                match audio.register_out_listener(handler).await {
+                    Ok(()) => {
+                        info!("Registered QEMU D-Bus audio output listener ({dbus_addr})");
+                        any_registered = true;
+                    }
+                    Err(e) => warn!("QEMU D-Bus audio output listener registration failed: {e}"),
+                }
+            }
+            let in_handler = DbusAudioInHandler {
+                buf: audio_in_buf.clone(),
+                enabled: false,
             };
-            if audio.register_out_listener(handler).await.is_ok() {
-                any_registered = true;
+            match audio.register_in_listener(in_handler).await {
+                Ok(()) => {
+                    info!("Registered QEMU D-Bus audio input listener ({dbus_addr})");
+                    any_registered = true;
+                }
+                Err(e) => warn!("QEMU D-Bus audio input listener registration failed: {e}"),
+            }
+            if any_registered {
+                _audio_holder = Some(audio);
             }
         }
-        let in_handler = DbusAudioInHandler {
-            buf: audio_in_buf.clone(),
-            enabled: false,
-        };
-        if audio.register_in_listener(in_handler).await.is_ok() {
-            any_registered = true;
-        }
-        if any_registered {
-            _audio_holder = Some(audio);
+        Err(e) => {
+            warn!("QEMU D-Bus Audio interface unavailable on {dbus_addr} ({e}); ensure QEMU passes -display dbus,...,audiodev=audio0");
         }
     }
 
     connected.store(true, Ordering::Relaxed);
     info!("QEMU D-Bus zero-timer display connected ({dbus_addr})");
 
-    // Forward viewer input events to QEMU D-Bus Mouse / Keyboard / Console.
+    // Forward viewer input events to QEMU D-Bus Mouse / Keyboard / Console,
+    // coalescing queued MouseMove events so high-rate mice never back up sequential D-Bus RPCs.
+    let mut pending_batch: Vec<InputEvent> = Vec::with_capacity(16);
     while !stop.load(Ordering::Relaxed) {
         match input_rx.recv_timeout(Duration::from_millis(20)) {
-            Ok(ev) => {
-                if let Err(e) = dispatch_dbus_input(&console, &ev, fb_size, target_size).await {
-                    return Err(format!("dbus input dispatch failed: {e}"));
+            Ok(first) => {
+                pending_batch.clear();
+                pending_batch.push(first);
+                while let Ok(ev) = input_rx.try_recv() {
+                    if let (
+                        Some(InputEvent::MouseMove {
+                            x: px,
+                            y: py,
+                            absolute: pabs,
+                        }),
+                        InputEvent::MouseMove { x, y, absolute },
+                    ) = (pending_batch.last_mut(), &ev)
+                    {
+                        if *pabs == *absolute {
+                            if *absolute {
+                                *px = *x;
+                                *py = *y;
+                            } else {
+                                *px = px.saturating_add(*x);
+                                *py = py.saturating_add(*y);
+                            }
+                            continue;
+                        }
+                    }
+                    pending_batch.push(ev);
+                }
+                for ev in pending_batch.drain(..) {
+                    if let Err(e) = dispatch_dbus_input(&console, &ev, fb_size, target_size).await {
+                        return Err(format!("dbus input dispatch failed: {e}"));
+                    }
                 }
             }
             Err(mpsc::RecvTimeoutError::Timeout) => {}

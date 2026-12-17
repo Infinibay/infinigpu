@@ -7,7 +7,7 @@
 
 use ash::khr::external_memory_fd;
 use ash::vk;
-use log::{debug, warn};
+use log::{debug, info, warn};
 use std::ffi::CStr;
 use std::os::unix::io::RawFd;
 
@@ -18,12 +18,18 @@ const DRM_FORMAT_XBGR8888: u32 = u32::from_le_bytes(*b"XB24");
 const DRM_FORMAT_ABGR8888: u32 = u32::from_le_bytes(*b"AB24");
 const DRM_FORMAT_MOD_INVALID: u64 = 0x00ff_ffff_ffff_ffff;
 
+struct StagingBuffer {
+    buf: vk::Buffer,
+    mem: vk::DeviceMemory,
+    ptr: *const u8,
+    width: u32,
+    height: u32,
+    _cached: bool,
+}
+
 struct ImportedScanout {
     image: vk::Image,
     memory: vk::DeviceMemory,
-    staging_buf: vk::Buffer,
-    staging_mem: vk::DeviceMemory,
-    staging_ptr: *const u8,
     width: u32,
     height: u32,
     y0_top: bool,
@@ -39,10 +45,12 @@ pub struct VulkanDmabufImporter {
     device: ash::Device,
     ext_mem_fd: external_memory_fd::Device,
     mem_props: vk::PhysicalDeviceMemoryProperties,
+    qf_index: u32,
     queue: vk::Queue,
     cmd_pool: vk::CommandPool,
     cmd_buf: vk::CommandBuffer,
     fence: vk::Fence,
+    staging: Option<StagingBuffer>,
     current: Option<ImportedScanout>,
 }
 
@@ -155,10 +163,12 @@ impl VulkanDmabufImporter {
             device,
             ext_mem_fd,
             mem_props,
+            qf_index,
             queue,
             cmd_pool,
             cmd_buf,
             fence,
+            staging: None,
             current: None,
         })
     }
@@ -176,12 +186,18 @@ impl VulkanDmabufImporter {
     fn destroy_current(&mut self) {
         if let Some(cur) = self.current.take() {
             unsafe {
-                let _ = self.device.device_wait_idle();
-                self.device.unmap_memory(cur.staging_mem);
-                self.device.destroy_buffer(cur.staging_buf, None);
-                self.device.free_memory(cur.staging_mem, None);
                 self.device.destroy_image(cur.image, None);
                 self.device.free_memory(cur.memory, None);
+            }
+        }
+    }
+
+    fn destroy_staging(&mut self) {
+        if let Some(st) = self.staging.take() {
+            unsafe {
+                self.device.unmap_memory(st.mem);
+                self.device.destroy_buffer(st.buf, None);
+                self.device.free_memory(st.mem, None);
             }
         }
     }
@@ -322,42 +338,73 @@ impl VulkanDmabufImporter {
             return Err(format!("vkBindImageMemory(DMA-BUF): {e}"));
         }
 
-        // Create persistent host-visible staging buffer for fast readback.
-        let byte_size = (width as u64) * (height as u64) * 4;
-        let buf_info = vk::BufferCreateInfo::default()
-            .size(byte_size)
-            .usage(vk::BufferUsageFlags::TRANSFER_DST)
-            .sharing_mode(vk::SharingMode::EXCLUSIVE);
-        let staging_buf = unsafe {
-            self.device
-                .create_buffer(&buf_info, None)
-                .map_err(|e| format!("vkCreateBuffer(staging): {e}"))?
-        };
-        let buf_reqs = unsafe { self.device.get_buffer_memory_requirements(staging_buf) };
-        let staging_type = self
-            .find_memory_type(
+        // Reuse persistent host-visible + HOST_CACHED staging buffer when dimensions match.
+        // Without HOST_CACHED, CPU readback hits uncached write-combined memory over PCIe (~20-50ms).
+        let needs_staging = self
+            .staging
+            .as_ref()
+            .is_none_or(|s| s.width != width || s.height != height);
+        if needs_staging {
+            self.destroy_staging();
+            let byte_size = (width as u64) * (height as u64) * 4;
+            let buf_info = vk::BufferCreateInfo::default()
+                .size(byte_size)
+                .usage(vk::BufferUsageFlags::TRANSFER_DST)
+                .sharing_mode(vk::SharingMode::EXCLUSIVE);
+            let staging_buf = unsafe {
+                self.device
+                    .create_buffer(&buf_info, None)
+                    .map_err(|e| format!("vkCreateBuffer(staging): {e}"))?
+            };
+            let buf_reqs = unsafe { self.device.get_buffer_memory_requirements(staging_buf) };
+            let (staging_type, cached) = match self.find_memory_type(
                 buf_reqs.memory_type_bits,
-                vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
-            )
-            .ok_or_else(|| "no HOST_VISIBLE staging memory type".to_string())?;
-        let staging_alloc = vk::MemoryAllocateInfo::default()
-            .allocation_size(buf_reqs.size)
-            .memory_type_index(staging_type);
-        let staging_mem = unsafe {
-            self.device
-                .allocate_memory(&staging_alloc, None)
-                .map_err(|e| format!("vkAllocateMemory(staging): {e}"))?
-        };
-        unsafe {
-            self.device
-                .bind_buffer_memory(staging_buf, staging_mem, 0)
-                .map_err(|e| format!("vkBindBufferMemory(staging): {e}"))?;
+                vk::MemoryPropertyFlags::HOST_VISIBLE
+                    | vk::MemoryPropertyFlags::HOST_COHERENT
+                    | vk::MemoryPropertyFlags::HOST_CACHED,
+            ) {
+                Some(idx) => (idx, true),
+                None => (
+                    self.find_memory_type(
+                        buf_reqs.memory_type_bits,
+                        vk::MemoryPropertyFlags::HOST_VISIBLE
+                            | vk::MemoryPropertyFlags::HOST_COHERENT,
+                    )
+                    .ok_or_else(|| "no HOST_VISIBLE staging memory type".to_string())?,
+                    false,
+                ),
+            };
+            let staging_alloc = vk::MemoryAllocateInfo::default()
+                .allocation_size(buf_reqs.size)
+                .memory_type_index(staging_type);
+            let staging_mem = unsafe {
+                self.device
+                    .allocate_memory(&staging_alloc, None)
+                    .map_err(|e| format!("vkAllocateMemory(staging): {e}"))?
+            };
+            unsafe {
+                self.device
+                    .bind_buffer_memory(staging_buf, staging_mem, 0)
+                    .map_err(|e| format!("vkBindBufferMemory(staging): {e}"))?;
+            }
+            let staging_ptr = unsafe {
+                self.device
+                    .map_memory(staging_mem, 0, byte_size, vk::MemoryMapFlags::empty())
+                    .map_err(|e| format!("vkMapMemory(staging): {e}"))? as *const u8
+            };
+            info!(
+                "Allocated DMA-BUF staging buffer {}x{} (cached={}, fourcc=0x{:08x}, swap_rb={}, mod=0x{:x}, y0_top={})",
+                width, height, cached, fourcc, swap_rb, modifier, y0_top
+            );
+            self.staging = Some(StagingBuffer {
+                buf: staging_buf,
+                mem: staging_mem,
+                ptr: staging_ptr,
+                width,
+                height,
+                _cached: cached,
+            });
         }
-        let staging_ptr = unsafe {
-            self.device
-                .map_memory(staging_mem, 0, byte_size, vk::MemoryMapFlags::empty())
-                .map_err(|e| format!("vkMapMemory(staging): {e}"))? as *const u8
-        };
 
         debug!(
             "Imported QEMU DMA-BUF scanout {}x{} (stride={}, mod=0x{:x}, y0_top={})",
@@ -366,9 +413,6 @@ impl VulkanDmabufImporter {
         self.current = Some(ImportedScanout {
             image,
             memory,
-            staging_buf,
-            staging_mem,
-            staging_ptr,
             width,
             height,
             y0_top,
@@ -383,6 +427,10 @@ impl VulkanDmabufImporter {
             .current
             .as_ref()
             .ok_or_else(|| "no active DMA-BUF scanout".to_string())?;
+        let st = self
+            .staging
+            .as_ref()
+            .ok_or_else(|| "no active staging buffer".to_string())?;
 
         unsafe {
             self.device
@@ -404,7 +452,7 @@ impl VulkanDmabufImporter {
                 .old_layout(vk::ImageLayout::GENERAL)
                 .new_layout(vk::ImageLayout::TRANSFER_SRC_OPTIMAL)
                 .src_queue_family_index(vk::QUEUE_FAMILY_EXTERNAL)
-                .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                .dst_queue_family_index(self.qf_index)
                 .image(cur.image)
                 .subresource_range(vk::ImageSubresourceRange {
                     aspect_mask: vk::ImageAspectFlags::COLOR,
@@ -442,7 +490,7 @@ impl VulkanDmabufImporter {
                 self.cmd_buf,
                 cur.image,
                 vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
-                cur.staging_buf,
+                st.buf,
                 &[region],
             );
 
@@ -452,7 +500,7 @@ impl VulkanDmabufImporter {
                 .dst_access_mask(vk::AccessFlags::MEMORY_WRITE)
                 .old_layout(vk::ImageLayout::TRANSFER_SRC_OPTIMAL)
                 .new_layout(vk::ImageLayout::GENERAL)
-                .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                .src_queue_family_index(self.qf_index)
                 .dst_queue_family_index(vk::QUEUE_FAMILY_EXTERNAL)
                 .image(cur.image)
                 .subresource_range(vk::ImageSubresourceRange {
@@ -492,24 +540,51 @@ impl VulkanDmabufImporter {
         let total = row_bytes * h;
         dst.resize(total, 0);
 
-        let src = unsafe { std::slice::from_raw_parts(cur.staging_ptr, total) };
-        if cur.y0_top && !cur.swap_rb {
+        let src = unsafe { std::slice::from_raw_parts(st.ptr, total) };
+        // QEMU's virtio-vga-gl ScanoutDMABUF reports OpenGL-origin y0_top opposite to
+        // Vulkan's linear row-0-at-top layout after vkCmdCopyImageToBuffer.
+        let flip_y = cur.y0_top;
+        let swap_rb = cur.swap_rb;
+        if !flip_y && !swap_rb {
             dst.copy_from_slice(src);
         } else {
-            for row in 0..h {
-                let src_row = if cur.y0_top { row } else { h - 1 - row };
-                let s = &src[src_row * row_bytes..(src_row + 1) * row_bytes];
-                let d = &mut dst[row * row_bytes..(row + 1) * row_bytes];
-                if !cur.swap_rb {
-                    d.copy_from_slice(s);
-                } else {
-                    for (sp, dp) in s.as_chunks::<4>().0.iter().zip(d.as_chunks_mut::<4>().0.iter_mut()) {
-                        dp[0] = sp[2]; // B <- R
-                        dp[1] = sp[1]; // G
-                        dp[2] = sp[0]; // R <- B
-                        dp[3] = sp[3]; // A
+            let n_threads = if w * h >= 640 * 480 {
+                std::thread::available_parallelism()
+                    .map(|n| n.get().clamp(1, 8))
+                    .unwrap_or(1)
+            } else {
+                1
+            };
+            let copy_rows = |dst_start_row: usize, dst_chunk: &mut [u8]| {
+                let rows = dst_chunk.len() / row_bytes;
+                for i in 0..rows {
+                    let row = dst_start_row + i;
+                    let src_row = if flip_y { h - 1 - row } else { row };
+                    let s = &src[src_row * row_bytes..(src_row + 1) * row_bytes];
+                    let d = &mut dst_chunk[i * row_bytes..(i + 1) * row_bytes];
+                    if !swap_rb {
+                        d.copy_from_slice(s);
+                    } else {
+                        for (sp, dp) in s.as_chunks::<4>().0.iter().zip(d.as_chunks_mut::<4>().0.iter_mut()) {
+                            dp[0] = sp[2]; // B <- R
+                            dp[1] = sp[1]; // G
+                            dp[2] = sp[0]; // R <- B
+                            dp[3] = sp[3]; // A
+                        }
                     }
                 }
+            };
+            if n_threads <= 1 || h < 64 {
+                copy_rows(0, dst);
+            } else {
+                let rows_per_chunk = h.div_ceil(n_threads);
+                let chunk_bytes = rows_per_chunk * row_bytes;
+                std::thread::scope(|s| {
+                    for (idx, dst_chunk) in dst.chunks_mut(chunk_bytes).enumerate() {
+                        let start_row = idx * rows_per_chunk;
+                        s.spawn(move || copy_rows(start_row, dst_chunk));
+                    }
+                });
             }
         }
 
@@ -520,6 +595,7 @@ impl VulkanDmabufImporter {
 impl Drop for VulkanDmabufImporter {
     fn drop(&mut self) {
         self.destroy_current();
+        self.destroy_staging();
         unsafe {
             let _ = self.device.device_wait_idle();
             self.device.destroy_fence(self.fence, None);

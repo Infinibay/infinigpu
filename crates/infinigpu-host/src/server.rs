@@ -74,6 +74,10 @@ struct AttachVmRequest {
     width: Option<u16>,
     #[serde(default)]
     height: Option<u16>,
+    #[serde(default)]
+    gpu_index: Option<u32>,
+    #[serde(default)]
+    render_node: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -194,6 +198,7 @@ impl HostState {
         rfb_addr: String,
         target_width: u16,
         target_height: u16,
+        gpu_index: u32,
     ) -> DisplayBridge {
         let audio_publish: Option<crate::dbus_bridge::AudioPublishFn> =
             if std::env::var("INFINIGPU_AUDIO_DISABLED").as_deref() != Ok("true") {
@@ -210,8 +215,15 @@ impl HostState {
                 None
             };
         let slot = self.vm_frame_slot(&vm_id);
-        self.bridges
-            .attach(vm_id, rfb_addr, slot, target_width, target_height, audio_publish)
+        self.bridges.attach(
+            vm_id,
+            rfb_addr,
+            gpu_index,
+            slot,
+            target_width,
+            target_height,
+            audio_publish,
+        )
     }
 
     pub fn detach_vm_bridge(&self, vm_id: &str) -> bool {
@@ -653,11 +665,25 @@ fn handle_http_client(mut stream: TcpStream, state: Arc<HostState>) {
                     match serde_json::from_slice::<AttachVmRequest>(&req_body) {
                         Ok(req) => match validate_rfb_addr(&req.rfb_addr) {
                             Ok(rfb_addr) => {
+                                let resolved_gpu = req
+                                    .render_node
+                                    .as_deref()
+                                    .and_then(|rn| {
+                                        state
+                                            .engine
+                                            .enumerate_devices()
+                                            .into_iter()
+                                            .find(|d| d.render_node == rn)
+                                            .map(|d| d.gpu_index)
+                                    })
+                                    .or(req.gpu_index)
+                                    .unwrap_or(0);
                                 state.attach_vm_bridge(
                                     vm_id.clone(),
                                     rfb_addr.clone(),
                                     req.width.unwrap_or(0),
                                     req.height.unwrap_or(0),
+                                    resolved_gpu,
                                 );
                                 let resp = AttachVmResponse {
                                     status: "attached",
@@ -1002,7 +1028,13 @@ fn handle_viewer_session(
                 "Auto-attaching default RFB bridge for vm={} -> {}",
                 vm_id, default_rfb
             );
-            state.attach_vm_bridge(vm_id.clone(), default_rfb.to_string(), init_width, init_height);
+            state.attach_vm_bridge(
+                vm_id.clone(),
+                default_rfb.to_string(),
+                init_width,
+                init_height,
+                gpu_index,
+            );
         }
     }
 

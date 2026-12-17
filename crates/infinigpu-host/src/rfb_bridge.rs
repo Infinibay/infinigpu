@@ -429,10 +429,12 @@ impl VmBridgeRegistry {
         Self::default()
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn attach(
         &self,
         vm_id: String,
         rfb_addr: String,
+        gpu_index: u32,
         slot: ExternalFrameSlot,
         target_width: u16,
         target_height: u16,
@@ -449,13 +451,16 @@ impl VmBridgeRegistry {
         let bridge = if let Some(sock_path) = rfb_addr.strip_prefix("dbus:") {
             let b = crate::dbus_bridge::DbusBridge::spawn(
                 sock_path.to_string(),
-                0,
+                gpu_index,
                 slot,
                 target_width,
                 target_height,
                 audio_publish,
             );
-            info!("Attached QEMU D-Bus display bridge for vm={} -> {}", vm_id, rfb_addr);
+            info!(
+                "Attached QEMU D-Bus display bridge for vm={} -> {} (gpu={})",
+                vm_id, rfb_addr, gpu_index
+            );
             DisplayBridge::Dbus(b)
         } else {
             let b = RfbBridge::spawn(rfb_addr.clone(), slot, target_width, target_height);
@@ -1215,7 +1220,7 @@ fn encode_set_desktop_size(width: u16, height: u16, screen_id: u32) -> [u8; 24] 
     msg
 }
 
-/// Fast nearest-neighbor BGRA scaler/blitter using a precomputed horizontal lookup table.
+/// Fast parallel nearest-neighbor BGRA scaler/blitter using a precomputed horizontal lookup table.
 pub fn scale_bgra_nearest(
     src: &[u8],
     src_w: u16,
@@ -1237,16 +1242,34 @@ pub fn scale_bgra_nearest(
     }
 
     let x_map: Vec<usize> = (0..dw).map(|x| (x * sw) / dw).collect();
-    for dy in 0..dh {
-        let sy = (dy * sh) / dh;
-        let src_row = sy * sw * 4;
-        let dst_row = dy * dw * 4;
-        for (dx, &sx) in x_map.iter().enumerate() {
-            let s = src_row + sx * 4;
-            let d = dst_row + dx * 4;
-            dst[d..d + 4].copy_from_slice(&src[s..s + 4]);
+    let src_px = src[..sw * sh * 4].as_chunks::<4>().0;
+    let dst_row_bytes = dw * 4;
+    let n_threads = if dw * dh >= 640 * 480 {
+        std::thread::available_parallelism()
+            .map(|n| n.get().clamp(1, 8))
+            .unwrap_or(1)
+    } else {
+        1
+    };
+    let rows_per_chunk = dh.div_ceil(n_threads);
+
+    std::thread::scope(|s| {
+        for (chunk_idx, dst_chunk) in dst.chunks_mut(rows_per_chunk * dst_row_bytes).enumerate() {
+            let y_start = chunk_idx * rows_per_chunk;
+            let x_map_ref = &x_map;
+            s.spawn(move || {
+                for (local_y, dst_row) in dst_chunk.chunks_exact_mut(dst_row_bytes).enumerate() {
+                    let dy = y_start + local_y;
+                    let sy = (dy * sh) / dh;
+                    let src_row = &src_px[sy * sw..(sy + 1) * sw];
+                    let dst_px = dst_row.as_chunks_mut::<4>().0;
+                    for (dp, &sx) in dst_px.iter_mut().zip(x_map_ref.iter()) {
+                        *dp = src_row[sx];
+                    }
+                }
+            });
         }
-    }
+    });
     dst
 }
 
