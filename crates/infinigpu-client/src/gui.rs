@@ -939,16 +939,24 @@ impl ViewerController {
         if let Some(frame) = frame_opt {
             let src_w = frame.width as usize;
             let src_h = frame.height as usize;
-            if src_w == dst_w && src_h == dst_h && frame.pixels.len() == buffer.len() {
-                buffer.copy_from_slice(&frame.pixels);
-            } else if src_w > 0 && src_h > 0 {
+            if src_w == dst_w && src_h == dst_h && frame.bgra.len() >= buffer.len() * 4 {
+                for (dst, px) in buffer.iter_mut().zip(frame.bgra.chunks_exact(4)) {
+                    *dst = u32::from_le_bytes([px[0], px[1], px[2], 0]);
+                }
+            } else if src_w > 0 && src_h > 0 && frame.bgra.len() >= src_w * src_h * 4 {
                 for y in 0..dst_h {
                     let sy = (y * src_h) / dst_h;
                     let src_row = sy * src_w;
                     let dst_row = y * dst_w;
                     for x in 0..dst_w {
                         let sx = (x * src_w) / dst_w;
-                        buffer[dst_row + x] = frame.pixels[src_row + sx];
+                        let off = (src_row + sx) * 4;
+                        buffer[dst_row + x] = u32::from_le_bytes([
+                            frame.bgra[off],
+                            frame.bgra[off + 1],
+                            frame.bgra[off + 2],
+                            0,
+                        ]);
                     }
                 }
             }
@@ -1134,12 +1142,10 @@ pub(crate) fn input_sender_worker(
         } else {
             x.abs() + y.abs()
         };
-        if dist >= 16 {
-            Duration::from_micros(2_000) // Fast motion / gaming: up to 500 Hz
-        } else if dist >= 4 {
-            Duration::from_micros(4_000) // Normal motion: up to 250 Hz
+        if !absolute || dist >= 4 {
+            Duration::from_micros(1_000) // Gaming / relative / normal motion: up to 1000 Hz
         } else {
-            Duration::from_micros(8_000) // Micro adjustment: up to 125 Hz
+            Duration::from_micros(2_000) // Micro adjustment: up to 500 Hz
         }
     };
 

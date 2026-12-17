@@ -14,6 +14,40 @@ const INCREMENTAL_READ_THRESHOLD: usize = 64 * 1024; // 64 KiB
 
 type HmacSha256 = Hmac<Sha256>;
 
+/// Writes `head` followed by `tail` in as few `write_vectored` syscalls as possible,
+/// avoiding split TCP segments on `TCP_NODELAY` sockets without copying into a scratch buffer.
+fn write_all_two<W: Write>(w: &mut W, mut head: &[u8], mut tail: &[u8]) -> io::Result<()> {
+    while !head.is_empty() && !tail.is_empty() {
+        let bufs = [io::IoSlice::new(head), io::IoSlice::new(tail)];
+        match w.write_vectored(&bufs) {
+            Ok(0) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::WriteZero,
+                    "failed to write whole vectored frame",
+                ));
+            }
+            Ok(n) => {
+                if n >= head.len() {
+                    let rem = n - head.len();
+                    head = &[];
+                    tail = &tail[rem..];
+                } else {
+                    head = &head[n..];
+                }
+            }
+            Err(ref e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(e),
+        }
+    }
+    if !head.is_empty() {
+        w.write_all(head)?;
+    }
+    if !tail.is_empty() {
+        w.write_all(tail)?;
+    }
+    w.flush()
+}
+
 #[derive(Debug, Error)]
 pub enum ProtoError {
     #[error("I/O error: {0}")]
@@ -200,6 +234,73 @@ struct VideoFrameMeta {
 
 impl VideoFramePacket {
     pub const META_LEN: usize = 26;
+
+    /// Encodes the 16-byte `Frame` header followed by the 26-byte `VideoFramePacket`
+    /// metadata header into a fixed stack buffer so callers can stream the payload
+    /// with zero extra allocation via vectored I/O.
+    #[allow(clippy::too_many_arguments)]
+    pub fn encode_framed_header(
+        seq: u32,
+        frame_id: u64,
+        timestamp_us: u64,
+        encode_us: u32,
+        width: u16,
+        height: u16,
+        codec: VideoCodec,
+        is_keyframe: bool,
+        data_len: usize,
+    ) -> Result<[u8; HEADER_LEN + Self::META_LEN], ProtoError> {
+        let payload_len = Self::META_LEN.saturating_add(data_len);
+        if payload_len > MAX_PAYLOAD_LEN {
+            return Err(ProtoError::PayloadTooLarge(payload_len));
+        }
+        let mut hdr = [0u8; HEADER_LEN + Self::META_LEN];
+        hdr[0..4].copy_from_slice(&FRAME_MAGIC);
+        hdr[4] = PROTOCOL_VERSION;
+        hdr[5] = MsgType::VideoFrame as u8;
+        hdr[6..8].copy_from_slice(&0u16.to_le_bytes());
+        hdr[8..12].copy_from_slice(&(payload_len as u32).to_le_bytes());
+        hdr[12..16].copy_from_slice(&seq.to_le_bytes());
+        let m = &mut hdr[HEADER_LEN..];
+        m[0..8].copy_from_slice(&frame_id.to_le_bytes());
+        m[8..16].copy_from_slice(&timestamp_us.to_le_bytes());
+        m[16..20].copy_from_slice(&encode_us.to_le_bytes());
+        m[20..22].copy_from_slice(&width.to_le_bytes());
+        m[22..24].copy_from_slice(&height.to_le_bytes());
+        m[24] = codec as u8;
+        m[25] = if is_keyframe { 1 } else { 0 };
+        Ok(hdr)
+    }
+
+    /// Writes a framed `VideoFrame` packet directly to `w` using vectored I/O
+    /// without allocating or copying the encoded bitstream.
+    #[allow(clippy::too_many_arguments)]
+    pub fn write_framed_to<W: Write>(
+        w: &mut W,
+        seq: u32,
+        frame_id: u64,
+        timestamp_us: u64,
+        encode_us: u32,
+        width: u16,
+        height: u16,
+        codec: VideoCodec,
+        is_keyframe: bool,
+        data: &[u8],
+    ) -> Result<(), ProtoError> {
+        let hdr = Self::encode_framed_header(
+            seq,
+            frame_id,
+            timestamp_us,
+            encode_us,
+            width,
+            height,
+            codec,
+            is_keyframe,
+            data.len(),
+        )?;
+        write_all_two(w, &hdr, data)?;
+        Ok(())
+    }
 
     pub fn encode(&self) -> Vec<u8> {
         let mut buf = Vec::with_capacity(Self::META_LEN + self.data.len());
@@ -810,11 +911,7 @@ impl Frame {
         hdr[6..8].copy_from_slice(&self.flags.to_le_bytes());
         hdr[8..12].copy_from_slice(&(self.payload.len() as u32).to_le_bytes());
         hdr[12..16].copy_from_slice(&self.seq.to_le_bytes());
-        w.write_all(&hdr)?;
-        if !self.payload.is_empty() {
-            w.write_all(&self.payload)?;
-        }
-        w.flush()?;
+        write_all_two(w, &hdr, &self.payload)?;
         Ok(())
     }
 

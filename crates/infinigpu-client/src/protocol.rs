@@ -7,7 +7,7 @@ use infinigpu_proto::{
     GpuRpcRequest, GpuRpcResponse, InputEvent, MsgType, PingPong, ProtoError, UsbRedirControl,
     UsbRedirDataPacket, VideoFramePacket, VramReclaimAck, VramReclaimRequest,
 };
-use std::io::BufReader;
+use std::io::{BufReader, Write};
 use std::net::{TcpStream, ToSocketAddrs};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
@@ -75,11 +75,28 @@ impl ClientWriter {
     }
 
     pub fn send_frame(&self, frame: &Frame) -> Result<(), ProtocolError> {
-        let mut guard = self
-            .stream
-            .lock()
-            .map_err(|_| ProtocolError::Disconnected("writer mutex poisoned".into()))?;
-        frame.write_to(&mut *guard)?;
+        // Coalesce 16-byte header + payload into a single write_all syscall so TCP_NODELAY
+        // sends one packet instead of two (avoiding heap alloc for small input frames).
+        const HEADER_LEN: usize = 16;
+        let total = HEADER_LEN + frame.payload.len();
+        let mut stack_buf = [0u8; 256];
+        if total <= stack_buf.len() {
+            let mut slice = &mut stack_buf[..total];
+            frame.write_to(&mut slice)?;
+            let mut guard = self
+                .stream
+                .lock()
+                .map_err(|_| ProtocolError::Disconnected("writer mutex poisoned".into()))?;
+            guard.write_all(&stack_buf[..total])?;
+        } else {
+            let mut buf = Vec::with_capacity(total);
+            frame.write_to(&mut buf)?;
+            let mut guard = self
+                .stream
+                .lock()
+                .map_err(|_| ProtocolError::Disconnected("writer mutex poisoned".into()))?;
+            guard.write_all(&buf)?;
+        }
         Ok(())
     }
 

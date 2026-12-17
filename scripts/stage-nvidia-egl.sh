@@ -43,12 +43,12 @@ copy_lib "libnvidia-ptxjitcompiler.so.1" "$OUT_DIR"
 
 mkdir -p "$OUT_DIR/bin"
 if command -v nvidia-smi >/dev/null 2>&1; then
-  cp -fL "$(command -v nvidia-smi)" "$OUT_DIR/bin/nvidia-smi"
+  cp --remove-destination -L "$(command -v nvidia-smi)" "$OUT_DIR/bin/nvidia-smi"
 fi
 
 for dir in "${LIB_DIRS[@]}"; do
   if [ -e "$dir/gbm/nvidia-drm_gbm.so" ]; then
-    cp -fL "$dir/gbm/nvidia-drm_gbm.so" "$OUT_DIR/gbm/nvidia-drm_gbm.so"
+    cp --remove-destination -L "$dir/gbm/nvidia-drm_gbm.so" "$OUT_DIR/gbm/nvidia-drm_gbm.so"
     break
   fi
 done

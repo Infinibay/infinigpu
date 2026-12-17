@@ -1,7 +1,7 @@
 use crate::file_bridge::FileTransferSession;
 use crate::nvenc_encoder::{
-    generate_test_frame_bgra, EncoderStatsSnapshot, ExternalFrameSlot, GlobalEncoderStats,
-    NvencEncoder,
+    generate_test_frame_bgra, EncoderStatsSnapshot, ExternalFrameSlot, FramePixelFormat,
+    GlobalEncoderStats, NvencEncoder,
 };
 use crate::rfb_bridge::{
     probe_rfb_reachable, scale_bgra_nearest, BridgeStatus, DisplayBridge, VmBridgeRegistry,
@@ -31,6 +31,54 @@ const PRE_AUTH_READ_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_HTTP_HEADERS: usize = 64;
 const MAX_HEADER_LINE_LEN: usize = 8192;
 const MAX_HTTP_BODY_BYTES: usize = 64 * 1024;
+/// Kernel TCP send buffer size for viewer streams (large enough for a few keyframes without
+/// introducing multi-megabyte bufferbloat on congested links).
+const VIEWER_TCP_SNDBUF_BYTES: i32 = 1024 * 1024;
+/// Upper bound on blocking writes for a viewer socket before disconnecting a wedged peer.
+const VIEWER_TCP_WRITE_TIMEOUT: Duration = Duration::from_secs(2);
+/// Drop newly encoded video frames (and force IDR on recovery) when this many bytes are already
+/// sitting unsent in the kernel TCP send queue, keeping latency low and leaving headroom for
+/// audio, cursor, and control packets.
+const VIEWER_DROP_QUEUE_BYTES: usize = 512 * 1024;
+
+fn tune_viewer_tcp_stream(stream: &TcpStream) {
+    let _ = stream.set_nodelay(true);
+    let _ = stream.set_write_timeout(Some(VIEWER_TCP_WRITE_TIMEOUT));
+    #[cfg(unix)]
+    {
+        use std::os::fd::AsRawFd;
+        let fd = stream.as_raw_fd();
+        let val: libc::c_int = VIEWER_TCP_SNDBUF_BYTES;
+        unsafe {
+            libc::setsockopt(
+                fd,
+                libc::SOL_SOCKET,
+                libc::SO_SNDBUF,
+                (&val as *const libc::c_int).cast::<libc::c_void>(),
+                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+            );
+        }
+    }
+}
+
+fn tcp_unsent_bytes(stream: &TcpStream) -> Option<usize> {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::fd::AsRawFd;
+        let mut unsent: libc::c_int = 0;
+        let rc = unsafe { libc::ioctl(stream.as_raw_fd(), libc::TIOCOUTQ, &mut unsent) };
+        if rc == 0 && unsent >= 0 {
+            Some(unsent as usize)
+        } else {
+            None
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = stream;
+        None
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct ServerConfig {
@@ -1008,6 +1056,7 @@ fn handle_viewer_session(
     fps: u16,
 ) -> Result<(), String> {
     let writer_stream = reader_stream.try_clone().map_err(|e| e.to_string())?;
+    tune_viewer_tcp_stream(&writer_stream);
     let writer = Arc::new(Mutex::new(writer_stream));
     let stop = Arc::new(AtomicBool::new(false));
     let resize_req: Arc<Mutex<Option<(u16, u16)>>> = Arc::new(Mutex::new(None));
@@ -1104,6 +1153,7 @@ fn handle_viewer_session(
         }
     });
 
+    let video_slot = slot.clone();
     let video_thread = thread::spawn(move || {
         let mut cur_w = init_width;
         let mut cur_h = init_height;
@@ -1128,6 +1178,8 @@ fn handle_viewer_session(
         let keepalive_interval = Duration::from_millis(250);
         let mut last_gen: u64 = 0;
         let mut frame_idx: u64 = 0;
+        let mut encoded_buf: Vec<u8> = Vec::with_capacity(256 * 1024);
+        let mut force_next_idr = false;
 
         while !stream_stop.load(Ordering::Relaxed) {
             let wait_timeout = if frame_idx == 0 {
@@ -1135,7 +1187,7 @@ fn handle_viewer_session(
             } else {
                 keepalive_interval
             };
-            let frame_opt = slot.wait_for_frame(last_gen, wait_timeout);
+            let frame_opt = video_slot.wait_for_frame_with_format(last_gen, wait_timeout);
             if stream_stop.load(Ordering::Relaxed) {
                 break;
             }
@@ -1157,48 +1209,74 @@ fn handle_viewer_session(
                             encoder = new_enc;
                             cur_w = nw;
                             cur_h = nh;
+                            force_next_idr = false;
                         }
                     }
                 }
             }
 
             let encoded_res = match frame_opt {
-                Some((gen, ew, eh, data)) => {
+                Some((gen, ew, eh, fmt, data)) => {
                     last_gen = gen;
-                    if ew == cur_w && eh == cur_h {
-                        encoder.encode_frame(&data)
+                    let res = if ew == cur_w && eh == cur_h {
+                        encoder.encode_frame_into(&data, fmt, force_next_idr, &mut encoded_buf)
                     } else if ew > 0 && eh > 0 {
+                        // scale_bgra_nearest copies 4-byte pixels verbatim, preserving Bgra/Rgba.
                         let scaled = scale_bgra_nearest(&data, ew, eh, cur_w, cur_h);
-                        encoder.encode_frame(&scaled)
+                        encoder.encode_frame_into(&scaled, fmt, force_next_idr, &mut encoded_buf)
                     } else {
                         let bgra = generate_test_frame_bgra(cur_w, cur_h, frame_idx, gpu_index);
-                        encoder.encode_frame(&bgra)
-                    }
+                        encoder.encode_frame_into(
+                            &bgra,
+                            FramePixelFormat::Bgra,
+                            force_next_idr,
+                            &mut encoded_buf,
+                        )
+                    };
+                    video_slot.recycle_arc(data);
+                    res
                 }
                 None => {
                     let bgra = generate_test_frame_bgra(cur_w, cur_h, frame_idx, gpu_index);
-                    encoder.encode_frame(&bgra)
+                    encoder.encode_frame_into(
+                        &bgra,
+                        FramePixelFormat::Bgra,
+                        force_next_idr,
+                        &mut encoded_buf,
+                    )
                 }
             };
+            force_next_idr = false;
 
             match encoded_res {
                 Ok(enc) => {
-                    let pkt = VideoFramePacket {
-                        frame_id: enc.frame_id,
-                        timestamp_us: now_us(),
-                        encode_us: enc.encode_us,
-                        width: enc.width,
-                        height: enc.height,
-                        codec: enc.codec,
-                        is_keyframe: enc.is_keyframe,
-                        data: enc.data,
-                    };
                     let seq = stream_seq.fetch_add(1, Ordering::Relaxed);
-                    let frame = Frame::new(MsgType::VideoFrame, seq, pkt.encode());
-                    let write_res = stream_writer
-                        .lock()
-                        .map_err(|_| "writer lock poisoned".to_string())
-                        .and_then(|mut w| frame.write_to(&mut *w).map_err(|e| e.to_string()));
+                    let Ok(mut w) = stream_writer.lock() else {
+                        break;
+                    };
+                    // If the TCP send queue is backed up, drop this frame cleanly before writing
+                    // any bytes (preserving framing) and force an IDR once the queue drains.
+                    if tcp_unsent_bytes(&w).is_some_and(|u| u >= VIEWER_DROP_QUEUE_BYTES) {
+                        drop(w);
+                        force_next_idr = true;
+                        debug!(
+                            "Dropped video frame {} due to backed-up TCP send queue; forcing next IDR",
+                            enc.frame_id
+                        );
+                        continue;
+                    }
+                    let write_res = VideoFramePacket::write_framed_to(
+                        &mut *w,
+                        seq,
+                        enc.frame_id,
+                        now_us(),
+                        enc.encode_us,
+                        enc.width,
+                        enc.height,
+                        enc.codec,
+                        enc.is_keyframe,
+                        &encoded_buf,
+                    );
                     if write_res.is_err() {
                         break;
                     }
@@ -1231,6 +1309,7 @@ fn handle_viewer_session(
                             if let Ok(mut r) = resize_req.lock() {
                                 *r = Some((w, h));
                             }
+                            slot.notify_waiters();
                         } else if let InputEvent::Clipboard { ref text } = evt {
                             state
                                 .audio_bridges
@@ -1386,6 +1465,7 @@ fn handle_viewer_session(
     drop(file_session);
 
     stop.store(true, Ordering::Relaxed);
+    slot.notify_waiters();
     let _ = video_thread.join();
     let _ = audio_thread.join();
     read_result

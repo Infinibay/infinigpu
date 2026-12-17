@@ -6,21 +6,29 @@
 //! imports DMA-BUF textures on the host GPU via `VulkanDmabufImporter`, and forwards
 //! HID input (`Mouse`, `Keyboard`, `SetUIInfo` resize), hardware cursor shapes, and
 //! `-audiodev dbus` PCM audio.
+//!
+//! Architecture notes:
+//! - `ScanoutDMABUF` / `UpdateDMABUF` run on QEMU's P2P `zbus` listener thread (separate
+//!   from the session-bus input connection). Only the GPU->staging DMA copy (~0.3ms) runs
+//!   synchronously before replying to QEMU (so QEMU cannot overwrite the DMA-BUF mid-copy).
+//! - CPU copy/swizzle, optional nearest-neighbor scaling, and `ExternalFrameSlot::push_arc`
+//!   run asynchronously on a dedicated `FramePublisher` thread using a double-buffered
+//!   wait-free-producer mailbox and a recycled `FrameBufPool` (zero per-frame 8MB malloc/free).
 
-use crate::nvenc_encoder::ExternalFrameSlot;
-use crate::rfb_bridge::{scale_bgra_nearest, CursorSlot};
-use crate::vulkan_dmabuf::VulkanDmabufImporter;
+use crate::nvenc_encoder::{ExternalFrameSlot, FramePixelFormat};
+use crate::rfb_bridge::{scale_bgra_nearest_into, CursorSlot, FrameBufPool};
+use crate::vulkan_dmabuf::{copy_staged_raw, StagedFrame, VulkanDmabufImporter};
 use infinigpu_proto::{
     now_us, AudioCodec, AudioPacket, CursorShapePacket, InputEvent, MAX_CURSOR_DIM,
 };
-use log::{info, warn};
+use log::{debug, info, warn};
 use qemu_display::{
     Audio, AudioInHandler, AudioOutHandler, Console, ConsoleListenerHandler, Cursor, MouseButton,
     MouseSet, PCMInfo, Scanout, ScanoutDMABUF, Update, UpdateDMABUF, Volume,
 };
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{mpsc, Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::{mpsc, Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
@@ -30,39 +38,254 @@ pub type AudioPublishFn = Arc<dyn Fn(AudioPacket) + Send + Sync>;
 /// Maximum queued microphone PCM bytes (~1s of 48kHz stereo S16LE).
 const MAX_AUDIO_IN_BUFFER_BYTES: usize = 48_000 * 2 * 2;
 
+#[inline]
+fn pack_dims(w: u16, h: u16) -> u32 {
+    ((w as u32) << 16) | (h as u32)
+}
+
+#[inline]
+fn unpack_dims(v: u32) -> (u16, u16) {
+    ((v >> 16) as u16, (v & 0xFFFF) as u16)
+}
+
+struct PublisherMailbox {
+    /// Staging slot (`0` or `1`) currently being read by the publisher worker, if any.
+    active_slot: Option<usize>,
+    /// Latest unstarted staged frame waiting for the worker (always `slot != active_slot`).
+    pending: Option<StagedFrame>,
+    stop: bool,
+}
+
+/// Wait-free-producer double-buffered worker that decouples CPU pixel copy/swizzle/scaling
+/// from QEMU's `UpdateDMABUF` reply path so `virtio-vga-gl` unblocks right after the GPU DMA copy.
+struct FramePublisher {
+    shared: Arc<(Mutex<PublisherMailbox>, Condvar, Condvar)>, // (mailbox, work_cvar, idle_cvar)
+    worker: Option<JoinHandle<()>>,
+}
+
+impl FramePublisher {
+    fn spawn(
+        slot: ExternalFrameSlot,
+        target_size: Arc<AtomicU32>,
+        frames_captured: Arc<AtomicU64>,
+    ) -> Self {
+        let shared = Arc::new((
+            Mutex::new(PublisherMailbox {
+                active_slot: None,
+                pending: None,
+                stop: false,
+            }),
+            Condvar::new(),
+            Condvar::new(),
+        ));
+        let shared_t = Arc::clone(&shared);
+        let worker = thread::Builder::new()
+            .name("dbus-frame-pub".into())
+            .spawn(move || {
+                let (lock, work_cvar, idle_cvar) = &*shared_t;
+                let mut pool = FrameBufPool::new(4);
+                let mut scratch_fb: Vec<u8> = Vec::new();
+                loop {
+                    let staged = {
+                        let mut mb = lock.lock().unwrap_or_else(|e| e.into_inner());
+                        loop {
+                            if let Some(frame) = mb.pending.take() {
+                                mb.active_slot = Some(frame.slot);
+                                break Some(frame);
+                            }
+                            if mb.stop {
+                                break None;
+                            }
+                            mb = work_cvar.wait(mb).unwrap_or_else(|e| e.into_inner());
+                        }
+                    };
+                    let Some(frame) = staged else {
+                        break;
+                    };
+
+                    let w = frame.width.min(7680) as u16;
+                    let h = frame.height.min(4320) as u16;
+                    if w > 0 && h > 0 {
+                        // Preserve native channel order (RGBA for XB24/AB24, BGRA for XR24/AR24)
+                        // so the encoder's ColorConvertPool converts directly without CPU swap_rb.
+                        let fmt = if frame.swap_rb {
+                            FramePixelFormat::Rgba
+                        } else {
+                            FramePixelFormat::Bgra
+                        };
+                        let (tw, th) = unpack_dims(target_size.load(Ordering::Relaxed));
+                        let need_scale = tw > 0 && th > 0 && (tw != w || th != h);
+                        if need_scale {
+                            // SAFETY: `frame.slot` is marked active in `mailbox`, and the producer
+                            // calls `wait_idle()` before reallocating staging buffers or dropping
+                            // `VulkanDmabufImporter`.
+                            unsafe { copy_staged_raw(&frame, &mut scratch_fb) };
+                            let arc = pool.fill_and_clone(|dst| {
+                                scale_bgra_nearest_into(&scratch_fb, w, h, tw, th, dst);
+                            });
+                            slot.push_arc_with_format(tw, th, fmt, arc);
+                        } else {
+                            let arc = pool.fill_and_clone(|dst| {
+                                // SAFETY: Same lifetime/exclusivity guarantee as above.
+                                unsafe { copy_staged_raw(&frame, dst) };
+                            });
+                            slot.push_arc_with_format(w, h, fmt, arc);
+                        }
+                        frames_captured.fetch_add(1, Ordering::Relaxed);
+                    }
+
+                    let mut mb = lock.lock().unwrap_or_else(|e| e.into_inner());
+                    mb.active_slot = None;
+                    if mb.pending.is_none() {
+                        idle_cvar.notify_all();
+                    }
+                }
+            })
+            .ok();
+
+        Self { shared, worker }
+    }
+
+    fn is_async(&self) -> bool {
+        self.worker.is_some()
+    }
+
+    /// Returns a staging slot (`0` or `1`) guaranteed not to be read by the worker.
+    /// Never blocks: if an older unstarted frame is still pending in the free slot,
+    /// it is discarded and its slot is reused for the newer frame.
+    fn acquire_slot(&self) -> usize {
+        let (lock, _, _) = &*self.shared;
+        let mut mb = lock.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(stale) = mb.pending.take() {
+            return stale.slot;
+        }
+        match mb.active_slot {
+            Some(0) => 1,
+            _ => 0,
+        }
+    }
+
+    /// Hands a completed GPU->staging frame to the worker and wakes it immediately.
+    fn submit(&self, staged: StagedFrame) {
+        let (lock, work_cvar, _) = &*self.shared;
+        let mut mb = lock.lock().unwrap_or_else(|e| e.into_inner());
+        mb.pending = Some(staged);
+        work_cvar.notify_one();
+    }
+
+    /// Discards any unstarted pending frame and waits until the worker finishes reading
+    /// its active staging slot. Must be called before reallocating or dropping staging buffers.
+    fn wait_idle(&self) {
+        if self.worker.is_none() {
+            return;
+        }
+        let (lock, _, idle_cvar) = &*self.shared;
+        let mut mb = lock.lock().unwrap_or_else(|e| e.into_inner());
+        mb.pending = None;
+        while mb.active_slot.is_some() {
+            mb = idle_cvar.wait(mb).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+}
+
+impl Drop for FramePublisher {
+    fn drop(&mut self) {
+        if let Some(handle) = self.worker.take() {
+            {
+                let (lock, work_cvar, _) = &*self.shared;
+                let mut mb = lock.lock().unwrap_or_else(|e| e.into_inner());
+                mb.pending = None;
+                mb.stop = true;
+                work_cvar.notify_one();
+            }
+            let _ = handle.join();
+        }
+    }
+}
+
 struct ListenerImpl {
     slot: ExternalFrameSlot,
     cursor_slot: Arc<CursorSlot>,
-    fb_size: Arc<Mutex<(u16, u16)>>,
-    target_size: Arc<Mutex<(u16, u16)>>,
+    fb_size: Arc<AtomicU32>,
+    target_size: Arc<AtomicU32>,
     frames_captured: Arc<AtomicU64>,
+    // IMPORTANT: `publisher` MUST be declared before `importer` so Rust drops `publisher`
+    // (joining its worker thread) strictly before `importer` unmaps/destroys staging buffers.
+    publisher: FramePublisher,
     importer: Option<VulkanDmabufImporter>,
+    // Used only for the 2D software `Scanout`/`Update` fallback (e.g. BIOS/GRUB).
     local_fb: Vec<u8>,
+    sw_pool: FrameBufPool,
     fb_w: u16,
     fb_h: u16,
     dmabuf_active: bool,
+    /// Set once QEMU emits `UpdateDMABUF` on this active scanout session.
+    /// In QEMU `ui/dbus-listener.c`, `ScanoutDMABUF` precedes `UpdateDMABUF` on every
+    /// `virtio-gpu` atomic flip, so skipping duplicate readback on same-size flips once
+    /// `UpdateDMABUF` has been observed avoids double GPU->CPU copies and double encodes.
+    has_seen_update_dmabuf: bool,
 }
 
 impl ListenerImpl {
-    fn push_frame(&self, bgra: Vec<u8>, w: u16, h: u16) {
-        if w == 0 || h == 0 || bgra.len() < (w as usize) * (h as usize) * 4 {
+    fn push_bgra_slice(&mut self, bgra: &[u8], w: u16, h: u16) {
+        let expected = (w as usize) * (h as usize) * 4;
+        if w == 0 || h == 0 || bgra.len() < expected {
             return;
         }
-        let tgt = self.target_size.lock().map(|g| *g).unwrap_or((0, 0));
-        if tgt.0 > 0 && tgt.1 > 0 && (tgt.0 != w || tgt.1 != h) {
-            let scaled = scale_bgra_nearest(&bgra, w, h, tgt.0, tgt.1);
-            self.slot.push(tgt.0, tgt.1, scaled);
+        let (tw, th) = unpack_dims(self.target_size.load(Ordering::Relaxed));
+        if tw > 0 && th > 0 && (tw != w || th != h) {
+            let arc = self.sw_pool.fill_and_clone(|dst| {
+                scale_bgra_nearest_into(bgra, w, h, tw, th, dst);
+            });
+            self.slot.push_arc(tw, th, arc);
         } else {
-            self.slot.push(w, h, bgra);
+            let arc = self.sw_pool.fill_and_clone(|dst| {
+                dst.clear();
+                dst.extend_from_slice(&bgra[..expected]);
+            });
+            self.slot.push_arc(w, h, arc);
         }
         self.frames_captured.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn capture_dmabuf(&mut self, ctx: &str) {
+        if self.publisher.is_async() {
+            let slot_idx = self.publisher.acquire_slot();
+            let Some(ref importer) = self.importer else {
+                return;
+            };
+            match importer.copy_to_staging(slot_idx) {
+                Ok(staged) => self.publisher.submit(staged),
+                Err(e) => warn!("DMA-BUF {ctx} readback error: {e}"),
+            }
+        } else {
+            let Some(ref importer) = self.importer else {
+                return;
+            };
+            let mut tmp = std::mem::take(&mut self.local_fb);
+            let res = importer.readback_bgra(&mut tmp);
+            match res {
+                Ok((w, h)) => {
+                    self.push_bgra_slice(&tmp, w, h);
+                }
+                Err(e) => warn!("DMA-BUF {ctx} readback error: {e}"),
+            }
+            self.local_fb = tmp;
+        }
     }
 }
 
 #[async_trait::async_trait]
 impl ConsoleListenerHandler for ListenerImpl {
     async fn scanout(&mut self, scanout: Scanout) {
-        self.dmabuf_active = false;
+        if self.dmabuf_active {
+            self.publisher.wait_idle();
+            if let Some(ref mut importer) = self.importer {
+                importer.clear_scanout_cache();
+            }
+            self.dmabuf_active = false;
+            self.has_seen_update_dmabuf = false;
+        }
         let w = scanout.width.min(7680) as usize;
         let h = scanout.height.min(4320) as usize;
         let stride = scanout.stride as usize;
@@ -71,9 +294,8 @@ impl ConsoleListenerHandler for ListenerImpl {
         }
         self.fb_w = w as u16;
         self.fb_h = h as u16;
-        if let Ok(mut g) = self.fb_size.lock() {
-            *g = (self.fb_w, self.fb_h);
-        }
+        self.fb_size
+            .store(pack_dims(self.fb_w, self.fb_h), Ordering::Relaxed);
         self.local_fb.resize(w * h * 4, 0);
         for row in 0..h {
             let src_off = row * stride;
@@ -83,7 +305,9 @@ impl ConsoleListenerHandler for ListenerImpl {
                     .copy_from_slice(&scanout.data[src_off..src_off + w * 4]);
             }
         }
-        self.push_frame(self.local_fb.clone(), self.fb_w, self.fb_h);
+        let fb = std::mem::take(&mut self.local_fb);
+        self.push_bgra_slice(&fb, self.fb_w, self.fb_h);
+        self.local_fb = fb;
     }
 
     async fn update(&mut self, update: Update) {
@@ -112,7 +336,9 @@ impl ConsoleListenerHandler for ListenerImpl {
                     .copy_from_slice(&update.data[src_off..src_off + copy_px * 4]);
             }
         }
-        self.push_frame(self.local_fb.clone(), self.fb_w, self.fb_h);
+        let fb = std::mem::take(&mut self.local_fb);
+        self.push_bgra_slice(&fb, self.fb_w, self.fb_h);
+        self.local_fb = fb;
     }
 
     async fn scanout_dmabuf(&mut self, scanout: ScanoutDMABUF) {
@@ -120,7 +346,16 @@ impl ConsoleListenerHandler for ListenerImpl {
             warn!("Received ScanoutDMABUF but VulkanDmabufImporter is unavailable");
             return;
         };
+        let staging_dims_changed =
+            importer.staging_dims() != Some((scanout.width, scanout.height));
+        if staging_dims_changed {
+            // Ensure the async publisher is not reading old staging buffers before reallocation.
+            self.publisher.wait_idle();
+        }
         let fd0 = scanout.fd[0];
+        let Some(ref mut importer) = self.importer else {
+            return;
+        };
         match importer.set_scanout(
             fd0,
             scanout.width,
@@ -132,18 +367,17 @@ impl ConsoleListenerHandler for ListenerImpl {
             scanout.y0_top,
         ) {
             Ok(()) => {
+                let was_active = self.dmabuf_active;
+                let new_w = scanout.width.min(7680) as u16;
+                let new_h = scanout.height.min(4320) as u16;
+                let dims_changed = new_w != self.fb_w || new_h != self.fb_h;
                 self.dmabuf_active = true;
-                self.fb_w = scanout.width.min(7680) as u16;
-                self.fb_h = scanout.height.min(4320) as u16;
-                if let Ok(mut g) = self.fb_size.lock() {
-                    *g = (self.fb_w, self.fb_h);
-                }
-                match importer.readback_bgra(&mut self.local_fb) {
-                    Ok((w, h)) => {
-                        let buf = std::mem::take(&mut self.local_fb);
-                        self.push_frame(buf, w, h);
-                    }
-                    Err(e) => warn!("DMA-BUF scanout readback error: {e}"),
+                self.fb_w = new_w;
+                self.fb_h = new_h;
+                self.fb_size
+                    .store(pack_dims(self.fb_w, self.fb_h), Ordering::Relaxed);
+                if !was_active || dims_changed || !self.has_seen_update_dmabuf {
+                    self.capture_dmabuf("scanout");
                 }
             }
             Err(e) => {
@@ -153,22 +387,20 @@ impl ConsoleListenerHandler for ListenerImpl {
     }
 
     async fn update_dmabuf(&mut self, _update: UpdateDMABUF) {
-        let Some(ref importer) = self.importer else {
+        self.has_seen_update_dmabuf = true;
+        if self.importer.is_none() {
             return;
-        };
-        match importer.readback_bgra(&mut self.local_fb) {
-            Ok((w, h)) => {
-                let buf = std::mem::take(&mut self.local_fb);
-                self.push_frame(buf, w, h);
-            }
-            Err(e) => {
-                warn!("DMA-BUF update readback error: {e}");
-            }
         }
+        self.capture_dmabuf("update");
     }
 
     async fn disable(&mut self) {
+        self.publisher.wait_idle();
+        if let Some(ref mut importer) = self.importer {
+            importer.clear_scanout_cache();
+        }
         self.dmabuf_active = false;
+        self.has_seen_update_dmabuf = false;
     }
 
     async fn mouse_set(&mut self, _set: MouseSet) {}
@@ -210,7 +442,9 @@ impl ConsoleListenerHandler for ListenerImpl {
     }
 
     fn disconnected(&mut self) {
+        self.publisher.wait_idle();
         self.dmabuf_active = false;
+        self.has_seen_update_dmabuf = false;
     }
 
     fn interfaces(&self) -> Vec<String> {
@@ -306,8 +540,8 @@ pub struct DbusBridge {
     stop: Arc<AtomicBool>,
     connected: Arc<AtomicBool>,
     frames_captured: Arc<AtomicU64>,
-    fb_size: Arc<Mutex<(u16, u16)>>,
-    target_size: Arc<Mutex<(u16, u16)>>,
+    fb_size: Arc<AtomicU32>,
+    target_size: Arc<AtomicU32>,
     cursor_slot: Arc<CursorSlot>,
     input_tx: mpsc::Sender<InputEvent>,
     audio_in_buf: Arc<Mutex<VecDeque<u8>>>,
@@ -326,8 +560,8 @@ impl DbusBridge {
         let stop = Arc::new(AtomicBool::new(false));
         let connected = Arc::new(AtomicBool::new(false));
         let frames_captured = Arc::new(AtomicU64::new(0));
-        let fb_size = Arc::new(Mutex::new((0u16, 0u16)));
-        let target_size = Arc::new(Mutex::new((target_width, target_height)));
+        let fb_size = Arc::new(AtomicU32::new(0));
+        let target_size = Arc::new(AtomicU32::new(pack_dims(target_width, target_height)));
         let cursor_slot = Arc::new(CursorSlot::new());
         let (input_tx, input_rx) = mpsc::channel::<InputEvent>();
         let audio_in_buf = Arc::new(Mutex::new(VecDeque::with_capacity(32_768)));
@@ -342,7 +576,7 @@ impl DbusBridge {
         let audio_in_t = audio_in_buf.clone();
 
         let handle = thread::Builder::new()
-            .name(format!("dbus-bridge-{socket_path}"))
+            .name("dbus-bridge".into())
             .spawn(move || {
                 futures_lite::future::block_on(run_dbus_loop(
                     addr_for_thread,
@@ -388,7 +622,7 @@ impl DbusBridge {
     }
 
     pub fn fb_size(&self) -> (u16, u16) {
-        self.fb_size.lock().map(|g| *g).unwrap_or((0, 0))
+        unpack_dims(self.fb_size.load(Ordering::Relaxed))
     }
 
     pub fn cursor_slot(&self) -> &Arc<CursorSlot> {
@@ -396,9 +630,8 @@ impl DbusBridge {
     }
 
     pub fn set_target_size(&self, width: u16, height: u16) {
-        if let Ok(mut g) = self.target_size.lock() {
-            *g = (width, height);
-        }
+        self.target_size
+            .store(pack_dims(width, height), Ordering::Relaxed);
     }
 
     pub fn send_input(&self, event: &InputEvent) {
@@ -451,8 +684,8 @@ async fn run_dbus_loop(
     stop: Arc<AtomicBool>,
     connected: Arc<AtomicBool>,
     frames_captured: Arc<AtomicU64>,
-    fb_size: Arc<Mutex<(u16, u16)>>,
-    target_size: Arc<Mutex<(u16, u16)>>,
+    fb_size: Arc<AtomicU32>,
+    target_size: Arc<AtomicU32>,
     cursor_slot: Arc<CursorSlot>,
     input_rx: mpsc::Receiver<InputEvent>,
     audio_publish: Option<AudioPublishFn>,
@@ -495,6 +728,25 @@ async fn run_dbus_loop(
     connected.store(false, Ordering::Relaxed);
 }
 
+fn is_missing_dbus_object(err: &qemu_display::Error) -> bool {
+    let s = err.to_string();
+    s.contains("org.freedesktop.DBus.Error.UnknownObject")
+        || s.contains("org.freedesktop.DBus.Error.UnknownMethod")
+        || s.contains("Object does not exist")
+}
+
+fn is_transient_input_error(err: &zbus::Error) -> bool {
+    match err {
+        zbus::Error::MethodError(name, ..) => {
+            let n = name.as_str();
+            n == "org.qemu.Display1.Error.Invalid"
+                || n == "org.qemu.Display1.Error.Unsupported"
+                || n == "org.freedesktop.DBus.Error.InvalidArgs"
+        }
+        _ => false,
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn run_dbus_session(
     dbus_addr: &str,
@@ -503,8 +755,8 @@ async fn run_dbus_session(
     stop: &AtomicBool,
     connected: &AtomicBool,
     frames_captured: &Arc<AtomicU64>,
-    fb_size: &Arc<Mutex<(u16, u16)>>,
-    target_size: &Arc<Mutex<(u16, u16)>>,
+    fb_size: &Arc<AtomicU32>,
+    target_size: &Arc<AtomicU32>,
     cursor_slot: &Arc<CursorSlot>,
     input_rx: &mpsc::Receiver<InputEvent>,
     audio_publish: &Option<AudioPublishFn>,
@@ -528,17 +780,26 @@ async fn run_dbus_session(
         }
     };
 
+    let publisher = FramePublisher::spawn(
+        slot.clone(),
+        target_size.clone(),
+        frames_captured.clone(),
+    );
+
     let listener = ListenerImpl {
         slot: slot.clone(),
         cursor_slot: cursor_slot.clone(),
         fb_size: fb_size.clone(),
         target_size: target_size.clone(),
         frames_captured: frames_captured.clone(),
+        publisher,
         importer,
         local_fb: Vec::new(),
+        sw_pool: FrameBufPool::new(4),
         fb_w: 0,
         fb_h: 0,
         dmabuf_active: false,
+        has_seen_update_dmabuf: false,
     };
 
     console
@@ -551,6 +812,7 @@ async fn run_dbus_session(
     match Audio::new(&conn, None::<&str>).await {
         Ok(mut audio) => {
             let mut any_registered = false;
+            let mut audio_object_missing = false;
             if let Some(ref pub_fn) = audio_publish {
                 let handler = DbusAudioHandler {
                     publish: pub_fn.clone(),
@@ -562,19 +824,28 @@ async fn run_dbus_session(
                         info!("Registered QEMU D-Bus audio output listener ({dbus_addr})");
                         any_registered = true;
                     }
+                    Err(e) if is_missing_dbus_object(&e) => {
+                        info!("QEMU D-Bus audio not exposed on {dbus_addr} (start VM with -display dbus,...,audiodev=audio0 to enable)");
+                        audio_object_missing = true;
+                    }
                     Err(e) => warn!("QEMU D-Bus audio output listener registration failed: {e}"),
                 }
             }
-            let in_handler = DbusAudioInHandler {
-                buf: audio_in_buf.clone(),
-                enabled: false,
-            };
-            match audio.register_in_listener(in_handler).await {
-                Ok(()) => {
-                    info!("Registered QEMU D-Bus audio input listener ({dbus_addr})");
-                    any_registered = true;
+            if !audio_object_missing {
+                let in_handler = DbusAudioInHandler {
+                    buf: audio_in_buf.clone(),
+                    enabled: false,
+                };
+                match audio.register_in_listener(in_handler).await {
+                    Ok(()) => {
+                        info!("Registered QEMU D-Bus audio input listener ({dbus_addr})");
+                        any_registered = true;
+                    }
+                    Err(e) if is_missing_dbus_object(&e) => {
+                        info!("QEMU D-Bus audio not exposed on {dbus_addr} (start VM with -display dbus,...,audiodev=audio0 to enable)");
+                    }
+                    Err(e) => warn!("QEMU D-Bus audio input listener registration failed: {e}"),
                 }
-                Err(e) => warn!("QEMU D-Bus audio input listener registration failed: {e}"),
             }
             if any_registered {
                 _audio_holder = Some(audio);
@@ -588,8 +859,9 @@ async fn run_dbus_session(
     connected.store(true, Ordering::Relaxed);
     info!("QEMU D-Bus zero-timer display connected ({dbus_addr})");
 
-    // Forward viewer input events to QEMU D-Bus Mouse / Keyboard / Console,
-    // coalescing queued MouseMove events so high-rate mice never back up sequential D-Bus RPCs.
+    // Forward viewer input events to QEMU D-Bus Mouse / Keyboard / Console over the session
+    // connection (independent of the P2P scanout listener thread), coalescing consecutive
+    // MouseMove events so high-rate mice never back up sequential D-Bus RPCs.
     let mut pending_batch: Vec<InputEvent> = Vec::with_capacity(16);
     while !stop.load(Ordering::Relaxed) {
         match input_rx.recv_timeout(Duration::from_millis(20)) {
@@ -621,6 +893,12 @@ async fn run_dbus_session(
                 }
                 for ev in pending_batch.drain(..) {
                     if let Err(e) = dispatch_dbus_input(&console, &ev, fb_size, target_size).await {
+                        if is_transient_input_error(&e) {
+                            // e.g. `Invalid mouse position` during a concurrent guest resize;
+                            // never tear down the DMA-BUF session for a rejected input event.
+                            debug!("Ignored transient QEMU D-Bus input error: {e}");
+                            continue;
+                        }
                         return Err(format!("dbus input dispatch failed: {e}"));
                     }
                 }
@@ -636,21 +914,29 @@ async fn run_dbus_session(
 async fn dispatch_dbus_input(
     console: &Console,
     ev: &InputEvent,
-    fb_size: &Mutex<(u16, u16)>,
-    target_size: &Mutex<(u16, u16)>,
+    fb_size: &AtomicU32,
+    target_size: &AtomicU32,
 ) -> Result<(), zbus::Error> {
     match ev {
         InputEvent::MouseMove { x, y, absolute } => {
             if *absolute {
-                let (fb_w, fb_h) = fb_size.lock().map(|g| *g).unwrap_or((0, 0));
-                let (tgt_w, tgt_h) = target_size.lock().map(|g| *g).unwrap_or((0, 0));
-                let (mx, my) = if fb_w > 0 && fb_h > 0 && tgt_w > 0 && tgt_h > 0 && (tgt_w != fb_w || tgt_h != fb_h) {
+                let (fb_w, fb_h) = unpack_dims(fb_size.load(Ordering::Relaxed));
+                if fb_w == 0 || fb_h == 0 {
+                    return Ok(());
+                }
+                let (tgt_w, tgt_h) = unpack_dims(target_size.load(Ordering::Relaxed));
+                let max_x = fb_w.saturating_sub(1) as u64;
+                let max_y = fb_h.saturating_sub(1) as u64;
+                let (mx, my) = if tgt_w > 0 && tgt_h > 0 && (tgt_w != fb_w || tgt_h != fb_h) {
                     (
-                        ((*x).max(0) as u64 * fb_w as u64 / tgt_w as u64).min(fb_w.saturating_sub(1) as u64) as u32,
-                        ((*y).max(0) as u64 * fb_h as u64 / tgt_h as u64).min(fb_h.saturating_sub(1) as u64) as u32,
+                        ((*x).max(0) as u64 * fb_w as u64 / tgt_w as u64).min(max_x) as u32,
+                        ((*y).max(0) as u64 * fb_h as u64 / tgt_h as u64).min(max_y) as u32,
                     )
                 } else {
-                    ((*x).max(0) as u32, (*y).max(0) as u32)
+                    (
+                        ((*x).max(0) as u64).min(max_x) as u32,
+                        ((*y).max(0) as u64).min(max_y) as u32,
+                    )
                 };
                 console.mouse.set_abs_position(mx, my).await?;
             } else {

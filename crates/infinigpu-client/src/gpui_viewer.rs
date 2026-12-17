@@ -23,9 +23,12 @@ use image::{Frame as ImageFrame, RgbaImage};
 use infinigpu_proto::InputEvent;
 use smallvec::smallvec;
 use std::collections::HashSet;
+use std::future::Future;
 use std::path::PathBuf;
+use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
+use std::task::{Context as TaskContext, Poll, Waker};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -93,20 +96,104 @@ enum UiBgEvent {
     ClearDirPicker,
 }
 
-fn decoded_frame_to_render_image(frame: &DecodedFrame) -> Option<Arc<RenderImage>> {
+/// Lightweight single-consumer async wakeup primitive (zero extra crate deps).
+/// Wakes GPUI's foreground task immediately when a video frame or background event arrives.
+struct AsyncNotify {
+    notified: AtomicBool,
+    waker: Mutex<Option<Waker>>,
+}
+
+impl AsyncNotify {
+    fn new() -> Self {
+        Self {
+            notified: AtomicBool::new(false),
+            waker: Mutex::new(None),
+        }
+    }
+
+    fn notify(&self) {
+        self.notified.store(true, Ordering::Release);
+        if let Ok(mut guard) = self.waker.lock() {
+            if let Some(w) = guard.take() {
+                drop(guard);
+                w.wake();
+            }
+        }
+    }
+
+    fn notified(self: &Arc<Self>) -> AsyncNotified {
+        AsyncNotified {
+            inner: Arc::clone(self),
+        }
+    }
+}
+
+struct AsyncNotified {
+    inner: Arc<AsyncNotify>,
+}
+
+impl Future for AsyncNotified {
+    type Output = ();
+
+    fn poll(self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<()> {
+        if self.inner.notified.swap(false, Ordering::AcqRel) {
+            return Poll::Ready(());
+        }
+        if let Ok(mut guard) = self.inner.waker.lock() {
+            *guard = Some(cx.waker().clone());
+        }
+        // Re-check after registering the waker to avoid a lost-wakeup race.
+        if self.inner.notified.swap(false, Ordering::AcqRel) {
+            Poll::Ready(())
+        } else {
+            Poll::Pending
+        }
+    }
+}
+
+async fn race_unit(a: impl Future<Output = ()>, b: impl Future<Output = ()>) {
+    let mut a = std::pin::pin!(a);
+    let mut b = std::pin::pin!(b);
+    std::future::poll_fn(|cx| {
+        if a.as_mut().poll(cx).is_ready() || b.as_mut().poll(cx).is_ready() {
+            Poll::Ready(())
+        } else {
+            Poll::Pending
+        }
+    })
+    .await;
+}
+
+#[derive(Clone)]
+struct UiBgSender {
+    tx: mpsc::Sender<UiBgEvent>,
+    wakeup: Arc<AsyncNotify>,
+}
+
+impl UiBgSender {
+    fn send(&self, ev: UiBgEvent) -> Result<(), mpsc::SendError<UiBgEvent>> {
+        let res = self.tx.send(ev);
+        if res.is_ok() {
+            self.wakeup.notify();
+        }
+        res
+    }
+}
+
+/// Moves a `DecodedFrame`'s packed opaque `BGRA8` buffer directly into a GPUI `RenderImage`
+/// with zero pixel conversion or allocation.
+fn decoded_frame_to_render_image(frame: DecodedFrame) -> Option<Arc<RenderImage>> {
     if frame.width == 0 || frame.height == 0 {
         return None;
     }
-    let expected = (frame.width as usize).checked_mul(frame.height as usize)?;
-    if frame.pixels.len() < expected {
+    let expected = (frame.width as usize)
+        .checked_mul(frame.height as usize)?
+        .checked_mul(4)?;
+    if frame.bgra.len() < expected {
         return None;
     }
-    // GPUI's `RenderImage` expects BGRA8 bytes. `DecodedFrame.pixels` stores
-    // `u32::from_le_bytes([b, g, r, 0])`, so setting alpha to 0xFF yields `[b, g, r, 255]`.
-    let mut bgra = Vec::with_capacity(expected * 4);
-    for &px in &frame.pixels[..expected] {
-        bgra.extend_from_slice(&(px | 0xFF00_0000).to_le_bytes());
-    }
+    let mut bgra = frame.bgra;
+    bgra.truncate(expected);
     let img_buf = RgbaImage::from_raw(frame.width, frame.height, bgra)?;
     let img_frame = ImageFrame::new(img_buf);
     Some(Arc::new(RenderImage::new(smallvec![img_frame])))
@@ -246,14 +333,14 @@ struct GpuiViewer {
     input_tx: mpsc::Sender<InputEvent>,
     usb_cmd_tx: mpsc::Sender<UsbCommand>,
     signal_rx: mpsc::Receiver<ViewerSignal>,
-    ui_bg_tx: mpsc::Sender<UiBgEvent>,
+    ui_bg_tx: UiBgSender,
     ui_bg_rx: mpsc::Receiver<UiBgEvent>,
+    wakeup: Arc<AsyncNotify>,
 
     focus_handle: FocusHandle,
     _subscriptions: Vec<Subscription>,
 
     // Video state
-    last_decoded_frame: Option<Arc<DecodedFrame>>,
     current_render_image: Option<Arc<RenderImage>>,
     connected: bool,
 
@@ -297,13 +384,18 @@ impl GpuiViewer {
         input_tx: mpsc::Sender<InputEvent>,
         usb_cmd_tx: mpsc::Sender<UsbCommand>,
         signal_rx: mpsc::Receiver<ViewerSignal>,
+        wakeup: Arc<AsyncNotify>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
         let focus_handle = cx.focus_handle();
         focus_handle.focus(window, cx);
 
-        let (ui_bg_tx, ui_bg_rx) = mpsc::channel::<UiBgEvent>();
+        let (raw_ui_bg_tx, ui_bg_rx) = mpsc::channel::<UiBgEvent>();
+        let ui_bg_tx = UiBgSender {
+            tx: raw_ui_bg_tx,
+            wakeup: Arc::clone(&wakeup),
+        };
 
         let vm_label = if cfg.vm_id.is_empty() {
             cfg.endpoint()
@@ -325,50 +417,77 @@ impl GpuiViewer {
             cx.notify();
         });
 
-        // Background 120Hz wakeup loop: drains signals & checks for new decoded frames without
-        // triggering redraws when nothing changed.
+        // Event-driven wakeup loop: wakes immediately when a decoded frame, ViewerSignal, or
+        // UiBgEvent arrives (zero polling delay), while sleeping up to 500ms when idle for
+        // periodic stats refresh, resize debounce, and toast expiry.
+        let wakeup_loop = Arc::clone(&wakeup);
         cx.spawn(async move |this, cx| {
             let mut last_stats_tick = Instant::now();
+            let mut next_sleep = Duration::from_millis(250);
             loop {
-                cx.background_executor()
-                    .timer(Duration::from_millis(8))
-                    .await;
-                let keep_going = this.update(cx, |viewer, cx| {
+                race_unit(
+                    wakeup_loop.notified(),
+                    cx.background_executor().timer(next_sleep),
+                )
+                .await;
+                let res = this.update(cx, |viewer, cx| {
+                    let now = Instant::now();
                     let mut dirty = viewer.drain_events();
                     if viewer.has_new_frame() {
                         dirty = true;
                     }
+                    let mut sleep_dur =
+                        if now.saturating_duration_since(last_stats_tick)
+                            >= Duration::from_millis(500)
+                        {
+                            last_stats_tick = now;
+                            dirty = true;
+                            Duration::from_millis(500)
+                        } else {
+                            Duration::from_millis(500)
+                                .saturating_sub(now.saturating_duration_since(last_stats_tick))
+                        };
                     if let Some((deadline, w, h)) = viewer.pending_resize {
-                        if Instant::now() >= deadline && viewer.is_writer_ready() {
-                            viewer.pending_resize = None;
-                            if viewer.last_sent_resize != Some((w, h)) {
-                                viewer.last_sent_resize = Some((w, h));
-                                viewer.send_input(InputEvent::Resize {
-                                    width: w,
-                                    height: h,
-                                });
+                        if now >= deadline {
+                            if viewer.is_writer_ready() {
+                                viewer.pending_resize = None;
+                                if viewer.last_sent_resize != Some((w, h)) {
+                                    viewer.last_sent_resize = Some((w, h));
+                                    viewer.send_input(InputEvent::Resize {
+                                        width: w,
+                                        height: h,
+                                    });
+                                }
+                            } else {
+                                // Writer not connected yet; retry periodically (and on UpdateTitle).
+                                sleep_dur = sleep_dur.min(Duration::from_millis(200));
                             }
+                        } else {
+                            sleep_dur = sleep_dur.min(deadline.saturating_duration_since(now));
                         }
                     }
                     if !viewer.uploading_active {
                         if let Some((_, expires)) = &viewer.toast {
-                            if Instant::now() >= *expires {
+                            if now >= *expires {
                                 viewer.toast = None;
                                 dirty = true;
+                            } else {
+                                sleep_dur = sleep_dur.min(expires.saturating_duration_since(now));
                             }
                         }
-                    }
-                    if last_stats_tick.elapsed() >= Duration::from_millis(500) {
-                        last_stats_tick = Instant::now();
-                        dirty = true;
                     }
                     if dirty {
                         cx.notify();
                     }
-                    !viewer.session_finished
+                    if viewer.session_finished {
+                        None
+                    } else {
+                        Some(sleep_dur.max(Duration::from_millis(10)))
+                    }
                 });
-                if !matches!(keep_going, Ok(true)) {
-                    break;
+                match res {
+                    Ok(Some(dur)) => next_sleep = dur,
+                    _ => break,
                 }
             }
         })
@@ -382,9 +501,9 @@ impl GpuiViewer {
             signal_rx,
             ui_bg_tx,
             ui_bg_rx,
+            wakeup,
             focus_handle,
             _subscriptions: vec![bounds_sub, activation_sub],
-            last_decoded_frame: None,
             current_render_image: None,
             connected: false,
             bar_collapsed: false,
@@ -418,17 +537,11 @@ impl GpuiViewer {
     }
 
     fn has_new_frame(&self) -> bool {
-        let latest = self
-            .shared
+        self.shared
             .latest_frame
             .lock()
             .ok()
-            .and_then(|g| g.clone());
-        match (latest.as_ref(), self.last_decoded_frame.as_ref()) {
-            (Some(a), Some(b)) => !Arc::ptr_eq(a, b),
-            (Some(_), None) => true,
-            _ => false,
-        }
+            .is_some_and(|g| g.is_some())
     }
 
     fn refresh_render_image(&mut self, window: &mut Window) {
@@ -437,20 +550,18 @@ impl GpuiViewer {
             .latest_frame
             .lock()
             .ok()
-            .and_then(|g| g.clone());
-        let Some(frame) = latest else {
+            .and_then(|mut g| g.take());
+        let Some(frame_arc) = latest else {
             return;
         };
-        if let Some(prev) = &self.last_decoded_frame {
-            if Arc::ptr_eq(prev, &frame) {
-                return;
-            }
-        }
-        if let Some(render_img) = decoded_frame_to_render_image(&frame) {
+        let frame = match Arc::try_unwrap(frame_arc) {
+            Ok(f) => f,
+            Err(arc) => (*arc).clone(),
+        };
+        if let Some(render_img) = decoded_frame_to_render_image(frame) {
             if let Some(old_img) = self.current_render_image.replace(render_img) {
                 let _ = window.drop_image(old_img);
             }
-            self.last_decoded_frame = Some(frame);
             self.connected = true;
         }
     }
@@ -621,6 +732,7 @@ impl GpuiViewer {
         };
         self.last_observed_canvas = Some((cw, ch));
         self.pending_resize = Some((Instant::now() + RESIZE_DEBOUNCE, cw, ch));
+        self.wakeup.notify();
     }
 
     fn send_resize_now(&mut self, width: u16, height: u16) {
@@ -631,6 +743,7 @@ impl GpuiViewer {
         } else {
             self.last_sent_resize = None;
             self.pending_resize = Some((Instant::now(), width, height));
+            self.wakeup.notify();
         }
     }
 
@@ -2490,6 +2603,7 @@ pub fn run_gpui_viewer_with_report(cfg: ClientConfig) -> Result<SessionReport, S
     let (input_tx, input_rx) = mpsc::channel::<InputEvent>();
     let (usb_cmd_tx, usb_cmd_rx) = mpsc::channel::<UsbCommand>();
     let (signal_tx, signal_rx) = mpsc::channel::<ViewerSignal>();
+    let wakeup = Arc::new(AsyncNotify::new());
 
     let input_shared = Arc::clone(&shared);
     let input_stop = Arc::clone(&stop_flag);
@@ -2501,8 +2615,10 @@ pub fn run_gpui_viewer_with_report(cfg: ClientConfig) -> Result<SessionReport, S
     let worker_shared = Arc::clone(&shared);
     let worker_stop = Arc::clone(&stop_flag);
     let worker_cfg = cfg.clone();
+    let signal_wakeup = Arc::clone(&wakeup);
     let signal_fn: Arc<dyn Fn(ViewerSignal) + Send + Sync> = Arc::new(move |sig| {
         let _ = signal_tx.send(sig);
+        signal_wakeup.notify();
     });
     let worker_handle = thread::Builder::new()
         .name("infinigpu-gpui-net".into())
@@ -2522,6 +2638,7 @@ pub fn run_gpui_viewer_with_report(cfg: ClientConfig) -> Result<SessionReport, S
     let window_title: SharedString = format!("InfiniGPU — {}", cfg.vm_id).into();
 
     let signal_rx_holder = Arc::new(Mutex::new(Some(signal_rx)));
+    let wakeup_for_app = Arc::clone(&wakeup);
     let runtime_on_close = Arc::clone(&runtime);
     let shared_for_app = Arc::clone(&shared);
     let stop_on_close = Arc::clone(&stop_flag);
@@ -2556,6 +2673,7 @@ pub fn run_gpui_viewer_with_report(cfg: ClientConfig) -> Result<SessionReport, S
             .ok()
             .and_then(|mut g| g.take());
         let cfg_c = cfg_for_app.clone();
+        let wakeup_c = Arc::clone(&wakeup_for_app);
 
         cx.open_window(options, move |window, cx| {
             cx.new(|cx| {
@@ -2566,6 +2684,7 @@ pub fn run_gpui_viewer_with_report(cfg: ClientConfig) -> Result<SessionReport, S
                     input_tx_c,
                     usb_cmd_tx_c,
                     rx,
+                    wakeup_c,
                     window,
                     cx,
                 )
@@ -2627,12 +2746,13 @@ mod tests {
 
     #[test]
     fn converts_decoded_frame_to_render_image() {
+        let bgra: Vec<u8> = [0x33, 0x22, 0x11, 0xFF].repeat(8);
         let frame = DecodedFrame {
             width: 4,
             height: 2,
-            pixels: vec![0x00112233; 8],
+            bgra,
         };
-        let img = decoded_frame_to_render_image(&frame).expect("valid render image");
+        let img = decoded_frame_to_render_image(frame).expect("valid render image");
         assert_eq!(img.frame_count(), 1);
         let bytes = img.as_bytes(0).expect("frame bytes");
         assert_eq!(bytes.len(), 4 * 2 * 4);

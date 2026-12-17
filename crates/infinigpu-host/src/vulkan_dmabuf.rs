@@ -2,14 +2,25 @@
 //!
 //! Imports `virtio-vga-gl` DMA-BUF file descriptors directly on the host GPU using
 //! `VK_KHR_external_memory_fd` + `VK_EXT_external_memory_dma_buf` +
-//! `VK_EXT_image_drm_format_modifier`, supporting both linear and NVIDIA block-linear
-//! tiled DRM modifiers, and copies into a persistent host-visible staging buffer (~0.4ms at 1080p).
+//! `VK_EXT_image_drm_format_modifier`, supporting both linear and vendor-tiled
+//! DRM modifiers (NVIDIA block-linear, AMD DCC, Intel CCS).
+//!
+//! Key performance optimizations:
+//! - Small LRU cache of imported DMA-BUF scanouts keyed by Linux `(st_dev, st_ino)` +
+//!   geometry/format/modifier so triple-buffering does not thrash `vkCreateImage` /
+//!   `vkAllocateMemory(ImportMemoryFdInfoKHR)` on every page flip.
+//! - Double-buffered persistent `HOST_VISIBLE | HOST_COHERENT | HOST_CACHED` staging
+//!   buffers so GPU DMA readback (~0.3ms at 1080p) can complete and unblock QEMU while
+//!   a background thread performs CPU copy/swizzle/scaling/publish on the other slot.
+//! - Persistent lightweight `RowWorkerPool` eliminating per-frame `std::thread::scope`
+//!   OS thread spawn/join overhead.
 
 use ash::khr::external_memory_fd;
 use ash::vk;
 use log::{debug, info, warn};
 use std::ffi::CStr;
 use std::os::unix::io::RawFd;
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
 // Common DRM FourCC formats emitted by QEMU virtio-vga-gl / EGL
 const DRM_FORMAT_XRGB8888: u32 = u32::from_le_bytes(*b"XR24");
@@ -18,13 +29,224 @@ const DRM_FORMAT_XBGR8888: u32 = u32::from_le_bytes(*b"XB24");
 const DRM_FORMAT_ABGR8888: u32 = u32::from_le_bytes(*b"AB24");
 const DRM_FORMAT_MOD_INVALID: u64 = 0x00ff_ffff_ffff_ffff;
 
-struct StagingBuffer {
+/// Number of persistent staging buffers for ping-ponging GPU readback and CPU publish.
+pub const STAGING_SLOTS: usize = 2;
+
+/// Maximum number of imported DMA-BUF scanouts retained at the current resolution.
+/// Covers double/triple/quad-buffered swapchains without pinning excessive VRAM;
+/// the entire cache is flushed whenever dimensions change or the display disables.
+const SCANOUT_CACHE_CAP: usize = 6;
+
+/// Persistent thread pool for row-parallel pixel loops (copy/swap_rb/nearest-scale).
+/// Avoids spawning and joining OS threads 60-240+ times per second.
+#[derive(Clone, Copy)]
+struct RowJob {
+    run: unsafe fn(*const (), usize, usize),
+    ctx: *const (),
+    total_rows: usize,
+    rows_per_chunk: usize,
+    num_chunks: usize,
+}
+
+unsafe impl Send for RowJob {}
+
+struct RowPoolState {
+    generation: u64,
+    job: Option<RowJob>,
+    active_workers: usize,
+}
+
+struct RowWorkerPool {
+    dispatch_mu: Mutex<()>,
+    state: Arc<(Mutex<RowPoolState>, Condvar, Condvar)>,
+    num_workers: usize,
+}
+
+impl RowWorkerPool {
+    fn new() -> Self {
+        // Memory bandwidth for 8-33MB pixel loops saturates around 4-6 threads;
+        // keeping the worker count modest minimizes futex wake latency.
+        let total_threads = std::thread::available_parallelism()
+            .map(|n| n.get().clamp(1, 6))
+            .unwrap_or(1);
+        let num_workers = total_threads.saturating_sub(1);
+        let state = Arc::new((
+            Mutex::new(RowPoolState {
+                generation: 0,
+                job: None,
+                active_workers: 0,
+            }),
+            Condvar::new(),
+            Condvar::new(),
+        ));
+
+        let mut spawned = 0usize;
+        for worker_id in 0..num_workers {
+            let shared = Arc::clone(&state);
+            let res = std::thread::Builder::new()
+                .name(format!("infinigpu-px-{}", worker_id + 1))
+                .spawn(move || {
+                    let (lock, work_cvar, done_cvar) = &*shared;
+                    let mut last_gen = 0u64;
+                    loop {
+                        let (job, gen) = {
+                            let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+                            while st.generation == last_gen {
+                                st = work_cvar.wait(st).unwrap_or_else(|e| e.into_inner());
+                            }
+                            (st.job, st.generation)
+                        };
+                        last_gen = gen;
+                        if let Some(j) = job {
+                            let chunk_idx = worker_id + 1; // chunk 0 runs on caller thread
+                            if chunk_idx < j.num_chunks {
+                                let start = chunk_idx * j.rows_per_chunk;
+                                let end = (start + j.rows_per_chunk).min(j.total_rows);
+                                if start < end {
+                                    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(
+                                        || unsafe { (j.run)(j.ctx, start, end) },
+                                    ));
+                                }
+                            }
+                        }
+                        let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+                        st.active_workers -= 1;
+                        if st.active_workers == 0 {
+                            done_cvar.notify_one();
+                        }
+                    }
+                });
+            if res.is_ok() {
+                spawned += 1;
+            }
+        }
+
+        Self {
+            dispatch_mu: Mutex::new(()),
+            state,
+            num_workers: spawned,
+        }
+    }
+
+    fn parallel_for<F: Fn(usize, usize) + Sync>(
+        &self,
+        total_rows: usize,
+        min_rows_per_thread: usize,
+        f: F,
+    ) {
+        if total_rows == 0 {
+            return;
+        }
+        let min_rows = min_rows_per_thread.max(1);
+        if self.num_workers == 0 || total_rows < min_rows * 2 {
+            f(0, total_rows);
+            return;
+        }
+        let _dispatch = self.dispatch_mu.lock().unwrap_or_else(|e| e.into_inner());
+        let num_chunks = (total_rows / min_rows).clamp(1, self.num_workers + 1);
+        if num_chunks <= 1 {
+            f(0, total_rows);
+            return;
+        }
+        let rows_per_chunk = total_rows.div_ceil(num_chunks);
+
+        unsafe fn trampoline<F: Fn(usize, usize) + Sync>(ctx: *const (), start: usize, end: usize) {
+            let f = unsafe { &*ctx.cast::<F>() };
+            f(start, end);
+        }
+
+        let (lock, work_cvar, _) = &*self.state;
+        {
+            let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+            st.generation = st.generation.wrapping_add(1);
+            st.active_workers = self.num_workers;
+            st.job = Some(RowJob {
+                run: trampoline::<F>,
+                ctx: (&f as *const F).cast::<()>(),
+                total_rows,
+                rows_per_chunk,
+                num_chunks,
+            });
+            work_cvar.notify_all();
+        }
+
+        // Guard ensures all workers finish referencing `f` even if chunk 0 unwinds.
+        struct WaitGuard<'a> {
+            state: &'a (Mutex<RowPoolState>, Condvar, Condvar),
+        }
+        impl Drop for WaitGuard<'_> {
+            fn drop(&mut self) {
+                let (lock, _, done_cvar) = self.state;
+                let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+                while st.active_workers > 0 {
+                    st = done_cvar.wait(st).unwrap_or_else(|e| e.into_inner());
+                }
+                st.job = None;
+            }
+        }
+
+        let _guard = WaitGuard { state: &self.state };
+        f(0, rows_per_chunk.min(total_rows));
+    }
+}
+
+/// Runs `f(start_row, end_row)` across disjoint row ranges covering `0..total_rows`
+/// using the persistent process-wide pixel worker pool.
+pub(crate) fn parallel_for_rows<F: Fn(usize, usize) + Sync>(
+    total_rows: usize,
+    min_rows_per_thread: usize,
+    f: F,
+) {
+    static POOL: OnceLock<RowWorkerPool> = OnceLock::new();
+    POOL.get_or_init(RowWorkerPool::new)
+        .parallel_for(total_rows, min_rows_per_thread, f);
+}
+
+#[derive(Clone, Copy)]
+struct SyncMutPtr(*mut u8);
+unsafe impl Sync for SyncMutPtr {}
+impl SyncMutPtr {
+    #[inline]
+    fn get(self) -> *mut u8 {
+        self.0
+    }
+}
+
+struct StagingSlot {
     buf: vk::Buffer,
     mem: vk::DeviceMemory,
     ptr: *const u8,
+}
+
+struct StagingBank {
+    slots: [StagingSlot; STAGING_SLOTS],
     width: u32,
     height: u32,
     _cached: bool,
+}
+
+/// Descriptor for a completed GPU->staging DMA copy awaiting CPU copy/swizzle.
+#[derive(Clone, Copy, Debug)]
+pub struct StagedFrame {
+    pub slot: usize,
+    pub width: u32,
+    pub height: u32,
+    pub y0_top: bool,
+    pub swap_rb: bool,
+    ptr: usize,
+    len: usize,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ScanoutKey {
+    dev: u64,
+    ino: u64,
+    width: u32,
+    height: u32,
+    stride: u32,
+    offset: u32,
+    fourcc: u32,
+    modifier: u64,
 }
 
 struct ImportedScanout {
@@ -36,8 +258,115 @@ struct ImportedScanout {
     swap_rb: bool,
 }
 
-unsafe impl Send for ImportedScanout {}
-unsafe impl Sync for ImportedScanout {}
+struct CachedScanout {
+    key: Option<ScanoutKey>,
+    scanout: ImportedScanout,
+    last_used: u64,
+}
+
+fn fstat_dmabuf(fd: RawFd) -> Option<(u64, u64)> {
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    let rc = unsafe { libc::fstat(fd, &mut st) };
+    if rc == 0 && st.st_ino != 0 {
+        Some((st.st_dev as u64, st.st_ino as u64))
+    } else {
+        None
+    }
+}
+
+/// Copies a completed [`StagedFrame`] into `dst` (BGRA8 little-endian, top-down),
+/// swapping R/B if `staged.swap_rb` is set, and reusing `dst`'s capacity without
+/// zero-filling when possible.
+///
+/// # Safety
+/// The caller must ensure `staged`'s underlying staging buffer inside the originating
+/// [`VulkanDmabufImporter`] remains alive, mapped, and unmodified (i.e. not overwritten
+/// by `copy_to_staging(staged.slot)` and not reallocated/dropped) until this call returns.
+pub unsafe fn copy_staged_to_bgra(staged: &StagedFrame, dst: &mut Vec<u8>) {
+    unsafe { copy_staged_impl(staged, dst, staged.swap_rb) };
+}
+
+/// Copies a completed [`StagedFrame`] into `dst` (top-down) preserving its native 32-bit
+/// channel order (`RGBA` when `staged.swap_rb` is true, `BGRA` otherwise) so callers backed
+/// by an RGBA-capable encoder pipeline can skip CPU R/B swizzling completely.
+///
+/// # Safety
+/// Same requirements as [`copy_staged_to_bgra`].
+pub unsafe fn copy_staged_raw(staged: &StagedFrame, dst: &mut Vec<u8>) {
+    unsafe { copy_staged_impl(staged, dst, false) };
+}
+
+unsafe fn copy_staged_impl(staged: &StagedFrame, dst: &mut Vec<u8>, swap_rb: bool) {
+    let w = staged.width as usize;
+    let h = staged.height as usize;
+    let row_bytes = w * 4;
+    let total = row_bytes * h;
+    if total == 0 || total > staged.len {
+        dst.clear();
+        return;
+    }
+
+    if dst.capacity() < total {
+        dst.clear();
+        dst.reserve_exact(total);
+    }
+    // SAFETY: Every byte in `0..total` is overwritten below before returning.
+    unsafe { dst.set_len(total) };
+
+    let src = unsafe { std::slice::from_raw_parts(staged.ptr as *const u8, total) };
+    // QEMU's virtio-vga-gl ScanoutDMABUF reports OpenGL-origin y0_top opposite to
+    // Vulkan's linear row-0-at-top layout after vkCmdCopyImageToBuffer.
+    let flip_y = staged.y0_top;
+    copy_pixels_to_bgra(src, dst, w, h, flip_y, swap_rb);
+}
+
+fn copy_pixels_to_bgra(src: &[u8], dst: &mut [u8], w: usize, h: usize, flip_y: bool, swap_rb: bool) {
+    let row_bytes = w * 4;
+    if !flip_y && !swap_rb {
+        if w * h < 640 * 480 {
+            dst.copy_from_slice(src);
+        } else {
+            let dst_base = SyncMutPtr(dst.as_mut_ptr());
+            parallel_for_rows(h, 64, |start, end| {
+                let off = start * row_bytes;
+                let len = (end - start) * row_bytes;
+                let d = unsafe { std::slice::from_raw_parts_mut(dst_base.get().add(off), len) };
+                d.copy_from_slice(&src[off..off + len]);
+            });
+        }
+        return;
+    }
+
+    let copy_range = |dst_base: *mut u8, start: usize, end: usize| {
+        for row in start..end {
+            let src_row = if flip_y { h - 1 - row } else { row };
+            let s = &src[src_row * row_bytes..(src_row + 1) * row_bytes];
+            let d = unsafe { std::slice::from_raw_parts_mut(dst_base.add(row * row_bytes), row_bytes) };
+            if !swap_rb {
+                d.copy_from_slice(s);
+            } else {
+                for (sp, dp) in s
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .zip(d.as_chunks_mut::<4>().0.iter_mut())
+                {
+                    let px = u32::from_le_bytes(*sp);
+                    let swapped =
+                        (px & 0xFF00_FF00) | ((px & 0x00FF_0000) >> 16) | ((px & 0x0000_00FF) << 16);
+                    *dp = swapped.to_le_bytes();
+                }
+            }
+        }
+    };
+
+    if w * h < 640 * 480 {
+        copy_range(dst.as_mut_ptr(), 0, h);
+    } else {
+        let dst_base = SyncMutPtr(dst.as_mut_ptr());
+        parallel_for_rows(h, 64, |start, end| copy_range(dst_base.get(), start, end));
+    }
+}
 
 pub struct VulkanDmabufImporter {
     _entry: ash::Entry,
@@ -50,8 +379,12 @@ pub struct VulkanDmabufImporter {
     cmd_pool: vk::CommandPool,
     cmd_buf: vk::CommandBuffer,
     fence: vk::Fence,
-    staging: Option<StagingBuffer>,
-    current: Option<ImportedScanout>,
+    staging: Option<StagingBank>,
+    scanout_cache: Vec<CachedScanout>,
+    current_idx: Option<usize>,
+    cache_clock: u64,
+    cache_hits: u64,
+    cache_misses: u64,
 }
 
 unsafe impl Send for VulkanDmabufImporter {}
@@ -169,8 +502,17 @@ impl VulkanDmabufImporter {
             cmd_buf,
             fence,
             staging: None,
-            current: None,
+            scanout_cache: Vec::with_capacity(SCANOUT_CACHE_CAP),
+            current_idx: None,
+            cache_clock: 0,
+            cache_hits: 0,
+            cache_misses: 0,
         })
+    }
+
+    /// Returns the dimensions of the currently allocated staging buffers, if any.
+    pub fn staging_dims(&self) -> Option<(u32, u32)> {
+        self.staging.as_ref().map(|s| (s.width, s.height))
     }
 
     fn find_memory_type(&self, type_bits: u32, flags: vk::MemoryPropertyFlags) -> Option<u32> {
@@ -183,27 +525,157 @@ impl VulkanDmabufImporter {
         None
     }
 
-    fn destroy_current(&mut self) {
-        if let Some(cur) = self.current.take() {
+    fn destroy_scanout(&self, scanout: ImportedScanout) {
+        unsafe {
+            self.device.destroy_image(scanout.image, None);
+            self.device.free_memory(scanout.memory, None);
+        }
+    }
+
+    /// Destroys all cached imported DMA-BUF scanouts (e.g. on resize or display disable)
+    /// so stale-resolution VRAM is never pinned.
+    pub fn clear_scanout_cache(&mut self) {
+        self.current_idx = None;
+        for entry in self.scanout_cache.drain(..) {
             unsafe {
-                self.device.destroy_image(cur.image, None);
-                self.device.free_memory(cur.memory, None);
+                self.device.destroy_image(entry.scanout.image, None);
+                self.device.free_memory(entry.scanout.memory, None);
             }
         }
     }
 
     fn destroy_staging(&mut self) {
-        if let Some(st) = self.staging.take() {
-            unsafe {
-                self.device.unmap_memory(st.mem);
-                self.device.destroy_buffer(st.buf, None);
-                self.device.free_memory(st.mem, None);
+        if let Some(bank) = self.staging.take() {
+            for st in bank.slots {
+                unsafe {
+                    self.device.unmap_memory(st.mem);
+                    self.device.destroy_buffer(st.buf, None);
+                    self.device.free_memory(st.mem, None);
+                }
             }
         }
     }
 
-    /// Imports a new DMA-BUF scanout fd from QEMU (`ScanoutDMABUF`).
-    /// Takes ownership of a duplicated fd so caller's `ScanoutDMABUF` Drop can safely close its own fd.
+    fn allocate_staging_slot(&self, byte_size: u64) -> Result<(StagingSlot, bool), String> {
+        let buf_info = vk::BufferCreateInfo::default()
+            .size(byte_size)
+            .usage(vk::BufferUsageFlags::TRANSFER_DST)
+            .sharing_mode(vk::SharingMode::EXCLUSIVE);
+        let staging_buf = unsafe {
+            self.device
+                .create_buffer(&buf_info, None)
+                .map_err(|e| format!("vkCreateBuffer(staging): {e}"))?
+        };
+        let buf_reqs = unsafe { self.device.get_buffer_memory_requirements(staging_buf) };
+        let (staging_type, cached) = match self.find_memory_type(
+            buf_reqs.memory_type_bits,
+            vk::MemoryPropertyFlags::HOST_VISIBLE
+                | vk::MemoryPropertyFlags::HOST_COHERENT
+                | vk::MemoryPropertyFlags::HOST_CACHED,
+        ) {
+            Some(idx) => (idx, true),
+            None => match self.find_memory_type(
+                buf_reqs.memory_type_bits,
+                vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
+            ) {
+                Some(idx) => (idx, false),
+                None => {
+                    unsafe { self.device.destroy_buffer(staging_buf, None) };
+                    return Err("no HOST_VISIBLE staging memory type".to_string());
+                }
+            },
+        };
+        let staging_alloc = vk::MemoryAllocateInfo::default()
+            .allocation_size(buf_reqs.size)
+            .memory_type_index(staging_type);
+        let staging_mem = match unsafe { self.device.allocate_memory(&staging_alloc, None) } {
+            Ok(m) => m,
+            Err(e) => {
+                unsafe { self.device.destroy_buffer(staging_buf, None) };
+                return Err(format!("vkAllocateMemory(staging): {e}"));
+            }
+        };
+        if let Err(e) = unsafe { self.device.bind_buffer_memory(staging_buf, staging_mem, 0) } {
+            unsafe {
+                self.device.destroy_buffer(staging_buf, None);
+                self.device.free_memory(staging_mem, None);
+            }
+            return Err(format!("vkBindBufferMemory(staging): {e}"));
+        }
+        let staging_ptr = match unsafe {
+            self.device
+                .map_memory(staging_mem, 0, byte_size, vk::MemoryMapFlags::empty())
+        } {
+            Ok(p) => p as *const u8,
+            Err(e) => {
+                unsafe {
+                    self.device.destroy_buffer(staging_buf, None);
+                    self.device.free_memory(staging_mem, None);
+                }
+                return Err(format!("vkMapMemory(staging): {e}"));
+            }
+        };
+        Ok((
+            StagingSlot {
+                buf: staging_buf,
+                mem: staging_mem,
+                ptr: staging_ptr,
+            },
+            cached,
+        ))
+    }
+
+    fn ensure_staging(
+        &mut self,
+        width: u32,
+        height: u32,
+        fourcc: u32,
+        swap_rb: bool,
+        modifier: u64,
+        y0_top: bool,
+    ) -> Result<(), String> {
+        let needs_staging = self
+            .staging
+            .as_ref()
+            .is_none_or(|s| s.width != width || s.height != height);
+        if !needs_staging {
+            return Ok(());
+        }
+        // Flush cached scanouts from the previous resolution so VRAM isn't pinned.
+        self.clear_scanout_cache();
+        self.destroy_staging();
+
+        let byte_size = (width as u64) * (height as u64) * 4;
+        let (slot0, cached0) = self.allocate_staging_slot(byte_size)?;
+        let (slot1, cached1) = match self.allocate_staging_slot(byte_size) {
+            Ok(pair) => pair,
+            Err(e) => {
+                unsafe {
+                    self.device.unmap_memory(slot0.mem);
+                    self.device.destroy_buffer(slot0.buf, None);
+                    self.device.free_memory(slot0.mem, None);
+                }
+                return Err(e);
+            }
+        };
+        let cached = cached0 && cached1;
+        info!(
+            "Allocated {}x DMA-BUF staging buffers {}x{} (cached={}, fourcc=0x{:08x}, swap_rb={}, mod=0x{:x}, y0_top={})",
+            STAGING_SLOTS, width, height, cached, fourcc, swap_rb, modifier, y0_top
+        );
+        self.staging = Some(StagingBank {
+            slots: [slot0, slot1],
+            width,
+            height,
+            _cached: cached,
+        });
+        Ok(())
+    }
+
+    /// Imports (or selects from the LRU cache) a DMA-BUF scanout fd from QEMU (`ScanoutDMABUF`).
+    ///
+    /// When `(width, height)` differs from [`Self::staging_dims`], the caller must ensure no
+    /// background reader is currently accessing previously returned [`StagedFrame`] pointers.
     #[allow(clippy::too_many_arguments)]
     pub fn set_scanout(
         &mut self,
@@ -216,15 +688,9 @@ impl VulkanDmabufImporter {
         modifier: u64,
         y0_top: bool,
     ) -> Result<(), String> {
-        self.destroy_current();
         if raw_fd < 0 || width == 0 || height == 0 {
+            self.current_idx = None;
             return Err("invalid DMA-BUF scanout parameters".into());
-        }
-
-        // Duplicate fd because vkAllocateMemory(ImportMemoryFdInfoKHR) takes ownership on success.
-        let dup_fd = unsafe { libc::dup(raw_fd) };
-        if dup_fd < 0 {
-            return Err(format!("dup(dmabuf_fd) failed: {}", std::io::Error::last_os_error()));
         }
 
         let (vk_format, swap_rb) = match fourcc {
@@ -235,6 +701,43 @@ impl VulkanDmabufImporter {
                 (vk::Format::B8G8R8A8_UNORM, false)
             }
         };
+
+        // Ensure staging buffers match dimensions first (clears cache on resize).
+        self.ensure_staging(width, height, fourcc, swap_rb, modifier, y0_top)?;
+
+        let cache_key = fstat_dmabuf(raw_fd).map(|(dev, ino)| ScanoutKey {
+            dev,
+            ino,
+            width,
+            height,
+            stride,
+            offset,
+            fourcc,
+            modifier,
+        });
+
+        // Fast path: reuse previously imported VkImage + VkDeviceMemory on inode hit.
+        if let Some(key) = cache_key {
+            if let Some(idx) = self.scanout_cache.iter().position(|e| e.key == Some(key)) {
+                self.cache_clock = self.cache_clock.wrapping_add(1);
+                self.cache_hits = self.cache_hits.wrapping_add(1);
+                let entry = &mut self.scanout_cache[idx];
+                entry.last_used = self.cache_clock;
+                entry.scanout.y0_top = y0_top;
+                self.current_idx = Some(idx);
+                return Ok(());
+            }
+        }
+
+        // Cache miss: drop any uncached entry first, then duplicate fd for Vulkan import.
+        self.cache_misses = self.cache_misses.wrapping_add(1);
+        let dup_fd = unsafe { libc::dup(raw_fd) };
+        if dup_fd < 0 {
+            return Err(format!(
+                "dup(dmabuf_fd) failed: {}",
+                std::io::Error::last_os_error()
+            ));
+        }
 
         let mut ext_img_info = vk::ExternalMemoryImageCreateInfo::default()
             .handle_types(vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT);
@@ -338,99 +841,76 @@ impl VulkanDmabufImporter {
             return Err(format!("vkBindImageMemory(DMA-BUF): {e}"));
         }
 
-        // Reuse persistent host-visible + HOST_CACHED staging buffer when dimensions match.
-        // Without HOST_CACHED, CPU readback hits uncached write-combined memory over PCIe (~20-50ms).
-        let needs_staging = self
-            .staging
-            .as_ref()
-            .is_none_or(|s| s.width != width || s.height != height);
-        if needs_staging {
-            self.destroy_staging();
-            let byte_size = (width as u64) * (height as u64) * 4;
-            let buf_info = vk::BufferCreateInfo::default()
-                .size(byte_size)
-                .usage(vk::BufferUsageFlags::TRANSFER_DST)
-                .sharing_mode(vk::SharingMode::EXCLUSIVE);
-            let staging_buf = unsafe {
-                self.device
-                    .create_buffer(&buf_info, None)
-                    .map_err(|e| format!("vkCreateBuffer(staging): {e}"))?
-            };
-            let buf_reqs = unsafe { self.device.get_buffer_memory_requirements(staging_buf) };
-            let (staging_type, cached) = match self.find_memory_type(
-                buf_reqs.memory_type_bits,
-                vk::MemoryPropertyFlags::HOST_VISIBLE
-                    | vk::MemoryPropertyFlags::HOST_COHERENT
-                    | vk::MemoryPropertyFlags::HOST_CACHED,
-            ) {
-                Some(idx) => (idx, true),
-                None => (
-                    self.find_memory_type(
-                        buf_reqs.memory_type_bits,
-                        vk::MemoryPropertyFlags::HOST_VISIBLE
-                            | vk::MemoryPropertyFlags::HOST_COHERENT,
-                    )
-                    .ok_or_else(|| "no HOST_VISIBLE staging memory type".to_string())?,
-                    false,
-                ),
-            };
-            let staging_alloc = vk::MemoryAllocateInfo::default()
-                .allocation_size(buf_reqs.size)
-                .memory_type_index(staging_type);
-            let staging_mem = unsafe {
-                self.device
-                    .allocate_memory(&staging_alloc, None)
-                    .map_err(|e| format!("vkAllocateMemory(staging): {e}"))?
-            };
-            unsafe {
-                self.device
-                    .bind_buffer_memory(staging_buf, staging_mem, 0)
-                    .map_err(|e| format!("vkBindBufferMemory(staging): {e}"))?;
-            }
-            let staging_ptr = unsafe {
-                self.device
-                    .map_memory(staging_mem, 0, byte_size, vk::MemoryMapFlags::empty())
-                    .map_err(|e| format!("vkMapMemory(staging): {e}"))? as *const u8
-            };
-            info!(
-                "Allocated DMA-BUF staging buffer {}x{} (cached={}, fourcc=0x{:08x}, swap_rb={}, mod=0x{:x}, y0_top={})",
-                width, height, cached, fourcc, swap_rb, modifier, y0_top
-            );
-            self.staging = Some(StagingBuffer {
-                buf: staging_buf,
-                mem: staging_mem,
-                ptr: staging_ptr,
-                width,
-                height,
-                _cached: cached,
-            });
-        }
-
-        debug!(
-            "Imported QEMU DMA-BUF scanout {}x{} (stride={}, mod=0x{:x}, y0_top={})",
-            width, height, stride, modifier, y0_top
-        );
-        self.current = Some(ImportedScanout {
+        let scanout = ImportedScanout {
             image,
             memory,
             width,
             height,
             y0_top,
             swap_rb,
-        });
+        };
+        self.cache_clock = self.cache_clock.wrapping_add(1);
+        let entry = CachedScanout {
+            key: cache_key,
+            scanout,
+            last_used: self.cache_clock,
+        };
+
+        let idx = if cache_key.is_none() {
+            // If fstat couldn't identify the dma-buf, avoid leaking/accumulating entries.
+            self.clear_scanout_cache();
+            self.scanout_cache.push(entry);
+            0
+        } else if self.scanout_cache.len() < SCANOUT_CACHE_CAP {
+            self.scanout_cache.push(entry);
+            self.scanout_cache.len() - 1
+        } else {
+            // Evict least-recently-used entry (safe because copy_to_staging awaits the fence).
+            let evict_idx = self
+                .scanout_cache
+                .iter()
+                .enumerate()
+                .min_by_key(|(_, e)| e.last_used)
+                .map(|(i, _)| i)
+                .unwrap_or(0);
+            let old = std::mem::replace(&mut self.scanout_cache[evict_idx], entry);
+            self.destroy_scanout(old.scanout);
+            evict_idx
+        };
+        self.current_idx = Some(idx);
+
+        debug!(
+            "Imported QEMU DMA-BUF scanout {}x{} (stride={}, mod=0x{:x}, y0_top={}, cache={}/{}, hits={}, misses={})",
+            width,
+            height,
+            stride,
+            modifier,
+            y0_top,
+            self.scanout_cache.len(),
+            SCANOUT_CACHE_CAP,
+            self.cache_hits,
+            self.cache_misses
+        );
         Ok(())
     }
 
-    /// Executes a GPU -> staging-buffer transfer of the active DMA-BUF scanout into `dst` (BGRA8).
-    pub fn readback_bgra(&self, dst: &mut Vec<u8>) -> Result<(u16, u16), String> {
+    /// Executes the GPU -> staging-buffer DMA transfer of the active DMA-BUF scanout into
+    /// `slot` (`0..STAGING_SLOTS`) and waits for the transfer fence so QEMU may immediately
+    /// reuse/render into the DMA-BUF after this call returns.
+    pub fn copy_to_staging(&self, slot: usize) -> Result<StagedFrame, String> {
+        if slot >= STAGING_SLOTS {
+            return Err(format!("invalid staging slot {slot}"));
+        }
         let cur = self
-            .current
-            .as_ref()
+            .current_idx
+            .and_then(|i| self.scanout_cache.get(i))
+            .map(|e| &e.scanout)
             .ok_or_else(|| "no active DMA-BUF scanout".to_string())?;
-        let st = self
+        let bank = self
             .staging
             .as_ref()
             .ok_or_else(|| "no active staging buffer".to_string())?;
+        let st = &bank.slots[slot];
 
         unsafe {
             self.device
@@ -534,75 +1014,85 @@ impl VulkanDmabufImporter {
                 .map_err(|e| format!("wait_for_fences: {e}"))?;
         }
 
-        let w = cur.width as usize;
-        let h = cur.height as usize;
-        let row_bytes = w * 4;
-        let total = row_bytes * h;
-        dst.resize(total, 0);
+        let len = (cur.width as usize) * (cur.height as usize) * 4;
+        Ok(StagedFrame {
+            slot,
+            width: cur.width,
+            height: cur.height,
+            y0_top: cur.y0_top,
+            swap_rb: cur.swap_rb,
+            ptr: st.ptr as usize,
+            len,
+        })
+    }
 
-        let src = unsafe { std::slice::from_raw_parts(st.ptr, total) };
-        // QEMU's virtio-vga-gl ScanoutDMABUF reports OpenGL-origin y0_top opposite to
-        // Vulkan's linear row-0-at-top layout after vkCmdCopyImageToBuffer.
-        let flip_y = cur.y0_top;
-        let swap_rb = cur.swap_rb;
-        if !flip_y && !swap_rb {
-            dst.copy_from_slice(src);
-        } else {
-            let n_threads = if w * h >= 640 * 480 {
-                std::thread::available_parallelism()
-                    .map(|n| n.get().clamp(1, 8))
-                    .unwrap_or(1)
-            } else {
-                1
-            };
-            let copy_rows = |dst_start_row: usize, dst_chunk: &mut [u8]| {
-                let rows = dst_chunk.len() / row_bytes;
-                for i in 0..rows {
-                    let row = dst_start_row + i;
-                    let src_row = if flip_y { h - 1 - row } else { row };
-                    let s = &src[src_row * row_bytes..(src_row + 1) * row_bytes];
-                    let d = &mut dst_chunk[i * row_bytes..(i + 1) * row_bytes];
-                    if !swap_rb {
-                        d.copy_from_slice(s);
-                    } else {
-                        for (sp, dp) in s.as_chunks::<4>().0.iter().zip(d.as_chunks_mut::<4>().0.iter_mut()) {
-                            dp[0] = sp[2]; // B <- R
-                            dp[1] = sp[1]; // G
-                            dp[2] = sp[0]; // R <- B
-                            dp[3] = sp[3]; // A
-                        }
-                    }
-                }
-            };
-            if n_threads <= 1 || h < 64 {
-                copy_rows(0, dst);
-            } else {
-                let rows_per_chunk = h.div_ceil(n_threads);
-                let chunk_bytes = rows_per_chunk * row_bytes;
-                std::thread::scope(|s| {
-                    for (idx, dst_chunk) in dst.chunks_mut(chunk_bytes).enumerate() {
-                        let start_row = idx * rows_per_chunk;
-                        s.spawn(move || copy_rows(start_row, dst_chunk));
-                    }
-                });
-            }
-        }
-
-        Ok((cur.width as u16, cur.height as u16))
+    /// Synchronous convenience helper: GPU DMA readback + CPU copy/swizzle into `dst` (BGRA8).
+    #[allow(dead_code)]
+    pub fn readback_bgra(&self, dst: &mut Vec<u8>) -> Result<(u16, u16), String> {
+        let staged = self.copy_to_staging(0)?;
+        // SAFETY: `self` is borrowed exclusively for this synchronous call; no other reader
+        // touches slot 0 and `self` cannot be dropped or reallocated until after this returns.
+        unsafe { copy_staged_to_bgra(&staged, dst) };
+        Ok((staged.width as u16, staged.height as u16))
     }
 }
 
 impl Drop for VulkanDmabufImporter {
     fn drop(&mut self) {
-        self.destroy_current();
-        self.destroy_staging();
         unsafe {
             let _ = self.device.device_wait_idle();
+        }
+        self.clear_scanout_cache();
+        self.destroy_staging();
+        unsafe {
             self.device.destroy_fence(self.fence, None);
             self.device.destroy_command_pool(self.cmd_pool, None);
             self.device.destroy_device(None);
             self.instance.destroy_instance(None);
         }
-        warn!("VulkanDmabufImporter dropped");
+        warn!(
+            "VulkanDmabufImporter dropped (cache_hits={}, cache_misses={})",
+            self.cache_hits, self.cache_misses
+        );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn copy_pixels_swaps_rb_and_flips_y() {
+        // 2x2 RGBA:
+        // row 0: [R=1,G=2,B=3,A=4], [R=5,G=6,B=7,A=8]
+        // row 1: [R=9,G=10,B=11,A=12], [R=13,G=14,B=15,A=16]
+        let src = [
+            1u8, 2, 3, 4, 5, 6, 7, 8, //
+            9, 10, 11, 12, 13, 14, 15, 16,
+        ];
+        let mut dst = vec![0u8; src.len()];
+        copy_pixels_to_bgra(&src, &mut dst, 2, 2, true, true);
+        assert_eq!(
+            dst,
+            [
+                11, 10, 9, 12, 15, 14, 13, 16, //
+                3, 2, 1, 4, 7, 6, 5, 8,
+            ]
+        );
+    }
+
+    #[test]
+    fn parallel_for_rows_covers_every_row_once() {
+        let h = 1080usize;
+        let w = 640usize;
+        let mut src = vec![0u8; w * h * 4];
+        for (i, b) in src.iter_mut().enumerate() {
+            *b = (i % 251) as u8;
+        }
+        let mut dst = vec![0u8; src.len()];
+        copy_pixels_to_bgra(&src, &mut dst, w, h, false, true);
+        for (sp, dp) in src.as_chunks::<4>().0.iter().zip(dst.as_chunks::<4>().0.iter()) {
+            assert_eq!(*dp, [sp[2], sp[1], sp[0], sp[3]]);
+        }
     }
 }

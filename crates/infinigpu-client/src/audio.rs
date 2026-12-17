@@ -1,6 +1,6 @@
 use crate::protocol::ClientWriter;
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
-use cpal::{SampleFormat, StreamConfig};
+use cpal::{BufferSize, SampleFormat, StreamConfig, SupportedBufferSize};
 use infinigpu_proto::{now_us, AudioCodec, AudioPacket};
 use log::{debug, info, warn};
 use std::collections::VecDeque;
@@ -9,9 +9,12 @@ use std::sync::{mpsc, Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
-/// Maximum buffered audio duration (~80ms) before oldest samples are dropped
-/// to prevent latency drift.
-const MAX_BUFFER_MS: usize = 80;
+/// Maximum buffered audio duration (~50ms) before oldest samples are trimmed down to
+/// `TARGET_BUFFER_MS` to keep latency low without per-packet trim crackle.
+const MAX_BUFFER_MS: usize = 50;
+const TARGET_BUFFER_MS: usize = 30;
+/// Preferred low-latency playback period (256 frames ~= 5.3ms at 48 kHz).
+const PREFERRED_OUTPUT_BUFFER_FRAMES: u32 = 256;
 
 /// Low-latency cross-platform audio output player backed by `cpal`
 /// (ALSA/PipeWire on Linux, WASAPI on Windows, CoreAudio on macOS).
@@ -107,22 +110,33 @@ impl AudioPlayer {
         let dev_ch = self.device_channels.load(Ordering::Relaxed).max(1) as usize;
         let src_rate = pkt.sample_rate as usize;
 
-        // Decode interleaved S16LE -> f32 and convert channels + sample rate.
-        let out_frames = if src_rate == dev_rate {
-            in_frames
-        } else {
-            ((in_frames as u64 * dev_rate as u64) / src_rate as u64).max(1) as usize
-        };
+        // Frame-aligned bounds so trimming never splits a multi-channel sample frame
+        // (which would swap L/R channels on odd sample rates like 44.1 kHz).
+        let max_samples = ((dev_rate * MAX_BUFFER_MS) / 1000).max(1) * dev_ch;
+        let target_samples = ((dev_rate * TARGET_BUFFER_MS) / 1000).max(1) * dev_ch;
 
+        if src_rate == dev_rate && in_ch == dev_ch {
+            // Fast path: no resampling or channel remapping needed (e.g. 48 kHz stereo).
+            const INV_I16: f32 = 1.0 / 32768.0;
+            if let Ok(mut q) = self.ring.lock() {
+                for chunk in pkt.data.chunks_exact(2).take(in_frames * in_ch) {
+                    q.push_back(i16::from_le_bytes([chunk[0], chunk[1]]) as f32 * INV_I16);
+                }
+                if q.len() > max_samples {
+                    let excess = ((q.len() - target_samples) / dev_ch) * dev_ch;
+                    q.drain(..excess);
+                }
+            }
+            return;
+        }
+
+        // Decode interleaved S16LE -> f32 and convert channels + sample rate.
+        let out_frames = ((in_frames as u64 * dev_rate as u64) / src_rate as u64).max(1) as usize;
         let mut converted = Vec::with_capacity(out_frames * dev_ch);
         let ratio = src_rate as f64 / dev_rate as f64;
 
         for out_f in 0..out_frames {
-            let src_pos = if src_rate == dev_rate {
-                out_f as f64
-            } else {
-                out_f as f64 * ratio
-            };
+            let src_pos = out_f as f64 * ratio;
             let idx0 = (src_pos as usize).min(in_frames - 1);
             let idx1 = (idx0 + 1).min(in_frames - 1);
             let frac = (src_pos - idx0 as f64) as f32;
@@ -135,11 +149,10 @@ impl AudioPlayer {
             }
         }
 
-        let max_samples = (dev_rate * dev_ch * MAX_BUFFER_MS) / 1000;
         if let Ok(mut q) = self.ring.lock() {
             q.extend(converted);
             if q.len() > max_samples {
-                let excess = q.len() - max_samples;
+                let excess = ((q.len() - target_samples) / dev_ch) * dev_ch;
                 q.drain(..excess);
             }
         }
@@ -159,6 +172,87 @@ impl Drop for AudioPlayer {
 fn read_i16_le(bytes: &[u8], sample_idx: usize) -> i16 {
     let off = sample_idx * 2;
     i16::from_le_bytes([bytes[off], bytes[off + 1]])
+}
+
+fn build_output_stream_for_format(
+    device: &cpal::Device,
+    config: &StreamConfig,
+    sample_format: SampleFormat,
+    ring: &Arc<Mutex<VecDeque<f32>>>,
+    muted: &Arc<AtomicBool>,
+) -> Result<cpal::Stream, cpal::BuildStreamError> {
+    let err_fn = |err| debug!("InfiniGPU audio stream error: {err}");
+    match sample_format {
+        SampleFormat::F32 => {
+            let r = ring.clone();
+            let m = muted.clone();
+            device.build_output_stream(
+                config,
+                move |data: &mut [f32], _| {
+                    if m.load(Ordering::Relaxed) {
+                        data.fill(0.0);
+                        return;
+                    }
+                    if let Ok(mut q) = r.lock() {
+                        for sample in data.iter_mut() {
+                            *sample = q.pop_front().unwrap_or(0.0);
+                        }
+                    } else {
+                        data.fill(0.0);
+                    }
+                },
+                err_fn,
+                None,
+            )
+        }
+        SampleFormat::I16 => {
+            let r = ring.clone();
+            let m = muted.clone();
+            device.build_output_stream(
+                config,
+                move |data: &mut [i16], _| {
+                    if m.load(Ordering::Relaxed) {
+                        data.fill(0);
+                        return;
+                    }
+                    if let Ok(mut q) = r.lock() {
+                        for sample in data.iter_mut() {
+                            let f = q.pop_front().unwrap_or(0.0).clamp(-1.0, 1.0);
+                            *sample = (f * 32767.0) as i16;
+                        }
+                    } else {
+                        data.fill(0);
+                    }
+                },
+                err_fn,
+                None,
+            )
+        }
+        SampleFormat::U16 => {
+            let r = ring.clone();
+            let m = muted.clone();
+            device.build_output_stream(
+                config,
+                move |data: &mut [u16], _| {
+                    if m.load(Ordering::Relaxed) {
+                        data.fill(u16::MAX / 2);
+                        return;
+                    }
+                    if let Ok(mut q) = r.lock() {
+                        for sample in data.iter_mut() {
+                            let f = q.pop_front().unwrap_or(0.0).clamp(-1.0, 1.0);
+                            *sample = ((f * 0.5 + 0.5) * u16::MAX as f32) as u16;
+                        }
+                    } else {
+                        data.fill(u16::MAX / 2);
+                    }
+                },
+                err_fn,
+                None,
+            )
+        }
+        _ => Err(cpal::BuildStreamError::StreamConfigNotSupported),
+    }
 }
 
 fn run_audio_thread(
@@ -183,89 +277,43 @@ fn run_audio_thread(
     };
 
     let sample_format = supported.sample_format();
-    let config: StreamConfig = supported.into();
+    let supported_buf = supported.buffer_size().clone();
+    let mut config: StreamConfig = supported.into();
+    let low_latency_buf = match supported_buf {
+        SupportedBufferSize::Range { min, max } => {
+            Some(BufferSize::Fixed(PREFERRED_OUTPUT_BUFFER_FRAMES.clamp(min, max)))
+        }
+        SupportedBufferSize::Unknown => None,
+    };
+    if let Some(buf) = low_latency_buf {
+        config.buffer_size = buf;
+    }
     device_rate.store(config.sample_rate.0, Ordering::Relaxed);
     device_channels.store(config.channels, Ordering::Relaxed);
 
-    let err_fn = |err| debug!("InfiniGPU audio stream error: {err}");
+    if !matches!(
+        sample_format,
+        SampleFormat::F32 | SampleFormat::I16 | SampleFormat::U16
+    ) {
+        warn!("InfiniGPU audio: unsupported sample format {sample_format:?}");
+        return;
+    }
 
-    let stream = match sample_format {
-        SampleFormat::F32 => {
-            let r = ring.clone();
-            let m = muted.clone();
-            device.build_output_stream(
-                &config,
-                move |data: &mut [f32], _| {
-                    if m.load(Ordering::Relaxed) {
-                        data.fill(0.0);
-                        return;
-                    }
-                    if let Ok(mut q) = r.lock() {
-                        for sample in data.iter_mut() {
-                            *sample = q.pop_front().unwrap_or(0.0);
-                        }
-                    } else {
-                        data.fill(0.0);
-                    }
-                },
-                err_fn,
-                None,
-            )
-        }
-        SampleFormat::I16 => {
-            let r = ring.clone();
-            let m = muted.clone();
-            device.build_output_stream(
-                &config,
-                move |data: &mut [i16], _| {
-                    if m.load(Ordering::Relaxed) {
-                        data.fill(0);
-                        return;
-                    }
-                    if let Ok(mut q) = r.lock() {
-                        for sample in data.iter_mut() {
-                            let f = q.pop_front().unwrap_or(0.0).clamp(-1.0, 1.0);
-                            *sample = (f * 32767.0) as i16;
-                        }
-                    } else {
-                        data.fill(0);
-                    }
-                },
-                err_fn,
-                None,
-            )
-        }
-        SampleFormat::U16 => {
-            let r = ring.clone();
-            let m = muted.clone();
-            device.build_output_stream(
-                &config,
-                move |data: &mut [u16], _| {
-                    if m.load(Ordering::Relaxed) {
-                        data.fill(u16::MAX / 2);
-                        return;
-                    }
-                    if let Ok(mut q) = r.lock() {
-                        for sample in data.iter_mut() {
-                            let f = q.pop_front().unwrap_or(0.0).clamp(-1.0, 1.0);
-                            *sample = ((f * 0.5 + 0.5) * u16::MAX as f32) as u16;
-                        }
-                    } else {
-                        data.fill(u16::MAX / 2);
-                    }
-                },
-                err_fn,
-                None,
-            )
-        }
-        other => {
-            warn!("InfiniGPU audio: unsupported sample format {other:?}");
-            return;
-        }
-    };
+    let stream = build_output_stream_for_format(&device, &config, sample_format, &ring, &muted);
 
     let stream = match stream {
         Ok(s) => s,
+        Err(e) if !matches!(config.buffer_size, BufferSize::Default) => {
+            debug!("InfiniGPU audio: low-latency buffer_size {:?} rejected ({e}); retrying default", config.buffer_size);
+            config.buffer_size = BufferSize::Default;
+            match build_output_stream_for_format(&device, &config, sample_format, &ring, &muted) {
+                Ok(s) => s,
+                Err(e2) => {
+                    warn!("InfiniGPU audio: failed to build output stream: {e2}");
+                    return;
+                }
+            }
+        }
         Err(e) => {
             warn!("InfiniGPU audio: failed to build output stream: {e}");
             return;
@@ -279,8 +327,8 @@ fn run_audio_thread(
 
     active.store(true, Ordering::Relaxed);
     info!(
-        "InfiniGPU audio output active ({}ch, {}Hz, {:?})",
-        config.channels, config.sample_rate.0, sample_format
+        "InfiniGPU audio output active ({}ch, {}Hz, {:?}, buffer={:?})",
+        config.channels, config.sample_rate.0, sample_format, config.buffer_size
     );
 
     while !stop.load(Ordering::Relaxed) {
@@ -293,8 +341,8 @@ fn run_audio_thread(
 
 const CAPTURE_TARGET_RATE: u32 = 48_000;
 const CAPTURE_TARGET_CHANNELS: u8 = 2;
-/// 20ms of 48 kHz stereo S16LE = 960 frames * 2 ch * 2 bytes = 3840 bytes.
-const CAPTURE_CHUNK_BYTES: usize = 960 * 2 * 2;
+/// 10ms of 48 kHz stereo S16LE = 480 frames * 2 ch * 2 bytes = 1920 bytes.
+const CAPTURE_CHUNK_BYTES: usize = 480 * 2 * 2;
 
 /// Cross-platform microphone capture backed by `cpal`, converting audio to
 /// 48 kHz stereo PCM S16LE and streaming `MsgType::AudioInPacket` frames.

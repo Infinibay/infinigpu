@@ -23,6 +23,45 @@ const MAX_FB_WIDTH: u16 = 7680;
 const MAX_FB_HEIGHT: u16 = 4320;
 const MAX_CUT_TEXT: usize = 1_048_576; // 1 MiB
 
+/// Small pool of reusable `Arc<Vec<u8>>` frame buffers to avoid per-frame 8-33MB
+/// `malloc`/`free` churn when pushing into `ExternalFrameSlot::push_arc`.
+///
+/// Any pooled entry with `Arc::strong_count == 1` is exclusively owned by the producer
+/// (the slot has moved on and the encoder has dropped its reference) and can be mutated
+/// in place via `Arc::get_mut`.
+pub(crate) struct FrameBufPool {
+    bufs: Vec<Arc<Vec<u8>>>,
+    max_entries: usize,
+}
+
+impl FrameBufPool {
+    pub(crate) fn new(max_entries: usize) -> Self {
+        Self {
+            bufs: Vec::with_capacity(max_entries),
+            max_entries: max_entries.max(1),
+        }
+    }
+
+    /// Acquires an exclusively-owned `Arc<Vec<u8>>` (either recycled from the pool or freshly
+    /// allocated if all pooled entries are still referenced by readers) and calls `fill` on it,
+    /// returning a clone ready for `ExternalFrameSlot::push_arc`.
+    pub(crate) fn fill_and_clone(&mut self, fill: impl FnOnce(&mut Vec<u8>)) -> Arc<Vec<u8>> {
+        if let Some(pos) = self.bufs.iter().position(|b| Arc::strong_count(b) == 1) {
+            if let Some(vec) = Arc::get_mut(&mut self.bufs[pos]) {
+                fill(vec);
+                return Arc::clone(&self.bufs[pos]);
+            }
+        }
+        let mut vec = Vec::new();
+        fill(&mut vec);
+        let arc = Arc::new(vec);
+        if self.bufs.len() < self.max_entries {
+            self.bufs.push(Arc::clone(&arc));
+        }
+        arc
+    }
+}
+
 /// Latest guest cursor shape captured via RFB RichCursor (-239) so viewers
 /// can render a 0ms native hardware cursor instead of a lagged framebuffer cursor.
 #[derive(Default)]
@@ -735,6 +774,7 @@ fn run_rfb_session(
     // Keep a dedicated mutable framebuffer for applying dirty rects in-place without Arc::make_mut copies.
     let mut local_fb = vec![0u8; (fb_w as usize) * (fb_h as usize) * 4];
     let mut rect_buf: Vec<u8> = Vec::new();
+    let mut fb_pool = FrameBufPool::new(4);
     let mut need_full = true;
     let mut request_in_flight = false;
     let mut last_req_at = Instant::now() - MIN_POLL_INTERVAL;
@@ -767,7 +807,7 @@ fn run_rfb_session(
                 // If viewer resized while VM screen is static, re-push cached fb at new target size.
                 let cur_tgt = target_size.lock().map(|g| *g).unwrap_or((0, 0));
                 if cur_tgt != last_pushed_target && !local_fb.is_empty() && fb_w > 0 && fb_h > 0 {
-                    push_fb_to_slot(&local_fb, fb_w, fb_h, cur_tgt, slot);
+                    push_fb_to_slot(&local_fb, fb_w, fb_h, cur_tgt, slot, &mut fb_pool);
                     last_pushed_target = cur_tgt;
                 }
                 continue;
@@ -987,7 +1027,7 @@ fn run_rfb_session(
 
                 if got_raw && !resized && fb_w > 0 && fb_h > 0 {
                     let cur_tgt = target_size.lock().map(|g| *g).unwrap_or((0, 0));
-                    push_fb_to_slot(&local_fb, fb_w, fb_h, cur_tgt, slot);
+                    push_fb_to_slot(&local_fb, fb_w, fb_h, cur_tgt, slot, &mut fb_pool);
                     last_pushed_target = cur_tgt;
                     frames_captured.fetch_add(1, Ordering::Relaxed);
                 }
@@ -1047,16 +1087,21 @@ fn push_fb_to_slot(
     fb_h: u16,
     target: (u16, u16),
     slot: &ExternalFrameSlot,
+    pool: &mut FrameBufPool,
 ) {
     let (tw, th) = target;
     let (out_w, out_h, data) = if tw == 0 || th == 0 || (tw == fb_w && th == fb_h) {
-        (fb_w, fb_h, Arc::new(fb.to_vec()))
+        let total = (fb_w as usize) * (fb_h as usize) * 4;
+        let arc = pool.fill_and_clone(|dst| {
+            dst.clear();
+            dst.extend_from_slice(&fb[..total.min(fb.len())]);
+        });
+        (fb_w, fb_h, arc)
     } else {
-        (
-            tw,
-            th,
-            Arc::new(scale_bgra_nearest(fb, fb_w, fb_h, tw, th)),
-        )
+        let arc = pool.fill_and_clone(|dst| {
+            scale_bgra_nearest_into(fb, fb_w, fb_h, tw, th, dst);
+        });
+        (tw, th, arc)
     };
     slot.push_arc(out_w, out_h, data);
 }
@@ -1228,49 +1273,75 @@ pub fn scale_bgra_nearest(
     dst_w: u16,
     dst_h: u16,
 ) -> Vec<u8> {
+    let mut dst = Vec::new();
+    scale_bgra_nearest_into(src, src_w, src_h, dst_w, dst_h, &mut dst);
+    dst
+}
+
+#[derive(Clone, Copy)]
+struct SyncMutPtr(*mut u8);
+unsafe impl Sync for SyncMutPtr {}
+impl SyncMutPtr {
+    #[inline]
+    fn get(self) -> *mut u8 {
+        self.0
+    }
+}
+
+/// Reusable-buffer nearest-neighbor BGRA scaler powered by the persistent pixel worker pool.
+pub(crate) fn scale_bgra_nearest_into(
+    src: &[u8],
+    src_w: u16,
+    src_h: u16,
+    dst_w: u16,
+    dst_h: u16,
+    dst: &mut Vec<u8>,
+) {
     let sw = src_w as usize;
     let sh = src_h as usize;
     let dw = dst_w as usize;
     let dh = dst_h as usize;
-    let mut dst = vec![0u8; dw * dh * 4];
+    let total = dw * dh * 4;
     if sw == 0 || sh == 0 || dw == 0 || dh == 0 || src.len() < sw * sh * 4 {
-        return dst;
+        dst.clear();
+        dst.resize(total, 0);
+        return;
     }
+    if dst.capacity() < total {
+        dst.clear();
+        dst.reserve_exact(total);
+    }
+    // SAFETY: Every byte in `0..total` is overwritten below before returning.
+    unsafe { dst.set_len(total) };
     if sw == dw && sh == dh {
-        dst.copy_from_slice(&src[..dw * dh * 4]);
-        return dst;
+        dst.copy_from_slice(&src[..total]);
+        return;
     }
 
     let x_map: Vec<usize> = (0..dw).map(|x| (x * sw) / dw).collect();
     let src_px = src[..sw * sh * 4].as_chunks::<4>().0;
     let dst_row_bytes = dw * 4;
-    let n_threads = if dw * dh >= 640 * 480 {
-        std::thread::available_parallelism()
-            .map(|n| n.get().clamp(1, 8))
-            .unwrap_or(1)
-    } else {
-        1
-    };
-    let rows_per_chunk = dh.div_ceil(n_threads);
+    let dst_base = SyncMutPtr(dst.as_mut_ptr());
 
-    std::thread::scope(|s| {
-        for (chunk_idx, dst_chunk) in dst.chunks_mut(rows_per_chunk * dst_row_bytes).enumerate() {
-            let y_start = chunk_idx * rows_per_chunk;
-            let x_map_ref = &x_map;
-            s.spawn(move || {
-                for (local_y, dst_row) in dst_chunk.chunks_exact_mut(dst_row_bytes).enumerate() {
-                    let dy = y_start + local_y;
-                    let sy = (dy * sh) / dh;
-                    let src_row = &src_px[sy * sw..(sy + 1) * sw];
-                    let dst_px = dst_row.as_chunks_mut::<4>().0;
-                    for (dp, &sx) in dst_px.iter_mut().zip(x_map_ref.iter()) {
-                        *dp = src_row[sx];
-                    }
-                }
-            });
+    let scale_rows = |y_start: usize, y_end: usize| {
+        for dy in y_start..y_end {
+            let sy = (dy * sh) / dh;
+            let src_row = &src_px[sy * sw..(sy + 1) * sw];
+            let dst_row = unsafe {
+                std::slice::from_raw_parts_mut(dst_base.get().add(dy * dst_row_bytes), dst_row_bytes)
+            };
+            let dst_px = dst_row.as_chunks_mut::<4>().0;
+            for (dp, &sx) in dst_px.iter_mut().zip(x_map.iter()) {
+                *dp = src_row[sx];
+            }
         }
-    });
-    dst
+    };
+
+    if dw * dh < 640 * 480 {
+        scale_rows(0, dh);
+    } else {
+        crate::vulkan_dmabuf::parallel_for_rows(dh, 64, scale_rows);
+    }
 }
 
 /// Maps common Linux evdev / PC AT Set 1 / winit scancodes to X11 keysyms for RFB `KeyEvent`.
