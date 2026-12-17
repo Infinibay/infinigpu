@@ -2,12 +2,13 @@ use crate::audio::{AudioCapture, AudioPlayer};
 use crate::cli::ClientConfig;
 use crate::clipboard::ClipboardSync;
 use crate::decoder::{DecodedFrame, FrameDecoder};
+use crate::dialogs::{pick_file, pick_usb_action, UsbPickerChoice};
 use crate::files::{upload_path, DirShareWatcher};
 use crate::grab::KeyboardGrabber;
 use crate::protocol::{run_compute_verification, ClientConnection, ClientWriter, ServerEvent};
 use crate::stats::{validate_video_packet, ComputeVerifyReport, SessionMetrics, SessionReport};
 use crate::ui::{draw_text, fill_rect_alpha, fill_rounded_rect, measure_text, stroke_rect, Rect};
-use crate::usb::{UsbRedirManager, MAX_USB_SLOTS};
+use crate::usb::{list_usb_devices, UsbRedirManager, MAX_USB_SLOTS};
 use infinigpu_proto::{AuthAck, CursorShapePacket, InputEvent};
 use softbuffer::{Context, Surface};
 use std::collections::{HashSet, VecDeque};
@@ -75,11 +76,19 @@ struct PillLayout {
     rect: Rect,
 }
 
+#[derive(Debug, Clone)]
+enum UsbCommand {
+    Attach { vid: u16, pid: u16 },
+    DetachSlot(u8),
+    DetachAll,
+}
+
 struct SharedGuiState {
     latest_frame: Mutex<Option<Arc<DecodedFrame>>>,
     writer: Mutex<Option<ClientWriter>>,
     audio: Mutex<Option<Arc<AudioPlayer>>>,
     mic: Mutex<Option<Arc<AudioCapture>>>,
+    active_usb: Mutex<Vec<(u8, u16, u16, String)>>,
     transfer_id: Arc<AtomicU32>,
     clipboard: Arc<ClipboardSync>,
     metrics: Mutex<SessionMetrics>,
@@ -100,6 +109,9 @@ pub struct ViewerController {
     shared: Arc<SharedGuiState>,
     stop_flag: Arc<AtomicBool>,
     input_tx: Option<mpsc::Sender<InputEvent>>,
+    usb_cmd_tx: Option<mpsc::Sender<UsbCommand>>,
+    file_picker_open: Arc<AtomicBool>,
+    usb_picker_open: Arc<AtomicBool>,
     input_handle: Option<JoinHandle<()>>,
     worker_handle: Option<JoinHandle<SessionReport>>,
     signal_fn: Arc<dyn Fn(ViewerSignal) + Send + Sync>,
@@ -136,6 +148,7 @@ impl ViewerController {
             writer: Mutex::new(None),
             audio: Mutex::new(None),
             mic: Mutex::new(None),
+            active_usb: Mutex::new(Vec::new()),
             transfer_id: Arc::new(AtomicU32::new(1)),
             clipboard: Arc::new(ClipboardSync::new()),
             metrics: Mutex::new(SessionMetrics::new()),
@@ -145,9 +158,13 @@ impl ViewerController {
         });
 
         let base_title = format!("InfiniGPU - Connecting to {}...", cfg.endpoint());
+        log::info!(
+            "Shortcuts: Ctrl+Shift+M Mic · Ctrl+Shift+U USB · Ctrl+Shift+O Upload · Drag&Drop files"
+        );
 
         // Dedicated non-blocking input sender thread with MouseMove coalescing.
         let (input_tx, input_rx) = mpsc::channel::<InputEvent>();
+        let (usb_cmd_tx, usb_cmd_rx) = mpsc::channel::<UsbCommand>();
         let input_shared = Arc::clone(&shared);
         let input_stop = Arc::clone(&stop_flag);
         let input_handle = thread::Builder::new()
@@ -160,13 +177,18 @@ impl ViewerController {
         let worker_sig = Arc::clone(&signal_fn);
         let worker_handle = thread::Builder::new()
             .name("infinigpu-gui-net".into())
-            .spawn(move || network_worker(cfg, worker_shared, worker_stop, worker_sig))
+            .spawn(move || {
+                network_worker(cfg, worker_shared, worker_stop, worker_sig, usb_cmd_rx)
+            })
             .map_err(|e| format!("failed to spawn network worker: {e}"))?;
 
         Ok(Self {
             shared,
             stop_flag,
             input_tx: Some(input_tx),
+            usb_cmd_tx: Some(usb_cmd_tx),
+            file_picker_open: Arc::new(AtomicBool::new(false)),
+            usb_picker_open: Arc::new(AtomicBool::new(false)),
             input_handle: Some(input_handle),
             worker_handle: Some(worker_handle),
             signal_fn,
@@ -265,6 +287,119 @@ impl ViewerController {
             self.grabber.release(window);
             self.apply_title(window);
         }
+    }
+
+    fn open_file_upload_picker(&mut self, window: &Window) {
+        if self.file_picker_open.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        self.release_grab(Some(window));
+        self.release_all_keys();
+
+        let shared = Arc::clone(&self.shared);
+        let sig = Arc::clone(&self.signal_fn);
+        let open_flag = Arc::clone(&self.file_picker_open);
+        let _ = thread::Builder::new()
+            .name("infinigpu-file-picker".into())
+            .spawn(move || {
+                let res = pick_file("Upload File to VM (/mnt/client-share)");
+                open_flag.store(false, Ordering::Release);
+                match res {
+                    Ok(Some(path)) => {
+                        let writer = shared.writer.lock().ok().and_then(|g| g.clone());
+                        if let Some(writer) = writer {
+                            let display_name = path
+                                .file_name()
+                                .and_then(|n| n.to_str())
+                                .unwrap_or("file")
+                                .to_string();
+                            sig(ViewerSignal::StatusNotice(format!(
+                                "Uploading {display_name}..."
+                            )));
+                            match upload_path(&path, None, &shared.transfer_id, &writer) {
+                                Ok(count) => {
+                                    log::info!(
+                                        "Picker upload finished: {} ({count} file(s))",
+                                        path.display()
+                                    );
+                                    sig(ViewerSignal::StatusNotice(format!(
+                                        "Uploaded {display_name}"
+                                    )));
+                                }
+                                Err(e) => {
+                                    log::warn!(
+                                        "Picker upload failed for '{}': {e}",
+                                        path.display()
+                                    );
+                                    sig(ViewerSignal::StatusNotice(format!(
+                                        "Upload failed: {display_name}"
+                                    )));
+                                }
+                            }
+                        } else {
+                            sig(ViewerSignal::StatusNotice(
+                                "Upload ignored: not connected".to_string(),
+                            ));
+                        }
+                    }
+                    Ok(None) => {}
+                    Err(e) => {
+                        log::warn!("File picker error: {e}");
+                        sig(ViewerSignal::StatusNotice(e));
+                    }
+                }
+            });
+    }
+
+    fn open_usb_picker(&mut self, window: &Window) {
+        if self.usb_picker_open.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let Some(usb_tx) = self.usb_cmd_tx.clone() else {
+            self.usb_picker_open.store(false, Ordering::Release);
+            return;
+        };
+        self.release_grab(Some(window));
+        self.release_all_keys();
+
+        let shared = Arc::clone(&self.shared);
+        let sig = Arc::clone(&self.signal_fn);
+        let open_flag = Arc::clone(&self.usb_picker_open);
+        let _ = thread::Builder::new()
+            .name("infinigpu-usb-picker".into())
+            .spawn(move || {
+                let active = shared
+                    .active_usb
+                    .lock()
+                    .map(|g| g.clone())
+                    .unwrap_or_default();
+                let devices = list_usb_devices();
+                if devices.is_empty() && active.is_empty() {
+                    open_flag.store(false, Ordering::Release);
+                    sig(ViewerSignal::StatusNotice(
+                        "No USB devices detected".to_string(),
+                    ));
+                    return;
+                }
+                let res = pick_usb_action(&devices, &active);
+                open_flag.store(false, Ordering::Release);
+                match res {
+                    Ok(Some(UsbPickerChoice::Attach { vid, pid })) => {
+                        let _ = usb_tx.send(UsbCommand::Attach { vid, pid });
+                    }
+                    Ok(Some(UsbPickerChoice::DetachSlot(slot))) => {
+                        let _ = usb_tx.send(UsbCommand::DetachSlot(slot));
+                    }
+                    Ok(Some(UsbPickerChoice::DetachAll)) => {
+                        let _ = usb_tx.send(UsbCommand::DetachAll);
+                    }
+                    Ok(None) => {}
+                    Err(e) => {
+                        log::warn!("USB picker error: {e}");
+                        sig(ViewerSignal::StatusNotice(e));
+                    }
+                }
+            });
     }
 
     fn toggle_fullscreen(&mut self, window: &Window) {
@@ -713,6 +848,16 @@ impl ViewerController {
                             self.apply_title(Some(window));
                             return ViewerAction::RequestRedraw;
                         }
+                        // Ctrl+Shift+O: pick a local file and upload to /mnt/client-share/
+                        PhysicalKey::Code(KeyCode::KeyO) if ctrl_shift => {
+                            self.open_file_upload_picker(window);
+                            return ViewerAction::RequestRedraw;
+                        }
+                        // Ctrl+Shift+U: pick a USB device to attach or detach mid-session
+                        PhysicalKey::Code(KeyCode::KeyU) if ctrl_shift => {
+                            self.open_usb_picker(window);
+                            return ViewerAction::RequestRedraw;
+                        }
                         // Ctrl+Alt+M: toggle overlay bar pin
                         PhysicalKey::Code(KeyCode::KeyM) if ctrl_alt => {
                             self.bar_pinned = !self.bar_pinned;
@@ -918,6 +1063,7 @@ impl ViewerController {
         self.grabber.release(None);
         self.stop_flag.store(true, Ordering::Relaxed);
         self.input_tx = None;
+        self.usb_cmd_tx = None;
         if let Some(h) = self.input_handle.take() {
             let _ = h.join();
         }
@@ -952,6 +1098,7 @@ impl Drop for ViewerController {
         self.grabber.release(None);
         self.stop_flag.store(true, Ordering::Relaxed);
         self.input_tx = None;
+        self.usb_cmd_tx = None;
     }
 }
 
@@ -1374,11 +1521,26 @@ fn physical_key_to_xt_scancode(key: PhysicalKey) -> Option<u32> {
     }
 }
 
+fn sync_active_usb(
+    shared: &SharedGuiState,
+    active_slots: &[Option<(u16, u16, String)>; MAX_USB_SLOTS],
+) {
+    if let Ok(mut guard) = shared.active_usb.lock() {
+        guard.clear();
+        for (idx, entry) in active_slots.iter().enumerate() {
+            if let Some((vid, pid, label)) = entry {
+                guard.push((idx as u8, *vid, *pid, label.clone()));
+            }
+        }
+    }
+}
+
 fn network_worker(
     cfg: ClientConfig,
     shared: Arc<SharedGuiState>,
     stop_flag: Arc<AtomicBool>,
     signal_fn: Arc<dyn Fn(ViewerSignal) + Send + Sync>,
+    usb_cmd_rx: mpsc::Receiver<UsbCommand>,
 ) -> SessionReport {
     let mut decoder = FrameDecoder::new();
     let frame_times = Arc::new(Mutex::new(VecDeque::<Instant>::with_capacity(128)));
@@ -1457,18 +1619,21 @@ fn network_worker(
             *m = Some(Arc::clone(&mic_capture));
         }
 
-        // Attach any CLI-requested USB devices (--usb VID:PID, up to MAX_USB_SLOTS).
+        // Attach any CLI/launcher-requested USB devices (up to MAX_USB_SLOTS).
         let mut usb_mgr = UsbRedirManager::new();
+        let mut active_usb_slots: [Option<(u16, u16, String)>; MAX_USB_SLOTS] = Default::default();
         for (idx, &(vid, pid)) in cfg.usb_devices.iter().take(MAX_USB_SLOTS).enumerate() {
             match usb_mgr.attach(idx as u8, vid, pid, conn.writer.clone()) {
                 Ok(label) => {
                     log::info!("Redirecting USB {vid:04x}:{pid:04x} ({label}) on slot {idx}");
+                    active_usb_slots[idx] = Some((vid, pid, label));
                 }
                 Err(e) => {
                     log::warn!("Failed to redirect USB {vid:04x}:{pid:04x} on slot {idx}: {e}");
                 }
             }
         }
+        sync_active_usb(&shared, &active_usb_slots);
         if cfg.usb_devices.len() > MAX_USB_SLOTS {
             log::warn!(
                 "Only the first {MAX_USB_SLOTS} --usb devices are redirected ({} requested)",
@@ -1514,6 +1679,10 @@ fn network_worker(
             "InfiniGPU - {} ({:?} {}x{}@{}fps)",
             ack.gpu_name, ack.codec, ack.width, ack.height, ack.fps
         )));
+        signal_fn(ViewerSignal::StatusNotice(
+            "Shortcuts: Ctrl+Shift+M Mic · Ctrl+Shift+U USB · Ctrl+Shift+O Upload · Drag&Drop"
+                .to_string(),
+        ));
 
         if cfg.verify_compute && compute_report.is_none() {
             let mut local_metrics = shared
@@ -1537,6 +1706,70 @@ fn network_worker(
             if stop_flag.load(Ordering::Relaxed) {
                 conn.close();
                 break 'outer;
+            }
+
+            // Process any interactive mid-session USB attach/detach requests (Ctrl+Shift+U).
+            while let Ok(cmd) = usb_cmd_rx.try_recv() {
+                match cmd {
+                    UsbCommand::Attach { vid, pid } => {
+                        let already_attached = active_usb_slots
+                            .iter()
+                            .flatten()
+                            .any(|(v, p, _)| *v == vid && *p == pid);
+                        if already_attached {
+                            signal_fn(ViewerSignal::StatusNotice(format!(
+                                "USB {vid:04x}:{pid:04x} already attached"
+                            )));
+                        } else if let Some(slot_idx) =
+                            active_usb_slots.iter().position(|s| s.is_none())
+                        {
+                            match usb_mgr.attach(slot_idx as u8, vid, pid, conn.writer.clone()) {
+                                Ok(label) => {
+                                    log::info!(
+                                        "Attached USB {vid:04x}:{pid:04x} ({label}) mid-session on slot {slot_idx}"
+                                    );
+                                    active_usb_slots[slot_idx] = Some((vid, pid, label.clone()));
+                                    sync_active_usb(&shared, &active_usb_slots);
+                                    signal_fn(ViewerSignal::StatusNotice(format!(
+                                        "USB attached: {label} (slot {slot_idx})"
+                                    )));
+                                }
+                                Err(e) => {
+                                    log::warn!(
+                                        "Mid-session USB attach failed for {vid:04x}:{pid:04x}: {e}"
+                                    );
+                                    signal_fn(ViewerSignal::StatusNotice(format!(
+                                        "USB attach failed: {e}"
+                                    )));
+                                }
+                            }
+                        } else {
+                            signal_fn(ViewerSignal::StatusNotice(format!(
+                                "All {MAX_USB_SLOTS} USB slots in use — detach one first"
+                            )));
+                        }
+                    }
+                    UsbCommand::DetachSlot(slot) => {
+                        usb_mgr.detach(slot);
+                        if (slot as usize) < MAX_USB_SLOTS {
+                            active_usb_slots[slot as usize] = None;
+                        }
+                        sync_active_usb(&shared, &active_usb_slots);
+                        log::info!("Detached USB device on slot {slot} mid-session");
+                        signal_fn(ViewerSignal::StatusNotice(format!(
+                            "USB detached (slot {slot})"
+                        )));
+                    }
+                    UsbCommand::DetachAll => {
+                        usb_mgr.detach_all();
+                        active_usb_slots = Default::default();
+                        sync_active_usb(&shared, &active_usb_slots);
+                        log::info!("Detached all active USB devices mid-session");
+                        signal_fn(ViewerSignal::StatusNotice(
+                            "All USB devices detached".to_string(),
+                        ));
+                    }
+                }
             }
 
             if last_ping.elapsed() >= ping_interval {
@@ -1659,6 +1892,9 @@ fn network_worker(
     }
     if let Ok(mut m) = shared.mic.lock() {
         *m = None;
+    }
+    if let Ok(mut u) = shared.active_usb.lock() {
+        u.clear();
     }
     signal_fn(ViewerSignal::SessionFinished);
 

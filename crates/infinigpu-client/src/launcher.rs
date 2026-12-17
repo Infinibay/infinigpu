@@ -7,12 +7,15 @@ use crate::api::{
     SavedClientConfig, UserInfo,
 };
 use crate::cli::ClientConfig;
+use crate::dialogs::pick_directory;
 use crate::gui::{ViewerAction, ViewerController, ViewerSignal};
 use crate::ui::{
     draw_text, draw_text_clipped, fill_rect, fill_rounded_rect, measure_text, stroke_rect, Rect,
 };
+use crate::usb::{list_usb_devices, UsbDeviceInfo, MAX_USB_SLOTS};
 use softbuffer::{Context, Surface};
 use std::num::NonZeroU32;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::thread;
 use winit::application::ApplicationHandler;
@@ -59,6 +62,8 @@ enum LauncherEvent {
         vm_name: String,
         result: Result<InfiniGpuConnection, String>,
     },
+    UsbDevicesLoaded(Vec<UsbDeviceInfo>),
+    ShareDirPicked(Result<Option<PathBuf>, String>),
     Viewer(ViewerSignal),
 }
 
@@ -83,6 +88,11 @@ enum HitAction {
     SignOut,
     StartVm { id: String, name: String },
     ConnectVm { id: String, name: String },
+    ToggleMic,
+    ToggleUsb { vid: u16, pid: u16 },
+    RescanUsb,
+    PickShareDir,
+    ClearShareDir,
 }
 
 struct HitTarget {
@@ -111,6 +121,13 @@ struct LauncherApp {
     machines: Vec<MachineInfo>,
     scroll_y: i32,
 
+    // Device & Sharing Options (passed into ViewerController on connect)
+    mic_enabled: bool,
+    usb_devices: Vec<UsbDeviceInfo>,
+    selected_usb: Vec<(u16, u16)>,
+    share_dir: Option<PathBuf>,
+    picking_share_dir: bool,
+
     // UI feedback & hit-testing
     busy_message: Option<String>,
     error_message: Option<String>,
@@ -127,6 +144,14 @@ impl LauncherApp {
         } else {
             LoginField::Password
         };
+        let mic_enabled = base_cfg.mic_enabled;
+        let selected_usb: Vec<(u16, u16)> = base_cfg
+            .usb_devices
+            .iter()
+            .copied()
+            .take(MAX_USB_SLOTS)
+            .collect();
+        let share_dir = base_cfg.share_dir.clone();
         Self {
             window: None,
             surface: None,
@@ -143,6 +168,11 @@ impl LauncherApp {
             user: None,
             machines: Vec::new(),
             scroll_y: 0,
+            mic_enabled,
+            usb_devices: Vec::new(),
+            selected_usb,
+            share_dir,
+            picking_share_dir: false,
             busy_message: None,
             error_message: None,
             info_message: None,
@@ -277,6 +307,56 @@ impl LauncherApp {
         self.request_redraw();
     }
 
+    fn rescan_usb_devices(&mut self) {
+        let proxy = self.proxy.clone();
+        thread::spawn(move || {
+            let mut devices = list_usb_devices();
+            // Prioritize user-facing peripherals (Audio, HID/Gamepads, Mass Storage, Video)
+            devices.sort_by_key(|d| match d.device_class {
+                0x01 | 0x10 => 0u8, // Audio / Audio-Video
+                0x03 => 1,          // HID (gamepads, drawing tablets, etc.)
+                0x08 => 2,          // Mass Storage (flash drives)
+                0x0e => 3,          // Video (webcams)
+                0x00 => 4,          // Per-interface (common for composite audio/gamepad/storage)
+                _ => 5,
+            });
+            let _ = proxy.send_event(LauncherEvent::UsbDevicesLoaded(devices));
+        });
+    }
+
+    fn pick_share_dir(&mut self) {
+        if self.picking_share_dir {
+            return;
+        }
+        self.picking_share_dir = true;
+        self.error_message = None;
+        self.request_redraw();
+        let proxy = self.proxy.clone();
+        thread::spawn(move || {
+            let res = pick_directory("Select Local Folder to Share with VM");
+            let _ = proxy.send_event(LauncherEvent::ShareDirPicked(res));
+        });
+    }
+
+    fn toggle_usb(&mut self, vid: u16, pid: u16) {
+        if let Some(pos) = self
+            .selected_usb
+            .iter()
+            .position(|&(v, p)| v == vid && p == pid)
+        {
+            self.selected_usb.remove(pos);
+            self.info_message = None;
+        } else if self.selected_usb.len() < MAX_USB_SLOTS {
+            self.selected_usb.push((vid, pid));
+            self.info_message = None;
+        } else {
+            self.info_message = Some(format!(
+                "Maximum {MAX_USB_SLOTS} USB devices can be redirected at once."
+            ));
+        }
+        self.request_redraw();
+    }
+
     fn enter_viewer(&mut self, conn: InfiniGpuConnection) {
         let mut cfg = self.base_cfg.clone();
         cfg.host = conn.host;
@@ -284,6 +364,9 @@ impl LauncherApp {
         cfg.ticket = conn.ticket;
         cfg.vm_id = conn.vm_id;
         cfg.headless = false;
+        cfg.mic_enabled = self.mic_enabled;
+        cfg.usb_devices = self.selected_usb.clone();
+        cfg.share_dir = self.share_dir.clone();
 
         let proxy = self.proxy.clone();
         let signal_fn: Arc<dyn Fn(ViewerSignal) + Send + Sync> = Arc::new(move |sig| {
@@ -321,6 +404,7 @@ impl LauncherApp {
             win.set_fullscreen(None);
             win.set_title("InfiniGPU Client - Virtual Desktops");
         }
+        self.rescan_usb_devices();
         self.refresh_machines();
     }
 
@@ -660,6 +744,341 @@ impl LauncherApp {
             content_y += 42;
         }
 
+        // Device & Sharing Options panel
+        let visible_usb_count = self.usb_devices.len().min(4);
+        let usb_rows = if visible_usb_count == 0 {
+            1
+        } else {
+            visible_usb_count.div_ceil(2) as i32
+        };
+        let panel_h = 84 + usb_rows * 30;
+        let panel_rect = Rect::new(pad_x, content_y, list_w, panel_h);
+        fill_rounded_rect(buf, bw, bh, panel_rect, 10, CARD_BG);
+        stroke_rect(buf, bw, bh, panel_rect, BORDER_COLOR);
+
+        let inner_x = pad_x + 16;
+        let inner_w = (list_w - 32).max(200);
+        let mut py = content_y + 12;
+
+        // Panel heading + Rescan USB button
+        draw_text(
+            buf,
+            bw,
+            bh,
+            inner_x,
+            py + 4,
+            "DEVICE & SHARING OPTIONS",
+            TEXT_SECONDARY,
+            1,
+        );
+        let rescan_rect = Rect::new(inner_x + inner_w - 92, py, 92, 22);
+        let rescan_hov = rescan_rect.contains(self.cursor_pos.0, self.cursor_pos.1);
+        fill_rounded_rect(
+            buf,
+            bw,
+            bh,
+            rescan_rect,
+            5,
+            if rescan_hov {
+                BTN_SECONDARY_HOVER
+            } else {
+                BTN_SECONDARY
+            },
+        );
+        stroke_rect(buf, bw, bh, rescan_rect, BORDER_COLOR);
+        let (rtw, rth) = measure_text("Rescan USB", 1);
+        draw_text(
+            buf,
+            bw,
+            bh,
+            rescan_rect.x + (rescan_rect.w - rtw) / 2,
+            rescan_rect.y + (rescan_rect.h - rth) / 2,
+            "Rescan USB",
+            TEXT_PRIMARY,
+            1,
+        );
+        self.hit_targets.push(HitTarget {
+            rect: rescan_rect,
+            action: HitAction::RescanUsb,
+        });
+        py += 28;
+
+        // Row 1: Microphone toggle (left) + Shared Folder picker (right)
+        let mic_row_w = 186;
+        let mic_rect = Rect::new(inner_x, py, mic_row_w, 26);
+        let mic_hov = mic_rect.contains(self.cursor_pos.0, self.cursor_pos.1);
+        fill_rounded_rect(
+            buf,
+            bw,
+            bh,
+            mic_rect,
+            6,
+            if self.mic_enabled {
+                INFO_BG
+            } else if mic_hov {
+                BTN_SECONDARY_HOVER
+            } else {
+                INPUT_BG
+            },
+        );
+        stroke_rect(
+            buf,
+            bw,
+            bh,
+            mic_rect,
+            if self.mic_enabled { ACCENT } else { BORDER_COLOR },
+        );
+        let cb_rect = Rect::new(mic_rect.x + 8, mic_rect.y + 6, 14, 14);
+        fill_rounded_rect(
+            buf,
+            bw,
+            bh,
+            cb_rect,
+            3,
+            if self.mic_enabled { ACCENT } else { CARD_BG },
+        );
+        stroke_rect(
+            buf,
+            bw,
+            bh,
+            cb_rect,
+            if self.mic_enabled {
+                ACCENT_HOVER
+            } else {
+                BORDER_COLOR
+            },
+        );
+        if self.mic_enabled {
+            draw_text(buf, bw, bh, cb_rect.x + 4, cb_rect.y + 3, "x", TEXT_PRIMARY, 1);
+        }
+        draw_text(
+            buf,
+            bw,
+            bh,
+            cb_rect.x + 22,
+            mic_rect.y + 9,
+            "Forward Microphone",
+            TEXT_PRIMARY,
+            1,
+        );
+        self.hit_targets.push(HitTarget {
+            rect: mic_rect,
+            action: HitAction::ToggleMic,
+        });
+
+        // Shared Folder button + selected folder name
+        let folder_x = inner_x + mic_row_w + 14;
+        let share_btn_w = 148;
+        let share_btn = Rect::new(folder_x, py, share_btn_w, 26);
+        let share_hov = share_btn.contains(self.cursor_pos.0, self.cursor_pos.1);
+        fill_rounded_rect(
+            buf,
+            bw,
+            bh,
+            share_btn,
+            6,
+            if share_hov {
+                BTN_SECONDARY_HOVER
+            } else {
+                BTN_SECONDARY
+            },
+        );
+        stroke_rect(buf, bw, bh, share_btn, BORDER_COLOR);
+        let share_label = if self.picking_share_dir {
+            "Selecting..."
+        } else {
+            "Share Local Folder..."
+        };
+        let (sfw, sfh) = measure_text(share_label, 1);
+        draw_text(
+            buf,
+            bw,
+            bh,
+            share_btn.x + (share_btn.w - sfw) / 2,
+            share_btn.y + (share_btn.h - sfh) / 2,
+            share_label,
+            TEXT_PRIMARY,
+            1,
+        );
+        self.hit_targets.push(HitTarget {
+            rect: share_btn,
+            action: HitAction::PickShareDir,
+        });
+
+        let folder_info_x = share_btn.x + share_btn.w + 10;
+        let clear_w = if self.share_dir.is_some() { 52 } else { 0 };
+        let folder_label_max_w = (inner_x + inner_w - folder_info_x - clear_w - 6).max(40);
+        if let Some(dir) = &self.share_dir {
+            let display_name = dir
+                .file_name()
+                .and_then(|n| n.to_str())
+                .filter(|s| !s.is_empty())
+                .map(|s| format!("Folder: {s}"))
+                .unwrap_or_else(|| format!("Folder: {}", dir.display()));
+            draw_text_clipped(
+                buf,
+                bw,
+                bh,
+                folder_info_x,
+                py + 9,
+                &display_name,
+                INFO_TEXT,
+                1,
+                folder_label_max_w,
+            );
+            let clear_rect = Rect::new(inner_x + inner_w - 48, py + 2, 48, 22);
+            let clear_hov = clear_rect.contains(self.cursor_pos.0, self.cursor_pos.1);
+            fill_rounded_rect(
+                buf,
+                bw,
+                bh,
+                clear_rect,
+                5,
+                if clear_hov {
+                    BTN_SECONDARY_HOVER
+                } else {
+                    BTN_SECONDARY
+                },
+            );
+            stroke_rect(buf, bw, bh, clear_rect, BORDER_COLOR);
+            let (cw, ch) = measure_text("Clear", 1);
+            draw_text(
+                buf,
+                bw,
+                bh,
+                clear_rect.x + (clear_rect.w - cw) / 2,
+                clear_rect.y + (clear_rect.h - ch) / 2,
+                "Clear",
+                TEXT_SECONDARY,
+                1,
+            );
+            self.hit_targets.push(HitTarget {
+                rect: clear_rect,
+                action: HitAction::ClearShareDir,
+            });
+        } else {
+            draw_text_clipped(
+                buf,
+                bw,
+                bh,
+                folder_info_x,
+                py + 9,
+                "No shared folder selected",
+                TEXT_MUTED,
+                1,
+                folder_label_max_w,
+            );
+        }
+        py += 34;
+
+        // Row 2: USB Devices list (clickable toggle checkboxes, up to MAX_USB_SLOTS)
+        let usb_heading = format!(
+            "USB DEVICES ({}/{} selected)",
+            self.selected_usb.len(),
+            MAX_USB_SLOTS
+        );
+        draw_text(buf, bw, bh, inner_x, py, &usb_heading, TEXT_MUTED, 1);
+        py += 14;
+
+        if self.usb_devices.is_empty() {
+            draw_text_clipped(
+                buf,
+                bw,
+                bh,
+                inner_x,
+                py + 5,
+                "No non-hub USB devices detected (connect a device and click Rescan USB)",
+                TEXT_MUTED,
+                1,
+                inner_w,
+            );
+        } else {
+            let col_gap = 10;
+            let col_w = ((inner_w - col_gap) / 2).max(120);
+            let usb_snapshot: Vec<UsbDeviceInfo> = self.usb_devices.iter().take(4).cloned().collect();
+            for (idx, dev) in usb_snapshot.iter().enumerate() {
+                let col = (idx % 2) as i32;
+                let row = (idx / 2) as i32;
+                let ux = inner_x + col * (col_w + col_gap);
+                let uy = py + row * 30;
+                let cell = Rect::new(ux, uy, col_w, 24);
+                let selected = self
+                    .selected_usb
+                    .iter()
+                    .any(|&(v, p)| v == dev.vendor_id && p == dev.product_id);
+                let hov = cell.contains(self.cursor_pos.0, self.cursor_pos.1);
+
+                fill_rounded_rect(
+                    buf,
+                    bw,
+                    bh,
+                    cell,
+                    5,
+                    if selected {
+                        INFO_BG
+                    } else if hov {
+                        BTN_SECONDARY_HOVER
+                    } else {
+                        INPUT_BG
+                    },
+                );
+                stroke_rect(
+                    buf,
+                    bw,
+                    bh,
+                    cell,
+                    if selected { ACCENT } else { BORDER_COLOR },
+                );
+
+                let ucb = Rect::new(cell.x + 6, cell.y + 5, 14, 14);
+                fill_rounded_rect(
+                    buf,
+                    bw,
+                    bh,
+                    ucb,
+                    3,
+                    if selected { ACCENT } else { CARD_BG },
+                );
+                stroke_rect(
+                    buf,
+                    bw,
+                    bh,
+                    ucb,
+                    if selected { ACCENT_HOVER } else { BORDER_COLOR },
+                );
+                if selected {
+                    draw_text(buf, bw, bh, ucb.x + 4, ucb.y + 3, "x", TEXT_PRIMARY, 1);
+                }
+
+                let label = format!(
+                    "{} ({} - {})",
+                    dev.display_name(),
+                    dev.vid_pid_string(),
+                    dev.class_name()
+                );
+                draw_text_clipped(
+                    buf,
+                    bw,
+                    bh,
+                    ucb.x + 20,
+                    cell.y + 8,
+                    &label,
+                    if selected { TEXT_PRIMARY } else { TEXT_SECONDARY },
+                    1,
+                    (cell.w - 30).max(40),
+                );
+                self.hit_targets.push(HitTarget {
+                    rect: cell,
+                    action: HitAction::ToggleUsb {
+                        vid: dev.vendor_id,
+                        pid: dev.product_id,
+                    },
+                });
+            }
+        }
+
+        content_y += panel_h + 16;
+
         // Section heading
         let heading = format!("YOUR VIRTUAL DESKTOPS ({})", self.machines.len());
         draw_text(buf, bw, bh, pad_x, content_y, &heading, TEXT_SECONDARY, 1);
@@ -881,6 +1300,7 @@ impl ApplicationHandler<LauncherEvent> for LauncherApp {
                         if let Some(win) = &self.window {
                             win.set_title("InfiniGPU Client - Virtual Desktops");
                         }
+                        self.rescan_usb_devices();
                     }
                     Err(e) => {
                         self.error_message = Some(e);
@@ -927,6 +1347,24 @@ impl ApplicationHandler<LauncherEvent> for LauncherApp {
                         self.request_redraw();
                     }
                 }
+            }
+            LauncherEvent::UsbDevicesLoaded(devices) => {
+                self.usb_devices = devices;
+                self.request_redraw();
+            }
+            LauncherEvent::ShareDirPicked(res) => {
+                self.picking_share_dir = false;
+                match res {
+                    Ok(Some(path)) => {
+                        self.share_dir = Some(path);
+                        self.error_message = None;
+                    }
+                    Ok(None) => {}
+                    Err(e) => {
+                        self.error_message = Some(e);
+                    }
+                }
+                self.request_redraw();
             }
             LauncherEvent::Viewer(sig) => {
                 let win_opt = self.window.clone();
@@ -1029,6 +1467,17 @@ impl ApplicationHandler<LauncherEvent> for LauncherApp {
                             HitAction::SignOut => self.sign_out(),
                             HitAction::StartVm { id, name } => self.start_vm(id, name),
                             HitAction::ConnectVm { id, name } => self.connect_vm(id, name),
+                            HitAction::ToggleMic => {
+                                self.mic_enabled = !self.mic_enabled;
+                                self.request_redraw();
+                            }
+                            HitAction::ToggleUsb { vid, pid } => self.toggle_usb(vid, pid),
+                            HitAction::RescanUsb => self.rescan_usb_devices(),
+                            HitAction::PickShareDir => self.pick_share_dir(),
+                            HitAction::ClearShareDir => {
+                                self.share_dir = None;
+                                self.request_redraw();
+                            }
                         }
                     }
                 }

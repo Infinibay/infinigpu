@@ -3,6 +3,7 @@ mod audio;
 mod cli;
 mod clipboard;
 mod decoder;
+mod dialogs;
 mod files;
 mod grab;
 mod gui;
