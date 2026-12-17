@@ -8,7 +8,7 @@ use std::io::{self, Read, Write};
 use std::net::TcpStream;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender, TrySendError};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -18,6 +18,7 @@ const SPICE_VERSION_MINOR: u32 = 2;
 
 const SPICE_CHANNEL_MAIN: u8 = 1;
 const SPICE_CHANNEL_PLAYBACK: u8 = 5;
+const SPICE_CHANNEL_RECORD: u8 = 6;
 
 const SPICE_COMMON_CAP_PROTOCOL_AUTH_SELECTION: u32 = 1 << 0;
 const SPICE_COMMON_CAP_AUTH_SPICE: u32 = 1 << 1;
@@ -55,6 +56,13 @@ const SPICE_MSG_PLAYBACK_DATA: u16 = 101;
 const SPICE_MSG_PLAYBACK_MODE: u16 = 102;
 const SPICE_MSG_PLAYBACK_START: u16 = 103;
 const SPICE_MSG_PLAYBACK_STOP: u16 = 104;
+
+const SPICE_MSG_RECORD_START: u16 = 101;
+const SPICE_MSG_RECORD_STOP: u16 = 102;
+
+const SPICE_MSGC_RECORD_DATA: u16 = 101;
+const SPICE_MSGC_RECORD_MODE: u16 = 102;
+const SPICE_MSGC_RECORD_START_MARK: u16 = 103;
 
 const SPICE_AUDIO_DATA_MODE_RAW: u16 = 1;
 const SPICE_AUDIO_FMT_S16: u16 = 1;
@@ -172,10 +180,72 @@ impl ClipboardHub {
     }
 }
 
-/// Manages background SPICE playback-channel audio + vdagent clipboard bridges keyed by `vm_id`.
+/// Bounded non-blocking bridge for pushing host microphone PCM S16LE packets
+/// into a VM's SPICE Record channel (`SPICE_CHANNEL_RECORD`).
+pub struct SpiceAudioBridge {
+    tx: SyncSender<AudioPacket>,
+    rx: Mutex<Receiver<AudioPacket>>,
+}
+
+impl Default for SpiceAudioBridge {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl SpiceAudioBridge {
+    pub fn new() -> Self {
+        // Bounded queue (~320ms at 20ms/packet) so slow sockets drop stale
+        // mic packets rather than blocking the viewer reader or building latency.
+        let (tx, rx) = mpsc::sync_channel(16);
+        Self {
+            tx,
+            rx: Mutex::new(rx),
+        }
+    }
+
+    /// Enqueues a PCM S16LE microphone packet for transmission over `SPICE_CHANNEL_RECORD`.
+    /// Never blocks; returns `true` if accepted (or dropped due to full queue).
+    pub fn push_audio_in(&self, pkt: &AudioPacket) -> bool {
+        if pkt.codec != AudioCodec::PcmS16Le || pkt.data.is_empty() {
+            return false;
+        }
+        match self.tx.try_send(pkt.clone()) {
+            Ok(()) | Err(TrySendError::Full(_)) => true,
+            Err(TrySendError::Disconnected(_)) => false,
+        }
+    }
+
+    fn try_recv(&self) -> Option<AudioPacket> {
+        self.rx.lock().ok()?.try_recv().ok()
+    }
+
+    fn drain_pending(&self) {
+        if let Ok(rx) = self.rx.lock() {
+            while rx.try_recv().is_ok() {}
+        }
+    }
+}
+
+fn global_record_bridges() -> &'static Mutex<HashMap<String, Arc<SpiceAudioBridge>>> {
+    static MAP: OnceLock<Mutex<HashMap<String, Arc<SpiceAudioBridge>>>> = OnceLock::new();
+    MAP.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Looks up the active `SpiceAudioBridge` for an RFB endpoint (e.g. `127.0.0.1:6000` -> `127.0.0.1:5900`).
+pub fn lookup_by_rfb_addr(rfb_addr: &str) -> Option<Arc<SpiceAudioBridge>> {
+    let spice_addr = derive_spice_addr_from_rfb(rfb_addr)?;
+    global_record_bridges()
+        .lock()
+        .ok()
+        .and_then(|map| map.get(&spice_addr).cloned())
+}
+
+/// Manages background SPICE playback + record audio and vdagent clipboard bridges keyed by `vm_id`.
 #[derive(Default)]
 pub struct SpiceAudioRegistry {
     hubs: Mutex<HashMap<String, Arc<AudioHub>>>,
+    record_bridges: Mutex<HashMap<String, Arc<SpiceAudioBridge>>>,
     clipboards: Mutex<HashMap<String, Arc<ClipboardHub>>>,
     bridges: Mutex<HashMap<String, SpiceAudioEntry>>,
 }
@@ -191,6 +261,29 @@ impl SpiceAudioRegistry {
             .entry(vm_id.to_string())
             .or_insert_with(|| Arc::new(AudioHub::new()))
             .clone()
+    }
+
+    pub fn record_bridge(&self, vm_id: &str) -> Arc<SpiceAudioBridge> {
+        let mut guard = self
+            .record_bridges
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        guard
+            .entry(vm_id.to_string())
+            .or_insert_with(|| Arc::new(SpiceAudioBridge::new()))
+            .clone()
+    }
+
+    pub fn push_audio_in(&self, vm_id: &str, pkt: &AudioPacket) -> bool {
+        let bridge = self
+            .record_bridges
+            .lock()
+            .ok()
+            .and_then(|map| map.get(vm_id).cloned());
+        match bridge {
+            Some(b) => b.push_audio_in(pkt),
+            None => false,
+        }
     }
 
     pub fn clipboard(&self, vm_id: &str) -> Arc<ClipboardHub> {
@@ -211,15 +304,26 @@ impl SpiceAudioRegistry {
 
     pub fn attach(&self, vm_id: String, spice_addr: String) {
         let hub = self.hub(&vm_id);
+        let record = self.record_bridge(&vm_id);
         let clipboard = self.clipboard(&vm_id);
         let mut bridges = self.bridges.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(existing) = bridges.get(&vm_id) {
             if existing.addr == spice_addr && !existing.stop.load(Ordering::Relaxed) {
+                if let Ok(mut g) = global_record_bridges().lock() {
+                    g.insert(spice_addr, Arc::clone(&record));
+                }
                 return;
             }
         }
         if let Some(mut old) = bridges.remove(&vm_id) {
+            if let Ok(mut g) = global_record_bridges().lock() {
+                g.remove(&old.addr);
+            }
             old.shutdown();
+        }
+
+        if let Ok(mut g) = global_record_bridges().lock() {
+            g.insert(spice_addr.clone(), Arc::clone(&record));
         }
 
         let stop = Arc::new(AtomicBool::new(false));
@@ -228,7 +332,7 @@ impl SpiceAudioRegistry {
         let vm_clone = vm_id.clone();
 
         let handle = thread::spawn(move || {
-            run_spice_audio_loop(&vm_clone, &addr_clone, hub, clipboard, stop_clone);
+            run_spice_audio_loop(&vm_clone, &addr_clone, hub, record, clipboard, stop_clone);
         });
 
         info!(
@@ -248,6 +352,9 @@ impl SpiceAudioRegistry {
     pub fn detach(&self, vm_id: &str) {
         let mut bridges = self.bridges.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(mut entry) = bridges.remove(vm_id) {
+            if let Ok(mut g) = global_record_bridges().lock() {
+                g.remove(&entry.addr);
+            }
             entry.shutdown();
             info!("Detached SPICE audio bridge for vm={}", vm_id);
         }
@@ -274,10 +381,34 @@ fn now_us() -> u64 {
         .as_micros() as u64
 }
 
+fn now_ms() -> u32 {
+    (now_us() / 1000) as u32
+}
+
+fn encode_record_mode(time_ms: u32, mode: u16) -> [u8; 10] {
+    let mut buf = [0u8; 10];
+    buf[0..4].copy_from_slice(&time_ms.to_le_bytes());
+    buf[4..6].copy_from_slice(&mode.to_le_bytes());
+    // data_size = 0 (bytes 6..10 already zeroed)
+    buf
+}
+
+fn encode_record_start_mark(time_ms: u32) -> [u8; 4] {
+    time_ms.to_le_bytes()
+}
+
+fn encode_record_data(time_ms: u32, pcm: &[u8]) -> Vec<u8> {
+    let mut buf = Vec::with_capacity(4 + pcm.len());
+    buf.extend_from_slice(&time_ms.to_le_bytes());
+    buf.extend_from_slice(pcm);
+    buf
+}
+
 fn run_spice_audio_loop(
     vm_id: &str,
     addr: &str,
     hub: Arc<AudioHub>,
+    record: Arc<SpiceAudioBridge>,
     clipboard: Arc<ClipboardHub>,
     stop: Arc<AtomicBool>,
 ) {
@@ -285,7 +416,7 @@ fn run_spice_audio_loop(
     let mut consecutive_failures: u32 = 0;
 
     while !stop.load(Ordering::Relaxed) {
-        match run_spice_audio_session(vm_id, addr, &hub, &clipboard, &stop) {
+        match run_spice_audio_session(vm_id, addr, &hub, &record, &clipboard, &stop) {
             Ok(()) => {
                 backoff_ms = 500;
                 consecutive_failures = 0;
@@ -592,10 +723,85 @@ fn send_vdagent_clipboard_data(
     send_vdagent_msg(conn, VD_AGENT_CLIPBOARD, &body)
 }
 
+fn run_spice_record_loop(
+    vm_id: &str,
+    mut record_conn: SpiceConn,
+    record: Arc<SpiceAudioBridge>,
+    session_stop: Arc<AtomicBool>,
+    global_stop: Arc<AtomicBool>,
+) {
+    // Short read timeout so incoming microphone PCM packets are flushed with <=10ms latency.
+    let _ = record_conn
+        .stream
+        .set_read_timeout(Some(Duration::from_millis(10)));
+
+    let mut recording = false;
+
+    while !session_stop.load(Ordering::Relaxed) && !global_stop.load(Ordering::Relaxed) {
+        match record_conn.read_msg() {
+            Ok(Some((SPICE_MSG_PING, payload))) => {
+                if record_conn.handle_ping(&payload).is_err() {
+                    break;
+                }
+            }
+            Ok(Some((SPICE_MSG_RECORD_START, payload))) => {
+                if payload.len() >= 10 {
+                    let ch = u32::from_le_bytes(payload[0..4].try_into().unwrap());
+                    let fmt = u16::from_le_bytes(payload[4..6].try_into().unwrap());
+                    let freq = u32::from_le_bytes(payload[6..10].try_into().unwrap());
+                    info!(
+                        "SPICE audio (vm={}) record started: {}ch {}Hz fmt={}",
+                        vm_id, ch, freq, fmt
+                    );
+                } else {
+                    info!("SPICE audio (vm={}) record started", vm_id);
+                }
+                recording = true;
+                record.drain_pending();
+                let ts = now_ms();
+                let mode_payload = encode_record_mode(ts, SPICE_AUDIO_DATA_MODE_RAW);
+                if let Err(e) = record_conn.write_msg(SPICE_MSGC_RECORD_MODE, &mode_payload) {
+                    debug!("SPICE record mode send failed (vm={}): {}", vm_id, e);
+                    break;
+                }
+                let mark_payload = encode_record_start_mark(ts);
+                if let Err(e) = record_conn.write_msg(SPICE_MSGC_RECORD_START_MARK, &mark_payload) {
+                    debug!("SPICE record start mark send failed (vm={}): {}", vm_id, e);
+                    break;
+                }
+            }
+            Ok(Some((SPICE_MSG_RECORD_STOP, _))) => {
+                recording = false;
+                record.drain_pending();
+                debug!("SPICE audio (vm={}) record stopped", vm_id);
+            }
+            Ok(Some(_)) | Ok(None) => {}
+            Err(e) => {
+                debug!("SPICE record channel closed (vm={}): {}", vm_id, e);
+                break;
+            }
+        }
+
+        if recording {
+            while let Some(pkt) = record.try_recv() {
+                let data_payload = encode_record_data(now_ms(), &pkt.data);
+                if let Err(e) = record_conn.write_msg(SPICE_MSGC_RECORD_DATA, &data_payload) {
+                    debug!("SPICE record data send failed (vm={}): {}", vm_id, e);
+                    return;
+                }
+            }
+        } else {
+            // Discard stale mic packets while guest is not recording.
+            record.drain_pending();
+        }
+    }
+}
+
 fn run_spice_audio_session(
     vm_id: &str,
     addr: &str,
     hub: &Arc<AudioHub>,
+    record: &Arc<SpiceAudioBridge>,
     clipboard: &Arc<ClipboardHub>,
     stop: &Arc<AtomicBool>,
 ) -> io::Result<()> {
@@ -630,16 +836,43 @@ fn run_spice_audio_session(
 
     // 2. Connect SPICE PLAYBACK channel using session_id.
     let mut playback_conn = SpiceConn::connect(addr, session_id, SPICE_CHANNEL_PLAYBACK, 0)?;
+
+    // 2b. Connect SPICE RECORD channel (channel 6) using the same session_id (best-effort).
+    let record_conn = match SpiceConn::connect(addr, session_id, SPICE_CHANNEL_RECORD, 0) {
+        Ok(conn) => Some(conn),
+        Err(e) => {
+            debug!(
+                "SPICE record channel unavailable for vm={} ({}): {}",
+                vm_id, addr, e
+            );
+            None
+        }
+    };
+
     info!(
-        "SPICE audio+clipboard connected for vm={} ({}, session_id={:#x}, agent={})",
-        vm_id, addr, session_id, init_agent_connected
+        "SPICE audio+clipboard connected for vm={} ({}, session_id={:#x}, agent={}, record={})",
+        vm_id,
+        addr,
+        session_id,
+        init_agent_connected,
+        record_conn.is_some()
     );
 
     // Keep MAIN channel alive in background: answer PINGs and bridge bidirectional
     // SPICE vdagent clipboard (Host <-> Guest).
-    let main_stop = Arc::new(AtomicBool::new(false));
-    let main_stop_clone = main_stop.clone();
+    let session_stop = Arc::new(AtomicBool::new(false));
+    let main_stop_clone = session_stop.clone();
     let global_stop = stop.clone();
+
+    let record_thread = record_conn.map(|conn| {
+        let rec_stop = session_stop.clone();
+        let rec_global = stop.clone();
+        let rec_bridge = Arc::clone(record);
+        let rec_vm_id = vm_id.to_string();
+        thread::spawn(move || {
+            run_spice_record_loop(&rec_vm_id, conn, rec_bridge, rec_stop, rec_global);
+        })
+    });
     let main_clipboard = Arc::clone(clipboard);
     let main_vm_id = vm_id.to_string();
     let main_thread = thread::spawn(move || {
@@ -877,8 +1110,11 @@ fn run_spice_audio_session(
         }
     };
 
-    main_stop.store(true, Ordering::SeqCst);
+    session_stop.store(true, Ordering::SeqCst);
     let _ = main_thread.join();
+    if let Some(rt) = record_thread {
+        let _ = rt.join();
+    }
     result
 }
 
@@ -897,5 +1133,51 @@ mod tests {
             Some("127.0.0.1:5905")
         );
         assert_eq!(derive_spice_addr_from_rfb("127.0.0.1:5900"), None);
+    }
+
+    #[test]
+    fn encode_record_mode_and_data_packets() {
+        let mode = encode_record_mode(0x1122_3344, SPICE_AUDIO_DATA_MODE_RAW);
+        assert_eq!(mode.len(), 10);
+        assert_eq!(&mode[0..4], &0x1122_3344u32.to_le_bytes());
+        assert_eq!(&mode[4..6], &1u16.to_le_bytes());
+        assert_eq!(&mode[6..10], &0u32.to_le_bytes());
+
+        let pcm = [0x01u8, 0x02, 0x03, 0x04];
+        let data = encode_record_data(0x5566_7788, &pcm);
+        assert_eq!(data.len(), 8);
+        assert_eq!(&data[0..4], &0x5566_7788u32.to_le_bytes());
+        assert_eq!(&data[4..], &pcm);
+    }
+
+    #[test]
+    fn spice_audio_bridge_push_audio_in_is_bounded_and_non_blocking() {
+        let bridge = SpiceAudioBridge::new();
+        let pkt = AudioPacket {
+            codec: AudioCodec::PcmS16Le,
+            channels: 2,
+            sample_rate: 48_000,
+            timestamp_us: 1234,
+            data: vec![0u8; 32],
+        };
+        // Push more than capacity (16) without blocking.
+        for _ in 0..32 {
+            assert!(bridge.push_audio_in(&pkt));
+        }
+        let mut drained = 0;
+        while bridge.try_recv().is_some() {
+            drained += 1;
+        }
+        assert_eq!(drained, 16);
+
+        // Empty PCM packet should be rejected.
+        let empty = AudioPacket {
+            codec: AudioCodec::PcmS16Le,
+            channels: 2,
+            sample_rate: 48_000,
+            timestamp_us: 0,
+            data: Vec::new(),
+        };
+        assert!(!bridge.push_audio_in(&empty));
     }
 }

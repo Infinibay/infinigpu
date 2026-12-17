@@ -400,7 +400,9 @@ impl DisplayBridge {
 
     pub fn send_audio_in(&self, pkt: &infinigpu_proto::AudioPacket) -> bool {
         match self {
-            Self::Rfb(_) => false,
+            Self::Rfb(b) => crate::spice_audio::lookup_by_rfb_addr(b.rfb_addr())
+                .map(|spice_audio| spice_audio.push_audio_in(pkt))
+                .unwrap_or(false),
             Self::Dbus(b) => {
                 b.push_audio_in(pkt);
                 true

@@ -2,7 +2,9 @@ use crate::cli::ClientConfig;
 use crate::clipboard::ClipboardSync;
 use crate::decoder::DecodedFrame;
 use crate::dialogs::{pick_directory, pick_file};
-use crate::files::{upload_path, DirShareWatcher};
+use crate::files::{
+    upload_path_cancelable, DirShareEvent, DirShareWatcher, FOLDER_TOO_LARGE_MSG,
+};
 use crate::gui::{
     clamp_even_dimensions, input_sender_worker, network_worker, SharedGuiState, UsbCommand,
     ViewerSignal,
@@ -62,8 +64,14 @@ enum ActivePopover {
 #[derive(Debug, Clone)]
 enum UiBgEvent {
     UsbDevicesScanned(Vec<UsbDeviceInfo>),
+    FilePickedForUpload(PathBuf),
     DirShareSelected(PathBuf),
+    DirShareStatus(DirShareEvent),
     FileUploadedLocal(String),
+    UploadFinished {
+        cancel: Arc<AtomicBool>,
+        toast: Option<String>,
+    },
     Toast(String),
     ClearFilePicker,
     ClearDirPicker,
@@ -244,6 +252,8 @@ struct GpuiViewer {
 
     // Files & folder share state
     active_dir_share: Option<(PathBuf, DirShareWatcher)>,
+    upload_cancel: Option<Arc<AtomicBool>>,
+    uploading_active: bool,
     recent_uploads: Vec<String>,
     file_picker_open: Arc<AtomicBool>,
     dir_picker_open: Arc<AtomicBool>,
@@ -322,10 +332,12 @@ impl GpuiViewer {
                             }
                         }
                     }
-                    if let Some((_, expires)) = &viewer.toast {
-                        if Instant::now() >= *expires {
-                            viewer.toast = None;
-                            dirty = true;
+                    if !viewer.uploading_active {
+                        if let Some((_, expires)) = &viewer.toast {
+                            if Instant::now() >= *expires {
+                                viewer.toast = None;
+                                dirty = true;
+                            }
                         }
                     }
                     if last_stats_tick.elapsed() >= Duration::from_millis(500) {
@@ -363,6 +375,8 @@ impl GpuiViewer {
             usb_devices: Vec::new(),
             usb_scanning: false,
             active_dir_share: None,
+            upload_cancel: None,
+            uploading_active: false,
             recent_uploads: Vec::new(),
             file_picker_open: Arc::new(AtomicBool::new(false)),
             dir_picker_open: Arc::new(AtomicBool::new(false)),
@@ -435,8 +449,11 @@ impl GpuiViewer {
                     dirty = true;
                 }
                 ViewerSignal::StatusNotice(msg) => {
-                    // Suppress the old keyboard-only shortcut hint in the GPUI toolbar viewer.
-                    if !msg.starts_with("Shortcuts:") {
+                    // Suppress the old keyboard-only shortcut hint in the GPUI toolbar viewer,
+                    // and avoid per-file toast spam while uploading or syncing a folder.
+                    let is_file_ack_spam = msg.starts_with("Uploaded ")
+                        && (self.uploading_active || self.active_dir_share.is_some());
+                    if !msg.starts_with("Shortcuts:") && !is_file_ack_spam {
                         self.show_toast(msg);
                         dirty = true;
                     }
@@ -465,11 +482,30 @@ impl GpuiViewer {
                     self.usb_devices = devs;
                     self.usb_scanning = false;
                 }
+                UiBgEvent::FilePickedForUpload(path) => {
+                    self.start_file_upload(path);
+                }
                 UiBgEvent::DirShareSelected(dir) => {
                     self.start_dir_share(dir);
                 }
+                UiBgEvent::DirShareStatus(ev) => {
+                    self.handle_dir_share_event(ev);
+                }
                 UiBgEvent::FileUploadedLocal(guest_path) => {
                     self.record_recent_upload(guest_path);
+                }
+                UiBgEvent::UploadFinished { cancel, toast } => {
+                    if let Some(active) = &self.upload_cancel {
+                        if Arc::ptr_eq(active, &cancel) {
+                            self.upload_cancel = None;
+                            self.uploading_active = false;
+                        }
+                    } else {
+                        self.uploading_active = false;
+                    }
+                    if let Some(msg) = toast {
+                        self.show_toast(msg);
+                    }
                 }
                 UiBgEvent::Toast(msg) => {
                     self.show_toast(msg);
@@ -600,43 +636,31 @@ impl GpuiViewer {
         self.show_toast("Waiting for session connection for microphone");
     }
 
+    fn cancel_active_transfer(&mut self) {
+        if let Some(cancel) = self.upload_cancel.take() {
+            cancel.store(true, Ordering::SeqCst);
+        }
+        if let Some((_dir, watcher)) = self.active_dir_share.take() {
+            watcher.cancel();
+            let _ = thread::Builder::new()
+                .name("infinigpu-dir-share-stop".into())
+                .spawn(move || drop(watcher));
+        }
+        self.uploading_active = false;
+        self.show_toast("Transfer cancelled");
+    }
+
     fn trigger_file_upload_picker(&mut self) {
         if self.file_picker_open.swap(true, Ordering::AcqRel) {
             return;
         }
-        let shared = Arc::clone(&self.shared);
         let tx = self.ui_bg_tx.clone();
         let _ = thread::Builder::new()
             .name("infinigpu-file-picker".into())
             .spawn(move || {
                 match pick_file("Upload File to VM (/mnt/client-share)") {
                     Ok(Some(path)) => {
-                        let writer = shared.writer.lock().ok().and_then(|g| g.clone());
-                        if let Some(writer) = writer {
-                            let name = path
-                                .file_name()
-                                .and_then(|n| n.to_str())
-                                .unwrap_or("file")
-                                .to_string();
-                            let _ = tx.send(UiBgEvent::Toast(format!("Uploading {name}...")));
-                            match upload_path(&path, None, &shared.transfer_id, &writer) {
-                                Ok(count) => {
-                                    let _ = tx.send(UiBgEvent::FileUploadedLocal(format!(
-                                        "/mnt/client-share/{name}"
-                                    )));
-                                    let _ = tx.send(UiBgEvent::Toast(format!(
-                                        "Uploaded {name} ({count} file(s))"
-                                    )));
-                                }
-                                Err(e) => {
-                                    let _ = tx.send(UiBgEvent::Toast(format!("Upload failed: {e}")));
-                                }
-                            }
-                        } else {
-                            let _ = tx.send(UiBgEvent::Toast(
-                                "Cannot upload: not connected to VM".to_string(),
-                            ));
-                        }
+                        let _ = tx.send(UiBgEvent::FilePickedForUpload(path));
                     }
                     Ok(None) => {}
                     Err(e) => {
@@ -644,6 +668,49 @@ impl GpuiViewer {
                     }
                 }
                 let _ = tx.send(UiBgEvent::ClearFilePicker);
+            });
+    }
+
+    fn start_file_upload(&mut self, path: PathBuf) {
+        let writer = self.shared.writer.lock().ok().and_then(|g| g.clone());
+        let Some(writer) = writer else {
+            self.show_toast("Cannot upload: not connected to VM");
+            return;
+        };
+        if let Some(prev_cancel) = self.upload_cancel.take() {
+            if self.active_dir_share.is_none() {
+                prev_cancel.store(true, Ordering::SeqCst);
+            }
+        }
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.upload_cancel = Some(Arc::clone(&cancel));
+        self.uploading_active = true;
+
+        let name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("file")
+            .to_string();
+        self.show_toast(format!("Uploading {name}..."));
+
+        let transfer_id = Arc::clone(&self.shared.transfer_id);
+        let tx = self.ui_bg_tx.clone();
+        let _ = thread::Builder::new()
+            .name("infinigpu-file-upload".into())
+            .spawn(move || {
+                let toast = match upload_path_cancelable(&path, None, &transfer_id, &writer, &cancel)
+                {
+                    Ok(count) => {
+                        let _ = tx.send(UiBgEvent::FileUploadedLocal(format!(
+                            "/mnt/client-share/{name}"
+                        )));
+                        Some(format!("Uploaded {name} ({count} file(s))"))
+                    }
+                    Err(_) if cancel.load(Ordering::Relaxed) => None,
+                    Err(e) if e == FOLDER_TOO_LARGE_MSG => Some(e),
+                    Err(e) => Some(format!("Upload failed: {e}")),
+                };
+                let _ = tx.send(UiBgEvent::UploadFinished { cancel, toast });
             });
     }
 
@@ -675,20 +742,65 @@ impl GpuiViewer {
             return;
         };
         // Stop any existing watcher before starting the new one.
-        self.active_dir_share = None;
-        let watcher = DirShareWatcher::start(
+        if let Some((_prev_dir, prev_watcher)) = self.active_dir_share.take() {
+            prev_watcher.cancel();
+            let _ = thread::Builder::new()
+                .name("infinigpu-dir-share-stop".into())
+                .spawn(move || drop(prev_watcher));
+        }
+        let tx = self.ui_bg_tx.clone();
+        let watcher = DirShareWatcher::start_with_events(
             dir.clone(),
             Arc::clone(&self.shared.transfer_id),
             writer,
+            move |ev| {
+                let _ = tx.send(UiBgEvent::DirShareStatus(ev));
+            },
         );
+        self.upload_cancel = Some(watcher.stop_flag());
+        self.uploading_active = true;
         let label = dir.display().to_string();
         self.active_dir_share = Some((dir, watcher));
         self.show_toast(format!("Sharing folder: {label}"));
     }
 
-    fn stop_dir_share(&mut self) {
-        if let Some((dir, _watcher)) = self.active_dir_share.take() {
-            self.show_toast(format!("Stopped sharing {}", dir.display()));
+    fn handle_dir_share_event(&mut self, ev: DirShareEvent) {
+        match ev {
+            DirShareEvent::SyncStarted { file_count } => {
+                if let Some((_, watcher)) = &self.active_dir_share {
+                    self.upload_cancel = Some(watcher.stop_flag());
+                    self.uploading_active = true;
+                    self.show_toast(format!("Syncing {file_count} file(s)..."));
+                }
+            }
+            DirShareEvent::Synced { file_count } => {
+                self.uploading_active = false;
+                if self.active_dir_share.is_some() {
+                    if file_count > 0 {
+                        self.show_toast(format!("Synced {file_count} file(s)"));
+                    } else if let Some((msg, _)) = self.toast.take() {
+                        self.show_toast(msg);
+                    }
+                }
+            }
+            DirShareEvent::TooLarge(msg) => {
+                self.uploading_active = false;
+                self.upload_cancel = None;
+                if let Some((_dir, watcher)) = self.active_dir_share.take() {
+                    watcher.cancel();
+                    let _ = thread::Builder::new()
+                        .name("infinigpu-dir-share-stop".into())
+                        .spawn(move || drop(watcher));
+                }
+                self.show_toast(msg);
+            }
+            DirShareEvent::Cancelled => {
+                self.uploading_active = false;
+            }
+            DirShareEvent::Error(msg) => {
+                self.uploading_active = false;
+                self.show_toast(format!("Folder sync error: {msg}"));
+            }
         }
     }
 
@@ -701,6 +813,15 @@ impl GpuiViewer {
             self.show_toast("Cannot upload dropped files: not connected to VM");
             return;
         };
+        if let Some(prev_cancel) = self.upload_cancel.take() {
+            if self.active_dir_share.is_none() {
+                prev_cancel.store(true, Ordering::SeqCst);
+            }
+        }
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.upload_cancel = Some(Arc::clone(&cancel));
+        self.uploading_active = true;
+
         let paths = paths.to_vec();
         let transfer_id = Arc::clone(&self.shared.transfer_id);
         let tx = self.ui_bg_tx.clone();
@@ -720,27 +841,50 @@ impl GpuiViewer {
             .spawn(move || {
                 let mut total = 0usize;
                 for path in &paths {
+                    if cancel.load(Ordering::Relaxed) {
+                        let _ = tx.send(UiBgEvent::UploadFinished {
+                            cancel,
+                            toast: None,
+                        });
+                        return;
+                    }
                     let name = path
                         .file_name()
                         .and_then(|n| n.to_str())
                         .unwrap_or("file")
                         .to_string();
-                    match upload_path(path, None, &transfer_id, &writer) {
+                    match upload_path_cancelable(path, None, &transfer_id, &writer, &cancel) {
                         Ok(n) => {
                             total += n;
                             let _ = tx.send(UiBgEvent::FileUploadedLocal(format!(
                                 "/mnt/client-share/{name}"
                             )));
                         }
+                        Err(_) if cancel.load(Ordering::Relaxed) => {
+                            let _ = tx.send(UiBgEvent::UploadFinished {
+                                cancel,
+                                toast: None,
+                            });
+                            return;
+                        }
                         Err(e) => {
-                            let _ = tx.send(UiBgEvent::Toast(format!("Upload failed: {e}")));
+                            let msg = if e == FOLDER_TOO_LARGE_MSG {
+                                e
+                            } else {
+                                format!("Upload failed: {e}")
+                            };
+                            let _ = tx.send(UiBgEvent::UploadFinished {
+                                cancel,
+                                toast: Some(msg),
+                            });
                             return;
                         }
                     }
                 }
-                let _ = tx.send(UiBgEvent::Toast(format!(
-                    "Uploaded {label} ({total} file(s))"
-                )));
+                let _ = tx.send(UiBgEvent::UploadFinished {
+                    cancel,
+                    toast: Some(format!("Uploaded {label} ({total} file(s))")),
+                });
             });
     }
 
@@ -1668,8 +1812,56 @@ impl GpuiViewer {
                             .child("Share Local Folder…"),
                     ),
             )
+            // Active upload cancel banner
+            .when(self.uploading_active && shared_dir_text.is_none(), |el| {
+                el.child(
+                    div()
+                        .px_2p5()
+                        .py_2()
+                        .rounded_md()
+                        .bg(rgb(ACCENT_RED_DARK))
+                        .border_1()
+                        .border_color(rgb(ACCENT_RED))
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .text_color(rgb(TEXT_PRIMARY))
+                                .child("Upload in progress…"),
+                        )
+                        .child(
+                            div()
+                                .id("btn-cancel-upload")
+                                .flex_shrink_0()
+                                .px_2p5()
+                                .py(px(4.0))
+                                .rounded_md()
+                                .cursor_pointer()
+                                .bg(rgb(ACCENT_RED))
+                                .text_xs()
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .text_color(rgb(TEXT_PRIMARY))
+                                .hover(|s| s.opacity(0.85))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.cancel_active_transfer();
+                                    cx.notify();
+                                }))
+                                .child("Cancel Upload"),
+                        ),
+                )
+            })
             // Active folder share status
             .when_some(shared_dir_text, |el, dir_str| {
+                let stop_label = if self.uploading_active {
+                    "Cancel Upload"
+                } else {
+                    "Stop Sharing"
+                };
                 el.child(
                     div()
                         .px_2p5()
@@ -1694,7 +1886,11 @@ impl GpuiViewer {
                                         .text_xs()
                                         .font_weight(gpui::FontWeight::SEMIBOLD)
                                         .text_color(rgb(ACCENT_EMERALD))
-                                        .child("Live Folder Sync Active"),
+                                        .child(if self.uploading_active {
+                                            "Syncing Folder…"
+                                        } else {
+                                            "Live Folder Sync Active"
+                                        }),
                                 )
                                 .child(
                                     div()
@@ -1707,22 +1903,22 @@ impl GpuiViewer {
                             div()
                                 .id("btn-stop-dir-share")
                                 .flex_shrink_0()
-                                .px_2()
-                                .py(px(3.0))
+                                .px_2p5()
+                                .py(px(4.0))
                                 .rounded_md()
                                 .cursor_pointer()
-                                .bg(rgb(ACCENT_RED_DARK))
+                                .bg(rgb(ACCENT_RED))
                                 .border_1()
                                 .border_color(rgb(ACCENT_RED))
                                 .text_xs()
-                                .font_weight(gpui::FontWeight::MEDIUM)
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
                                 .text_color(rgb(TEXT_PRIMARY))
-                                .hover(|s| s.bg(rgb(ACCENT_RED)))
+                                .hover(|s| s.opacity(0.85))
                                 .on_click(cx.listener(|this, _, _, cx| {
-                                    this.stop_dir_share();
+                                    this.cancel_active_transfer();
                                     cx.notify();
                                 }))
-                                .child("Stop"),
+                                .child(stop_label),
                         ),
                 )
             })
@@ -1780,29 +1976,40 @@ impl GpuiViewer {
             )
     }
 
-    fn render_toast(&self, msg: String) -> impl IntoElement {
+    fn render_toast(&self, msg: String, cx: &mut Context<Self>) -> impl IntoElement {
+        let uploading = self.uploading_active;
         div()
             .absolute()
             .bottom(px(14.0))
             .right(px(14.0))
-            .max_w(px(420.0))
+            .max_w(px(460.0))
             .px_3()
             .py_2()
             .rounded_md()
             .bg(rgb(BG_SURFACE))
             .border_1()
-            .border_color(rgb(ACCENT_PURPLE))
+            .border_color(if uploading {
+                rgb(ACCENT_AMBER)
+            } else {
+                rgb(ACCENT_PURPLE)
+            })
             .shadow_lg()
             .flex()
             .flex_row()
             .items_center()
             .gap_2()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .child(
                 div()
                     .w(px(7.0))
                     .h(px(7.0))
+                    .flex_shrink_0()
                     .rounded_full()
-                    .bg(rgb(ACCENT_EMERALD)),
+                    .bg(if uploading {
+                        rgb(ACCENT_AMBER)
+                    } else {
+                        rgb(ACCENT_EMERALD)
+                    }),
             )
             .child(
                 div()
@@ -1810,6 +2017,28 @@ impl GpuiViewer {
                     .text_color(rgb(TEXT_PRIMARY))
                     .child(msg),
             )
+            .when(uploading, |el| {
+                el.child(
+                    div()
+                        .id("btn-toast-cancel")
+                        .flex_shrink_0()
+                        .ml_1()
+                        .px_2()
+                        .py(px(3.0))
+                        .rounded_md()
+                        .cursor_pointer()
+                        .bg(rgb(ACCENT_RED))
+                        .text_xs()
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .text_color(rgb(TEXT_PRIMARY))
+                        .hover(|s| s.opacity(0.85))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.cancel_active_transfer();
+                            cx.notify();
+                        }))
+                        .child("Cancel"),
+                )
+            })
     }
 }
 
@@ -1820,7 +2049,7 @@ impl Render for GpuiViewer {
         let toast_msg = self
             .toast
             .as_ref()
-            .filter(|(_, exp)| Instant::now() < *exp)
+            .filter(|(_, exp)| self.uploading_active || Instant::now() < *exp)
             .map(|(m, _)| m.clone());
 
         let video_surface = div()
@@ -1898,7 +2127,7 @@ impl Render for GpuiViewer {
             .when(self.popover == ActivePopover::Files, |el| {
                 el.child(self.render_files_popover(cx))
             })
-            .when_some(toast_msg, |el, msg| el.child(self.render_toast(msg)))
+            .when_some(toast_msg, |el, msg| el.child(self.render_toast(msg, cx)))
     }
 }
 
