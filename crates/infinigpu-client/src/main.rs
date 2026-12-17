@@ -5,6 +5,7 @@ mod clipboard;
 mod decoder;
 mod dialogs;
 mod files;
+mod gpui_viewer;
 mod grab;
 mod gui;
 mod launcher;
@@ -246,11 +247,17 @@ fn main() -> ExitCode {
         log::warn!("No graphical display detected; falling back to headless mode");
         run_headless(&cfg)
     } else {
-        match gui::run_gui(cfg.clone()) {
+        match gpui_viewer::run_gpui_viewer_with_report(cfg.clone()) {
             Ok(r) => r,
             Err(e) => {
-                log::warn!("GUI initialization failed ({e}); falling back to headless mode");
-                run_headless(&cfg)
+                log::warn!("GPUI viewer initialization failed ({e}); falling back to winit GUI");
+                match gui::run_gui(cfg.clone()) {
+                    Ok(r) => r,
+                    Err(e2) => {
+                        log::warn!("GUI initialization failed ({e2}); falling back to headless mode");
+                        run_headless(&cfg)
+                    }
+                }
             }
         }
     };

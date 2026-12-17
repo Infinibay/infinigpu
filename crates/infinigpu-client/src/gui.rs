@@ -36,6 +36,7 @@ pub enum ViewerSignal {
     StatusNotice(String),
     ClearStatusNotice,
     CursorShape(CursorShapePacket),
+    FileUploaded(String),
     SessionFinished,
     ReleaseGrab,
 }
@@ -77,27 +78,27 @@ struct PillLayout {
 }
 
 #[derive(Debug, Clone)]
-enum UsbCommand {
+pub(crate) enum UsbCommand {
     Attach { vid: u16, pid: u16 },
     DetachSlot(u8),
     DetachAll,
 }
 
-struct SharedGuiState {
-    latest_frame: Mutex<Option<Arc<DecodedFrame>>>,
-    writer: Mutex<Option<ClientWriter>>,
-    audio: Mutex<Option<Arc<AudioPlayer>>>,
-    mic: Mutex<Option<Arc<AudioCapture>>>,
-    active_usb: Mutex<Vec<(u8, u16, u16, String)>>,
-    transfer_id: Arc<AtomicU32>,
-    clipboard: Arc<ClipboardSync>,
-    metrics: Mutex<SessionMetrics>,
-    stream_size: Mutex<(u16, u16)>,
-    live_fps_x10: AtomicU32,
-    latest_rtt_us: AtomicU64,
+pub(crate) struct SharedGuiState {
+    pub(crate) latest_frame: Mutex<Option<Arc<DecodedFrame>>>,
+    pub(crate) writer: Mutex<Option<ClientWriter>>,
+    pub(crate) audio: Mutex<Option<Arc<AudioPlayer>>>,
+    pub(crate) mic: Mutex<Option<Arc<AudioCapture>>>,
+    pub(crate) active_usb: Mutex<Vec<(u8, u16, u16, String)>>,
+    pub(crate) transfer_id: Arc<AtomicU32>,
+    pub(crate) clipboard: Arc<ClipboardSync>,
+    pub(crate) metrics: Mutex<SessionMetrics>,
+    pub(crate) stream_size: Mutex<(u16, u16)>,
+    pub(crate) live_fps_x10: AtomicU32,
+    pub(crate) latest_rtt_us: AtomicU64,
 }
 
-fn clamp_even_dimensions(w: u32, h: u32) -> (u16, u16) {
+pub(crate) fn clamp_even_dimensions(w: u32, h: u32) -> (u16, u16) {
     let cw = (w.clamp(640, 3840) & !1) as u16;
     let ch = (h.clamp(480, 2160) & !1) as u16;
     (cw, ch)
@@ -561,6 +562,7 @@ impl ViewerController {
                 self.apply_cursor(window);
                 ViewerAction::Continue
             }
+            ViewerSignal::FileUploaded(_) => ViewerAction::Continue,
             ViewerSignal::SessionFinished => {
                 self.release_grab(window);
                 ViewerAction::ExitClosed
@@ -1113,7 +1115,7 @@ fn send_input_now(shared: &SharedGuiState, ev: &InputEvent) {
     }
 }
 
-fn input_sender_worker(
+pub(crate) fn input_sender_worker(
     rx: mpsc::Receiver<InputEvent>,
     shared: Arc<SharedGuiState>,
     stop_flag: Arc<AtomicBool>,
@@ -1535,7 +1537,7 @@ fn sync_active_usb(
     }
 }
 
-fn network_worker(
+pub(crate) fn network_worker(
     cfg: ClientConfig,
     shared: Arc<SharedGuiState>,
     stop_flag: Arc<AtomicBool>,
@@ -1820,6 +1822,11 @@ fn network_worker(
                             .and_then(|p| p.rsplit('/').next())
                             .filter(|s| !s.is_empty())
                             .unwrap_or("file");
+                        let guest_path = ack
+                            .guest_path
+                            .clone()
+                            .unwrap_or_else(|| "/mnt/client-share".to_string());
+                        signal_fn(ViewerSignal::FileUploaded(guest_path));
                         signal_fn(ViewerSignal::StatusNotice(format!("Uploaded {short}")));
                     } else {
                         log::warn!(
