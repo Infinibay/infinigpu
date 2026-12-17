@@ -224,6 +224,8 @@ struct ListenerImpl {
     /// `virtio-gpu` atomic flip, so skipping duplicate readback on same-size flips once
     /// `UpdateDMABUF` has been observed avoids double GPU->CPU copies and double encodes.
     has_seen_update_dmabuf: bool,
+    /// Log-once guard so `UpdateDMABUF` arriving without an active scanout cannot spam logs.
+    logged_no_active_scanout: bool,
 }
 
 impl ListenerImpl {
@@ -255,8 +257,18 @@ impl ListenerImpl {
                 return;
             };
             match importer.copy_to_staging(slot_idx) {
-                Ok(staged) => self.publisher.submit(staged),
-                Err(e) => warn!("DMA-BUF {ctx} readback error: {e}"),
+                Ok(staged) => {
+                    self.logged_no_active_scanout = false;
+                    self.publisher.submit(staged);
+                }
+                Err(e) => {
+                    if !self.logged_no_active_scanout || !e.contains("no active DMA-BUF scanout") {
+                        warn!("DMA-BUF {ctx} readback error: {e}");
+                        if e.contains("no active DMA-BUF scanout") {
+                            self.logged_no_active_scanout = true;
+                        }
+                    }
+                }
             }
         } else {
             let Some(ref importer) = self.importer else {
@@ -266,9 +278,17 @@ impl ListenerImpl {
             let res = importer.readback_bgra(&mut tmp);
             match res {
                 Ok((w, h)) => {
+                    self.logged_no_active_scanout = false;
                     self.push_bgra_slice(&tmp, w, h);
                 }
-                Err(e) => warn!("DMA-BUF {ctx} readback error: {e}"),
+                Err(e) => {
+                    if !self.logged_no_active_scanout || !e.contains("no active DMA-BUF scanout") {
+                        warn!("DMA-BUF {ctx} readback error: {e}");
+                        if e.contains("no active DMA-BUF scanout") {
+                            self.logged_no_active_scanout = true;
+                        }
+                    }
+                }
             }
             self.local_fb = tmp;
         }
@@ -279,12 +299,17 @@ impl ListenerImpl {
 impl ConsoleListenerHandler for ListenerImpl {
     async fn scanout(&mut self, scanout: Scanout) {
         if self.dmabuf_active {
+            debug!(
+                "QEMU D-Bus display switched from DMA-BUF to 2D Scanout ({}x{})",
+                scanout.width, scanout.height
+            );
             self.publisher.wait_idle();
             if let Some(ref mut importer) = self.importer {
                 importer.clear_scanout_cache();
             }
             self.dmabuf_active = false;
             self.has_seen_update_dmabuf = false;
+            self.logged_no_active_scanout = false;
         }
         let w = scanout.width.min(7680) as usize;
         let h = scanout.height.min(4320) as usize;
@@ -372,6 +397,7 @@ impl ConsoleListenerHandler for ListenerImpl {
                 let new_h = scanout.height.min(4320) as u16;
                 let dims_changed = new_w != self.fb_w || new_h != self.fb_h;
                 self.dmabuf_active = true;
+                self.logged_no_active_scanout = false;
                 self.fb_w = new_w;
                 self.fb_h = new_h;
                 self.fb_size
@@ -387,18 +413,34 @@ impl ConsoleListenerHandler for ListenerImpl {
     }
 
     async fn update_dmabuf(&mut self, _update: UpdateDMABUF) {
-        self.has_seen_update_dmabuf = true;
-        if self.importer.is_none() {
+        let has_scanout = self
+            .importer
+            .as_ref()
+            .is_some_and(VulkanDmabufImporter::has_active_scanout);
+        if !has_scanout {
+            if !self.logged_no_active_scanout {
+                debug!(
+                    "Ignoring UpdateDMABUF without active DMA-BUF scanout (dmabuf_active={})",
+                    self.dmabuf_active
+                );
+                self.logged_no_active_scanout = true;
+            }
             return;
         }
+        self.dmabuf_active = true;
+        self.has_seen_update_dmabuf = true;
         self.capture_dmabuf("update");
     }
 
     async fn disable(&mut self) {
+        debug!(
+            "QEMU D-Bus scanout disabled (was dmabuf_active={})",
+            self.dmabuf_active
+        );
         self.publisher.wait_idle();
-        if let Some(ref mut importer) = self.importer {
-            importer.clear_scanout_cache();
-        }
+        // Do NOT clear the importer's active scanout on transient Disable: QEMU can continue
+        // issuing UpdateDMABUF against the existing scanout without a preceding ScanoutDMABUF.
+        // Cache is cleared on 2D Scanout, resolution change, and disconnected().
         self.dmabuf_active = false;
         self.has_seen_update_dmabuf = false;
     }
@@ -442,9 +484,14 @@ impl ConsoleListenerHandler for ListenerImpl {
     }
 
     fn disconnected(&mut self) {
+        debug!("QEMU D-Bus display listener disconnected");
         self.publisher.wait_idle();
+        if let Some(ref mut importer) = self.importer {
+            importer.clear_scanout_cache();
+        }
         self.dmabuf_active = false;
         self.has_seen_update_dmabuf = false;
+        self.logged_no_active_scanout = false;
     }
 
     fn interfaces(&self) -> Vec<String> {
@@ -800,6 +847,7 @@ async fn run_dbus_session(
         fb_h: 0,
         dmabuf_active: false,
         has_seen_update_dmabuf: false,
+        logged_no_active_scanout: false,
     };
 
     console

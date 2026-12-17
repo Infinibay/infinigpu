@@ -510,6 +510,12 @@ impl VulkanDmabufImporter {
         })
     }
 
+    /// Returns `true` if a DMA-BUF scanout is currently imported and ready for readback.
+    pub fn has_active_scanout(&self) -> bool {
+        self.current_idx
+            .is_some_and(|i| i < self.scanout_cache.len())
+    }
+
     /// Returns the dimensions of the currently allocated staging buffers, if any.
     pub fn staging_dims(&self) -> Option<(u32, u32)> {
         self.staging.as_ref().map(|s| (s.width, s.height))
@@ -705,16 +711,23 @@ impl VulkanDmabufImporter {
         // Ensure staging buffers match dimensions first (clears cache on resize).
         self.ensure_staging(width, height, fourcc, swap_rb, modifier, y0_top)?;
 
-        let cache_key = fstat_dmabuf(raw_fd).map(|(dev, ino)| ScanoutKey {
-            dev,
-            ino,
-            width,
-            height,
-            stride,
-            offset,
-            fourcc,
-            modifier,
-        });
+        // Auto-disable multi-entry caching if the driver assigns a fresh dma_buf inode on
+        // every export (e.g. NVIDIA eglExportDMABUFImageMESA), avoiding fstat + extra VRAM.
+        let cache_enabled = self.cache_hits > 0 || self.cache_misses < 64;
+        let cache_key = if cache_enabled {
+            fstat_dmabuf(raw_fd).map(|(dev, ino)| ScanoutKey {
+                dev,
+                ino,
+                width,
+                height,
+                stride,
+                offset,
+                fourcc,
+                modifier,
+            })
+        } else {
+            None
+        };
 
         // Fast path: reuse previously imported VkImage + VkDeviceMemory on inode hit.
         if let Some(key) = cache_key {
@@ -856,8 +869,16 @@ impl VulkanDmabufImporter {
             last_used: self.cache_clock,
         };
 
-        let idx = if cache_key.is_none() {
-            // If fstat couldn't identify the dma-buf, avoid leaking/accumulating entries.
+        let single_slot = cache_key.is_none() || (self.cache_misses >= 64 && self.cache_hits == 0);
+        if single_slot && self.scanout_cache.len() > 1 {
+            info!(
+                "DMA-BUF inode cache had 0 hits after {} imports; capping scanout cache to 1 entry to save VRAM",
+                self.cache_misses
+            );
+        }
+        let idx = if single_slot {
+            // Retain only the active scanout when fstat is unavailable or the driver never
+            // reuses dma_buf inodes (AMD/Intel keep the 6-entry LRU cache).
             self.clear_scanout_cache();
             self.scanout_cache.push(entry);
             0
