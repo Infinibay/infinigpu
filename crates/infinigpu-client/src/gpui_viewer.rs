@@ -53,12 +53,28 @@ const TOP_BAR_HEIGHT: f32 = 38.0;
 const TOAST_DURATION: Duration = Duration::from_secs(4);
 const RESIZE_DEBOUNCE: Duration = Duration::from_millis(220);
 const MAX_RECENT_UPLOADS: usize = 12;
+const RESOLUTION_PRESETS: &[(&str, u16, u16)] = &[
+    ("1280 × 720 (HD)", 1280, 720),
+    ("1600 × 900", 1600, 900),
+    ("1920 × 1080 (Full HD)", 1920, 1080),
+    ("2560 × 1440 (QHD)", 2560, 1440),
+];
+const LIBUSB_ACCESS_FRIENDLY_MSG: &str = "USB permission denied — run ./infinigpu/scripts/install-usb-udev-rules.sh once in your terminal, then click Connect again.";
+
+fn format_status_notice(msg: String) -> String {
+    if msg.contains("LIBUSB_ERROR_ACCESS") {
+        LIBUSB_ACCESS_FRIENDLY_MSG.to_string()
+    } else {
+        msg
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ActivePopover {
     None,
     Usb,
     Files,
+    Display,
 }
 
 #[derive(Debug, Clone)]
@@ -268,6 +284,8 @@ struct GpuiViewer {
     scroll_accum_y: f64,
     pending_resize: Option<(Instant, u16, u16)>,
     last_sent_resize: Option<(u16, u16)>,
+    locked_resolution: Option<(u16, u16)>,
+    last_observed_canvas: Option<(u16, u16)>,
     session_finished: bool,
 }
 
@@ -321,7 +339,7 @@ impl GpuiViewer {
                         dirty = true;
                     }
                     if let Some((deadline, w, h)) = viewer.pending_resize {
-                        if Instant::now() >= deadline {
+                        if Instant::now() >= deadline && viewer.is_writer_ready() {
                             viewer.pending_resize = None;
                             if viewer.last_sent_resize != Some((w, h)) {
                                 viewer.last_sent_resize = Some((w, h));
@@ -387,11 +405,15 @@ impl GpuiViewer {
             scroll_accum_y: 0.0,
             pending_resize: None,
             last_sent_resize: None,
+            locked_resolution: None,
+            last_observed_canvas: None,
             session_finished: false,
         };
 
         // Kick off an initial background USB scan so the menu is immediately populated.
         viewer.rescan_usb_devices();
+        // Sync initial viewport size once connected (important on Wayland/Niri when opened tiled).
+        viewer.schedule_resize_from_window(window);
         viewer
     }
 
@@ -454,7 +476,7 @@ impl GpuiViewer {
                     let is_file_ack_spam = msg.starts_with("Uploaded ")
                         && (self.uploading_active || self.active_dir_share.is_some());
                     if !msg.starts_with("Shortcuts:") && !is_file_ack_spam {
-                        self.show_toast(msg);
+                        self.show_toast(format_status_notice(msg));
                         dirty = true;
                     }
                 }
@@ -571,12 +593,64 @@ impl GpuiViewer {
         }
     }
 
-    fn schedule_resize_from_window(&mut self, window: &Window) {
+    fn is_writer_ready(&self) -> bool {
+        self.shared
+            .writer
+            .lock()
+            .map(|g| g.is_some())
+            .unwrap_or(false)
+    }
+
+    fn window_canvas_dimensions(&self, window: &Window) -> Option<(u16, u16)> {
         let vp = window.viewport_size();
-        let w = f32::from(vp.width).max(1.0);
-        let h = (f32::from(vp.height) - self.canvas_top_offset()).max(1.0);
-        let (cw, ch) = clamp_even_dimensions(w.round() as u32, h.round() as u32);
+        let raw_w = f32::from(vp.width);
+        let raw_h = f32::from(vp.height);
+        if raw_w < 1.0 || raw_h < 1.0 {
+            return None;
+        }
+        let h = (raw_h - self.canvas_top_offset()).max(1.0);
+        Some(clamp_even_dimensions(raw_w.round() as u32, h.round() as u32))
+    }
+
+    fn schedule_resize_from_window(&mut self, window: &Window) {
+        if self.locked_resolution.is_some() {
+            return;
+        }
+        let Some((cw, ch)) = self.window_canvas_dimensions(window) else {
+            return;
+        };
+        self.last_observed_canvas = Some((cw, ch));
         self.pending_resize = Some((Instant::now() + RESIZE_DEBOUNCE, cw, ch));
+    }
+
+    fn send_resize_now(&mut self, width: u16, height: u16) {
+        self.pending_resize = None;
+        if self.is_writer_ready() {
+            self.last_sent_resize = Some((width, height));
+            self.send_input(InputEvent::Resize { width, height });
+        } else {
+            self.last_sent_resize = None;
+            self.pending_resize = Some((Instant::now(), width, height));
+        }
+    }
+
+    fn enable_fit_window(&mut self, window: &Window) {
+        self.locked_resolution = None;
+        if let Some((w, h)) = self.window_canvas_dimensions(window) {
+            self.last_observed_canvas = Some((w, h));
+            self.send_resize_now(w, h);
+            self.show_toast(format!("Display set to Fit Window ({w}×{h})"));
+        } else {
+            self.pending_resize = None;
+            self.show_toast("Display set to Fit Window (Auto)");
+        }
+    }
+
+    fn set_locked_resolution(&mut self, width: u16, height: u16) {
+        let (w, h) = clamp_even_dimensions(width as u32, height as u32);
+        self.locked_resolution = Some((w, h));
+        self.send_resize_now(w, h);
+        self.show_toast(format!("Resolution set to {w}×{h}"));
     }
 
     fn map_point_to_stream(&self, pos: gpui::Point<gpui::Pixels>, window: &Window) -> (i32, i32) {
@@ -1069,6 +1143,7 @@ impl GpuiViewer {
         let usb_count = active_usb.len();
         let usb_open = self.popover == ActivePopover::Usb;
         let files_open = self.popover == ActivePopover::Files;
+        let display_open = self.popover == ActivePopover::Display;
         let sharing_active = self.active_dir_share.is_some();
 
         let status_dot_color = if self.connected {
@@ -1146,7 +1221,7 @@ impl GpuiViewer {
                             .child(stats_text),
                     ),
             )
-            // Right: USB, Files, Mic, Hide bar
+            // Right: USB, Files, Mic, Display, Hide bar
             .child(
                 div()
                     .flex()
@@ -1315,6 +1390,49 @@ impl GpuiViewer {
                                     }),
                             )
                             .child(if self.mic_enabled { "Mic On" } else { "Mic Off" }),
+                    )
+                    // Display menu button
+                    .child(
+                        div()
+                            .id("btn-display")
+                            .px_2p5()
+                            .py(px(4.0))
+                            .rounded_md()
+                            .cursor_pointer()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap_1p5()
+                            .text_xs()
+                            .font_weight(gpui::FontWeight::MEDIUM)
+                            .border_1()
+                            .bg(if display_open {
+                                rgb(ACCENT_PURPLE)
+                            } else {
+                                rgb(BG_ELEVATED)
+                            })
+                            .border_color(if display_open {
+                                rgb(ACCENT_PURPLE)
+                            } else {
+                                rgb(BORDER_SUBTLE)
+                            })
+                            .text_color(rgb(TEXT_PRIMARY))
+                            .hover(|s| {
+                                s.bg(if display_open {
+                                    rgb(ACCENT_PURPLE_HOVER)
+                                } else {
+                                    rgb(BG_HOVER)
+                                })
+                            })
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.popover = if this.popover == ActivePopover::Display {
+                                    ActivePopover::None
+                                } else {
+                                    ActivePopover::Display
+                                };
+                                cx.notify();
+                            }))
+                            .child("Display"),
                     )
                     // Hide bar toggle
                     .child(
@@ -1976,13 +2094,221 @@ impl GpuiViewer {
             )
     }
 
+    fn render_display_menu(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let is_auto = self.locked_resolution.is_none();
+        let is_fullscreen = window.is_fullscreen();
+        let fit_label = match self.window_canvas_dimensions(window) {
+            Some((w, h)) => format!("Fit Window (Auto · {w}×{h})"),
+            None => "Fit Window (Auto)".to_string(),
+        };
+
+        div()
+            .absolute()
+            .top(px(TOP_BAR_HEIGHT + 8.0))
+            .right(px(12.0))
+            .w(px(270.0))
+            .bg(rgb(BG_SURFACE))
+            .border_1()
+            .border_color(rgb(BORDER_SUBTLE))
+            .rounded_lg()
+            .shadow_lg()
+            .p_3()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            // Header
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(rgb(TEXT_PRIMARY))
+                            .child("Display"),
+                    )
+                    .child(
+                        div()
+                            .id("btn-display-close")
+                            .w(px(24.0))
+                            .h(px(24.0))
+                            .rounded_md()
+                            .cursor_pointer()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_sm()
+                            .text_color(rgb(TEXT_SECONDARY))
+                            .hover(|s| s.bg(rgb(BG_HOVER)).text_color(rgb(TEXT_PRIMARY)))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.popover = ActivePopover::None;
+                                cx.notify();
+                            }))
+                            .child("×"),
+                    ),
+            )
+            // Fit Window (Auto)
+            .child(
+                div()
+                    .id("btn-display-auto")
+                    .w_full()
+                    .px_2p5()
+                    .py_2()
+                    .rounded_md()
+                    .cursor_pointer()
+                    .bg(if is_auto {
+                        rgb(ACCENT_EMERALD_DARK)
+                    } else {
+                        rgb(BG_ELEVATED)
+                    })
+                    .border_1()
+                    .border_color(if is_auto {
+                        rgb(ACCENT_EMERALD)
+                    } else {
+                        rgb(BORDER_SUBTLE)
+                    })
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .text_xs()
+                    .font_weight(gpui::FontWeight::MEDIUM)
+                    .text_color(rgb(TEXT_PRIMARY))
+                    .hover(|s| {
+                        if is_auto {
+                            s.opacity(0.92)
+                        } else {
+                            s.bg(rgb(BG_HOVER))
+                        }
+                    })
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.enable_fit_window(window);
+                        this.popover = ActivePopover::None;
+                        cx.notify();
+                    }))
+                    .child(fit_label)
+                    .when(is_auto, |el| {
+                        el.child(
+                            div()
+                                .text_xs()
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .text_color(rgb(ACCENT_EMERALD))
+                                .child("Active"),
+                        )
+                    }),
+            )
+            // Resolution presets
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(rgb(TEXT_SECONDARY))
+                            .child("Resolution"),
+                    )
+                    .children(RESOLUTION_PRESETS.iter().enumerate().map(|(idx, &(label, w, h))| {
+                        let active = self.locked_resolution == Some((w, h));
+                        div()
+                            .id(("btn-display-preset", idx))
+                            .w_full()
+                            .px_2p5()
+                            .py(px(6.0))
+                            .rounded_md()
+                            .cursor_pointer()
+                            .bg(if active {
+                                rgb(ACCENT_PURPLE)
+                            } else {
+                                rgb(BG_ELEVATED)
+                            })
+                            .border_1()
+                            .border_color(if active {
+                                rgb(ACCENT_PURPLE)
+                            } else {
+                                rgb(BORDER_SUBTLE)
+                            })
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .text_xs()
+                            .font_weight(gpui::FontWeight::MEDIUM)
+                            .text_color(rgb(TEXT_PRIMARY))
+                            .hover(|s| {
+                                s.bg(if active {
+                                    rgb(ACCENT_PURPLE_HOVER)
+                                } else {
+                                    rgb(BG_HOVER)
+                                })
+                            })
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.set_locked_resolution(w, h);
+                                this.popover = ActivePopover::None;
+                                cx.notify();
+                            }))
+                            .child(label)
+                            .when(active, |el| {
+                                el.child(
+                                    div()
+                                        .w(px(6.0))
+                                        .h(px(6.0))
+                                        .rounded_full()
+                                        .bg(rgb(TEXT_PRIMARY)),
+                                )
+                            })
+                    })),
+            )
+            // Toggle Fullscreen
+            .child(
+                div()
+                    .pt_2()
+                    .border_t_1()
+                    .border_color(rgb(BORDER_SUBTLE))
+                    .child(
+                        div()
+                            .id("btn-display-fullscreen")
+                            .w_full()
+                            .px_3()
+                            .py_2()
+                            .rounded_md()
+                            .cursor_pointer()
+                            .bg(rgb(BG_ELEVATED))
+                            .border_1()
+                            .border_color(rgb(BORDER_SUBTLE))
+                            .text_xs()
+                            .font_weight(gpui::FontWeight::MEDIUM)
+                            .text_color(rgb(TEXT_PRIMARY))
+                            .text_center()
+                            .hover(|s| s.bg(rgb(BG_HOVER)))
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                window.toggle_fullscreen();
+                                this.popover = ActivePopover::None;
+                                cx.notify();
+                            }))
+                            .child(if is_fullscreen {
+                                "Exit Fullscreen"
+                            } else {
+                                "Toggle Fullscreen"
+                            }),
+                    ),
+            )
+    }
+
     fn render_toast(&self, msg: String, cx: &mut Context<Self>) -> impl IntoElement {
         let uploading = self.uploading_active;
         div()
             .absolute()
             .bottom(px(14.0))
             .right(px(14.0))
-            .max_w(px(460.0))
+            .max_w(px(480.0))
             .px_3()
             .py_2()
             .rounded_md()
@@ -2013,6 +2339,9 @@ impl GpuiViewer {
             )
             .child(
                 div()
+                    .flex_1()
+                    .min_w_0()
+                    .whitespace_normal()
                     .text_xs()
                     .text_color(rgb(TEXT_PRIMARY))
                     .child(msg),
@@ -2045,6 +2374,13 @@ impl GpuiViewer {
 impl Render for GpuiViewer {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.refresh_render_image(window);
+        if self.locked_resolution.is_none() {
+            if let Some(canvas) = self.window_canvas_dimensions(window) {
+                if self.last_observed_canvas != Some(canvas) {
+                    self.schedule_resize_from_window(window);
+                }
+            }
+        }
 
         let toast_msg = self
             .toast
@@ -2126,6 +2462,9 @@ impl Render for GpuiViewer {
             })
             .when(self.popover == ActivePopover::Files, |el| {
                 el.child(self.render_files_popover(cx))
+            })
+            .when(self.popover == ActivePopover::Display, |el| {
+                el.child(self.render_display_menu(window, cx))
             })
             .when_some(toast_msg, |el, msg| el.child(self.render_toast(msg, cx)))
     }
@@ -2298,5 +2637,15 @@ mod tests {
         let bytes = img.as_bytes(0).expect("frame bytes");
         assert_eq!(bytes.len(), 4 * 2 * 4);
         assert_eq!(&bytes[0..4], &[0x33, 0x22, 0x11, 0xFF]);
+    }
+
+    #[test]
+    fn rewrites_libusb_access_status_notice() {
+        let raw = "usbredir failed: error opening device: LIBUSB_ERROR_ACCESS".to_string();
+        assert_eq!(format_status_notice(raw), LIBUSB_ACCESS_FRIENDLY_MSG);
+        assert_eq!(
+            format_status_notice("Connected to VM".to_string()),
+            "Connected to VM"
+        );
     }
 }
