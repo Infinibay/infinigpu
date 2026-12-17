@@ -36,7 +36,7 @@ fi
 
 echo "Registered infinigpu:// URI handler -> $CLIENT_BIN ($DESKTOP_FILE)"
 
-if [[ ! -f /etc/udev/rules.d/99-infinigpu-usb.rules ]] && [[ -x "$SCRIPT_DIR/install-usb-udev-rules.sh" ]]; then
+if [[ ! -f /etc/udev/rules.d/70-infinigpu-usb.rules ]] && [[ -x "$SCRIPT_DIR/install-usb-udev-rules.sh" ]]; then
   echo ""
   echo "Note: To redirect USB devices (gamepads, USB headsets/mics, flash drives) without root,"
   echo "install the one-time udev rule (requires sudo):"
