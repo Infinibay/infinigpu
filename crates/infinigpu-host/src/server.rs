@@ -386,7 +386,13 @@ pub fn serve_http_loop(listener: TcpListener, state: Arc<HostState>) {
 fn parse_vm_attach_route(path: &str) -> Option<&str> {
     let clean = path.split('?').next().unwrap_or(path);
     let inner = clean.strip_prefix("/vm/")?.strip_suffix("/attach")?;
-    if inner.is_empty() || inner.contains('/') {
+    if inner.is_empty()
+        || inner.starts_with('.')
+        || inner.contains('/')
+        || inner.contains('\\')
+        || inner.contains('\0')
+        || inner.contains("..")
+    {
         return None;
     }
     Some(inner)
@@ -395,7 +401,13 @@ fn parse_vm_attach_route(path: &str) -> Option<&str> {
 fn parse_vm_vram_policy_route(path: &str) -> Option<&str> {
     let clean = path.split('?').next().unwrap_or(path);
     let inner = clean.strip_prefix("/vm/")?.strip_suffix("/vram-policy")?;
-    if inner.is_empty() || inner.contains('/') {
+    if inner.is_empty()
+        || inner.starts_with('.')
+        || inner.contains('/')
+        || inner.contains('\\')
+        || inner.contains('\0')
+        || inner.contains("..")
+    {
         return None;
     }
     Some(inner)
@@ -469,7 +481,11 @@ fn validate_rfb_addr(addr: &str) -> Result<String, &'static str> {
 
     // Allow local QEMU D-Bus display sockets under /tmp/infinigpu-dbus/ or /run/infinigpu-dbus/.
     if let Some(sock) = trimmed.strip_prefix("dbus:") {
-        if sock.contains("..") || (!sock.starts_with("/tmp/infinigpu-dbus/") && !sock.starts_with("/run/infinigpu-dbus/")) {
+        if sock.contains("..")
+            || sock.contains('\\')
+            || sock.contains('\0')
+            || (!sock.starts_with("/tmp/infinigpu-dbus/") && !sock.starts_with("/run/infinigpu-dbus/"))
+        {
             return Err("dbus socket path must be under /tmp/infinigpu-dbus/ or /run/infinigpu-dbus/");
         }
         return Ok(trimmed.to_string());
@@ -779,8 +795,11 @@ fn handle_tcp_client(mut stream: TcpStream, state: Arc<HostState>) -> Result<(),
     let hello: AuthHello =
         serde_json::from_slice(&first.payload).map_err(|e| format!("parse AuthHello: {e}"))?;
 
-    // 2. Fail-closed HMAC ticket verification + vm_id binding unless in --dev-no-auth mode.
-    if !state.dev_no_auth {
+    // 2. Fail-closed HMAC ticket verification + vm_id binding.
+    // Whenever a non-empty secret is configured, HMAC verification is ALWAYS enforced
+    // even if dev_no_auth was set, preventing accidental auth bypass in production.
+    let has_secret = state.secret.as_deref().is_some_and(|s| !s.is_empty());
+    if has_secret || !state.dev_no_auth {
         let secret = match state.secret.as_deref() {
             Some(s) if !s.is_empty() => s,
             _ => {
@@ -1960,5 +1979,43 @@ mod tests {
         assert!(validate_rfb_addr("0.0.0.0:5900").is_err());
         assert!(validate_rfb_addr("127.0.0.1:0").is_err());
         assert!(validate_rfb_addr("evil.example.com:5900").is_err());
+    }
+
+    #[test]
+    fn tcp_enforces_hmac_when_secret_is_set_even_if_dev_no_auth_true() {
+        let engine = Arc::new(VulkanEngine::new(DEFAULT_HOST_VRAM_RESERVE_MB).expect("VulkanEngine"));
+        let secret = "prod-secret-must-win".to_string();
+        let state = Arc::new(HostState::new(engine, Some(secret), true));
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let st = state.clone();
+        thread::spawn(move || serve_tcp_loop(listener, st));
+
+        let mut client = TcpStream::connect(addr).unwrap();
+        let hello = AuthHello {
+            ticket: "forged.0.deadbeef".into(),
+            client_kind: ClientKind::Viewer,
+            vm_id: "vm-prod".into(),
+            preferred_gpu: None,
+            preferred_codec: None,
+            width: None,
+            height: None,
+            fps: None,
+            vram_min_mb: None,
+            vram_max_mb: None,
+        };
+        Frame::json(MsgType::AuthHello, 1, &hello)
+            .unwrap()
+            .write_to(&mut client)
+            .unwrap();
+        let ack_frame = Frame::read_from(&mut client).unwrap();
+        let ack: AuthAck = serde_json::from_slice(&ack_frame.payload).unwrap();
+        assert!(!ack.ok);
+        assert!(ack
+            .error
+            .as_deref()
+            .unwrap_or("")
+            .contains("authentication failed"));
     }
 }

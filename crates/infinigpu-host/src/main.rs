@@ -11,12 +11,23 @@ fn main() {
     env_logger::init();
 
     let args: Vec<String> = env::args().collect();
-    let dev_no_auth = args.iter().any(|a| a == "--dev-no-auth");
+    let requested_dev_no_auth = args.iter().any(|a| a == "--dev-no-auth");
 
     let bind_addr = env::var("INFINIGPU_BIND").unwrap_or_else(|_| "0.0.0.0:9443".to_string());
     let http_bind_addr =
         env::var("INFINIGPU_HTTP_BIND").unwrap_or_else(|_| "0.0.0.0:9444".to_string());
     let secret = env::var("INFINIGPU_SECRET").ok().filter(|s| !s.is_empty());
+    // Never allow --dev-no-auth to bypass HMAC verification when INFINIGPU_SECRET is configured.
+    let dev_no_auth = if secret.is_some() {
+        if requested_dev_no_auth {
+            warn!(
+                "Ignoring --dev-no-auth because INFINIGPU_SECRET is set; enforcing HMAC-SHA256 ticket verification"
+            );
+        }
+        false
+    } else {
+        requested_dev_no_auth
+    };
     let host_vram_reserve_mb = env::var("INFINIGPU_HOST_VRAM_RESERVE_MB")
         .ok()
         .and_then(|v| v.parse::<u64>().ok())

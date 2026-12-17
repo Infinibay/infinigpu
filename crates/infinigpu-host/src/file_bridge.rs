@@ -7,7 +7,7 @@ use crate::usb_bridge::host_dbus_dir;
 use infinigpu_proto::{FileTransferAck, FileTransferStart};
 use log::{debug, info, warn};
 use std::collections::HashMap;
-use std::fs::{self, File};
+use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::path::{Component, Path, PathBuf};
 
@@ -19,12 +19,42 @@ pub const GUEST_SHARE_MOUNT: &str = "/mnt/client-share";
 
 fn is_safe_vm_id(vm_id: &str) -> bool {
     !vm_id.is_empty()
-        && !vm_id.contains('/')
-        && !vm_id.contains('\\')
-        && !vm_id.contains('\0')
-        && vm_id != "."
-        && vm_id != ".."
+        && vm_id.len() <= 128
+        && !vm_id.starts_with('.')
         && !vm_id.contains("..")
+        && vm_id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_' || b == b'.')
+}
+
+/// Ensures no existing component along `clean_rel` under `canon_base` is a symbolic link.
+/// Prevents a guest VM with write access to the 9p share from planting symlinks that
+/// redirect host uploads, temp files, or deletions outside `canon_base`.
+fn verify_no_symlink_components(canon_base: &Path, clean_rel: &Path) -> Result<(), String> {
+    let components: Vec<_> = clean_rel.components().collect();
+    let mut cur = canon_base.to_path_buf();
+    for (idx, comp) in components.iter().enumerate() {
+        cur.push(comp);
+        match fs::symlink_metadata(&cur) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    return Err("path must not traverse or target a symbolic link".into());
+                }
+                let is_last = idx + 1 == components.len();
+                if !is_last && !meta.is_dir() {
+                    return Err("parent path component is not a directory".into());
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                // Remaining components do not exist yet; nothing further can be a symlink.
+                break;
+            }
+            Err(e) => {
+                return Err(format!("failed to inspect path metadata: {e}"));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Strictly sanitizes a client-supplied relative path for file transfer / folder sync.
@@ -125,13 +155,20 @@ impl FileTransferSession {
         }
     }
 
-    fn ensure_base_dir(&self) -> Result<(), String> {
+    fn ensure_base_dir(&self) -> Result<PathBuf, String> {
         if !is_safe_vm_id(&self.vm_id) {
             return Err(format!("invalid vm_id for file share: {:?}", self.vm_id));
         }
         fs::create_dir_all(&self.base_dir).map_err(|e| {
             format!(
                 "failed to create share dir {}: {}",
+                self.base_dir.display(),
+                e
+            )
+        })?;
+        fs::canonicalize(&self.base_dir).map_err(|e| {
+            format!(
+                "failed to canonicalize share dir {}: {}",
                 self.base_dir.display(),
                 e
             )
@@ -144,14 +181,17 @@ impl FileTransferSession {
     /// - If `req.delete` is `false` and setup succeeds, returns `None` (wait for chunks + `End`).
     /// - On any validation or I/O error, returns `Some(FileTransferAck { ok: false, .. })`.
     pub fn handle_start(&mut self, req: FileTransferStart) -> Option<FileTransferAck> {
-        if let Err(msg) = self.ensure_base_dir() {
-            return Some(FileTransferAck {
-                transfer_id: req.transfer_id,
-                ok: false,
-                message: msg,
-                guest_path: None,
-            });
-        }
+        let canon_base = match self.ensure_base_dir() {
+            Ok(p) => p,
+            Err(msg) => {
+                return Some(FileTransferAck {
+                    transfer_id: req.transfer_id,
+                    ok: false,
+                    message: msg,
+                    guest_path: None,
+                });
+            }
+        };
 
         let (rel_display, clean_rel) = match sanitize_rel_path(&req.rel_path) {
             Ok(v) => v,
@@ -169,7 +209,20 @@ impl FileTransferSession {
             }
         };
 
-        let target_path = self.base_dir.join(&clean_rel);
+        if let Err(msg) = verify_no_symlink_components(&canon_base, &clean_rel) {
+            warn!(
+                "Rejected symlink path traversal for vm={}: {:?} ({})",
+                self.vm_id, req.rel_path, msg
+            );
+            return Some(FileTransferAck {
+                transfer_id: req.transfer_id,
+                ok: false,
+                message: msg,
+                guest_path: None,
+            });
+        }
+
+        let target_path = canon_base.join(&clean_rel);
         let guest_path = format!("{GUEST_SHARE_MOUNT}/{rel_display}");
 
         if req.delete {
@@ -241,13 +294,47 @@ impl FileTransferSession {
             });
         }
 
+        // Verify the canonicalized parent directory remains strictly confined inside canon_base.
+        match fs::canonicalize(parent) {
+            Ok(canon_parent) if canon_parent.starts_with(&canon_base) => {}
+            Ok(_) => {
+                return Some(FileTransferAck {
+                    transfer_id: req.transfer_id,
+                    ok: false,
+                    message: "parent directory escapes share root".into(),
+                    guest_path: None,
+                });
+            }
+            Err(e) => {
+                return Some(FileTransferAck {
+                    transfer_id: req.transfer_id,
+                    ok: false,
+                    message: format!("failed to verify parent directory: {e}"),
+                    guest_path: None,
+                });
+            }
+        }
+
         let file_name = target_path
             .file_name()
             .and_then(|n| n.to_str())
             .unwrap_or("upload");
         let temp_path = parent.join(format!(".{file_name}.infinigpu-part-{}", req.transfer_id));
 
-        let file = match File::create(&temp_path) {
+        // Refuse to follow any pre-existing symlink at temp_path (remove_file unlinks without following).
+        if let Ok(meta) = fs::symlink_metadata(&temp_path) {
+            if meta.file_type().is_symlink() {
+                return Some(FileTransferAck {
+                    transfer_id: req.transfer_id,
+                    ok: false,
+                    message: "temp path must not be a symbolic link".into(),
+                    guest_path: None,
+                });
+            }
+            let _ = fs::remove_file(&temp_path);
+        }
+
+        let file = match OpenOptions::new().write(true).create_new(true).open(&temp_path) {
             Ok(f) => f,
             Err(e) => {
                 return Some(FileTransferAck {
@@ -348,6 +435,28 @@ impl FileTransferSession {
         let temp_path = entry.temp_path;
         let target_path = entry.target_path;
         drop(entry.file);
+
+        // Re-verify confinement and symlink safety immediately before atomic rename (TOCTOU defense).
+        let confined_ok = fs::canonicalize(&self.base_dir)
+            .ok()
+            .and_then(|canon_base| {
+                let parent = target_path.parent()?;
+                let canon_parent = fs::canonicalize(parent).ok()?;
+                let target_is_symlink = fs::symlink_metadata(&target_path)
+                    .map(|m| m.file_type().is_symlink())
+                    .unwrap_or(false);
+                Some(canon_parent.starts_with(&canon_base) && !target_is_symlink)
+            })
+            .unwrap_or(false);
+        if !confined_ok {
+            let _ = fs::remove_file(&temp_path);
+            return FileTransferAck {
+                transfer_id,
+                ok: false,
+                message: "target path failed confinement or symlink check".into(),
+                guest_path: None,
+            };
+        }
 
         if let Err(e) = fs::rename(&temp_path, &target_path) {
             let _ = fs::remove_file(&temp_path);
@@ -495,5 +604,82 @@ mod tests {
         assert!(!base.join("partial.dat").exists());
 
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn file_transfer_blocks_symlink_escape() {
+        use std::os::unix::fs::symlink;
+
+        let root = std::env::temp_dir().join(format!(
+            "infinigpu-file-symlink-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let base = root.join("share");
+        let outside = root.join("outside");
+        fs::create_dir_all(&base).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        let victim = outside.join("secret.txt");
+        fs::write(&victim, "keep-me").unwrap();
+
+        // Plant a symlink directory inside the share pointing outside.
+        symlink(&outside, base.join("escape_dir")).unwrap();
+        // Plant a symlink file inside the share pointing to an outside file.
+        symlink(&victim, base.join("escape_file.txt")).unwrap();
+        // Plant a symlink at the temp upload path pointing to an outside file.
+        symlink(&victim, base.join(".temp_target.txt.infinigpu-part-99")).unwrap();
+
+        let mut sess = FileTransferSession::with_base_dir("vm-sec".into(), base.clone(), 4096);
+
+        // 1. Upload through symlinked directory must be rejected.
+        let ack = sess
+            .handle_start(FileTransferStart {
+                transfer_id: 10,
+                rel_path: "escape_dir/pwn.txt".into(),
+                total_bytes: 5,
+                delete: false,
+            })
+            .expect("upload through symlink dir must return error ack");
+        assert!(!ack.ok);
+        assert!(!outside.join("pwn.txt").exists());
+
+        // 2. Delete through symlinked directory must be rejected.
+        let ack = sess
+            .handle_start(FileTransferStart {
+                transfer_id: 11,
+                rel_path: "escape_dir/secret.txt".into(),
+                total_bytes: 0,
+                delete: true,
+            })
+            .expect("delete through symlink dir must return error ack");
+        assert!(!ack.ok);
+        assert!(victim.exists());
+
+        // 3. Upload targeting a symlinked file must be rejected.
+        let ack = sess
+            .handle_start(FileTransferStart {
+                transfer_id: 12,
+                rel_path: "escape_file.txt".into(),
+                total_bytes: 5,
+                delete: false,
+            })
+            .expect("upload targeting symlink file must return error ack");
+        assert!(!ack.ok);
+        assert_eq!(fs::read_to_string(&victim).unwrap(), "keep-me");
+
+        // 4. Upload where temp file path is a pre-planted symlink must be rejected.
+        let ack = sess
+            .handle_start(FileTransferStart {
+                transfer_id: 99,
+                rel_path: "temp_target.txt".into(),
+                total_bytes: 5,
+                delete: false,
+            })
+            .expect("upload with symlinked temp path must return error ack");
+        assert!(!ack.ok);
+        assert_eq!(fs::read_to_string(&victim).unwrap(), "keep-me");
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

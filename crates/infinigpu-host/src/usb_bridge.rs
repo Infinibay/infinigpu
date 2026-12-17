@@ -33,12 +33,12 @@ pub fn host_dbus_dir() -> PathBuf {
 
 fn is_safe_vm_id(vm_id: &str) -> bool {
     !vm_id.is_empty()
-        && !vm_id.contains('/')
-        && !vm_id.contains('\\')
-        && !vm_id.contains('\0')
-        && vm_id != "."
-        && vm_id != ".."
+        && vm_id.len() <= 128
+        && !vm_id.starts_with('.')
         && !vm_id.contains("..")
+        && vm_id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_' || b == b'.')
 }
 
 /// Computes the Unix socket path `<dbus_dir>/<vm_id>-usb<slot>.sock` for a VM and slot.
@@ -139,6 +139,25 @@ impl UsbRedirSession {
         // Detach any existing connection on this slot before re-attaching.
         if let Some(prev) = self.slots.remove(&ctrl.slot) {
             prev.close();
+        }
+
+        // Refuse to follow symbolic links for the QEMU USB socket path.
+        if let Ok(meta) = std::fs::symlink_metadata(&sock_path) {
+            if meta.file_type().is_symlink() {
+                warn!(
+                    "Rejected symlink USB socket for vm={} slot={} ({})",
+                    self.vm_id,
+                    ctrl.slot,
+                    sock_path.display()
+                );
+                return UsbRedirControl {
+                    slot: ctrl.slot,
+                    action: UsbRedirAction::Error,
+                    vendor_id: ctrl.vendor_id,
+                    product_id: ctrl.product_id,
+                    label: Some("USB socket path must not be a symbolic link".into()),
+                };
+            }
         }
 
         let stream = match UnixStream::connect(&sock_path) {
@@ -340,7 +359,14 @@ mod tests {
             PathBuf::from("/tmp/infinigpu-dbus/vm-123-usb3.sock")
         );
         assert!(usb_socket_path(base, "vm-123", 4).is_err());
+        assert!(usb_socket_path(base, "vm-123", 255).is_err());
         assert!(usb_socket_path(base, "../escape", 0).is_err());
+        assert!(usb_socket_path(base, "..\\escape", 0).is_err());
+        assert!(usb_socket_path(base, "vm/sub", 0).is_err());
+        assert!(usb_socket_path(base, "vm\0id", 0).is_err());
+        assert!(usb_socket_path(base, ".hidden", 0).is_err());
+        assert!(usb_socket_path(base, "vm..id", 0).is_err());
+        assert!(usb_socket_path(base, "vm id", 0).is_err());
         assert!(usb_socket_path(base, "", 0).is_err());
     }
 
