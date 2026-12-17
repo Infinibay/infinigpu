@@ -1,5 +1,7 @@
+use crate::usb::parse_vid_pid;
 use clap::{Parser, ValueEnum};
 use infinigpu_proto::{parse_infinigpu_uri, VideoCodec};
+use std::path::PathBuf;
 use thiserror::Error;
 
 pub const DEFAULT_HOST: &str = "127.0.0.1";
@@ -11,6 +13,8 @@ pub const DEFAULT_HEADLESS_FRAMES: u64 = 60;
 pub enum CliError {
     #[error("invalid infinigpu URI: {0}")]
     InvalidUri(String),
+    #[error("invalid --usb device specification: {0}")]
+    InvalidUsbDevice(String),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -120,6 +124,26 @@ pub struct CliArgs {
     /// Maximum burst VRAM in MiB for elastic ballooning
     #[arg(long)]
     pub vram_max_mb: Option<u64>,
+
+    /// List connected USB devices (VID:PID, manufacturer/product, class) and exit
+    #[arg(long)]
+    pub list_usb: bool,
+
+    /// Redirect a local USB device (VID:PID hex, e.g. 045e:02ea) on connect (repeatable, max 2)
+    #[arg(long = "usb", value_name = "VID:PID")]
+    pub usb_devices: Vec<String>,
+
+    /// Upload a local file or folder into /mnt/client-share/ on connect (repeatable)
+    #[arg(long = "upload", value_name = "PATH")]
+    pub upload_paths: Vec<PathBuf>,
+
+    /// Continuously sync a local directory into /mnt/client-share/shared/ in the VM
+    #[arg(long = "share-dir", value_name = "DIR")]
+    pub share_dir: Option<PathBuf>,
+
+    /// Enable microphone forwarding on connect (toggle at runtime with Ctrl+Shift+M)
+    #[arg(long)]
+    pub mic: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -143,6 +167,10 @@ pub struct ClientConfig {
     pub ping_interval_ms: u64,
     pub timeout_secs: u64,
     pub launch_picker: bool,
+    pub usb_devices: Vec<(u16, u16)>,
+    pub upload_paths: Vec<PathBuf>,
+    pub share_dir: Option<PathBuf>,
+    pub mic_enabled: bool,
 }
 
 impl ClientConfig {
@@ -207,6 +235,12 @@ impl ClientConfig {
             None => None,
         };
 
+        let mut usb_devices = Vec::with_capacity(args.usb_devices.len());
+        for raw in &args.usb_devices {
+            let pair = parse_vid_pid(raw).map_err(CliError::InvalidUsbDevice)?;
+            usb_devices.push(pair);
+        }
+
         // Disable auto-reconnect when --no-reconnect or --headless is set.
         let auto_reconnect = !args.no_reconnect && !args.headless;
 
@@ -230,6 +264,10 @@ impl ClientConfig {
             ping_interval_ms: args.ping_interval_ms.max(50),
             timeout_secs: args.timeout_secs,
             launch_picker,
+            usb_devices,
+            upload_paths: args.upload_paths,
+            share_dir: args.share_dir,
+            mic_enabled: args.mic,
         })
     }
 
@@ -325,5 +363,33 @@ mod tests {
         ]))
         .unwrap();
         assert!(!with_headless.launch_picker);
+    }
+
+    #[test]
+    fn parses_usb_upload_share_and_mic_flags() {
+        let args = CliArgs::parse_from([
+            "infinigpu-client",
+            "--host",
+            "10.0.0.5",
+            "--usb",
+            "045e:02ea",
+            "--usb",
+            "046d:c52b",
+            "--upload",
+            "/tmp/a.txt",
+            "--upload",
+            "/tmp/dir",
+            "--share-dir",
+            "/tmp/shared",
+            "--mic",
+        ]);
+        let cfg = ClientConfig::from_args(args).unwrap();
+        assert_eq!(cfg.usb_devices, vec![(0x045e, 0x02ea), (0x046d, 0xc52b)]);
+        assert_eq!(
+            cfg.upload_paths,
+            vec![PathBuf::from("/tmp/a.txt"), PathBuf::from("/tmp/dir")]
+        );
+        assert_eq!(cfg.share_dir, Some(PathBuf::from("/tmp/shared")));
+        assert!(cfg.mic_enabled);
     }
 }

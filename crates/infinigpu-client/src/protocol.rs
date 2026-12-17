@@ -2,9 +2,10 @@ use crate::audio::AudioPlayer;
 use crate::cli::ClientConfig;
 use crate::stats::{validate_video_packet, ComputeVerifyReport, SessionMetrics};
 use infinigpu_proto::{
-    now_us, AudioPacket, AuthAck, AuthHello, ClientKind, CursorShapePacket, Frame, GpuRpcRequest,
-    GpuRpcResponse, InputEvent, MsgType, PingPong, ProtoError, VideoFramePacket, VramReclaimAck,
-    VramReclaimRequest,
+    encode_file_transfer_chunk, encode_usb_redir_data, now_us, AudioPacket, AuthAck, AuthHello,
+    ClientKind, CursorShapePacket, FileTransferAck, FileTransferEnd, FileTransferStart, Frame,
+    GpuRpcRequest, GpuRpcResponse, InputEvent, MsgType, PingPong, ProtoError, UsbRedirControl,
+    UsbRedirDataPacket, VideoFramePacket, VramReclaimAck, VramReclaimRequest,
 };
 use std::io::BufReader;
 use std::net::{TcpStream, ToSocketAddrs};
@@ -48,6 +49,12 @@ pub enum ServerEvent {
     VideoFrame(VideoFramePacket),
     CursorShape(CursorShapePacket),
     ClipboardUpdate(String),
+    FileTransferAck(FileTransferAck),
+    UsbRedirControl(UsbRedirControl),
+    UsbRedirData {
+        slot: u8,
+        data: Vec<u8>,
+    },
     Pong {
         pong: PingPong,
         received_us: u64,
@@ -124,6 +131,54 @@ impl ClientWriter {
     ) -> Result<(), ProtocolError> {
         let frame = Frame::json(MsgType::VramReclaimAck, seq, ack)?;
         self.send_frame(&frame)
+    }
+
+    pub fn send_audio_in(&self, pkt: &AudioPacket) -> Result<u32, ProtocolError> {
+        let seq = self.next_seq();
+        let frame = Frame::new(MsgType::AudioInPacket, seq, pkt.encode());
+        self.send_frame(&frame)?;
+        Ok(seq)
+    }
+
+    pub fn send_file_transfer_start(&self, msg: &FileTransferStart) -> Result<u32, ProtocolError> {
+        let seq = self.next_seq();
+        let frame = Frame::json(MsgType::FileTransferStart, seq, msg)?;
+        self.send_frame(&frame)?;
+        Ok(seq)
+    }
+
+    pub fn send_file_transfer_chunk(
+        &self,
+        transfer_id: u32,
+        data: &[u8],
+    ) -> Result<u32, ProtocolError> {
+        let seq = self.next_seq();
+        let payload = encode_file_transfer_chunk(transfer_id, data);
+        let frame = Frame::new(MsgType::FileTransferChunk, seq, payload);
+        self.send_frame(&frame)?;
+        Ok(seq)
+    }
+
+    pub fn send_file_transfer_end(&self, msg: &FileTransferEnd) -> Result<u32, ProtocolError> {
+        let seq = self.next_seq();
+        let frame = Frame::json(MsgType::FileTransferEnd, seq, msg)?;
+        self.send_frame(&frame)?;
+        Ok(seq)
+    }
+
+    pub fn send_usb_redir_control(&self, ctrl: &UsbRedirControl) -> Result<u32, ProtocolError> {
+        let seq = self.next_seq();
+        let frame = Frame::json(MsgType::UsbRedirControl, seq, ctrl)?;
+        self.send_frame(&frame)?;
+        Ok(seq)
+    }
+
+    pub fn send_usb_redir_data(&self, slot: u8, data: &[u8]) -> Result<u32, ProtocolError> {
+        let seq = self.next_seq();
+        let payload = encode_usb_redir_data(slot, data);
+        let frame = Frame::new(MsgType::UsbRedirData, seq, payload);
+        self.send_frame(&frame)?;
+        Ok(seq)
     }
 
     pub fn shutdown(&self) {
@@ -213,7 +268,7 @@ impl ClientConnection {
             seq: Arc::new(AtomicU32::new(2)),
         };
 
-        let (tx, rx) = mpsc::sync_channel::<ServerEvent>(8);
+        let (tx, rx) = mpsc::sync_channel::<ServerEvent>(64);
         let stop_flag = Arc::new(AtomicBool::new(false));
         let stop_clone = Arc::clone(&stop_flag);
         let reader_writer = writer.clone();
@@ -322,6 +377,48 @@ impl ClientConnection {
                                     let _ = tx.try_send(ServerEvent::ClipboardUpdate(text));
                                 }
                             }
+                            MsgType::FileTransferAck => {
+                                match serde_json::from_slice::<FileTransferAck>(&frame.payload) {
+                                    Ok(ack) => {
+                                        if tx.send(ServerEvent::FileTransferAck(ack)).is_err() {
+                                            break;
+                                        }
+                                    }
+                                    Err(e) => {
+                                        log::warn!("failed to decode FileTransferAck: {e}");
+                                    }
+                                }
+                            }
+                            MsgType::UsbRedirControl => {
+                                match serde_json::from_slice::<UsbRedirControl>(&frame.payload) {
+                                    Ok(ctrl) => {
+                                        if tx.send(ServerEvent::UsbRedirControl(ctrl)).is_err() {
+                                            break;
+                                        }
+                                    }
+                                    Err(e) => {
+                                        log::warn!("failed to decode UsbRedirControl: {e}");
+                                    }
+                                }
+                            }
+                            MsgType::UsbRedirData => {
+                                match UsbRedirDataPacket::decode_owned(frame.payload) {
+                                    Ok(pkt) => {
+                                        if tx
+                                            .send(ServerEvent::UsbRedirData {
+                                                slot: pkt.slot,
+                                                data: pkt.data,
+                                            })
+                                            .is_err()
+                                        {
+                                            break;
+                                        }
+                                    }
+                                    Err(e) => {
+                                        log::debug!("failed to decode UsbRedirDataPacket: {e}");
+                                    }
+                                }
+                            }
                             other => {
                                 log::debug!("ignoring unexpected server message: {other:?}");
                             }
@@ -423,7 +520,11 @@ fn wait_for_rpc_response(
                 let valid = validate_video_packet(&pkt).is_ok();
                 metrics.record_frame(&pkt, valid);
             }
-            Ok(ServerEvent::CursorShape(_)) | Ok(ServerEvent::ClipboardUpdate(_)) => {}
+            Ok(ServerEvent::CursorShape(_))
+            | Ok(ServerEvent::ClipboardUpdate(_))
+            | Ok(ServerEvent::FileTransferAck(_))
+            | Ok(ServerEvent::UsbRedirControl(_))
+            | Ok(ServerEvent::UsbRedirData { .. }) => {}
             Ok(ServerEvent::Pong { pong, received_us }) => {
                 metrics.record_rtt(received_us.saturating_sub(pong.client_ts_us));
             }

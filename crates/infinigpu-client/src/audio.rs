@@ -1,10 +1,11 @@
+use crate::protocol::ClientWriter;
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{SampleFormat, StreamConfig};
-use infinigpu_proto::{AudioCodec, AudioPacket};
+use infinigpu_proto::{now_us, AudioCodec, AudioPacket};
 use log::{debug, info, warn};
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{mpsc, Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
@@ -288,4 +289,245 @@ fn run_audio_thread(
 
     active.store(false, Ordering::Relaxed);
     drop(stream);
+}
+
+const CAPTURE_TARGET_RATE: u32 = 48_000;
+const CAPTURE_TARGET_CHANNELS: u8 = 2;
+/// 20ms of 48 kHz stereo S16LE = 960 frames * 2 ch * 2 bytes = 3840 bytes.
+const CAPTURE_CHUNK_BYTES: usize = 960 * 2 * 2;
+
+/// Cross-platform microphone capture backed by `cpal`, converting audio to
+/// 48 kHz stereo PCM S16LE and streaming `MsgType::AudioInPacket` frames.
+pub struct AudioCapture {
+    enabled: Arc<AtomicBool>,
+    stop: Arc<AtomicBool>,
+    handle: Option<JoinHandle<()>>,
+}
+
+impl AudioCapture {
+    pub fn start(initially_enabled: bool, writer: ClientWriter) -> Arc<Self> {
+        let enabled = Arc::new(AtomicBool::new(initially_enabled));
+        let stop = Arc::new(AtomicBool::new(false));
+        let en_c = Arc::clone(&enabled);
+        let stop_c = Arc::clone(&stop);
+
+        let handle = thread::Builder::new()
+            .name("infinigpu-mic".into())
+            .spawn(move || run_capture_thread(en_c, stop_c, writer))
+            .ok();
+
+        Arc::new(Self {
+            enabled,
+            stop,
+            handle,
+        })
+    }
+
+    #[allow(dead_code)]
+    pub fn is_enabled(&self) -> bool {
+        self.enabled.load(Ordering::Relaxed)
+    }
+
+    pub fn toggle(&self) -> bool {
+        let prev = self.enabled.fetch_xor(true, Ordering::SeqCst);
+        let now = !prev;
+        info!("InfiniGPU microphone forwarding enabled={now}");
+        now
+    }
+}
+
+impl Drop for AudioCapture {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+/// Converts interleaved `f32` samples from `(src_rate, src_ch)` into 48 kHz stereo S16LE bytes.
+fn resample_to_48k_stereo_s16le(samples: &[f32], src_rate: u32, src_ch: usize) -> Vec<u8> {
+    if src_ch == 0 || src_rate == 0 || samples.len() < src_ch {
+        return Vec::new();
+    }
+    let in_frames = samples.len() / src_ch;
+    let target_rate = CAPTURE_TARGET_RATE as usize;
+    let src_rate_usize = src_rate as usize;
+    let out_frames = if src_rate_usize == target_rate {
+        in_frames
+    } else {
+        ((in_frames as u64 * target_rate as u64) / src_rate_usize as u64).max(1) as usize
+    };
+
+    let mut out = Vec::with_capacity(out_frames * 4);
+    let ratio = src_rate_usize as f64 / target_rate as f64;
+
+    for out_f in 0..out_frames {
+        let src_pos = if src_rate_usize == target_rate {
+            out_f as f64
+        } else {
+            out_f as f64 * ratio
+        };
+        let idx0 = (src_pos as usize).min(in_frames - 1);
+        let idx1 = (idx0 + 1).min(in_frames - 1);
+        let frac = (src_pos - idx0 as f64) as f32;
+
+        let (l, r) = if src_ch == 1 {
+            let s0 = samples[idx0];
+            let s1 = samples[idx1];
+            let s = s0 + (s1 - s0) * frac;
+            (s, s)
+        } else {
+            let l0 = samples[idx0 * src_ch];
+            let l1 = samples[idx1 * src_ch];
+            let r0 = samples[idx0 * src_ch + 1];
+            let r1 = samples[idx1 * src_ch + 1];
+            (l0 + (l1 - l0) * frac, r0 + (r1 - r0) * frac)
+        };
+
+        let li = (l.clamp(-1.0, 1.0) * 32767.0) as i16;
+        let ri = (r.clamp(-1.0, 1.0) * 32767.0) as i16;
+        out.extend_from_slice(&li.to_le_bytes());
+        out.extend_from_slice(&ri.to_le_bytes());
+    }
+    out
+}
+
+fn run_capture_thread(
+    enabled: Arc<AtomicBool>,
+    stop: Arc<AtomicBool>,
+    writer: ClientWriter,
+) {
+    while !stop.load(Ordering::Relaxed) {
+        if !enabled.load(Ordering::Relaxed) {
+            thread::sleep(Duration::from_millis(50));
+            continue;
+        }
+
+        let host = cpal::default_host();
+        let Some(device) = host.default_input_device() else {
+            warn!("InfiniGPU mic: no default input device available");
+            enabled.store(false, Ordering::Relaxed);
+            continue;
+        };
+        let supported = match device.default_input_config() {
+            Ok(cfg) => cfg,
+            Err(e) => {
+                warn!("InfiniGPU mic: failed to query input config: {e}");
+                enabled.store(false, Ordering::Relaxed);
+                continue;
+            }
+        };
+
+        let sample_format = supported.sample_format();
+        let config: StreamConfig = supported.into();
+        let src_rate = config.sample_rate.0;
+        let src_ch = config.channels as usize;
+
+        let (pcm_tx, pcm_rx) = mpsc::sync_channel::<Vec<u8>>(16);
+        let err_fn = |err| debug!("InfiniGPU mic stream error: {err}");
+
+        let stream = match sample_format {
+            SampleFormat::F32 => {
+                let tx = pcm_tx.clone();
+                device.build_input_stream(
+                    &config,
+                    move |data: &[f32], _| {
+                        let bytes = resample_to_48k_stereo_s16le(data, src_rate, src_ch);
+                        if !bytes.is_empty() {
+                            let _ = tx.try_send(bytes);
+                        }
+                    },
+                    err_fn,
+                    None,
+                )
+            }
+            SampleFormat::I16 => {
+                let tx = pcm_tx.clone();
+                device.build_input_stream(
+                    &config,
+                    move |data: &[i16], _| {
+                        let f32_buf: Vec<f32> = data.iter().map(|&s| s as f32 / 32768.0).collect();
+                        let bytes = resample_to_48k_stereo_s16le(&f32_buf, src_rate, src_ch);
+                        if !bytes.is_empty() {
+                            let _ = tx.try_send(bytes);
+                        }
+                    },
+                    err_fn,
+                    None,
+                )
+            }
+            SampleFormat::U16 => {
+                let tx = pcm_tx.clone();
+                device.build_input_stream(
+                    &config,
+                    move |data: &[u16], _| {
+                        let f32_buf: Vec<f32> = data
+                            .iter()
+                            .map(|&s| (s as f32 / u16::MAX as f32) * 2.0 - 1.0)
+                            .collect();
+                        let bytes = resample_to_48k_stereo_s16le(&f32_buf, src_rate, src_ch);
+                        if !bytes.is_empty() {
+                            let _ = tx.try_send(bytes);
+                        }
+                    },
+                    err_fn,
+                    None,
+                )
+            }
+            other => {
+                warn!("InfiniGPU mic: unsupported sample format {other:?}");
+                enabled.store(false, Ordering::Relaxed);
+                continue;
+            }
+        };
+
+        let stream = match stream {
+            Ok(s) => s,
+            Err(e) => {
+                warn!("InfiniGPU mic: failed to build input stream: {e}");
+                enabled.store(false, Ordering::Relaxed);
+                continue;
+            }
+        };
+
+        if let Err(e) = stream.play() {
+            warn!("InfiniGPU mic: failed to start input stream: {e}");
+            enabled.store(false, Ordering::Relaxed);
+            continue;
+        }
+
+        info!(
+            "InfiniGPU mic capture active ({}ch, {}Hz, {:?} -> 2ch, 48000Hz S16LE)",
+            config.channels, config.sample_rate.0, sample_format
+        );
+
+        let mut accum: Vec<u8> = Vec::with_capacity(CAPTURE_CHUNK_BYTES * 2);
+        while !stop.load(Ordering::Relaxed) && enabled.load(Ordering::Relaxed) {
+            match pcm_rx.recv_timeout(Duration::from_millis(50)) {
+                Ok(chunk) => {
+                    accum.extend_from_slice(&chunk);
+                    while accum.len() >= CAPTURE_CHUNK_BYTES {
+                        let data: Vec<u8> = accum.drain(..CAPTURE_CHUNK_BYTES).collect();
+                        let pkt = AudioPacket {
+                            codec: AudioCodec::PcmS16Le,
+                            channels: CAPTURE_TARGET_CHANNELS,
+                            sample_rate: CAPTURE_TARGET_RATE,
+                            timestamp_us: now_us(),
+                            data,
+                        };
+                        if let Err(e) = writer.send_audio_in(&pkt) {
+                            debug!("InfiniGPU mic send error: {e}");
+                            break;
+                        }
+                    }
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            }
+        }
+
+        drop(stream);
+        info!("InfiniGPU mic capture paused/stopped");
+    }
 }

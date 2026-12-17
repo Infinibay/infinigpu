@@ -1,3 +1,4 @@
+use crate::file_bridge::FileTransferSession;
 use crate::nvenc_encoder::{
     generate_test_frame_bgra, EncoderStatsSnapshot, ExternalFrameSlot, GlobalEncoderStats,
     NvencEncoder,
@@ -6,10 +7,13 @@ use crate::rfb_bridge::{
     probe_rfb_reachable, scale_bgra_nearest, BridgeStatus, DisplayBridge, VmBridgeRegistry,
 };
 use crate::spice_audio::{derive_spice_addr_from_rfb, SpiceAudioRegistry};
+use crate::usb_bridge::UsbRedirSession;
 use crate::vulkan_engine::VulkanEngine;
 use infinigpu_proto::{
-    now_us, verify_ticket, AuthAck, AuthHello, ClientKind, Frame, GpuRpcRequest, GpuRpcResponse,
-    GpuTelemetryEntry, InputEvent, MsgType, PingPong, VideoCodec, VideoFramePacket, VramReclaimAck,
+    decode_file_transfer_chunk, decode_usb_redir_data, now_us, verify_ticket, AudioPacket,
+    AuthAck, AuthHello, ClientKind, FileTransferAck, FileTransferEnd, FileTransferStart, Frame,
+    GpuRpcRequest, GpuRpcResponse, GpuTelemetryEntry, InputEvent, MsgType, PingPong,
+    UsbRedirAction, UsbRedirControl, VideoCodec, VideoFramePacket, VramReclaimAck,
     VramReclaimRequest,
 };
 use log::{debug, error, info, warn};
@@ -1158,7 +1162,13 @@ fn handle_viewer_session(
         }
     });
 
-    // Reader loop: concurrently handle InputEvent, Ping, and GpuRpcRequest.
+    let mut usb_session = UsbRedirSession::new(vm_id.clone(), writer.clone(), video_seq.clone());
+    let mut file_session = FileTransferSession::new(vm_id.clone());
+    let mut audio_in_packets: u64 = 0;
+    let mut audio_in_unsupported_logged = false;
+
+    // Reader loop: concurrently handle InputEvent, AudioInPacket, USB redir,
+    // FileTransfer, Ping, and GpuRpcRequest.
     let read_result = loop {
         match Frame::read_from(&mut reader_stream) {
             Ok(frame) => match frame.msg_type {
@@ -1179,6 +1189,102 @@ fn handle_viewer_session(
                             bridge.send_input(&evt);
                         } else {
                             debug!("Viewer input event: {:?}", evt);
+                        }
+                    }
+                }
+                MsgType::AudioInPacket => {
+                    if let Ok(pkt) = AudioPacket::decode_owned(frame.payload) {
+                        audio_in_packets = audio_in_packets.saturating_add(1);
+                        let delivered = state
+                            .bridges
+                            .get(&vm_id)
+                            .map(|b| b.send_audio_in(&pkt))
+                            .unwrap_or(false);
+                        if !delivered && !audio_in_unsupported_logged {
+                            audio_in_unsupported_logged = true;
+                            debug!(
+                                "Viewer mic AudioInPacket received for vm={} ({}Hz {}ch), \
+                                 but active display bridge does not support D-Bus audio-in",
+                                vm_id, pkt.sample_rate, pkt.channels
+                            );
+                        }
+                    }
+                }
+                MsgType::UsbRedirControl => {
+                    let reply = match serde_json::from_slice::<UsbRedirControl>(&frame.payload) {
+                        Ok(ctrl) => usb_session.handle_control(ctrl),
+                        Err(e) => UsbRedirControl {
+                            slot: 0,
+                            action: UsbRedirAction::Error,
+                            vendor_id: None,
+                            product_id: None,
+                            label: Some(format!("invalid UsbRedirControl payload: {e}")),
+                        },
+                    };
+                    if let Ok(resp_frame) = Frame::json(MsgType::UsbRedirControl, frame.seq, &reply) {
+                        let mut w = writer.lock().map_err(|_| "writer lock".to_string())?;
+                        if resp_frame.write_to(&mut *w).is_err() {
+                            break Ok(());
+                        }
+                    }
+                }
+                MsgType::UsbRedirData => {
+                    if let Ok((slot, data)) = decode_usb_redir_data(&frame.payload) {
+                        usb_session.handle_data(slot, data);
+                    }
+                }
+                MsgType::FileTransferStart => {
+                    let ack_opt = match serde_json::from_slice::<FileTransferStart>(&frame.payload) {
+                        Ok(req) => file_session.handle_start(req),
+                        Err(e) => Some(FileTransferAck {
+                            transfer_id: 0,
+                            ok: false,
+                            message: format!("invalid FileTransferStart payload: {e}"),
+                            guest_path: None,
+                        }),
+                    };
+                    if let Some(ack) = ack_opt {
+                        if let Ok(ack_frame) = Frame::json(MsgType::FileTransferAck, frame.seq, &ack) {
+                            let mut w = writer.lock().map_err(|_| "writer lock".to_string())?;
+                            if ack_frame.write_to(&mut *w).is_err() {
+                                break Ok(());
+                            }
+                        }
+                    }
+                }
+                MsgType::FileTransferChunk => {
+                    let ack_opt = match decode_file_transfer_chunk(&frame.payload) {
+                        Ok((transfer_id, data)) => file_session.handle_chunk(transfer_id, data),
+                        Err(e) => Some(FileTransferAck {
+                            transfer_id: 0,
+                            ok: false,
+                            message: format!("invalid FileTransferChunk payload: {e}"),
+                            guest_path: None,
+                        }),
+                    };
+                    if let Some(ack) = ack_opt {
+                        if let Ok(ack_frame) = Frame::json(MsgType::FileTransferAck, frame.seq, &ack) {
+                            let mut w = writer.lock().map_err(|_| "writer lock".to_string())?;
+                            if ack_frame.write_to(&mut *w).is_err() {
+                                break Ok(());
+                            }
+                        }
+                    }
+                }
+                MsgType::FileTransferEnd => {
+                    let ack = match serde_json::from_slice::<FileTransferEnd>(&frame.payload) {
+                        Ok(req) => file_session.handle_end(req.transfer_id),
+                        Err(e) => FileTransferAck {
+                            transfer_id: 0,
+                            ok: false,
+                            message: format!("invalid FileTransferEnd payload: {e}"),
+                            guest_path: None,
+                        },
+                    };
+                    if let Ok(ack_frame) = Frame::json(MsgType::FileTransferAck, frame.seq, &ack) {
+                        let mut w = writer.lock().map_err(|_| "writer lock".to_string())?;
+                        if ack_frame.write_to(&mut *w).is_err() {
+                            break Ok(());
                         }
                     }
                 }
@@ -1218,6 +1324,15 @@ fn handle_viewer_session(
             Err(_) => break Ok(()),
         }
     };
+
+    if audio_in_packets > 0 {
+        debug!(
+            "Viewer session ended for vm={} after {} AudioInPacket(s)",
+            vm_id, audio_in_packets
+        );
+    }
+    drop(usb_session);
+    drop(file_session);
 
     stop.store(true, Ordering::Relaxed);
     let _ = video_thread.join();

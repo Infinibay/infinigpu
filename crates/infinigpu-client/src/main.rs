@@ -3,12 +3,14 @@ mod audio;
 mod cli;
 mod clipboard;
 mod decoder;
+mod files;
 mod grab;
 mod gui;
 mod launcher;
 mod protocol;
 mod stats;
 mod ui;
+mod usb;
 
 use clap::Parser;
 use cli::{CliArgs, ClientConfig, DEFAULT_HEADLESS_FRAMES};
@@ -126,7 +128,10 @@ pub fn run_headless(cfg: &ClientConfig) -> SessionReport {
             }
             Ok(ServerEvent::GpuRpcResponse(_))
             | Ok(ServerEvent::CursorShape(_))
-            | Ok(ServerEvent::ClipboardUpdate(_)) => {}
+            | Ok(ServerEvent::ClipboardUpdate(_))
+            | Ok(ServerEvent::FileTransferAck(_))
+            | Ok(ServerEvent::UsbRedirControl(_))
+            | Ok(ServerEvent::UsbRedirData { .. }) => {}
             Ok(ServerEvent::Disconnected(reason)) => {
                 if metrics.frames_received < target_frames {
                     error = Some(format!(
@@ -192,6 +197,29 @@ fn main() -> ExitCode {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or(default_log))
         .format_timestamp_millis()
         .init();
+
+    if args.list_usb {
+        let devices = usb::list_usb_devices();
+        if devices.is_empty() {
+            println!("No non-hub USB devices found.");
+        } else {
+            println!(
+                "{:<11} {:<9} {:<16} {}",
+                "VID:PID", "BUS:ADDR", "CLASS", "DEVICE"
+            );
+            for dev in devices {
+                println!(
+                    "{:<11} {:03}:{:03}   {:<16} {}",
+                    dev.vid_pid_string(),
+                    dev.bus,
+                    dev.address,
+                    dev.class_name(),
+                    dev.display_name()
+                );
+            }
+        }
+        return ExitCode::SUCCESS;
+    }
 
     let cfg = match ClientConfig::from_args(args) {
         Ok(c) => c,
@@ -402,6 +430,10 @@ mod tests {
             ping_interval_ms: 200,
             timeout_secs: 10,
             launch_picker: false,
+            usb_devices: Vec::new(),
+            upload_paths: Vec::new(),
+            share_dir: None,
+            mic_enabled: false,
         };
 
         let report = run_headless(&cfg);

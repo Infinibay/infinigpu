@@ -1,11 +1,13 @@
-use crate::audio::AudioPlayer;
+use crate::audio::{AudioCapture, AudioPlayer};
 use crate::cli::ClientConfig;
 use crate::clipboard::ClipboardSync;
 use crate::decoder::{DecodedFrame, FrameDecoder};
+use crate::files::{upload_path, DirShareWatcher};
 use crate::grab::KeyboardGrabber;
 use crate::protocol::{run_compute_verification, ClientConnection, ClientWriter, ServerEvent};
 use crate::stats::{validate_video_packet, ComputeVerifyReport, SessionMetrics, SessionReport};
 use crate::ui::{draw_text, fill_rect_alpha, fill_rounded_rect, measure_text, stroke_rect, Rect};
+use crate::usb::{UsbRedirManager, MAX_USB_SLOTS};
 use infinigpu_proto::{AuthAck, CursorShapePacket, InputEvent};
 use softbuffer::{Context, Surface};
 use std::collections::{HashSet, VecDeque};
@@ -24,11 +26,14 @@ use winit::window::{Cursor, CursorIcon, CustomCursor, Fullscreen, Window, Window
 const BAR_HEIGHT: i32 = 34;
 const BAR_REVEAL_ZONE_Y: f64 = 8.0;
 const AUTO_RESIZE_DEBOUNCE: Duration = Duration::from_millis(250);
+const STATUS_NOTICE_DURATION: Duration = Duration::from_secs(4);
 
 #[derive(Debug, Clone)]
 pub enum ViewerSignal {
     FrameReady,
     UpdateTitle(String),
+    StatusNotice(String),
+    ClearStatusNotice,
     CursorShape(CursorShapePacket),
     SessionFinished,
     ReleaseGrab,
@@ -74,6 +79,8 @@ struct SharedGuiState {
     latest_frame: Mutex<Option<Arc<DecodedFrame>>>,
     writer: Mutex<Option<ClientWriter>>,
     audio: Mutex<Option<Arc<AudioPlayer>>>,
+    mic: Mutex<Option<Arc<AudioCapture>>>,
+    transfer_id: Arc<AtomicU32>,
     clipboard: Arc<ClipboardSync>,
     metrics: Mutex<SessionMetrics>,
     stream_size: Mutex<(u16, u16)>,
@@ -112,6 +119,8 @@ pub struct ViewerController {
     bar_cursor_override: bool,
     scroll_accum_x: f64,
     scroll_accum_y: f64,
+    mic_enabled: bool,
+    status_notice: Option<(String, Instant)>,
 }
 
 impl ViewerController {
@@ -120,11 +129,14 @@ impl ViewerController {
         from_launcher: bool,
         signal_fn: Arc<dyn Fn(ViewerSignal) + Send + Sync>,
     ) -> Result<Self, String> {
+        let mic_enabled = cfg.mic_enabled;
         let stop_flag = Arc::new(AtomicBool::new(false));
         let shared = Arc::new(SharedGuiState {
             latest_frame: Mutex::new(None),
             writer: Mutex::new(None),
             audio: Mutex::new(None),
+            mic: Mutex::new(None),
+            transfer_id: Arc::new(AtomicU32::new(1)),
             clipboard: Arc::new(ClipboardSync::new()),
             metrics: Mutex::new(SessionMetrics::new()),
             stream_size: Mutex::new((cfg.width.unwrap_or(1280), cfg.height.unwrap_or(720))),
@@ -174,18 +186,27 @@ impl ViewerController {
             bar_cursor_override: false,
             scroll_accum_x: 0.0,
             scroll_accum_y: 0.0,
+            mic_enabled,
+            status_notice: None,
         })
     }
 
     pub fn current_title(&self) -> String {
-        if self.grabber.is_active() {
-            format!(
-                "{} [GRABBED — Right Ctrl or Ctrl+Alt+G to release]",
-                self.base_title
-            )
-        } else {
-            self.base_title.clone()
+        let mut title = self.base_title.clone();
+        if self.mic_enabled {
+            title.push_str(" [MIC]");
         }
+        if let Some((ref notice, expires)) = self.status_notice {
+            if Instant::now() < expires {
+                title.push_str(" [");
+                title.push_str(notice);
+                title.push(']');
+            }
+        }
+        if self.grabber.is_active() {
+            title.push_str(" [GRABBED — Right Ctrl or Ctrl+Alt+G to release]");
+        }
+        title
     }
 
     fn apply_title(&self, window: Option<&Window>) {
@@ -370,6 +391,16 @@ impl ViewerController {
                 self.apply_title(window);
                 ViewerAction::Continue
             }
+            ViewerSignal::StatusNotice(notice) => {
+                self.status_notice = Some((notice, Instant::now() + STATUS_NOTICE_DURATION));
+                self.apply_title(window);
+                ViewerAction::Continue
+            }
+            ViewerSignal::ClearStatusNotice => {
+                self.status_notice = None;
+                self.apply_title(window);
+                ViewerAction::Continue
+            }
             ViewerSignal::CursorShape(pkt) => {
                 if pkt.visible && pkt.width > 0 && pkt.height > 0 {
                     match CustomCursor::from_rgba(
@@ -408,20 +439,34 @@ impl ViewerController {
     }
 
     pub fn about_to_wait(&mut self) -> Option<Instant> {
+        let now = Instant::now();
+        let mut earliest: Option<Instant> = None;
+
         if let Some((deadline, w, h)) = self.pending_auto_resize {
-            if Instant::now() >= deadline {
+            if now >= deadline {
                 self.pending_auto_resize = None;
                 self.send_input(InputEvent::Resize {
                     width: w,
                     height: h,
                 });
-                None
             } else {
-                Some(deadline)
+                earliest = Some(deadline);
             }
-        } else {
-            None
         }
+
+        if let Some((_, expires)) = self.status_notice {
+            if now >= expires {
+                self.status_notice = None;
+                (self.signal_fn)(ViewerSignal::ClearStatusNotice);
+            } else {
+                earliest = Some(match earliest {
+                    Some(prev) => prev.min(expires),
+                    None => expires,
+                });
+            }
+        }
+
+        earliest
     }
 
     pub fn handle_window_event(&mut self, event: &WindowEvent, window: &Window) -> ViewerAction {
@@ -607,11 +652,67 @@ impl ViewerController {
                 self.release_all_keys();
                 ViewerAction::RequestRedraw
             }
+            WindowEvent::DroppedFile(path) => {
+                let path = path.clone();
+                let writer = self.shared.writer.lock().ok().and_then(|g| g.clone());
+                if let Some(writer) = writer {
+                    let transfer_id = Arc::clone(&self.shared.transfer_id);
+                    let sig = Arc::clone(&self.signal_fn);
+                    let display_name = path
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or("file")
+                        .to_string();
+                    sig(ViewerSignal::StatusNotice(format!(
+                        "Uploading {display_name}..."
+                    )));
+                    let _ = thread::Builder::new()
+                        .name("infinigpu-drop-upload".into())
+                        .spawn(move || match upload_path(&path, None, &transfer_id, &writer) {
+                            Ok(count) => {
+                                log::info!(
+                                    "Drag-and-drop upload finished: {} ({count} file(s))",
+                                    path.display()
+                                );
+                                sig(ViewerSignal::StatusNotice(format!(
+                                    "Uploaded {display_name}"
+                                )));
+                            }
+                            Err(e) => {
+                                log::warn!("Drag-and-drop upload failed for '{}': {e}", path.display());
+                                sig(ViewerSignal::StatusNotice(format!(
+                                    "Upload failed: {display_name}"
+                                )));
+                            }
+                        });
+                } else {
+                    log::warn!(
+                        "Dropped file '{}' ignored: not connected to host",
+                        path.display()
+                    );
+                }
+                ViewerAction::Continue
+            }
             WindowEvent::KeyboardInput { event, .. } => {
                 // Local viewer hotkeys (handled before forwarding to VM):
                 if event.state == ElementState::Pressed && !event.repeat {
                     let ctrl_alt = self.modifiers.control_key() && self.modifiers.alt_key();
+                    let ctrl_shift = self.modifiers.control_key()
+                        && self.modifiers.shift_key()
+                        && !self.modifiers.alt_key();
                     match event.physical_key {
+                        // Ctrl+Shift+M: toggle microphone forwarding
+                        PhysicalKey::Code(KeyCode::KeyM) if ctrl_shift => {
+                            if let Ok(guard) = self.shared.mic.lock() {
+                                if let Some(mic) = guard.as_ref() {
+                                    self.mic_enabled = mic.toggle();
+                                } else {
+                                    self.mic_enabled = !self.mic_enabled;
+                                }
+                            }
+                            self.apply_title(Some(window));
+                            return ViewerAction::RequestRedraw;
+                        }
                         // Ctrl+Alt+M: toggle overlay bar pin
                         PhysicalKey::Code(KeyCode::KeyM) if ctrl_alt => {
                             self.bar_pinned = !self.bar_pinned;
@@ -1311,6 +1412,7 @@ fn network_worker(
     let mut final_error: Option<String> = None;
     let mut backoff_ms: u64 = 250;
     let ping_interval = Duration::from_millis(cfg.ping_interval_ms);
+    let mut initial_uploads_done = false;
 
     'outer: while !stop_flag.load(Ordering::Relaxed) {
         let mut conn = match ClientConnection::connect(&cfg) {
@@ -1348,6 +1450,65 @@ fn network_worker(
         if let Ok(mut a) = shared.audio.lock() {
             *a = Some(conn.audio.clone());
         }
+
+        // Start microphone capture (active immediately if --mic was passed, or toggled via Ctrl+Shift+M).
+        let mic_capture = AudioCapture::start(cfg.mic_enabled, conn.writer.clone());
+        if let Ok(mut m) = shared.mic.lock() {
+            *m = Some(Arc::clone(&mic_capture));
+        }
+
+        // Attach any CLI-requested USB devices (--usb VID:PID, up to MAX_USB_SLOTS).
+        let mut usb_mgr = UsbRedirManager::new();
+        for (idx, &(vid, pid)) in cfg.usb_devices.iter().take(MAX_USB_SLOTS).enumerate() {
+            match usb_mgr.attach(idx as u8, vid, pid, conn.writer.clone()) {
+                Ok(label) => {
+                    log::info!("Redirecting USB {vid:04x}:{pid:04x} ({label}) on slot {idx}");
+                }
+                Err(e) => {
+                    log::warn!("Failed to redirect USB {vid:04x}:{pid:04x} on slot {idx}: {e}");
+                }
+            }
+        }
+        if cfg.usb_devices.len() > MAX_USB_SLOTS {
+            log::warn!(
+                "Only the first {MAX_USB_SLOTS} --usb devices are redirected ({} requested)",
+                cfg.usb_devices.len()
+            );
+        }
+
+        // Upload any CLI-requested files/folders (--upload PATH) once on first connect.
+        if !initial_uploads_done && !cfg.upload_paths.is_empty() {
+            initial_uploads_done = true;
+            let paths = cfg.upload_paths.clone();
+            let writer = conn.writer.clone();
+            let transfer_id = Arc::clone(&shared.transfer_id);
+            let sig = Arc::clone(&signal_fn);
+            let _ = thread::Builder::new()
+                .name("infinigpu-cli-upload".into())
+                .spawn(move || {
+                    let mut total_files = 0usize;
+                    for p in &paths {
+                        match upload_path(p, None, &transfer_id, &writer) {
+                            Ok(n) => total_files += n,
+                            Err(e) => log::warn!("--upload '{}' failed: {e}", p.display()),
+                        }
+                    }
+                    if total_files > 0 {
+                        sig(ViewerSignal::StatusNotice(format!(
+                            "Uploaded {total_files} file(s)"
+                        )));
+                    }
+                });
+        }
+
+        // Start continuous directory sync (--share-dir DIR) if configured.
+        let _dir_watcher = cfg.share_dir.as_ref().map(|dir| {
+            DirShareWatcher::start(
+                dir.clone(),
+                Arc::clone(&shared.transfer_id),
+                conn.writer.clone(),
+            )
+        });
 
         signal_fn(ViewerSignal::UpdateTitle(format!(
             "InfiniGPU - {} ({:?} {}x{}@{}fps)",
@@ -1412,6 +1573,46 @@ fn network_worker(
                 Ok(ServerEvent::ClipboardUpdate(text)) => {
                     shared.clipboard.apply_from_guest(text);
                 }
+                Ok(ServerEvent::FileTransferAck(ack)) => {
+                    if ack.ok {
+                        log::info!(
+                            "File transfer #{} completed: {} ({})",
+                            ack.transfer_id,
+                            ack.guest_path.as_deref().unwrap_or("/mnt/client-share"),
+                            ack.message
+                        );
+                        let short = ack
+                            .guest_path
+                            .as_deref()
+                            .and_then(|p| p.rsplit('/').next())
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or("file");
+                        signal_fn(ViewerSignal::StatusNotice(format!("Uploaded {short}")));
+                    } else {
+                        log::warn!(
+                            "File transfer #{} failed: {}",
+                            ack.transfer_id,
+                            ack.message
+                        );
+                        signal_fn(ViewerSignal::StatusNotice(format!(
+                            "Upload error: {}",
+                            ack.message
+                        )));
+                    }
+                }
+                Ok(ServerEvent::UsbRedirControl(ctrl)) => {
+                    log::info!(
+                        "USB redir control from host: slot={} action={:?} vid={:?} pid={:?} label={:?}",
+                        ctrl.slot,
+                        ctrl.action,
+                        ctrl.vendor_id,
+                        ctrl.product_id,
+                        ctrl.label
+                    );
+                }
+                Ok(ServerEvent::UsbRedirData { slot, data }) => {
+                    usb_mgr.handle_host_data(slot, &data);
+                }
                 Ok(ServerEvent::Pong { pong, received_us }) => {
                     let rtt = received_us.saturating_sub(pong.client_ts_us);
                     shared.latest_rtt_us.store(rtt, Ordering::Relaxed);
@@ -1455,6 +1656,9 @@ fn network_worker(
     }
     if let Ok(mut a) = shared.audio.lock() {
         *a = None;
+    }
+    if let Ok(mut m) = shared.mic.lock() {
+        *m = None;
     }
     signal_fn(ViewerSignal::SessionFinished);
 

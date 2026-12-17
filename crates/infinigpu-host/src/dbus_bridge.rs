@@ -15,9 +15,10 @@ use infinigpu_proto::{
 };
 use log::{debug, info, warn};
 use qemu_display::{
-    Audio, AudioOutHandler, Console, ConsoleListenerHandler, Cursor, MouseButton, MouseSet,
-    PCMInfo, Scanout, ScanoutDMABUF, Update, UpdateDMABUF, Volume,
+    Audio, AudioInHandler, AudioOutHandler, Console, ConsoleListenerHandler, Cursor, MouseButton,
+    MouseSet, PCMInfo, Scanout, ScanoutDMABUF, Update, UpdateDMABUF, Volume,
 };
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread::{self, JoinHandle};
@@ -25,6 +26,9 @@ use std::time::Duration;
 
 /// Callback invoked whenever QEMU `-audiodev dbus` emits a PCM audio chunk.
 pub type AudioPublishFn = Arc<dyn Fn(AudioPacket) + Send + Sync>;
+
+/// Maximum queued microphone PCM bytes (~1s of 48kHz stereo S16LE).
+const MAX_AUDIO_IN_BUFFER_BYTES: usize = 48_000 * 2 * 2;
 
 struct ListenerImpl {
     slot: ExternalFrameSlot,
@@ -245,6 +249,52 @@ impl AudioOutHandler for DbusAudioHandler {
     }
 }
 
+struct DbusAudioInHandler {
+    buf: Arc<Mutex<VecDeque<u8>>>,
+    enabled: bool,
+}
+
+#[async_trait::async_trait]
+impl AudioInHandler for DbusAudioInHandler {
+    async fn init(&mut self, _id: u64, info: PCMInfo) {
+        info!(
+            "QEMU D-Bus audio input initialized: {}ch {}Hz {}bit",
+            info.nchannels, info.freq, info.bits
+        );
+    }
+
+    async fn fini(&mut self, _id: u64) {
+        self.enabled = false;
+    }
+
+    async fn set_enabled(&mut self, _id: u64, enabled: bool) {
+        self.enabled = enabled;
+        if !enabled {
+            if let Ok(mut q) = self.buf.lock() {
+                q.clear();
+            }
+        }
+    }
+
+    async fn set_volume(&mut self, _id: u64, _volume: Volume) {}
+
+    async fn read(&mut self, _id: u64, size: u64) -> Vec<u8> {
+        let want = (size as usize).min(65_536);
+        if want == 0 {
+            return Vec::new();
+        }
+        let mut out = Vec::with_capacity(want);
+        if let Ok(mut q) = self.buf.lock() {
+            let take = want.min(q.len());
+            out.extend(q.drain(..take));
+        }
+        if out.len() < want {
+            out.resize(want, 0);
+        }
+        out
+    }
+}
+
 /// Active QEMU `-display dbus,gl=on` bridge for one VM.
 pub struct DbusBridge {
     addr: String,
@@ -255,6 +305,7 @@ pub struct DbusBridge {
     target_size: Arc<Mutex<(u16, u16)>>,
     cursor_slot: Arc<CursorSlot>,
     input_tx: mpsc::Sender<InputEvent>,
+    audio_in_buf: Arc<Mutex<VecDeque<u8>>>,
     worker: Mutex<Option<JoinHandle<()>>>,
 }
 
@@ -274,6 +325,7 @@ impl DbusBridge {
         let target_size = Arc::new(Mutex::new((target_width, target_height)));
         let cursor_slot = Arc::new(CursorSlot::new());
         let (input_tx, input_rx) = mpsc::channel::<InputEvent>();
+        let audio_in_buf = Arc::new(Mutex::new(VecDeque::with_capacity(32_768)));
 
         let addr_for_thread = socket_path.clone();
         let stop_t = stop.clone();
@@ -282,6 +334,7 @@ impl DbusBridge {
         let fb_t = fb_size.clone();
         let tgt_t = target_size.clone();
         let cur_t = cursor_slot.clone();
+        let audio_in_t = audio_in_buf.clone();
 
         let handle = thread::Builder::new()
             .name(format!("dbus-bridge-{socket_path}"))
@@ -298,6 +351,7 @@ impl DbusBridge {
                     cur_t,
                     input_rx,
                     audio_publish,
+                    audio_in_t,
                 ));
             })
             .expect("failed to spawn dbus bridge thread");
@@ -311,6 +365,7 @@ impl DbusBridge {
             target_size,
             cursor_slot,
             input_tx,
+            audio_in_buf,
             worker: Mutex::new(Some(handle)),
         })
     }
@@ -350,6 +405,23 @@ impl DbusBridge {
         let _ = self.input_tx.send(event.clone());
     }
 
+    /// Queues client microphone PCM S16LE bytes for QEMU's `-audiodev dbus` input listener.
+    pub fn push_audio_in(&self, pkt: &AudioPacket) {
+        if pkt.codec != AudioCodec::PcmS16Le || pkt.data.is_empty() {
+            return;
+        }
+        if let Ok(mut q) = self.audio_in_buf.lock() {
+            q.extend(&pkt.data);
+            if q.len() > MAX_AUDIO_IN_BUFFER_BYTES {
+                let excess = q.len() - MAX_AUDIO_IN_BUFFER_BYTES;
+                // Keep 4-byte (stereo S16LE) frame alignment when trimming oldest bytes.
+                let drop_bytes = (excess + 3) & !3;
+                let actual = drop_bytes.min(q.len());
+                q.drain(..actual);
+            }
+        }
+    }
+
     pub fn stop(&self) {
         self.stop.store(true, Ordering::SeqCst);
         if let Ok(mut h) = self.worker.lock() {
@@ -379,6 +451,7 @@ async fn run_dbus_loop(
     cursor_slot: Arc<CursorSlot>,
     input_rx: mpsc::Receiver<InputEvent>,
     audio_publish: Option<AudioPublishFn>,
+    audio_in_buf: Arc<Mutex<VecDeque<u8>>>,
 ) {
     let dbus_addr = if socket_path.starts_with("unix:") {
         socket_path.clone()
@@ -399,6 +472,7 @@ async fn run_dbus_loop(
             &cursor_slot,
             &input_rx,
             &audio_publish,
+            &audio_in_buf,
         )
         .await
         {
@@ -429,6 +503,7 @@ async fn run_dbus_session(
     cursor_slot: &Arc<CursorSlot>,
     input_rx: &mpsc::Receiver<InputEvent>,
     audio_publish: &Option<AudioPublishFn>,
+    audio_in_buf: &Arc<Mutex<VecDeque<u8>>>,
 ) -> Result<(), String> {
     let conn = zbus::connection::Builder::address(dbus_addr)
         .map_err(|e| format!("invalid dbus address: {e}"))?
@@ -466,18 +541,29 @@ async fn run_dbus_session(
         .await
         .map_err(|e| format!("register_listener failed: {e}"))?;
 
-    // Optional `-audiodev dbus` out listener.
+    // Optional `-audiodev dbus` out & in (microphone) listeners.
     let mut _audio_holder: Option<Audio> = None;
-    if let Some(ref pub_fn) = audio_publish {
-        if let Ok(mut audio) = Audio::new(&conn, None::<&str>).await {
+    if let Ok(mut audio) = Audio::new(&conn, None::<&str>).await {
+        let mut any_registered = false;
+        if let Some(ref pub_fn) = audio_publish {
             let handler = DbusAudioHandler {
                 publish: pub_fn.clone(),
                 sample_rate: 48_000,
                 channels: 2,
             };
             if audio.register_out_listener(handler).await.is_ok() {
-                _audio_holder = Some(audio);
+                any_registered = true;
             }
+        }
+        let in_handler = DbusAudioInHandler {
+            buf: audio_in_buf.clone(),
+            enabled: false,
+        };
+        if audio.register_in_listener(in_handler).await.is_ok() {
+            any_registered = true;
+        }
+        if any_registered {
+            _audio_holder = Some(audio);
         }
     }
 

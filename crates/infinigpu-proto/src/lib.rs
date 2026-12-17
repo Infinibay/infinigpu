@@ -42,12 +42,19 @@ pub enum MsgType {
     CursorShape = 0x12,
     ClipboardUpdate = 0x13,
     InputEvent = 0x20,
+    AudioInPacket = 0x21,
     GpuRpcRequest = 0x30,
     GpuRpcResponse = 0x31,
     VramReclaimRequest = 0x32,
     VramReclaimAck = 0x33,
     Ping = 0x40,
     Pong = 0x41,
+    FileTransferStart = 0x50,
+    FileTransferChunk = 0x51,
+    FileTransferEnd = 0x52,
+    FileTransferAck = 0x53,
+    UsbRedirControl = 0x60,
+    UsbRedirData = 0x61,
 }
 
 impl TryFrom<u8> for MsgType {
@@ -62,12 +69,19 @@ impl TryFrom<u8> for MsgType {
             0x12 => Ok(Self::CursorShape),
             0x13 => Ok(Self::ClipboardUpdate),
             0x20 => Ok(Self::InputEvent),
+            0x21 => Ok(Self::AudioInPacket),
             0x30 => Ok(Self::GpuRpcRequest),
             0x31 => Ok(Self::GpuRpcResponse),
             0x32 => Ok(Self::VramReclaimRequest),
             0x33 => Ok(Self::VramReclaimAck),
             0x40 => Ok(Self::Ping),
             0x41 => Ok(Self::Pong),
+            0x50 => Ok(Self::FileTransferStart),
+            0x51 => Ok(Self::FileTransferChunk),
+            0x52 => Ok(Self::FileTransferEnd),
+            0x53 => Ok(Self::FileTransferAck),
+            0x60 => Ok(Self::UsbRedirControl),
+            0x61 => Ok(Self::UsbRedirData),
             other => Err(ProtoError::UnknownMsgType(other)),
         }
     }
@@ -616,6 +630,153 @@ pub struct PingPong {
     pub server_ts_us: u64,
 }
 
+/// Client -> Host JSON payload for `MsgType::FileTransferStart` (0x50).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileTransferStart {
+    pub transfer_id: u32,
+    pub rel_path: String,
+    pub total_bytes: u64,
+    #[serde(default)]
+    pub delete: bool,
+}
+
+/// Client -> Host JSON payload for `MsgType::FileTransferEnd` (0x52).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileTransferEnd {
+    pub transfer_id: u32,
+}
+
+/// Host -> Client JSON payload for `MsgType::FileTransferAck` (0x53).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileTransferAck {
+    pub transfer_id: u32,
+    pub ok: bool,
+    pub message: String,
+    #[serde(default)]
+    pub guest_path: Option<String>,
+}
+
+/// Binary payload helper for `MsgType::FileTransferChunk` (0x51):
+/// `[4-byte LE transfer_id][raw chunk bytes]`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FileTransferChunkPacket {
+    pub transfer_id: u32,
+    pub data: Vec<u8>,
+}
+
+impl FileTransferChunkPacket {
+    pub const META_LEN: usize = 4;
+
+    pub fn encode(&self) -> Vec<u8> {
+        encode_file_transfer_chunk(self.transfer_id, &self.data)
+    }
+
+    pub fn decode(bytes: &[u8]) -> Result<Self, ProtoError> {
+        let (transfer_id, data) = decode_file_transfer_chunk(bytes)?;
+        Ok(Self {
+            transfer_id,
+            data: data.to_vec(),
+        })
+    }
+
+    pub fn decode_owned(mut bytes: Vec<u8>) -> Result<Self, ProtoError> {
+        let (transfer_id, _) = decode_file_transfer_chunk(&bytes)?;
+        bytes.drain(..Self::META_LEN);
+        Ok(Self {
+            transfer_id,
+            data: bytes,
+        })
+    }
+}
+
+pub fn encode_file_transfer_chunk(transfer_id: u32, data: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(4 + data.len());
+    out.extend_from_slice(&transfer_id.to_le_bytes());
+    out.extend_from_slice(data);
+    out
+}
+
+pub fn decode_file_transfer_chunk(bytes: &[u8]) -> Result<(u32, &[u8]), ProtoError> {
+    if bytes.len() < 4 {
+        return Err(ProtoError::Io(io::Error::new(
+            io::ErrorKind::UnexpectedEof,
+            "truncated file transfer chunk",
+        )));
+    }
+    let transfer_id = u32::from_le_bytes(bytes[0..4].try_into().unwrap());
+    Ok((transfer_id, &bytes[4..]))
+}
+
+/// Control action for `MsgType::UsbRedirControl` (0x60).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UsbRedirAction {
+    Attach,
+    Detach,
+    Ack,
+    Error,
+}
+
+/// Bidirectional JSON payload for `MsgType::UsbRedirControl` (0x60).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UsbRedirControl {
+    pub slot: u8,
+    pub action: UsbRedirAction,
+    #[serde(default)]
+    pub vendor_id: Option<u16>,
+    #[serde(default)]
+    pub product_id: Option<u16>,
+    #[serde(default)]
+    pub label: Option<String>,
+}
+
+/// Binary payload helper for `MsgType::UsbRedirData` (0x61):
+/// `[1-byte slot][raw usbredir bytes]`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UsbRedirDataPacket {
+    pub slot: u8,
+    pub data: Vec<u8>,
+}
+
+impl UsbRedirDataPacket {
+    pub const META_LEN: usize = 1;
+
+    pub fn encode(&self) -> Vec<u8> {
+        encode_usb_redir_data(self.slot, &self.data)
+    }
+
+    pub fn decode(bytes: &[u8]) -> Result<Self, ProtoError> {
+        let (slot, data) = decode_usb_redir_data(bytes)?;
+        Ok(Self {
+            slot,
+            data: data.to_vec(),
+        })
+    }
+
+    pub fn decode_owned(mut bytes: Vec<u8>) -> Result<Self, ProtoError> {
+        let (slot, _) = decode_usb_redir_data(&bytes)?;
+        bytes.drain(..Self::META_LEN);
+        Ok(Self { slot, data: bytes })
+    }
+}
+
+pub fn encode_usb_redir_data(slot: u8, data: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(1 + data.len());
+    out.push(slot);
+    out.extend_from_slice(data);
+    out
+}
+
+pub fn decode_usb_redir_data(bytes: &[u8]) -> Result<(u8, &[u8]), ProtoError> {
+    if bytes.is_empty() {
+        return Err(ProtoError::Io(io::Error::new(
+            io::ErrorKind::UnexpectedEof,
+            "truncated usbredir data packet",
+        )));
+    }
+    Ok((bytes[0], &bytes[1..]))
+}
+
 #[derive(Debug, Clone)]
 pub struct Frame {
     pub msg_type: MsgType,
@@ -1137,5 +1298,113 @@ mod tests {
         assert_eq!(encoded.len(), AudioPacket::META_LEN + 8);
         assert_eq!(AudioPacket::decode(&encoded).unwrap(), pkt);
         assert_eq!(AudioPacket::decode_owned(encoded).unwrap(), pkt);
+    }
+
+    #[test]
+    fn audio_in_packet_frame_roundtrip() {
+        assert_eq!(MsgType::try_from(0x21).unwrap(), MsgType::AudioInPacket);
+        let pkt = AudioPacket {
+            codec: AudioCodec::PcmS16Le,
+            channels: 1,
+            sample_rate: 48_000,
+            timestamp_us: 55_000,
+            data: vec![0x10, 0x20, 0x30, 0x40],
+        };
+        let frame = Frame::new(MsgType::AudioInPacket, 42, pkt.encode());
+        let mut buf = Vec::new();
+        frame.write_to(&mut buf).unwrap();
+        let dec = Frame::read_from(&mut Cursor::new(buf)).unwrap();
+        assert_eq!(dec.msg_type, MsgType::AudioInPacket);
+        assert_eq!(dec.seq, 42);
+        assert_eq!(AudioPacket::decode_owned(dec.payload).unwrap(), pkt);
+    }
+
+    #[test]
+    fn file_transfer_messages_roundtrip() {
+        assert_eq!(MsgType::try_from(0x50).unwrap(), MsgType::FileTransferStart);
+        assert_eq!(MsgType::try_from(0x51).unwrap(), MsgType::FileTransferChunk);
+        assert_eq!(MsgType::try_from(0x52).unwrap(), MsgType::FileTransferEnd);
+        assert_eq!(MsgType::try_from(0x53).unwrap(), MsgType::FileTransferAck);
+
+        let start = FileTransferStart {
+            transfer_id: 77,
+            rel_path: "docs/report.pdf".into(),
+            total_bytes: 1024,
+            delete: false,
+        };
+        let start_frame = Frame::json(MsgType::FileTransferStart, 1, &start).unwrap();
+        let mut buf = Vec::new();
+        start_frame.write_to(&mut buf).unwrap();
+        let dec_start = Frame::read_from(&mut Cursor::new(buf)).unwrap();
+        assert_eq!(dec_start.msg_type, MsgType::FileTransferStart);
+        let parsed_start: FileTransferStart = serde_json::from_slice(&dec_start.payload).unwrap();
+        assert_eq!(parsed_start, start);
+
+        let chunk = FileTransferChunkPacket {
+            transfer_id: 77,
+            data: b"hello world".to_vec(),
+        };
+        let raw_chunk = chunk.encode();
+        assert_eq!(raw_chunk.len(), 4 + 11);
+        assert_eq!(
+            decode_file_transfer_chunk(&raw_chunk).unwrap(),
+            (77, b"hello world".as_slice())
+        );
+        assert_eq!(FileTransferChunkPacket::decode(&raw_chunk).unwrap(), chunk);
+        assert_eq!(
+            FileTransferChunkPacket::decode_owned(raw_chunk).unwrap(),
+            chunk
+        );
+        assert!(decode_file_transfer_chunk(&[1, 2, 3]).is_err());
+
+        let end = FileTransferEnd { transfer_id: 77 };
+        let end_frame = Frame::json(MsgType::FileTransferEnd, 2, &end).unwrap();
+        let parsed_end: FileTransferEnd = serde_json::from_slice(&end_frame.payload).unwrap();
+        assert_eq!(parsed_end, end);
+
+        let ack = FileTransferAck {
+            transfer_id: 77,
+            ok: true,
+            message: "ok".into(),
+            guest_path: Some("/mnt/client-share/docs/report.pdf".into()),
+        };
+        let ack_frame = Frame::json(MsgType::FileTransferAck, 3, &ack).unwrap();
+        let parsed_ack: FileTransferAck = serde_json::from_slice(&ack_frame.payload).unwrap();
+        assert_eq!(parsed_ack, ack);
+    }
+
+    #[test]
+    fn usb_redir_messages_roundtrip() {
+        assert_eq!(MsgType::try_from(0x60).unwrap(), MsgType::UsbRedirControl);
+        assert_eq!(MsgType::try_from(0x61).unwrap(), MsgType::UsbRedirData);
+
+        let ctrl = UsbRedirControl {
+            slot: 2,
+            action: UsbRedirAction::Attach,
+            vendor_id: Some(0x046d),
+            product_id: Some(0xc52b),
+            label: Some("Logitech Receiver".into()),
+        };
+        let frame = Frame::json(MsgType::UsbRedirControl, 9, &ctrl).unwrap();
+        let mut buf = Vec::new();
+        frame.write_to(&mut buf).unwrap();
+        let dec = Frame::read_from(&mut Cursor::new(buf)).unwrap();
+        assert_eq!(dec.msg_type, MsgType::UsbRedirControl);
+        let parsed: UsbRedirControl = serde_json::from_slice(&dec.payload).unwrap();
+        assert_eq!(parsed, ctrl);
+
+        let data_pkt = UsbRedirDataPacket {
+            slot: 2,
+            data: vec![0xDE, 0xAD, 0xBE, 0xEF],
+        };
+        let raw = data_pkt.encode();
+        assert_eq!(raw, vec![2, 0xDE, 0xAD, 0xBE, 0xEF]);
+        assert_eq!(
+            decode_usb_redir_data(&raw).unwrap(),
+            (2, [0xDE, 0xAD, 0xBE, 0xEF].as_slice())
+        );
+        assert_eq!(UsbRedirDataPacket::decode(&raw).unwrap(), data_pkt);
+        assert_eq!(UsbRedirDataPacket::decode_owned(raw).unwrap(), data_pkt);
+        assert!(decode_usb_redir_data(&[]).is_err());
     }
 }

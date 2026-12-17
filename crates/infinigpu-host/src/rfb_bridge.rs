@@ -398,6 +398,16 @@ impl DisplayBridge {
         }
     }
 
+    pub fn send_audio_in(&self, pkt: &infinigpu_proto::AudioPacket) -> bool {
+        match self {
+            Self::Rfb(_) => false,
+            Self::Dbus(b) => {
+                b.push_audio_in(pkt);
+                true
+            }
+        }
+    }
+
     pub fn stop(&self) {
         match self {
             Self::Rfb(b) => b.stop(),
