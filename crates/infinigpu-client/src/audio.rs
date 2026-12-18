@@ -1,6 +1,9 @@
 use crate::protocol::ClientWriter;
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
-use cpal::{BufferSize, SampleFormat, StreamConfig, SupportedBufferSize};
+use cpal::{
+    BufferSize, SampleFormat, SampleRate, StreamConfig, SupportedBufferSize,
+    SupportedStreamConfig, SupportedStreamConfigRange,
+};
 use infinigpu_proto::{now_us, AudioCodec, AudioPacket};
 use log::{debug, info, warn};
 use std::collections::VecDeque;
@@ -13,7 +16,22 @@ use std::time::Duration;
 /// `TARGET_BUFFER_MS` to keep latency low without per-packet trim crackle.
 const MAX_BUFFER_MS: usize = 50;
 const TARGET_BUFFER_MS: usize = 30;
-/// Preferred low-latency playback period (256 frames ~= 5.3ms at 48 kHz).
+/// Native sample rate of PipeWire/PulseAudio and InfiniGPU audio streams.
+const PREFERRED_SAMPLE_RATE: u32 = 48_000;
+/// Preferred playback buffer size in frames.
+///
+/// Important Linux/ALSA caveat (`cpal` 0.15 `host/alsa`): `BufferSize::Fixed(v)`
+/// configures ALSA with `period_size = v / 4` and `buffer_size = v`. Through
+/// `pipewire-alsa`, `period_size` directly sets the PipeWire stream's `node.latency`
+/// (and therefore can lower the *entire* host PipeWire graph quantum). Passing 256
+/// forced `period_size = 64` (~1.33 ms at 48 kHz), causing severe XRUNs and breaking
+/// host desktop audio (Discord, browsers, HDMI/USB/Bluetooth sinks). Using 2048
+/// frames on Linux yields `period_size = 512` (~10.67 ms at 48 kHz) — an exact
+/// power-of-two quantum that coexists cleanly with host audio while keeping VM audio
+/// latency low (~32-42 ms).
+#[cfg(target_os = "linux")]
+const PREFERRED_OUTPUT_BUFFER_FRAMES: u32 = 2048;
+#[cfg(not(target_os = "linux"))]
 const PREFERRED_OUTPUT_BUFFER_FRAMES: u32 = 256;
 
 /// Low-latency cross-platform audio output player backed by `cpal`
@@ -255,6 +273,89 @@ fn build_output_stream_for_format(
     }
 }
 
+fn pick_preferred_config<I>(ranges: I) -> Option<SupportedStreamConfig>
+where
+    I: IntoIterator<Item = SupportedStreamConfigRange>,
+{
+    let mut supported: Vec<SupportedStreamConfigRange> = ranges
+        .into_iter()
+        .filter(|r| {
+            matches!(
+                r.sample_format(),
+                SampleFormat::F32 | SampleFormat::I16 | SampleFormat::U16
+            )
+        })
+        .collect();
+    if supported.is_empty() {
+        return None;
+    }
+    supported.sort_by(|a, b| a.cmp_default_heuristics(b));
+    let best = supported.into_iter().last()?;
+    let preferred_rate = SampleRate(PREFERRED_SAMPLE_RATE);
+    if best.min_sample_rate() <= preferred_rate && preferred_rate <= best.max_sample_rate() {
+        Some(best.with_sample_rate(preferred_rate))
+    } else {
+        Some(best.with_max_sample_rate())
+    }
+}
+
+fn resolve_output_buffer_size(
+    supported_buf: &SupportedBufferSize,
+    env_override: Option<&str>,
+) -> BufferSize {
+    if let Some(raw) = env_override {
+        let trimmed = raw.trim();
+        if trimmed.eq_ignore_ascii_case("default") {
+            return BufferSize::Default;
+        }
+        if let Ok(frames) = trimmed.parse::<u32>() {
+            if frames > 0 {
+                return match *supported_buf {
+                    SupportedBufferSize::Range { min, max } => {
+                        BufferSize::Fixed(frames.clamp(min, max))
+                    }
+                    SupportedBufferSize::Unknown => BufferSize::Fixed(frames),
+                };
+            }
+        }
+        warn!(
+            "InfiniGPU audio: ignoring invalid INFINIGPU_AUDIO_BUFFER_FRAMES='{trimmed}' \
+             (expected positive integer or 'default')"
+        );
+    }
+
+    match *supported_buf {
+        SupportedBufferSize::Range { min, max } => {
+            BufferSize::Fixed(PREFERRED_OUTPUT_BUFFER_FRAMES.clamp(min, max))
+        }
+        SupportedBufferSize::Unknown => BufferSize::Default,
+    }
+}
+
+fn select_output_config(device: &cpal::Device) -> Result<SupportedStreamConfig, String> {
+    #[cfg(target_os = "linux")]
+    if let Ok(ranges) = device.supported_output_configs() {
+        if let Some(cfg) = pick_preferred_config(ranges) {
+            return Ok(cfg);
+        }
+    }
+    device
+        .default_output_config()
+        .map_err(|e| format!("failed to query output config: {e}"))
+}
+
+fn select_input_config(device: &cpal::Device) -> Result<SupportedStreamConfig, String> {
+    #[cfg(target_os = "linux")]
+    if let Ok(ranges) = device.supported_input_configs() {
+        if let Some(cfg) = pick_preferred_config(ranges) {
+            return Ok(cfg);
+        }
+    }
+    device
+        .default_input_config()
+        .map_err(|e| format!("failed to query input config: {e}"))
+}
+
 fn run_audio_thread(
     ring: Arc<Mutex<VecDeque<f32>>>,
     muted: Arc<AtomicBool>,
@@ -268,10 +369,10 @@ fn run_audio_thread(
         warn!("InfiniGPU audio: no default output device available");
         return;
     };
-    let supported = match device.default_output_config() {
+    let supported = match select_output_config(&device) {
         Ok(cfg) => cfg,
         Err(e) => {
-            warn!("InfiniGPU audio: failed to query output config: {e}");
+            warn!("InfiniGPU audio: {e}");
             return;
         }
     };
@@ -279,15 +380,8 @@ fn run_audio_thread(
     let sample_format = supported.sample_format();
     let supported_buf = supported.buffer_size().clone();
     let mut config: StreamConfig = supported.into();
-    let low_latency_buf = match supported_buf {
-        SupportedBufferSize::Range { min, max } => {
-            Some(BufferSize::Fixed(PREFERRED_OUTPUT_BUFFER_FRAMES.clamp(min, max)))
-        }
-        SupportedBufferSize::Unknown => None,
-    };
-    if let Some(buf) = low_latency_buf {
-        config.buffer_size = buf;
-    }
+    let env_buf = std::env::var("INFINIGPU_AUDIO_BUFFER_FRAMES").ok();
+    config.buffer_size = resolve_output_buffer_size(&supported_buf, env_buf.as_deref());
     device_rate.store(config.sample_rate.0, Ordering::Relaxed);
     device_channels.store(config.channels, Ordering::Relaxed);
 
@@ -458,10 +552,10 @@ fn run_capture_thread(
             enabled.store(false, Ordering::Relaxed);
             continue;
         };
-        let supported = match device.default_input_config() {
+        let supported = match select_input_config(&device) {
             Ok(cfg) => cfg,
             Err(e) => {
-                warn!("InfiniGPU mic: failed to query input config: {e}");
+                warn!("InfiniGPU mic: {e}");
                 enabled.store(false, Ordering::Relaxed);
                 continue;
             }
@@ -577,5 +671,82 @@ fn run_capture_thread(
 
         drop(stream);
         info!("InfiniGPU mic capture paused/stopped");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn prefers_48khz_stereo_f32_over_44100() {
+        let ranges = vec![
+            SupportedStreamConfigRange::new(
+                1,
+                SampleRate(8_000),
+                SampleRate(96_000),
+                SupportedBufferSize::Range {
+                    min: 64,
+                    max: 65536,
+                },
+                SampleFormat::F32,
+            ),
+            SupportedStreamConfigRange::new(
+                2,
+                SampleRate(8_000),
+                SampleRate(192_000),
+                SupportedBufferSize::Range {
+                    min: 64,
+                    max: 65536,
+                },
+                SampleFormat::F32,
+            ),
+            SupportedStreamConfigRange::new(
+                2,
+                SampleRate(8_000),
+                SampleRate(192_000),
+                SupportedBufferSize::Range {
+                    min: 64,
+                    max: 65536,
+                },
+                SampleFormat::I16,
+            ),
+        ];
+
+        let cfg = pick_preferred_config(ranges).expect("should select a config");
+        assert_eq!(cfg.channels(), 2);
+        assert_eq!(cfg.sample_format(), SampleFormat::F32);
+        assert_eq!(cfg.sample_rate(), SampleRate(48_000));
+    }
+
+    #[test]
+    fn linux_output_buffer_avoids_tiny_pipewire_quantum() {
+        let range = SupportedBufferSize::Range {
+            min: 64,
+            max: 65536,
+        };
+        let resolved = resolve_output_buffer_size(&range, None);
+        #[cfg(target_os = "linux")]
+        assert_eq!(resolved, BufferSize::Fixed(2048));
+        #[cfg(not(target_os = "linux"))]
+        assert_eq!(resolved, BufferSize::Fixed(256));
+
+        assert_eq!(
+            resolve_output_buffer_size(&range, Some("default")),
+            BufferSize::Default
+        );
+        assert_eq!(
+            resolve_output_buffer_size(&range, Some("4096")),
+            BufferSize::Fixed(4096)
+        );
+    }
+
+    #[test]
+    #[ignore = "opens the host default audio output device for 2 seconds"]
+    fn live_audio_output_smoke() {
+        let player = AudioPlayer::start(true);
+        thread::sleep(Duration::from_secs(2));
+        assert!(player.active.load(Ordering::Relaxed));
+        drop(player);
     }
 }
