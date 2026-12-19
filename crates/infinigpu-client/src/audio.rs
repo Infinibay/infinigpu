@@ -34,6 +34,42 @@ const PREFERRED_OUTPUT_BUFFER_FRAMES: u32 = 2048;
 #[cfg(not(target_os = "linux"))]
 const PREFERRED_OUTPUT_BUFFER_FRAMES: u32 = 256;
 
+/// Lists available audio output device names on the local host via `cpal`.
+#[allow(dead_code)]
+pub fn list_output_devices() -> Vec<String> {
+    let host = cpal::default_host();
+    let Ok(devices) = host.output_devices() else {
+        return Vec::new();
+    };
+    let mut names = Vec::new();
+    for dev in devices {
+        if let Ok(name) = dev.name() {
+            if !name.is_empty() && !names.contains(&name) {
+                names.push(name);
+            }
+        }
+    }
+    names
+}
+
+/// Lists available audio input (microphone) device names on the local host via `cpal`.
+#[allow(dead_code)]
+pub fn list_input_devices() -> Vec<String> {
+    let host = cpal::default_host();
+    let Ok(devices) = host.input_devices() else {
+        return Vec::new();
+    };
+    let mut names = Vec::new();
+    for dev in devices {
+        if let Ok(name) = dev.name() {
+            if !name.is_empty() && !names.contains(&name) {
+                names.push(name);
+            }
+        }
+    }
+    names
+}
+
 /// Low-latency cross-platform audio output player backed by `cpal`
 /// (ALSA/PipeWire on Linux, WASAPI on Windows, CoreAudio on macOS).
 pub struct AudioPlayer {
@@ -44,6 +80,8 @@ pub struct AudioPlayer {
     device_channels: Arc<AtomicU16>,
     active: Arc<AtomicBool>,
     packets_received: Arc<AtomicU64>,
+    desired_device: Arc<Mutex<Option<String>>>,
+    device_version: Arc<AtomicU64>,
     handle: Option<JoinHandle<()>>,
 }
 
@@ -59,6 +97,8 @@ impl AudioPlayer {
         let device_channels = Arc::new(AtomicU16::new(2));
         let active = Arc::new(AtomicBool::new(false));
         let packets_received = Arc::new(AtomicU64::new(0));
+        let desired_device = Arc::new(Mutex::new(None));
+        let device_version = Arc::new(AtomicU64::new(0));
 
         let handle = if enabled {
             let ring_c = ring.clone();
@@ -67,10 +107,12 @@ impl AudioPlayer {
             let rate_c = device_rate.clone();
             let ch_c = device_channels.clone();
             let active_c = active.clone();
+            let dev_c = desired_device.clone();
+            let ver_c = device_version.clone();
             thread::Builder::new()
                 .name("infinigpu-audio".into())
                 .spawn(move || {
-                    run_audio_thread(ring_c, muted_c, stop_c, rate_c, ch_c, active_c);
+                    run_audio_thread(ring_c, muted_c, stop_c, rate_c, ch_c, active_c, dev_c, ver_c);
                 })
                 .ok()
         } else {
@@ -85,8 +127,30 @@ impl AudioPlayer {
             device_channels,
             active,
             packets_received,
+            desired_device,
+            device_version,
             handle,
         })
+    }
+
+    /// Switches the active output device (`None` = system default) and rebuilds the
+    /// `cpal` stream cleanly on the audio thread while preserving mute state.
+    #[allow(dead_code)]
+    pub fn set_output_device(&self, name: Option<String>) {
+        let normalized = name.filter(|s| !s.trim().is_empty());
+        if let Ok(mut guard) = self.desired_device.lock() {
+            if *guard == normalized {
+                return;
+            }
+            *guard = normalized;
+        }
+        self.device_version.fetch_add(1, Ordering::SeqCst);
+    }
+
+    /// Returns the currently selected output device name, or `None` for system default.
+    #[allow(dead_code)]
+    pub fn current_device_name(&self) -> Option<String> {
+        self.desired_device.lock().ok().and_then(|g| g.clone())
     }
 
     pub fn is_muted(&self) -> bool {
@@ -356,6 +420,36 @@ fn select_input_config(device: &cpal::Device) -> Result<SupportedStreamConfig, S
         .map_err(|e| format!("failed to query input config: {e}"))
 }
 
+fn find_output_device(host: &cpal::Host, desired: Option<&str>) -> Option<cpal::Device> {
+    if let Some(target) = desired {
+        if let Ok(mut devs) = host.output_devices() {
+            if let Some(dev) = devs.find(|d| d.name().ok().as_deref() == Some(target)) {
+                return Some(dev);
+            }
+        }
+        warn!("InfiniGPU audio: requested output device '{target}' not found; falling back to default");
+    }
+    host.default_output_device()
+}
+
+fn find_input_device(host: &cpal::Host, desired: Option<&str>) -> Option<cpal::Device> {
+    if let Some(target) = desired {
+        if let Ok(mut devs) = host.input_devices() {
+            if let Some(dev) = devs.find(|d| d.name().ok().as_deref() == Some(target)) {
+                return Some(dev);
+            }
+        }
+        warn!("InfiniGPU mic: requested input device '{target}' not found; falling back to default");
+    }
+    host.default_input_device()
+}
+
+fn wait_for_stop_or_device_change(stop: &AtomicBool, device_version: &AtomicU64, seen: u64) {
+    while !stop.load(Ordering::Relaxed) && device_version.load(Ordering::SeqCst) == seen {
+        thread::sleep(Duration::from_millis(50));
+    }
+}
+
 fn run_audio_thread(
     ring: Arc<Mutex<VecDeque<f32>>>,
     muted: Arc<AtomicBool>,
@@ -363,74 +457,92 @@ fn run_audio_thread(
     device_rate: Arc<AtomicU32>,
     device_channels: Arc<AtomicU16>,
     active: Arc<AtomicBool>,
+    desired_device: Arc<Mutex<Option<String>>>,
+    device_version: Arc<AtomicU64>,
 ) {
-    let host = cpal::default_host();
-    let Some(device) = host.default_output_device() else {
-        warn!("InfiniGPU audio: no default output device available");
-        return;
-    };
-    let supported = match select_output_config(&device) {
-        Ok(cfg) => cfg,
-        Err(e) => {
-            warn!("InfiniGPU audio: {e}");
-            return;
+    while !stop.load(Ordering::Relaxed) {
+        let ver = device_version.load(Ordering::SeqCst);
+        let target_name = desired_device.lock().ok().and_then(|g| g.clone());
+        let host = cpal::default_host();
+        let Some(device) = find_output_device(&host, target_name.as_deref()) else {
+            warn!("InfiniGPU audio: no default output device available");
+            wait_for_stop_or_device_change(&stop, &device_version, ver);
+            continue;
+        };
+        let supported = match select_output_config(&device) {
+            Ok(cfg) => cfg,
+            Err(e) => {
+                warn!("InfiniGPU audio: {e}");
+                wait_for_stop_or_device_change(&stop, &device_version, ver);
+                continue;
+            }
+        };
+
+        let sample_format = supported.sample_format();
+        let supported_buf = supported.buffer_size().clone();
+        let mut config: StreamConfig = supported.into();
+        let env_buf = std::env::var("INFINIGPU_AUDIO_BUFFER_FRAMES").ok();
+        config.buffer_size = resolve_output_buffer_size(&supported_buf, env_buf.as_deref());
+        device_rate.store(config.sample_rate.0, Ordering::Relaxed);
+        device_channels.store(config.channels, Ordering::Relaxed);
+
+        if !matches!(
+            sample_format,
+            SampleFormat::F32 | SampleFormat::I16 | SampleFormat::U16
+        ) {
+            warn!("InfiniGPU audio: unsupported sample format {sample_format:?}");
+            wait_for_stop_or_device_change(&stop, &device_version, ver);
+            continue;
         }
-    };
 
-    let sample_format = supported.sample_format();
-    let supported_buf = supported.buffer_size().clone();
-    let mut config: StreamConfig = supported.into();
-    let env_buf = std::env::var("INFINIGPU_AUDIO_BUFFER_FRAMES").ok();
-    config.buffer_size = resolve_output_buffer_size(&supported_buf, env_buf.as_deref());
-    device_rate.store(config.sample_rate.0, Ordering::Relaxed);
-    device_channels.store(config.channels, Ordering::Relaxed);
+        let stream = build_output_stream_for_format(&device, &config, sample_format, &ring, &muted);
 
-    if !matches!(
-        sample_format,
-        SampleFormat::F32 | SampleFormat::I16 | SampleFormat::U16
-    ) {
-        warn!("InfiniGPU audio: unsupported sample format {sample_format:?}");
-        return;
-    }
-
-    let stream = build_output_stream_for_format(&device, &config, sample_format, &ring, &muted);
-
-    let stream = match stream {
-        Ok(s) => s,
-        Err(e) if !matches!(config.buffer_size, BufferSize::Default) => {
-            debug!("InfiniGPU audio: low-latency buffer_size {:?} rejected ({e}); retrying default", config.buffer_size);
-            config.buffer_size = BufferSize::Default;
-            match build_output_stream_for_format(&device, &config, sample_format, &ring, &muted) {
-                Ok(s) => s,
-                Err(e2) => {
-                    warn!("InfiniGPU audio: failed to build output stream: {e2}");
-                    return;
+        let stream = match stream {
+            Ok(s) => s,
+            Err(e) if !matches!(config.buffer_size, BufferSize::Default) => {
+                debug!("InfiniGPU audio: low-latency buffer_size {:?} rejected ({e}); retrying default", config.buffer_size);
+                config.buffer_size = BufferSize::Default;
+                match build_output_stream_for_format(&device, &config, sample_format, &ring, &muted)
+                {
+                    Ok(s) => s,
+                    Err(e2) => {
+                        warn!("InfiniGPU audio: failed to build output stream: {e2}");
+                        wait_for_stop_or_device_change(&stop, &device_version, ver);
+                        continue;
+                    }
                 }
             }
+            Err(e) => {
+                warn!("InfiniGPU audio: failed to build output stream: {e}");
+                wait_for_stop_or_device_change(&stop, &device_version, ver);
+                continue;
+            }
+        };
+
+        if let Err(e) = stream.play() {
+            warn!("InfiniGPU audio: failed to start output stream: {e}");
+            wait_for_stop_or_device_change(&stop, &device_version, ver);
+            continue;
         }
-        Err(e) => {
-            warn!("InfiniGPU audio: failed to build output stream: {e}");
-            return;
+
+        active.store(true, Ordering::Relaxed);
+        info!(
+            "InfiniGPU audio output active ({}, {}ch, {}Hz, {:?}, buffer={:?})",
+            device.name().unwrap_or_else(|_| "default".into()),
+            config.channels,
+            config.sample_rate.0,
+            sample_format,
+            config.buffer_size
+        );
+
+        wait_for_stop_or_device_change(&stop, &device_version, ver);
+
+        active.store(false, Ordering::Relaxed);
+        drop(stream);
+        if let Ok(mut q) = ring.lock() {
+            q.clear();
         }
-    };
-
-    if let Err(e) = stream.play() {
-        warn!("InfiniGPU audio: failed to start output stream: {e}");
-        return;
     }
-
-    active.store(true, Ordering::Relaxed);
-    info!(
-        "InfiniGPU audio output active ({}ch, {}Hz, {:?}, buffer={:?})",
-        config.channels, config.sample_rate.0, sample_format, config.buffer_size
-    );
-
-    while !stop.load(Ordering::Relaxed) {
-        thread::sleep(Duration::from_millis(50));
-    }
-
-    active.store(false, Ordering::Relaxed);
-    drop(stream);
 }
 
 const CAPTURE_TARGET_RATE: u32 = 48_000;
@@ -443,6 +555,8 @@ const CAPTURE_CHUNK_BYTES: usize = 480 * 2 * 2;
 pub struct AudioCapture {
     enabled: Arc<AtomicBool>,
     stop: Arc<AtomicBool>,
+    desired_device: Arc<Mutex<Option<String>>>,
+    device_version: Arc<AtomicU64>,
     handle: Option<JoinHandle<()>>,
 }
 
@@ -450,19 +564,45 @@ impl AudioCapture {
     pub fn start(initially_enabled: bool, writer: ClientWriter) -> Arc<Self> {
         let enabled = Arc::new(AtomicBool::new(initially_enabled));
         let stop = Arc::new(AtomicBool::new(false));
+        let desired_device = Arc::new(Mutex::new(None));
+        let device_version = Arc::new(AtomicU64::new(0));
         let en_c = Arc::clone(&enabled);
         let stop_c = Arc::clone(&stop);
+        let dev_c = Arc::clone(&desired_device);
+        let ver_c = Arc::clone(&device_version);
 
         let handle = thread::Builder::new()
             .name("infinigpu-mic".into())
-            .spawn(move || run_capture_thread(en_c, stop_c, writer))
+            .spawn(move || run_capture_thread(en_c, stop_c, writer, dev_c, ver_c))
             .ok();
 
         Arc::new(Self {
             enabled,
             stop,
+            desired_device,
+            device_version,
             handle,
         })
+    }
+
+    /// Switches the active microphone input device (`None` = system default) and rebuilds
+    /// the capture stream cleanly if currently enabled.
+    #[allow(dead_code)]
+    pub fn set_input_device(&self, name: Option<String>) {
+        let normalized = name.filter(|s| !s.trim().is_empty());
+        if let Ok(mut guard) = self.desired_device.lock() {
+            if *guard == normalized {
+                return;
+            }
+            *guard = normalized;
+        }
+        self.device_version.fetch_add(1, Ordering::SeqCst);
+    }
+
+    /// Returns the currently selected input device name, or `None` for system default.
+    #[allow(dead_code)]
+    pub fn current_device_name(&self) -> Option<String> {
+        self.desired_device.lock().ok().and_then(|g| g.clone())
     }
 
     #[allow(dead_code)]
@@ -539,6 +679,8 @@ fn run_capture_thread(
     enabled: Arc<AtomicBool>,
     stop: Arc<AtomicBool>,
     writer: ClientWriter,
+    desired_device: Arc<Mutex<Option<String>>>,
+    device_version: Arc<AtomicU64>,
 ) {
     while !stop.load(Ordering::Relaxed) {
         if !enabled.load(Ordering::Relaxed) {
@@ -546,8 +688,10 @@ fn run_capture_thread(
             continue;
         }
 
+        let ver = device_version.load(Ordering::SeqCst);
+        let target_name = desired_device.lock().ok().and_then(|g| g.clone());
         let host = cpal::default_host();
-        let Some(device) = host.default_input_device() else {
+        let Some(device) = find_input_device(&host, target_name.as_deref()) else {
             warn!("InfiniGPU mic: no default input device available");
             enabled.store(false, Ordering::Relaxed);
             continue;
@@ -640,12 +784,18 @@ fn run_capture_thread(
         }
 
         info!(
-            "InfiniGPU mic capture active ({}ch, {}Hz, {:?} -> 2ch, 48000Hz S16LE)",
-            config.channels, config.sample_rate.0, sample_format
+            "InfiniGPU mic capture active ({}, {}ch, {}Hz, {:?} -> 2ch, 48000Hz S16LE)",
+            device.name().unwrap_or_else(|_| "default".into()),
+            config.channels,
+            config.sample_rate.0,
+            sample_format
         );
 
         let mut accum: Vec<u8> = Vec::with_capacity(CAPTURE_CHUNK_BYTES * 2);
-        while !stop.load(Ordering::Relaxed) && enabled.load(Ordering::Relaxed) {
+        while !stop.load(Ordering::Relaxed)
+            && enabled.load(Ordering::Relaxed)
+            && device_version.load(Ordering::SeqCst) == ver
+        {
             match pcm_rx.recv_timeout(Duration::from_millis(50)) {
                 Ok(chunk) => {
                     accum.extend_from_slice(&chunk);
@@ -739,6 +889,27 @@ mod tests {
             resolve_output_buffer_size(&range, Some("4096")),
             BufferSize::Fixed(4096)
         );
+    }
+
+    #[test]
+    fn set_output_device_updates_name_and_preserves_mute() {
+        let player = AudioPlayer::start(false);
+        assert!(player.is_muted());
+        assert_eq!(player.current_device_name(), None);
+
+        player.set_output_device(Some("Headphones".into()));
+        assert_eq!(player.current_device_name().as_deref(), Some("Headphones"));
+        assert!(player.is_muted());
+
+        player.set_output_device(Some("   ".into()));
+        assert_eq!(player.current_device_name(), None);
+        assert!(player.is_muted());
+
+        player.toggle_mute();
+        assert!(!player.is_muted());
+        player.set_output_device(Some("Speakers".into()));
+        assert!(!player.is_muted());
+        assert_eq!(player.current_device_name().as_deref(), Some("Speakers"));
     }
 
     #[test]

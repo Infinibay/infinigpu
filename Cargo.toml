@@ -4,6 +4,7 @@ members = [
     "crates/infinigpu-proto",
     "crates/infinigpu-host",
     "crates/infinigpu-vk-icd",
+    "crates/infinigpu-cuda-proxy",
     "crates/infinigpu-client",
 ]
 

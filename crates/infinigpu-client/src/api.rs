@@ -1,88 +1,16 @@
-//! Zero-dependency pure-Rust HTTP/1.1 GraphQL client for Infinibay
-//! and local launcher config persistence (`~/.config/infinigpu/client.json`
-//! or `%APPDATA%\infinigpu\client.json`).
+//! Pure-Rust HTTP/1.1 & HTTPS (rustls) GraphQL client for Infinibay.
 
-use infinigpu_proto::parse_infinigpu_uri;
-use serde::{Deserialize, Serialize};
+pub use crate::config::{load_saved_config, save_client_config};
+use crate::protocol::build_tls_client_config;
+use infinigpu_proto::{is_loopback_host, parse_connection_uri, redact_uri};
+use rustls::pki_types::ServerName;
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
-use std::path::PathBuf;
 use std::time::Duration;
 
-pub const DEFAULT_SERVER_URL: &str = "http://127.0.0.1:4000";
 const HTTP_TIMEOUT: Duration = Duration::from_secs(10);
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct SavedClientConfig {
-    pub server_url: String,
-    pub email: String,
-}
-
-impl Default for SavedClientConfig {
-    fn default() -> Self {
-        Self {
-            server_url: DEFAULT_SERVER_URL.to_string(),
-            email: String::new(),
-        }
-    }
-}
-
-pub fn config_file_path() -> Option<PathBuf> {
-    #[cfg(target_os = "windows")]
-    {
-        if let Ok(appdata) = std::env::var("APPDATA") {
-            return Some(PathBuf::from(appdata).join("infinigpu").join("client.json"));
-        }
-        std::env::var("USERPROFILE").ok().map(|home| {
-            PathBuf::from(home)
-                .join(".config")
-                .join("infinigpu")
-                .join("client.json")
-        })
-    }
-    #[cfg(not(target_os = "windows"))]
-    {
-        if let Ok(xdg) = std::env::var("XDG_CONFIG_HOME") {
-            if !xdg.trim().is_empty() {
-                return Some(PathBuf::from(xdg).join("infinigpu").join("client.json"));
-            }
-        }
-        std::env::var("HOME").ok().map(|home| {
-            PathBuf::from(home)
-                .join(".config")
-                .join("infinigpu")
-                .join("client.json")
-        })
-    }
-}
-
-pub fn load_saved_config() -> SavedClientConfig {
-    let Some(path) = config_file_path() else {
-        return SavedClientConfig::default();
-    };
-    let Ok(raw) = std::fs::read_to_string(&path) else {
-        return SavedClientConfig::default();
-    };
-    let mut cfg: SavedClientConfig = serde_json::from_str(&raw).unwrap_or_default();
-    if cfg.server_url.trim().is_empty() {
-        cfg.server_url = DEFAULT_SERVER_URL.to_string();
-    }
-    cfg
-}
-
-pub fn save_client_config(cfg: &SavedClientConfig) {
-    let Some(path) = config_file_path() else {
-        return;
-    };
-    if let Some(parent) = path.parent() {
-        let _ = std::fs::create_dir_all(parent);
-    }
-    if let Ok(json_str) = serde_json::to_string_pretty(cfg) {
-        let _ = std::fs::write(path, json_str);
-    }
-}
 
 #[allow(dead_code)]
 #[derive(Debug, Clone)]
@@ -178,6 +106,7 @@ pub struct InfiniGpuConnection {
 #[derive(Debug, Clone)]
 pub struct InfinibayApi {
     server_url: String,
+    use_tls: bool,
     host: String,
     port: u16,
     graphql_path: String,
@@ -191,18 +120,15 @@ impl InfinibayApi {
         if trimmed.is_empty() {
             return Err("Server URL is required".to_string());
         }
-        if trimmed.starts_with("https://") {
-            return Err(
-                "Direct HTTPS is not supported by the built-in client; use http://host:port"
-                    .to_string(),
-            );
-        }
 
-        let (without_scheme, explicit_http) = if let Some(rest) = trimmed.strip_prefix("http://") {
-            (rest, true)
-        } else {
-            (trimmed, false)
-        };
+        let (without_scheme, explicit_tls) =
+            if let Some(rest) = trimmed.strip_prefix("https://") {
+                (rest, Some(true))
+            } else if let Some(rest) = trimmed.strip_prefix("http://") {
+                (rest, Some(false))
+            } else {
+                (trimmed, None)
+            };
 
         let (authority, path_part) = match without_scheme.find('/') {
             Some(idx) => (&without_scheme[..idx], &without_scheme[idx..]),
@@ -213,17 +139,59 @@ impl InfinibayApi {
             return Err("Invalid server URL: missing host".to_string());
         }
 
-        let (host, port) = if let Some(colon) = authority.rfind(':') {
+        let (host, explicit_port) = if authority.starts_with('[') {
+            let end = authority
+                .find(']')
+                .ok_or_else(|| "Invalid server URL: unclosed IPv6 bracket".to_string())?;
+            let h = &authority[..=end];
+            let rest_port = &authority[end + 1..];
+            let p = if rest_port.is_empty() {
+                None
+            } else if let Some(p_str) = rest_port.strip_prefix(':') {
+                let parsed: u16 = p_str
+                    .parse()
+                    .map_err(|_| format!("Invalid port in server URL: '{p_str}'"))?;
+                Some(parsed)
+            } else {
+                return Err("Invalid server URL: malformed IPv6 host:port".to_string());
+            };
+            (h.to_string(), p)
+        } else if let Some(colon) = authority.rfind(':') {
             let h = &authority[..colon];
             let p_str = &authority[colon + 1..];
             let p: u16 = p_str
                 .parse()
                 .map_err(|_| format!("Invalid port in server URL: '{p_str}'"))?;
-            (h.to_string(), p)
+            (h.to_string(), Some(p))
         } else {
-            let default_port = if explicit_http { 80 } else { 4000 };
-            (authority.to_string(), default_port)
+            (authority.to_string(), None)
         };
+
+        let loopback = is_loopback_host(&host);
+        let use_tls = match explicit_tls {
+            Some(true) => true,
+            Some(false) => {
+                if !loopback {
+                    return Err(
+                        "Plaintext http:// is only permitted for loopback hosts; use https://"
+                            .to_string(),
+                    );
+                }
+                false
+            }
+            // Scheme omitted: default to HTTPS for remote hosts, HTTP for loopback local dev.
+            None => !loopback,
+        };
+
+        let port = explicit_port.unwrap_or_else(|| {
+            if use_tls {
+                443
+            } else if explicit_tls.is_some() {
+                80
+            } else {
+                4000
+            }
+        });
 
         let graphql_path = if path_part.is_empty() || path_part == "/" {
             "/graphql".to_string()
@@ -233,12 +201,17 @@ impl InfinibayApi {
 
         Ok(Self {
             server_url: trimmed.to_string(),
+            use_tls,
             host,
             port,
             graphql_path,
             bearer_token: None,
             cookies: HashMap::new(),
         })
+    }
+
+    pub fn is_tls(&self) -> bool {
+        self.use_tls
     }
 
     #[allow(dead_code)]
@@ -449,14 +422,17 @@ impl InfinibayApi {
             .unwrap_or_default()
             .to_string();
 
-        if !protocol.eq_ignore_ascii_case("infinigpu") && !link.starts_with("infinigpu://") {
+        if !protocol.eq_ignore_ascii_case("infinigpu")
+            && !link.starts_with("infinibay://")
+            && !link.starts_with("infinigpu://")
+        {
             return Err(format!(
                 "VM uses '{protocol}' protocol instead of InfiniGPU (enable InfiniGPU on backend/VM)"
             ));
         }
 
-        let parsed = parse_infinigpu_uri(&link)
-            .map_err(|e| format!("Invalid InfiniGPU URI '{link}': {e}"))?;
+        let parsed = parse_connection_uri(&link)
+            .map_err(|e| format!("Invalid InfiniGPU URI '{}': {e}", redact_uri(&link)))?;
 
         let mut host = parsed.host;
         // If backend returned loopback while we're talking to a remote API host, dial the API host.
@@ -467,18 +443,7 @@ impl InfinibayApi {
             host = self.host.clone();
         }
 
-        let ticket = if !parsed.ticket.is_empty() {
-            parsed.ticket
-        } else {
-            // Fallback: extract from /infinigpu/session/<ticket>
-            parsed
-                .path
-                .trim_matches('/')
-                .rsplit('/')
-                .next()
-                .unwrap_or_default()
-                .to_string()
-        };
+        let ticket = parsed.ticket;
 
         Ok(InfiniGpuConnection {
             host,
@@ -509,12 +474,13 @@ impl InfinibayApi {
             .next()
             .ok_or_else(|| format!("No address resolved for {endpoint}"))?;
 
-        let mut stream = TcpStream::connect_timeout(&addr, HTTP_TIMEOUT)
+        let tcp = TcpStream::connect_timeout(&addr, HTTP_TIMEOUT)
             .map_err(|e| format!("Cannot connect to {endpoint}: {e}"))?;
-        let _ = stream.set_read_timeout(Some(HTTP_TIMEOUT));
-        let _ = stream.set_write_timeout(Some(HTTP_TIMEOUT));
+        let _ = tcp.set_read_timeout(Some(HTTP_TIMEOUT));
+        let _ = tcp.set_write_timeout(Some(HTTP_TIMEOUT));
 
-        let host_header = if self.port == 80 {
+        let is_default_port = (self.use_tls && self.port == 443) || (!self.use_tls && self.port == 80);
+        let host_header = if is_default_port {
             self.host.clone()
         } else {
             format!("{}:{}", self.host, self.port)
@@ -540,17 +506,46 @@ impl InfinibayApi {
         req.push_str("\r\n");
         req.push_str(&body);
 
-        stream
-            .write_all(req.as_bytes())
-            .map_err(|e| format!("Failed to send request: {e}"))?;
-        stream
-            .flush()
-            .map_err(|e| format!("Failed to flush request: {e}"))?;
-
         let mut raw_resp = Vec::new();
-        stream
-            .read_to_end(&mut raw_resp)
-            .map_err(|e| format!("Failed to read response: {e}"))?;
+        if self.use_tls {
+            let tls_cfg = build_tls_client_config()?;
+            let host_clean = self
+                .host
+                .strip_prefix('[')
+                .and_then(|s| s.strip_suffix(']'))
+                .unwrap_or(&self.host)
+                .to_string();
+            let server_name = ServerName::try_from(host_clean)
+                .map_err(|_| format!("Invalid TLS host name '{}'", self.host))?;
+            let tls_conn = rustls::ClientConnection::new(tls_cfg, server_name)
+                .map_err(|e| format!("TLS setup failed: {e}"))?;
+            let mut stream = rustls::StreamOwned::new(tls_conn, tcp);
+            stream
+                .write_all(req.as_bytes())
+                .map_err(|e| format!("Failed to send HTTPS request: {e}"))?;
+            stream
+                .flush()
+                .map_err(|e| format!("Failed to flush HTTPS request: {e}"))?;
+            match stream.read_to_end(&mut raw_resp) {
+                Ok(_) => {}
+                // Some reverse proxies close TCP without sending a TLS close_notify after Connection: close.
+                Err(ref e)
+                    if e.kind() == std::io::ErrorKind::UnexpectedEof
+                        && raw_resp.windows(4).any(|w| w == b"\r\n\r\n") => {}
+                Err(e) => return Err(format!("Failed to read HTTPS response: {e}")),
+            }
+        } else {
+            let mut stream = tcp;
+            stream
+                .write_all(req.as_bytes())
+                .map_err(|e| format!("Failed to send request: {e}"))?;
+            stream
+                .flush()
+                .map_err(|e| format!("Failed to flush request: {e}"))?;
+            stream
+                .read_to_end(&mut raw_resp)
+                .map_err(|e| format!("Failed to read response: {e}"))?;
+        }
 
         let (status, headers, resp_body) = parse_http_response(&raw_resp)?;
         let cookies = extract_set_cookies(&headers);

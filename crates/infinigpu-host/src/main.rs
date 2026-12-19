@@ -1,4 +1,4 @@
-use infinigpu_host::server::{run_servers, HostState, ServerConfig};
+use infinigpu_host::server::{load_tls_config_from_env, run_servers, HostState, ServerConfig};
 use infinigpu_host::vulkan_engine::{VulkanEngine, DEFAULT_HOST_VRAM_RESERVE_MB};
 use log::{error, info, warn};
 use std::env;
@@ -16,6 +16,10 @@ fn main() {
     let bind_addr = env::var("INFINIGPU_BIND").unwrap_or_else(|_| "0.0.0.0:9443".to_string());
     let http_bind_addr =
         env::var("INFINIGPU_HTTP_BIND").unwrap_or_else(|_| "0.0.0.0:9444".to_string());
+    let internal_bind_addr = env::var("INFINIGPU_INTERNAL_BIND")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
     let secret = env::var("INFINIGPU_SECRET").ok().filter(|s| !s.is_empty());
     // Never allow --dev-no-auth to bypass HMAC verification when INFINIGPU_SECRET is configured.
     let dev_no_auth = if secret.is_some() {
@@ -57,10 +61,19 @@ fn main() {
         engine.host_vram_reserve_mb()
     );
 
-    let state = Arc::new(HostState::new(engine, secret, dev_no_auth));
+    let tls_config = match load_tls_config_from_env() {
+        Ok(cfg) => cfg,
+        Err(e) => {
+            error!("TLS configuration error: {}", e);
+            std::process::exit(1);
+        }
+    };
+
+    let state = Arc::new(HostState::new(engine, secret, dev_no_auth).with_tls_config(tls_config));
     let config = ServerConfig {
         bind_addr,
         http_bind_addr,
+        internal_bind_addr,
         secret: state.secret.clone(),
         dev_no_auth,
     };

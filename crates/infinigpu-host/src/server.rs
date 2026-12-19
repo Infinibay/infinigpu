@@ -1,3 +1,5 @@
+use crate::abr::AbrController;
+use crate::cuda_dispatcher::CudaSessionState;
 use crate::file_bridge::FileTransferSession;
 use crate::nvenc_encoder::{
     generate_test_frame_bgra, EncoderStatsSnapshot, ExternalFrameSlot, FramePixelFormat,
@@ -8,26 +10,38 @@ use crate::rfb_bridge::{
 };
 use crate::spice_audio::{derive_spice_addr_from_rfb, SpiceAudioRegistry};
 use crate::usb_bridge::UsbRedirSession;
+use crate::vk_dispatcher::request_context_id;
 use crate::vulkan_engine::VulkanEngine;
+use infinigpu_proto::cuda_rpc::{CudaRpcReq, CudaRpcResp};
+use infinigpu_proto::tls::{
+    complete_handshake_and_split, ensure_crypto_provider, split_plain, StreamReader, StreamWriter,
+};
+use infinigpu_proto::vk_rpc::{VkRpcReq, VkRpcResp};
 use infinigpu_proto::{
-    decode_file_transfer_chunk, decode_usb_redir_data, now_us, verify_ticket, AudioPacket,
-    AuthAck, AuthHello, ClientKind, FileTransferAck, FileTransferEnd, FileTransferStart, Frame,
-    GpuRpcRequest, GpuRpcResponse, GpuTelemetryEntry, InputEvent, MsgType, PingPong,
+    decode_file_transfer_chunk, decode_usb_redir_data, now_us, verify_ticket_claims, AudioPacket,
+    AuthAck, AuthHello, BitrateFeedback, ClientKind, ClipboardPayload, FileTransferAck,
+    FileTransferCancel, FileTransferEnd, FileTransferStart, Frame, GpuRpcRequest, GpuRpcResponse,
+    GpuTelemetryEntry, InputEvent, MonitorInfo, MonitorLayoutMsg, MsgType, PingPong,
     UsbRedirAction, UsbRedirControl, VideoCodec, VideoFramePacket, VramReclaimAck,
-    VramReclaimRequest,
+    VramReclaimRequest, PRE_AUTH_MAX_PAYLOAD_LEN,
 };
 use log::{debug, error, info, warn};
+use rand::RngCore;
+use rustls::{Connection as RustlsConnection, ServerConfig as RustlsServerConfig, ServerConnection};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
-use std::io::{BufRead, BufReader, Read, Write};
+use std::fs::File;
+use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{IpAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const MAX_CONCURRENT_CONNECTIONS: usize = 128;
 const PRE_AUTH_READ_TIMEOUT: Duration = Duration::from_secs(5);
+const SESSION_TOKEN_TTL: Duration = Duration::from_secs(15 * 60);
+const MAX_TRACKED_TOKENS: usize = 10_000;
 const MAX_HTTP_HEADERS: usize = 64;
 const MAX_HEADER_LINE_LEN: usize = 8192;
 const MAX_HTTP_BODY_BYTES: usize = 64 * 1024;
@@ -61,12 +75,20 @@ fn tune_viewer_tcp_stream(stream: &TcpStream) {
     }
 }
 
-fn tcp_unsent_bytes(stream: &TcpStream) -> Option<usize> {
+fn tune_viewer_stream(reader: &StreamReader, writer: &StreamWriter) {
+    let tcp = match reader {
+        StreamReader::Plain(s) => s,
+        StreamReader::Tls(r) => r.tcp_ref(),
+    };
+    tune_viewer_tcp_stream(tcp);
+    let _ = writer.set_write_timeout(Some(VIEWER_TCP_WRITE_TIMEOUT));
+}
+
+fn stream_unsent_bytes(writer: &StreamWriter) -> Option<usize> {
     #[cfg(target_os = "linux")]
     {
-        use std::os::fd::AsRawFd;
         let mut unsent: libc::c_int = 0;
-        let rc = unsafe { libc::ioctl(stream.as_raw_fd(), libc::TIOCOUTQ, &mut unsent) };
+        let rc = unsafe { libc::ioctl(writer.raw_fd(), libc::TIOCOUTQ, &mut unsent) };
         if rc == 0 && unsent >= 0 {
             Some(unsent as usize)
         } else {
@@ -75,8 +97,101 @@ fn tcp_unsent_bytes(stream: &TcpStream) -> Option<usize> {
     }
     #[cfg(not(target_os = "linux"))]
     {
-        let _ = stream;
+        let _ = writer;
         None
+    }
+}
+
+/// Loads an optional `rustls::ServerConfig` from `INFINIGPU_TLS_CERT` and `INFINIGPU_TLS_KEY`.
+///
+/// If neither variable is set and `INFINIGPU_REQUIRE_TLS=true`, returns an error.
+/// Otherwise logs a warning once and returns `Ok(None)` (plaintext mode).
+pub fn load_tls_config_from_env() -> io::Result<Option<Arc<RustlsServerConfig>>> {
+    let cert_path = std::env::var("INFINIGPU_TLS_CERT")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let key_path = std::env::var("INFINIGPU_TLS_KEY")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let require_tls = std::env::var("INFINIGPU_REQUIRE_TLS")
+        .ok()
+        .is_some_and(|v| {
+            let t = v.trim();
+            t.eq_ignore_ascii_case("true") || t == "1"
+        });
+
+    match (cert_path, key_path) {
+        (Some(cert_path), Some(key_path)) => {
+            ensure_crypto_provider();
+            let cert_file = File::open(&cert_path).map_err(|e| {
+                io::Error::new(
+                    e.kind(),
+                    format!("failed to open INFINIGPU_TLS_CERT ({cert_path}): {e}"),
+                )
+            })?;
+            let certs: Vec<_> = rustls_pemfile::certs(&mut BufReader::new(cert_file))
+                .collect::<Result<_, _>>()
+                .map_err(|e| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!("failed to parse TLS certificates from {cert_path}: {e}"),
+                    )
+                })?;
+            if certs.is_empty() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("no TLS certificates found in {cert_path}"),
+                ));
+            }
+
+            let key_file = File::open(&key_path).map_err(|e| {
+                io::Error::new(
+                    e.kind(),
+                    format!("failed to open INFINIGPU_TLS_KEY ({key_path}): {e}"),
+                )
+            })?;
+            let key = rustls_pemfile::private_key(&mut BufReader::new(key_file))
+                .map_err(|e| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!("failed to parse TLS private key from {key_path}: {e}"),
+                    )
+                })?
+                .ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!("no TLS private key found in {key_path}"),
+                    )
+                })?;
+
+            let cfg = RustlsServerConfig::builder()
+                .with_no_client_auth()
+                .with_single_cert(certs, key)
+                .map_err(|e| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!("invalid TLS certificate/key configuration: {e}"),
+                    )
+                })?;
+            info!("InfiniGPU TLS enabled (cert={})", cert_path);
+            Ok(Some(Arc::new(cfg)))
+        }
+        (Some(_), None) | (None, Some(_)) => Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "both INFINIGPU_TLS_CERT and INFINIGPU_TLS_KEY must be set to enable TLS",
+        )),
+        (None, None) => {
+            if require_tls {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "INFINIGPU_REQUIRE_TLS is enabled, but INFINIGPU_TLS_CERT and INFINIGPU_TLS_KEY are not set",
+                ));
+            }
+            warn!("TLS disabled: set INFINIGPU_TLS_CERT and INFINIGPU_TLS_KEY for production");
+            Ok(None)
+        }
     }
 }
 
@@ -84,6 +199,7 @@ fn tcp_unsent_bytes(stream: &TcpStream) -> Option<usize> {
 pub struct ServerConfig {
     pub bind_addr: String,
     pub http_bind_addr: String,
+    pub internal_bind_addr: Option<String>,
     pub secret: Option<String>,
     pub dev_no_auth: bool,
 }
@@ -176,9 +292,14 @@ pub struct HostState {
     pub audio_bridges: SpiceAudioRegistry,
     pub secret: Option<String>,
     pub dev_no_auth: bool,
+    pub tls_config: Option<Arc<RustlsServerConfig>>,
+    /// Optional `ivshmem-plain` shared memory region loaded from `INFINIGPU_IVSHMEM_PATH`.
+    pub ivshmem: Option<Arc<IvshmemRegion>>,
     sessions: Mutex<HashMap<String, SessionRecord>>,
     vm_frame_slots: Mutex<HashMap<String, ExternalFrameSlot>>,
     vm_vram_policies: Mutex<HashMap<String, (u64, u64)>>,
+    consumed_jtis: Mutex<HashMap<String, Instant>>,
+    session_tokens: Mutex<HashMap<String, (String, Instant)>>,
     next_session_id: AtomicU64,
     active_connections: AtomicUsize,
 }
@@ -192,12 +313,93 @@ impl HostState {
             audio_bridges: SpiceAudioRegistry::new(),
             secret,
             dev_no_auth,
+            tls_config: None,
+            ivshmem: load_ivshmem_from_env().unwrap_or_else(|e| {
+                warn!("Failed to map INFINIGPU_IVSHMEM_PATH: {e}");
+                None
+            }),
             sessions: Mutex::new(HashMap::new()),
             vm_frame_slots: Mutex::new(HashMap::new()),
             vm_vram_policies: Mutex::new(HashMap::new()),
+            consumed_jtis: Mutex::new(HashMap::new()),
+            session_tokens: Mutex::new(HashMap::new()),
             next_session_id: AtomicU64::new(1),
             active_connections: AtomicUsize::new(0),
         }
+    }
+
+    pub fn with_tls_config(mut self, tls_config: Option<Arc<RustlsServerConfig>>) -> Self {
+        self.tls_config = tls_config;
+        self
+    }
+
+    fn consume_session_token(&self, token: &str, vm_id: &str) -> bool {
+        let now = Instant::now();
+        let Ok(mut map) = self.session_tokens.lock() else {
+            return false;
+        };
+        map.retain(|_, (_, exp)| *exp > now);
+        let matches = map
+            .get(token)
+            .is_some_and(|(tok_vm, exp)| tok_vm == vm_id && *exp > now);
+        if matches {
+            map.remove(token);
+        }
+        matches
+    }
+
+    fn issue_session_token(&self, vm_id: &str) -> String {
+        use std::fmt::Write as _;
+        let mut bytes = [0u8; 32];
+        rand::rngs::OsRng.fill_bytes(&mut bytes);
+        let mut tok = String::with_capacity(64);
+        for b in bytes {
+            let _ = write!(&mut tok, "{b:02x}");
+        }
+        let now = Instant::now();
+        if let Ok(mut map) = self.session_tokens.lock() {
+            map.retain(|_, (_, exp)| *exp > now);
+            while map.len() >= MAX_TRACKED_TOKENS {
+                let Some(oldest) = map
+                    .iter()
+                    .min_by_key(|(_, (_, exp))| *exp)
+                    .map(|(k, _)| k.clone())
+                else {
+                    break;
+                };
+                map.remove(&oldest);
+            }
+            map.insert(tok.clone(), (vm_id.to_string(), now + SESSION_TOKEN_TTL));
+        }
+        tok
+    }
+
+    fn check_and_consume_jti(&self, jti: &str, exp_s: u64) -> bool {
+        let now = Instant::now();
+        let Ok(mut map) = self.consumed_jtis.lock() else {
+            return false;
+        };
+        map.retain(|_, exp| *exp > now);
+        if map.contains_key(jti) {
+            return false;
+        }
+        while map.len() >= MAX_TRACKED_TOKENS {
+            let Some(oldest) = map
+                .iter()
+                .min_by_key(|(_, exp)| **exp)
+                .map(|(k, _)| k.clone())
+            else {
+                break;
+            };
+            map.remove(&oldest);
+        }
+        let now_s = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+        let ttl_s = exp_s.saturating_sub(now_s).max(60);
+        map.insert(jti.to_string(), now + Duration::from_secs(ttl_s));
+        true
     }
 
     fn try_acquire_connection(self: &Arc<Self>) -> Option<ConnectionGuard> {
@@ -387,11 +589,54 @@ pub fn run_servers(config: ServerConfig, state: Arc<HostState>) -> std::io::Resu
         serve_http_loop(http_listener, http_state);
     });
 
+    if let Some(ref internal_addr) = config.internal_bind_addr {
+        let internal_listener = TcpListener::bind(internal_addr)?;
+        info!(
+            "InfiniGPU internal guest-only plaintext TCP server listening on {}",
+            internal_addr
+        );
+        let internal_state = state.clone();
+        thread::spawn(move || {
+            serve_tcp_loop_with_mode(internal_listener, internal_state, true);
+        });
+    } else if state.tls_config.is_some() {
+        warn!(
+            "TLS is enabled on the primary listener and INFINIGPU_INTERNAL_BIND is unset; guest infinigpu-vk-icd connections require INFINIGPU_INTERNAL_BIND until guest ICD supports TLS"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    if let Ok(port_str) = std::env::var("INFINIGPU_VSOCK_PORT") {
+        if let Ok(port) = port_str.trim().parse::<u32>() {
+            if port > 0 {
+                let vsock_state = state.clone();
+                match vsock::spawn_vsock_listener(port, vsock_state) {
+                    Ok(()) => info!(
+                        "InfiniGPU guest-only AF_VSOCK server listening on VMADDR_CID_ANY:{}",
+                        port
+                    ),
+                    Err(e) => warn!(
+                        "Failed to start AF_VSOCK listener on port {}: {}",
+                        port, e
+                    ),
+                }
+            }
+        }
+    }
+
     serve_tcp_loop(tcp_listener, state);
     Ok(())
 }
 
 pub fn serve_tcp_loop(listener: TcpListener, state: Arc<HostState>) {
+    serve_tcp_loop_with_mode(listener, state, false);
+}
+
+fn serve_tcp_loop_with_mode(
+    listener: TcpListener,
+    state: Arc<HostState>,
+    internal_guest_only: bool,
+) {
     for incoming in listener.incoming() {
         match incoming {
             Ok(stream) => {
@@ -406,7 +651,7 @@ pub fn serve_tcp_loop(listener: TcpListener, state: Arc<HostState>) {
                 let st = state.clone();
                 thread::spawn(move || {
                     let _conn_guard = conn_guard;
-                    if let Err(e) = handle_tcp_client(stream, st) {
+                    if let Err(e) = handle_tcp_client(stream, st, internal_guest_only) {
                         debug!("TCP client closed: {}", e);
                     }
                 });
@@ -828,7 +1073,7 @@ fn handle_http_client(mut stream: TcpStream, state: Arc<HostState>) {
     write_http_response(&mut stream, status, &body);
 }
 
-fn send_auth_error(stream: &mut TcpStream, seq: u32, msg: &str) {
+fn send_auth_error<W: Write>(stream: &mut W, seq: u32, msg: &str) {
     let ack = AuthAck {
         ok: false,
         session_id: String::new(),
@@ -844,66 +1089,116 @@ fn send_auth_error(stream: &mut TcpStream, seq: u32, msg: &str) {
         height: 0,
         fps: 0,
         error: Some(msg.to_string()),
+        session_token: None,
     };
     if let Ok(f) = Frame::json(MsgType::AuthAck, seq, &ack) {
         let _ = f.write_to(stream);
     }
 }
 
-fn handle_tcp_client(mut stream: TcpStream, state: Arc<HostState>) -> Result<(), String> {
+fn handle_tcp_client(
+    stream: TcpStream,
+    state: Arc<HostState>,
+    internal_guest_only: bool,
+) -> Result<(), String> {
     stream.set_nodelay(true).map_err(|e| e.to_string())?;
-    // Enforce pre-auth read timeout to prevent slowloris / unauthenticated connection stalls.
+    // Enforce pre-auth timeouts to prevent slowloris / stalled TLS handshakes.
     stream
         .set_read_timeout(Some(PRE_AUTH_READ_TIMEOUT))
+        .map_err(|e| e.to_string())?;
+    stream
+        .set_write_timeout(Some(PRE_AUTH_READ_TIMEOUT))
         .map_err(|e| e.to_string())?;
     let peer = stream
         .peer_addr()
         .map(|a| a.to_string())
         .unwrap_or_else(|_| "unknown".into());
 
-    // 1. Read AuthHello
-    let first = Frame::read_from(&mut stream).map_err(|e| format!("read AuthHello: {e}"))?;
+    let (mut reader, mut writer) = if internal_guest_only {
+        split_plain(stream).map_err(|e| e.to_string())?
+    } else if let Some(ref tls_cfg) = state.tls_config {
+        let conn = ServerConnection::new(Arc::clone(tls_cfg))
+            .map_err(|e| format!("TLS server connection init: {e}"))?;
+        let (tls_r, tls_w, proto_ver) =
+            complete_handshake_and_split(stream, RustlsConnection::Server(conn))
+                .map_err(|e| format!("TLS handshake failed ({peer}): {e}"))?;
+        debug!("TLS handshake completed for peer={} ({:?})", peer, proto_ver);
+        (StreamReader::Tls(tls_r), StreamWriter::Tls(tls_w))
+    } else {
+        split_plain(stream).map_err(|e| e.to_string())?
+    };
+
+    // 1. Read AuthHello (strictly bounded before authentication)
+    let first = Frame::read_from_limited(&mut reader, PRE_AUTH_MAX_PAYLOAD_LEN)
+        .map_err(|e| format!("read AuthHello: {e}"))?;
     if first.msg_type != MsgType::AuthHello {
         return Err(format!("expected AuthHello, got {:?}", first.msg_type));
     }
     let hello: AuthHello =
         serde_json::from_slice(&first.payload).map_err(|e| format!("parse AuthHello: {e}"))?;
 
-    // 2. Fail-closed HMAC ticket verification + vm_id binding.
+    if internal_guest_only && hello.client_kind == ClientKind::Viewer {
+        send_auth_error(
+            &mut writer,
+            first.seq,
+            "internal listener accepts guest clients only",
+        );
+        return Err("internal listener accepts guest clients only".into());
+    }
+
+    // 2. Reconnect token OR fail-closed HMAC ticket verification + vm_id binding + single-use jti.
     // Whenever a non-empty secret is configured, HMAC verification is ALWAYS enforced
     // even if dev_no_auth was set, preventing accidental auth bypass in production.
+    let reconnected_with_token = if hello.client_kind == ClientKind::Viewer {
+        hello
+            .session_token
+            .as_deref()
+            .filter(|t| !t.is_empty())
+            .is_some_and(|t| state.consume_session_token(t, &hello.vm_id))
+    } else {
+        false
+    };
+
     let has_secret = state.secret.as_deref().is_some_and(|s| !s.is_empty());
-    if has_secret || !state.dev_no_auth {
+    if !reconnected_with_token && (has_secret || !state.dev_no_auth) {
         let secret = match state.secret.as_deref() {
             Some(s) if !s.is_empty() => s,
             _ => {
                 send_auth_error(
-                    &mut stream,
+                    &mut writer,
                     first.seq,
                     "server misconfigured: missing authentication secret",
                 );
                 return Err("authentication secret not configured".into());
             }
         };
-        match verify_ticket(secret, &hello.ticket) {
+        match verify_ticket_claims(secret, &hello.ticket) {
             None => {
                 send_auth_error(
-                    &mut stream,
+                    &mut writer,
                     first.seq,
                     "authentication failed: invalid or expired ticket",
                 );
                 return Err("authentication failed".into());
             }
-            Some((verified_vm_id, _exp)) if verified_vm_id != hello.vm_id => {
-                send_auth_error(&mut stream, first.seq, "ticket vm_id mismatch");
+            Some(claims) if claims.vm_id != hello.vm_id => {
+                send_auth_error(&mut writer, first.seq, "ticket vm_id mismatch");
                 return Err("ticket vm_id mismatch".into());
             }
-            Some(_) => {}
+            Some(claims) => {
+                if let Some(ref jti) = claims.jti {
+                    if !state.check_and_consume_jti(jti, claims.exp_s) {
+                        send_auth_error(&mut writer, first.seq, "ticket already used");
+                        return Err("ticket already used".into());
+                    }
+                }
+            }
         }
     }
 
-    // Clear pre-auth read timeout once authentication succeeds.
-    stream.set_read_timeout(None).map_err(|e| e.to_string())?;
+    // Clear pre-auth timeouts once authentication succeeds.
+    reader.set_read_timeout(None).map_err(|e| e.to_string())?;
+    writer.set_write_timeout(None).map_err(|e| e.to_string())?;
 
     // 3. Assign GPU via VRAM-guaranteed elastic least-loaded scheduler.
     let saved_policy = state
@@ -929,25 +1224,7 @@ fn handle_tcp_client(mut stream: TcpStream, state: Arc<HostState>) -> Result<(),
     {
         Ok(a) => a,
         Err(e) => {
-            let ack = AuthAck {
-                ok: false,
-                session_id: String::new(),
-                gpu_index: 0,
-                gpu_name: String::new(),
-                render_node: String::new(),
-                vram_quota_mb: 0,
-                vram_min_mb: 0,
-                vram_max_mb: 0,
-                vram_current_mb: 0,
-                codec: VideoCodec::H264,
-                width: 0,
-                height: 0,
-                fps: 0,
-                error: Some(e.to_string()),
-            };
-            if let Ok(f) = Frame::json(MsgType::AuthAck, first.seq, &ack) {
-                let _ = f.write_to(&mut stream);
-            }
+            send_auth_error(&mut writer, first.seq, &e.to_string());
             return Err(e.to_string());
         }
     };
@@ -1000,6 +1277,12 @@ fn handle_tcp_client(mut stream: TcpStream, state: Arc<HostState>) -> Result<(),
         fps
     );
 
+    let issued_session_token = if hello.client_kind == ClientKind::Viewer {
+        Some(state.issue_session_token(&hello.vm_id))
+    } else {
+        None
+    };
+
     let ack = AuthAck {
         ok: true,
         session_id: session_id.clone(),
@@ -1015,13 +1298,15 @@ fn handle_tcp_client(mut stream: TcpStream, state: Arc<HostState>) -> Result<(),
         height,
         fps,
         error: None,
+        session_token: issued_session_token,
     };
     let ack_frame = Frame::json(MsgType::AuthAck, first.seq, &ack).map_err(|e| e.to_string())?;
-    ack_frame.write_to(&mut stream).map_err(|e| e.to_string())?;
+    ack_frame.write_to(&mut writer).map_err(|e| e.to_string())?;
 
     match hello.client_kind {
         ClientKind::Viewer => handle_viewer_session(
-            stream,
+            reader,
+            writer,
             state,
             hello.vm_id,
             alloc.lease_id,
@@ -1032,11 +1317,13 @@ fn handle_tcp_client(mut stream: TcpStream, state: Arc<HostState>) -> Result<(),
             fps,
         ),
         ClientKind::GuestIcd | ClientKind::GuestAgent => handle_guest_session(
-            stream,
+            reader,
+            writer,
             state,
             hello.vm_id,
             alloc.lease_id,
             gpu_info.gpu_index,
+            alloc.vram_current_mb,
             codec,
             fps,
         ),
@@ -1045,7 +1332,8 @@ fn handle_tcp_client(mut stream: TcpStream, state: Arc<HostState>) -> Result<(),
 
 #[allow(clippy::too_many_arguments)]
 fn handle_viewer_session(
-    mut reader_stream: TcpStream,
+    mut reader_stream: StreamReader,
+    writer_stream: StreamWriter,
     state: Arc<HostState>,
     vm_id: String,
     lease_id: u64,
@@ -1055,8 +1343,7 @@ fn handle_viewer_session(
     init_height: u16,
     fps: u16,
 ) -> Result<(), String> {
-    let writer_stream = reader_stream.try_clone().map_err(|e| e.to_string())?;
-    tune_viewer_tcp_stream(&writer_stream);
+    tune_viewer_stream(&reader_stream, &writer_stream);
     let writer = Arc::new(Mutex::new(writer_stream));
     let stop = Arc::new(AtomicBool::new(false));
     let resize_req: Arc<Mutex<Option<(u16, u16)>>> = Arc::new(Mutex::new(None));
@@ -1092,6 +1379,13 @@ fn handle_viewer_session(
     let stream_resize = resize_req.clone();
     let stream_stats = state.encoder_stats.clone();
     let stream_seq = video_seq.clone();
+    let abr = Arc::new(Mutex::new(AbrController::new(init_width, init_height)));
+    let target_bitrate_kbps = Arc::new(AtomicU32::new(AbrController::initial_bitrate_kbps(
+        init_width,
+        init_height,
+    )));
+    let stream_abr = abr.clone();
+    let stream_target_bitrate = target_bitrate_kbps.clone();
 
     let audio_rx = state.audio_bridges.subscribe(&vm_id);
     let audio_writer = writer.clone();
@@ -1103,8 +1397,28 @@ fn handle_viewer_session(
     let audio_thread = thread::spawn(move || {
         let mut last_cursor_gen: u64 = 0;
         let mut last_guest_clip_gen: u64 = 0;
+        let mut last_monitors: Vec<MonitorInfo> = Vec::new();
         while !audio_stop.load(Ordering::Relaxed) {
             if let Some(bridge) = cursor_state.bridges.get(&cursor_vm_id) {
+                let monitors = bridge.monitor_layout();
+                if !monitors.is_empty() && monitors != last_monitors {
+                    last_monitors = monitors.clone();
+                    let seq = audio_seq.fetch_add(1, Ordering::Relaxed);
+                    if let Ok(frame) = Frame::json(
+                        MsgType::MonitorLayout,
+                        seq,
+                        &MonitorLayoutMsg { monitors },
+                    ) {
+                        match audio_writer.lock() {
+                            Ok(mut w) => {
+                                if frame.write_to(&mut *w).is_err() {
+                                    break;
+                                }
+                            }
+                            Err(_) => break,
+                        }
+                    }
+                }
                 if let Some((gen, cursor_pkt)) =
                     bridge.cursor_slot().snapshot_if_newer(last_cursor_gen)
                 {
@@ -1180,6 +1494,7 @@ fn handle_viewer_session(
         let mut frame_idx: u64 = 0;
         let mut encoded_buf: Vec<u8> = Vec::with_capacity(256 * 1024);
         let mut force_next_idr = false;
+        let mut last_applied_kbps: u32 = 0;
 
         while !stream_stop.load(Ordering::Relaxed) {
             let wait_timeout = if frame_idx == 0 {
@@ -1210,9 +1525,20 @@ fn handle_viewer_session(
                             cur_w = nw;
                             cur_h = nh;
                             force_next_idr = false;
+                            last_applied_kbps = 0;
+                            if let Ok(mut ctrl) = stream_abr.lock() {
+                                ctrl.on_resize(nw, nh);
+                                stream_target_bitrate.store(ctrl.target_kbps(), Ordering::Relaxed);
+                            }
                         }
                     }
                 }
+            }
+
+            let desired_kbps = stream_target_bitrate.load(Ordering::Relaxed);
+            if desired_kbps > 0 && desired_kbps != last_applied_kbps {
+                encoder.set_target_bitrate_kbps(desired_kbps);
+                last_applied_kbps = desired_kbps;
             }
 
             let encoded_res = match frame_opt {
@@ -1256,7 +1582,7 @@ fn handle_viewer_session(
                     };
                     // If the TCP send queue is backed up, drop this frame cleanly before writing
                     // any bytes (preserving framing) and force an IDR once the queue drains.
-                    if tcp_unsent_bytes(&w).is_some_and(|u| u >= VIEWER_DROP_QUEUE_BYTES) {
+                    if stream_unsent_bytes(&w).is_some_and(|u| u >= VIEWER_DROP_QUEUE_BYTES) {
                         drop(w);
                         force_next_idr = true;
                         debug!(
@@ -1418,6 +1744,39 @@ fn handle_viewer_session(
                         }
                     }
                 }
+                MsgType::FileTransferCancel => {
+                    let ack = match serde_json::from_slice::<FileTransferCancel>(&frame.payload) {
+                        Ok(req) => {
+                            let cancelled = file_session.cancel_transfer(req.transfer_id);
+                            debug!(
+                                "File transfer cancel vm={} id={} active={}",
+                                vm_id, req.transfer_id, cancelled
+                            );
+                            FileTransferAck {
+                                transfer_id: req.transfer_id,
+                                ok: false,
+                                message: if cancelled {
+                                    "cancelled".into()
+                                } else {
+                                    "transfer not active".into()
+                                },
+                                guest_path: None,
+                            }
+                        }
+                        Err(e) => FileTransferAck {
+                            transfer_id: 0,
+                            ok: false,
+                            message: format!("invalid FileTransferCancel payload: {e}"),
+                            guest_path: None,
+                        },
+                    };
+                    if let Ok(ack_frame) = Frame::json(MsgType::FileTransferAck, frame.seq, &ack) {
+                        let mut w = writer.lock().map_err(|_| "writer lock".to_string())?;
+                        if ack_frame.write_to(&mut *w).is_err() {
+                            break Ok(());
+                        }
+                    }
+                }
                 MsgType::Ping => {
                     if let Ok(mut ping) = serde_json::from_slice::<PingPong>(&frame.payload) {
                         ping.server_ts_us = now_us();
@@ -1449,6 +1808,40 @@ fn handle_viewer_session(
                         state.engine.handle_reclaim_ack(ack);
                     }
                 }
+                MsgType::BitrateFeedback => {
+                    if let Ok(fb) = serde_json::from_slice::<BitrateFeedback>(&frame.payload) {
+                        let unsent = writer
+                            .lock()
+                            .ok()
+                            .and_then(|w| stream_unsent_bytes(&w))
+                            .unwrap_or(0);
+                        if let Ok(mut ctrl) = abr.lock() {
+                            let new_kbps = ctrl.record_feedback(&fb, unsent);
+                            target_bitrate_kbps.store(new_kbps, Ordering::Relaxed);
+                        }
+                    }
+                }
+                MsgType::ClipboardData => {
+                    if let Ok(clip) = ClipboardPayload::decode(&frame.payload) {
+                        if clip.mime.starts_with("text/") {
+                            if let Ok(text) = String::from_utf8(clip.data) {
+                                state
+                                    .audio_bridges
+                                    .set_host_clipboard(&vm_id, text.clone());
+                                if let Some(bridge) = state.bridges.get(&vm_id) {
+                                    bridge.send_input(&InputEvent::Clipboard { text });
+                                }
+                            }
+                        } else {
+                            debug!(
+                                "Received rich clipboard payload vm={} mime={} bytes={}",
+                                vm_id,
+                                clip.mime,
+                                clip.data.len()
+                            );
+                        }
+                    }
+                }
                 _ => {}
             },
             Err(_) => break Ok(()),
@@ -1471,20 +1864,23 @@ fn handle_viewer_session(
     read_result
 }
 
-fn handle_guest_session(
-    mut reader_stream: TcpStream,
+#[allow(clippy::too_many_arguments)]
+fn handle_guest_session<R: Read, W: Write + Send + 'static>(
+    mut reader_stream: R,
+    writer_stream: W,
     state: Arc<HostState>,
     vm_id: String,
     lease_id: u64,
     gpu_index: u32,
+    vram_current_mb: u64,
     codec: VideoCodec,
     fps: u16,
 ) -> Result<(), String> {
-    let writer_stream = reader_stream.try_clone().map_err(|e| e.to_string())?;
     let writer = Arc::new(Mutex::new(writer_stream));
     let mut present_encoder: Option<NvencEncoder> = None;
     let slot = state.vm_frame_slot(&vm_id);
     let mut owned_contexts: Vec<u64> = Vec::new();
+    let mut cuda_session = CudaSessionState::new(vram_current_mb.saturating_mul(1024 * 1024));
 
     let res = loop {
         let frame = match Frame::read_from(&mut reader_stream) {
@@ -1601,16 +1997,579 @@ fn handle_guest_session(
                     break Err(e.to_string());
                 }
             }
+            MsgType::GpuVkBinReq => {
+                let resp = match VkRpcReq::decode_frame(&frame) {
+                    Ok(req) => {
+                        if let Some(cid) = request_context_id(&req) {
+                            if !owned_contexts.contains(&cid) {
+                                VkRpcResp::Error {
+                                    vk_result: -3, // VK_ERROR_INITIALIZATION_FAILED
+                                    message: format!("context {cid} does not belong to this session"),
+                                }
+                            } else {
+                                let mut on_direct = |pw: u32, ph: u32, fmt: i32, pixels: Vec<u8>, _fid: u64| {
+                                    let (Ok(w16), Ok(h16)) = (u16::try_from(pw), u16::try_from(ph)) else {
+                                        return;
+                                    };
+                                    let pix_fmt = match fmt {
+                                        44 | 50 => FramePixelFormat::Bgra, // B8G8R8A8_UNORM / SRGB
+                                        _ => FramePixelFormat::Rgba,
+                                    };
+                                    if w16 >= 2 && h16 >= 2 && (w16 & 1) == 0 && (h16 & 1) == 0 && pix_fmt == FramePixelFormat::Bgra {
+                                        let need_new = present_encoder
+                                            .as_ref()
+                                            .map(|e| e.width() != w16 || e.height() != h16)
+                                            .unwrap_or(true);
+                                        if need_new {
+                                            present_encoder = NvencEncoder::new(
+                                                gpu_index,
+                                                w16,
+                                                h16,
+                                                fps,
+                                                codec,
+                                                Some(state.encoder_stats.clone()),
+                                            )
+                                            .ok();
+                                        }
+                                        if let Some(enc) = present_encoder.as_mut() {
+                                            let _ = enc.encode_frame(&pixels);
+                                        }
+                                    }
+                                    slot.push_with_format(w16, h16, pix_fmt, pixels);
+                                };
+                                state.engine.handle_vk_bin(req, Some(&mut on_direct))
+                            }
+                        } else {
+                            state.engine.handle_vk_bin(req, None)
+                        }
+                    }
+                    Err(e) => VkRpcResp::Error {
+                        vk_result: -13, // VK_ERROR_UNKNOWN
+                        message: format!("invalid binary Vulkan RPC payload: {e}"),
+                    },
+                };
+
+                let resp_frame = match resp.encode_frame(frame.seq) {
+                    Ok(f) => f,
+                    Err(e) => VkRpcResp::Error {
+                        vk_result: -13,
+                        message: format!("failed to encode binary Vulkan RPC response: {e}"),
+                    }
+                    .encode_frame(frame.seq)
+                    .map_err(|err| err.to_string())?,
+                };
+                let mut w = writer.lock().map_err(|_| "writer lock".to_string())?;
+                if let Err(e) = resp_frame.write_to(&mut *w) {
+                    break Err(e.to_string());
+                }
+            }
+            MsgType::CudaRpcReq => {
+                let resp = match CudaRpcReq::decode_frame(&frame) {
+                    Ok(req) => cuda_session.dispatch(req),
+                    Err(e) => CudaRpcResp::Error {
+                        cu_result: crate::cuda_dispatcher::CUDA_ERROR_INVALID_VALUE,
+                        message: format!("invalid CUDA RPC payload: {e}"),
+                    },
+                };
+                let resp_frame = match resp.encode_frame(frame.seq) {
+                    Ok(f) => f,
+                    Err(e) => CudaRpcResp::Error {
+                        cu_result: crate::cuda_dispatcher::CUDA_ERROR_UNKNOWN,
+                        message: format!("failed to encode CUDA RPC response: {e}"),
+                    }
+                    .encode_frame(frame.seq)
+                    .map_err(|err| err.to_string())?,
+                };
+                let mut w = writer.lock().map_err(|_| "writer lock".to_string())?;
+                if let Err(e) = resp_frame.write_to(&mut *w) {
+                    break Err(e.to_string());
+                }
+            }
             _ => {}
         }
     };
 
+    cuda_session.destroy_all();
     for cid in owned_contexts {
         state.engine.unregister_reclaim_notifier(cid);
         let _ = state.engine.destroy_context(cid);
     }
 
     res
+}
+
+// ---------------------------------------------------------------------------
+// Optional `ivshmem-plain` shared memory mapping (`INFINIGPU_IVSHMEM_PATH`)
+// ---------------------------------------------------------------------------
+
+/// Bounds-checked `MAP_SHARED` mapping of an `ivshmem-plain` backing file (e.g. `/dev/shm/ivshmem`
+/// or `/dev/uio0`) shared between QEMU guests and `infinigpu-host`.
+pub struct IvshmemRegion {
+    #[cfg(target_os = "linux")]
+    ptr: *mut u8,
+    len: usize,
+    path: String,
+}
+
+unsafe impl Send for IvshmemRegion {}
+unsafe impl Sync for IvshmemRegion {}
+
+impl IvshmemRegion {
+    pub fn open(path: &str) -> io::Result<Self> {
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = path;
+            Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "ivshmem-plain mapping is only supported on Linux",
+            ))
+        }
+        #[cfg(target_os = "linux")]
+        {
+            use std::fs::OpenOptions;
+            use std::os::unix::io::AsRawFd;
+
+            let file = OpenOptions::new().read(true).write(true).open(path)?;
+            let mut size = file.metadata()?.len() as usize;
+            if size == 0 {
+                if let Some(name) = std::path::Path::new(path)
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .filter(|s| s.starts_with("uio"))
+                {
+                    let sys_path = format!("/sys/class/uio/{name}/maps/map0/size");
+                    if let Ok(text) = std::fs::read_to_string(&sys_path) {
+                        let trimmed = text.trim();
+                        if let Some(hex) = trimmed.strip_prefix("0x") {
+                            size = usize::from_str_radix(hex, 16).unwrap_or(0);
+                        } else {
+                            size = trimmed.parse::<usize>().unwrap_or(0);
+                        }
+                    }
+                }
+            }
+            const PAGE_SIZE: usize = 4096;
+            let len = size & !(PAGE_SIZE - 1);
+            if len < PAGE_SIZE {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("ivshmem file {path} too small ({size} bytes; need >= {PAGE_SIZE})"),
+                ));
+            }
+            let ptr = unsafe {
+                libc::mmap(
+                    std::ptr::null_mut(),
+                    len,
+                    libc::PROT_READ | libc::PROT_WRITE,
+                    libc::MAP_SHARED,
+                    file.as_raw_fd(),
+                    0,
+                )
+            };
+            if ptr == libc::MAP_FAILED || ptr.is_null() {
+                return Err(io::Error::last_os_error());
+            }
+            info!("Mapped ivshmem-plain region {} ({} bytes)", path, len);
+            Ok(Self {
+                ptr: ptr as *mut u8,
+                len,
+                path: path.to_string(),
+            })
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    pub fn path(&self) -> &str {
+        &self.path
+    }
+
+    pub fn read_slice(&self, offset: usize, dst: &mut [u8]) -> bool {
+        if offset.checked_add(dst.len()).is_none_or(|end| end > self.len) {
+            return false;
+        }
+        #[cfg(target_os = "linux")]
+        unsafe {
+            std::ptr::copy_nonoverlapping(self.ptr.add(offset), dst.as_mut_ptr(), dst.len());
+            true
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            false
+        }
+    }
+
+    pub fn write_slice(&self, offset: usize, src: &[u8]) -> bool {
+        if offset.checked_add(src.len()).is_none_or(|end| end > self.len) {
+            return false;
+        }
+        #[cfg(target_os = "linux")]
+        unsafe {
+            std::ptr::copy_nonoverlapping(src.as_ptr(), self.ptr.add(offset), src.len());
+            true
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            false
+        }
+    }
+}
+
+impl Drop for IvshmemRegion {
+    fn drop(&mut self) {
+        #[cfg(target_os = "linux")]
+        if !self.ptr.is_null() && self.len > 0 {
+            unsafe {
+                libc::munmap(self.ptr as *mut libc::c_void, self.len);
+            }
+        }
+    }
+}
+
+fn load_ivshmem_from_env() -> io::Result<Option<Arc<IvshmemRegion>>> {
+    let Ok(raw) = std::env::var("INFINIGPU_IVSHMEM_PATH") else {
+        return Ok(None);
+    };
+    let path = raw.trim();
+    if path.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(Arc::new(IvshmemRegion::open(path)?)))
+}
+
+// ---------------------------------------------------------------------------
+// Optional Linux `AF_VSOCK` guest-only listener (`INFINIGPU_VSOCK_PORT`)
+// ---------------------------------------------------------------------------
+
+#[cfg(target_os = "linux")]
+mod vsock {
+    use super::*;
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+
+    struct VsockStream(OwnedFd);
+
+    impl VsockStream {
+        fn set_timeout(&self, opt: libc::c_int, dur: Option<Duration>) -> io::Result<()> {
+            let tv = match dur {
+                Some(d) => libc::timeval {
+                    tv_sec: d.as_secs() as libc::time_t,
+                    tv_usec: d.subsec_micros() as libc::suseconds_t,
+                },
+                None => libc::timeval {
+                    tv_sec: 0,
+                    tv_usec: 0,
+                },
+            };
+            let rc = unsafe {
+                libc::setsockopt(
+                    self.0.as_raw_fd(),
+                    libc::SOL_SOCKET,
+                    opt,
+                    (&tv as *const libc::timeval) as *const libc::c_void,
+                    std::mem::size_of::<libc::timeval>() as libc::socklen_t,
+                )
+            };
+            if rc < 0 {
+                Err(io::Error::last_os_error())
+            } else {
+                Ok(())
+            }
+        }
+
+        fn try_clone(&self) -> io::Result<Self> {
+            let dup = unsafe { libc::fcntl(self.0.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 0) };
+            if dup < 0 {
+                Err(io::Error::last_os_error())
+            } else {
+                Ok(Self(unsafe { OwnedFd::from_raw_fd(dup) }))
+            }
+        }
+    }
+
+    impl Read for VsockStream {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            loop {
+                let n = unsafe {
+                    libc::read(
+                        self.0.as_raw_fd(),
+                        buf.as_mut_ptr() as *mut libc::c_void,
+                        buf.len(),
+                    )
+                };
+                if n >= 0 {
+                    return Ok(n as usize);
+                }
+                let err = io::Error::last_os_error();
+                if err.kind() != io::ErrorKind::Interrupted {
+                    return Err(err);
+                }
+            }
+        }
+    }
+
+    impl Write for VsockStream {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            loop {
+                let n = unsafe {
+                    libc::write(
+                        self.0.as_raw_fd(),
+                        buf.as_ptr() as *const libc::c_void,
+                        buf.len(),
+                    )
+                };
+                if n >= 0 {
+                    return Ok(n as usize);
+                }
+                let err = io::Error::last_os_error();
+                if err.kind() != io::ErrorKind::Interrupted {
+                    return Err(err);
+                }
+            }
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    pub(super) fn spawn_vsock_listener(port: u32, state: Arc<HostState>) -> io::Result<()> {
+        let fd = unsafe {
+            libc::socket(
+                libc::AF_VSOCK,
+                libc::SOCK_STREAM | libc::SOCK_CLOEXEC,
+                0,
+            )
+        };
+        if fd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let listener = unsafe { OwnedFd::from_raw_fd(fd) };
+
+        let mut addr: libc::sockaddr_vm = unsafe { std::mem::zeroed() };
+        addr.svm_family = libc::AF_VSOCK as libc::sa_family_t;
+        addr.svm_port = port;
+        addr.svm_cid = libc::VMADDR_CID_ANY;
+
+        let rc = unsafe {
+            libc::bind(
+                listener.as_raw_fd(),
+                (&addr as *const libc::sockaddr_vm) as *const libc::sockaddr,
+                std::mem::size_of::<libc::sockaddr_vm>() as libc::socklen_t,
+            )
+        };
+        if rc < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let rc = unsafe { libc::listen(listener.as_raw_fd(), 64) };
+        if rc < 0 {
+            return Err(io::Error::last_os_error());
+        }
+
+        thread::spawn(move || loop {
+            let mut peer: libc::sockaddr_vm = unsafe { std::mem::zeroed() };
+            let mut peer_len = std::mem::size_of::<libc::sockaddr_vm>() as libc::socklen_t;
+            let client_fd = unsafe {
+                libc::accept4(
+                    listener.as_raw_fd(),
+                    (&mut peer as *mut libc::sockaddr_vm) as *mut libc::sockaddr,
+                    &mut peer_len,
+                    libc::SOCK_CLOEXEC,
+                )
+            };
+            if client_fd < 0 {
+                let err = io::Error::last_os_error();
+                if err.kind() == io::ErrorKind::Interrupted {
+                    continue;
+                }
+                error!("AF_VSOCK accept error: {}", err);
+                continue;
+            }
+            let stream = VsockStream(unsafe { OwnedFd::from_raw_fd(client_fd) });
+            let Some(conn_guard) = state.try_acquire_connection() else {
+                warn!("Max concurrent connections reached; dropping AF_VSOCK connection");
+                drop(stream);
+                continue;
+            };
+            let st = state.clone();
+            let peer_cid = peer.svm_cid;
+            thread::spawn(move || {
+                let _conn_guard = conn_guard;
+                if let Err(e) = handle_vsock_client(stream, peer_cid, st) {
+                    debug!("AF_VSOCK client (cid={}) closed: {}", peer_cid, e);
+                }
+            });
+        });
+
+        Ok(())
+    }
+
+    fn handle_vsock_client(
+        stream: VsockStream,
+        peer_cid: u32,
+        state: Arc<HostState>,
+    ) -> Result<(), String> {
+        stream
+            .set_timeout(libc::SO_RCVTIMEO, Some(PRE_AUTH_READ_TIMEOUT))
+            .map_err(|e| e.to_string())?;
+        stream
+            .set_timeout(libc::SO_SNDTIMEO, Some(PRE_AUTH_READ_TIMEOUT))
+            .map_err(|e| e.to_string())?;
+        let mut reader = stream;
+        let mut writer = reader.try_clone().map_err(|e| e.to_string())?;
+
+        let first = Frame::read_from_limited(&mut reader, PRE_AUTH_MAX_PAYLOAD_LEN)
+            .map_err(|e| format!("read AuthHello: {e}"))?;
+        if first.msg_type != MsgType::AuthHello {
+            return Err(format!("expected AuthHello, got {:?}", first.msg_type));
+        }
+        let hello: AuthHello =
+            serde_json::from_slice(&first.payload).map_err(|e| format!("parse AuthHello: {e}"))?;
+
+        // AF_VSOCK listener is strictly guest-only (`internal_guest_only = true`).
+        if hello.client_kind == ClientKind::Viewer {
+            send_auth_error(
+                &mut writer,
+                first.seq,
+                "vsock listener accepts guest clients only",
+            );
+            return Err("vsock listener accepts guest clients only".into());
+        }
+
+        let has_secret = state.secret.as_deref().is_some_and(|s| !s.is_empty());
+        if has_secret || !state.dev_no_auth {
+            let secret = match state.secret.as_deref() {
+                Some(s) if !s.is_empty() => s,
+                _ => {
+                    send_auth_error(
+                        &mut writer,
+                        first.seq,
+                        "server misconfigured: missing authentication secret",
+                    );
+                    return Err("authentication secret not configured".into());
+                }
+            };
+            match verify_ticket_claims(secret, &hello.ticket) {
+                None => {
+                    send_auth_error(
+                        &mut writer,
+                        first.seq,
+                        "authentication failed: invalid or expired ticket",
+                    );
+                    return Err("authentication failed".into());
+                }
+                Some(claims) if claims.vm_id != hello.vm_id => {
+                    send_auth_error(&mut writer, first.seq, "ticket vm_id mismatch");
+                    return Err("ticket vm_id mismatch".into());
+                }
+                Some(claims) => {
+                    if let Some(ref jti) = claims.jti {
+                        if !state.check_and_consume_jti(jti, claims.exp_s) {
+                            send_auth_error(&mut writer, first.seq, "ticket already used");
+                            return Err("ticket already used".into());
+                        }
+                    }
+                }
+            }
+        }
+
+        let _ = reader.set_timeout(libc::SO_RCVTIMEO, None);
+        let _ = writer.set_timeout(libc::SO_SNDTIMEO, None);
+
+        let saved_policy = state
+            .vm_vram_policies
+            .lock()
+            .ok()
+            .and_then(|m| m.get(&hello.vm_id).copied());
+        let req_vram_min = hello.vram_min_mb.or_else(|| saved_policy.map(|p| p.0));
+        let req_vram_max = hello.vram_max_mb.or_else(|| saved_policy.map(|p| p.1));
+        let alloc = match state
+            .engine
+            .acquire_session_gpu(hello.preferred_gpu, req_vram_min, req_vram_max)
+        {
+            Ok(a) => a,
+            Err(e) => {
+                send_auth_error(&mut writer, first.seq, &e.to_string());
+                return Err(e.to_string());
+            }
+        };
+        let gpu_info = alloc.info;
+        let session_id = state.alloc_session_id();
+        let codec = hello.preferred_codec.unwrap_or(VideoCodec::H264);
+        let width = (hello.width.unwrap_or(1280).clamp(64, 3840)) & !1;
+        let height = (hello.height.unwrap_or(720).clamp(64, 2160)) & !1;
+        let fps = hello.fps.unwrap_or(60).clamp(1, 240);
+
+        let _guard = SessionGuard {
+            state: state.clone(),
+            session_id: session_id.clone(),
+            lease_id: alloc.lease_id,
+            gpu_index: gpu_info.gpu_index,
+        };
+        state.register_session(SessionRecord {
+            session_id: session_id.clone(),
+            lease_id: alloc.lease_id,
+            vm_id: hello.vm_id.clone(),
+            client_kind: hello.client_kind,
+            gpu_index: gpu_info.gpu_index,
+            gpu_name: gpu_info.device_name.clone(),
+            vram_min_mb: alloc.vram_min_mb,
+            vram_max_mb: alloc.vram_max_mb,
+            vram_current_mb: alloc.vram_current_mb,
+            codec,
+            width,
+            height,
+            fps,
+            connected_at_us: now_us(),
+        });
+
+        info!(
+            "AF_VSOCK session {} ({:?}, vm={}, cid={}) -> GPU {} ({})",
+            session_id,
+            hello.client_kind,
+            hello.vm_id,
+            peer_cid,
+            gpu_info.gpu_index,
+            gpu_info.device_name
+        );
+
+        let ack = AuthAck {
+            ok: true,
+            session_id,
+            gpu_index: gpu_info.gpu_index,
+            gpu_name: gpu_info.device_name,
+            render_node: gpu_info.render_node,
+            vram_quota_mb: alloc.vram_current_mb,
+            vram_min_mb: alloc.vram_min_mb,
+            vram_max_mb: alloc.vram_max_mb,
+            vram_current_mb: alloc.vram_current_mb,
+            codec,
+            width,
+            height,
+            fps,
+            error: None,
+            session_token: None,
+        };
+        let ack_frame = Frame::json(MsgType::AuthAck, first.seq, &ack).map_err(|e| e.to_string())?;
+        ack_frame.write_to(&mut writer).map_err(|e| e.to_string())?;
+
+        handle_guest_session(
+            reader,
+            writer,
+            state,
+            hello.vm_id,
+            alloc.lease_id,
+            gpu_info.gpu_index,
+            alloc.vram_current_mb,
+            codec,
+            fps,
+        )
+    }
 }
 
 #[cfg(test)]
@@ -1657,6 +2616,7 @@ mod tests {
             fps: Some(60),
             vram_min_mb: Some(2048),
             vram_max_mb: Some(8192),
+            session_token: None,
         };
         Frame::json(MsgType::AuthHello, 1, &hello)
             .unwrap()
@@ -1757,6 +2717,7 @@ mod tests {
             fps: Some(60),
             vram_min_mb: None,
             vram_max_mb: None,
+            session_token: None,
         };
         Frame::json(MsgType::AuthHello, 10, &v_hello)
             .unwrap()
@@ -1765,6 +2726,7 @@ mod tests {
         let v_ack_frame = Frame::read_from(&mut viewer).unwrap();
         let v_ack: AuthAck = serde_json::from_slice(&v_ack_frame.payload).unwrap();
         assert!(v_ack.ok);
+        assert!(v_ack.session_token.is_some());
 
         // Send a Ping while video frames are streaming.
         Frame::json(
@@ -1840,6 +2802,7 @@ mod tests {
                 fps: None,
                 vram_min_mb: Some(2048),
                 vram_max_mb: Some(8192),
+                session_token: None,
             },
         )
         .unwrap()
@@ -1922,6 +2885,7 @@ mod tests {
                 fps: None,
                 vram_min_mb: Some(2048),
                 vram_max_mb: Some(8192),
+                session_token: None,
             },
         )
         .unwrap()
@@ -2044,6 +3008,7 @@ mod tests {
             fps: None,
             vram_min_mb: None,
             vram_max_mb: None,
+            session_token: None,
         };
         Frame::json(MsgType::AuthHello, 1, &hello)
             .unwrap()
@@ -2116,6 +3081,7 @@ mod tests {
             fps: None,
             vram_min_mb: None,
             vram_max_mb: None,
+            session_token: None,
         };
         Frame::json(MsgType::AuthHello, 1, &hello)
             .unwrap()
@@ -2129,5 +3095,311 @@ mod tests {
             .as_deref()
             .unwrap_or("")
             .contains("authentication failed"));
+    }
+
+    fn base64url_encode(input: &[u8]) -> String {
+        const TABLE: &[u8; 64] =
+            b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+        let mut out = String::with_capacity((input.len() * 4 + 2) / 3);
+        let mut i = 0;
+        while i + 3 <= input.len() {
+            let n = ((input[i] as u32) << 16)
+                | ((input[i + 1] as u32) << 8)
+                | (input[i + 2] as u32);
+            out.push(TABLE[((n >> 18) & 63) as usize] as char);
+            out.push(TABLE[((n >> 12) & 63) as usize] as char);
+            out.push(TABLE[((n >> 6) & 63) as usize] as char);
+            out.push(TABLE[(n & 63) as usize] as char);
+            i += 3;
+        }
+        match input.len() - i {
+            1 => {
+                let n = (input[i] as u32) << 16;
+                out.push(TABLE[((n >> 18) & 63) as usize] as char);
+                out.push(TABLE[((n >> 12) & 63) as usize] as char);
+            }
+            2 => {
+                let n = ((input[i] as u32) << 16) | ((input[i + 1] as u32) << 8);
+                out.push(TABLE[((n >> 18) & 63) as usize] as char);
+                out.push(TABLE[((n >> 12) & 63) as usize] as char);
+                out.push(TABLE[((n >> 6) & 63) as usize] as char);
+            }
+            _ => {}
+        }
+        out
+    }
+
+    fn sha256(data: &[u8]) -> [u8; 32] {
+        const K: [u32; 64] = [
+            0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4,
+            0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe,
+            0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f,
+            0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7,
+            0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc,
+            0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b,
+            0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070, 0x19a4c116,
+            0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+            0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7,
+            0xc67178f2,
+        ];
+        let mut h: [u32; 8] = [
+            0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
+            0x5be0cd19,
+        ];
+        let bit_len = (data.len() as u64) * 8;
+        let mut msg = data.to_vec();
+        msg.push(0x80);
+        while (msg.len() % 64) != 56 {
+            msg.push(0);
+        }
+        msg.extend_from_slice(&bit_len.to_be_bytes());
+        for chunk in msg.chunks_exact(64) {
+            let mut w = [0u32; 64];
+            for i in 0..16 {
+                w[i] = u32::from_be_bytes(chunk[i * 4..i * 4 + 4].try_into().unwrap());
+            }
+            for i in 16..64 {
+                let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+                let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+                w[i] = w[i - 16]
+                    .wrapping_add(s0)
+                    .wrapping_add(w[i - 7])
+                    .wrapping_add(s1);
+            }
+            let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = h;
+            for i in 0..64 {
+                let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+                let ch = (e & f) ^ ((!e) & g);
+                let t1 = hh
+                    .wrapping_add(s1)
+                    .wrapping_add(ch)
+                    .wrapping_add(K[i])
+                    .wrapping_add(w[i]);
+                let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+                let maj = (a & b) ^ (a & c) ^ (b & c);
+                let t2 = s0.wrapping_add(maj);
+                hh = g;
+                g = f;
+                f = e;
+                e = d.wrapping_add(t1);
+                d = c;
+                c = b;
+                b = a;
+                a = t1.wrapping_add(t2);
+            }
+            for (slot, val) in h.iter_mut().zip([a, b, c, d, e, f, g, hh]) {
+                *slot = slot.wrapping_add(val);
+            }
+        }
+        let mut out = [0u8; 32];
+        for (i, word) in h.iter().enumerate() {
+            out[i * 4..i * 4 + 4].copy_from_slice(&word.to_be_bytes());
+        }
+        out
+    }
+
+    fn sign_backend_jti_ticket(secret: &str, vm_id: &str, jti: &str, exp_s: u64) -> String {
+        let payload_json = format!(r#"{{"mid":"{vm_id}","jti":"{jti}","exp":{}}}"#, exp_s * 1000);
+        let payload_b64 = base64url_encode(payload_json.as_bytes());
+        let mut key_block = [0u8; 64];
+        let kb = secret.as_bytes();
+        if kb.len() > 64 {
+            key_block[..32].copy_from_slice(&sha256(kb));
+        } else {
+            key_block[..kb.len()].copy_from_slice(kb);
+        }
+        let mut ipad = [0x36u8; 64];
+        let mut opad = [0x5cu8; 64];
+        for i in 0..64 {
+            ipad[i] ^= key_block[i];
+            opad[i] ^= key_block[i];
+        }
+        let mut inner = Vec::with_capacity(64 + payload_b64.len());
+        inner.extend_from_slice(&ipad);
+        inner.extend_from_slice(payload_b64.as_bytes());
+        let inner_hash = sha256(&inner);
+        let mut outer = Vec::with_capacity(64 + 32);
+        outer.extend_from_slice(&opad);
+        outer.extend_from_slice(&inner_hash);
+        let sig_b64 = base64url_encode(&sha256(&outer));
+        format!("{payload_b64}.{sig_b64}")
+    }
+
+    #[test]
+    fn tcp_jti_ticket_replay_rejected_and_session_token_reconnects() {
+        let engine =
+            Arc::new(VulkanEngine::new(DEFAULT_HOST_VRAM_RESERVE_MB).expect("VulkanEngine"));
+        let secret = "jti-replay-secret".to_string();
+        let state = Arc::new(HostState::new(engine, Some(secret.clone()), false));
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let st = state.clone();
+        thread::spawn(move || serve_tcp_loop(listener, st));
+
+        let now_s = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let ticket = sign_backend_jti_ticket(&secret, "vm-jti-1", "unique-jti-001", now_s + 120);
+
+        // 1. First viewer auth with jti ticket succeeds and issues a session_token.
+        let mut c1 = TcpStream::connect(addr).unwrap();
+        let hello1 = AuthHello {
+            ticket: ticket.clone(),
+            client_kind: ClientKind::Viewer,
+            vm_id: "vm-jti-1".into(),
+            preferred_gpu: None,
+            preferred_codec: Some(VideoCodec::H264),
+            width: Some(640),
+            height: Some(360),
+            fps: Some(30),
+            vram_min_mb: None,
+            vram_max_mb: None,
+            session_token: None,
+        };
+        Frame::json(MsgType::AuthHello, 1, &hello1)
+            .unwrap()
+            .write_to(&mut c1)
+            .unwrap();
+        let ack1: AuthAck =
+            serde_json::from_slice(&Frame::read_from(&mut c1).unwrap().payload).unwrap();
+        assert!(ack1.ok, "first auth failed: {:?}", ack1.error);
+        let session_token = ack1
+            .session_token
+            .expect("viewer AuthAck must include session_token");
+        assert_eq!(session_token.len(), 64);
+        drop(c1);
+
+        // 2. Replaying the exact same jti ticket is rejected.
+        let mut c2 = TcpStream::connect(addr).unwrap();
+        Frame::json(MsgType::AuthHello, 2, &hello1)
+            .unwrap()
+            .write_to(&mut c2)
+            .unwrap();
+        let ack2: AuthAck =
+            serde_json::from_slice(&Frame::read_from(&mut c2).unwrap().payload).unwrap();
+        assert!(!ack2.ok);
+        assert_eq!(ack2.error.as_deref(), Some("ticket already used"));
+        drop(c2);
+
+        // 3. Reconnecting with the issued session_token succeeds (even without a valid ticket).
+        let mut c3 = TcpStream::connect(addr).unwrap();
+        let hello3 = AuthHello {
+            ticket: String::new(),
+            client_kind: ClientKind::Viewer,
+            vm_id: "vm-jti-1".into(),
+            preferred_gpu: None,
+            preferred_codec: Some(VideoCodec::H264),
+            width: Some(640),
+            height: Some(360),
+            fps: Some(30),
+            vram_min_mb: None,
+            vram_max_mb: None,
+            session_token: Some(session_token.clone()),
+        };
+        Frame::json(MsgType::AuthHello, 3, &hello3)
+            .unwrap()
+            .write_to(&mut c3)
+            .unwrap();
+        let ack3: AuthAck =
+            serde_json::from_slice(&Frame::read_from(&mut c3).unwrap().payload).unwrap();
+        assert!(ack3.ok, "reconnect auth failed: {:?}", ack3.error);
+        let rotated_token = ack3
+            .session_token
+            .expect("reconnect AuthAck must include rotated session_token");
+        assert_eq!(rotated_token.len(), 64);
+        assert_ne!(
+            rotated_token, session_token,
+            "session_token must rotate on reconnect"
+        );
+        drop(c3);
+
+        // 3b. Reusing the previous session_token is rejected.
+        let mut c3b = TcpStream::connect(addr).unwrap();
+        Frame::json(MsgType::AuthHello, 31, &hello3)
+            .unwrap()
+            .write_to(&mut c3b)
+            .unwrap();
+        let ack3b: AuthAck =
+            serde_json::from_slice(&Frame::read_from(&mut c3b).unwrap().payload).unwrap();
+        assert!(!ack3b.ok, "previous session_token must be rejected");
+        drop(c3b);
+
+        // 4. Reconnecting with the rotated session_token for a different vm_id is rejected.
+        let mut c4 = TcpStream::connect(addr).unwrap();
+        let hello4 = AuthHello {
+            ticket: String::new(),
+            client_kind: ClientKind::Viewer,
+            vm_id: "vm-other".into(),
+            preferred_gpu: None,
+            preferred_codec: None,
+            width: None,
+            height: None,
+            fps: None,
+            vram_min_mb: None,
+            vram_max_mb: None,
+            session_token: Some(rotated_token),
+        };
+        Frame::json(MsgType::AuthHello, 4, &hello4)
+            .unwrap()
+            .write_to(&mut c4)
+            .unwrap();
+        let ack4: AuthAck =
+            serde_json::from_slice(&Frame::read_from(&mut c4).unwrap().payload).unwrap();
+        assert!(!ack4.ok);
+    }
+
+    #[test]
+    fn internal_listener_rejects_viewer_and_accepts_guest() {
+        let engine =
+            Arc::new(VulkanEngine::new(DEFAULT_HOST_VRAM_RESERVE_MB).expect("VulkanEngine"));
+        let state = Arc::new(HostState::new(engine, None, true));
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let st = state.clone();
+        thread::spawn(move || serve_tcp_loop_with_mode(listener, st, true));
+
+        // Viewer must be rejected on internal listener.
+        let mut viewer = TcpStream::connect(addr).unwrap();
+        let v_hello = AuthHello {
+            ticket: String::new(),
+            client_kind: ClientKind::Viewer,
+            vm_id: "vm-int-1".into(),
+            preferred_gpu: None,
+            preferred_codec: None,
+            width: None,
+            height: None,
+            fps: None,
+            vram_min_mb: None,
+            vram_max_mb: None,
+            session_token: None,
+        };
+        Frame::json(MsgType::AuthHello, 1, &v_hello)
+            .unwrap()
+            .write_to(&mut viewer)
+            .unwrap();
+        let v_ack: AuthAck =
+            serde_json::from_slice(&Frame::read_from(&mut viewer).unwrap().payload).unwrap();
+        assert!(!v_ack.ok);
+        assert_eq!(
+            v_ack.error.as_deref(),
+            Some("internal listener accepts guest clients only")
+        );
+
+        // GuestIcd is accepted over plaintext on internal listener.
+        let mut guest = TcpStream::connect(addr).unwrap();
+        let g_hello = AuthHello {
+            client_kind: ClientKind::GuestIcd,
+            ..v_hello
+        };
+        Frame::json(MsgType::AuthHello, 2, &g_hello)
+            .unwrap()
+            .write_to(&mut guest)
+            .unwrap();
+        let g_ack: AuthAck =
+            serde_json::from_slice(&Frame::read_from(&mut guest).unwrap().payload).unwrap();
+        assert!(g_ack.ok, "guest auth failed: {:?}", g_ack.error);
     }
 }

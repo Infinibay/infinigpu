@@ -1,13 +1,15 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Registers the `infinigpu://` URI scheme on Linux desktops (Wayland/Niri/X11)
-# so clicking "Launch InfiniGPU Client" in the browser opens `infinigpu-client` directly.
+# Registers the `infinibay://` (and legacy `infinigpu://`) URI schemes and `.infinibay`
+# connection files on Linux desktops (Wayland/Niri/X11), plus installs the standalone
+# desktop launcher entry so opening "InfiniGPU Client" launches the Login & VM Picker.
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
-CLIENT_BIN="$ROOT_DIR/target/release/infinigpu-client"
+CLIENT_BIN="${CLIENT_BIN:-$ROOT_DIR/target/release/infinigpu-client}"
 APP_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/applications"
+MIME_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/mime"
 DESKTOP_FILE="$APP_DIR/infinigpu-client.desktop"
 
 if [[ ! -x "$CLIENT_BIN" ]]; then
@@ -15,26 +17,49 @@ if [[ ! -x "$CLIENT_BIN" ]]; then
   exit 1
 fi
 
-mkdir -p "$APP_DIR"
+mkdir -p "$APP_DIR" "$MIME_DIR/packages"
+cat > "$MIME_DIR/packages/infinibay-connection.xml" <<'EOF'
+<?xml version="1.0" encoding="UTF-8"?>
+<mime-info xmlns="http://www.freedesktop.org/standards/shared-mime-info">
+  <mime-type type="application/x-infinibay-connection">
+    <comment>Infinibay InfiniGPU Connection File</comment>
+    <glob pattern="*.infinibay"/>
+  </mime-type>
+</mime-info>
+EOF
+
+# Only quote CLIENT_BIN if it contains whitespace: xdg-open 1.2.1's `first_word()`
+# leaves literal quotes attached and fails `command -v`, falling back to the browser.
+if [[ "$CLIENT_BIN" == *[[:space:]]* ]]; then
+  EXEC_BIN="\"$CLIENT_BIN\""
+else
+  EXEC_BIN="$CLIENT_BIN"
+fi
+
 cat > "$DESKTOP_FILE" <<EOF
 [Desktop Entry]
 Name=InfiniGPU Client
 Comment=Low-latency GPU-accelerated desktop viewer for Infinibay
-Exec=$CLIENT_BIN --uri %u
+Exec=$EXEC_BIN -- %u
 Terminal=false
 Type=Application
-MimeType=x-scheme-handler/infinigpu;
+MimeType=x-scheme-handler/infinibay;x-scheme-handler/infinigpu;application/x-infinibay-connection;
 Categories=Network;RemoteAccess;
 EOF
 
 if command -v xdg-mime >/dev/null 2>&1; then
+  xdg-mime default infinigpu-client.desktop x-scheme-handler/infinibay
   xdg-mime default infinigpu-client.desktop x-scheme-handler/infinigpu
+  xdg-mime default infinigpu-client.desktop application/x-infinibay-connection
+fi
+if command -v update-mime-database >/dev/null 2>&1; then
+  update-mime-database "$MIME_DIR" 2>/dev/null || true
 fi
 if command -v update-desktop-database >/dev/null 2>&1; then
   update-desktop-database "$APP_DIR" 2>/dev/null || true
 fi
 
-echo "Registered infinigpu:// URI handler -> $CLIENT_BIN ($DESKTOP_FILE)"
+echo "Registered infinibay://, infinigpu://, and .infinibay handler -> $CLIENT_BIN ($DESKTOP_FILE)"
 
 if [[ ! -f /etc/udev/rules.d/70-infinigpu-usb.rules ]] && [[ -x "$SCRIPT_DIR/install-usb-udev-rules.sh" ]]; then
   echo ""

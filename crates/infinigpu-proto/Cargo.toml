@@ -4,6 +4,10 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+default = []
+tls = ["dep:rustls"]
+
 [dependencies]
 serde.workspace = true
 serde_json.workspace = true
@@ -11,3 +15,4 @@ hmac.workspace = true
 sha2.workspace = true
 hex.workspace = true
 thiserror.workspace = true
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"], optional = true }

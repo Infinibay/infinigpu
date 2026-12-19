@@ -1,8 +1,9 @@
-//! Standard Khronos Vulkan 1.3 C ABI types and constants.
-//!
-//! Layout and alignment match `vulkan_core.h` and `vk_icd.h` on both
-//! `x86_64-unknown-linux-gnu` and `x86_64-pc-windows-gnu`.
+//! Khronos Vulkan 1.3 C ABI re-exports (via `ash::vk`, zero `libvulkan` linking)
+//! and conversions between `ash::vk` and `infinigpu_proto::vk_rpc`.
 
+pub use ash::vk;
+
+use infinigpu_proto::vk_rpc;
 use std::ffi::{c_char, c_void};
 
 /// Magic value required at offset 0 of every Vulkan dispatchable handle
@@ -13,591 +14,9 @@ pub const ICD_LOADER_MAGIC: usize = 0x01CDC0DE;
 /// Highest Loader-ICD interface version supported by this driver.
 pub const SUPPORTED_ICD_INTERFACE_VERSION: u32 = 5;
 
-pub type VkResult = i32;
-pub type VkBool32 = u32;
-pub type VkFlags = u32;
-pub type VkDeviceSize = u64;
-pub type VkSampleCountFlags = VkFlags;
-
-pub type VkInstance = *mut c_void;
-pub type VkPhysicalDevice = *mut c_void;
-pub type VkDevice = *mut c_void;
-pub type VkQueue = *mut c_void;
-pub type VkBuffer = u64;
-pub type VkDeviceMemory = u64;
 pub type PfnVkVoidFunction = *mut c_void;
 
-pub const VK_FALSE: VkBool32 = 0;
-pub const VK_TRUE: VkBool32 = 1;
-
-// VkResult values
-pub const VK_SUCCESS: VkResult = 0;
-pub const VK_INCOMPLETE: VkResult = 5;
-pub const VK_ERROR_OUT_OF_HOST_MEMORY: VkResult = -1;
-pub const VK_ERROR_OUT_OF_DEVICE_MEMORY: VkResult = -2;
-pub const VK_ERROR_INITIALIZATION_FAILED: VkResult = -3;
-pub const VK_ERROR_DEVICE_LOST: VkResult = -4;
-pub const VK_ERROR_MEMORY_MAP_FAILED: VkResult = -5;
-pub const VK_ERROR_EXTENSION_NOT_PRESENT: VkResult = -7;
-pub const VK_ERROR_FEATURE_NOT_PRESENT: VkResult = -8;
-pub const VK_ERROR_INCOMPATIBLE_DRIVER: VkResult = -9;
-
-// Limits & sizes
-pub const VK_MAX_PHYSICAL_DEVICE_NAME_SIZE: usize = 256;
-pub const VK_UUID_SIZE: usize = 16;
-pub const VK_MAX_EXTENSION_NAME_SIZE: usize = 256;
-pub const VK_MAX_MEMORY_TYPES: usize = 32;
-pub const VK_MAX_MEMORY_HEAPS: usize = 16;
-
-// Queue flags
-pub const VK_QUEUE_GRAPHICS_BIT: VkFlags = 0x0000_0001;
-pub const VK_QUEUE_COMPUTE_BIT: VkFlags = 0x0000_0002;
-pub const VK_QUEUE_TRANSFER_BIT: VkFlags = 0x0000_0004;
-pub const VK_QUEUE_SPARSE_BINDING_BIT: VkFlags = 0x0000_0008;
-
-// Memory property flags
-pub const VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT: VkFlags = 0x0000_0001;
-pub const VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT: VkFlags = 0x0000_0002;
-pub const VK_MEMORY_PROPERTY_HOST_COHERENT_BIT: VkFlags = 0x0000_0004;
-pub const VK_MEMORY_PROPERTY_HOST_CACHED_BIT: VkFlags = 0x0000_0008;
-
-// Memory heap flags
-pub const VK_MEMORY_HEAP_DEVICE_LOCAL_BIT: VkFlags = 0x0000_0001;
-
-// Physical device types
-pub const VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU: u32 = 2;
-
-// Vendor IDs
-pub const NVIDIA_VENDOR_ID: u32 = 0x10DE;
-
-/// Constructs a Vulkan API version integer (`VK_MAKE_API_VERSION`).
-#[inline]
-pub const fn vk_make_api_version(variant: u32, major: u32, minor: u32, patch: u32) -> u32 {
-    (variant << 29) | (major << 22) | (minor << 12) | patch
-}
-
-pub const VK_API_VERSION_1_3: u32 = vk_make_api_version(0, 1, 3, 0);
-
-#[repr(C)]
-#[derive(Debug, Clone, Copy)]
-pub struct VkExtensionProperties {
-    pub extension_name: [c_char; VK_MAX_EXTENSION_NAME_SIZE],
-    pub spec_version: u32,
-}
-
-impl Default for VkExtensionProperties {
-    fn default() -> Self {
-        Self {
-            extension_name: [0; VK_MAX_EXTENSION_NAME_SIZE],
-            spec_version: 0,
-        }
-    }
-}
-
-#[repr(C)]
-#[derive(Debug, Clone, Copy, Default)]
-pub struct VkExtent3D {
-    pub width: u32,
-    pub height: u32,
-    pub depth: u32,
-}
-
-#[repr(C)]
-#[derive(Debug, Clone, Copy, Default)]
-pub struct VkQueueFamilyProperties {
-    pub queue_flags: VkFlags,
-    pub queue_count: u32,
-    pub timestamp_valid_bits: u32,
-    pub min_image_transfer_granularity: VkExtent3D,
-}
-
-#[repr(C)]
-#[derive(Debug, Clone, Copy, Default)]
-pub struct VkMemoryType {
-    pub property_flags: VkFlags,
-    pub heap_index: u32,
-}
-
-#[repr(C)]
-#[derive(Debug, Clone, Copy, Default)]
-pub struct VkMemoryHeap {
-    pub size: VkDeviceSize,
-    pub flags: VkFlags,
-}
-
-#[repr(C)]
-#[derive(Debug, Clone, Copy)]
-pub struct VkPhysicalDeviceMemoryProperties {
-    pub memory_type_count: u32,
-    pub memory_types: [VkMemoryType; VK_MAX_MEMORY_TYPES],
-    pub memory_heap_count: u32,
-    pub memory_heaps: [VkMemoryHeap; VK_MAX_MEMORY_HEAPS],
-}
-
-impl Default for VkPhysicalDeviceMemoryProperties {
-    fn default() -> Self {
-        Self {
-            memory_type_count: 0,
-            memory_types: [VkMemoryType::default(); VK_MAX_MEMORY_TYPES],
-            memory_heap_count: 0,
-            memory_heaps: [VkMemoryHeap::default(); VK_MAX_MEMORY_HEAPS],
-        }
-    }
-}
-
-#[repr(C)]
-#[derive(Debug, Clone, Copy, Default)]
-pub struct VkPhysicalDeviceSparseProperties {
-    pub residency_standard_2d_block_shape: VkBool32,
-    pub residency_standard_2d_multisample_block_shape: VkBool32,
-    pub residency_standard_3d_block_shape: VkBool32,
-    pub residency_aligned_mip_size: VkBool32,
-    pub residency_non_resident_strict: VkBool32,
-}
-
-#[repr(C)]
-#[derive(Debug, Clone, Copy)]
-pub struct VkPhysicalDeviceLimits {
-    pub max_image_dimension_1d: u32,
-    pub max_image_dimension_2d: u32,
-    pub max_image_dimension_3d: u32,
-    pub max_image_dimension_cube: u32,
-    pub max_image_array_layers: u32,
-    pub max_texel_buffer_elements: u32,
-    pub max_uniform_buffer_range: u32,
-    pub max_storage_buffer_range: u32,
-    pub max_push_constants_size: u32,
-    pub max_memory_allocation_count: u32,
-    pub max_sampler_allocation_count: u32,
-    pub buffer_image_granularity: VkDeviceSize,
-    pub sparse_address_space_size: VkDeviceSize,
-    pub max_bound_descriptor_sets: u32,
-    pub max_per_stage_descriptor_samplers: u32,
-    pub max_per_stage_descriptor_uniform_buffers: u32,
-    pub max_per_stage_descriptor_storage_buffers: u32,
-    pub max_per_stage_descriptor_sampled_images: u32,
-    pub max_per_stage_descriptor_storage_images: u32,
-    pub max_per_stage_descriptor_input_attachments: u32,
-    pub max_per_stage_resources: u32,
-    pub max_descriptor_set_samplers: u32,
-    pub max_descriptor_set_uniform_buffers: u32,
-    pub max_descriptor_set_uniform_buffers_dynamic: u32,
-    pub max_descriptor_set_storage_buffers: u32,
-    pub max_descriptor_set_storage_buffers_dynamic: u32,
-    pub max_descriptor_set_sampled_images: u32,
-    pub max_descriptor_set_storage_images: u32,
-    pub max_descriptor_set_input_attachments: u32,
-    pub max_vertex_input_attributes: u32,
-    pub max_vertex_input_bindings: u32,
-    pub max_vertex_input_attribute_offset: u32,
-    pub max_vertex_input_binding_stride: u32,
-    pub max_vertex_output_components: u32,
-    pub max_tessellation_generation_level: u32,
-    pub max_tessellation_patch_size: u32,
-    pub max_tessellation_control_per_vertex_input_components: u32,
-    pub max_tessellation_control_per_vertex_output_components: u32,
-    pub max_tessellation_control_per_patch_output_components: u32,
-    pub max_tessellation_control_total_output_components: u32,
-    pub max_tessellation_evaluation_input_components: u32,
-    pub max_tessellation_evaluation_output_components: u32,
-    pub max_geometry_shader_invocations: u32,
-    pub max_geometry_input_components: u32,
-    pub max_geometry_output_components: u32,
-    pub max_geometry_output_vertices: u32,
-    pub max_geometry_total_output_components: u32,
-    pub max_fragment_input_components: u32,
-    pub max_fragment_output_attachments: u32,
-    pub max_fragment_dual_src_attachments: u32,
-    pub max_fragment_combined_output_resources: u32,
-    pub max_compute_shared_memory_size: u32,
-    pub max_compute_work_group_count: [u32; 3],
-    pub max_compute_work_group_invocations: u32,
-    pub max_compute_work_group_size: [u32; 3],
-    pub sub_pixel_precision_bits: u32,
-    pub sub_texel_precision_bits: u32,
-    pub mipmap_precision_bits: u32,
-    pub max_draw_indexed_index_value: u32,
-    pub max_draw_indirect_count: u32,
-    pub max_sampler_lod_bias: f32,
-    pub max_sampler_anisotropy: f32,
-    pub max_viewports: u32,
-    pub max_viewport_dimensions: [u32; 2],
-    pub viewport_bounds_range: [f32; 2],
-    pub viewport_sub_pixel_bits: u32,
-    pub min_memory_map_alignment: usize,
-    pub min_texel_buffer_offset_alignment: VkDeviceSize,
-    pub min_uniform_buffer_offset_alignment: VkDeviceSize,
-    pub min_storage_buffer_offset_alignment: VkDeviceSize,
-    pub min_texel_offset: i32,
-    pub max_texel_offset: u32,
-    pub min_texel_gather_offset: i32,
-    pub max_texel_gather_offset: u32,
-    pub min_interpolation_offset: f32,
-    pub max_interpolation_offset: f32,
-    pub sub_pixel_interpolation_offset_bits: u32,
-    pub max_framebuffer_width: u32,
-    pub max_framebuffer_height: u32,
-    pub max_framebuffer_layers: u32,
-    pub framebuffer_color_sample_counts: VkSampleCountFlags,
-    pub framebuffer_depth_sample_counts: VkSampleCountFlags,
-    pub framebuffer_stencil_sample_counts: VkSampleCountFlags,
-    pub framebuffer_no_attachments_sample_counts: VkSampleCountFlags,
-    pub max_color_attachments: u32,
-    pub sampled_image_color_sample_counts: VkSampleCountFlags,
-    pub sampled_image_integer_sample_counts: VkSampleCountFlags,
-    pub sampled_image_depth_sample_counts: VkSampleCountFlags,
-    pub sampled_image_stencil_sample_counts: VkSampleCountFlags,
-    pub storage_image_sample_counts: VkSampleCountFlags,
-    pub max_sample_mask_words: u32,
-    pub timestamp_compute_and_graphics: VkBool32,
-    pub timestamp_period: f32,
-    pub max_clip_distances: u32,
-    pub max_cull_distances: u32,
-    pub max_combined_clip_and_cull_distances: u32,
-    pub discrete_queue_priorities: u32,
-    pub point_size_range: [f32; 2],
-    pub line_width_range: [f32; 2],
-    pub point_size_granularity: f32,
-    pub line_width_granularity: f32,
-    pub strict_lines: VkBool32,
-    pub standard_sample_locations: VkBool32,
-    pub optimal_buffer_copy_offset_alignment: VkDeviceSize,
-    pub optimal_buffer_copy_row_pitch_alignment: VkDeviceSize,
-    pub non_coherent_atom_size: VkDeviceSize,
-}
-
-impl Default for VkPhysicalDeviceLimits {
-    fn default() -> Self {
-        Self {
-            max_image_dimension_1d: 32768,
-            max_image_dimension_2d: 32768,
-            max_image_dimension_3d: 16384,
-            max_image_dimension_cube: 32768,
-            max_image_array_layers: 2048,
-            max_texel_buffer_elements: 134_217_728,
-            max_uniform_buffer_range: 65536,
-            max_storage_buffer_range: u32::MAX,
-            max_push_constants_size: 256,
-            max_memory_allocation_count: 4096,
-            max_sampler_allocation_count: 4000,
-            buffer_image_granularity: 1024,
-            sparse_address_space_size: 1u64 << 40,
-            max_bound_descriptor_sets: 32,
-            max_per_stage_descriptor_samplers: 1_048_576,
-            max_per_stage_descriptor_uniform_buffers: 15,
-            max_per_stage_descriptor_storage_buffers: 1_048_576,
-            max_per_stage_descriptor_sampled_images: 1_048_576,
-            max_per_stage_descriptor_storage_images: 1_048_576,
-            max_per_stage_descriptor_input_attachments: 1_048_576,
-            max_per_stage_resources: 4_294_967_295,
-            max_descriptor_set_samplers: 1_048_576,
-            max_descriptor_set_uniform_buffers: 90,
-            max_descriptor_set_uniform_buffers_dynamic: 15,
-            max_descriptor_set_storage_buffers: 1_048_576,
-            max_descriptor_set_storage_buffers_dynamic: 16,
-            max_descriptor_set_sampled_images: 1_048_576,
-            max_descriptor_set_storage_images: 1_048_576,
-            max_descriptor_set_input_attachments: 1_048_576,
-            max_vertex_input_attributes: 32,
-            max_vertex_input_bindings: 32,
-            max_vertex_input_attribute_offset: 2047,
-            max_vertex_input_binding_stride: 2048,
-            max_vertex_output_components: 128,
-            max_tessellation_generation_level: 64,
-            max_tessellation_patch_size: 32,
-            max_tessellation_control_per_vertex_input_components: 128,
-            max_tessellation_control_per_vertex_output_components: 128,
-            max_tessellation_control_per_patch_output_components: 120,
-            max_tessellation_control_total_output_components: 4216,
-            max_tessellation_evaluation_input_components: 128,
-            max_tessellation_evaluation_output_components: 128,
-            max_geometry_shader_invocations: 32,
-            max_geometry_input_components: 128,
-            max_geometry_output_components: 128,
-            max_geometry_output_vertices: 1024,
-            max_geometry_total_output_components: 1024,
-            max_fragment_input_components: 128,
-            max_fragment_output_attachments: 8,
-            max_fragment_dual_src_attachments: 1,
-            max_fragment_combined_output_resources: 16,
-            max_compute_shared_memory_size: 49152,
-            max_compute_work_group_count: [2_147_483_647, 65535, 65535],
-            max_compute_work_group_invocations: 1024,
-            max_compute_work_group_size: [1024, 1024, 64],
-            sub_pixel_precision_bits: 8,
-            sub_texel_precision_bits: 8,
-            mipmap_precision_bits: 8,
-            max_draw_indexed_index_value: u32::MAX,
-            max_draw_indirect_count: u32::MAX,
-            max_sampler_lod_bias: 15.0,
-            max_sampler_anisotropy: 16.0,
-            max_viewports: 16,
-            max_viewport_dimensions: [32768, 32768],
-            viewport_bounds_range: [-65536.0, 65536.0],
-            viewport_sub_pixel_bits: 8,
-            min_memory_map_alignment: 64,
-            min_texel_buffer_offset_alignment: 16,
-            min_uniform_buffer_offset_alignment: 64,
-            min_storage_buffer_offset_alignment: 16,
-            min_texel_offset: -8,
-            max_texel_offset: 7,
-            min_texel_gather_offset: -32,
-            max_texel_gather_offset: 31,
-            min_interpolation_offset: -0.5,
-            max_interpolation_offset: 0.4375,
-            sub_pixel_interpolation_offset_bits: 4,
-            max_framebuffer_width: 32768,
-            max_framebuffer_height: 32768,
-            max_framebuffer_layers: 2048,
-            framebuffer_color_sample_counts: 0x0F,
-            framebuffer_depth_sample_counts: 0x0F,
-            framebuffer_stencil_sample_counts: 0x1F,
-            framebuffer_no_attachments_sample_counts: 0x1F,
-            max_color_attachments: 8,
-            sampled_image_color_sample_counts: 0x0F,
-            sampled_image_integer_sample_counts: 0x0F,
-            sampled_image_depth_sample_counts: 0x0F,
-            sampled_image_stencil_sample_counts: 0x1F,
-            storage_image_sample_counts: 0x0F,
-            max_sample_mask_words: 1,
-            timestamp_compute_and_graphics: VK_TRUE,
-            timestamp_period: 1.0,
-            max_clip_distances: 8,
-            max_cull_distances: 8,
-            max_combined_clip_and_cull_distances: 8,
-            discrete_queue_priorities: 2,
-            point_size_range: [1.0, 2047.9375],
-            line_width_range: [1.0, 64.0],
-            point_size_granularity: 0.0625,
-            line_width_granularity: 0.0625,
-            strict_lines: VK_TRUE,
-            standard_sample_locations: VK_TRUE,
-            optimal_buffer_copy_offset_alignment: 1,
-            optimal_buffer_copy_row_pitch_alignment: 1,
-            non_coherent_atom_size: 64,
-        }
-    }
-}
-
-#[repr(C)]
-#[derive(Debug, Clone, Copy)]
-pub struct VkPhysicalDeviceProperties {
-    pub api_version: u32,
-    pub driver_version: u32,
-    pub vendor_id: u32,
-    pub device_id: u32,
-    pub device_type: u32,
-    pub device_name: [c_char; VK_MAX_PHYSICAL_DEVICE_NAME_SIZE],
-    pub pipeline_cache_uuid: [u8; VK_UUID_SIZE],
-    pub limits: VkPhysicalDeviceLimits,
-    pub sparse_properties: VkPhysicalDeviceSparseProperties,
-}
-
-impl Default for VkPhysicalDeviceProperties {
-    fn default() -> Self {
-        Self {
-            api_version: VK_API_VERSION_1_3,
-            driver_version: 1,
-            vendor_id: NVIDIA_VENDOR_ID,
-            device_id: 0,
-            device_type: VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU,
-            device_name: [0; VK_MAX_PHYSICAL_DEVICE_NAME_SIZE],
-            pipeline_cache_uuid: [0; VK_UUID_SIZE],
-            limits: VkPhysicalDeviceLimits::default(),
-            sparse_properties: VkPhysicalDeviceSparseProperties::default(),
-        }
-    }
-}
-
-#[repr(C)]
-#[derive(Debug, Clone, Copy, Default)]
-pub struct VkPhysicalDeviceFeatures {
-    pub robust_buffer_access: VkBool32,
-    pub full_draw_index_uint32: VkBool32,
-    pub image_cube_array: VkBool32,
-    pub independent_blend: VkBool32,
-    pub geometry_shader: VkBool32,
-    pub tessellation_shader: VkBool32,
-    pub sample_rate_shading: VkBool32,
-    pub dual_src_blend: VkBool32,
-    pub logic_op: VkBool32,
-    pub multi_draw_indirect: VkBool32,
-    pub draw_indirect_first_instance: VkBool32,
-    pub depth_clamp: VkBool32,
-    pub depth_bias_clamp: VkBool32,
-    pub fill_mode_non_solid: VkBool32,
-    pub depth_bounds: VkBool32,
-    pub wide_lines: VkBool32,
-    pub large_points: VkBool32,
-    pub alpha_to_one: VkBool32,
-    pub multi_viewport: VkBool32,
-    pub sampler_anisotropy: VkBool32,
-    pub texture_compression_etc2: VkBool32,
-    pub texture_compression_astc_ldr: VkBool32,
-    pub texture_compression_bc: VkBool32,
-    pub occlusion_query_precise: VkBool32,
-    pub pipeline_statistics_query: VkBool32,
-    pub vertex_pipeline_stores_and_atomics: VkBool32,
-    pub fragment_stores_and_atomics: VkBool32,
-    pub shader_tessellation_and_geometry_point_size: VkBool32,
-    pub shader_image_gather_extended: VkBool32,
-    pub shader_storage_image_extended_formats: VkBool32,
-    pub shader_storage_image_multisample: VkBool32,
-    pub shader_storage_image_read_without_format: VkBool32,
-    pub shader_storage_image_write_without_format: VkBool32,
-    pub shader_uniform_buffer_array_dynamic_indexing: VkBool32,
-    pub shader_sampled_image_array_dynamic_indexing: VkBool32,
-    pub shader_storage_buffer_array_dynamic_indexing: VkBool32,
-    pub shader_storage_image_array_dynamic_indexing: VkBool32,
-    pub shader_clip_distance: VkBool32,
-    pub shader_cull_distance: VkBool32,
-    pub shader_float64: VkBool32,
-    pub shader_int64: VkBool32,
-    pub shader_int16: VkBool32,
-    pub shader_resource_residency: VkBool32,
-    pub shader_resource_min_lod: VkBool32,
-    pub sparse_binding: VkBool32,
-    pub sparse_residency_buffer: VkBool32,
-    pub sparse_residency_image_2d: VkBool32,
-    pub sparse_residency_image_3d: VkBool32,
-    pub sparse_residency_2_samples: VkBool32,
-    pub sparse_residency_4_samples: VkBool32,
-    pub sparse_residency_8_samples: VkBool32,
-    pub sparse_residency_16_samples: VkBool32,
-    pub sparse_residency_aliased: VkBool32,
-    pub variable_multisample_rate: VkBool32,
-    pub inherited_queries: VkBool32,
-}
-
-impl VkPhysicalDeviceFeatures {
-    pub fn default_discrete_gpu() -> Self {
-        Self {
-            robust_buffer_access: VK_TRUE,
-            full_draw_index_uint32: VK_TRUE,
-            image_cube_array: VK_TRUE,
-            independent_blend: VK_TRUE,
-            geometry_shader: VK_TRUE,
-            tessellation_shader: VK_TRUE,
-            sample_rate_shading: VK_TRUE,
-            dual_src_blend: VK_TRUE,
-            logic_op: VK_TRUE,
-            multi_draw_indirect: VK_TRUE,
-            draw_indirect_first_instance: VK_TRUE,
-            depth_clamp: VK_TRUE,
-            depth_bias_clamp: VK_TRUE,
-            fill_mode_non_solid: VK_TRUE,
-            depth_bounds: VK_TRUE,
-            wide_lines: VK_TRUE,
-            large_points: VK_TRUE,
-            alpha_to_one: VK_TRUE,
-            multi_viewport: VK_TRUE,
-            sampler_anisotropy: VK_TRUE,
-            texture_compression_etc2: VK_FALSE,
-            texture_compression_astc_ldr: VK_FALSE,
-            texture_compression_bc: VK_TRUE,
-            occlusion_query_precise: VK_TRUE,
-            pipeline_statistics_query: VK_TRUE,
-            vertex_pipeline_stores_and_atomics: VK_TRUE,
-            fragment_stores_and_atomics: VK_TRUE,
-            shader_tessellation_and_geometry_point_size: VK_TRUE,
-            shader_image_gather_extended: VK_TRUE,
-            shader_storage_image_extended_formats: VK_TRUE,
-            shader_storage_image_multisample: VK_TRUE,
-            shader_storage_image_read_without_format: VK_TRUE,
-            shader_storage_image_write_without_format: VK_TRUE,
-            shader_uniform_buffer_array_dynamic_indexing: VK_TRUE,
-            shader_sampled_image_array_dynamic_indexing: VK_TRUE,
-            shader_storage_buffer_array_dynamic_indexing: VK_TRUE,
-            shader_storage_image_array_dynamic_indexing: VK_TRUE,
-            shader_clip_distance: VK_TRUE,
-            shader_cull_distance: VK_TRUE,
-            shader_float64: VK_TRUE,
-            shader_int64: VK_TRUE,
-            shader_int16: VK_TRUE,
-            shader_resource_residency: VK_TRUE,
-            shader_resource_min_lod: VK_TRUE,
-            sparse_binding: VK_TRUE,
-            sparse_residency_buffer: VK_TRUE,
-            sparse_residency_image_2d: VK_TRUE,
-            sparse_residency_image_3d: VK_TRUE,
-            sparse_residency_2_samples: VK_TRUE,
-            sparse_residency_4_samples: VK_TRUE,
-            sparse_residency_8_samples: VK_TRUE,
-            sparse_residency_16_samples: VK_TRUE,
-            sparse_residency_aliased: VK_TRUE,
-            variable_multisample_rate: VK_TRUE,
-            inherited_queries: VK_TRUE,
-        }
-    }
-}
-
-#[repr(C)]
-#[derive(Debug, Clone, Copy)]
-pub struct VkBufferCreateInfo {
-    pub s_type: u32,
-    pub p_next: *const c_void,
-    pub flags: VkFlags,
-    pub size: VkDeviceSize,
-    pub usage: VkFlags,
-    pub sharing_mode: u32,
-    pub queue_family_index_count: u32,
-    pub p_queue_family_indices: *const u32,
-}
-
-#[repr(C)]
-#[derive(Debug, Clone, Copy)]
-pub struct VkMemoryAllocateInfo {
-    pub s_type: u32,
-    pub p_next: *const c_void,
-    pub allocation_size: VkDeviceSize,
-    pub memory_type_index: u32,
-}
-
-#[repr(C)]
-#[derive(Debug, Clone, Copy, Default)]
-pub struct VkMemoryRequirements {
-    pub size: VkDeviceSize,
-    pub alignment: VkDeviceSize,
-    pub memory_type_bits: u32,
-}
-
-#[repr(C)]
-#[derive(Debug, Clone, Copy, Default)]
-pub struct VkExternalMemoryProperties {
-    pub external_memory_features: VkFlags,
-    pub export_from_imported_handle_types: VkFlags,
-    pub compatible_handle_types: VkFlags,
-}
-
-#[repr(C)]
-#[derive(Debug, Clone, Copy)]
-pub struct VkExternalBufferProperties {
-    pub s_type: u32,
-    pub p_next: *mut c_void,
-    pub external_memory_properties: VkExternalMemoryProperties,
-}
-
-#[repr(C)]
-#[derive(Debug, Clone, Copy)]
-pub struct VkExternalFenceProperties {
-    pub s_type: u32,
-    pub p_next: *mut c_void,
-    pub export_from_imported_handle_types: VkFlags,
-    pub compatible_handle_types: VkFlags,
-    pub external_fence_features: VkFlags,
-}
-
-#[repr(C)]
-#[derive(Debug, Clone, Copy)]
-pub struct VkExternalSemaphoreProperties {
-    pub s_type: u32,
-    pub p_next: *mut c_void,
-    pub export_from_imported_handle_types: VkFlags,
-    pub compatible_handle_types: VkFlags,
-    pub external_semaphore_features: VkFlags,
-}
-
-/// Helper to write a Rust string into a fixed-size C char buffer with null termination.
+/// Writes a Rust string into a fixed-size C char buffer with guaranteed null termination.
 pub fn write_c_string<const N: usize>(dst: &mut [c_char; N], src: &str) {
     dst.fill(0);
     let bytes = src.as_bytes();
@@ -605,4 +24,526 @@ pub fn write_c_string<const N: usize>(dst: &mut [c_char; N], src: &str) {
     for (i, &b) in bytes.iter().take(len).enumerate() {
         dst[i] = b as c_char;
     }
+}
+
+#[inline]
+pub fn bool32(v: bool) -> vk::Bool32 {
+    if v {
+        vk::TRUE
+    } else {
+        vk::FALSE
+    }
+}
+
+// ---------------------------------------------------------------------------
+// vk_rpc -> ash::vk conversions (physical device queries)
+// ---------------------------------------------------------------------------
+
+pub fn to_vk_extent3d(e: vk_rpc::VkExtent3D) -> vk::Extent3D {
+    vk::Extent3D {
+        width: e.width,
+        height: e.height,
+        depth: e.depth,
+    }
+}
+
+pub fn from_vk_extent3d(e: vk::Extent3D) -> vk_rpc::VkExtent3D {
+    vk_rpc::VkExtent3D {
+        width: e.width,
+        height: e.height,
+        depth: e.depth,
+    }
+}
+
+pub fn from_vk_extent2d(e: vk::Extent2D) -> vk_rpc::VkExtent2D {
+    vk_rpc::VkExtent2D {
+        width: e.width,
+        height: e.height,
+    }
+}
+
+pub fn from_vk_offset2d(o: vk::Offset2D) -> vk_rpc::VkOffset2D {
+    vk_rpc::VkOffset2D { x: o.x, y: o.y }
+}
+
+pub fn from_vk_offset3d(o: vk::Offset3D) -> vk_rpc::VkOffset3D {
+    vk_rpc::VkOffset3D {
+        x: o.x,
+        y: o.y,
+        z: o.z,
+    }
+}
+
+pub fn from_vk_rect2d(r: vk::Rect2D) -> vk_rpc::VkRect2D {
+    vk_rpc::VkRect2D {
+        offset: from_vk_offset2d(r.offset),
+        extent: from_vk_extent2d(r.extent),
+    }
+}
+
+pub fn from_vk_viewport(v: vk::Viewport) -> vk_rpc::VkViewport {
+    vk_rpc::VkViewport {
+        x: v.x,
+        y: v.y,
+        width: v.width,
+        height: v.height,
+        min_depth: v.min_depth,
+        max_depth: v.max_depth,
+    }
+}
+
+pub fn from_vk_component_mapping(c: vk::ComponentMapping) -> vk_rpc::VkComponentMapping {
+    vk_rpc::VkComponentMapping {
+        r: c.r.as_raw(),
+        g: c.g.as_raw(),
+        b: c.b.as_raw(),
+        a: c.a.as_raw(),
+    }
+}
+
+pub fn from_vk_subresource_range(r: vk::ImageSubresourceRange) -> vk_rpc::VkImageSubresourceRange {
+    vk_rpc::VkImageSubresourceRange {
+        aspect_mask: r.aspect_mask.as_raw(),
+        base_mip_level: r.base_mip_level,
+        level_count: r.level_count,
+        base_array_layer: r.base_array_layer,
+        layer_count: r.layer_count,
+    }
+}
+
+pub fn from_vk_subresource_layers(
+    l: vk::ImageSubresourceLayers,
+) -> vk_rpc::VkImageSubresourceLayers {
+    vk_rpc::VkImageSubresourceLayers {
+        aspect_mask: l.aspect_mask.as_raw(),
+        mip_level: l.mip_level,
+        base_array_layer: l.base_array_layer,
+        layer_count: l.layer_count,
+    }
+}
+
+pub fn from_vk_clear_color(c: vk::ClearColorValue) -> vk_rpc::VkClearColorValue {
+    // SAFETY: `VkClearColorValue` is a 16-byte C union of `[f32; 4]`, `[i32; 4]`, `[u32; 4]`.
+    vk_rpc::VkClearColorValue {
+        raw: unsafe { c.uint32 },
+    }
+}
+
+pub fn from_vk_clear_depth_stencil(
+    ds: vk::ClearDepthStencilValue,
+) -> vk_rpc::VkClearDepthStencilValue {
+    vk_rpc::VkClearDepthStencilValue {
+        depth: ds.depth,
+        stencil: ds.stencil,
+    }
+}
+
+pub fn from_vk_clear_value_color(v: vk::ClearValue) -> vk_rpc::VkClearValue {
+    // SAFETY: `VkClearValue` is a 16-byte C union; reading as raw `uint32` preserves exact bits.
+    vk_rpc::VkClearValue::Color(from_vk_clear_color(unsafe { v.color }))
+}
+
+pub fn from_vk_clear_value_depth_stencil(v: vk::ClearValue) -> vk_rpc::VkClearValue {
+    // SAFETY: Caller knows this attachment is depth/stencil.
+    vk_rpc::VkClearValue::DepthStencil(from_vk_clear_depth_stencil(unsafe { v.depth_stencil }))
+}
+
+pub fn to_vk_memory_requirements(r: vk_rpc::VkMemoryRequirements) -> vk::MemoryRequirements {
+    vk::MemoryRequirements {
+        size: r.size,
+        alignment: r.alignment,
+        memory_type_bits: r.memory_type_bits,
+    }
+}
+
+pub fn to_vk_format_properties(p: vk_rpc::VkFormatProperties) -> vk::FormatProperties {
+    vk::FormatProperties {
+        linear_tiling_features: vk::FormatFeatureFlags::from_raw(p.linear_tiling_features),
+        optimal_tiling_features: vk::FormatFeatureFlags::from_raw(p.optimal_tiling_features),
+        buffer_features: vk::FormatFeatureFlags::from_raw(p.buffer_features),
+    }
+}
+
+pub fn to_vk_queue_family_properties(
+    q: vk_rpc::VkQueueFamilyProperties,
+) -> vk::QueueFamilyProperties {
+    vk::QueueFamilyProperties {
+        queue_flags: vk::QueueFlags::from_raw(q.queue_flags),
+        queue_count: q.queue_count,
+        timestamp_valid_bits: q.timestamp_valid_bits,
+        min_image_transfer_granularity: to_vk_extent3d(q.min_image_transfer_granularity),
+    }
+}
+
+pub fn to_vk_memory_properties(
+    m: &vk_rpc::VkPhysicalDeviceMemoryProperties,
+) -> vk::PhysicalDeviceMemoryProperties {
+    let mut out = vk::PhysicalDeviceMemoryProperties::default();
+    let t_count = m.memory_types.len().min(vk::MAX_MEMORY_TYPES);
+    out.memory_type_count = t_count as u32;
+    for (i, t) in m.memory_types.iter().take(t_count).enumerate() {
+        out.memory_types[i] = vk::MemoryType {
+            property_flags: vk::MemoryPropertyFlags::from_raw(t.property_flags),
+            heap_index: t.heap_index,
+        };
+    }
+    let h_count = m.memory_heaps.len().min(vk::MAX_MEMORY_HEAPS);
+    out.memory_heap_count = h_count as u32;
+    for (i, h) in m.memory_heaps.iter().take(h_count).enumerate() {
+        out.memory_heaps[i] = vk::MemoryHeap {
+            size: h.size,
+            flags: vk::MemoryHeapFlags::from_raw(h.flags),
+        };
+    }
+    out
+}
+
+pub fn to_vk_limits(l: &vk_rpc::VkPhysicalDeviceLimits) -> vk::PhysicalDeviceLimits {
+    vk::PhysicalDeviceLimits {
+        max_image_dimension1_d: l.max_image_dimension1_d,
+        max_image_dimension2_d: l.max_image_dimension2_d,
+        max_image_dimension3_d: l.max_image_dimension3_d,
+        max_image_dimension_cube: l.max_image_dimension_cube,
+        max_image_array_layers: l.max_image_array_layers,
+        max_texel_buffer_elements: l.max_texel_buffer_elements,
+        max_uniform_buffer_range: l.max_uniform_buffer_range,
+        max_storage_buffer_range: l.max_storage_buffer_range,
+        max_push_constants_size: l.max_push_constants_size,
+        max_memory_allocation_count: l.max_memory_allocation_count,
+        max_sampler_allocation_count: l.max_sampler_allocation_count,
+        buffer_image_granularity: l.buffer_image_granularity,
+        sparse_address_space_size: l.sparse_address_space_size,
+        max_bound_descriptor_sets: l.max_bound_descriptor_sets,
+        max_per_stage_descriptor_samplers: l.max_per_stage_descriptor_samplers,
+        max_per_stage_descriptor_uniform_buffers: l.max_per_stage_descriptor_uniform_buffers,
+        max_per_stage_descriptor_storage_buffers: l.max_per_stage_descriptor_storage_buffers,
+        max_per_stage_descriptor_sampled_images: l.max_per_stage_descriptor_sampled_images,
+        max_per_stage_descriptor_storage_images: l.max_per_stage_descriptor_storage_images,
+        max_per_stage_descriptor_input_attachments: l.max_per_stage_descriptor_input_attachments,
+        max_per_stage_resources: l.max_per_stage_resources,
+        max_descriptor_set_samplers: l.max_descriptor_set_samplers,
+        max_descriptor_set_uniform_buffers: l.max_descriptor_set_uniform_buffers,
+        max_descriptor_set_uniform_buffers_dynamic: l.max_descriptor_set_uniform_buffers_dynamic,
+        max_descriptor_set_storage_buffers: l.max_descriptor_set_storage_buffers,
+        max_descriptor_set_storage_buffers_dynamic: l.max_descriptor_set_storage_buffers_dynamic,
+        max_descriptor_set_sampled_images: l.max_descriptor_set_sampled_images,
+        max_descriptor_set_storage_images: l.max_descriptor_set_storage_images,
+        max_descriptor_set_input_attachments: l.max_descriptor_set_input_attachments,
+        max_vertex_input_attributes: l.max_vertex_input_attributes,
+        max_vertex_input_bindings: l.max_vertex_input_bindings,
+        max_vertex_input_attribute_offset: l.max_vertex_input_attribute_offset,
+        max_vertex_input_binding_stride: l.max_vertex_input_binding_stride,
+        max_vertex_output_components: l.max_vertex_output_components,
+        max_tessellation_generation_level: l.max_tessellation_generation_level,
+        max_tessellation_patch_size: l.max_tessellation_patch_size,
+        max_tessellation_control_per_vertex_input_components: l
+            .max_tessellation_control_per_vertex_input_components,
+        max_tessellation_control_per_vertex_output_components: l
+            .max_tessellation_control_per_vertex_output_components,
+        max_tessellation_control_per_patch_output_components: l
+            .max_tessellation_control_per_patch_output_components,
+        max_tessellation_control_total_output_components: l
+            .max_tessellation_control_total_output_components,
+        max_tessellation_evaluation_input_components: l
+            .max_tessellation_evaluation_input_components,
+        max_tessellation_evaluation_output_components: l
+            .max_tessellation_evaluation_output_components,
+        max_geometry_shader_invocations: l.max_geometry_shader_invocations,
+        max_geometry_input_components: l.max_geometry_input_components,
+        max_geometry_output_components: l.max_geometry_output_components,
+        max_geometry_output_vertices: l.max_geometry_output_vertices,
+        max_geometry_total_output_components: l.max_geometry_total_output_components,
+        max_fragment_input_components: l.max_fragment_input_components,
+        max_fragment_output_attachments: l.max_fragment_output_attachments,
+        max_fragment_dual_src_attachments: l.max_fragment_dual_src_attachments,
+        max_fragment_combined_output_resources: l.max_fragment_combined_output_resources,
+        max_compute_shared_memory_size: l.max_compute_shared_memory_size,
+        max_compute_work_group_count: l.max_compute_work_group_count,
+        max_compute_work_group_invocations: l.max_compute_work_group_invocations,
+        max_compute_work_group_size: l.max_compute_work_group_size,
+        sub_pixel_precision_bits: l.sub_pixel_precision_bits,
+        sub_texel_precision_bits: l.sub_texel_precision_bits,
+        mipmap_precision_bits: l.mipmap_precision_bits,
+        max_draw_indexed_index_value: l.max_draw_indexed_index_value,
+        max_draw_indirect_count: l.max_draw_indirect_count,
+        max_sampler_lod_bias: l.max_sampler_lod_bias,
+        max_sampler_anisotropy: l.max_sampler_anisotropy,
+        max_viewports: l.max_viewports,
+        max_viewport_dimensions: l.max_viewport_dimensions,
+        viewport_bounds_range: l.viewport_bounds_range,
+        viewport_sub_pixel_bits: l.viewport_sub_pixel_bits,
+        min_memory_map_alignment: l.min_memory_map_alignment as usize,
+        min_texel_buffer_offset_alignment: l.min_texel_buffer_offset_alignment,
+        min_uniform_buffer_offset_alignment: l.min_uniform_buffer_offset_alignment,
+        min_storage_buffer_offset_alignment: l.min_storage_buffer_offset_alignment,
+        min_texel_offset: l.min_texel_offset,
+        max_texel_offset: l.max_texel_offset,
+        min_texel_gather_offset: l.min_texel_gather_offset,
+        max_texel_gather_offset: l.max_texel_gather_offset,
+        min_interpolation_offset: l.min_interpolation_offset,
+        max_interpolation_offset: l.max_interpolation_offset,
+        sub_pixel_interpolation_offset_bits: l.sub_pixel_interpolation_offset_bits,
+        max_framebuffer_width: l.max_framebuffer_width,
+        max_framebuffer_height: l.max_framebuffer_height,
+        max_framebuffer_layers: l.max_framebuffer_layers,
+        framebuffer_color_sample_counts: vk::SampleCountFlags::from_raw(
+            l.framebuffer_color_sample_counts,
+        ),
+        framebuffer_depth_sample_counts: vk::SampleCountFlags::from_raw(
+            l.framebuffer_depth_sample_counts,
+        ),
+        framebuffer_stencil_sample_counts: vk::SampleCountFlags::from_raw(
+            l.framebuffer_stencil_sample_counts,
+        ),
+        framebuffer_no_attachments_sample_counts: vk::SampleCountFlags::from_raw(
+            l.framebuffer_no_attachments_sample_counts,
+        ),
+        max_color_attachments: l.max_color_attachments,
+        sampled_image_color_sample_counts: vk::SampleCountFlags::from_raw(
+            l.sampled_image_color_sample_counts,
+        ),
+        sampled_image_integer_sample_counts: vk::SampleCountFlags::from_raw(
+            l.sampled_image_integer_sample_counts,
+        ),
+        sampled_image_depth_sample_counts: vk::SampleCountFlags::from_raw(
+            l.sampled_image_depth_sample_counts,
+        ),
+        sampled_image_stencil_sample_counts: vk::SampleCountFlags::from_raw(
+            l.sampled_image_stencil_sample_counts,
+        ),
+        storage_image_sample_counts: vk::SampleCountFlags::from_raw(l.storage_image_sample_counts),
+        max_sample_mask_words: l.max_sample_mask_words,
+        timestamp_compute_and_graphics: bool32(l.timestamp_compute_and_graphics),
+        timestamp_period: l.timestamp_period,
+        max_clip_distances: l.max_clip_distances,
+        max_cull_distances: l.max_cull_distances,
+        max_combined_clip_and_cull_distances: l.max_combined_clip_and_cull_distances,
+        discrete_queue_priorities: l.discrete_queue_priorities,
+        point_size_range: l.point_size_range,
+        line_width_range: l.line_width_range,
+        point_size_granularity: l.point_size_granularity,
+        line_width_granularity: l.line_width_granularity,
+        strict_lines: bool32(l.strict_lines),
+        standard_sample_locations: bool32(l.standard_sample_locations),
+        optimal_buffer_copy_offset_alignment: l.optimal_buffer_copy_offset_alignment,
+        optimal_buffer_copy_row_pitch_alignment: l.optimal_buffer_copy_row_pitch_alignment,
+        non_coherent_atom_size: l.non_coherent_atom_size,
+    }
+}
+
+pub fn to_vk_sparse_properties(
+    s: vk_rpc::VkPhysicalDeviceSparseProperties,
+) -> vk::PhysicalDeviceSparseProperties {
+    vk::PhysicalDeviceSparseProperties {
+        residency_standard2_d_block_shape: bool32(s.residency_standard2_d_block_shape),
+        residency_standard2_d_multisample_block_shape: bool32(
+            s.residency_standard2_d_multisample_block_shape,
+        ),
+        residency_standard3_d_block_shape: bool32(s.residency_standard3_d_block_shape),
+        residency_aligned_mip_size: bool32(s.residency_aligned_mip_size),
+        residency_non_resident_strict: bool32(s.residency_non_resident_strict),
+    }
+}
+
+pub fn to_vk_properties(p: &vk_rpc::VkPhysicalDeviceProperties) -> vk::PhysicalDeviceProperties {
+    let mut device_name = [0 as c_char; vk::MAX_PHYSICAL_DEVICE_NAME_SIZE];
+    write_c_string(&mut device_name, &p.device_name);
+    vk::PhysicalDeviceProperties {
+        api_version: p.api_version,
+        driver_version: p.driver_version,
+        vendor_id: p.vendor_id,
+        device_id: p.device_id,
+        device_type: vk::PhysicalDeviceType::from_raw(p.device_type),
+        device_name,
+        pipeline_cache_uuid: p.pipeline_cache_uuid,
+        limits: to_vk_limits(&p.limits),
+        sparse_properties: to_vk_sparse_properties(p.sparse_properties),
+    }
+}
+
+pub fn to_vk_features(f: &vk_rpc::VkPhysicalDeviceFeatures) -> vk::PhysicalDeviceFeatures {
+    vk::PhysicalDeviceFeatures {
+        robust_buffer_access: bool32(f.robust_buffer_access),
+        full_draw_index_uint32: bool32(f.full_draw_index_uint32),
+        image_cube_array: bool32(f.image_cube_array),
+        independent_blend: bool32(f.independent_blend),
+        geometry_shader: bool32(f.geometry_shader),
+        tessellation_shader: bool32(f.tessellation_shader),
+        sample_rate_shading: bool32(f.sample_rate_shading),
+        dual_src_blend: bool32(f.dual_src_blend),
+        logic_op: bool32(f.logic_op),
+        multi_draw_indirect: bool32(f.multi_draw_indirect),
+        draw_indirect_first_instance: bool32(f.draw_indirect_first_instance),
+        depth_clamp: bool32(f.depth_clamp),
+        depth_bias_clamp: bool32(f.depth_bias_clamp),
+        fill_mode_non_solid: bool32(f.fill_mode_non_solid),
+        depth_bounds: bool32(f.depth_bounds),
+        wide_lines: bool32(f.wide_lines),
+        large_points: bool32(f.large_points),
+        alpha_to_one: bool32(f.alpha_to_one),
+        multi_viewport: bool32(f.multi_viewport),
+        sampler_anisotropy: bool32(f.sampler_anisotropy),
+        texture_compression_etc2: bool32(f.texture_compression_etc2),
+        texture_compression_astc_ldr: bool32(f.texture_compression_astc_ldr),
+        texture_compression_bc: bool32(f.texture_compression_bc),
+        occlusion_query_precise: bool32(f.occlusion_query_precise),
+        pipeline_statistics_query: bool32(f.pipeline_statistics_query),
+        vertex_pipeline_stores_and_atomics: bool32(f.vertex_pipeline_stores_and_atomics),
+        fragment_stores_and_atomics: bool32(f.fragment_stores_and_atomics),
+        shader_tessellation_and_geometry_point_size: bool32(
+            f.shader_tessellation_and_geometry_point_size,
+        ),
+        shader_image_gather_extended: bool32(f.shader_image_gather_extended),
+        shader_storage_image_extended_formats: bool32(f.shader_storage_image_extended_formats),
+        shader_storage_image_multisample: bool32(f.shader_storage_image_multisample),
+        shader_storage_image_read_without_format: bool32(
+            f.shader_storage_image_read_without_format,
+        ),
+        shader_storage_image_write_without_format: bool32(
+            f.shader_storage_image_write_without_format,
+        ),
+        shader_uniform_buffer_array_dynamic_indexing: bool32(
+            f.shader_uniform_buffer_array_dynamic_indexing,
+        ),
+        shader_sampled_image_array_dynamic_indexing: bool32(
+            f.shader_sampled_image_array_dynamic_indexing,
+        ),
+        shader_storage_buffer_array_dynamic_indexing: bool32(
+            f.shader_storage_buffer_array_dynamic_indexing,
+        ),
+        shader_storage_image_array_dynamic_indexing: bool32(
+            f.shader_storage_image_array_dynamic_indexing,
+        ),
+        shader_clip_distance: bool32(f.shader_clip_distance),
+        shader_cull_distance: bool32(f.shader_cull_distance),
+        shader_float64: bool32(f.shader_float64),
+        shader_int64: bool32(f.shader_int64),
+        shader_int16: bool32(f.shader_int16),
+        shader_resource_residency: bool32(f.shader_resource_residency),
+        shader_resource_min_lod: bool32(f.shader_resource_min_lod),
+        sparse_binding: bool32(f.sparse_binding),
+        sparse_residency_buffer: bool32(f.sparse_residency_buffer),
+        sparse_residency_image2_d: bool32(f.sparse_residency_image2_d),
+        sparse_residency_image3_d: bool32(f.sparse_residency_image3_d),
+        sparse_residency2_samples: bool32(f.sparse_residency2_samples),
+        sparse_residency4_samples: bool32(f.sparse_residency4_samples),
+        sparse_residency8_samples: bool32(f.sparse_residency8_samples),
+        sparse_residency16_samples: bool32(f.sparse_residency16_samples),
+        sparse_residency_aliased: bool32(f.sparse_residency_aliased),
+        variable_multisample_rate: bool32(f.variable_multisample_rate),
+        inherited_queries: bool32(f.inherited_queries),
+    }
+}
+
+pub fn write_features11(
+    dst: &mut vk::PhysicalDeviceVulkan11Features<'_>,
+    f: &vk_rpc::VkPhysicalDeviceVulkan11Features,
+) {
+    dst.storage_buffer16_bit_access = bool32(f.storage_buffer16_bit_access);
+    dst.uniform_and_storage_buffer16_bit_access = bool32(f.uniform_and_storage_buffer16_bit_access);
+    dst.storage_push_constant16 = bool32(f.storage_push_constant16);
+    dst.storage_input_output16 = bool32(f.storage_input_output16);
+    dst.multiview = bool32(f.multiview);
+    dst.multiview_geometry_shader = bool32(f.multiview_geometry_shader);
+    dst.multiview_tessellation_shader = bool32(f.multiview_tessellation_shader);
+    dst.variable_pointers_storage_buffer = bool32(f.variable_pointers_storage_buffer);
+    dst.variable_pointers = bool32(f.variable_pointers);
+    dst.protected_memory = bool32(f.protected_memory);
+    dst.sampler_ycbcr_conversion = bool32(f.sampler_ycbcr_conversion);
+    dst.shader_draw_parameters = bool32(f.shader_draw_parameters);
+}
+
+pub fn write_features12(
+    dst: &mut vk::PhysicalDeviceVulkan12Features<'_>,
+    f: &vk_rpc::VkPhysicalDeviceVulkan12Features,
+) {
+    dst.sampler_mirror_clamp_to_edge = bool32(f.sampler_mirror_clamp_to_edge);
+    dst.draw_indirect_count = bool32(f.draw_indirect_count);
+    dst.storage_buffer8_bit_access = bool32(f.storage_buffer8_bit_access);
+    dst.uniform_and_storage_buffer8_bit_access = bool32(f.uniform_and_storage_buffer8_bit_access);
+    dst.storage_push_constant8 = bool32(f.storage_push_constant8);
+    dst.shader_buffer_int64_atomics = bool32(f.shader_buffer_int64_atomics);
+    dst.shader_shared_int64_atomics = bool32(f.shader_shared_int64_atomics);
+    dst.shader_float16 = bool32(f.shader_float16);
+    dst.shader_int8 = bool32(f.shader_int8);
+    dst.descriptor_indexing = bool32(f.descriptor_indexing);
+    dst.shader_input_attachment_array_dynamic_indexing =
+        bool32(f.shader_input_attachment_array_dynamic_indexing);
+    dst.shader_uniform_texel_buffer_array_dynamic_indexing =
+        bool32(f.shader_uniform_texel_buffer_array_dynamic_indexing);
+    dst.shader_storage_texel_buffer_array_dynamic_indexing =
+        bool32(f.shader_storage_texel_buffer_array_dynamic_indexing);
+    dst.shader_uniform_buffer_array_non_uniform_indexing =
+        bool32(f.shader_uniform_buffer_array_non_uniform_indexing);
+    dst.shader_sampled_image_array_non_uniform_indexing =
+        bool32(f.shader_sampled_image_array_non_uniform_indexing);
+    dst.shader_storage_buffer_array_non_uniform_indexing =
+        bool32(f.shader_storage_buffer_array_non_uniform_indexing);
+    dst.shader_storage_image_array_non_uniform_indexing =
+        bool32(f.shader_storage_image_array_non_uniform_indexing);
+    dst.shader_input_attachment_array_non_uniform_indexing =
+        bool32(f.shader_input_attachment_array_non_uniform_indexing);
+    dst.shader_uniform_texel_buffer_array_non_uniform_indexing =
+        bool32(f.shader_uniform_texel_buffer_array_non_uniform_indexing);
+    dst.shader_storage_texel_buffer_array_non_uniform_indexing =
+        bool32(f.shader_storage_texel_buffer_array_non_uniform_indexing);
+    dst.descriptor_binding_uniform_buffer_update_after_bind =
+        bool32(f.descriptor_binding_uniform_buffer_update_after_bind);
+    dst.descriptor_binding_sampled_image_update_after_bind =
+        bool32(f.descriptor_binding_sampled_image_update_after_bind);
+    dst.descriptor_binding_storage_image_update_after_bind =
+        bool32(f.descriptor_binding_storage_image_update_after_bind);
+    dst.descriptor_binding_storage_buffer_update_after_bind =
+        bool32(f.descriptor_binding_storage_buffer_update_after_bind);
+    dst.descriptor_binding_uniform_texel_buffer_update_after_bind =
+        bool32(f.descriptor_binding_uniform_texel_buffer_update_after_bind);
+    dst.descriptor_binding_storage_texel_buffer_update_after_bind =
+        bool32(f.descriptor_binding_storage_texel_buffer_update_after_bind);
+    dst.descriptor_binding_update_unused_while_pending =
+        bool32(f.descriptor_binding_update_unused_while_pending);
+    dst.descriptor_binding_partially_bound = bool32(f.descriptor_binding_partially_bound);
+    dst.descriptor_binding_variable_descriptor_count =
+        bool32(f.descriptor_binding_variable_descriptor_count);
+    dst.runtime_descriptor_array = bool32(f.runtime_descriptor_array);
+    dst.sampler_filter_minmax = bool32(f.sampler_filter_minmax);
+    dst.scalar_block_layout = bool32(f.scalar_block_layout);
+    dst.imageless_framebuffer = bool32(f.imageless_framebuffer);
+    dst.uniform_buffer_standard_layout = bool32(f.uniform_buffer_standard_layout);
+    dst.shader_subgroup_extended_types = bool32(f.shader_subgroup_extended_types);
+    dst.separate_depth_stencil_layouts = bool32(f.separate_depth_stencil_layouts);
+    dst.host_query_reset = bool32(f.host_query_reset);
+    dst.timeline_semaphore = bool32(f.timeline_semaphore);
+    // Keep buffer device address disabled unless genuinely mapped between guest and host.
+    dst.buffer_device_address = vk::FALSE;
+    dst.buffer_device_address_capture_replay = vk::FALSE;
+    dst.buffer_device_address_multi_device = vk::FALSE;
+    dst.vulkan_memory_model = bool32(f.vulkan_memory_model);
+    dst.vulkan_memory_model_device_scope = bool32(f.vulkan_memory_model_device_scope);
+    dst.vulkan_memory_model_availability_visibility_chains =
+        bool32(f.vulkan_memory_model_availability_visibility_chains);
+    dst.shader_output_viewport_index = bool32(f.shader_output_viewport_index);
+    dst.shader_output_layer = bool32(f.shader_output_layer);
+    dst.subgroup_broadcast_dynamic_id = bool32(f.subgroup_broadcast_dynamic_id);
+}
+
+pub fn write_features13(
+    dst: &mut vk::PhysicalDeviceVulkan13Features<'_>,
+    f: &vk_rpc::VkPhysicalDeviceVulkan13Features,
+) {
+    dst.robust_image_access = bool32(f.robust_image_access);
+    dst.inline_uniform_block = bool32(f.inline_uniform_block);
+    dst.descriptor_binding_inline_uniform_block_update_after_bind =
+        bool32(f.descriptor_binding_inline_uniform_block_update_after_bind);
+    dst.pipeline_creation_cache_control = bool32(f.pipeline_creation_cache_control);
+    dst.private_data = bool32(f.private_data);
+    dst.shader_demote_to_helper_invocation = bool32(f.shader_demote_to_helper_invocation);
+    dst.shader_terminate_invocation = bool32(f.shader_terminate_invocation);
+    dst.subgroup_size_control = bool32(f.subgroup_size_control);
+    dst.compute_full_subgroups = bool32(f.compute_full_subgroups);
+    dst.synchronization2 = bool32(f.synchronization2);
+    dst.texture_compression_astc_hdr = bool32(f.texture_compression_astc_hdr);
+    dst.shader_zero_initialize_workgroup_memory = bool32(f.shader_zero_initialize_workgroup_memory);
+    dst.dynamic_rendering = bool32(f.dynamic_rendering);
+    dst.shader_integer_dot_product = bool32(f.shader_integer_dot_product);
+    dst.maintenance4 = bool32(f.maintenance4);
 }

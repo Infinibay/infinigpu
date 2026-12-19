@@ -1,0 +1,8 @@
+{
+    "file_format_version": "1.0.1",
+    "ICD": {
+        "library_path": "C:\\Program Files\\Infinibay\\InfiniGPU\\infinigpu_vk_icd.dll",
+        "api_version": "1.3.0",
+        "is_portability_driver": false
+    }
+}

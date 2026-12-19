@@ -2,13 +2,14 @@
 //! between an `infinigpu-client` TCP session and QEMU's `-device usb-redir`
 //! Unix sockets at `<dbus_dir>/<vm_id>-usb<slot>.sock` (slots 0..=3).
 
+use infinigpu_proto::tls::StreamWriter;
 use infinigpu_proto::{
     encode_usb_redir_data, Frame, MsgType, UsbRedirAction, UsbRedirControl,
 };
 use log::{debug, info, warn};
 use std::collections::HashMap;
 use std::io::{self, Read, Write};
-use std::net::{Shutdown, TcpStream};
+use std::net::Shutdown;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
@@ -17,7 +18,7 @@ use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 pub const DEFAULT_HOST_DBUS_DIR: &str = "/tmp/infinigpu-dbus";
-pub const MAX_USB_SLOTS: u8 = 4; // slots 0..=3
+pub const MAX_USB_SLOTS: u8 = infinigpu_proto::MAX_USB_SLOTS as u8; // slots 0..=3
 const USB_READ_BUF_LEN: usize = 64 * 1024;
 
 /// Returns the host directory used for per-VM QEMU D-Bus, USB redir sockets,
@@ -77,7 +78,7 @@ impl ActiveUsbSlot {
 pub struct UsbRedirSession {
     vm_id: String,
     dbus_dir: PathBuf,
-    writer: Arc<Mutex<TcpStream>>,
+    writer: Arc<Mutex<StreamWriter>>,
     seq: Arc<AtomicU32>,
     slots: HashMap<u8, ActiveUsbSlot>,
 }
@@ -85,7 +86,7 @@ pub struct UsbRedirSession {
 impl UsbRedirSession {
     pub fn new(
         vm_id: String,
-        writer: Arc<Mutex<TcpStream>>,
+        writer: Arc<Mutex<StreamWriter>>,
         seq: Arc<AtomicU32>,
     ) -> Self {
         Self::with_dbus_dir(vm_id, host_dbus_dir(), writer, seq)
@@ -94,7 +95,7 @@ impl UsbRedirSession {
     pub fn with_dbus_dir(
         vm_id: String,
         dbus_dir: PathBuf,
-        writer: Arc<Mutex<TcpStream>>,
+        writer: Arc<Mutex<StreamWriter>>,
         seq: Arc<AtomicU32>,
     ) -> Self {
         Self {
@@ -344,7 +345,7 @@ impl Drop for UsbRedirSession {
 mod tests {
     use super::*;
     use infinigpu_proto::decode_usb_redir_data;
-    use std::net::TcpListener;
+    use std::net::{TcpListener, TcpStream};
     use std::os::unix::net::UnixListener;
 
     #[test]
@@ -401,7 +402,7 @@ mod tests {
             .unwrap();
         let (server_tcp, _) = tcp_listener.accept().unwrap();
 
-        let writer = Arc::new(Mutex::new(server_tcp));
+        let writer = Arc::new(Mutex::new(StreamWriter::Plain(server_tcp)));
         let seq = Arc::new(AtomicU32::new(1));
         let mut session = UsbRedirSession::with_dbus_dir(
             "vm-test".into(),

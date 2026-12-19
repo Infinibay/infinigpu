@@ -4,18 +4,57 @@
 //! exposes to the guest VM via `virtio-9p-pci` at `/mnt/client-share`.
 
 use crate::usb_bridge::host_dbus_dir;
-use infinigpu_proto::{FileTransferAck, FileTransferStart};
+use infinigpu_proto::{has_disallowed_control_chars, FileTransferAck, FileTransferStart};
 use log::{debug, info, warn};
 use std::collections::HashMap;
-use std::fs::{self, File, OpenOptions};
+#[cfg(not(unix))]
+use std::fs::OpenOptions;
+use std::fs::{self, File};
 use std::io::Write;
 use std::path::{Component, Path, PathBuf};
 
 /// Maximum size accepted for a single uploaded file (2 GiB).
 pub const MAX_FILE_TRANSFER_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 
+/// Default per-VM share directory quota (10 GiB), overrideable via `INFINIGPU_SHARE_QUOTA_BYTES`.
+pub const DEFAULT_VM_SHARE_QUOTA_BYTES: u64 = 10 * 1024 * 1024 * 1024;
+
 /// Guest mount point for the QEMU `virtio-9p-pci` client share.
 pub const GUEST_SHARE_MOUNT: &str = "/mnt/client-share";
+
+/// Returns the configured per-VM share directory quota in bytes.
+pub fn configured_vm_share_quota_bytes() -> u64 {
+    std::env::var("INFINIGPU_SHARE_QUOTA_BYTES")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .unwrap_or(DEFAULT_VM_SHARE_QUOTA_BYTES)
+}
+
+/// Computes the total size in bytes of regular files under `root` without following symlinks.
+fn dir_size_bytes(root: &Path) -> u64 {
+    let mut total: u64 = 0;
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Ok(meta) = fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if meta.file_type().is_symlink() {
+                continue;
+            }
+            if meta.is_file() {
+                total = total.saturating_add(meta.len());
+            } else if meta.is_dir() {
+                stack.push(path);
+            }
+        }
+    }
+    total
+}
 
 fn is_safe_vm_id(vm_id: &str) -> bool {
     !vm_id.is_empty()
@@ -27,6 +66,7 @@ fn is_safe_vm_id(vm_id: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_' || b == b'.')
 }
 
+#[cfg(not(unix))]
 /// Ensures no existing component along `clean_rel` under `canon_base` is a symbolic link.
 /// Prevents a guest VM with write access to the 9p share from planting symlinks that
 /// redirect host uploads, temp files, or deletions outside `canon_base`.
@@ -68,6 +108,9 @@ pub fn sanitize_rel_path(raw: &str) -> Result<(String, PathBuf), String> {
     }
     if raw.contains('\0') {
         return Err("rel_path must not contain null bytes".into());
+    }
+    if has_disallowed_control_chars(raw) {
+        return Err("rel_path must not contain control or bidi override characters".into());
     }
     if raw.starts_with('/') || raw.starts_with('\\') {
         return Err("rel_path must not be absolute".into());
@@ -121,13 +164,194 @@ pub fn sanitize_rel_path(raw: &str) -> Result<(String, PathBuf), String> {
     Ok((clean_parts.join("/"), clean_path))
 }
 
+#[cfg(unix)]
+mod unix_fs {
+    use std::ffi::CString;
+    use std::fs::File;
+    use std::io;
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::io::{AsRawFd, FromRawFd, OwnedFd};
+    use std::path::Path;
+
+    pub fn cstr(name: &str) -> Result<CString, String> {
+        CString::new(name).map_err(|_| format!("path component contains null byte: {name:?}"))
+    }
+
+    fn map_dir_open_err(err: io::Error) -> String {
+        match err.raw_os_error() {
+            Some(libc::ELOOP) => "path must not traverse or target a symbolic link".into(),
+            Some(libc::ENOTDIR) => "parent path component is not a directory".into(),
+            _ => format!("failed to open directory: {err}"),
+        }
+    }
+
+    pub fn open_base_dir(canon_base: &Path) -> Result<OwnedFd, String> {
+        let c_path = CString::new(canon_base.as_os_str().as_bytes())
+            .map_err(|_| "share base directory contains null byte".to_string())?;
+        let flags = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+        let fd = unsafe { libc::open(c_path.as_ptr(), flags) };
+        if fd < 0 {
+            Err(format!(
+                "failed to open share dir {}: {}",
+                canon_base.display(),
+                io::Error::last_os_error()
+            ))
+        } else {
+            Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+        }
+    }
+
+    /// Walks `parent_components` starting from `base_fd` using `openat` with
+    /// `O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC` at every step so intermediate symlinks
+    /// can never be traversed. When `create` is true, missing directories are created
+    /// with `mkdirat`. When `create` is false and a component is missing, returns `Ok(None)`.
+    pub fn open_parent_dir(
+        mut cur: OwnedFd,
+        parent_components: &[&str],
+        create: bool,
+    ) -> Result<Option<OwnedFd>, String> {
+        let flags = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+        for comp in parent_components {
+            let c_name = cstr(comp)?;
+            if create {
+                let rc = unsafe { libc::mkdirat(cur.as_raw_fd(), c_name.as_ptr(), 0o755) };
+                if rc < 0 {
+                    let err = io::Error::last_os_error();
+                    if err.raw_os_error() != Some(libc::EEXIST) {
+                        return Err(format!("failed to create parent directory: {err}"));
+                    }
+                }
+            }
+            let fd = unsafe { libc::openat(cur.as_raw_fd(), c_name.as_ptr(), flags) };
+            if fd < 0 {
+                let err = io::Error::last_os_error();
+                if !create && err.kind() == io::ErrorKind::NotFound {
+                    return Ok(None);
+                }
+                return Err(map_dir_open_err(err));
+            }
+            // Drop closes the previous directory fd automatically.
+            cur = unsafe { OwnedFd::from_raw_fd(fd) };
+        }
+        Ok(Some(cur))
+    }
+
+    pub enum EntryKind {
+        Missing,
+        Symlink,
+        Other,
+    }
+
+    pub fn entry_kind_at(dir_fd: &OwnedFd, name: &CString) -> io::Result<EntryKind> {
+        let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        let rc = unsafe {
+            libc::fstatat(
+                dir_fd.as_raw_fd(),
+                name.as_ptr(),
+                &mut st,
+                libc::AT_SYMLINK_NOFOLLOW,
+            )
+        };
+        if rc == 0 {
+            if (st.st_mode & libc::S_IFMT) == libc::S_IFLNK {
+                Ok(EntryKind::Symlink)
+            } else {
+                Ok(EntryKind::Other)
+            }
+        } else {
+            let err = io::Error::last_os_error();
+            if err.kind() == io::ErrorKind::NotFound {
+                Ok(EntryKind::Missing)
+            } else {
+                Err(err)
+            }
+        }
+    }
+
+    pub fn create_temp_file_at(dir_fd: &OwnedFd, temp_name: &CString) -> Result<File, String> {
+        match entry_kind_at(dir_fd, temp_name) {
+            Ok(EntryKind::Symlink) => {
+                return Err("temp path must not be a symbolic link".into());
+            }
+            Ok(EntryKind::Other) => {
+                let _ = unlink_at(dir_fd, temp_name);
+            }
+            Ok(EntryKind::Missing) => {}
+            Err(e) => {
+                return Err(format!("failed to inspect temp file: {e}"));
+            }
+        }
+
+        let flags = libc::O_CREAT | libc::O_EXCL | libc::O_WRONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+        let fd = unsafe {
+            libc::openat(
+                dir_fd.as_raw_fd(),
+                temp_name.as_ptr(),
+                flags,
+                0o600 as libc::c_uint,
+            )
+        };
+        if fd < 0 {
+            let err = io::Error::last_os_error();
+            Err(format!("failed to create temp file: {err}"))
+        } else {
+            Ok(unsafe { File::from_raw_fd(fd) })
+        }
+    }
+
+    pub fn rename_at(dir_fd: &OwnedFd, from: &CString, to: &CString) -> io::Result<()> {
+        let rc = unsafe {
+            libc::renameat(
+                dir_fd.as_raw_fd(),
+                from.as_ptr(),
+                dir_fd.as_raw_fd(),
+                to.as_ptr(),
+            )
+        };
+        if rc == 0 {
+            Ok(())
+        } else {
+            Err(io::Error::last_os_error())
+        }
+    }
+
+    pub fn unlink_at(dir_fd: &OwnedFd, name: &CString) -> io::Result<()> {
+        let rc = unsafe { libc::unlinkat(dir_fd.as_raw_fd(), name.as_ptr(), 0) };
+        if rc == 0 {
+            Ok(())
+        } else {
+            Err(io::Error::last_os_error())
+        }
+    }
+}
+
 struct InFlightTransfer {
     rel_display: String,
     target_path: PathBuf,
     temp_path: PathBuf,
+    #[cfg(unix)]
+    parent_fd: std::os::unix::io::OwnedFd,
+    #[cfg(unix)]
+    temp_name: std::ffi::CString,
+    #[cfg(unix)]
+    target_name: std::ffi::CString,
     file: File,
     written_bytes: u64,
     expected_bytes: u64,
+}
+
+impl InFlightTransfer {
+    fn cleanup_temp(self) {
+        drop(self.file);
+        #[cfg(unix)]
+        {
+            let _ = unix_fs::unlink_at(&self.parent_fd, &self.temp_name);
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = fs::remove_file(&self.temp_path);
+        }
+    }
 }
 
 /// Per-viewer-session file transfer and directory sync receiver.
@@ -137,6 +361,7 @@ pub struct FileTransferSession {
     vm_id: String,
     base_dir: PathBuf,
     max_file_bytes: u64,
+    quota_bytes: u64,
     active: HashMap<u32, InFlightTransfer>,
 }
 
@@ -151,8 +376,15 @@ impl FileTransferSession {
             vm_id,
             base_dir,
             max_file_bytes,
+            quota_bytes: configured_vm_share_quota_bytes(),
             active: HashMap::new(),
         }
+    }
+
+    /// Overrides the per-VM directory quota (primarily for testing).
+    pub fn with_quota(mut self, quota_bytes: u64) -> Self {
+        self.quota_bytes = quota_bytes;
+        self
     }
 
     fn ensure_base_dir(&self) -> Result<PathBuf, String> {
@@ -209,24 +441,106 @@ impl FileTransferSession {
             }
         };
 
-        if let Err(msg) = verify_no_symlink_components(&canon_base, &clean_rel) {
-            warn!(
-                "Rejected symlink path traversal for vm={}: {:?} ({})",
-                self.vm_id, req.rel_path, msg
-            );
-            return Some(FileTransferAck {
-                transfer_id: req.transfer_id,
-                ok: false,
-                message: msg,
-                guest_path: None,
-            });
-        }
-
         let target_path = canon_base.join(&clean_rel);
         let guest_path = format!("{GUEST_SHARE_MOUNT}/{rel_display}");
 
+        #[cfg(unix)]
+        let (parent_parts, file_name) = {
+            let parts: Vec<&str> = rel_display.split('/').collect();
+            let (last, parents) = match parts.split_last() {
+                Some(pair) => pair,
+                None => {
+                    return Some(FileTransferAck {
+                        transfer_id: req.transfer_id,
+                        ok: false,
+                        message: "rel_path resolves to empty path".into(),
+                        guest_path: None,
+                    });
+                }
+            };
+            (parents.to_vec(), *last)
+        };
+
+        #[cfg(unix)]
         if req.delete {
-            return Some(match fs::remove_file(&target_path) {
+            let base_fd = match unix_fs::open_base_dir(&canon_base) {
+                Ok(fd) => fd,
+                Err(msg) => {
+                    return Some(FileTransferAck {
+                        transfer_id: req.transfer_id,
+                        ok: false,
+                        message: msg,
+                        guest_path: None,
+                    });
+                }
+            };
+            let parent_fd = match unix_fs::open_parent_dir(base_fd, &parent_parts, false) {
+                Ok(Some(fd)) => fd,
+                Ok(None) => {
+                    return Some(FileTransferAck {
+                        transfer_id: req.transfer_id,
+                        ok: true,
+                        message: "already absent".into(),
+                        guest_path: Some(guest_path),
+                    });
+                }
+                Err(msg) => {
+                    warn!(
+                        "Rejected symlink path traversal for vm={}: {:?} ({})",
+                        self.vm_id, req.rel_path, msg
+                    );
+                    return Some(FileTransferAck {
+                        transfer_id: req.transfer_id,
+                        ok: false,
+                        message: msg,
+                        guest_path: None,
+                    });
+                }
+            };
+            let target_cstr = match unix_fs::cstr(file_name) {
+                Ok(c) => c,
+                Err(msg) => {
+                    return Some(FileTransferAck {
+                        transfer_id: req.transfer_id,
+                        ok: false,
+                        message: msg,
+                        guest_path: None,
+                    });
+                }
+            };
+            match unix_fs::entry_kind_at(&parent_fd, &target_cstr) {
+                Ok(unix_fs::EntryKind::Symlink) => {
+                    let msg = "path must not traverse or target a symbolic link".to_string();
+                    warn!(
+                        "Rejected symlink path traversal for vm={}: {:?} ({})",
+                        self.vm_id, req.rel_path, msg
+                    );
+                    return Some(FileTransferAck {
+                        transfer_id: req.transfer_id,
+                        ok: false,
+                        message: msg,
+                        guest_path: None,
+                    });
+                }
+                Ok(unix_fs::EntryKind::Missing) => {
+                    return Some(FileTransferAck {
+                        transfer_id: req.transfer_id,
+                        ok: true,
+                        message: "already absent".into(),
+                        guest_path: Some(guest_path),
+                    });
+                }
+                Ok(unix_fs::EntryKind::Other) => {}
+                Err(e) => {
+                    return Some(FileTransferAck {
+                        transfer_id: req.transfer_id,
+                        ok: false,
+                        message: format!("failed to inspect {}: {}", rel_display, e),
+                        guest_path: None,
+                    });
+                }
+            }
+            return Some(match unix_fs::unlink_at(&parent_fd, &target_cstr) {
                 Ok(()) => {
                     info!(
                         "Deleted synced file vm={} path={}",
@@ -255,6 +569,52 @@ impl FileTransferSession {
             });
         }
 
+        #[cfg(not(unix))]
+        {
+            if let Err(msg) = verify_no_symlink_components(&canon_base, &clean_rel) {
+                warn!(
+                    "Rejected symlink path traversal for vm={}: {:?} ({})",
+                    self.vm_id, req.rel_path, msg
+                );
+                return Some(FileTransferAck {
+                    transfer_id: req.transfer_id,
+                    ok: false,
+                    message: msg,
+                    guest_path: None,
+                });
+            }
+
+            if req.delete {
+                return Some(match fs::remove_file(&target_path) {
+                    Ok(()) => {
+                        info!(
+                            "Deleted synced file vm={} path={}",
+                            self.vm_id,
+                            target_path.display()
+                        );
+                        FileTransferAck {
+                            transfer_id: req.transfer_id,
+                            ok: true,
+                            message: "deleted".into(),
+                            guest_path: Some(guest_path),
+                        }
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => FileTransferAck {
+                        transfer_id: req.transfer_id,
+                        ok: true,
+                        message: "already absent".into(),
+                        guest_path: Some(guest_path),
+                    },
+                    Err(e) => FileTransferAck {
+                        transfer_id: req.transfer_id,
+                        ok: false,
+                        message: format!("failed to delete {}: {}", rel_display, e),
+                        guest_path: None,
+                    },
+                });
+            }
+        }
+
         if req.total_bytes > self.max_file_bytes {
             return Some(FileTransferAck {
                 transfer_id: req.transfer_id,
@@ -269,8 +629,30 @@ impl FileTransferSession {
 
         // Clean up any stale in-flight transfer with the same ID.
         if let Some(prev) = self.active.remove(&req.transfer_id) {
-            drop(prev.file);
-            let _ = fs::remove_file(&prev.temp_path);
+            prev.cleanup_temp();
+        }
+
+        // Enforce per-VM share directory quota (including remaining bytes of concurrent uploads).
+        let used_bytes = dir_size_bytes(&canon_base);
+        let in_flight_remaining: u64 = self
+            .active
+            .values()
+            .map(|e| e.expected_bytes.saturating_sub(e.written_bytes))
+            .fold(0u64, u64::saturating_add);
+        if used_bytes
+            .saturating_add(in_flight_remaining)
+            .saturating_add(req.total_bytes)
+            > self.quota_bytes
+        {
+            return Some(FileTransferAck {
+                transfer_id: req.transfer_id,
+                ok: false,
+                message: format!(
+                    "VM share quota exceeded: {} bytes used (+ {} in-flight) + {} requested exceeds {} byte limit",
+                    used_bytes, in_flight_remaining, req.total_bytes, self.quota_bytes
+                ),
+                guest_path: None,
+            });
         }
 
         let parent = match target_path.parent() {
@@ -285,65 +667,160 @@ impl FileTransferSession {
             }
         };
 
-        if let Err(e) = fs::create_dir_all(parent) {
-            return Some(FileTransferAck {
-                transfer_id: req.transfer_id,
-                ok: false,
-                message: format!("failed to create parent directory: {e}"),
-                guest_path: None,
-            });
-        }
+        #[cfg(unix)]
+        let (parent_fd, target_name, temp_name, temp_path, file) = {
+            let base_fd = match unix_fs::open_base_dir(&canon_base) {
+                Ok(fd) => fd,
+                Err(msg) => {
+                    return Some(FileTransferAck {
+                        transfer_id: req.transfer_id,
+                        ok: false,
+                        message: msg,
+                        guest_path: None,
+                    });
+                }
+            };
+            let parent_fd = match unix_fs::open_parent_dir(base_fd, &parent_parts, true) {
+                Ok(Some(fd)) => fd,
+                Ok(None) => unreachable!("create=true always returns Some or Err"),
+                Err(msg) => {
+                    warn!(
+                        "Rejected parent directory traversal for vm={}: {:?} ({})",
+                        self.vm_id, req.rel_path, msg
+                    );
+                    return Some(FileTransferAck {
+                        transfer_id: req.transfer_id,
+                        ok: false,
+                        message: msg,
+                        guest_path: None,
+                    });
+                }
+            };
+            let target_name = match unix_fs::cstr(file_name) {
+                Ok(c) => c,
+                Err(msg) => {
+                    return Some(FileTransferAck {
+                        transfer_id: req.transfer_id,
+                        ok: false,
+                        message: msg,
+                        guest_path: None,
+                    });
+                }
+            };
+            match unix_fs::entry_kind_at(&parent_fd, &target_name) {
+                Ok(unix_fs::EntryKind::Symlink) => {
+                    let msg = "path must not traverse or target a symbolic link".to_string();
+                    warn!(
+                        "Rejected symlink target for vm={}: {:?} ({})",
+                        self.vm_id, req.rel_path, msg
+                    );
+                    return Some(FileTransferAck {
+                        transfer_id: req.transfer_id,
+                        ok: false,
+                        message: msg,
+                        guest_path: None,
+                    });
+                }
+                Ok(unix_fs::EntryKind::Missing | unix_fs::EntryKind::Other) => {}
+                Err(e) => {
+                    return Some(FileTransferAck {
+                        transfer_id: req.transfer_id,
+                        ok: false,
+                        message: format!("failed to inspect target metadata: {e}"),
+                        guest_path: None,
+                    });
+                }
+            }
+            let temp_file_str = format!(".{file_name}.infinigpu-part-{}", req.transfer_id);
+            let temp_name = match unix_fs::cstr(&temp_file_str) {
+                Ok(c) => c,
+                Err(msg) => {
+                    return Some(FileTransferAck {
+                        transfer_id: req.transfer_id,
+                        ok: false,
+                        message: msg,
+                        guest_path: None,
+                    });
+                }
+            };
+            let file = match unix_fs::create_temp_file_at(&parent_fd, &temp_name) {
+                Ok(f) => f,
+                Err(msg) => {
+                    return Some(FileTransferAck {
+                        transfer_id: req.transfer_id,
+                        ok: false,
+                        message: msg,
+                        guest_path: None,
+                    });
+                }
+            };
+            (parent_fd, target_name, temp_name, parent.join(temp_file_str), file)
+        };
 
-        // Verify the canonicalized parent directory remains strictly confined inside canon_base.
-        match fs::canonicalize(parent) {
-            Ok(canon_parent) if canon_parent.starts_with(&canon_base) => {}
-            Ok(_) => {
+        #[cfg(not(unix))]
+        let (temp_path, file) = {
+            if let Err(e) = fs::create_dir_all(parent) {
                 return Some(FileTransferAck {
                     transfer_id: req.transfer_id,
                     ok: false,
-                    message: "parent directory escapes share root".into(),
+                    message: format!("failed to create parent directory: {e}"),
                     guest_path: None,
                 });
             }
-            Err(e) => {
-                return Some(FileTransferAck {
-                    transfer_id: req.transfer_id,
-                    ok: false,
-                    message: format!("failed to verify parent directory: {e}"),
-                    guest_path: None,
-                });
-            }
-        }
 
-        let file_name = target_path
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("upload");
-        let temp_path = parent.join(format!(".{file_name}.infinigpu-part-{}", req.transfer_id));
-
-        // Refuse to follow any pre-existing symlink at temp_path (remove_file unlinks without following).
-        if let Ok(meta) = fs::symlink_metadata(&temp_path) {
-            if meta.file_type().is_symlink() {
-                return Some(FileTransferAck {
-                    transfer_id: req.transfer_id,
-                    ok: false,
-                    message: "temp path must not be a symbolic link".into(),
-                    guest_path: None,
-                });
+            // Verify the canonicalized parent directory remains strictly confined inside canon_base.
+            match fs::canonicalize(parent) {
+                Ok(canon_parent) if canon_parent.starts_with(&canon_base) => {}
+                Ok(_) => {
+                    return Some(FileTransferAck {
+                        transfer_id: req.transfer_id,
+                        ok: false,
+                        message: "parent directory escapes share root".into(),
+                        guest_path: None,
+                    });
+                }
+                Err(e) => {
+                    return Some(FileTransferAck {
+                        transfer_id: req.transfer_id,
+                        ok: false,
+                        message: format!("failed to verify parent directory: {e}"),
+                        guest_path: None,
+                    });
+                }
             }
-            let _ = fs::remove_file(&temp_path);
-        }
 
-        let file = match OpenOptions::new().write(true).create_new(true).open(&temp_path) {
-            Ok(f) => f,
-            Err(e) => {
-                return Some(FileTransferAck {
-                    transfer_id: req.transfer_id,
-                    ok: false,
-                    message: format!("failed to create temp file: {e}"),
-                    guest_path: None,
-                });
+            let file_name = target_path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("upload");
+            let temp_path = parent.join(format!(".{file_name}.infinigpu-part-{}", req.transfer_id));
+
+            if let Ok(meta) = fs::symlink_metadata(&temp_path) {
+                if meta.file_type().is_symlink() {
+                    return Some(FileTransferAck {
+                        transfer_id: req.transfer_id,
+                        ok: false,
+                        message: "temp path must not be a symbolic link".into(),
+                        guest_path: None,
+                    });
+                }
+                let _ = fs::remove_file(&temp_path);
             }
+
+            let mut open_opts = OpenOptions::new();
+            open_opts.write(true).create_new(true);
+            let file = match open_opts.open(&temp_path) {
+                Ok(f) => f,
+                Err(e) => {
+                    return Some(FileTransferAck {
+                        transfer_id: req.transfer_id,
+                        ok: false,
+                        message: format!("failed to create temp file: {e}"),
+                        guest_path: None,
+                    });
+                }
+            };
+            (temp_path, file)
         };
 
         debug!(
@@ -357,6 +834,12 @@ impl FileTransferSession {
                 rel_display,
                 target_path,
                 temp_path,
+                #[cfg(unix)]
+                parent_fd,
+                #[cfg(unix)]
+                temp_name,
+                #[cfg(unix)]
+                target_name,
                 file,
                 written_bytes: 0,
                 expected_bytes: req.total_bytes,
@@ -377,6 +860,8 @@ impl FileTransferSession {
                         "file transfer {} exceeded max size limit ({} bytes)",
                         transfer_id, max_bytes
                     ))
+                } else if next_total > entry.expected_bytes {
+                    Some("file exceeds declared total_bytes".into())
                 } else if let Err(e) = entry.file.write_all(data) {
                     Some(format!("write error for transfer {}: {}", transfer_id, e))
                 } else {
@@ -389,8 +874,7 @@ impl FileTransferSession {
 
         if let Some(msg) = err_msg {
             if let Some(entry) = self.active.remove(&transfer_id) {
-                drop(entry.file);
-                let _ = fs::remove_file(&entry.temp_path);
+                entry.cleanup_temp();
             }
             return Some(FileTransferAck {
                 transfer_id,
@@ -418,8 +902,7 @@ impl FileTransferSession {
         };
 
         if let Err(e) = entry.file.flush() {
-            drop(entry.file);
-            let _ = fs::remove_file(&entry.temp_path);
+            entry.cleanup_temp();
             return FileTransferAck {
                 transfer_id,
                 ok: false,
@@ -429,43 +912,84 @@ impl FileTransferSession {
         }
 
         // Drop file handle before rename.
-        let written_bytes = entry.written_bytes;
-        let expected_bytes = entry.expected_bytes;
-        let rel_display = entry.rel_display;
-        let temp_path = entry.temp_path;
-        let target_path = entry.target_path;
-        drop(entry.file);
+        let InFlightTransfer {
+            rel_display,
+            target_path,
+            temp_path: _temp_path,
+            #[cfg(unix)]
+            parent_fd,
+            #[cfg(unix)]
+            temp_name,
+            #[cfg(unix)]
+            target_name,
+            file,
+            written_bytes,
+            expected_bytes,
+        } = entry;
+        drop(file);
 
-        // Re-verify confinement and symlink safety immediately before atomic rename (TOCTOU defense).
-        let confined_ok = fs::canonicalize(&self.base_dir)
-            .ok()
-            .and_then(|canon_base| {
-                let parent = target_path.parent()?;
-                let canon_parent = fs::canonicalize(parent).ok()?;
-                let target_is_symlink = fs::symlink_metadata(&target_path)
-                    .map(|m| m.file_type().is_symlink())
-                    .unwrap_or(false);
-                Some(canon_parent.starts_with(&canon_base) && !target_is_symlink)
-            })
-            .unwrap_or(false);
-        if !confined_ok {
-            let _ = fs::remove_file(&temp_path);
-            return FileTransferAck {
-                transfer_id,
-                ok: false,
-                message: "target path failed confinement or symlink check".into(),
-                guest_path: None,
-            };
+        #[cfg(unix)]
+        {
+            // parent_fd is an open O_DIRECTORY | O_NOFOLLOW descriptor rooted at base_dir,
+            // so renameat cannot escape via intermediate symlink swaps. Still refuse if the
+            // target entry itself is currently a symlink.
+            let target_ok = matches!(
+                unix_fs::entry_kind_at(&parent_fd, &target_name),
+                Ok(unix_fs::EntryKind::Missing | unix_fs::EntryKind::Other)
+            );
+            if !target_ok {
+                let _ = unix_fs::unlink_at(&parent_fd, &temp_name);
+                return FileTransferAck {
+                    transfer_id,
+                    ok: false,
+                    message: "target path failed confinement or symlink check".into(),
+                    guest_path: None,
+                };
+            }
+            if let Err(e) = unix_fs::rename_at(&parent_fd, &temp_name, &target_name) {
+                let _ = unix_fs::unlink_at(&parent_fd, &temp_name);
+                return FileTransferAck {
+                    transfer_id,
+                    ok: false,
+                    message: format!("failed to commit file {}: {}", rel_display, e),
+                    guest_path: None,
+                };
+            }
         }
 
-        if let Err(e) = fs::rename(&temp_path, &target_path) {
-            let _ = fs::remove_file(&temp_path);
-            return FileTransferAck {
-                transfer_id,
-                ok: false,
-                message: format!("failed to commit file {}: {}", rel_display, e),
-                guest_path: None,
-            };
+        #[cfg(not(unix))]
+        {
+            // Re-verify confinement and symlink safety immediately before atomic rename (TOCTOU defense).
+            let confined_ok = fs::canonicalize(&self.base_dir)
+                .ok()
+                .and_then(|canon_base| {
+                    let parent = target_path.parent()?;
+                    let canon_parent = fs::canonicalize(parent).ok()?;
+                    let target_is_symlink = fs::symlink_metadata(&target_path)
+                        .map(|m| m.file_type().is_symlink())
+                        .unwrap_or(false);
+                    Some(canon_parent.starts_with(&canon_base) && !target_is_symlink)
+                })
+                .unwrap_or(false);
+            if !confined_ok {
+                let _ = fs::remove_file(&_temp_path);
+                return FileTransferAck {
+                    transfer_id,
+                    ok: false,
+                    message: "target path failed confinement or symlink check".into(),
+                    guest_path: None,
+                };
+            }
+
+            if let Err(e) = fs::rename(&_temp_path, &target_path) {
+                let _ = fs::remove_file(&_temp_path);
+                return FileTransferAck {
+                    transfer_id,
+                    ok: false,
+                    message: format!("failed to commit file {}: {}", rel_display, e),
+                    guest_path: None,
+                };
+            }
         }
 
         let guest_path = format!("{GUEST_SHARE_MOUNT}/{rel_display}");
@@ -485,6 +1009,23 @@ impl FileTransferSession {
         }
     }
 
+    /// Cancels an active in-flight transfer, closing and immediately removing its
+    /// temporary file. Returns `true` if an active transfer was found and cancelled.
+    pub fn cancel_transfer(&mut self, transfer_id: u32) -> bool {
+        if let Some(entry) = self.active.remove(&transfer_id) {
+            debug!(
+                "Cancelled file transfer vm={} id={} temp={}",
+                self.vm_id,
+                transfer_id,
+                entry.temp_path.display()
+            );
+            entry.cleanup_temp();
+            true
+        } else {
+            false
+        }
+    }
+
     /// Removes all incomplete temporary files.
     pub fn cleanup_partial(&mut self) {
         for (id, entry) in self.active.drain() {
@@ -494,8 +1035,7 @@ impl FileTransferSession {
                 id,
                 entry.temp_path.display()
             );
-            drop(entry.file);
-            let _ = fs::remove_file(&entry.temp_path);
+            entry.cleanup_temp();
         }
     }
 }
@@ -528,6 +1068,9 @@ mod tests {
         assert!(sanitize_rel_path("bad\0name").is_err());
         assert!(sanitize_rel_path("a\\b").is_err());
         assert!(sanitize_rel_path("C:foo.txt").is_err());
+        assert!(sanitize_rel_path("bad\nname.txt").is_err());
+        assert!(sanitize_rel_path("bad\x1bname.txt").is_err());
+        assert!(sanitize_rel_path("bad\u{202E}name.txt").is_err());
     }
 
     #[test]
@@ -681,5 +1224,97 @@ mod tests {
         assert_eq!(fs::read_to_string(&victim).unwrap(), "keep-me");
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn file_transfer_cancel_removes_temp_file() {
+        let base = std::env::temp_dir().join(format!(
+            "infinigpu-file-cancel-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+
+        let mut sess = FileTransferSession::with_base_dir("vm-cancel".into(), base.clone(), 4096);
+        assert!(sess
+            .handle_start(FileTransferStart {
+                transfer_id: 7,
+                rel_path: "video.bin".into(),
+                total_bytes: 1000,
+                delete: false,
+            })
+            .is_none());
+        assert!(sess.handle_chunk(7, b"partial-data").is_none());
+
+        let temp_path = base.join(".video.bin.infinigpu-part-7");
+        assert!(temp_path.exists(), "temp file should exist before cancel");
+
+        assert!(sess.cancel_transfer(7));
+        assert!(!temp_path.exists(), "temp file must be removed on cancel");
+        assert!(!base.join("video.bin").exists());
+        assert!(!sess.cancel_transfer(7), "second cancel must return false");
+
+        let end_ack = sess.handle_end(7);
+        assert!(!end_ack.ok);
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn file_transfer_enforces_vm_share_quota() {
+        let base = std::env::temp_dir().join(format!(
+            "infinigpu-file-quota-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+
+        let mut sess = FileTransferSession::with_base_dir("vm-quota".into(), base.clone(), 4096)
+            .with_quota(100);
+
+        // First file (60 bytes) fits within the 100-byte quota.
+        assert!(sess
+            .handle_start(FileTransferStart {
+                transfer_id: 1,
+                rel_path: "first.bin".into(),
+                total_bytes: 60,
+                delete: false,
+            })
+            .is_none());
+        assert!(sess.handle_chunk(1, &[1u8; 60]).is_none());
+        assert!(sess.handle_end(1).ok);
+
+        // Second file (50 bytes) exceeds remaining 40 bytes -> rejected at start.
+        let ack = sess
+            .handle_start(FileTransferStart {
+                transfer_id: 2,
+                rel_path: "second.bin".into(),
+                total_bytes: 50,
+                delete: false,
+            })
+            .expect("quota rejection expected");
+        assert!(!ack.ok);
+        assert!(
+            ack.message.contains("quota"),
+            "unexpected message: {}",
+            ack.message
+        );
+        assert!(!base.join(".second.bin.infinigpu-part-2").exists());
+
+        // Under-reported total_bytes (1 byte) attempting to write 50 bytes -> rejected on chunk.
+        assert!(sess
+            .handle_start(FileTransferStart {
+                transfer_id: 3,
+                rel_path: "sneaky.bin".into(),
+                total_bytes: 1,
+                delete: false,
+            })
+            .is_none());
+        let chunk_ack = sess
+            .handle_chunk(3, &[2u8; 50])
+            .expect("chunk declared-size rejection expected");
+        assert!(!chunk_ack.ok);
+        assert_eq!(chunk_ack.message, "file exceeds declared total_bytes");
+        assert!(!base.join(".sneaky.bin.infinigpu-part-3").exists());
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

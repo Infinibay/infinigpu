@@ -1,3 +1,8 @@
+#[cfg(feature = "tls")]
+pub mod tls;
+pub mod cuda_rpc;
+pub mod vk_rpc;
+
 use hmac::{Hmac, Mac};
 use serde::{Deserialize, Serialize};
 use sha2::Sha256;
@@ -10,6 +15,8 @@ pub const PROTOCOL_VERSION: u8 = 1;
 pub const HEADER_LEN: usize = 16;
 pub const MAX_PAYLOAD_LEN: usize = 64 * 1024 * 1024; // 64 MiB
 pub const PRE_AUTH_MAX_PAYLOAD_LEN: usize = 16 * 1024; // 16 KiB
+pub const MAX_USB_SLOTS: usize = 4;
+pub const MAX_CLIPBOARD_BYTES: usize = 16 * 1024 * 1024; // 16 MiB
 const INCREMENTAL_READ_THRESHOLD: usize = 64 * 1024; // 64 KiB
 
 type HmacSha256 = Hmac<Sha256>;
@@ -75,18 +82,26 @@ pub enum MsgType {
     AudioPacket = 0x11,
     CursorShape = 0x12,
     ClipboardUpdate = 0x13,
+    ClipboardData = 0x14,
+    MonitorLayout = 0x15,
     InputEvent = 0x20,
     AudioInPacket = 0x21,
+    BitrateFeedback = 0x22,
     GpuRpcRequest = 0x30,
     GpuRpcResponse = 0x31,
     VramReclaimRequest = 0x32,
     VramReclaimAck = 0x33,
+    GpuVkBinReq = 0x34,
+    GpuVkBinResp = 0x35,
+    CudaRpcReq = 0x36,
+    CudaRpcResp = 0x37,
     Ping = 0x40,
     Pong = 0x41,
     FileTransferStart = 0x50,
     FileTransferChunk = 0x51,
     FileTransferEnd = 0x52,
     FileTransferAck = 0x53,
+    FileTransferCancel = 0x54,
     UsbRedirControl = 0x60,
     UsbRedirData = 0x61,
 }
@@ -102,18 +117,26 @@ impl TryFrom<u8> for MsgType {
             0x11 => Ok(Self::AudioPacket),
             0x12 => Ok(Self::CursorShape),
             0x13 => Ok(Self::ClipboardUpdate),
+            0x14 => Ok(Self::ClipboardData),
+            0x15 => Ok(Self::MonitorLayout),
             0x20 => Ok(Self::InputEvent),
             0x21 => Ok(Self::AudioInPacket),
+            0x22 => Ok(Self::BitrateFeedback),
             0x30 => Ok(Self::GpuRpcRequest),
             0x31 => Ok(Self::GpuRpcResponse),
             0x32 => Ok(Self::VramReclaimRequest),
             0x33 => Ok(Self::VramReclaimAck),
+            0x34 => Ok(Self::GpuVkBinReq),
+            0x35 => Ok(Self::GpuVkBinResp),
+            0x36 => Ok(Self::CudaRpcReq),
+            0x37 => Ok(Self::CudaRpcResp),
             0x40 => Ok(Self::Ping),
             0x41 => Ok(Self::Pong),
             0x50 => Ok(Self::FileTransferStart),
             0x51 => Ok(Self::FileTransferChunk),
             0x52 => Ok(Self::FileTransferEnd),
             0x53 => Ok(Self::FileTransferAck),
+            0x54 => Ok(Self::FileTransferCancel),
             0x60 => Ok(Self::UsbRedirControl),
             0x61 => Ok(Self::UsbRedirData),
             other => Err(ProtoError::UnknownMsgType(other)),
@@ -127,6 +150,7 @@ pub enum VideoCodec {
     H264 = 0,
     Hevc = 1,
     RawBgra = 2,
+    Av1 = 3,
 }
 
 impl TryFrom<u8> for VideoCodec {
@@ -136,6 +160,7 @@ impl TryFrom<u8> for VideoCodec {
             0 => Ok(Self::H264),
             1 => Ok(Self::Hevc),
             2 => Ok(Self::RawBgra),
+            3 => Ok(Self::Av1),
             other => Err(ProtoError::UnknownMsgType(other)),
         }
     }
@@ -168,6 +193,10 @@ pub struct AuthHello {
     pub vram_min_mb: Option<u64>,
     #[serde(default)]
     pub vram_max_mb: Option<u64>,
+    /// Opaque reconnect token previously issued in `AuthAck.session_token`.
+    /// When present, allows reconnecting to the same VM after the single-use `ticket` was consumed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_token: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -190,6 +219,9 @@ pub struct AuthAck {
     pub fps: u16,
     #[serde(default)]
     pub error: Option<String>,
+    /// Opaque token valid only for reconnecting the same client/VM after transient TCP drops.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_token: Option<String>,
 }
 
 /// Host -> VM message requesting cooperative VRAM balloon deflate back toward `min_mb`.
@@ -557,6 +589,99 @@ impl CursorShapePacket {
     }
 }
 
+/// Compact binary rich clipboard payload for `MsgType::ClipboardData` (0x14).
+///
+/// Layout:
+/// - `[0..2]`            `mime_len` (`u16` LE)
+/// - `[2..2+mime_len]`   UTF-8 MIME type (e.g. `"text/plain"`, `"image/png"`)
+/// - `[2+mime_len..]`    raw clipboard bytes (at most [`MAX_CLIPBOARD_BYTES`])
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClipboardPayload {
+    pub mime: String,
+    pub data: Vec<u8>,
+}
+
+impl ClipboardPayload {
+    pub fn encode(&self) -> Result<Vec<u8>, ProtoError> {
+        if self.mime.len() > u16::MAX as usize {
+            return Err(ProtoError::PayloadTooLarge(self.mime.len()));
+        }
+        if self.data.len() > MAX_CLIPBOARD_BYTES {
+            return Err(ProtoError::PayloadTooLarge(self.data.len()));
+        }
+        let mut out = Vec::with_capacity(2 + self.mime.len() + self.data.len());
+        out.extend_from_slice(&(self.mime.len() as u16).to_le_bytes());
+        out.extend_from_slice(self.mime.as_bytes());
+        out.extend_from_slice(&self.data);
+        Ok(out)
+    }
+
+    fn parse_header(bytes: &[u8]) -> Result<(String, usize), ProtoError> {
+        if bytes.len() < 2 {
+            return Err(ProtoError::Io(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "truncated clipboard payload header",
+            )));
+        }
+        let mime_len = u16::from_le_bytes([bytes[0], bytes[1]]) as usize;
+        let data_offset = 2 + mime_len;
+        if bytes.len() < data_offset {
+            return Err(ProtoError::Io(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "truncated clipboard mime type",
+            )));
+        }
+        let data_len = bytes.len() - data_offset;
+        if data_len > MAX_CLIPBOARD_BYTES {
+            return Err(ProtoError::PayloadTooLarge(data_len));
+        }
+        let mime = std::str::from_utf8(&bytes[2..data_offset])
+            .map_err(|_| ProtoError::Io(io::Error::new(io::ErrorKind::InvalidData, "invalid clipboard mime UTF-8")))?
+            .to_owned();
+        Ok((mime, data_offset))
+    }
+
+    pub fn decode(bytes: &[u8]) -> Result<Self, ProtoError> {
+        let (mime, data_offset) = Self::parse_header(bytes)?;
+        Ok(Self {
+            mime,
+            data: bytes[data_offset..].to_vec(),
+        })
+    }
+
+    pub fn decode_owned(mut bytes: Vec<u8>) -> Result<Self, ProtoError> {
+        let (mime, data_offset) = Self::parse_header(&bytes)?;
+        bytes.drain(..data_offset);
+        Ok(Self { mime, data: bytes })
+    }
+}
+
+/// Single monitor descriptor in `MonitorLayoutMsg`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MonitorInfo {
+    pub id: u8,
+    pub name: String,
+    pub width: u16,
+    pub height: u16,
+    pub x: i32,
+    pub y: i32,
+    pub primary: bool,
+}
+
+/// Host -> Client JSON payload for `MsgType::MonitorLayout` (0x15).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MonitorLayoutMsg {
+    pub monitors: Vec<MonitorInfo>,
+}
+
+/// Client -> Host JSON payload for `MsgType::BitrateFeedback` (0x22).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BitrateFeedback {
+    pub target_kbps: u32,
+    pub dropped_frames: u32,
+    pub rtt_us: u64,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum InputEvent {
@@ -566,6 +691,16 @@ pub enum InputEvent {
     Key { scancode: u32, pressed: bool },
     Clipboard { text: String },
     Resize { width: u16, height: u16 },
+    SelectDisplay { display_id: u8 },
+    Stylus {
+        x: i32,
+        y: i32,
+        pressure: f32,
+        tilt_x: f32,
+        tilt_y: f32,
+        buttons: u32,
+        in_range: bool,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -755,6 +890,12 @@ pub struct FileTransferAck {
     pub message: String,
     #[serde(default)]
     pub guest_path: Option<String>,
+}
+
+/// Client -> Host JSON payload for `MsgType::FileTransferCancel` (0x54).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileTransferCancel {
+    pub transfer_id: u32,
 }
 
 /// Binary payload helper for `MsgType::FileTransferChunk` (0x51):
@@ -1017,9 +1158,23 @@ fn decode_base64url_nopad(input: &str) -> Option<Vec<u8>> {
 struct BackendSessionTicketPayload {
     mid: String,
     exp: u64,
+    #[serde(default)]
+    jti: Option<String>,
 }
 
-fn verify_backend_session_ticket(secret: &str, payload_b64: &str, sig_b64: &str) -> Option<(String, u64)> {
+/// Verified ticket claims returned by [`verify_ticket_claims`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VerifiedTicket {
+    pub vm_id: String,
+    pub exp_s: u64,
+    pub jti: Option<String>,
+}
+
+fn verify_backend_session_ticket(
+    secret: &str,
+    payload_b64: &str,
+    sig_b64: &str,
+) -> Option<VerifiedTicket> {
     let expected_sig = decode_base64url_nopad(sig_b64)?;
     if expected_sig.len() != 32 {
         return None;
@@ -1046,10 +1201,15 @@ fn verify_backend_session_ticket(secret: &str, payload_b64: &str, sig_b64: &str)
     if exp_s < now_s {
         return None;
     }
-    Some((payload.mid, exp_s))
+    let jti = payload.jti.filter(|s| !s.is_empty());
+    Some(VerifiedTicket {
+        vm_id: payload.mid,
+        exp_s,
+        jti,
+    })
 }
 
-pub fn verify_ticket(secret: &str, ticket: &str) -> Option<(String, u64)> {
+pub fn verify_ticket_claims(secret: &str, ticket: &str) -> Option<VerifiedTicket> {
     // Support both ticket formats:
     // 1. Backend InfiniGpuSessionManager: `<base64url(json)>.<base64url(hmac_sha256)>` (2 parts)
     // 2. Native Rust `mint_ticket`: `<vm_id>.<exp_secs>.<hex(hmac_sha256)>` (3 parts)
@@ -1076,7 +1236,384 @@ pub fn verify_ticket(secret: &str, ticket: &str) -> Option<(String, u64)> {
     let mut mac = HmacSha256::new_from_slice(secret.as_bytes()).ok()?;
     mac.update(body.as_bytes());
     mac.verify_slice(&expected_sig).ok()?;
-    Some((vm_id.to_string(), exp))
+    Some(VerifiedTicket {
+        vm_id: vm_id.to_string(),
+        exp_s: exp,
+        jti: None,
+    })
+}
+
+pub fn verify_ticket(secret: &str, ticket: &str) -> Option<(String, u64)> {
+    verify_ticket_claims(secret, ticket).map(|t| (t.vm_id, t.exp_s))
+}
+
+pub const MAX_URI_LEN: usize = 2048;
+pub const MAX_DISPLAY_NAME_CHARS: usize = 64;
+
+pub fn has_disallowed_control_chars(s: &str) -> bool {
+    s.chars().any(|c| {
+        c.is_control()
+            || matches!(
+                c,
+                '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{200E}' | '\u{200F}'
+            )
+    })
+}
+
+pub fn is_valid_host(host: &str) -> bool {
+    if host.is_empty() || host.len() > 255 {
+        return false;
+    }
+    let inner = host
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(host);
+    if inner.is_empty() {
+        return false;
+    }
+    if inner.parse::<std::net::IpAddr>().is_ok() {
+        return true;
+    }
+    if host.starts_with('[') || host.ends_with(']') {
+        return false;
+    }
+    // Valid DNS hostname: labels of [a-zA-Z0-9-], not starting/ending with '-'.
+    host.split('.').all(|label| {
+        !label.is_empty()
+            && label.len() <= 63
+            && !label.starts_with('-')
+            && !label.ends_with('-')
+            && label.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+    })
+}
+
+pub fn is_valid_vm_id(vm_id: &str) -> bool {
+    !vm_id.is_empty()
+        && vm_id.len() <= 128
+        && vm_id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+}
+
+pub fn is_valid_ticket(ticket: &str) -> bool {
+    ticket
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+}
+
+pub fn is_loopback_host(host: &str) -> bool {
+    let trimmed = host
+        .trim()
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(host.trim());
+    if trimmed.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    trimmed
+        .parse::<std::net::IpAddr>()
+        .map(|ip| ip.is_loopback())
+        .unwrap_or(false)
+}
+
+fn percent_decode(input: &str) -> Result<String, ProtoError> {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'%' => {
+                if i + 2 >= bytes.len() {
+                    return Err(ProtoError::InvalidUri("truncated percent-encoding".into()));
+                }
+                let hi = (bytes[i + 1] as char)
+                    .to_digit(16)
+                    .ok_or_else(|| ProtoError::InvalidUri("invalid percent-encoding".into()))?;
+                let lo = (bytes[i + 2] as char)
+                    .to_digit(16)
+                    .ok_or_else(|| ProtoError::InvalidUri("invalid percent-encoding".into()))?;
+                out.push(((hi << 4) | lo) as u8);
+                i += 3;
+            }
+            b'+' => {
+                out.push(b' ');
+                i += 1;
+            }
+            b => {
+                out.push(b);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8(out).map_err(|_| ProtoError::InvalidUri("invalid UTF-8 in URI".into()))
+}
+
+pub fn sanitize_display_name(raw: &str) -> String {
+    raw.chars()
+        .filter(|c| !has_disallowed_control_chars(&c.to_string()))
+        .take(MAX_DISPLAY_NAME_CHARS)
+        .collect::<String>()
+        .trim()
+        .to_string()
+}
+
+/// Canonical or legacy InfiniBay connection URI.
+#[derive(Clone, PartialEq, Eq)]
+pub struct ConnectionUri {
+    pub host: String,
+    pub port: u16,
+    pub vm_id: Option<String>,
+    pub ticket: String,
+    pub name: Option<String>,
+    pub is_legacy: bool,
+}
+
+impl std::fmt::Debug for ConnectionUri {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ConnectionUri")
+            .field("host", &self.host)
+            .field("port", &self.port)
+            .field("vm_id", &self.vm_id)
+            .field("ticket", &if self.ticket.is_empty() { "" } else { "[REDACTED]" })
+            .field("name", &self.name)
+            .field("is_legacy", &self.is_legacy)
+            .finish()
+    }
+}
+
+/// Parses either:
+/// - Canonical: `infinibay://connect?host=<h>&port=<p>&vm=<id>&ticket=<t>[&name=<label>]`
+/// - Legacy: `infinigpu://[ticket@]host[:port][/vm-id]`
+///
+/// Enforces strict length, character, and parameter whitelisting to prevent argument injection.
+pub fn parse_connection_uri(raw: &str) -> Result<ConnectionUri, ProtoError> {
+    if raw.len() > MAX_URI_LEN {
+        return Err(ProtoError::InvalidUri(format!(
+            "URI exceeds maximum length of {MAX_URI_LEN} bytes"
+        )));
+    }
+    if has_disallowed_control_chars(raw) || raw.bytes().any(|b| b.is_ascii_whitespace()) {
+        return Err(ProtoError::InvalidUri(
+            "URI contains control characters or whitespace".into(),
+        ));
+    }
+
+    if let Some(rest) = raw.strip_prefix("infinibay://") {
+        let query = rest
+            .strip_prefix("connect?")
+            .ok_or_else(|| ProtoError::InvalidUri("expected infinibay://connect?...".into()))?;
+        let mut host: Option<String> = None;
+        let mut port: u16 = 9443;
+        let mut vm_id: Option<String> = None;
+        let mut ticket = String::new();
+        let mut name: Option<String> = None;
+
+        for pair in query.split('&') {
+            if pair.is_empty() {
+                continue;
+            }
+            let (k, v) = pair
+                .split_once('=')
+                .ok_or_else(|| ProtoError::InvalidUri("malformed query parameter".into()))?;
+            if k.starts_with('-') {
+                return Err(ProtoError::InvalidUri(format!(
+                    "disallowed flag-like parameter '{k}'"
+                )));
+            }
+            match k {
+                "host" => {
+                    let decoded = percent_decode(v)?;
+                    if !is_valid_host(&decoded) {
+                        return Err(ProtoError::InvalidUri("invalid host".into()));
+                    }
+                    host = Some(decoded);
+                }
+                "port" => {
+                    let p: u16 = v
+                        .parse()
+                        .map_err(|_| ProtoError::InvalidUri("invalid port".into()))?;
+                    if p == 0 {
+                        return Err(ProtoError::InvalidUri("port must be 1..=65535".into()));
+                    }
+                    port = p;
+                }
+                "vm" => {
+                    let decoded = percent_decode(v)?;
+                    if !is_valid_vm_id(&decoded) {
+                        return Err(ProtoError::InvalidUri("invalid vm id".into()));
+                    }
+                    vm_id = Some(decoded);
+                }
+                "ticket" => {
+                    let decoded = percent_decode(v)?;
+                    if !is_valid_ticket(&decoded) {
+                        return Err(ProtoError::InvalidUri("invalid ticket".into()));
+                    }
+                    ticket = decoded;
+                }
+                "name" => {
+                    let decoded = percent_decode(v)?;
+                    let clean = sanitize_display_name(&decoded);
+                    if !clean.is_empty() {
+                        name = Some(clean);
+                    }
+                }
+                _ => {
+                    return Err(ProtoError::InvalidUri(format!(
+                        "unsupported URI parameter '{k}'"
+                    )));
+                }
+            }
+        }
+
+        let host = host.ok_or_else(|| ProtoError::InvalidUri("missing host parameter".into()))?;
+        let vm_id = vm_id.ok_or_else(|| ProtoError::InvalidUri("missing vm parameter".into()))?;
+        return Ok(ConnectionUri {
+            host,
+            port,
+            vm_id: Some(vm_id),
+            ticket,
+            name,
+            is_legacy: false,
+        });
+    }
+
+    if raw.starts_with("infinigpu://") {
+        let legacy = parse_infinigpu_uri(raw)?;
+        if !is_valid_host(&legacy.host) {
+            return Err(ProtoError::InvalidUri("invalid host".into()));
+        }
+        if legacy.port == 0 {
+            return Err(ProtoError::InvalidUri("port must be 1..=65535".into()));
+        }
+        if !legacy.ticket.is_empty() && !is_valid_ticket(&legacy.ticket) {
+            return Err(ProtoError::InvalidUri("invalid ticket".into()));
+        }
+        let vm_id = legacy
+            .path
+            .trim_matches('/')
+            .rsplit('/')
+            .next()
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+        if let Some(ref id) = vm_id {
+            if id != &legacy.ticket && !is_valid_vm_id(id) {
+                return Err(ProtoError::InvalidUri("invalid vm id".into()));
+            }
+        }
+        return Ok(ConnectionUri {
+            host: legacy.host,
+            port: legacy.port,
+            vm_id,
+            ticket: legacy.ticket,
+            name: None,
+            is_legacy: true,
+        });
+    }
+
+    Err(ProtoError::InvalidUri(
+        "must start with infinibay:// or infinigpu://".into(),
+    ))
+}
+
+/// Redacts ticket credentials from a connection URI before logging.
+pub fn redact_uri(raw: &str) -> String {
+    if let Some(rest) = raw.strip_prefix("infinibay://") {
+        if let Some((prefix, query)) = rest.split_once('?') {
+            let redacted_params: Vec<String> = query
+                .split('&')
+                .map(|pair| {
+                    if pair.starts_with("ticket=") {
+                        "ticket=[REDACTED]".to_string()
+                    } else {
+                        pair.to_string()
+                    }
+                })
+                .collect();
+            return format!("infinibay://{prefix}?{}", redacted_params.join("&"));
+        }
+    }
+    if let Some(rest) = raw.strip_prefix("infinigpu://") {
+        let (auth_host, path) = match rest.find('/') {
+            Some(idx) => (&rest[..idx], &rest[idx..]),
+            None => (rest, ""),
+        };
+        if let Some(at_idx) = auth_host.rfind('@') {
+            return format!("infinigpu://[REDACTED]@{}{path}", &auth_host[at_idx + 1..]);
+        }
+    }
+    raw.to_string()
+}
+
+fn default_connection_port() -> u16 {
+    9443
+}
+
+fn default_true() -> bool {
+    true
+}
+
+/// Versioned `.infinibay` JSON connection file (`application/x-infinibay-connection`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConnectionFile {
+    pub version: u32,
+    #[serde(rename = "type")]
+    pub file_type: String,
+    #[serde(default)]
+    pub host: String,
+    #[serde(default = "default_connection_port")]
+    pub port: u16,
+    #[serde(default)]
+    pub vm_id: String,
+    #[serde(default)]
+    pub vm_name: Option<String>,
+    #[serde(default = "default_true")]
+    pub tls: bool,
+    #[serde(default)]
+    pub ticket: String,
+    #[serde(default)]
+    pub expires_at: Option<String>,
+    #[serde(default = "default_true")]
+    pub delete_after_open: bool,
+    #[serde(default)]
+    pub server_url: Option<String>,
+}
+
+impl ConnectionFile {
+    pub const CURRENT_VERSION: u32 = 1;
+    pub const TYPE_CONNECT: &'static str = "infinigpu-connect";
+
+    pub fn validate(&self) -> Result<(), ProtoError> {
+        if self.version != Self::CURRENT_VERSION {
+            return Err(ProtoError::InvalidUri(format!(
+                "unsupported .infinibay version: {}",
+                self.version
+            )));
+        }
+        if self.file_type != Self::TYPE_CONNECT {
+            return Err(ProtoError::InvalidUri(format!(
+                "unsupported .infinibay type: {}",
+                self.file_type
+            )));
+        }
+        // Persistent shortcut without ticket pointing to launcher server_url.
+        if self.ticket.is_empty() && self.server_url.as_deref().is_some_and(|s| !s.is_empty()) {
+            return Ok(());
+        }
+        if !is_valid_host(&self.host) {
+            return Err(ProtoError::InvalidUri("invalid host in .infinibay".into()));
+        }
+        if self.port == 0 {
+            return Err(ProtoError::InvalidUri("invalid port in .infinibay".into()));
+        }
+        if !is_valid_vm_id(&self.vm_id) {
+            return Err(ProtoError::InvalidUri("invalid vm_id in .infinibay".into()));
+        }
+        if !self.ticket.is_empty() && !is_valid_ticket(&self.ticket) {
+            return Err(ProtoError::InvalidUri("invalid ticket in .infinibay".into()));
+        }
+        Ok(())
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1099,14 +1636,32 @@ pub fn parse_infinigpu_uri(raw: &str) -> Result<InfiniGpuUri, ProtoError> {
         Some(idx) => (auth_host[..idx].to_string(), &auth_host[idx + 1..]),
         None => (String::new(), auth_host),
     };
-    let (host, port) = match host_port.rfind(':') {
-        Some(idx) => {
-            let p = host_port[idx + 1..]
+    let (host, port) = if host_port.starts_with('[') {
+        let end = host_port
+            .find(']')
+            .ok_or_else(|| ProtoError::InvalidUri("unclosed IPv6 bracket".into()))?;
+        let h = host_port[..=end].to_string();
+        let rest_port = &host_port[end + 1..];
+        let p = if rest_port.is_empty() {
+            9443
+        } else if let Some(p_str) = rest_port.strip_prefix(':') {
+            p_str
                 .parse::<u16>()
-                .map_err(|_| ProtoError::InvalidUri("invalid port".into()))?;
-            (host_port[..idx].to_string(), p)
+                .map_err(|_| ProtoError::InvalidUri("invalid port".into()))?
+        } else {
+            return Err(ProtoError::InvalidUri("invalid IPv6 host:port".into()));
+        };
+        (h, p)
+    } else {
+        match host_port.rfind(':') {
+            Some(idx) => {
+                let p = host_port[idx + 1..]
+                    .parse::<u16>()
+                    .map_err(|_| ProtoError::InvalidUri("invalid port".into()))?;
+                (host_port[..idx].to_string(), p)
+            }
+            None => (host_port.to_string(), 9443),
         }
-        None => (host_port.to_string(), 9443),
     };
     if host.is_empty() {
         return Err(ProtoError::InvalidUri("empty host".into()));
@@ -1137,6 +1692,7 @@ mod tests {
             fps: Some(60),
             vram_min_mb: Some(2048),
             vram_max_mb: Some(8192),
+            session_token: Some("tok-reconnect".into()),
         };
         let frame = Frame::json(MsgType::AuthHello, 7, &hello).unwrap();
         let mut buf = Vec::new();
@@ -1503,5 +2059,144 @@ mod tests {
         assert_eq!(UsbRedirDataPacket::decode(&raw).unwrap(), data_pkt);
         assert_eq!(UsbRedirDataPacket::decode_owned(raw).unwrap(), data_pkt);
         assert!(decode_usb_redir_data(&[]).is_err());
+    }
+
+    #[test]
+    fn file_transfer_cancel_and_uri_validation() {
+        assert_eq!(MsgType::try_from(0x54).unwrap(), MsgType::FileTransferCancel);
+        let cancel = FileTransferCancel { transfer_id: 99 };
+        let f = Frame::json(MsgType::FileTransferCancel, 4, &cancel).unwrap();
+        let parsed: FileTransferCancel = serde_json::from_slice(&f.payload).unwrap();
+        assert_eq!(parsed, cancel);
+
+        let u = parse_connection_uri(
+            "infinibay://connect?host=gpu.miestudio.com&port=9443&vm=vm_01&ticket=abc.def&name=Workstation%2001",
+        )
+        .unwrap();
+        assert_eq!(u.host, "gpu.miestudio.com");
+        assert_eq!(u.port, 9443);
+        assert_eq!(u.vm_id.as_deref(), Some("vm_01"));
+        assert_eq!(u.ticket, "abc.def");
+        assert_eq!(u.name.as_deref(), Some("Workstation 01"));
+        assert!(!u.is_legacy);
+
+        let leg = parse_connection_uri("infinigpu://tok.123@10.0.0.5:9443/vm-2").unwrap();
+        assert!(leg.is_legacy);
+        assert_eq!(leg.ticket, "tok.123");
+        assert_eq!(leg.vm_id.as_deref(), Some("vm-2"));
+
+        assert!(parse_connection_uri(
+            "infinibay://connect?host=1.2.3.4&vm=x&ticket=t&--share-dir=/etc"
+        )
+        .is_err());
+        assert!(parse_connection_uri("infinibay://connect?host=1.2.3.4\r\n&vm=x").is_err());
+        let huge = format!("infinibay://connect?host=a.com&vm=x&ticket={}", "a".repeat(2100));
+        assert!(parse_connection_uri(&huge).is_err());
+
+        assert_eq!(
+            redact_uri("infinibay://connect?host=a.com&ticket=secret123&vm=x"),
+            "infinibay://connect?host=a.com&ticket=[REDACTED]&vm=x"
+        );
+        assert_eq!(
+            redact_uri("infinigpu://secret123@10.0.0.1:9443/vm-1"),
+            "infinigpu://[REDACTED]@10.0.0.1:9443/vm-1"
+        );
+
+        let cf_json = r#"{"version":1,"type":"infinigpu-connect","host":"gpu.local","port":9443,"vm_id":"vm-1","ticket":"a.b"}"#;
+        let cf: ConnectionFile = serde_json::from_str(cf_json).unwrap();
+        assert!(cf.tls);
+        assert!(cf.delete_after_open);
+        assert!(cf.validate().is_ok());
+
+        let shortcut_json = r#"{"version":1,"type":"infinigpu-connect","server_url":"https://app.example.com"}"#;
+        let sc: ConnectionFile = serde_json::from_str(shortcut_json).unwrap();
+        assert!(sc.validate().is_ok());
+    }
+
+    #[test]
+    fn verify_ticket_claims_extracts_jti() {
+        let secret = "s3cr3t";
+        let exp_ms = (SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs()
+            + 60)
+            * 1000;
+        let payload_json = format!(r#"{{"mid":"vm-9","jti":"jti-abc-123","exp":{exp_ms}}}"#);
+        let payload_b64 = encode_base64url_nopad(payload_json.as_bytes());
+        let mut mac = HmacSha256::new_from_slice(secret.as_bytes()).unwrap();
+        mac.update(payload_b64.as_bytes());
+        let sig_b64 = encode_base64url_nopad(&mac.finalize().into_bytes());
+        let ticket = format!("{payload_b64}.{sig_b64}");
+
+        let claims = verify_ticket_claims(secret, &ticket).expect("valid");
+        assert_eq!(claims.vm_id, "vm-9");
+        assert_eq!(claims.jti.as_deref(), Some("jti-abc-123"));
+    }
+
+    #[test]
+    fn phase_next_msg_types_and_payloads() {
+        assert_eq!(MAX_USB_SLOTS, 4);
+        assert_eq!(VideoCodec::try_from(3).unwrap(), VideoCodec::Av1);
+        assert_eq!(MsgType::try_from(0x14).unwrap(), MsgType::ClipboardData);
+        assert_eq!(MsgType::try_from(0x15).unwrap(), MsgType::MonitorLayout);
+        assert_eq!(MsgType::try_from(0x22).unwrap(), MsgType::BitrateFeedback);
+        assert_eq!(MsgType::try_from(0x36).unwrap(), MsgType::CudaRpcReq);
+        assert_eq!(MsgType::try_from(0x37).unwrap(), MsgType::CudaRpcResp);
+
+        let clip = ClipboardPayload {
+            mime: "image/png".into(),
+            data: vec![0x89, b'P', b'N', b'G', 1, 2, 3, 4],
+        };
+        let enc = clip.encode().unwrap();
+        assert_eq!(ClipboardPayload::decode(&enc).unwrap(), clip);
+        assert_eq!(ClipboardPayload::decode_owned(enc).unwrap(), clip);
+        assert!(ClipboardPayload::decode(&[0x05]).is_err());
+        assert!(ClipboardPayload::decode(&[0x05, 0x00, b'a']).is_err());
+        let huge = ClipboardPayload {
+            mime: "image/png".into(),
+            data: vec![0u8; MAX_CLIPBOARD_BYTES + 1],
+        };
+        assert!(matches!(huge.encode(), Err(ProtoError::PayloadTooLarge(_))));
+
+        let layout = MonitorLayoutMsg {
+            monitors: vec![MonitorInfo {
+                id: 0,
+                name: "DP-1".into(),
+                width: 1920,
+                height: 1080,
+                x: 0,
+                y: 0,
+                primary: true,
+            }],
+        };
+        let f = Frame::json(MsgType::MonitorLayout, 1, &layout).unwrap();
+        let dec: MonitorLayoutMsg = serde_json::from_slice(&f.payload).unwrap();
+        assert_eq!(dec, layout);
+
+        let fb = BitrateFeedback {
+            target_kbps: 8000,
+            dropped_frames: 2,
+            rtt_us: 12_500,
+        };
+        let f2 = Frame::json(MsgType::BitrateFeedback, 2, &fb).unwrap();
+        let dec2: BitrateFeedback = serde_json::from_slice(&f2.payload).unwrap();
+        assert_eq!(dec2, fb);
+
+        let sel = InputEvent::SelectDisplay { display_id: 1 };
+        let j = serde_json::to_string(&sel).unwrap();
+        assert!(j.contains("\"select_display\""));
+
+        let sty = InputEvent::Stylus {
+            x: 100,
+            y: 200,
+            pressure: 0.75,
+            tilt_x: -0.1,
+            tilt_y: 0.2,
+            buttons: 1,
+            in_range: true,
+        };
+        let sj = serde_json::to_string(&sty).unwrap();
+        assert!(sj.contains("\"stylus\""));
     }
 }

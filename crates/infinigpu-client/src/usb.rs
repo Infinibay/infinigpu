@@ -87,8 +87,7 @@ mod linux {
     use std::sync::{Arc, Condvar, Mutex};
     use std::thread::{self, JoinHandle};
 
-    pub const MAX_USB_SLOTS: usize = 2;
-    const LIBUSB_CLASS_HUB: u8 = 0x09;
+    pub use infinigpu_proto::MAX_USB_SLOTS;
 
     #[repr(C)]
     struct LibusbContext {
@@ -156,8 +155,6 @@ mod linux {
             dev: *mut LibusbDevice,
             desc: *mut LibusbDeviceDescriptor,
         ) -> c_int;
-        fn libusb_get_bus_number(dev: *mut LibusbDevice) -> u8;
-        fn libusb_get_device_address(dev: *mut LibusbDevice) -> u8;
         fn libusb_open(
             dev: *mut LibusbDevice,
             dev_handle: *mut *mut LibusbDeviceHandle,
@@ -226,100 +223,6 @@ mod linux {
             }
         }
         None
-    }
-
-    /// Fallback to Linux sysfs when `libusb_open` fails due to unprivileged permissions.
-    fn read_sysfs_strings(bus: u8, address: u8) -> (Option<String>, Option<String>) {
-        let Ok(entries) = std::fs::read_dir("/sys/bus/usb/devices") else {
-            return (None, None);
-        };
-        for entry in entries.flatten() {
-            let p = entry.path();
-            let Ok(busnum) = std::fs::read_to_string(p.join("busnum")) else {
-                continue;
-            };
-            let Ok(devnum) = std::fs::read_to_string(p.join("devnum")) else {
-                continue;
-            };
-            if busnum.trim().parse::<u8>().ok() == Some(bus)
-                && devnum.trim().parse::<u8>().ok() == Some(address)
-            {
-                let mfg = std::fs::read_to_string(p.join("manufacturer"))
-                    .ok()
-                    .map(|s| s.trim().to_string())
-                    .filter(|s| !s.is_empty());
-                let prod = std::fs::read_to_string(p.join("product"))
-                    .ok()
-                    .map(|s| s.trim().to_string())
-                    .filter(|s| !s.is_empty());
-                return (mfg, prod);
-            }
-        }
-        (None, None)
-    }
-
-    /// Enumerates all non-hub USB devices attached to the local host.
-    pub fn list_usb_devices() -> Vec<UsbDeviceInfo> {
-        let mut devices = Vec::new();
-        unsafe {
-            let mut ctx: *mut LibusbContext = ptr::null_mut();
-            let rc = libusb_init(&mut ctx);
-            if rc != 0 {
-                warn!("libusb_init failed: {}", libusb_err_str(rc));
-                return devices;
-            }
-
-            let mut list: *mut *mut LibusbDevice = ptr::null_mut();
-            let count = libusb_get_device_list(ctx, &mut list);
-            if count < 0 {
-                warn!("libusb_get_device_list failed: {}", libusb_err_str(count as c_int));
-                libusb_exit(ctx);
-                return devices;
-            }
-
-            for i in 0..count {
-                let dev = *list.offset(i);
-                if dev.is_null() {
-                    continue;
-                }
-                let mut desc = std::mem::zeroed::<LibusbDeviceDescriptor>();
-                if libusb_get_device_descriptor(dev, &mut desc) != 0 {
-                    continue;
-                }
-                if desc.b_device_class == LIBUSB_CLASS_HUB {
-                    continue;
-                }
-
-                let bus = libusb_get_bus_number(dev);
-                let address = libusb_get_device_address(dev);
-
-                let mut handle: *mut LibusbDeviceHandle = ptr::null_mut();
-                let (manufacturer, product) = if libusb_open(dev, &mut handle) == 0 && !handle.is_null() {
-                    let m = read_usb_string(handle, desc.i_manufacturer);
-                    let p = read_usb_string(handle, desc.i_product);
-                    libusb_close(handle);
-                    (m, p)
-                } else {
-                    read_sysfs_strings(bus, address)
-                };
-
-                devices.push(UsbDeviceInfo {
-                    bus,
-                    address,
-                    vendor_id: desc.id_vendor,
-                    product_id: desc.id_product,
-                    device_class: desc.b_device_class,
-                    manufacturer,
-                    product,
-                });
-            }
-
-            libusb_free_device_list(list, 1);
-            libusb_exit(ctx);
-        }
-
-        devices.sort_by_key(|d| (d.bus, d.address));
-        devices
     }
 
     /// Raw lock/unlock primitive for `usbredirhost_open_full` without depending on `libc`.
@@ -541,7 +444,7 @@ mod linux {
         }
     }
 
-    /// Manages up to `MAX_USB_SLOTS` (2) active USB redirection sessions.
+    /// Manages up to `MAX_USB_SLOTS` (4) active USB redirection sessions.
     pub struct UsbRedirManager {
         slots: [Option<ActiveSlot>; MAX_USB_SLOTS],
     }
@@ -549,7 +452,7 @@ mod linux {
     impl UsbRedirManager {
         pub fn new() -> Self {
             Self {
-                slots: [None, None],
+                slots: std::array::from_fn(|_| None),
             }
         }
 
@@ -801,11 +704,7 @@ mod linux {
 mod fallback {
     use super::*;
 
-    pub const MAX_USB_SLOTS: usize = 2;
-
-    pub fn list_usb_devices() -> Vec<UsbDeviceInfo> {
-        Vec::new()
-    }
+    pub use infinigpu_proto::MAX_USB_SLOTS;
 
     pub struct UsbRedirManager;
 
@@ -816,12 +715,34 @@ mod fallback {
 
         pub fn attach(
             &mut self,
-            _slot: u8,
+            slot: u8,
             _vid: u16,
             _pid: u16,
             _writer: ClientWriter,
         ) -> Result<String, String> {
-            Err("USB redirection is currently supported on Linux hosts only".to_string())
+            if (slot as usize) >= MAX_USB_SLOTS {
+                return Err(format!(
+                    "USB slot {slot} out of range (max {MAX_USB_SLOTS} slots)"
+                ));
+            }
+            #[cfg(target_os = "windows")]
+            {
+                Err(
+                    "USB redirection on Windows requires libusb-1.0.dll, usbredirhost.dll, and the UsbDk driver (see infinigpu/packaging/windows/README.md)."
+                        .to_string(),
+                )
+            }
+            #[cfg(target_os = "macos")]
+            {
+                Err(
+                    "USB redirection on macOS is experimental and not yet enabled in this build (requires libusb, usbredirhost, and elevated USB access)."
+                        .to_string(),
+                )
+            }
+            #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+            {
+                Err("USB redirection is currently supported on Linux hosts only.".to_string())
+            }
         }
 
         pub fn handle_host_data(&self, _slot: u8, _bytes: &[u8]) {}
@@ -832,11 +753,95 @@ mod fallback {
     }
 }
 
+/// Cross-platform fallback to Linux sysfs when opening a USB device fails due to permissions.
 #[cfg(target_os = "linux")]
-pub use linux::{list_usb_devices, UsbRedirManager, MAX_USB_SLOTS};
+fn read_sysfs_strings_global(bus: u8, address: u8) -> (Option<String>, Option<String>) {
+    let Ok(entries) = std::fs::read_dir("/sys/bus/usb/devices") else {
+        return (None, None);
+    };
+    for entry in entries.flatten() {
+        let p = entry.path();
+        let Ok(busnum) = std::fs::read_to_string(p.join("busnum")) else {
+            continue;
+        };
+        let Ok(devnum) = std::fs::read_to_string(p.join("devnum")) else {
+            continue;
+        };
+        if busnum.trim().parse::<u8>().ok() == Some(bus)
+            && devnum.trim().parse::<u8>().ok() == Some(address)
+        {
+            let mfg = std::fs::read_to_string(p.join("manufacturer"))
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+            let prod = std::fs::read_to_string(p.join("product"))
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+            return (mfg, prod);
+        }
+    }
+    (None, None)
+}
 
 #[cfg(not(target_os = "linux"))]
-pub use fallback::{list_usb_devices, UsbRedirManager, MAX_USB_SLOTS};
+fn read_sysfs_strings_global(_bus: u8, _address: u8) -> (Option<String>, Option<String>) {
+    (None, None)
+}
+
+/// Enumerates all non-hub USB devices attached to the local host via `rusb` (cross-platform),
+/// falling back to `/sys/bus/usb/devices` on Linux when string descriptors require privileges.
+pub fn list_usb_devices() -> Vec<UsbDeviceInfo> {
+    const LIBUSB_CLASS_HUB: u8 = 0x09;
+    let Ok(list) = rusb::devices() else {
+        log::warn!("rusb::devices() failed");
+        return Vec::new();
+    };
+    let mut devices = Vec::new();
+    for dev in list.iter() {
+        let Ok(desc) = dev.device_descriptor() else {
+            continue;
+        };
+        if desc.class_code() == LIBUSB_CLASS_HUB {
+            continue;
+        }
+        let bus = dev.bus_number();
+        let address = dev.address();
+        let (manufacturer, product) = match dev.open() {
+            Ok(handle) => {
+                let m = desc
+                    .manufacturer_string_index()
+                    .and_then(|_| handle.read_manufacturer_string_ascii(&desc).ok())
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty());
+                let p = desc
+                    .product_string_index()
+                    .and_then(|_| handle.read_product_string_ascii(&desc).ok())
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty());
+                (m, p)
+            }
+            Err(_) => read_sysfs_strings_global(bus, address),
+        };
+        devices.push(UsbDeviceInfo {
+            bus,
+            address,
+            vendor_id: desc.vendor_id(),
+            product_id: desc.product_id(),
+            device_class: desc.class_code(),
+            manufacturer,
+            product,
+        });
+    }
+    devices.sort_by_key(|d| (d.bus, d.address));
+    devices
+}
+
+#[cfg(target_os = "linux")]
+pub use linux::{UsbRedirManager, MAX_USB_SLOTS};
+
+#[cfg(not(target_os = "linux"))]
+pub use fallback::{UsbRedirManager, MAX_USB_SLOTS};
 
 #[cfg(test)]
 mod tests {

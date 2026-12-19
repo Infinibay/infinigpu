@@ -7,26 +7,56 @@ authors.workspace = true
 description = "Multiplatform InfiniGPU streaming and Vulkan compute verification client"
 
 [dependencies]
-infinigpu-proto = { path = "../infinigpu-proto" }
+infinigpu-proto = { path = "../infinigpu-proto", features = ["tls"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+rustls-native-certs = "0.8"
+rfd = { version = "0.15", default-features = false, features = ["xdg-portal", "async-std"] }
+rusb = "0.9"
+raw-window-handle = "0.6"
 clap = { version = "4", features = ["derive"] }
 serde = { workspace = true }
 serde_json = { workspace = true }
 log = { workspace = true }
 env_logger = { workspace = true }
 thiserror = { workspace = true }
-winit = { version = "0.30", default-features = false, features = ["rwh_06", "x11", "wayland", "wayland-dlopen", "wayland-csd-adwaita"] }
-softbuffer = { version = "0.4", default-features = false, features = ["x11", "x11-dlopen", "wayland", "wayland-dlopen"] }
 cpal = "0.15"
 arboard = "3"
 gpu-video = { version = "0.5", default-features = false }
 openh264 = "0.6"
 gpui = "0.3"
-gpui_platform = { version = "0.3", features = ["wayland", "x11"] }
-image = { version = "0.25", default-features = false }
+image = { version = "0.25", default-features = false, features = ["png"] }
 smallvec = "1"
 
 [target.'cfg(target_os = "linux")'.dependencies]
-raw-window-handle = "0.6"
+winit = { version = "0.30", default-features = false, features = ["rwh_06", "x11", "wayland", "wayland-dlopen", "wayland-csd-adwaita"] }
+softbuffer = { version = "0.4", default-features = false, features = ["x11", "x11-dlopen", "wayland", "wayland-dlopen"] }
+gpui_platform = { version = "0.3", features = ["wayland", "x11"] }
 wayland-backend = { version = "0.3", features = ["client_system", "dlopen"] }
 wayland-client = "0.31"
-wayland-protocols = { version = "0.32", features = ["client", "unstable"] }
+wayland-protocols = { version = "0.32", features = ["client", "unstable", "staging"] }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+winit = { version = "0.30", default-features = false, features = ["rwh_06"] }
+softbuffer = "0.4"
+gpui_platform = "0.3"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+winit = { version = "0.30", default-features = false, features = ["rwh_06"] }
+softbuffer = "0.4"
+gpui_platform = "0.3"
+
+[package.metadata.deb]
+name = "infinigpu-client"
+maintainer = "Infinibay Engineering <support@infinibay.net>"
+copyright = "2026, Infinibay Engineering"
+section = "net"
+priority = "optional"
+depends = "libusb-1.0-0, libusbredirhost1, libwayland-client0 | libx11-6"
+maintainer-scripts = "../../packaging/linux"
+assets = [
+    ["target/release/infinigpu-client", "usr/bin/", "755"],
+    ["packaging/linux/infinibay-client.desktop", "usr/share/applications/", "644"],
+    ["packaging/linux/infinibay-connection.xml", "usr/share/mime/packages/", "644"],
+    ["packaging/linux/70-infinigpu-usb.rules", "etc/udev/rules.d/", "644"],
+    ["packaging/linux/infinibay-client.svg", "usr/share/icons/hicolor/scalable/apps/", "644"],
+]

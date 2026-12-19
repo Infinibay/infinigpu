@@ -1,7 +1,10 @@
 use crate::usb::parse_vid_pid;
 use clap::{Parser, ValueEnum};
-use infinigpu_proto::{parse_infinigpu_uri, VideoCodec};
-use std::path::PathBuf;
+use infinigpu_proto::{
+    is_loopback_host, parse_connection_uri, redact_uri, sanitize_display_name, ConnectionFile,
+    VideoCodec,
+};
+use std::path::{Path, PathBuf};
 use thiserror::Error;
 
 pub const DEFAULT_HOST: &str = "127.0.0.1";
@@ -41,13 +44,17 @@ impl From<CodecArg> for VideoCodec {
     about = "Multiplatform InfiniGPU remote GPU streaming and Vulkan compute verification client"
 )]
 pub struct CliArgs {
-    /// Optional positional URI: infinigpu://[ticket@]host[:port][/vm-id]
-    #[arg(value_name = "URI")]
+    /// Optional positional URI (`infinibay://connect?...` or `infinigpu://...`) or `.infinibay` file path
+    #[arg(value_name = "URI_OR_FILE")]
     pub positional_uri: Option<String>,
 
-    /// Connection URI: infinigpu://[ticket@]host[:port][/vm-id]
+    /// Connection URI (`infinibay://connect?...` or legacy `infinigpu://...`)
     #[arg(long)]
     pub uri: Option<String>,
+
+    /// Path to a `.infinibay` JSON connection file
+    #[arg(long, value_name = "PATH")]
+    pub file: Option<PathBuf>,
 
     /// Remote infinigpu-host hostname or IP address
     #[arg(long)]
@@ -144,14 +151,22 @@ pub struct CliArgs {
     /// Enable microphone forwarding on connect (toggle at runtime with Ctrl+Shift+M)
     #[arg(long)]
     pub mic: bool,
+
+    /// Allow plaintext TCP connections (loopback only, for local development/testing)
+    #[arg(long)]
+    pub insecure_allow_plaintext: bool,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct ClientConfig {
     pub host: String,
     pub port: u16,
     pub ticket: String,
     pub vm_id: String,
+    pub vm_name: Option<String>,
+    pub allow_plaintext: bool,
+    pub initial_server_url: Option<String>,
+    pub session_token: Option<String>,
     pub preferred_gpu: Option<u32>,
     pub preferred_codec: Option<VideoCodec>,
     pub width: Option<u16>,
@@ -175,29 +190,90 @@ pub struct ClientConfig {
 
 impl ClientConfig {
     pub fn from_args(args: CliArgs) -> Result<Self, CliError> {
-        let raw_uri = args.uri.as_deref().or(args.positional_uri.as_deref());
+        let positional_file: Option<PathBuf> = args.positional_uri.as_deref().and_then(|s| {
+            if let Some(decoded) = decode_file_uri_path(s) {
+                if decoded
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|e| e.eq_ignore_ascii_case("infinibay"))
+                {
+                    return Some(decoded);
+                }
+            }
+            if !s.contains("://") && s.to_ascii_lowercase().ends_with(".infinibay") {
+                Some(PathBuf::from(s))
+            } else {
+                None
+            }
+        });
+        let positional_is_file = positional_file.is_some();
 
-        let (uri_host, uri_port, uri_ticket, uri_path) = if let Some(u) = raw_uri {
+        let file_path: Option<PathBuf> = args.file.clone().or(positional_file);
+
+        let raw_uri = args.uri.as_deref().or_else(|| {
+            if positional_is_file {
+                None
+            } else {
+                args.positional_uri.as_deref()
+            }
+        });
+
+        let mut uri_host: Option<String> = None;
+        let mut uri_port: Option<u16> = None;
+        let mut uri_ticket: Option<String> = None;
+        let mut uri_vm_id: Option<String> = None;
+        let mut vm_name: Option<String> = None;
+        let mut initial_server_url: Option<String> = None;
+        let mut file_wants_launcher = false;
+        let mut file_allow_plaintext = false;
+
+        if let Some(ref path) = file_path {
+            let cf = load_connection_file(path)?;
+            if cf.ticket.is_empty() && cf.server_url.as_deref().is_some_and(|s| !s.is_empty()) {
+                file_wants_launcher = true;
+                initial_server_url = cf.server_url;
+            } else {
+                uri_host = Some(cf.host.clone());
+                uri_port = Some(cf.port);
+                if !cf.ticket.is_empty() {
+                    uri_ticket = Some(cf.ticket);
+                }
+                if !cf.vm_id.is_empty() {
+                    uri_vm_id = Some(cf.vm_id);
+                }
+                vm_name = cf.vm_name.map(|n| sanitize_display_name(&n)).filter(|n| !n.is_empty());
+                if !cf.tls {
+                    if !is_loopback_host(&cf.host) {
+                        return Err(CliError::InvalidUri(
+                            "plaintext (.infinibay tls=false) is only allowed for loopback hosts"
+                                .into(),
+                        ));
+                    }
+                    file_allow_plaintext = true;
+                }
+            }
+            if cf.delete_after_open && !file_wants_launcher {
+                let _ = std::fs::remove_file(path);
+            }
+        } else if let Some(u) = raw_uri {
+            log::debug!("Parsing connection URI: {}", redact_uri(u));
             let parsed =
-                parse_infinigpu_uri(u).map_err(|e| CliError::InvalidUri(e.to_string()))?;
-            (
-                Some(parsed.host),
-                Some(parsed.port),
-                if parsed.ticket.is_empty() {
-                    None
-                } else {
-                    Some(parsed.ticket)
-                },
-                parsed.path,
-            )
-        } else {
-            (None, None, None, String::new())
-        };
+                parse_connection_uri(u).map_err(|e| CliError::InvalidUri(e.to_string()))?;
+            uri_host = Some(parsed.host);
+            uri_port = Some(parsed.port);
+            if !parsed.ticket.is_empty() {
+                uri_ticket = Some(parsed.ticket);
+            }
+            uri_vm_id = parsed.vm_id;
+            vm_name = parsed.name;
+        }
 
         let launch_picker = !args.headless
             && (args.launcher
+                || file_wants_launcher
                 || (args.positional_uri.is_none()
                     && args.uri.is_none()
+                    && args.file.is_none()
                     && args.vm_id.is_none()
                     && args.ticket.is_none()
                     && args.host.is_none()));
@@ -209,22 +285,24 @@ impl ClientConfig {
         let port = args.port.or(uri_port).unwrap_or(DEFAULT_PORT);
         let ticket = args.ticket.or(uri_ticket).unwrap_or_default();
 
+        let allow_plaintext = args.insecure_allow_plaintext || file_allow_plaintext;
+        if allow_plaintext && !is_loopback_host(&host) {
+            return Err(CliError::InvalidUri(
+                "--insecure-allow-plaintext is only permitted for loopback hosts (127.0.0.1/::1/localhost)"
+                    .into(),
+            ));
+        }
+
         let vm_id = match args.vm_id {
             Some(id) => id,
             None => {
-                let from_path = uri_path
-                    .trim_matches('/')
-                    .rsplit('/')
-                    .next()
-                    .filter(|s| !s.is_empty());
                 let from_ticket = ticket.rsplitn(3, '.').nth(2).filter(|s| !s.is_empty());
-                match from_path {
-                    // Legacy URIs put the full ticket `<vm_id>.<exp>.<sig>` as the last path segment.
+                match uri_vm_id.as_deref() {
                     Some(seg) if seg == ticket && from_ticket.is_some() => {
                         from_ticket.unwrap().to_string()
                     }
-                    Some(seg) => seg.to_string(),
-                    None => from_ticket.unwrap_or(DEFAULT_VM_ID).to_string(),
+                    Some(seg) if !seg.is_empty() => seg.to_string(),
+                    _ => from_ticket.unwrap_or(DEFAULT_VM_ID).to_string(),
                 }
             }
         };
@@ -249,6 +327,10 @@ impl ClientConfig {
             port,
             ticket,
             vm_id,
+            vm_name,
+            allow_plaintext,
+            initial_server_url,
+            session_token: None,
             preferred_gpu: args.gpu,
             preferred_codec: args.codec.map(VideoCodec::from),
             width: args.width,
@@ -274,6 +356,72 @@ impl ClientConfig {
     pub fn endpoint(&self) -> String {
         format!("{}:{}", self.host, self.port)
     }
+}
+
+impl std::fmt::Debug for ClientConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ClientConfig")
+            .field("host", &self.host)
+            .field("port", &self.port)
+            .field("ticket", &if self.ticket.is_empty() { "" } else { "[REDACTED]" })
+            .field("vm_id", &self.vm_id)
+            .field("vm_name", &self.vm_name)
+            .field("allow_plaintext", &self.allow_plaintext)
+            .field("initial_server_url", &self.initial_server_url)
+            .field(
+                "session_token",
+                &self.session_token.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("headless", &self.headless)
+            .field("launch_picker", &self.launch_picker)
+            .finish()
+    }
+}
+
+/// Loads and validates a `.infinibay` connection file (capped at 64 KiB).
+fn load_connection_file(path: &Path) -> Result<ConnectionFile, CliError> {
+    const MAX_CONNECTION_FILE_BYTES: u64 = 64 * 1024;
+    let meta = std::fs::metadata(path)
+        .map_err(|e| CliError::InvalidUri(format!("failed to stat '{}': {e}", path.display())))?;
+    if meta.len() > MAX_CONNECTION_FILE_BYTES {
+        return Err(CliError::InvalidUri(format!(
+            ".infinibay file exceeds maximum size of {MAX_CONNECTION_FILE_BYTES} bytes"
+        )));
+    }
+    let raw = std::fs::read_to_string(path)
+        .map_err(|e| CliError::InvalidUri(format!("failed to read '{}': {e}", path.display())))?;
+    let cf: ConnectionFile = serde_json::from_str(&raw)
+        .map_err(|e| CliError::InvalidUri(format!("invalid .infinibay JSON: {e}")))?;
+    cf.validate()
+        .map_err(|e| CliError::InvalidUri(e.to_string()))?;
+    Ok(cf)
+}
+
+fn decode_file_uri_path(raw: &str) -> Option<PathBuf> {
+    let rest = raw.strip_prefix("file://")?;
+    // Strip optional `localhost` authority (`file://localhost/path` -> `/path`).
+    let path_enc = rest.strip_prefix("localhost").unwrap_or(rest);
+    if !path_enc.starts_with('/') {
+        return None;
+    }
+    let bytes = path_enc.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let (Some(hi), Some(lo)) = (
+                (bytes[i + 1] as char).to_digit(16),
+                (bytes[i + 2] as char).to_digit(16),
+            ) {
+                out.push(((hi << 4) | lo) as u8);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8(out).ok().map(PathBuf::from)
 }
 
 #[cfg(test)]

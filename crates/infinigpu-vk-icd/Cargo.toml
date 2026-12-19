@@ -11,5 +11,11 @@ name = "infinigpu_vk_icd"
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
-infinigpu-proto = { path = "../infinigpu-proto" }
+ash = { version = "0.38", default-features = false }
+infinigpu-proto = { path = "../infinigpu-proto", features = ["tls"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+rustls-native-certs = "0.8"
 serde_json.workspace = true
+
+[dev-dependencies]
+ash = { version = "0.38", default-features = false, features = ["debug"] }

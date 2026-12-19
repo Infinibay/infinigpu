@@ -1,19 +1,52 @@
 use crate::audio::AudioPlayer;
 use crate::cli::ClientConfig;
 use crate::stats::{validate_video_packet, ComputeVerifyReport, SessionMetrics};
+use infinigpu_proto::tls::{
+    complete_handshake_and_split, ensure_crypto_provider, split_plain, StreamReader, StreamWriter,
+};
 use infinigpu_proto::{
-    encode_file_transfer_chunk, encode_usb_redir_data, now_us, AudioPacket, AuthAck, AuthHello,
-    ClientKind, CursorShapePacket, FileTransferAck, FileTransferEnd, FileTransferStart, Frame,
-    GpuRpcRequest, GpuRpcResponse, InputEvent, MsgType, PingPong, ProtoError, UsbRedirControl,
+    encode_file_transfer_chunk, encode_usb_redir_data, is_loopback_host, now_us, AudioPacket,
+    AuthAck, AuthHello, BitrateFeedback, ClientKind, ClipboardPayload, CursorShapePacket,
+    FileTransferAck, FileTransferCancel, FileTransferEnd, FileTransferStart, Frame, GpuRpcRequest,
+    GpuRpcResponse, InputEvent, MonitorLayoutMsg, MsgType, PingPong, ProtoError, UsbRedirControl,
     UsbRedirDataPacket, VideoFramePacket, VramReclaimAck, VramReclaimRequest,
 };
+use rustls::pki_types::ServerName;
+use rustls::RootCertStore;
 use std::io::{BufReader, Write};
 use std::net::{TcpStream, ToSocketAddrs};
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::{mpsc, Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::{mpsc, Arc, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 use thiserror::Error;
+
+/// Builds (and caches) a `rustls::ClientConfig` trusting the OS native certificate store
+/// (public CAs and enterprise/AD root CAs).
+pub fn build_tls_client_config() -> Result<Arc<rustls::ClientConfig>, String> {
+    static CACHED: OnceLock<Result<Arc<rustls::ClientConfig>, String>> = OnceLock::new();
+    CACHED
+        .get_or_init(|| {
+            ensure_crypto_provider();
+            let mut root_store = RootCertStore::empty();
+            let cert_res = rustls_native_certs::load_native_certs();
+            for cert in cert_res.certs {
+                let _ = root_store.add(cert);
+            }
+            if root_store.is_empty() && !cert_res.errors.is_empty() {
+                return Err(format!(
+                    "failed to load native root certificates: {:?}",
+                    cert_res.errors
+                ));
+            }
+            #[allow(deprecated)]
+            let cfg = rustls::ClientConfig::builder()
+                .with_root_certificates(root_store)
+                .with_no_client_auth();
+            Ok(Arc::new(cfg))
+        })
+        .clone()
+}
 
 #[derive(Debug, Error)]
 pub enum ProtocolError {
@@ -49,6 +82,8 @@ pub enum ServerEvent {
     VideoFrame(VideoFramePacket),
     CursorShape(CursorShapePacket),
     ClipboardUpdate(String),
+    ClipboardData(ClipboardPayload),
+    MonitorLayout(MonitorLayoutMsg),
     FileTransferAck(FileTransferAck),
     UsbRedirControl(UsbRedirControl),
     UsbRedirData {
@@ -65,7 +100,7 @@ pub enum ServerEvent {
 
 #[derive(Clone)]
 pub struct ClientWriter {
-    stream: Arc<Mutex<TcpStream>>,
+    stream: Arc<Mutex<StreamWriter>>,
     seq: Arc<AtomicU32>,
 }
 
@@ -183,6 +218,16 @@ impl ClientWriter {
         Ok(seq)
     }
 
+    pub fn send_file_transfer_cancel(
+        &self,
+        msg: &FileTransferCancel,
+    ) -> Result<u32, ProtocolError> {
+        let seq = self.next_seq();
+        let frame = Frame::json(MsgType::FileTransferCancel, seq, msg)?;
+        self.send_frame(&frame)?;
+        Ok(seq)
+    }
+
     pub fn send_usb_redir_control(&self, ctrl: &UsbRedirControl) -> Result<u32, ProtocolError> {
         let seq = self.next_seq();
         let frame = Frame::json(MsgType::UsbRedirControl, seq, ctrl)?;
@@ -198,9 +243,28 @@ impl ClientWriter {
         Ok(seq)
     }
 
+    #[allow(dead_code)]
+    pub fn send_clipboard_data(&self, payload: &ClipboardPayload) -> Result<u32, ProtocolError> {
+        let seq = self.next_seq();
+        let bytes = payload.encode()?;
+        let frame = Frame::new(MsgType::ClipboardData, seq, bytes);
+        self.send_frame(&frame)?;
+        Ok(seq)
+    }
+
+    pub fn send_bitrate_feedback(
+        &self,
+        feedback: &BitrateFeedback,
+    ) -> Result<u32, ProtocolError> {
+        let seq = self.next_seq();
+        let frame = Frame::json(MsgType::BitrateFeedback, seq, feedback)?;
+        self.send_frame(&frame)?;
+        Ok(seq)
+    }
+
     pub fn shutdown(&self) {
         if let Ok(guard) = self.stream.lock() {
-            let _ = guard.shutdown(std::net::Shutdown::Both);
+            guard.shutdown();
         }
     }
 }
@@ -210,6 +274,8 @@ pub struct ClientConnection {
     pub writer: ClientWriter,
     pub rx: mpsc::Receiver<ServerEvent>,
     pub audio: Arc<AudioPlayer>,
+    pub tls_active: bool,
+    pub dropped_frames: Arc<AtomicU64>,
     stop_flag: Arc<AtomicBool>,
     reader_handle: Option<thread::JoinHandle<()>>,
 }
@@ -237,16 +303,51 @@ impl ClientConnection {
             }
         }
 
-        let mut stream = connected.ok_or_else(|| ProtocolError::Connect {
+        let tcp = connected.ok_or_else(|| ProtocolError::Connect {
             endpoint: endpoint.clone(),
             source: last_err.unwrap_or_else(|| {
                 std::io::Error::new(std::io::ErrorKind::AddrNotAvailable, "no resolved address")
             }),
         })?;
 
-        stream.set_nodelay(true)?;
-        stream.set_read_timeout(Some(Duration::from_secs(10)))?;
-        stream.set_write_timeout(Some(Duration::from_secs(10)))?;
+        tcp.set_nodelay(true)?;
+        tcp.set_read_timeout(Some(Duration::from_secs(10)))?;
+        tcp.set_write_timeout(Some(Duration::from_secs(10)))?;
+
+        let use_plaintext = cfg.allow_plaintext && is_loopback_host(&cfg.host);
+        if cfg.allow_plaintext && !is_loopback_host(&cfg.host) {
+            return Err(ProtocolError::AuthRejected(
+                "plaintext connections are only permitted to loopback hosts".into(),
+            ));
+        }
+
+        let (mut read_stream, mut write_stream, tls_active) = if use_plaintext {
+            log::warn!("Connecting to {} WITHOUT TLS (--insecure-allow-plaintext)", endpoint);
+            let (r, w) = split_plain(tcp)?;
+            (r, w, false)
+        } else {
+            let tls_cfg = build_tls_client_config()
+                .map_err(|e| ProtocolError::Io(std::io::Error::new(std::io::ErrorKind::Other, e)))?;
+            let host_clean = cfg
+                .host
+                .strip_prefix('[')
+                .and_then(|s| s.strip_suffix(']'))
+                .unwrap_or(&cfg.host)
+                .to_string();
+            let server_name = ServerName::try_from(host_clean).map_err(|_| {
+                ProtocolError::Io(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    format!("invalid TLS server name '{}'", cfg.host),
+                ))
+            })?;
+            let tls_conn = rustls::ClientConnection::new(tls_cfg, server_name).map_err(|e| {
+                ProtocolError::Io(std::io::Error::new(std::io::ErrorKind::Other, e))
+            })?;
+            let (r, w, ver) =
+                complete_handshake_and_split(tcp, rustls::Connection::Client(tls_conn))?;
+            log::info!("TLS handshake complete with {} ({:?})", endpoint, ver);
+            (StreamReader::Tls(r), StreamWriter::Tls(w), true)
+        };
 
         let hello = AuthHello {
             ticket: cfg.ticket.clone(),
@@ -259,11 +360,12 @@ impl ClientConnection {
             fps: cfg.fps,
             vram_min_mb: cfg.vram_min_mb,
             vram_max_mb: cfg.vram_max_mb,
+            session_token: cfg.session_token.clone(),
         };
         let hello_frame = Frame::json(MsgType::AuthHello, 1, &hello)?;
-        hello_frame.write_to(&mut stream)?;
+        hello_frame.write_to(&mut write_stream)?;
 
-        let ack_frame = Frame::read_from(&mut stream)?;
+        let ack_frame = Frame::read_from(&mut read_stream)?;
         if ack_frame.msg_type != MsgType::AuthAck {
             return Err(ProtocolError::UnexpectedHandshakeFrame(ack_frame.msg_type));
         }
@@ -276,18 +378,19 @@ impl ClientConnection {
         }
 
         // Clear read timeout for continuous streaming; reader thread exits on EOF or shutdown.
-        stream.set_read_timeout(None)?;
-        stream.set_write_timeout(Some(Duration::from_secs(5)))?;
+        read_stream.set_read_timeout(None)?;
+        write_stream.set_write_timeout(Some(Duration::from_secs(5)))?;
 
-        let read_stream = stream.try_clone()?;
         let writer = ClientWriter {
-            stream: Arc::new(Mutex::new(stream)),
+            stream: Arc::new(Mutex::new(write_stream)),
             seq: Arc::new(AtomicU32::new(2)),
         };
 
         let (tx, rx) = mpsc::sync_channel::<ServerEvent>(64);
         let stop_flag = Arc::new(AtomicBool::new(false));
         let stop_clone = Arc::clone(&stop_flag);
+        let dropped_frames = Arc::new(AtomicU64::new(0));
+        let dropped_clone = Arc::clone(&dropped_frames);
         let reader_writer = writer.clone();
         let audio = AudioPlayer::start(!cfg.headless);
         let reader_audio = Arc::clone(&audio);
@@ -312,6 +415,7 @@ impl ClientConnection {
                                         match tx.try_send(ServerEvent::VideoFrame(pkt)) {
                                             Ok(()) => {}
                                             Err(mpsc::TrySendError::Full(_)) => {
+                                                dropped_clone.fetch_add(1, Ordering::Relaxed);
                                                 log::debug!(
                                                     "dropping stale non-keyframe video packet (channel full)"
                                                 );
@@ -394,6 +498,28 @@ impl ClientConnection {
                                     let _ = tx.try_send(ServerEvent::ClipboardUpdate(text));
                                 }
                             }
+                            MsgType::ClipboardData => {
+                                match ClipboardPayload::decode_owned(frame.payload) {
+                                    Ok(payload) => {
+                                        let _ = tx.try_send(ServerEvent::ClipboardData(payload));
+                                    }
+                                    Err(e) => {
+                                        log::debug!("failed to decode ClipboardPayload: {e}");
+                                    }
+                                }
+                            }
+                            MsgType::MonitorLayout => {
+                                match serde_json::from_slice::<MonitorLayoutMsg>(&frame.payload) {
+                                    Ok(layout) => {
+                                        if tx.send(ServerEvent::MonitorLayout(layout)).is_err() {
+                                            break;
+                                        }
+                                    }
+                                    Err(e) => {
+                                        log::warn!("failed to decode MonitorLayoutMsg: {e}");
+                                    }
+                                }
+                            }
                             MsgType::FileTransferAck => {
                                 match serde_json::from_slice::<FileTransferAck>(&frame.payload) {
                                     Ok(ack) => {
@@ -455,6 +581,8 @@ impl ClientConnection {
             writer,
             rx,
             audio,
+            tls_active,
+            dropped_frames,
             stop_flag,
             reader_handle: Some(reader_handle),
         })
@@ -539,6 +667,8 @@ fn wait_for_rpc_response(
             }
             Ok(ServerEvent::CursorShape(_))
             | Ok(ServerEvent::ClipboardUpdate(_))
+            | Ok(ServerEvent::ClipboardData(_))
+            | Ok(ServerEvent::MonitorLayout(_))
             | Ok(ServerEvent::FileTransferAck(_))
             | Ok(ServerEvent::UsbRedirControl(_))
             | Ok(ServerEvent::UsbRedirData { .. }) => {}

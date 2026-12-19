@@ -1,4 +1,9 @@
 use ash::vk;
+use crate::vk_dispatcher::{
+    query_physical_device_format_properties, query_physical_device_info, request_context_id,
+    DirectPresentCallback, VkContextState,
+};
+use infinigpu_proto::vk_rpc::{VkRpcReq, VkRpcResp};
 use infinigpu_proto::{
     now_us, GpuRpcRequest, GpuRpcResponse, GpuTelemetryEntry, PhysicalDeviceInfo, VramReclaimAck,
     VramReclaimRequest,
@@ -36,7 +41,7 @@ pub type ReclaimNotifier = Arc<dyn Fn(VramReclaimRequest) -> bool + Send + Sync>
 ///     }
 /// }
 /// ```
-const COMPUTE_VERIFY_SPV: &[u32] = &[
+pub(crate) const COMPUTE_VERIFY_SPV: &[u32] = &[
     0x07230203, 0x00010000, 0x000d000b, 0x00000032, 0x00000000, 0x00020011, 0x00000001, 0x0006000b,
     0x00000001, 0x4c534c47, 0x6474732e, 0x3035342e, 0x00000000, 0x0003000e, 0x00000000, 0x00000001,
     0x0006000f, 0x00000005, 0x00000004, 0x6e69616d, 0x00000000, 0x0000000b, 0x00060010, 0x00000004,
@@ -199,10 +204,15 @@ struct GpuContext {
     memory_properties: vk::PhysicalDeviceMemoryProperties,
     buffers: HashMap<u64, AllocatedBuffer>,
     next_buffer_id: u64,
+    vk_state: Option<Box<VkContextState>>,
 }
 
 impl GpuContext {
     fn destroy_all(&mut self) {
+        if let Some(mut vk_state) = self.vk_state.take() {
+            let freed = vk_state.destroy();
+            self.allocated_bytes = self.allocated_bytes.saturating_sub(freed);
+        }
         unsafe {
             let _ = self.device.device_wait_idle();
             for (_, buf) in self.buffers.drain() {
@@ -308,12 +318,22 @@ impl VulkanEngine {
 
         let app_name = c"infinigpu-host";
         let engine_name = c"InfiniGPU";
+        let loader_version = unsafe { entry.try_enumerate_instance_version() }
+            .ok()
+            .flatten()
+            .unwrap_or(vk::API_VERSION_1_2);
+        let api_version = if loader_version >= vk::API_VERSION_1_3 {
+            vk::API_VERSION_1_3
+        } else {
+            vk::API_VERSION_1_2
+        };
+
         let app_info = vk::ApplicationInfo::default()
             .application_name(app_name)
             .application_version(vk::make_api_version(0, 0, 1, 0))
             .engine_name(engine_name)
             .engine_version(vk::make_api_version(0, 0, 1, 0))
-            .api_version(vk::API_VERSION_1_2);
+            .api_version(api_version);
 
         let create_info = vk::InstanceCreateInfo::default().application_info(&app_info);
         let instance = unsafe { entry.create_instance(&create_info, None)? };
@@ -1002,6 +1022,7 @@ impl VulkanEngine {
             memory_properties: gpu.memory_properties,
             buffers: HashMap::new(),
             next_buffer_id: 1,
+            vk_state: None,
         };
 
         let mut st = self
@@ -1505,6 +1526,101 @@ impl VulkanEngine {
                 }
             })
             .collect()
+    }
+
+    /// Dispatches a compact binary [`VkRpcReq`] (`MsgType::GpuVkBinReq`).
+    pub fn handle_vk_bin(
+        &self,
+        req: VkRpcReq,
+        on_direct_present: Option<DirectPresentCallback<'_>>,
+    ) -> VkRpcResp {
+        match &req {
+            VkRpcReq::GetPhysicalDeviceInfo { gpu_index } => {
+                let Some(gpu) = self.gpus.get(*gpu_index as usize) else {
+                    return VkRpcResp::Error {
+                        vk_result: vk::Result::ERROR_INITIALIZATION_FAILED.as_raw(),
+                        message: format!("invalid GPU index: {gpu_index}"),
+                    };
+                };
+                return VkRpcResp::PhysicalDeviceInfo(Box::new(query_physical_device_info(
+                    &self.instance,
+                    gpu.physical_device,
+                )));
+            }
+            VkRpcReq::GetPhysicalDeviceFormatProperties { gpu_index, format } => {
+                let Some(gpu) = self.gpus.get(*gpu_index as usize) else {
+                    return VkRpcResp::Error {
+                        vk_result: vk::Result::ERROR_INITIALIZATION_FAILED.as_raw(),
+                        message: format!("invalid GPU index: {gpu_index}"),
+                    };
+                };
+                return VkRpcResp::FormatProperties(query_physical_device_format_properties(
+                    &self.instance,
+                    gpu.physical_device,
+                    *format,
+                ));
+            }
+            _ => {}
+        }
+
+        let Some(context_id) = request_context_id(&req) else {
+            return VkRpcResp::Error {
+                vk_result: vk::Result::ERROR_UNKNOWN.as_raw(),
+                message: "missing context_id for binary Vulkan RPC".into(),
+            };
+        };
+
+        let ctx_arc = match self.get_context_arc(context_id) {
+            Ok(c) => c,
+            Err(e) => {
+                return VkRpcResp::Error {
+                    vk_result: e.vk_result_code(),
+                    message: e.to_string(),
+                };
+            }
+        };
+        let mut ctx = match ctx_arc.lock() {
+            Ok(c) => c,
+            Err(_) => {
+                return VkRpcResp::Error {
+                    vk_result: vk::Result::ERROR_UNKNOWN.as_raw(),
+                    message: "context lock poisoned".into(),
+                };
+            }
+        };
+        ctx.last_activity_us = now_us();
+
+        if ctx.vk_state.is_none() {
+            let Some(gpu) = self.gpus.get(ctx.gpu_index as usize) else {
+                return VkRpcResp::Error {
+                    vk_result: vk::Result::ERROR_INITIALIZATION_FAILED.as_raw(),
+                    message: format!("invalid GPU index: {}", ctx.gpu_index),
+                };
+            };
+            match VkContextState::new(&self.instance, gpu.physical_device) {
+                Ok(state) => ctx.vk_state = Some(Box::new(state)),
+                Err(e) => {
+                    return VkRpcResp::Error {
+                        vk_result: e.as_raw(),
+                        message: format!("failed to initialize VkContextState: {e:?}"),
+                    };
+                }
+            }
+        }
+
+        let quota = ctx.vram_quota_bytes;
+        let GpuContext {
+            ref mut vk_state,
+            ref mut allocated_bytes,
+            ..
+        } = *ctx;
+        let Some(state) = vk_state.as_deref_mut() else {
+            return VkRpcResp::Error {
+                vk_result: vk::Result::ERROR_INITIALIZATION_FAILED.as_raw(),
+                message: "VkContextState unavailable".into(),
+            };
+        };
+        state.dispatch(req, allocated_bytes, quota, on_direct_present)
     }
 
     /// Dispatches a `GpuRpcRequest` (except `PresentFrame`, which is handled by the server/encoder layer).

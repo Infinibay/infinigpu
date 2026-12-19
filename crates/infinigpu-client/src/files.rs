@@ -1,5 +1,5 @@
 use crate::protocol::ClientWriter;
-use infinigpu_proto::{FileTransferEnd, FileTransferStart};
+use infinigpu_proto::{FileTransferCancel, FileTransferEnd, FileTransferStart};
 use log::{debug, info, warn};
 use std::collections::HashMap;
 use std::fs::{self, File};
@@ -8,15 +8,26 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 const CHUNK_SIZE: usize = 64 * 1024;
+const PROGRESS_THROTTLE: Duration = Duration::from_millis(100);
 const POLL_INTERVAL: Duration = Duration::from_secs(2);
 pub const MAX_SHARE_FILES: usize = 500;
 pub const MAX_SHARE_TOTAL_BYTES: u64 = 512 * 1024 * 1024; // 512 MiB
 pub const FOLDER_TOO_LARGE_MSG: &str =
     "Folder too large (limit: 500 files / 512 MB). Pick a subfolder.";
 pub const TRANSFER_CANCELLED_MSG: &str = "Transfer cancelled";
+
+/// Progress update emitted during file upload (throttled to <= 10 Hz per file).
+#[derive(Debug, Clone)]
+pub struct UploadProgress {
+    #[allow(dead_code)]
+    pub transfer_id: u32,
+    pub name: String,
+    pub bytes_sent: u64,
+    pub total_bytes: u64,
+}
 
 fn should_skip_name(name: &str) -> bool {
     name.starts_with('.')
@@ -33,13 +44,17 @@ fn join_rel(base: Option<&str>, name: &str) -> String {
     }
 }
 
-fn upload_single_file(
+fn upload_single_file<F>(
     path: &Path,
     rel_path: &str,
     next_id: &AtomicU32,
     writer: &ClientWriter,
     cancel: &AtomicBool,
-) -> Result<(), String> {
+    on_progress: &F,
+) -> Result<(), String>
+where
+    F: Fn(UploadProgress),
+{
     if cancel.load(Ordering::Relaxed) {
         return Err(TRANSFER_CANCELLED_MSG.to_string());
     }
@@ -54,6 +69,11 @@ fn upload_single_file(
     }
 
     let transfer_id = next_id.fetch_add(1, Ordering::Relaxed);
+    let display_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or(rel_path)
+        .to_string();
     let start = FileTransferStart {
         transfer_id,
         rel_path: rel_path.to_string(),
@@ -64,9 +84,20 @@ fn upload_single_file(
         .send_file_transfer_start(&start)
         .map_err(|e| format!("failed to send FileTransferStart for '{rel_path}': {e}"))?;
 
+    on_progress(UploadProgress {
+        transfer_id,
+        name: display_name.clone(),
+        bytes_sent: 0,
+        total_bytes,
+    });
+    let mut last_emit = Instant::now();
+    let mut last_pct: u64 = 0;
+    let mut bytes_sent: u64 = 0;
+
     let mut buf = vec![0u8; CHUNK_SIZE];
     loop {
         if cancel.load(Ordering::Relaxed) {
+            let _ = writer.send_file_transfer_cancel(&FileTransferCancel { transfer_id });
             return Err(TRANSFER_CANCELLED_MSG.to_string());
         }
         let n = file
@@ -76,14 +107,32 @@ fn upload_single_file(
             break;
         }
         if cancel.load(Ordering::Relaxed) {
+            let _ = writer.send_file_transfer_cancel(&FileTransferCancel { transfer_id });
             return Err(TRANSFER_CANCELLED_MSG.to_string());
         }
         writer
             .send_file_transfer_chunk(transfer_id, &buf[..n])
             .map_err(|e| format!("failed to send FileTransferChunk for '{rel_path}': {e}"))?;
+        bytes_sent = bytes_sent.saturating_add(n as u64);
+        let pct = if total_bytes > 0 {
+            (bytes_sent.saturating_mul(100)) / total_bytes
+        } else {
+            100
+        };
+        if last_emit.elapsed() >= PROGRESS_THROTTLE || pct > last_pct || bytes_sent >= total_bytes {
+            last_emit = Instant::now();
+            last_pct = pct;
+            on_progress(UploadProgress {
+                transfer_id,
+                name: display_name.clone(),
+                bytes_sent,
+                total_bytes,
+            });
+        }
     }
 
     if cancel.load(Ordering::Relaxed) {
+        let _ = writer.send_file_transfer_cancel(&FileTransferCancel { transfer_id });
         return Err(TRANSFER_CANCELLED_MSG.to_string());
     }
 
@@ -102,16 +151,18 @@ fn upload_single_file(
 }
 
 /// Uploads a local file or directory recursively to the VM's `/mnt/client-share/`,
-/// stopping early if `cancel` is set or if a directory exceeds share limits.
-///
-/// Returns the number of files uploaded.
-pub fn upload_path_cancelable(
+/// reporting throttled byte progress and sending `FileTransferCancel` if cancelled mid-stream.
+pub fn upload_path_with_progress<F>(
     path: &Path,
     base_rel: Option<&str>,
     next_id: &AtomicU32,
     writer: &ClientWriter,
     cancel: &AtomicBool,
-) -> Result<usize, String> {
+    on_progress: F,
+) -> Result<usize, String>
+where
+    F: Fn(UploadProgress),
+{
     if cancel.load(Ordering::Relaxed) {
         return Err(TRANSFER_CANCELLED_MSG.to_string());
     }
@@ -129,7 +180,7 @@ pub fn upload_path_cancelable(
 
     if meta.is_file() {
         let rel = join_rel(base_rel, name);
-        upload_single_file(path, &rel, next_id, writer, cancel)?;
+        upload_single_file(path, &rel, next_id, writer, cancel, &on_progress)?;
         return Ok(1);
     }
 
@@ -154,13 +205,27 @@ pub fn upload_path_cancelable(
             if cancel.load(Ordering::Relaxed) {
                 return Err(TRANSFER_CANCELLED_MSG.to_string());
             }
-            upload_single_file(&full_path, &rel, next_id, writer, cancel)?;
+            upload_single_file(&full_path, &rel, next_id, writer, cancel, &on_progress)?;
             uploaded += 1;
         }
         return Ok(uploaded);
     }
 
     Ok(0)
+}
+
+/// Uploads a local file or directory recursively to the VM's `/mnt/client-share/`,
+/// stopping early if `cancel` is set or if a directory exceeds share limits.
+///
+/// Returns the number of files uploaded.
+pub fn upload_path_cancelable(
+    path: &Path,
+    base_rel: Option<&str>,
+    next_id: &AtomicU32,
+    writer: &ClientWriter,
+    cancel: &AtomicBool,
+) -> Result<usize, String> {
+    upload_path_with_progress(path, base_rel, next_id, writer, cancel, |_| {})
 }
 
 /// Uploads a local file or directory recursively to the VM's `/mnt/client-share/`.
@@ -345,6 +410,7 @@ impl DirShareWatcher {
                         &next_id,
                         &writer,
                         &thread_stop,
+                        &|_| {},
                     ) {
                         Ok(()) => {
                             prev.insert(remote_rel, (len, mtime));
@@ -426,6 +492,7 @@ impl DirShareWatcher {
                                 &next_id,
                                 &writer,
                                 &thread_stop,
+                                &|_| {},
                             ) {
                                 Ok(()) => {
                                     prev.insert(remote_rel, (len, mtime));

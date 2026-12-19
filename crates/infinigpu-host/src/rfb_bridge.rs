@@ -1,5 +1,5 @@
 use crate::nvenc_encoder::ExternalFrameSlot;
-use infinigpu_proto::{CursorShapePacket, InputEvent, MAX_CURSOR_DIM};
+use infinigpu_proto::{CursorShapePacket, InputEvent, MonitorInfo, MAX_CURSOR_DIM};
 use log::{debug, info, warn};
 use serde::Serialize;
 use std::collections::HashMap;
@@ -345,6 +345,61 @@ impl RfbBridge {
                     self.write_raw(&msg);
                 }
             }
+            InputEvent::Stylus {
+                x,
+                y,
+                pressure,
+                tilt_x: _,
+                tilt_y: _,
+                buttons,
+                in_range,
+            } => {
+                let (fb_w, fb_h) = self.fb_size();
+                if fb_w == 0 || fb_h == 0 {
+                    return;
+                }
+                let (tgt_w, tgt_h) = self.target_size.lock().map(|g| *g).unwrap_or((0, 0));
+                let mut ptr = match self.pointer.lock() {
+                    Ok(g) => g,
+                    Err(_) => return,
+                };
+                if *in_range || *pressure > 0.0 {
+                    let (mx, my) = if tgt_w > 0 && tgt_h > 0 && (tgt_w != fb_w || tgt_h != fb_h) {
+                        let sx = ((*x).max(0) as u64 * fb_w as u64) / tgt_w as u64;
+                        let sy = ((*y).max(0) as u64 * fb_h as u64) / tgt_h as u64;
+                        (
+                            sx.min(fb_w.saturating_sub(1) as u64) as u16,
+                            sy.min(fb_h.saturating_sub(1) as u64) as u16,
+                        )
+                    } else {
+                        (
+                            (*x).clamp(0, fb_w.saturating_sub(1) as i32) as u16,
+                            (*y).clamp(0, fb_h.saturating_sub(1) as i32) as u16,
+                        )
+                    };
+                    ptr.x = mx;
+                    ptr.y = my;
+                }
+                // Map stylus tip/barrel buttons to RFB Left/Middle/Right bits (0, 1, 2).
+                ptr.button_mask &= !0b111;
+                if *in_range {
+                    if *pressure > 0.0 || (*buttons & 1) != 0 {
+                        ptr.button_mask |= 1 << 0;
+                    }
+                    if (*buttons & 4) != 0 {
+                        ptr.button_mask |= 1 << 1;
+                    }
+                    if (*buttons & 2) != 0 {
+                        ptr.button_mask |= 1 << 2;
+                    }
+                }
+                let msg = encode_pointer_event(ptr.button_mask, ptr.x, ptr.y);
+                drop(ptr);
+                self.write_raw(&msg);
+            }
+            InputEvent::SelectDisplay { .. } => {
+                // RFB exposes a single composite framebuffer; ignore monitor selection safely.
+            }
         }
     }
 
@@ -420,6 +475,28 @@ impl DisplayBridge {
         match self {
             Self::Rfb(b) => b.cursor_slot(),
             Self::Dbus(b) => Arc::clone(b.cursor_slot()),
+        }
+    }
+
+    pub fn monitor_layout(&self) -> Vec<MonitorInfo> {
+        match self {
+            Self::Dbus(b) => b.monitor_layout(),
+            Self::Rfb(b) => {
+                let (w, h) = b.fb_size();
+                if w > 0 && h > 0 {
+                    vec![MonitorInfo {
+                        id: 0,
+                        name: "Display 0".into(),
+                        width: w,
+                        height: h,
+                        x: 0,
+                        y: 0,
+                        primary: true,
+                    }]
+                } else {
+                    Vec::new()
+                }
+            }
         }
     }
 

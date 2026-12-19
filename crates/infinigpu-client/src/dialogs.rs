@@ -1,7 +1,7 @@
-//! Native Linux desktop dialog helpers (`zenity` with `kdialog` fallback)
-//! for folder picking, file upload selection, and mid-session USB device redirection.
+//! Cross-platform native desktop dialog helpers (`rfd` for file/folder picking,
+//! `zenity` with `kdialog` fallback on Linux for mid-session USB device redirection).
 
-use crate::usb::{parse_vid_pid, UsbDeviceInfo};
+use crate::usb::{parse_vid_pid, UsbDeviceInfo, MAX_USB_SLOTS};
 use std::path::PathBuf;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -81,11 +81,6 @@ pub(crate) fn build_usb_picker_rows(
 }
 
 #[cfg(target_os = "linux")]
-fn default_start_dir() -> String {
-    std::env::var("HOME").unwrap_or_else(|_| ".".to_string())
-}
-
-#[cfg(target_os = "linux")]
 fn run_dialog_command(program: &str, args: &[String]) -> Result<Option<String>, std::io::Error> {
     let out = std::process::Command::new(program).args(args).output()?;
     if !out.status.success() {
@@ -99,77 +94,39 @@ fn run_dialog_command(program: &str, args: &[String]) -> Result<Option<String>, 
     }
 }
 
-/// Opens a native directory picker dialog (`zenity` -> `kdialog` fallback on Linux).
-pub fn pick_directory(title: &str) -> Result<Option<PathBuf>, String> {
-    #[cfg(target_os = "linux")]
-    {
-        let zenity_args = vec![
-            "--file-selection".to_string(),
-            "--directory".to_string(),
-            format!("--title={title}"),
-        ];
-        match run_dialog_command("zenity", &zenity_args) {
-            Ok(opt) => return Ok(opt.map(PathBuf::from)),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => return Err(format!("zenity failed: {e}")),
-        }
-
-        let kdialog_args = vec![
-            "--getexistingdirectory".to_string(),
-            default_start_dir(),
-            "--title".to_string(),
-            title.to_string(),
-        ];
-        match run_dialog_command("kdialog", &kdialog_args) {
-            Ok(opt) => Ok(opt.map(PathBuf::from)),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Err(
-                "No native folder picker found (install zenity or kdialog)".to_string(),
-            ),
-            Err(e) => Err(format!("kdialog failed: {e}")),
-        }
+#[cfg(target_os = "macos")]
+fn ensure_macos_main_thread() -> Result<(), String> {
+    extern "C" {
+        fn pthread_main_np() -> std::ffi::c_int;
     }
-
-    #[cfg(not(target_os = "linux"))]
-    {
-        let _ = title;
-        Err("Native folder picker is currently supported on Linux only".to_string())
+    // AppKit `NSOpenPanel` (used by `rfd` on macOS) aborts/panics if invoked off the main thread.
+    if unsafe { pthread_main_np() } == 0 {
+        log::warn!("rfd file dialog invoked off the main thread on macOS; aborting call safely");
+        return Err("File dialogs must be opened on the main thread on macOS".to_string());
     }
+    Ok(())
 }
 
-/// Opens a native file picker dialog (`zenity` -> `kdialog` fallback on Linux).
+/// Opens a native directory picker dialog (`rfd`: XDG Desktop Portal on Linux,
+/// `IFileDialog` on Windows, `NSOpenPanel` on macOS).
+///
+/// On macOS, `NSOpenPanel` must run on the main thread; calling from a worker
+/// thread returns an `Err` safely instead of aborting.
+pub fn pick_directory(title: &str) -> Result<Option<PathBuf>, String> {
+    #[cfg(target_os = "macos")]
+    ensure_macos_main_thread()?;
+    Ok(rfd::FileDialog::new().set_title(title).pick_folder())
+}
+
+/// Opens a native file picker dialog (`rfd`: XDG Desktop Portal on Linux,
+/// `IFileDialog` on Windows, `NSOpenPanel` on macOS).
+///
+/// On macOS, `NSOpenPanel` must run on the main thread; calling from a worker
+/// thread returns an `Err` safely instead of aborting.
 pub fn pick_file(title: &str) -> Result<Option<PathBuf>, String> {
-    #[cfg(target_os = "linux")]
-    {
-        let zenity_args = vec![
-            "--file-selection".to_string(),
-            format!("--title={title}"),
-        ];
-        match run_dialog_command("zenity", &zenity_args) {
-            Ok(opt) => return Ok(opt.map(PathBuf::from)),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => return Err(format!("zenity failed: {e}")),
-        }
-
-        let kdialog_args = vec![
-            "--getopenfilename".to_string(),
-            default_start_dir(),
-            "--title".to_string(),
-            title.to_string(),
-        ];
-        match run_dialog_command("kdialog", &kdialog_args) {
-            Ok(opt) => Ok(opt.map(PathBuf::from)),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Err(
-                "No native file picker found (install zenity or kdialog)".to_string(),
-            ),
-            Err(e) => Err(format!("kdialog failed: {e}")),
-        }
-    }
-
-    #[cfg(not(target_os = "linux"))]
-    {
-        let _ = title;
-        Err("Native file picker is currently supported on Linux only".to_string())
-    }
+    #[cfg(target_os = "macos")]
+    ensure_macos_main_thread()?;
+    Ok(rfd::FileDialog::new().set_title(title).pick_file())
 }
 
 /// Opens a native list/menu dialog (`zenity --list` -> `kdialog --menu` fallback on Linux)
@@ -188,7 +145,7 @@ pub fn pick_usb_action(
         let mut zenity_args = vec![
             "--list".to_string(),
             "--title=InfiniGPU - USB Redirection".to_string(),
-            "--text=Select a USB device to attach or detach (up to 2 slots):".to_string(),
+            format!("--text=Select a USB device to attach or detach (up to {MAX_USB_SLOTS} slots):"),
             "--column=Action".to_string(),
             "--column=VID:PID".to_string(),
             "--column=Device".to_string(),
@@ -214,7 +171,7 @@ pub fn pick_usb_action(
             "--title".to_string(),
             "InfiniGPU - USB Redirection".to_string(),
             "--menu".to_string(),
-            "Select a USB device to attach or detach (up to 2 slots):".to_string(),
+            format!("Select a USB device to attach or detach (up to {MAX_USB_SLOTS} slots):"),
         ];
         for row in &rows {
             kdialog_args.push(row.key.clone());

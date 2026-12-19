@@ -28,6 +28,13 @@ pub fn validate_video_packet(pkt: &VideoFramePacket) -> Result<(), String> {
                 ))
             }
         }
+        VideoCodec::Av1 => {
+            if !pkt.data.is_empty() {
+                Ok(())
+            } else {
+                Err(format!("frame {} (Av1) payload is empty", pkt.frame_id))
+            }
+        }
         VideoCodec::RawBgra => {
             let expected = (pkt.width as usize) * (pkt.height as usize) * 4;
             if pkt.data.len() == expected {

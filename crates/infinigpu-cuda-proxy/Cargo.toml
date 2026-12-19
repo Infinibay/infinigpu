@@ -1,0 +1,18 @@
+[package]
+name = "infinigpu-cuda-proxy"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Guest CUDA Driver API proxy (libcuda.so.1) forwarding to infinigpu-host over binary RPC"
+
+[lib]
+name = "infinigpu_cuda"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+infinigpu-proto = { path = "../infinigpu-proto" }
+serde_json.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2"

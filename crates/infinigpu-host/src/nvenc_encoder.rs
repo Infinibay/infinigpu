@@ -1,3 +1,7 @@
+use crate::abr::{MAX_BITRATE_KBPS, MIN_BITRATE_KBPS};
+use crate::vaapi_encoder::{
+    detect_gpu_by_index, is_vaapi_codec_available, GpuVendor, VaapiEncoder,
+};
 use gpu_video::parameters::{
     ColorRange, EncoderOutputParameters, EncoderParametersH264, EncoderParametersH265,
     EncoderPreset, EncoderUsage, ProfileH264, ProfileH265, RateControl, VideoDeviceDescriptor,
@@ -5,7 +9,7 @@ use gpu_video::parameters::{
 };
 use gpu_video::{BytesEncoderH264, BytesEncoderH265, InputFrame, RawFrameRef, VideoInstance};
 use infinigpu_proto::VideoCodec;
-use log::{info, warn};
+use log::{debug, info, warn};
 use serde::Serialize;
 use std::num::NonZeroU32;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -387,7 +391,7 @@ impl VulkanVideoEncoderWorker {
                     && match codec {
                         VideoCodec::H264 => a.info().encode_capabilities.h264.is_some(),
                         VideoCodec::Hevc => a.info().encode_capabilities.h265.is_some(),
-                        VideoCodec::RawBgra => false,
+                        VideoCodec::Av1 | VideoCodec::RawBgra => false,
                     }
             })
             .collect();
@@ -483,10 +487,10 @@ impl VulkanVideoEncoderWorker {
                         )
                         .map(VulkanEncoderInner::Hevc)
                 }
-                VideoCodec::RawBgra => {
-                    return Err(EncoderError::Spawn(
-                        "RawBgra does not use Vulkan Video".into(),
-                    ));
+                VideoCodec::Av1 | VideoCodec::RawBgra => {
+                    return Err(EncoderError::Spawn(format!(
+                        "{codec:?} does not use Vulkan Video"
+                    )));
                 }
             };
 
@@ -849,10 +853,19 @@ struct NativeNvencWorker {
     nv12_buf: Nv12Staging,
     width: u32,
     height: u32,
+    fps: u32,
     pts: u64,
 }
 
 impl NativeNvencWorker {
+    fn make_vbr(avg_bps: u32, max_bps: u32, fps: u32) -> rusty_nvenc::RateControl {
+        let mut br = rusty_nvenc::Bitrate::new(avg_bps);
+        br.max = Some(max_bps.max(avg_bps));
+        br.vbv_buffer_size = br.one_frame_vbv((fps.max(1), 1)).map(|v| v.saturating_mul(2));
+        br.vbv_initial_delay = br.vbv_buffer_size;
+        rusty_nvenc::RateControl::Vbr(br)
+    }
+
     fn new(
         gpu_index: u32,
         width: u16,
@@ -868,6 +881,7 @@ impl NativeNvencWorker {
         let mut cfg = match codec {
             VideoCodec::H264 => rusty_nvenc::Config::h264(w, h),
             VideoCodec::Hevc => rusty_nvenc::Config::hevc(w, h),
+            VideoCodec::Av1 => rusty_nvenc::Config::av1(w, h),
             VideoCodec::RawBgra => {
                 return Err(EncoderError::Spawn("RawBgra does not use NVENC".into()));
             }
@@ -879,6 +893,7 @@ impl NativeNvencWorker {
         cfg.profile = match codec {
             VideoCodec::H264 => rusty_nvenc::Profile::H264Baseline,
             VideoCodec::Hevc => rusty_nvenc::Profile::HevcMain,
+            VideoCodec::Av1 => rusty_nvenc::Profile::Av1Main,
             VideoCodec::RawBgra => rusty_nvenc::Profile::Auto,
         };
         cfg.b_frames = Some(0);
@@ -888,12 +903,7 @@ impl NativeNvencWorker {
         // each viewer session gets its own encoder (IDR on frame 0) and we explicitly force
         // IDR after any dropped frame. Note: rusty_nvenc 0.6 sets repeatSPSPPS=1 unconditionally.
         cfg.gop_length = Some(rusty_nvenc::Config::INFINITE_GOP);
-
-        let mut br = rusty_nvenc::Bitrate::new(avg_bps);
-        br.max = Some(max_bps);
-        br.vbv_buffer_size = br.one_frame_vbv((fps_u32, 1)).map(|v| v.saturating_mul(2));
-        br.vbv_initial_delay = br.vbv_buffer_size;
-        cfg.rate_control = rusty_nvenc::RateControl::Vbr(br);
+        cfg.rate_control = Self::make_vbr(avg_bps, max_bps, fps_u32);
 
         let encoder =
             rusty_nvenc::Encoder::new(&cfg).map_err(|e| EncoderError::Spawn(e.to_string()))?;
@@ -907,8 +917,18 @@ impl NativeNvencWorker {
             nv12_buf,
             width: w,
             height: h,
+            fps: fps_u32,
             pts: 0,
         })
+    }
+
+    fn set_target_bitrate_kbps(&mut self, kbps: u32) {
+        let avg_bps = kbps.saturating_mul(1_000);
+        let max_bps = avg_bps.saturating_mul(3) / 2;
+        let rc = Self::make_vbr(avg_bps, max_bps, self.fps);
+        if let Err(e) = self.encoder.reconfigure(rc) {
+            debug!("Native NVENC dynamic bitrate reconfigure to {kbps} kbps failed: {e}");
+        }
     }
 
     fn encode_into(
@@ -954,20 +974,116 @@ impl NativeNvencWorker {
     }
 }
 
-/// Active native hardware encoder backend (zero subprocesses, zero FFmpeg).
+/// Active hardware encoder backend.
 /// - `NativeNvenc`: NVIDIA NVENC via `libnvidia-encode.so.1` + CUDA pinned memory.
 /// - `VulkanVideo`: Multi-vendor Vulkan Video (AMD, Intel, NVIDIA) via `gpu-video`.
+/// - `Vaapi`: AMD VCN / Intel QuickSync via `ffmpeg` VAAPI subprocess.
 enum EncoderBackend {
     NativeNvenc(Box<NativeNvencWorker>),
     VulkanVideo(Box<VulkanVideoEncoderWorker>),
+    Vaapi(Box<VaapiEncoder>),
+}
+
+/// Returns the ordered codec preference list from `requested` down to H.264.
+fn codec_fallback_chain(requested: VideoCodec) -> &'static [VideoCodec] {
+    match requested {
+        VideoCodec::Av1 => &[VideoCodec::Av1, VideoCodec::Hevc, VideoCodec::H264],
+        VideoCodec::Hevc => &[VideoCodec::Hevc, VideoCodec::H264],
+        VideoCodec::H264 => &[VideoCodec::H264],
+        VideoCodec::RawBgra => &[],
+    }
+}
+
+fn try_spawn_vaapi(
+    render_node: &str,
+    w: u16,
+    h: u16,
+    fps: u16,
+    codec: VideoCodec,
+) -> Option<EncoderBackend> {
+    if !is_vaapi_codec_available(render_node, codec) {
+        return None;
+    }
+    match VaapiEncoder::new(render_node.to_string(), w, h, fps, codec) {
+        Ok(va) => {
+            info!(
+                "Spawned VAAPI {:?} encoder on {} ({}x{}@{}fps)",
+                codec, render_node, w, h, fps
+            );
+            Some(EncoderBackend::Vaapi(Box::new(va)))
+        }
+        Err(e) => {
+            warn!("VAAPI {:?} init failed on {} ({})", codec, render_node, e);
+            None
+        }
+    }
+}
+
+fn try_spawn_hardware_backend(
+    gpu_index: u32,
+    render_node: &str,
+    vendor: GpuVendor,
+    w: u16,
+    h: u16,
+    fps: u16,
+    codec: VideoCodec,
+) -> Option<EncoderBackend> {
+    match vendor {
+        GpuVendor::Amd | GpuVendor::Intel => {
+            if let Some(b) = try_spawn_vaapi(render_node, w, h, fps, codec) {
+                return Some(b);
+            }
+            match VulkanVideoEncoderWorker::new(gpu_index, w, h, fps, codec) {
+                Ok(vk) => {
+                    info!(
+                        "Spawned Vulkan Video {:?} encoder on {} ({}x{}@{}fps)",
+                        codec, vk.adapter_name, w, h, fps
+                    );
+                    Some(EncoderBackend::VulkanVideo(Box::new(vk)))
+                }
+                Err(e) => {
+                    debug!("Vulkan Video {:?} init failed on {:?}: {}", codec, vendor, e);
+                    None
+                }
+            }
+        }
+        GpuVendor::Nvidia | GpuVendor::Unknown => {
+            match NativeNvencWorker::new(gpu_index, w, h, fps, codec) {
+                Ok(native) => {
+                    info!(
+                        "Spawned native Rust NVENC {:?} encoder on GPU {} ({}x{}@{}fps, zero-ffmpeg)",
+                        codec, gpu_index, w, h, fps
+                    );
+                    return Some(EncoderBackend::NativeNvenc(Box::new(native)));
+                }
+                Err(native_err) => {
+                    debug!(
+                        "Native NVENC {:?} init failed on GPU {} ({})",
+                        codec, gpu_index, native_err
+                    );
+                }
+            }
+            if let Ok(vk) = VulkanVideoEncoderWorker::new(gpu_index, w, h, fps, codec) {
+                info!(
+                    "Spawned Vulkan Video {:?} encoder on {} ({}x{}@{}fps)",
+                    codec, vk.adapter_name, w, h, fps
+                );
+                return Some(EncoderBackend::VulkanVideo(Box::new(vk)));
+            }
+            try_spawn_vaapi(render_node, w, h, fps, codec)
+        }
+    }
 }
 
 pub struct NvencEncoder {
     gpu_index: u32,
+    render_node: String,
+    vendor: GpuVendor,
     width: u16,
     height: u16,
     fps: u16,
     codec: VideoCodec,
+    target_bitrate_kbps: Option<u32>,
     frame_counter: u64,
     worker: Option<EncoderBackend>,
     using_nvenc: bool,
@@ -987,34 +1103,37 @@ impl NvencEncoder {
         let w = (width.max(64)) & !1;
         let h = (height.max(64)) & !1;
         let fps = fps.clamp(1, 240);
+        let (render_node, vendor) = detect_gpu_by_index(gpu_index);
 
-        let (worker, using_nvenc) = match codec {
-            VideoCodec::RawBgra => (None, false),
-            VideoCodec::H264 | VideoCodec::Hevc => {
-                // Prefer pure-Rust in-process NVENC (zero subprocess, ~1-2ms encode latency).
-                match NativeNvencWorker::new(gpu_index, w, h, fps, codec) {
-                    Ok(native) => {
+        let mut actual_codec = codec;
+        let mut worker = None;
+        let mut using_nvenc = false;
+
+        if codec != VideoCodec::RawBgra {
+            for &candidate in codec_fallback_chain(codec) {
+                if let Some(backend) =
+                    try_spawn_hardware_backend(gpu_index, &render_node, vendor, w, h, fps, candidate)
+                {
+                    if candidate != codec {
                         info!(
-                            "Spawned native Rust NVENC {:?} encoder on GPU {} ({}x{}@{}fps, zero-ffmpeg)",
-                            codec, gpu_index, w, h, fps
+                            "Requested {:?} unavailable on GPU {} ({:?}); fell back to {:?}",
+                            codec, gpu_index, vendor, candidate
                         );
-                        (Some(EncoderBackend::NativeNvenc(Box::new(native))), true)
                     }
-                    Err(native_err) => {
-                        warn!(
-                            "Native NVENC init failed on GPU {} ({}), falling back to Vulkan Video",
-                            gpu_index, native_err
-                        );
-                        let vk = VulkanVideoEncoderWorker::new(gpu_index, w, h, fps, codec)?;
-                        info!(
-                            "Spawned Vulkan Video {:?} encoder on {} ({}x{}@{}fps)",
-                            codec, vk.adapter_name, w, h, fps
-                        );
-                        (Some(EncoderBackend::VulkanVideo(Box::new(vk))), true)
-                    }
+                    actual_codec = candidate;
+                    worker = Some(backend);
+                    using_nvenc = true;
+                    break;
                 }
             }
-        };
+            if worker.is_none() {
+                warn!(
+                    "All hardware encoders failed for {:?} on GPU {} ({:?}); falling back to RawBgra",
+                    codec, gpu_index, vendor
+                );
+                actual_codec = VideoCodec::RawBgra;
+            }
+        }
 
         if let Some(ref s) = stats {
             s.register_encoder(using_nvenc);
@@ -1022,10 +1141,13 @@ impl NvencEncoder {
 
         Ok(Self {
             gpu_index,
+            render_node,
+            vendor,
             width: w,
             height: h,
             fps,
-            codec,
+            codec: actual_codec,
+            target_bitrate_kbps: None,
             frame_counter: 0,
             worker,
             using_nvenc,
@@ -1051,6 +1173,27 @@ impl NvencEncoder {
 
     pub fn using_nvenc(&self) -> bool {
         self.using_nvenc
+    }
+
+    pub fn gpu_vendor(&self) -> GpuVendor {
+        self.vendor
+    }
+
+    pub fn target_bitrate_kbps(&self) -> Option<u32> {
+        self.target_bitrate_kbps
+    }
+
+    /// Updates the target streaming bitrate in kbps.
+    /// Applied dynamically on NVENC (via `reconfigure`), queued for VAAPI on the next
+    /// keyframe or large change, and stored for future reinitialization on Vulkan Video.
+    pub fn set_target_bitrate_kbps(&mut self, kbps: u32) {
+        let clamped = kbps.clamp(MIN_BITRATE_KBPS, MAX_BITRATE_KBPS);
+        self.target_bitrate_kbps = Some(clamped);
+        match self.worker.as_mut() {
+            Some(EncoderBackend::NativeNvenc(native)) => native.set_target_bitrate_kbps(clamped),
+            Some(EncoderBackend::Vaapi(va)) => va.set_target_bitrate_kbps(clamped),
+            Some(EncoderBackend::VulkanVideo(_)) | None => {}
+        }
     }
 
     pub fn encode_frame(&mut self, bgra: &[u8]) -> Result<EncodedFrame, EncoderError> {
@@ -1143,22 +1286,33 @@ impl NvencEncoder {
             }
             Err(err) if matches!(self.worker, Some(EncoderBackend::NativeNvenc(_))) => {
                 warn!(
-                    "Native NVENC encode failed on GPU {} ({}), falling back to Vulkan Video",
+                    "Native NVENC encode failed on GPU {} ({}), falling back to Vulkan Video / VAAPI",
                     self.gpu_index, err
                 );
                 self.worker = None;
-                let fallback = VulkanVideoEncoderWorker::new(
+                if let Ok(fallback) = VulkanVideoEncoderWorker::new(
                     self.gpu_index,
                     self.width,
                     self.height,
                     self.fps,
                     self.codec,
-                )?;
-                info!(
-                    "Switched to Vulkan Video {:?} encoder on {} ({}x{}@{}fps)",
-                    self.codec, fallback.adapter_name, self.width, self.height, self.fps
-                );
-                self.worker = Some(EncoderBackend::VulkanVideo(Box::new(fallback)));
+                ) {
+                    info!(
+                        "Switched to Vulkan Video {:?} encoder on {} ({}x{}@{}fps)",
+                        self.codec, fallback.adapter_name, self.width, self.height, self.fps
+                    );
+                    self.worker = Some(EncoderBackend::VulkanVideo(Box::new(fallback)));
+                } else if let Some(va) = try_spawn_vaapi(
+                    &self.render_node,
+                    self.width,
+                    self.height,
+                    self.fps,
+                    self.codec,
+                ) {
+                    self.worker = Some(va);
+                } else {
+                    return Err(err);
+                }
 
                 let t1 = Instant::now();
                 self.encode_via_worker_into(pixels, format, true, out)?;
@@ -1194,6 +1348,7 @@ impl NvencEncoder {
                 native.encode_into(pixels, format, force_keyframe, out)
             }
             EncoderBackend::VulkanVideo(vk) => vk.encode_into(pixels, format, force_keyframe, out),
+            EncoderBackend::Vaapi(va) => va.encode_into(pixels, format, force_keyframe, out),
         }
     }
 }
@@ -1290,7 +1445,71 @@ fn any_annexb_nal_header(data: &[u8], mut predicate: impl FnMut(u8) -> bool) -> 
     false
 }
 
-/// Detects H.264 (IDR=5, SPS=7) or HEVC (IDR_W_RADL=19, IDR_N_LP=20, VPS=32, SPS=33) keyframes.
+/// Reads an unsigned LEB128 value from `data` starting at `pos`, returning `(value, bytes_read)`.
+fn read_leb128(data: &[u8], pos: usize) -> Option<(usize, usize)> {
+    let mut value: usize = 0;
+    for i in 0..8 {
+        let b = *data.get(pos + i)?;
+        value |= ((b & 0x7F) as usize) << (i * 7);
+        if (b & 0x80) == 0 {
+            return Some((value, i + 1));
+        }
+    }
+    None
+}
+
+/// Inspects an AV1 OBU bitstream for `OBU_SEQUENCE_HEADER` (1) or a `KEY_FRAME` header.
+fn detect_av1_keyframe(data: &[u8]) -> bool {
+    let mut pos = 0;
+    while pos < data.len() {
+        let hdr = data[pos];
+        // Forbidden bit (MSB) must be 0 in valid AV1 OBUs.
+        if (hdr & 0x80) != 0 {
+            return false;
+        }
+        let obu_type = (hdr >> 3) & 0x0F;
+        let has_ext = (hdr & 0x04) != 0;
+        let has_size = (hdr & 0x02) != 0;
+        pos += 1;
+        if has_ext {
+            pos += 1;
+        }
+        let payload_len = if has_size {
+            match read_leb128(data, pos) {
+                Some((len, consumed)) => {
+                    pos += consumed;
+                    Some(len)
+                }
+                None => return false,
+            }
+        } else {
+            None
+        };
+        if obu_type == 1 {
+            // OBU_SEQUENCE_HEADER always precedes a random-access keyframe.
+            return true;
+        }
+        if matches!(obu_type, 3 | 6) {
+            if let Some(&first) = data.get(pos) {
+                // show_existing_frame == 0 (bit 7) and frame_type == KEY_FRAME (0, bits 6..5).
+                if (first & 0xE0) == 0 {
+                    return true;
+                }
+            }
+        }
+        match payload_len {
+            Some(len) => match pos.checked_add(len) {
+                Some(next) => pos = next,
+                None => break,
+            },
+            None => break,
+        }
+    }
+    false
+}
+
+/// Detects H.264 (IDR=5, SPS=7), HEVC (IDR_W_RADL=19, IDR_N_LP=20, VPS=32, SPS=33),
+/// or AV1 (Sequence Header / KEY_FRAME OBU) keyframes.
 pub fn detect_keyframe(data: &[u8], codec: VideoCodec) -> bool {
     match codec {
         VideoCodec::RawBgra => true,
@@ -1302,6 +1521,7 @@ pub fn detect_keyframe(data: &[u8], codec: VideoCodec) -> bool {
             let nal_type = (h >> 1) & 0x3F;
             matches!(nal_type, 19 | 20 | 32 | 33)
         }),
+        VideoCodec::Av1 => detect_av1_keyframe(data),
     }
 }
 
@@ -1463,5 +1683,41 @@ mod tests {
         slot.recycle_arc(arc);
         let reused = slot.acquire_buffer(16);
         assert_eq!(reused.as_ptr(), ptr, "expected buffer allocation reuse");
+    }
+
+    #[test]
+    fn av1_obu_keyframe_detection_and_bitrate_clamping() {
+        // Temporal delimiter (type 2, size 0) followed by Sequence Header (type 1, size 2).
+        let seq_hdr = [0x12u8, 0x00, 0x0A, 0x02, 0x00, 0x00];
+        assert!(detect_keyframe(&seq_hdr, VideoCodec::Av1));
+        // Frame OBU (type 6, size 1) with show_existing_frame=0, frame_type=KEY_FRAME (0x00).
+        let key_frame = [0x32u8, 0x01, 0x00];
+        assert!(detect_keyframe(&key_frame, VideoCodec::Av1));
+        // Frame OBU (type 6, size 1) with show_existing_frame=0, frame_type=INTER_FRAME (1 -> 0x20).
+        let inter_frame = [0x32u8, 0x01, 0x20];
+        assert!(!detect_keyframe(&inter_frame, VideoCodec::Av1));
+        // Forbidden bit set.
+        assert!(!detect_keyframe(&[0x8Au8, 0x00], VideoCodec::Av1));
+
+        let mut enc = NvencEncoder::new(0, 128, 128, 60, VideoCodec::RawBgra, None).unwrap();
+        assert_eq!(enc.target_bitrate_kbps(), None);
+        enc.set_target_bitrate_kbps(500);
+        assert_eq!(enc.target_bitrate_kbps(), Some(MIN_BITRATE_KBPS));
+        enc.set_target_bitrate_kbps(999_999);
+        assert_eq!(enc.target_bitrate_kbps(), Some(MAX_BITRATE_KBPS));
+    }
+
+    #[test]
+    fn codec_fallback_chain_orders_properly() {
+        assert_eq!(
+            codec_fallback_chain(VideoCodec::Av1),
+            &[VideoCodec::Av1, VideoCodec::Hevc, VideoCodec::H264]
+        );
+        assert_eq!(
+            codec_fallback_chain(VideoCodec::Hevc),
+            &[VideoCodec::Hevc, VideoCodec::H264]
+        );
+        assert_eq!(codec_fallback_chain(VideoCodec::H264), &[VideoCodec::H264]);
+        assert!(codec_fallback_chain(VideoCodec::RawBgra).is_empty());
     }
 }

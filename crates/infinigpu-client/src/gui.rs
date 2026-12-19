@@ -1,20 +1,24 @@
-use crate::audio::{AudioCapture, AudioPlayer};
 use crate::cli::ClientConfig;
-use crate::clipboard::ClipboardSync;
-use crate::decoder::{DecodedFrame, FrameDecoder};
 use crate::dialogs::{pick_file, pick_usb_action, UsbPickerChoice};
-use crate::files::{upload_path, DirShareWatcher};
-use crate::grab::KeyboardGrabber;
-use crate::protocol::{run_compute_verification, ClientConnection, ClientWriter, ServerEvent};
-use crate::stats::{validate_video_packet, ComputeVerifyReport, SessionMetrics, SessionReport};
-use crate::ui::{draw_text, fill_rect_alpha, fill_rounded_rect, measure_text, stroke_rect, Rect};
-use crate::usb::{list_usb_devices, UsbRedirManager, MAX_USB_SLOTS};
-use infinigpu_proto::{AuthAck, CursorShapePacket, InputEvent};
+use crate::files::upload_path;
+use crate::grab::{KeyboardGrabber, GRAB_RELEASE_HINT};
+pub(crate) use crate::session::{
+    clamp_even_dimensions, format_status_notice, input_sender_worker, network_worker,
+    SharedGuiState, UsbCommand,
+};
+pub use crate::session::ViewerSignal;
+use crate::stats::SessionReport;
+use crate::ui::{
+    draw_text, draw_text_clipped, fill_rect_alpha, fill_rounded_rect, measure_text, stroke_rect,
+    Rect,
+};
+use crate::usb::list_usb_devices;
+use infinigpu_proto::InputEvent;
 use softbuffer::{Context, Surface};
-use std::collections::{HashSet, VecDeque};
+use std::collections::HashSet;
 use std::num::NonZeroU32;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use std::sync::{mpsc, Arc, Mutex};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{mpsc, Arc};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 use winit::application::ApplicationHandler;
@@ -22,24 +26,12 @@ use winit::dpi::LogicalSize;
 use winit::event::{ElementState, MouseButton, MouseScrollDelta, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::keyboard::{KeyCode, ModifiersState, PhysicalKey};
-use winit::window::{Cursor, CursorIcon, CustomCursor, Fullscreen, Window, WindowId};
+use winit::window::{Cursor, CursorGrabMode, CursorIcon, CustomCursor, Fullscreen, Window, WindowId};
 
 const BAR_HEIGHT: i32 = 34;
 const BAR_REVEAL_ZONE_Y: f64 = 8.0;
 const AUTO_RESIZE_DEBOUNCE: Duration = Duration::from_millis(250);
 const STATUS_NOTICE_DURATION: Duration = Duration::from_secs(4);
-
-#[derive(Debug, Clone)]
-pub enum ViewerSignal {
-    FrameReady,
-    UpdateTitle(String),
-    StatusNotice(String),
-    ClearStatusNotice,
-    CursorShape(CursorShapePacket),
-    FileUploaded(String),
-    SessionFinished,
-    ReleaseGrab,
-}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ViewerAction {
@@ -67,6 +59,7 @@ enum PillId {
     P1440,
     Full,
     Grab,
+    Mouse,
     Mute,
     Vms,
 }
@@ -75,33 +68,6 @@ struct PillLayout {
     id: PillId,
     label: &'static str,
     rect: Rect,
-}
-
-#[derive(Debug, Clone)]
-pub(crate) enum UsbCommand {
-    Attach { vid: u16, pid: u16 },
-    DetachSlot(u8),
-    DetachAll,
-}
-
-pub(crate) struct SharedGuiState {
-    pub(crate) latest_frame: Mutex<Option<Arc<DecodedFrame>>>,
-    pub(crate) writer: Mutex<Option<ClientWriter>>,
-    pub(crate) audio: Mutex<Option<Arc<AudioPlayer>>>,
-    pub(crate) mic: Mutex<Option<Arc<AudioCapture>>>,
-    pub(crate) active_usb: Mutex<Vec<(u8, u16, u16, String)>>,
-    pub(crate) transfer_id: Arc<AtomicU32>,
-    pub(crate) clipboard: Arc<ClipboardSync>,
-    pub(crate) metrics: Mutex<SessionMetrics>,
-    pub(crate) stream_size: Mutex<(u16, u16)>,
-    pub(crate) live_fps_x10: AtomicU32,
-    pub(crate) latest_rtt_us: AtomicU64,
-}
-
-pub(crate) fn clamp_even_dimensions(w: u32, h: u32) -> (u16, u16) {
-    let cw = (w.clamp(640, 3840) & !1) as u16;
-    let ch = (h.clamp(480, 2160) & !1) as u16;
-    (cw, ch)
 }
 
 /// Reusable viewer controller that can run inside either `run_gui` (standalone CLI)
@@ -144,19 +110,10 @@ impl ViewerController {
     ) -> Result<Self, String> {
         let mic_enabled = cfg.mic_enabled;
         let stop_flag = Arc::new(AtomicBool::new(false));
-        let shared = Arc::new(SharedGuiState {
-            latest_frame: Mutex::new(None),
-            writer: Mutex::new(None),
-            audio: Mutex::new(None),
-            mic: Mutex::new(None),
-            active_usb: Mutex::new(Vec::new()),
-            transfer_id: Arc::new(AtomicU32::new(1)),
-            clipboard: Arc::new(ClipboardSync::new()),
-            metrics: Mutex::new(SessionMetrics::new()),
-            stream_size: Mutex::new((cfg.width.unwrap_or(1280), cfg.height.unwrap_or(720))),
-            live_fps_x10: AtomicU32::new(0),
-            latest_rtt_us: AtomicU64::new(0),
-        });
+        let shared = Arc::new(SharedGuiState::new(
+            cfg.width.unwrap_or(1280),
+            cfg.height.unwrap_or(720),
+        ));
 
         let base_title = format!("InfiniGPU - Connecting to {}...", cfg.endpoint());
         log::info!(
@@ -273,18 +230,55 @@ impl ViewerController {
     fn toggle_grab(&mut self, window: &Window) {
         if self.grabber.is_active() {
             self.release_grab(Some(window));
+            self.status_notice = Some((
+                "Input capture released".to_string(),
+                Instant::now() + STATUS_NOTICE_DURATION,
+            ));
         } else if let Some(tx) = self.input_tx.clone() {
             let sig = Arc::clone(&self.signal_fn);
             let on_release = Arc::new(move || {
                 sig(ViewerSignal::ReleaseGrab);
             });
             self.grabber.acquire(window, tx, on_release);
+            self.status_notice = Some((
+                format!("Input captured — press {GRAB_RELEASE_HINT} to release"),
+                Instant::now() + STATUS_NOTICE_DURATION,
+            ));
             self.apply_title(Some(window));
         }
     }
 
+    fn toggle_mouse_grab(&mut self, window: &Window) {
+        if self.grabber.is_mouse_active() {
+            let _ = window.set_cursor_grab(CursorGrabMode::None);
+            self.grabber.release_mouse_handles();
+            self.status_notice = Some((
+                "Mouse capture released".to_string(),
+                Instant::now() + STATUS_NOTICE_DURATION,
+            ));
+        } else {
+            let ok = window
+                .set_cursor_grab(CursorGrabMode::Confined)
+                .or_else(|_| window.set_cursor_grab(CursorGrabMode::Locked))
+                .is_ok();
+            let wl_ok = self.grabber.acquire_mouse_handles(window);
+            if ok || wl_ok {
+                self.grabber.set_mouse_active(true);
+                self.status_notice = Some((
+                    format!("Mouse captured — press {GRAB_RELEASE_HINT} to release"),
+                    Instant::now() + STATUS_NOTICE_DURATION,
+                ));
+            } else {
+                self.status_notice = Some((
+                    "Mouse capture unavailable on this compositor".to_string(),
+                    Instant::now() + STATUS_NOTICE_DURATION,
+                ));
+            }
+        }
+    }
+
     fn release_grab(&mut self, window: Option<&Window>) {
-        if self.grabber.is_active() {
+        if self.grabber.is_active() || self.grabber.is_mouse_active() {
             self.grabber.release(window);
             self.apply_title(window);
         }
@@ -445,6 +439,7 @@ impl ViewerController {
             ("1440p", PillId::P1440),
             ("Full", PillId::Full),
             ("Grab", PillId::Grab),
+            ("Mouse", PillId::Mouse),
             ("Mute", PillId::Mute),
         ];
 
@@ -482,6 +477,7 @@ impl ViewerController {
             PillId::P1440 => self.resolution_mode == ResolutionMode::Fixed1440p,
             PillId::Full => self.is_fullscreen,
             PillId::Grab => self.grabber.is_active(),
+            PillId::Mouse => self.grabber.is_mouse_active(),
             PillId::Mute => self
                 .shared
                 .audio
@@ -528,7 +524,10 @@ impl ViewerController {
                 ViewerAction::Continue
             }
             ViewerSignal::StatusNotice(notice) => {
-                self.status_notice = Some((notice, Instant::now() + STATUS_NOTICE_DURATION));
+                self.status_notice = Some((
+                    format_status_notice(notice),
+                    Instant::now() + STATUS_NOTICE_DURATION,
+                ));
                 self.apply_title(window);
                 ViewerAction::Continue
             }
@@ -708,6 +707,7 @@ impl ViewerController {
                                     ),
                                     PillId::Full => self.toggle_fullscreen(window),
                                     PillId::Grab => self.toggle_grab(window),
+                                    PillId::Mouse => self.toggle_mouse_grab(window),
                                     PillId::Mute => {
                                         if let Ok(guard) = self.shared.audio.lock() {
                                             if let Some(audio) = guard.as_ref() {
@@ -860,21 +860,41 @@ impl ViewerController {
                             self.open_usb_picker(window);
                             return ViewerAction::RequestRedraw;
                         }
-                        // Ctrl+Alt+M: toggle overlay bar pin
-                        PhysicalKey::Code(KeyCode::KeyM) if ctrl_alt => {
+                        // Ctrl+Alt+P: toggle overlay bar pin
+                        PhysicalKey::Code(KeyCode::KeyP) if ctrl_alt => {
                             self.bar_pinned = !self.bar_pinned;
                             self.bar_visible = self.bar_pinned;
                             return ViewerAction::RequestRedraw;
                         }
-                        // Ctrl+Alt+G: toggle keyboard grab mode
-                        PhysicalKey::Code(KeyCode::KeyG) if ctrl_alt => {
-                            self.toggle_grab(window);
+                        // Ctrl+Alt+M: toggle mouse capture
+                        PhysicalKey::Code(KeyCode::KeyM) if ctrl_alt => {
+                            self.toggle_mouse_grab(window);
                             return ViewerAction::RequestRedraw;
                         }
-                        // Right Ctrl while grabbed: release grab cleanly
-                        PhysicalKey::Code(KeyCode::ControlRight) if self.grabber.is_active() => {
+                        // Ctrl+Alt+G: release any active capture (keyboard or mouse), or enable keyboard grab
+                        PhysicalKey::Code(KeyCode::KeyG) if ctrl_alt => {
+                            if self.grabber.is_active() || self.grabber.is_mouse_active() {
+                                self.release_grab(Some(window));
+                                self.release_all_keys();
+                                self.status_notice = Some((
+                                    "Input capture released".to_string(),
+                                    Instant::now() + STATUS_NOTICE_DURATION,
+                                ));
+                            } else {
+                                self.toggle_grab(window);
+                            }
+                            return ViewerAction::RequestRedraw;
+                        }
+                        // Right Ctrl while grabbed (keyboard or mouse): release grab cleanly
+                        PhysicalKey::Code(KeyCode::ControlRight)
+                            if self.grabber.is_active() || self.grabber.is_mouse_active() =>
+                        {
                             self.release_grab(Some(window));
                             self.release_all_keys();
+                            self.status_notice = Some((
+                                "Input capture released".to_string(),
+                                Instant::now() + STATUS_NOTICE_DURATION,
+                            ));
                             return ViewerAction::RequestRedraw;
                         }
                         // F11: toggle fullscreen (unless grabbed so VM apps can use F11)
@@ -964,16 +984,44 @@ impl ViewerController {
             buffer.fill(0x000B_0F19);
             let msg = "Connecting to InfiniGPU stream...";
             let (tw, th) = measure_text(msg, 2);
+            let cy = ((dst_h as i32) - th) / 2;
             draw_text(
                 buffer,
                 dst_w,
                 dst_h,
                 ((dst_w as i32) - tw) / 2,
-                ((dst_h as i32) - th) / 2,
+                cy,
                 msg,
                 0x0094_A3B8,
                 2,
             );
+            let last_err = self
+                .shared
+                .last_error
+                .lock()
+                .ok()
+                .and_then(|g| g.clone());
+            if let Some(err) = last_err {
+                let max_w = (dst_w as i32 - 48).max(160);
+                let (ew, _) = measure_text(&err, 1);
+                let box_w = (ew + 24).min(max_w);
+                let box_x = ((dst_w as i32) - box_w) / 2;
+                let box_y = cy + th + 16;
+                let rect = Rect::new(box_x, box_y, box_w, 28);
+                fill_rounded_rect(buffer, dst_w, dst_h, rect, 6, 0x0045_121A);
+                stroke_rect(buffer, dst_w, dst_h, rect, 0x0099_1B1B);
+                draw_text_clipped(
+                    buffer,
+                    dst_w,
+                    dst_h,
+                    box_x + 12,
+                    box_y + 10,
+                    &err,
+                    0x00FC_A5A5,
+                    1,
+                    box_w - 24,
+                );
+            }
         }
 
         if self.bar_visible {
@@ -1109,171 +1157,6 @@ impl Drop for ViewerController {
         self.stop_flag.store(true, Ordering::Relaxed);
         self.input_tx = None;
         self.usb_cmd_tx = None;
-    }
-}
-
-fn send_input_now(shared: &SharedGuiState, ev: &InputEvent) {
-    let writer = shared.writer.lock().ok().and_then(|g| g.clone());
-    if let Some(w) = writer {
-        if w.send_input(ev).is_ok() {
-            if let Ok(mut m) = shared.metrics.lock() {
-                m.input_events_sent += 1;
-            }
-        }
-    }
-}
-
-pub(crate) fn input_sender_worker(
-    rx: mpsc::Receiver<InputEvent>,
-    shared: Arc<SharedGuiState>,
-    stop_flag: Arc<AtomicBool>,
-) {
-    let mut pending: Option<InputEvent> = None;
-    let mut deferred_move: Option<(i32, i32, bool)> = None;
-    let mut last_sent_abs: Option<(i32, i32)> = None;
-    let mut last_move_sent_at = Instant::now() - Duration::from_secs(1);
-
-    let adaptive_interval = |x: i32, y: i32, absolute: bool, last: Option<(i32, i32)>| -> Duration {
-        let dist = if absolute {
-            match last {
-                Some((lx, ly)) => (x - lx).abs() + (y - ly).abs(),
-                None => i32::MAX,
-            }
-        } else {
-            x.abs() + y.abs()
-        };
-        if !absolute || dist >= 4 {
-            Duration::from_micros(1_000) // Gaming / relative / normal motion: up to 1000 Hz
-        } else {
-            Duration::from_micros(2_000) // Micro adjustment: up to 500 Hz
-        }
-    };
-
-    while !stop_flag.load(Ordering::Relaxed) {
-        let wait_dur = if let Some((dx, dy, abs)) = deferred_move {
-            let min_iv = adaptive_interval(dx, dy, abs, last_sent_abs);
-            min_iv.saturating_sub(last_move_sent_at.elapsed())
-        } else {
-            Duration::from_millis(50)
-        };
-
-        let first = match pending.take() {
-            Some(ev) => ev,
-            None => match rx.recv_timeout(wait_dur) {
-                Ok(ev) => ev,
-                Err(mpsc::RecvTimeoutError::Timeout) => {
-                    if let Some((x, y, absolute)) = deferred_move.take() {
-                        if !absolute || last_sent_abs != Some((x, y)) {
-                            send_input_now(&shared, &InputEvent::MouseMove { x, y, absolute });
-                            if absolute {
-                                last_sent_abs = Some((x, y));
-                            }
-                            last_move_sent_at = Instant::now();
-                        }
-                    }
-                    continue;
-                }
-                Err(mpsc::RecvTimeoutError::Disconnected) => break,
-            },
-        };
-
-        // Coalesce consecutive MouseMove or MouseWheel events so high-polling-rate
-        // mice and fast wheel flicks never back up TCP or QEMU's input queue.
-        match first {
-            InputEvent::MouseMove {
-                mut x,
-                mut y,
-                mut absolute,
-            } => {
-                while let Ok(next) = rx.try_recv() {
-                    if let InputEvent::MouseMove {
-                        x: nx,
-                        y: ny,
-                        absolute: nabs,
-                    } = next
-                    {
-                        if nabs {
-                            x = nx;
-                            y = ny;
-                            absolute = true;
-                        } else if !absolute {
-                            x = x.saturating_add(nx);
-                            y = y.saturating_add(ny);
-                        } else {
-                            x = nx;
-                            y = ny;
-                            absolute = false;
-                        }
-                    } else {
-                        pending = Some(next);
-                        break;
-                    }
-                }
-                if absolute && last_sent_abs == Some((x, y)) {
-                    continue;
-                }
-                let min_iv = adaptive_interval(x, y, absolute, last_sent_abs);
-                if last_move_sent_at.elapsed() >= min_iv || pending.is_some() {
-                    deferred_move = None;
-                    send_input_now(&shared, &InputEvent::MouseMove { x, y, absolute });
-                    if absolute {
-                        last_sent_abs = Some((x, y));
-                    }
-                    last_move_sent_at = Instant::now();
-                } else {
-                    deferred_move = Some((x, y, absolute));
-                }
-            }
-            InputEvent::MouseWheel { mut dx, mut dy } => {
-                // Flush latest pointer coordinate first so scroll targets the exact cursor position.
-                if let Some((mx, my, mabs)) = deferred_move.take() {
-                    if !mabs || last_sent_abs != Some((mx, my)) {
-                        send_input_now(
-                            &shared,
-                            &InputEvent::MouseMove {
-                                x: mx,
-                                y: my,
-                                absolute: mabs,
-                            },
-                        );
-                        if mabs {
-                            last_sent_abs = Some((mx, my));
-                        }
-                        last_move_sent_at = Instant::now();
-                    }
-                }
-                while let Ok(next) = rx.try_recv() {
-                    if let InputEvent::MouseWheel { dx: ndx, dy: ndy } = next {
-                        dx = dx.saturating_add(ndx);
-                        dy = dy.saturating_add(ndy);
-                    } else {
-                        pending = Some(next);
-                        break;
-                    }
-                }
-                send_input_now(&shared, &InputEvent::MouseWheel { dx, dy });
-            }
-            other => {
-                // Flush latest pointer coordinate before clicks/keys so clicks never land stale.
-                if let Some((mx, my, mabs)) = deferred_move.take() {
-                    if !mabs || last_sent_abs != Some((mx, my)) {
-                        send_input_now(
-                            &shared,
-                            &InputEvent::MouseMove {
-                                x: mx,
-                                y: my,
-                                absolute: mabs,
-                            },
-                        );
-                        if mabs {
-                            last_sent_abs = Some((mx, my));
-                        }
-                        last_move_sent_at = Instant::now();
-                    }
-                }
-                send_input_now(&shared, &other);
-            }
-        }
     }
 }
 
@@ -1527,404 +1410,6 @@ fn physical_key_to_xt_scancode(key: PhysicalKey) -> Option<u32> {
             winit::keyboard::NativeKeyCode::Android(c) => Some(c),
         },
     }
-}
-
-fn sync_active_usb(
-    shared: &SharedGuiState,
-    active_slots: &[Option<(u16, u16, String)>; MAX_USB_SLOTS],
-) {
-    if let Ok(mut guard) = shared.active_usb.lock() {
-        guard.clear();
-        for (idx, entry) in active_slots.iter().enumerate() {
-            if let Some((vid, pid, label)) = entry {
-                guard.push((idx as u8, *vid, *pid, label.clone()));
-            }
-        }
-    }
-}
-
-pub(crate) fn network_worker(
-    cfg: ClientConfig,
-    shared: Arc<SharedGuiState>,
-    stop_flag: Arc<AtomicBool>,
-    signal_fn: Arc<dyn Fn(ViewerSignal) + Send + Sync>,
-    usb_cmd_rx: mpsc::Receiver<UsbCommand>,
-) -> SessionReport {
-    let mut decoder = FrameDecoder::new();
-    let frame_times = Arc::new(Mutex::new(VecDeque::<Instant>::with_capacity(128)));
-
-    // Push decoded frames directly into SharedGuiState and wake UI immediately.
-    let cb_shared = Arc::clone(&shared);
-    let cb_sig = Arc::clone(&signal_fn);
-    let cb_times = Arc::clone(&frame_times);
-    decoder.set_frame_callback(Arc::new(move |decoded| {
-        let frame = Arc::new(decoded);
-        *cb_shared
-            .latest_frame
-            .lock()
-            .unwrap_or_else(|p| p.into_inner()) = Some(frame);
-        if let Ok(mut times) = cb_times.lock() {
-            let now = Instant::now();
-            times.push_back(now);
-            let cutoff = now - Duration::from_secs(1);
-            while times.front().is_some_and(|&t| t < cutoff) {
-                times.pop_front();
-            }
-            cb_shared
-                .live_fps_x10
-                .store((times.len() as u32) * 10, Ordering::Relaxed);
-        }
-        cb_sig(ViewerSignal::FrameReady);
-    }));
-
-    let mut last_ack: Option<AuthAck> = None;
-    let mut compute_report: Option<ComputeVerifyReport> = None;
-    let mut final_error: Option<String> = None;
-    let mut backoff_ms: u64 = 250;
-    let ping_interval = Duration::from_millis(cfg.ping_interval_ms);
-    let mut initial_uploads_done = false;
-
-    'outer: while !stop_flag.load(Ordering::Relaxed) {
-        let mut conn = match ClientConnection::connect(&cfg) {
-            Ok(c) => {
-                backoff_ms = 250;
-                c
-            }
-            Err(e) => {
-                if cfg.auto_reconnect && e.is_transient() && !stop_flag.load(Ordering::Relaxed) {
-                    log::warn!("connect failed ({e}); retrying in {backoff_ms} ms");
-                    if let Ok(mut m) = shared.metrics.lock() {
-                        m.reconnects += 1;
-                    }
-                    signal_fn(ViewerSignal::UpdateTitle(format!(
-                        "InfiniGPU - Reconnecting to {}...",
-                        cfg.endpoint()
-                    )));
-                    thread::sleep(Duration::from_millis(backoff_ms));
-                    backoff_ms = (backoff_ms * 2).min(5000);
-                    continue 'outer;
-                }
-                final_error = Some(e.to_string());
-                break 'outer;
-            }
-        };
-
-        let ack = conn.ack.clone();
-        last_ack = Some(ack.clone());
-        if let Ok(mut sz) = shared.stream_size.lock() {
-            *sz = (ack.width, ack.height);
-        }
-        if let Ok(mut w) = shared.writer.lock() {
-            *w = Some(conn.writer.clone());
-        }
-        if let Ok(mut a) = shared.audio.lock() {
-            *a = Some(conn.audio.clone());
-        }
-
-        // Start microphone capture (active immediately if --mic was passed, or toggled via Ctrl+Shift+M).
-        let mic_capture = AudioCapture::start(cfg.mic_enabled, conn.writer.clone());
-        if let Ok(mut m) = shared.mic.lock() {
-            *m = Some(Arc::clone(&mic_capture));
-        }
-
-        // Attach any CLI/launcher-requested USB devices (up to MAX_USB_SLOTS).
-        let mut usb_mgr = UsbRedirManager::new();
-        let mut active_usb_slots: [Option<(u16, u16, String)>; MAX_USB_SLOTS] = Default::default();
-        for (idx, &(vid, pid)) in cfg.usb_devices.iter().take(MAX_USB_SLOTS).enumerate() {
-            match usb_mgr.attach(idx as u8, vid, pid, conn.writer.clone()) {
-                Ok(label) => {
-                    log::info!("Redirecting USB {vid:04x}:{pid:04x} ({label}) on slot {idx}");
-                    active_usb_slots[idx] = Some((vid, pid, label));
-                }
-                Err(e) => {
-                    log::warn!("Failed to redirect USB {vid:04x}:{pid:04x} on slot {idx}: {e}");
-                }
-            }
-        }
-        sync_active_usb(&shared, &active_usb_slots);
-        if cfg.usb_devices.len() > MAX_USB_SLOTS {
-            log::warn!(
-                "Only the first {MAX_USB_SLOTS} --usb devices are redirected ({} requested)",
-                cfg.usb_devices.len()
-            );
-        }
-
-        // Upload any CLI-requested files/folders (--upload PATH) once on first connect.
-        if !initial_uploads_done && !cfg.upload_paths.is_empty() {
-            initial_uploads_done = true;
-            let paths = cfg.upload_paths.clone();
-            let writer = conn.writer.clone();
-            let transfer_id = Arc::clone(&shared.transfer_id);
-            let sig = Arc::clone(&signal_fn);
-            let _ = thread::Builder::new()
-                .name("infinigpu-cli-upload".into())
-                .spawn(move || {
-                    let mut total_files = 0usize;
-                    for p in &paths {
-                        match upload_path(p, None, &transfer_id, &writer) {
-                            Ok(n) => total_files += n,
-                            Err(e) => log::warn!("--upload '{}' failed: {e}", p.display()),
-                        }
-                    }
-                    if total_files > 0 {
-                        sig(ViewerSignal::StatusNotice(format!(
-                            "Uploaded {total_files} file(s)"
-                        )));
-                    }
-                });
-        }
-
-        // Start continuous directory sync (--share-dir DIR) if configured.
-        let _dir_watcher = cfg.share_dir.as_ref().map(|dir| {
-            DirShareWatcher::start(
-                dir.clone(),
-                Arc::clone(&shared.transfer_id),
-                conn.writer.clone(),
-            )
-        });
-
-        signal_fn(ViewerSignal::UpdateTitle(format!(
-            "InfiniGPU - {} ({:?} {}x{}@{}fps)",
-            ack.gpu_name, ack.codec, ack.width, ack.height, ack.fps
-        )));
-        signal_fn(ViewerSignal::StatusNotice(
-            "Shortcuts: Ctrl+Shift+M Mic · Ctrl+Shift+U USB · Ctrl+Shift+O Upload · Drag&Drop"
-                .to_string(),
-        ));
-
-        if cfg.verify_compute && compute_report.is_none() {
-            let mut local_metrics = shared
-                .metrics
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .clone();
-            let cv = run_compute_verification(&conn, &mut local_metrics, cfg.preferred_gpu);
-            *shared.metrics.lock().unwrap_or_else(|p| p.into_inner()) = local_metrics;
-            compute_report = Some(cv);
-        }
-
-        if conn.writer.send_ping().is_ok() {
-            if let Ok(mut m) = shared.metrics.lock() {
-                m.pings_sent += 1;
-            }
-        }
-        let mut last_ping = Instant::now();
-
-        loop {
-            if stop_flag.load(Ordering::Relaxed) {
-                conn.close();
-                break 'outer;
-            }
-
-            // Process any interactive mid-session USB attach/detach requests (Ctrl+Shift+U).
-            while let Ok(cmd) = usb_cmd_rx.try_recv() {
-                match cmd {
-                    UsbCommand::Attach { vid, pid } => {
-                        let already_attached = active_usb_slots
-                            .iter()
-                            .flatten()
-                            .any(|(v, p, _)| *v == vid && *p == pid);
-                        if already_attached {
-                            signal_fn(ViewerSignal::StatusNotice(format!(
-                                "USB {vid:04x}:{pid:04x} already attached"
-                            )));
-                        } else if let Some(slot_idx) =
-                            active_usb_slots.iter().position(|s| s.is_none())
-                        {
-                            match usb_mgr.attach(slot_idx as u8, vid, pid, conn.writer.clone()) {
-                                Ok(label) => {
-                                    log::info!(
-                                        "Attached USB {vid:04x}:{pid:04x} ({label}) mid-session on slot {slot_idx}"
-                                    );
-                                    active_usb_slots[slot_idx] = Some((vid, pid, label.clone()));
-                                    sync_active_usb(&shared, &active_usb_slots);
-                                    signal_fn(ViewerSignal::StatusNotice(format!(
-                                        "USB attached: {label} (slot {slot_idx})"
-                                    )));
-                                }
-                                Err(e) => {
-                                    log::warn!(
-                                        "Mid-session USB attach failed for {vid:04x}:{pid:04x}: {e}"
-                                    );
-                                    signal_fn(ViewerSignal::StatusNotice(format!(
-                                        "USB attach failed: {e}"
-                                    )));
-                                }
-                            }
-                        } else {
-                            signal_fn(ViewerSignal::StatusNotice(format!(
-                                "All {MAX_USB_SLOTS} USB slots in use — detach one first"
-                            )));
-                        }
-                    }
-                    UsbCommand::DetachSlot(slot) => {
-                        usb_mgr.detach(slot);
-                        if (slot as usize) < MAX_USB_SLOTS {
-                            active_usb_slots[slot as usize] = None;
-                        }
-                        sync_active_usb(&shared, &active_usb_slots);
-                        log::info!("Detached USB device on slot {slot} mid-session");
-                        signal_fn(ViewerSignal::StatusNotice(format!(
-                            "USB detached (slot {slot})"
-                        )));
-                    }
-                    UsbCommand::DetachAll => {
-                        usb_mgr.detach_all();
-                        active_usb_slots = Default::default();
-                        sync_active_usb(&shared, &active_usb_slots);
-                        log::info!("Detached all active USB devices mid-session");
-                        signal_fn(ViewerSignal::StatusNotice(
-                            "All USB devices detached".to_string(),
-                        ));
-                    }
-                }
-            }
-
-            if last_ping.elapsed() >= ping_interval {
-                if conn.writer.send_ping().is_ok() {
-                    if let Ok(mut m) = shared.metrics.lock() {
-                        m.pings_sent += 1;
-                    }
-                }
-                last_ping = Instant::now();
-            }
-
-            match conn.rx.recv_timeout(Duration::from_millis(50)) {
-                Ok(ServerEvent::VideoFrame(pkt)) => {
-                    let valid = validate_video_packet(&pkt).is_ok();
-                    let frames_now = {
-                        let mut m = shared.metrics.lock().unwrap_or_else(|p| p.into_inner());
-                        m.record_frame(&pkt, valid);
-                        m.frames_received
-                    };
-                    if let Ok(mut sz) = shared.stream_size.lock() {
-                        *sz = (pkt.width, pkt.height);
-                    }
-                    let _ = decoder.decode(&pkt);
-                    if let Some(limit) = cfg.target_frames {
-                        if frames_now >= limit {
-                            conn.close();
-                            break 'outer;
-                        }
-                    }
-                }
-                Ok(ServerEvent::CursorShape(pkt)) => {
-                    signal_fn(ViewerSignal::CursorShape(pkt));
-                }
-                Ok(ServerEvent::ClipboardUpdate(text)) => {
-                    shared.clipboard.apply_from_guest(text);
-                }
-                Ok(ServerEvent::FileTransferAck(ack)) => {
-                    if ack.ok {
-                        log::info!(
-                            "File transfer #{} completed: {} ({})",
-                            ack.transfer_id,
-                            ack.guest_path.as_deref().unwrap_or("/mnt/client-share"),
-                            ack.message
-                        );
-                        let short = ack
-                            .guest_path
-                            .as_deref()
-                            .and_then(|p| p.rsplit('/').next())
-                            .filter(|s| !s.is_empty())
-                            .unwrap_or("file");
-                        let guest_path = ack
-                            .guest_path
-                            .clone()
-                            .unwrap_or_else(|| "/mnt/client-share".to_string());
-                        signal_fn(ViewerSignal::FileUploaded(guest_path));
-                        signal_fn(ViewerSignal::StatusNotice(format!("Uploaded {short}")));
-                    } else {
-                        log::warn!(
-                            "File transfer #{} failed: {}",
-                            ack.transfer_id,
-                            ack.message
-                        );
-                        signal_fn(ViewerSignal::StatusNotice(format!(
-                            "Upload error: {}",
-                            ack.message
-                        )));
-                    }
-                }
-                Ok(ServerEvent::UsbRedirControl(ctrl)) => {
-                    log::info!(
-                        "USB redir control from host: slot={} action={:?} vid={:?} pid={:?} label={:?}",
-                        ctrl.slot,
-                        ctrl.action,
-                        ctrl.vendor_id,
-                        ctrl.product_id,
-                        ctrl.label
-                    );
-                }
-                Ok(ServerEvent::UsbRedirData { slot, data }) => {
-                    usb_mgr.handle_host_data(slot, &data);
-                }
-                Ok(ServerEvent::Pong { pong, received_us }) => {
-                    let rtt = received_us.saturating_sub(pong.client_ts_us);
-                    shared.latest_rtt_us.store(rtt, Ordering::Relaxed);
-                    if let Ok(mut m) = shared.metrics.lock() {
-                        m.record_rtt(rtt);
-                    }
-                }
-                Ok(ServerEvent::GpuRpcResponse(_)) => {}
-                Ok(ServerEvent::Disconnected(reason)) => {
-                    if let Ok(mut w) = shared.writer.lock() {
-                        *w = None;
-                    }
-                    if stop_flag.load(Ordering::Relaxed) {
-                        break 'outer;
-                    }
-                    if cfg.auto_reconnect {
-                        log::warn!("disconnected ({reason}); reconnecting in {backoff_ms} ms");
-                        if let Ok(mut m) = shared.metrics.lock() {
-                            m.reconnects += 1;
-                        }
-                        thread::sleep(Duration::from_millis(backoff_ms));
-                        backoff_ms = (backoff_ms * 2).min(5000);
-                        continue 'outer;
-                    }
-                    final_error = Some(format!("disconnected: {reason}"));
-                    break 'outer;
-                }
-                Err(mpsc::RecvTimeoutError::Timeout) => {}
-                Err(mpsc::RecvTimeoutError::Disconnected) => {
-                    if !stop_flag.load(Ordering::Relaxed) && !cfg.auto_reconnect {
-                        final_error = Some("connection closed".to_string());
-                    }
-                    break 'outer;
-                }
-            }
-        }
-    }
-
-    if let Ok(mut w) = shared.writer.lock() {
-        *w = None;
-    }
-    if let Ok(mut a) = shared.audio.lock() {
-        *a = None;
-    }
-    if let Ok(mut m) = shared.mic.lock() {
-        *m = None;
-    }
-    if let Ok(mut u) = shared.active_usb.lock() {
-        u.clear();
-    }
-    signal_fn(ViewerSignal::SessionFinished);
-
-    let metrics = shared
-        .metrics
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .clone();
-    SessionReport::from_session(
-        cfg.endpoint(),
-        "gui",
-        cfg.vm_id,
-        last_ack.as_ref(),
-        &metrics,
-        compute_report,
-        final_error,
-    )
 }
 
 pub fn run_gui(cfg: ClientConfig) -> Result<SessionReport, String> {

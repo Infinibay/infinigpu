@@ -1,12 +1,21 @@
-//! Persistent thread-safe TCP_NODELAY RPC client for `infinigpu-host`.
+//! Persistent thread-safe RPC client for `infinigpu-host` supporting `TCP_NODELAY`
+//! (plaintext or optional TLS) and Linux `AF_VSOCK` (`INFINIGPU_ICD_VSOCK=cid:port`),
+//! using compact binary Vulkan RPC (`MsgType::GpuVkBinReq` / `MsgType::GpuVkBinResp`).
 
-use infinigpu_proto::{
-    parse_infinigpu_uri, AuthAck, AuthHello, ClientKind, Frame, GpuRpcRequest, GpuRpcResponse,
-    MsgType, ProtoError, VramReclaimAck, VramReclaimRequest,
+use infinigpu_proto::tls::{
+    complete_handshake_and_split, ensure_crypto_provider, split_plain, StreamReader, StreamWriter,
 };
+use infinigpu_proto::vk_rpc::{VkRpcReq, VkRpcResp};
+use infinigpu_proto::{
+    is_loopback_host, parse_connection_uri, AuthAck, AuthHello, ClientKind, Frame, GpuRpcRequest,
+    GpuRpcResponse, MsgType, ProtoError, VramReclaimAck, VramReclaimRequest,
+};
+use rustls::pki_types::ServerName;
+use rustls::RootCertStore;
 use std::fmt;
+use std::io::{self, Read, Write};
 use std::net::TcpStream;
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 const DEFAULT_HOST: &str = "127.0.0.1:9443";
@@ -47,6 +56,12 @@ impl From<ProtoError> for IcdError {
     }
 }
 
+impl From<infinigpu_proto::vk_rpc::VkCodecError> for IcdError {
+    fn from(e: infinigpu_proto::vk_rpc::VkCodecError) -> Self {
+        Self::Proto(ProtoError::from(e))
+    }
+}
+
 impl From<std::io::Error> for IcdError {
     fn from(e: std::io::Error) -> Self {
         Self::Io(e)
@@ -59,11 +74,74 @@ impl From<serde_json::Error> for IcdError {
     }
 }
 
+fn parse_env_bool(name: &str) -> Option<bool> {
+    let raw = std::env::var(name).ok()?;
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "1" | "true" | "yes" | "on" => Some(true),
+        "0" | "false" | "no" | "off" => Some(false),
+        _ => None,
+    }
+}
+
+fn split_host_from_addr(addr: &str) -> String {
+    if let Some(rest) = addr.strip_prefix('[') {
+        if let Some((host, _)) = rest.split_once(']') {
+            return host.to_string();
+        }
+    }
+    if let Some((host, _)) = addr.rsplit_once(':') {
+        host.to_string()
+    } else {
+        addr.to_string()
+    }
+}
+
+fn build_tls_client_config() -> Result<Arc<rustls::ClientConfig>, std::io::Error> {
+    static CACHED: OnceLock<Result<Arc<rustls::ClientConfig>, String>> = OnceLock::new();
+    CACHED
+        .get_or_init(|| {
+            ensure_crypto_provider();
+            let mut root_store = RootCertStore::empty();
+            let cert_res = rustls_native_certs::load_native_certs();
+            for cert in cert_res.certs {
+                let _ = root_store.add(cert);
+            }
+            if root_store.is_empty() && !cert_res.errors.is_empty() {
+                return Err(format!(
+                    "failed to load native root certificates: {:?}",
+                    cert_res.errors
+                ));
+            }
+            #[allow(deprecated)]
+            let cfg = rustls::ClientConfig::builder()
+                .with_root_certificates(root_store)
+                .with_no_client_auth();
+            Ok(Arc::new(cfg))
+        })
+        .clone()
+        .map_err(std::io::Error::other)
+}
+
+/// Parses a `cid:port` string for `INFINIGPU_ICD_VSOCK` (e.g. `2:9447` for `VMADDR_CID_HOST`).
+pub fn parse_vsock_addr(raw: &str) -> Option<(u32, u32)> {
+    let trimmed = raw.trim();
+    let (cid_str, port_str) = trimmed.split_once(':')?;
+    let cid = cid_str.trim().parse::<u32>().ok()?;
+    let port = port_str.trim().parse::<u32>().ok()?;
+    if port == 0 {
+        return None;
+    }
+    Some((cid, port))
+}
+
 #[derive(Debug, Clone)]
 pub struct RpcConfig {
     pub addr: String,
+    pub host: String,
     pub ticket: String,
     pub vm_id: String,
+    pub use_tls: bool,
+    pub vsock: Option<(u32, u32)>,
     pub vram_min_mb: Option<u64>,
     pub vram_max_mb: Option<u64>,
 }
@@ -78,6 +156,13 @@ impl RpcConfig {
             .unwrap_or_else(|| DEFAULT_VM_ID.to_string());
 
         let mut cfg = Self::parse(&raw_host, env_ticket.as_deref(), Some(&vm_id));
+        if let Some(tls_override) = parse_env_bool("INFINIGPU_ICD_TLS") {
+            cfg.use_tls = tls_override;
+        }
+        cfg.vsock = std::env::var("INFINIGPU_ICD_VSOCK")
+            .ok()
+            .as_deref()
+            .and_then(parse_vsock_addr);
         cfg.vram_min_mb = std::env::var("INFINIGPU_VRAM_MIN_MB")
             .ok()
             .and_then(|v| v.parse::<u64>().ok());
@@ -89,18 +174,68 @@ impl RpcConfig {
 
     pub fn parse(raw_host: &str, ticket: Option<&str>, vm_id: Option<&str>) -> Self {
         let trimmed = raw_host.trim();
-        let (addr, uri_ticket) = if trimmed.starts_with("infinigpu://") {
-            match parse_infinigpu_uri(trimmed) {
-                Ok(u) => (format!("{}:{}", u.host, u.port), Some(u.ticket)),
-                Err(_) => (DEFAULT_HOST.to_string(), None),
-            }
-        } else if trimmed.is_empty() {
-            (DEFAULT_HOST.to_string(), None)
-        } else if trimmed.contains(':') {
-            (trimmed.to_string(), None)
-        } else {
-            (format!("{trimmed}:{DEFAULT_PORT}"), None)
-        };
+        let is_infinibay_uri = trimmed.starts_with("infinibay://");
+        let (addr, host, uri_ticket, uri_vm) =
+            if is_infinibay_uri || trimmed.starts_with("infinigpu://") {
+                match parse_connection_uri(trimmed) {
+                    Ok(u) => {
+                        let addr = if u.host.contains(':') && !u.host.starts_with('[') {
+                            format!("[{}]:{}", u.host, u.port)
+                        } else {
+                            format!("{}:{}", u.host, u.port)
+                        };
+                        (
+                            addr,
+                            u.host,
+                            Some(u.ticket),
+                            u.vm_id.filter(|s| !s.is_empty()),
+                        )
+                    }
+                    Err(_) => (
+                        DEFAULT_HOST.to_string(),
+                        "127.0.0.1".to_string(),
+                        None,
+                        None,
+                    ),
+                }
+            } else if trimmed.is_empty() {
+                (
+                    DEFAULT_HOST.to_string(),
+                    "127.0.0.1".to_string(),
+                    None,
+                    None,
+                )
+            } else if trimmed.starts_with('[') {
+                if trimmed.contains("]:") {
+                    (
+                        trimmed.to_string(),
+                        split_host_from_addr(trimmed),
+                        None,
+                        None,
+                    )
+                } else {
+                    (
+                        format!("{trimmed}:{DEFAULT_PORT}"),
+                        trimmed.trim_matches(&['[', ']'][..]).to_string(),
+                        None,
+                        None,
+                    )
+                }
+            } else if trimmed.contains(':') {
+                (
+                    trimmed.to_string(),
+                    split_host_from_addr(trimmed),
+                    None,
+                    None,
+                )
+            } else {
+                (
+                    format!("{trimmed}:{DEFAULT_PORT}"),
+                    trimmed.to_string(),
+                    None,
+                    None,
+                )
+            };
 
         let resolved_ticket = ticket
             .filter(|s| !s.is_empty())
@@ -111,23 +246,272 @@ impl RpcConfig {
         let resolved_vm_id = vm_id
             .filter(|s| !s.trim().is_empty())
             .map(str::to_string)
+            .or(uri_vm)
             .unwrap_or_else(|| DEFAULT_VM_ID.to_string());
+
+        // Default to TLS only for non-loopback `infinibay://` URIs; keep plaintext default for
+        // loopback, `INFINIGPU_INTERNAL_BIND`, plain `host:port`, and legacy `infinigpu://`.
+        let use_tls = is_infinibay_uri && !is_loopback_host(&host);
 
         Self {
             addr,
+            host,
             ticket: resolved_ticket,
             vm_id: resolved_vm_id,
+            use_tls,
+            vsock: None,
             vram_min_mb: None,
             vram_max_mb: None,
         }
     }
 }
 
+#[cfg(target_os = "linux")]
+mod vsock {
+    use std::ffi::{c_int, c_long, c_void};
+    use std::io::{self, Read, Write};
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    use std::time::Duration;
+
+    const AF_VSOCK: c_int = 40;
+    const SOCK_STREAM: c_int = 1;
+    const SOCK_CLOEXEC: c_int = 0o200_0000;
+    const SOL_SOCKET: c_int = 1;
+    const SO_RCVTIMEO: c_int = 20;
+    const SO_SNDTIMEO: c_int = 21;
+    const SHUT_RDWR: c_int = 2;
+
+    #[repr(C)]
+    struct SockAddrVm {
+        svm_family: u16,
+        svm_reserved1: u16,
+        svm_port: u32,
+        svm_cid: u32,
+        svm_flags: u8,
+        svm_zero: [u8; 3],
+    }
+
+    #[repr(C)]
+    struct TimeVal {
+        tv_sec: c_long,
+        tv_usec: c_long,
+    }
+
+    extern "C" {
+        fn socket(domain: c_int, ty: c_int, protocol: c_int) -> c_int;
+        fn connect(fd: c_int, addr: *const c_void, len: u32) -> c_int;
+        fn setsockopt(
+            fd: c_int,
+            level: c_int,
+            optname: c_int,
+            optval: *const c_void,
+            optlen: u32,
+        ) -> c_int;
+        fn read(fd: c_int, buf: *mut c_void, count: usize) -> isize;
+        fn write(fd: c_int, buf: *const c_void, count: usize) -> isize;
+        fn shutdown(fd: c_int, how: c_int) -> c_int;
+    }
+
+    /// Minimal `OwnedFd`-backed Linux `AF_VSOCK` stream implementing `Read` and `Write`.
+    pub(super) struct VsockStream {
+        fd: OwnedFd,
+    }
+
+    impl VsockStream {
+        pub(super) fn connect(cid: u32, port: u32) -> io::Result<Self> {
+            let raw_fd = unsafe { socket(AF_VSOCK, SOCK_STREAM | SOCK_CLOEXEC, 0) };
+            if raw_fd < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            // SAFETY: `raw_fd` is a newly created valid socket descriptor.
+            let fd = unsafe { OwnedFd::from_raw_fd(raw_fd) };
+            let addr = SockAddrVm {
+                svm_family: AF_VSOCK as u16,
+                svm_reserved1: 0,
+                svm_port: port,
+                svm_cid: cid,
+                svm_flags: 0,
+                svm_zero: [0; 3],
+            };
+            loop {
+                let rc = unsafe {
+                    connect(
+                        fd.as_raw_fd(),
+                        (&addr as *const SockAddrVm).cast::<c_void>(),
+                        std::mem::size_of::<SockAddrVm>() as u32,
+                    )
+                };
+                if rc == 0 {
+                    break;
+                }
+                let err = io::Error::last_os_error();
+                if err.kind() == io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return Err(err);
+            }
+            Ok(Self { fd })
+        }
+
+        pub(super) fn try_clone(&self) -> io::Result<Self> {
+            Ok(Self {
+                fd: self.fd.try_clone()?,
+            })
+        }
+
+        pub(super) fn set_timeout(&self, opt: c_int, dur: Option<Duration>) -> io::Result<()> {
+            let tv = match dur {
+                Some(d) => TimeVal {
+                    tv_sec: d.as_secs() as c_long,
+                    tv_usec: d.subsec_micros() as c_long,
+                },
+                None => TimeVal {
+                    tv_sec: 0,
+                    tv_usec: 0,
+                },
+            };
+            let rc = unsafe {
+                setsockopt(
+                    self.fd.as_raw_fd(),
+                    SOL_SOCKET,
+                    opt,
+                    (&tv as *const TimeVal).cast::<c_void>(),
+                    std::mem::size_of::<TimeVal>() as u32,
+                )
+            };
+            if rc < 0 {
+                Err(io::Error::last_os_error())
+            } else {
+                Ok(())
+            }
+        }
+
+        pub(super) fn set_read_timeout(&self, dur: Option<Duration>) -> io::Result<()> {
+            self.set_timeout(SO_RCVTIMEO, dur)
+        }
+
+        pub(super) fn set_write_timeout(&self, dur: Option<Duration>) -> io::Result<()> {
+            self.set_timeout(SO_SNDTIMEO, dur)
+        }
+    }
+
+    impl Drop for VsockStream {
+        fn drop(&mut self) {
+            unsafe {
+                shutdown(self.fd.as_raw_fd(), SHUT_RDWR);
+            }
+        }
+    }
+
+    impl Read for VsockStream {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            loop {
+                let n = unsafe { read(self.fd.as_raw_fd(), buf.as_mut_ptr().cast(), buf.len()) };
+                if n >= 0 {
+                    return Ok(n as usize);
+                }
+                let err = io::Error::last_os_error();
+                if err.kind() != io::ErrorKind::Interrupted {
+                    return Err(err);
+                }
+            }
+        }
+    }
+
+    impl Write for VsockStream {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            loop {
+                let n = unsafe { write(self.fd.as_raw_fd(), buf.as_ptr().cast(), buf.len()) };
+                if n >= 0 {
+                    return Ok(n as usize);
+                }
+                let err = io::Error::last_os_error();
+                if err.kind() != io::ErrorKind::Interrupted {
+                    return Err(err);
+                }
+            }
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+}
+
+enum RpcReader {
+    Tcp(StreamReader),
+    #[cfg(target_os = "linux")]
+    Vsock(vsock::VsockStream),
+}
+
+impl RpcReader {
+    fn set_read_timeout(&self, dur: Option<Duration>) -> io::Result<()> {
+        match self {
+            Self::Tcp(r) => r.set_read_timeout(dur),
+            #[cfg(target_os = "linux")]
+            Self::Vsock(v) => v.set_read_timeout(dur),
+        }
+    }
+}
+
+impl Read for RpcReader {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        match self {
+            Self::Tcp(r) => r.read(buf),
+            #[cfg(target_os = "linux")]
+            Self::Vsock(v) => v.read(buf),
+        }
+    }
+}
+
+enum RpcWriter {
+    Tcp(StreamWriter),
+    #[cfg(target_os = "linux")]
+    Vsock(vsock::VsockStream),
+}
+
+impl RpcWriter {
+    fn set_write_timeout(&self, dur: Option<Duration>) -> io::Result<()> {
+        match self {
+            Self::Tcp(w) => w.set_write_timeout(dur),
+            #[cfg(target_os = "linux")]
+            Self::Vsock(v) => v.set_write_timeout(dur),
+        }
+    }
+}
+
+impl Write for RpcWriter {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        match self {
+            Self::Tcp(w) => w.write(buf),
+            #[cfg(target_os = "linux")]
+            Self::Vsock(v) => v.write(buf),
+        }
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        match self {
+            Self::Tcp(w) => w.flush(),
+            #[cfg(target_os = "linux")]
+            Self::Vsock(v) => v.flush(),
+        }
+    }
+}
+
 struct RpcConn {
-    stream: TcpStream,
+    reader: RpcReader,
+    writer: RpcWriter,
     next_seq: u32,
     #[allow(dead_code)]
     ack: AuthAck,
+}
+
+impl RpcConn {
+    fn alloc_seq(&mut self) -> u32 {
+        let seq = self.next_seq;
+        self.next_seq = self.next_seq.wrapping_add(1).max(1);
+        seq
+    }
 }
 
 struct RpcInner {
@@ -151,7 +535,7 @@ impl RpcClient {
         GLOBAL.get_or_init(|| RpcClient::new(None))
     }
 
-    /// Overrides the RPC endpoint configuration and resets any active TCP session.
+    /// Overrides the RPC endpoint configuration and resets any active TCP/TLS session.
     pub fn reconfigure(&self, config: RpcConfig) {
         if let Ok(mut guard) = self.inner.lock() {
             guard.config = Some(config);
@@ -167,9 +551,10 @@ impl RpcClient {
         }
     }
 
-    /// Sends a `GpuRpcRequest` over the persistent TCP_NODELAY connection and waits for
-    /// the matching `GpuRpcResponse`. Automatically reconnects once on broken pipe/EOF.
-    pub fn call(&self, req: &GpuRpcRequest) -> Result<GpuRpcResponse, IcdError> {
+    fn with_conn<T, F>(&self, mut f: F) -> Result<T, IcdError>
+    where
+        F: FnMut(&mut RpcConn) -> Result<T, IcdError>,
+    {
         let mut guard = self
             .inner
             .lock()
@@ -186,7 +571,7 @@ impl RpcClient {
                     "connection not initialized".into(),
                 ));
             };
-            match Self::send_and_recv(conn, req) {
+            match f(conn) {
                 Ok(resp) => return Ok(resp),
                 Err(e) => {
                     guard.conn = None;
@@ -199,6 +584,19 @@ impl RpcClient {
         Err(IcdError::UnexpectedResponse(
             "RPC retry loop exhausted".into(),
         ))
+    }
+
+    /// Sends a legacy JSON `GpuRpcRequest` over the persistent connection and waits for
+    /// the matching `GpuRpcResponse`. Automatically reconnects once on broken pipe/EOF.
+    pub fn call(&self, req: &GpuRpcRequest) -> Result<GpuRpcResponse, IcdError> {
+        self.with_conn(|conn| Self::send_and_recv_json(conn, req))
+    }
+
+    /// Sends a compact binary `VkRpcReq` (`MsgType::GpuVkBinReq`) and waits for
+    /// the matching `VkRpcResp` (`MsgType::GpuVkBinResp`).
+    pub fn call_vk_bin(&self, req: &VkRpcReq) -> Result<VkRpcResp, IcdError> {
+        let payload = req.encode()?;
+        self.with_conn(|conn| Self::send_and_recv_bin(conn, &payload))
     }
 
     /// Requests elastic VRAM expansion for `context_id` up to `target_mb`.
@@ -218,10 +616,9 @@ impl RpcClient {
     }
 
     fn connect_and_auth(cfg: &RpcConfig) -> Result<RpcConn, IcdError> {
-        let mut stream = TcpStream::connect(&cfg.addr)?;
-        let _ = stream.set_nodelay(true);
-        let _ = stream.set_read_timeout(Some(IO_TIMEOUT));
-        let _ = stream.set_write_timeout(Some(IO_TIMEOUT));
+        let (mut reader, mut writer) = Self::open_transport(cfg)?;
+        let _ = reader.set_read_timeout(Some(IO_TIMEOUT));
+        let _ = writer.set_write_timeout(Some(IO_TIMEOUT));
 
         let hello = AuthHello {
             ticket: cfg.ticket.clone(),
@@ -234,11 +631,12 @@ impl RpcClient {
             fps: None,
             vram_min_mb: cfg.vram_min_mb,
             vram_max_mb: cfg.vram_max_mb,
+            session_token: None,
         };
         let frame = Frame::json(MsgType::AuthHello, 1, &hello)?;
-        frame.write_to(&mut stream)?;
+        frame.write_to(&mut writer)?;
 
-        let ack_frame = Frame::read_from(&mut stream)?;
+        let ack_frame = Frame::read_from(&mut reader)?;
         if ack_frame.msg_type != MsgType::AuthAck {
             return Err(IcdError::UnexpectedResponse(format!(
                 "expected AuthAck, got {:?}",
@@ -254,47 +652,129 @@ impl RpcClient {
         }
 
         Ok(RpcConn {
-            stream,
+            reader,
+            writer,
             next_seq: 2,
             ack,
         })
     }
 
-    fn send_and_recv(conn: &mut RpcConn, req: &GpuRpcRequest) -> Result<GpuRpcResponse, IcdError> {
-        let seq = conn.next_seq;
-        conn.next_seq = conn.next_seq.wrapping_add(1).max(1);
+    fn open_transport(cfg: &RpcConfig) -> Result<(RpcReader, RpcWriter), IcdError> {
+        #[cfg(target_os = "linux")]
+        if let Some((cid, port)) = cfg.vsock {
+            let rx = vsock::VsockStream::connect(cid, port)?;
+            let tx = rx.try_clone()?;
+            return Ok((RpcReader::Vsock(rx), RpcWriter::Vsock(tx)));
+        }
 
+        let stream = TcpStream::connect(&cfg.addr)?;
+        let _ = stream.set_nodelay(true);
+        let _ = stream.set_read_timeout(Some(IO_TIMEOUT));
+        let _ = stream.set_write_timeout(Some(IO_TIMEOUT));
+
+        let (reader, writer) = if cfg.use_tls {
+            let tls_cfg = build_tls_client_config()?;
+            let host_clean = cfg
+                .host
+                .strip_prefix('[')
+                .and_then(|s| s.strip_suffix(']'))
+                .unwrap_or(&cfg.host)
+                .to_string();
+            let server_name = ServerName::try_from(host_clean).map_err(|_| {
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    format!("invalid TLS server name '{}'", cfg.host),
+                )
+            })?;
+            let tls_conn = rustls::ClientConnection::new(tls_cfg, server_name)
+                .map_err(std::io::Error::other)?;
+            let (r, w, _ver) =
+                complete_handshake_and_split(stream, rustls::Connection::Client(tls_conn))?;
+            (StreamReader::Tls(r), StreamWriter::Tls(w))
+        } else {
+            split_plain(stream)?
+        };
+        Ok((RpcReader::Tcp(reader), RpcWriter::Tcp(writer)))
+    }
+
+    fn handle_control_frame(conn: &mut RpcConn, frame: &Frame) -> Result<bool, IcdError> {
+        match frame.msg_type {
+            MsgType::VramReclaimRequest => {
+                if let Ok(reclaim_req) =
+                    serde_json::from_slice::<VramReclaimRequest>(&frame.payload)
+                {
+                    let ack = VramReclaimAck {
+                        context_id: reclaim_req.context_id,
+                        released_mb: reclaim_req.reclaim_mb,
+                        new_current_mb: reclaim_req.target_mb,
+                    };
+                    let ack_frame = Frame::json(MsgType::VramReclaimAck, frame.seq, &ack)?;
+                    ack_frame.write_to(&mut conn.writer)?;
+                }
+                Ok(true)
+            }
+            MsgType::Pong => Ok(true),
+            _ => Ok(false),
+        }
+    }
+
+    fn send_and_recv_json(
+        conn: &mut RpcConn,
+        req: &GpuRpcRequest,
+    ) -> Result<GpuRpcResponse, IcdError> {
+        let seq = conn.alloc_seq();
         let frame = Frame::json(MsgType::GpuRpcRequest, seq, req)?;
-        frame.write_to(&mut conn.stream)?;
+        frame.write_to(&mut conn.writer)?;
 
         loop {
-            let resp_frame = Frame::read_from(&mut conn.stream)?;
-            match resp_frame.msg_type {
-                MsgType::GpuRpcResponse => {
-                    let resp: GpuRpcResponse = serde_json::from_slice(&resp_frame.payload)?;
-                    return Ok(resp);
-                }
-                MsgType::VramReclaimRequest => {
-                    if let Ok(reclaim_req) =
-                        serde_json::from_slice::<VramReclaimRequest>(&resp_frame.payload)
-                    {
-                        let ack = VramReclaimAck {
-                            context_id: reclaim_req.context_id,
-                            released_mb: reclaim_req.reclaim_mb,
-                            new_current_mb: reclaim_req.target_mb,
-                        };
-                        let ack_frame = Frame::json(MsgType::VramReclaimAck, resp_frame.seq, &ack)?;
-                        ack_frame.write_to(&mut conn.stream)?;
-                    }
-                    continue;
-                }
-                MsgType::Pong => continue,
-                other => {
-                    return Err(IcdError::UnexpectedResponse(format!(
-                        "expected GpuRpcResponse, got {other:?}"
-                    )));
-                }
+            let resp_frame = Frame::read_from(&mut conn.reader)?;
+            if resp_frame.msg_type == MsgType::GpuRpcResponse {
+                let resp: GpuRpcResponse = serde_json::from_slice(&resp_frame.payload)?;
+                return Ok(resp);
+            }
+            if !Self::handle_control_frame(conn, &resp_frame)? {
+                return Err(IcdError::UnexpectedResponse(format!(
+                    "expected GpuRpcResponse, got {:?}",
+                    resp_frame.msg_type
+                )));
             }
         }
+    }
+
+    fn send_and_recv_bin(conn: &mut RpcConn, payload: &[u8]) -> Result<VkRpcResp, IcdError> {
+        let seq = conn.alloc_seq();
+        let frame = Frame::new(MsgType::GpuVkBinReq, seq, payload.to_vec());
+        frame.write_to(&mut conn.writer)?;
+
+        loop {
+            let resp_frame = Frame::read_from(&mut conn.reader)?;
+            if resp_frame.msg_type == MsgType::GpuVkBinResp {
+                return Ok(VkRpcResp::decode(&resp_frame.payload)?);
+            }
+            if !Self::handle_control_frame(conn, &resp_frame)? {
+                return Err(IcdError::UnexpectedResponse(format!(
+                    "expected GpuVkBinResp, got {:?}",
+                    resp_frame.msg_type
+                )));
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_vsock_addr_valid_and_invalid() {
+        assert_eq!(parse_vsock_addr("2:9447"), Some((2, 9447)));
+        assert_eq!(parse_vsock_addr(" 2 : 1234 "), Some((2, 1234)));
+        assert_eq!(parse_vsock_addr("4294967295:9447"), Some((u32::MAX, 9447)));
+        assert_eq!(parse_vsock_addr("2:0"), None);
+        assert_eq!(parse_vsock_addr(""), None);
+        assert_eq!(parse_vsock_addr("2"), None);
+        assert_eq!(parse_vsock_addr("abc:9447"), None);
+        assert_eq!(parse_vsock_addr("2:abc"), None);
+        assert_eq!(parse_vsock_addr("2:9447:extra"), None);
     }
 }

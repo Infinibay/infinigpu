@@ -1,3 +1,5 @@
+pub mod abr;
+pub mod cuda_dispatcher;
 pub mod dbus_bridge;
 pub mod file_bridge;
 pub mod nvenc_encoder;
@@ -5,5 +7,7 @@ pub mod rfb_bridge;
 pub mod server;
 pub mod spice_audio;
 pub mod usb_bridge;
+pub mod vaapi_encoder;
+pub mod vk_dispatcher;
 pub mod vulkan_dmabuf;
 pub mod vulkan_engine;

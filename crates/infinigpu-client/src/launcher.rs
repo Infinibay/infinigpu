@@ -3,8 +3,7 @@
 //! transition into and back from the live InfiniGPU viewer.
 
 use crate::api::{
-    load_saved_config, save_client_config, InfiniGpuConnection, InfinibayApi, MachineInfo,
-    SavedClientConfig, UserInfo,
+    load_saved_config, save_client_config, InfiniGpuConnection, InfinibayApi, MachineInfo, UserInfo,
 };
 use crate::cli::ClientConfig;
 use crate::dialogs::pick_directory;
@@ -26,8 +25,8 @@ use winit::keyboard::{Key, ModifiersState, NamedKey};
 use winit::window::{Window, WindowId};
 
 // Infinibay Harbor dark enterprise palette
-const BG_COLOR: u32 = 0x000B_0F19;
-const CARD_BG: u32 = 0x0014_1B2D;
+const BG_COLOR: u32 = 0x000C_0E14;
+const CARD_BG: u32 = 0x0014_1722;
 const CARD_HOVER_BG: u32 = 0x0019_2238;
 const INPUT_BG: u32 = 0x000F_1524;
 const BORDER_COLOR: u32 = 0x0024_3047;
@@ -65,6 +64,10 @@ enum LauncherEvent {
     UsbDevicesLoaded(Vec<UsbDeviceInfo>),
     ShareDirPicked(Result<Option<PathBuf>, String>),
     Viewer(ViewerSignal),
+    ViewerExited {
+        vm_name: String,
+        error: Option<String>,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -139,7 +142,14 @@ struct LauncherApp {
 impl LauncherApp {
     fn new(proxy: EventLoopProxy<LauncherEvent>, base_cfg: ClientConfig) -> Self {
         let saved = load_saved_config();
-        let initial_focus = if saved.email.trim().is_empty() {
+        let initial_url = base_cfg
+            .initial_server_url
+            .clone()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or(saved.server_url);
+        let initial_focus = if initial_url.trim().is_empty() {
+            LoginField::ServerUrl
+        } else if saved.email.trim().is_empty() {
             LoginField::Email
         } else {
             LoginField::Password
@@ -159,7 +169,7 @@ impl LauncherApp {
             proxy,
             base_cfg,
             mode: AppMode::Login,
-            server_url: saved.server_url,
+            server_url: initial_url,
             email: saved.email,
             password: String::new(),
             focused_field: initial_focus,
@@ -223,10 +233,10 @@ impl LauncherApp {
             let res = (|| -> Result<(InfinibayApi, UserInfo, Vec<MachineInfo>), String> {
                 let mut api = InfinibayApi::new(&url)?;
                 let user = api.login(&email, &password)?;
-                save_client_config(&SavedClientConfig {
-                    server_url: url,
-                    email,
-                });
+                let mut updated = load_saved_config();
+                updated.server_url = url;
+                updated.email = email;
+                save_client_config(&updated);
                 let machines = api.list_machines()?;
                 Ok((api, user, machines))
             })();
@@ -242,7 +252,7 @@ impl LauncherApp {
             return;
         };
         self.error_message = None;
-        self.busy_message = Some("Refreshing VMs...".to_string());
+        self.busy_message = Some("Refreshing desktops...".to_string());
         self.request_redraw();
 
         let proxy = self.proxy.clone();
@@ -333,7 +343,7 @@ impl LauncherApp {
         self.request_redraw();
         let proxy = self.proxy.clone();
         thread::spawn(move || {
-            let res = pick_directory("Select Local Folder to Share with VM");
+            let res = pick_directory("Select Local Folder to Share with Desktop");
             let _ = proxy.send_event(LauncherEvent::ShareDirPicked(res));
         });
     }
@@ -357,16 +367,58 @@ impl LauncherApp {
         self.request_redraw();
     }
 
-    fn enter_viewer(&mut self, conn: InfiniGpuConnection) {
+    fn enter_viewer(&mut self, vm_name: String, conn: InfiniGpuConnection) {
         let mut cfg = self.base_cfg.clone();
         cfg.host = conn.host;
         cfg.port = conn.port;
         cfg.ticket = conn.ticket;
         cfg.vm_id = conn.vm_id;
+        cfg.vm_name = Some(vm_name.clone());
+        let api_is_tls = self.api.as_ref().is_some_and(|a| a.is_tls());
+        cfg.allow_plaintext = self.base_cfg.allow_plaintext
+            || (infinigpu_proto::is_loopback_host(&cfg.host) && !api_is_tls);
+        cfg.session_token = None;
         cfg.headless = false;
         cfg.mic_enabled = self.mic_enabled;
         cfg.usb_devices = self.selected_usb.clone();
         cfg.share_dir = self.share_dir.clone();
+
+        // Prefer spawning a fresh `infinigpu-client` process so GPUI (`gpui_viewer`, with the
+        // floating pill toolbar) owns the main-thread event loop cleanly without conflicting with
+        // winit's single-process EventLoop constraint. Pass credentials via a mode-0600
+        // `delete_after_open` `.infinibay` file so the ticket never appears in process args.
+        match spawn_gpui_viewer_process(&cfg) {
+            Ok((mut child, tmp_path)) => {
+                self.error_message = None;
+                self.busy_message = Some(format!("Connected to {vm_name}…"));
+                if let Some(win) = &self.window {
+                    win.set_visible(false);
+                }
+                let proxy = self.proxy.clone();
+                let _ = thread::Builder::new()
+                    .name("infinigpu-viewer-wait".into())
+                    .spawn(move || {
+                        let status = child.wait();
+                        let _ = std::fs::remove_file(&tmp_path);
+                        let error = match status {
+                            Ok(s) if s.success() => None,
+                            Ok(s) => Some(format!(
+                                "Viewer exited with status {}",
+                                s.code()
+                                    .map(|c| c.to_string())
+                                    .unwrap_or_else(|| "signal".to_string())
+                            )),
+                            Err(e) => Some(format!("Failed waiting for viewer: {e}")),
+                        };
+                        let _ = proxy.send_event(LauncherEvent::ViewerExited { vm_name, error });
+                    });
+                self.request_redraw();
+                return;
+            }
+            Err(e) => {
+                log::warn!("Could not spawn GPUI viewer process ({e}); falling back to embedded winit viewer");
+            }
+        }
 
         let proxy = self.proxy.clone();
         let signal_fn: Arc<dyn Fn(ViewerSignal) + Send + Sync> = Arc::new(move |sig| {
@@ -1340,13 +1392,28 @@ impl ApplicationHandler<LauncherEvent> for LauncherApp {
                 self.busy_message = None;
                 match result {
                     Ok(conn) => {
-                        self.enter_viewer(conn);
+                        self.enter_viewer(vm_name, conn);
                     }
                     Err(e) => {
                         self.error_message = Some(format!("Cannot connect to {vm_name}: {e}"));
                         self.request_redraw();
                     }
                 }
+            }
+            LauncherEvent::ViewerExited { vm_name, error } => {
+                self.busy_message = None;
+                if let Some(err) = error {
+                    self.error_message = Some(err);
+                } else {
+                    self.info_message = Some(format!("Disconnected from {vm_name}"));
+                }
+                if let Some(win) = &self.window {
+                    win.set_visible(true);
+                    win.focus_window();
+                    win.set_title("InfiniGPU Client - Virtual Desktops");
+                }
+                self.rescan_usb_devices();
+                self.refresh_machines();
             }
             LauncherEvent::UsbDevicesLoaded(devices) => {
                 self.usb_devices = devices;
@@ -1631,6 +1698,101 @@ fn read_clipboard_text() -> Option<String> {
     #[cfg(not(any(target_os = "linux", target_os = "windows")))]
     {
         None
+    }
+}
+
+pub(crate) fn spawn_gpui_viewer_process(
+    cfg: &ClientConfig,
+) -> Result<(std::process::Child, PathBuf), String> {
+    use infinigpu_proto::ConnectionFile;
+    use std::io::Write;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    static SEQ: AtomicU64 = AtomicU64::new(1);
+
+    let exe = std::env::current_exe().map_err(|e| format!("current_exe failed: {e}"))?;
+    let runtime_dir = std::env::var_os("XDG_RUNTIME_DIR")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp_path = runtime_dir.join(format!(
+        "infinigpu-launch-{}-{}-{}.infinibay",
+        std::process::id(),
+        nanos,
+        seq
+    ));
+
+    let conn_file = ConnectionFile {
+        version: ConnectionFile::CURRENT_VERSION,
+        file_type: ConnectionFile::TYPE_CONNECT.to_string(),
+        host: cfg.host.clone(),
+        port: cfg.port,
+        vm_id: cfg.vm_id.clone(),
+        vm_name: cfg.vm_name.clone(),
+        tls: !cfg.allow_plaintext,
+        ticket: cfg.ticket.clone(),
+        expires_at: None,
+        delete_after_open: true,
+        server_url: None,
+    };
+    let payload =
+        serde_json::to_vec(&conn_file).map_err(|e| format!("serialize connection file: {e}"))?;
+
+    let mut open_opts = std::fs::OpenOptions::new();
+    open_opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        open_opts.mode(0o600);
+    }
+    let mut file = open_opts
+        .open(&tmp_path)
+        .map_err(|e| format!("create temp connection file: {e}"))?;
+    if let Err(e) = file.write_all(&payload) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(format!("write temp connection file: {e}"));
+    }
+    drop(file);
+
+    let mut cmd = std::process::Command::new(&exe);
+    cmd.arg("--file").arg(&tmp_path);
+    if cfg.mic_enabled {
+        cmd.arg("--mic");
+    }
+    for (vid, pid) in &cfg.usb_devices {
+        cmd.arg("--usb").arg(format!("{vid:04x}:{pid:04x}"));
+    }
+    if let Some(ref dir) = cfg.share_dir {
+        cmd.arg("--share-dir").arg(dir);
+    }
+    if !cfg.auto_reconnect {
+        cmd.arg("--no-reconnect");
+    }
+    if let Some(w) = cfg.width {
+        cmd.arg("--width").arg(w.to_string());
+    }
+    if let Some(h) = cfg.height {
+        cmd.arg("--height").arg(h.to_string());
+    }
+    if let Some(fps) = cfg.fps {
+        cmd.arg("--fps").arg(fps.to_string());
+    }
+    if let Some(gpu) = cfg.preferred_gpu {
+        cmd.arg("--gpu").arg(gpu.to_string());
+    }
+
+    match cmd.spawn() {
+        Ok(child) => Ok((child, tmp_path)),
+        Err(e) => {
+            let _ = std::fs::remove_file(&tmp_path);
+            Err(format!("spawn viewer process: {e}"))
+        }
     }
 }
 

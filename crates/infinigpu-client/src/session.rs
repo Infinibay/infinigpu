@@ -1,0 +1,734 @@
+//! Shared runtime session state and background worker threads (`network_worker`,
+//! `input_sender_worker`) reused by both `gpui_viewer` (primary) and `gui` (winit fallback).
+
+use crate::audio::{AudioCapture, AudioPlayer};
+use crate::cli::ClientConfig;
+use crate::clipboard::ClipboardSync;
+use crate::decoder::{DecodedFrame, FrameDecoder};
+use crate::files::{upload_path, DirShareWatcher};
+use crate::protocol::{run_compute_verification, ClientConnection, ClientWriter, ServerEvent};
+use crate::stats::{validate_video_packet, ComputeVerifyReport, SessionMetrics, SessionReport};
+use crate::usb::{UsbRedirManager, MAX_USB_SLOTS};
+use infinigpu_proto::{
+    AuthAck, BitrateFeedback, CursorShapePacket, InputEvent, MonitorInfo, VideoCodec,
+};
+use std::collections::VecDeque;
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
+use std::sync::{mpsc, Arc, Mutex};
+use std::thread;
+use std::time::{Duration, Instant};
+
+pub(crate) const LIBUSB_ACCESS_FRIENDLY_MSG: &str = "USB permission denied — run ./infinigpu/scripts/install-usb-udev-rules.sh once in your terminal, then click Connect again.";
+
+pub(crate) fn format_status_notice(msg: String) -> String {
+    if msg.contains("LIBUSB_ERROR_ACCESS") {
+        LIBUSB_ACCESS_FRIENDLY_MSG.to_string()
+    } else {
+        msg
+    }
+}
+
+#[derive(Debug, Clone)]
+pub enum ViewerSignal {
+    FrameReady,
+    UpdateTitle(String),
+    StatusNotice(String),
+    ClearStatusNotice,
+    CursorShape(CursorShapePacket),
+    FileUploaded(String),
+    SessionFinished,
+    ReleaseGrab,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) enum UsbCommand {
+    Attach { vid: u16, pid: u16 },
+    DetachSlot(u8),
+    DetachAll,
+}
+
+pub(crate) struct SharedGuiState {
+    pub(crate) latest_frame: Mutex<Option<Arc<DecodedFrame>>>,
+    pub(crate) writer: Mutex<Option<ClientWriter>>,
+    pub(crate) audio: Mutex<Option<Arc<AudioPlayer>>>,
+    pub(crate) mic: Mutex<Option<Arc<AudioCapture>>>,
+    pub(crate) active_usb: Mutex<Vec<(u8, u16, u16, String)>>,
+    pub(crate) transfer_id: Arc<AtomicU32>,
+    pub(crate) clipboard: Arc<ClipboardSync>,
+    pub(crate) metrics: Mutex<SessionMetrics>,
+    pub(crate) stream_size: Mutex<(u16, u16)>,
+    pub(crate) gpu_name: Mutex<String>,
+    pub(crate) live_fps_x10: AtomicU32,
+    pub(crate) latest_rtt_us: AtomicU64,
+    pub(crate) encode_us: AtomicU32,
+    pub(crate) dropped_frames: AtomicU64,
+    pub(crate) tls_active: AtomicBool,
+    pub(crate) codec_id: AtomicU8,
+    pub(crate) monitors: Mutex<Vec<MonitorInfo>>,
+    pub(crate) selected_monitor: AtomicU8,
+    pub(crate) last_error: Mutex<Option<String>>,
+    pub(crate) target_bitrate_kbps: AtomicU32,
+    #[allow(dead_code)]
+    pub(crate) relative_mouse: AtomicBool,
+}
+
+impl SharedGuiState {
+    pub(crate) fn new(width: u16, height: u16) -> Self {
+        Self {
+            latest_frame: Mutex::new(None),
+            writer: Mutex::new(None),
+            audio: Mutex::new(None),
+            mic: Mutex::new(None),
+            active_usb: Mutex::new(Vec::new()),
+            transfer_id: Arc::new(AtomicU32::new(1)),
+            clipboard: Arc::new(ClipboardSync::new()),
+            metrics: Mutex::new(SessionMetrics::new()),
+            stream_size: Mutex::new((width, height)),
+            gpu_name: Mutex::new(String::new()),
+            live_fps_x10: AtomicU32::new(0),
+            latest_rtt_us: AtomicU64::new(0),
+            encode_us: AtomicU32::new(0),
+            dropped_frames: AtomicU64::new(0),
+            tls_active: AtomicBool::new(false),
+            codec_id: AtomicU8::new(VideoCodec::H264 as u8),
+            monitors: Mutex::new(Vec::new()),
+            selected_monitor: AtomicU8::new(0),
+            last_error: Mutex::new(None),
+            target_bitrate_kbps: AtomicU32::new(0),
+            relative_mouse: AtomicBool::new(false),
+        }
+    }
+
+    pub(crate) fn codec_label(&self) -> &'static str {
+        match VideoCodec::try_from(self.codec_id.load(Ordering::Relaxed)) {
+            Ok(VideoCodec::H264) => "H.264",
+            Ok(VideoCodec::Hevc) => "HEVC",
+            Ok(VideoCodec::Av1) => "AV1",
+            Ok(VideoCodec::RawBgra) => "Raw BGRA",
+            Err(_) => "Unknown",
+        }
+    }
+}
+
+pub(crate) fn clamp_even_dimensions(w: u32, h: u32) -> (u16, u16) {
+    let cw = (w.clamp(640, 3840) & !1) as u16;
+    let ch = (h.clamp(480, 2160) & !1) as u16;
+    (cw, ch)
+}
+
+fn send_input_now(shared: &SharedGuiState, ev: &InputEvent) {
+    let writer = shared.writer.lock().ok().and_then(|g| g.clone());
+    if let Some(w) = writer {
+        if w.send_input(ev).is_ok() {
+            if let Ok(mut m) = shared.metrics.lock() {
+                m.input_events_sent += 1;
+            }
+        }
+    }
+}
+
+pub(crate) fn input_sender_worker(
+    rx: mpsc::Receiver<InputEvent>,
+    shared: Arc<SharedGuiState>,
+    stop_flag: Arc<AtomicBool>,
+) {
+    let mut pending: Option<InputEvent> = None;
+    let mut deferred_move: Option<(i32, i32, bool)> = None;
+    let mut last_sent_abs: Option<(i32, i32)> = None;
+    let mut last_move_sent_at = Instant::now() - Duration::from_secs(1);
+
+    let adaptive_interval = |x: i32, y: i32, absolute: bool, last: Option<(i32, i32)>| -> Duration {
+        let dist = if absolute {
+            match last {
+                Some((lx, ly)) => (x - lx).abs() + (y - ly).abs(),
+                None => i32::MAX,
+            }
+        } else {
+            x.abs() + y.abs()
+        };
+        if !absolute || dist >= 4 {
+            Duration::from_micros(1_000) // Gaming / relative / normal motion: up to 1000 Hz
+        } else {
+            Duration::from_micros(2_000) // Micro adjustment: up to 500 Hz
+        }
+    };
+
+    while !stop_flag.load(Ordering::Relaxed) {
+        let wait_dur = if let Some((dx, dy, abs)) = deferred_move {
+            let min_iv = adaptive_interval(dx, dy, abs, last_sent_abs);
+            min_iv.saturating_sub(last_move_sent_at.elapsed())
+        } else {
+            Duration::from_millis(50)
+        };
+
+        let first = match pending.take() {
+            Some(ev) => ev,
+            None => match rx.recv_timeout(wait_dur) {
+                Ok(ev) => ev,
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    if let Some((x, y, absolute)) = deferred_move.take() {
+                        if !absolute || last_sent_abs != Some((x, y)) {
+                            send_input_now(&shared, &InputEvent::MouseMove { x, y, absolute });
+                            if absolute {
+                                last_sent_abs = Some((x, y));
+                            }
+                            last_move_sent_at = Instant::now();
+                        }
+                    }
+                    continue;
+                }
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            },
+        };
+
+        match first {
+            InputEvent::MouseMove {
+                mut x,
+                mut y,
+                mut absolute,
+            } => {
+                while let Ok(next) = rx.try_recv() {
+                    if let InputEvent::MouseMove {
+                        x: nx,
+                        y: ny,
+                        absolute: nabs,
+                    } = next
+                    {
+                        if nabs {
+                            x = nx;
+                            y = ny;
+                            absolute = true;
+                        } else if !absolute {
+                            x = x.saturating_add(nx);
+                            y = y.saturating_add(ny);
+                        } else {
+                            x = nx;
+                            y = ny;
+                            absolute = false;
+                        }
+                    } else {
+                        pending = Some(next);
+                        break;
+                    }
+                }
+                if absolute && last_sent_abs == Some((x, y)) {
+                    continue;
+                }
+                let min_iv = adaptive_interval(x, y, absolute, last_sent_abs);
+                if last_move_sent_at.elapsed() >= min_iv || pending.is_some() {
+                    deferred_move = None;
+                    send_input_now(&shared, &InputEvent::MouseMove { x, y, absolute });
+                    if absolute {
+                        last_sent_abs = Some((x, y));
+                    }
+                    last_move_sent_at = Instant::now();
+                } else {
+                    deferred_move = Some((x, y, absolute));
+                }
+            }
+            InputEvent::MouseWheel { mut dx, mut dy } => {
+                if let Some((mx, my, mabs)) = deferred_move.take() {
+                    if !mabs || last_sent_abs != Some((mx, my)) {
+                        send_input_now(
+                            &shared,
+                            &InputEvent::MouseMove {
+                                x: mx,
+                                y: my,
+                                absolute: mabs,
+                            },
+                        );
+                        if mabs {
+                            last_sent_abs = Some((mx, my));
+                        }
+                        last_move_sent_at = Instant::now();
+                    }
+                }
+                while let Ok(next) = rx.try_recv() {
+                    if let InputEvent::MouseWheel { dx: ndx, dy: ndy } = next {
+                        dx = dx.saturating_add(ndx);
+                        dy = dy.saturating_add(ndy);
+                    } else {
+                        pending = Some(next);
+                        break;
+                    }
+                }
+                send_input_now(&shared, &InputEvent::MouseWheel { dx, dy });
+            }
+            other => {
+                if let Some((mx, my, mabs)) = deferred_move.take() {
+                    if !mabs || last_sent_abs != Some((mx, my)) {
+                        send_input_now(
+                            &shared,
+                            &InputEvent::MouseMove {
+                                x: mx,
+                                y: my,
+                                absolute: mabs,
+                            },
+                        );
+                        if mabs {
+                            last_sent_abs = Some((mx, my));
+                        }
+                        last_move_sent_at = Instant::now();
+                    }
+                }
+                send_input_now(&shared, &other);
+            }
+        }
+    }
+}
+
+fn sync_active_usb(
+    shared: &SharedGuiState,
+    active_slots: &[Option<(u16, u16, String)>; MAX_USB_SLOTS],
+) {
+    if let Ok(mut guard) = shared.active_usb.lock() {
+        guard.clear();
+        for (idx, entry) in active_slots.iter().enumerate() {
+            if let Some((vid, pid, label)) = entry {
+                guard.push((idx as u8, *vid, *pid, label.clone()));
+            }
+        }
+    }
+}
+
+pub(crate) fn network_worker(
+    mut cfg: ClientConfig,
+    shared: Arc<SharedGuiState>,
+    stop_flag: Arc<AtomicBool>,
+    signal_fn: Arc<dyn Fn(ViewerSignal) + Send + Sync>,
+    usb_cmd_rx: mpsc::Receiver<UsbCommand>,
+) -> SessionReport {
+    let mut decoder = FrameDecoder::new();
+    let frame_times = Arc::new(Mutex::new(VecDeque::<Instant>::with_capacity(128)));
+
+    let cb_shared = Arc::clone(&shared);
+    let cb_sig = Arc::clone(&signal_fn);
+    let cb_times = Arc::clone(&frame_times);
+    decoder.set_frame_callback(Arc::new(move |decoded| {
+        let frame = Arc::new(decoded);
+        *cb_shared
+            .latest_frame
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = Some(frame);
+        if let Ok(mut times) = cb_times.lock() {
+            let now = Instant::now();
+            times.push_back(now);
+            let cutoff = now - Duration::from_secs(1);
+            while times.front().is_some_and(|&t| t < cutoff) {
+                times.pop_front();
+            }
+            cb_shared
+                .live_fps_x10
+                .store((times.len() as u32) * 10, Ordering::Relaxed);
+        }
+        cb_sig(ViewerSignal::FrameReady);
+    }));
+
+    let mut last_ack: Option<AuthAck> = None;
+    let mut compute_report: Option<ComputeVerifyReport> = None;
+    let mut final_error: Option<String> = None;
+    let mut backoff_ms: u64 = 250;
+    let ping_interval = Duration::from_millis(cfg.ping_interval_ms);
+    let mut initial_uploads_done = false;
+    let mut dropped_offset: u64 = 0;
+
+    'outer: while !stop_flag.load(Ordering::Relaxed) {
+        let mut conn = match ClientConnection::connect(&cfg) {
+            Ok(c) => {
+                backoff_ms = 250;
+                if let Ok(mut err) = shared.last_error.lock() {
+                    *err = None;
+                }
+                c
+            }
+            Err(e) => {
+                let err_msg = e.to_string();
+                if let Ok(mut err) = shared.last_error.lock() {
+                    *err = Some(err_msg.clone());
+                }
+                if cfg.auto_reconnect && e.is_transient() && !stop_flag.load(Ordering::Relaxed) {
+                    log::warn!("connect failed ({err_msg}); retrying in {backoff_ms} ms");
+                    if let Ok(mut m) = shared.metrics.lock() {
+                        m.reconnects += 1;
+                    }
+                    signal_fn(ViewerSignal::UpdateTitle(format!(
+                        "InfiniGPU - Reconnecting to {}...",
+                        cfg.endpoint()
+                    )));
+                    thread::sleep(Duration::from_millis(backoff_ms));
+                    backoff_ms = (backoff_ms * 2).min(5000);
+                    continue 'outer;
+                }
+                signal_fn(ViewerSignal::UpdateTitle(format!(
+                    "InfiniGPU - Connection failed: {err_msg}"
+                )));
+                final_error = Some(err_msg);
+                break 'outer;
+            }
+        };
+
+        let ack = conn.ack.clone();
+        // Store opaque session_token so transient TCP drops can reconnect after the single-use ticket is consumed.
+        if let Some(ref tok) = ack.session_token {
+            if !tok.is_empty() {
+                cfg.session_token = Some(tok.clone());
+            }
+        }
+        shared.tls_active.store(conn.tls_active, Ordering::Relaxed);
+        shared.codec_id.store(ack.codec as u8, Ordering::Relaxed);
+        if let Ok(mut g) = shared.gpu_name.lock() {
+            *g = ack.gpu_name.clone();
+        }
+        last_ack = Some(ack.clone());
+        if let Ok(mut sz) = shared.stream_size.lock() {
+            *sz = (ack.width, ack.height);
+        }
+        if let Ok(mut w) = shared.writer.lock() {
+            *w = Some(conn.writer.clone());
+        }
+        if let Ok(mut a) = shared.audio.lock() {
+            *a = Some(conn.audio.clone());
+        }
+
+        let mic_capture = AudioCapture::start(cfg.mic_enabled, conn.writer.clone());
+        if let Ok(mut m) = shared.mic.lock() {
+            *m = Some(Arc::clone(&mic_capture));
+        }
+
+        let mut usb_mgr = UsbRedirManager::new();
+        let mut active_usb_slots: [Option<(u16, u16, String)>; MAX_USB_SLOTS] = Default::default();
+        for (idx, &(vid, pid)) in cfg.usb_devices.iter().take(MAX_USB_SLOTS).enumerate() {
+            match usb_mgr.attach(idx as u8, vid, pid, conn.writer.clone()) {
+                Ok(label) => {
+                    log::info!("Redirecting USB {vid:04x}:{pid:04x} ({label}) on slot {idx}");
+                    active_usb_slots[idx] = Some((vid, pid, label));
+                }
+                Err(e) => {
+                    log::warn!("Failed to redirect USB {vid:04x}:{pid:04x} on slot {idx}: {e}");
+                }
+            }
+        }
+        sync_active_usb(&shared, &active_usb_slots);
+        if cfg.usb_devices.len() > MAX_USB_SLOTS {
+            log::warn!(
+                "Only the first {MAX_USB_SLOTS} --usb devices are redirected ({} requested)",
+                cfg.usb_devices.len()
+            );
+        }
+
+        if !initial_uploads_done && !cfg.upload_paths.is_empty() {
+            initial_uploads_done = true;
+            let paths = cfg.upload_paths.clone();
+            let writer = conn.writer.clone();
+            let transfer_id = Arc::clone(&shared.transfer_id);
+            let sig = Arc::clone(&signal_fn);
+            let _ = thread::Builder::new()
+                .name("infinigpu-cli-upload".into())
+                .spawn(move || {
+                    let mut total_files = 0usize;
+                    for p in &paths {
+                        match upload_path(p, None, &transfer_id, &writer) {
+                            Ok(n) => total_files += n,
+                            Err(e) => log::warn!("--upload '{}' failed: {e}", p.display()),
+                        }
+                    }
+                    if total_files > 0 {
+                        sig(ViewerSignal::StatusNotice(format!(
+                            "Uploaded {total_files} file(s)"
+                        )));
+                    }
+                });
+        }
+
+        let _dir_watcher = cfg.share_dir.as_ref().map(|dir| {
+            DirShareWatcher::start(
+                dir.clone(),
+                Arc::clone(&shared.transfer_id),
+                conn.writer.clone(),
+            )
+        });
+
+        signal_fn(ViewerSignal::UpdateTitle(format!(
+            "InfiniGPU - {} ({:?} {}x{}@{}fps)",
+            ack.gpu_name, ack.codec, ack.width, ack.height, ack.fps
+        )));
+        signal_fn(ViewerSignal::StatusNotice(
+            "Shortcuts: Ctrl+Shift+M Mic · Ctrl+Shift+U USB · Ctrl+Shift+O Upload · Drag&Drop"
+                .to_string(),
+        ));
+
+        if cfg.verify_compute && compute_report.is_none() {
+            let mut local_metrics = shared
+                .metrics
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .clone();
+            let cv = run_compute_verification(&conn, &mut local_metrics, cfg.preferred_gpu);
+            *shared.metrics.lock().unwrap_or_else(|p| p.into_inner()) = local_metrics;
+            compute_report = Some(cv);
+        }
+
+        if conn.writer.send_ping().is_ok() {
+            if let Ok(mut m) = shared.metrics.lock() {
+                m.pings_sent += 1;
+            }
+        }
+        let mut last_ping = Instant::now();
+        let mut last_bitrate_feedback = Instant::now();
+        let mut last_feedback_dropped: u64 = 0;
+
+        loop {
+            if stop_flag.load(Ordering::Relaxed) {
+                conn.close();
+                break 'outer;
+            }
+
+            while let Ok(cmd) = usb_cmd_rx.try_recv() {
+                match cmd {
+                    UsbCommand::Attach { vid, pid } => {
+                        let already_attached = active_usb_slots
+                            .iter()
+                            .flatten()
+                            .any(|(v, p, _)| *v == vid && *p == pid);
+                        if already_attached {
+                            signal_fn(ViewerSignal::StatusNotice(format!(
+                                "USB {vid:04x}:{pid:04x} already attached"
+                            )));
+                        } else if let Some(slot_idx) =
+                            active_usb_slots.iter().position(|s| s.is_none())
+                        {
+                            match usb_mgr.attach(slot_idx as u8, vid, pid, conn.writer.clone()) {
+                                Ok(label) => {
+                                    log::info!(
+                                        "Attached USB {vid:04x}:{pid:04x} ({label}) mid-session on slot {slot_idx}"
+                                    );
+                                    active_usb_slots[slot_idx] = Some((vid, pid, label.clone()));
+                                    sync_active_usb(&shared, &active_usb_slots);
+                                    signal_fn(ViewerSignal::StatusNotice(format!(
+                                        "USB attached: {label} (slot {slot_idx})"
+                                    )));
+                                }
+                                Err(e) => {
+                                    log::warn!(
+                                        "Mid-session USB attach failed for {vid:04x}:{pid:04x}: {e}"
+                                    );
+                                    signal_fn(ViewerSignal::StatusNotice(format!(
+                                        "USB attach failed: {e}"
+                                    )));
+                                }
+                            }
+                        } else {
+                            signal_fn(ViewerSignal::StatusNotice(format!(
+                                "All {MAX_USB_SLOTS} USB slots in use — detach one first"
+                            )));
+                        }
+                    }
+                    UsbCommand::DetachSlot(slot) => {
+                        usb_mgr.detach(slot);
+                        if (slot as usize) < MAX_USB_SLOTS {
+                            active_usb_slots[slot as usize] = None;
+                        }
+                        sync_active_usb(&shared, &active_usb_slots);
+                        log::info!("Detached USB device on slot {slot} mid-session");
+                        signal_fn(ViewerSignal::StatusNotice(format!(
+                            "USB detached (slot {slot})"
+                        )));
+                    }
+                    UsbCommand::DetachAll => {
+                        usb_mgr.detach_all();
+                        active_usb_slots = Default::default();
+                        sync_active_usb(&shared, &active_usb_slots);
+                        log::info!("Detached all active USB devices mid-session");
+                        signal_fn(ViewerSignal::StatusNotice(
+                            "All USB devices detached".to_string(),
+                        ));
+                    }
+                }
+            }
+
+            if last_ping.elapsed() >= ping_interval {
+                if conn.writer.send_ping().is_ok() {
+                    if let Ok(mut m) = shared.metrics.lock() {
+                        m.pings_sent += 1;
+                    }
+                }
+                last_ping = Instant::now();
+            }
+
+            let conn_dropped = conn.dropped_frames.load(Ordering::Relaxed);
+            shared
+                .dropped_frames
+                .store(dropped_offset.saturating_add(conn_dropped), Ordering::Relaxed);
+
+            if last_bitrate_feedback.elapsed() >= Duration::from_millis(500) {
+                let dropped_delta = conn_dropped
+                    .saturating_sub(last_feedback_dropped)
+                    .min(u32::MAX as u64) as u32;
+                last_feedback_dropped = conn_dropped;
+                let feedback = BitrateFeedback {
+                    target_kbps: shared.target_bitrate_kbps.load(Ordering::Relaxed),
+                    dropped_frames: dropped_delta,
+                    rtt_us: shared.latest_rtt_us.load(Ordering::Relaxed),
+                };
+                let _ = conn.writer.send_bitrate_feedback(&feedback);
+                last_bitrate_feedback = Instant::now();
+            }
+
+            match conn.rx.recv_timeout(Duration::from_millis(50)) {
+                Ok(ServerEvent::VideoFrame(pkt)) => {
+                    shared.encode_us.store(pkt.encode_us, Ordering::Relaxed);
+                    shared.codec_id.store(pkt.codec as u8, Ordering::Relaxed);
+                    let valid = validate_video_packet(&pkt).is_ok();
+                    let frames_now = {
+                        let mut m = shared.metrics.lock().unwrap_or_else(|p| p.into_inner());
+                        m.record_frame(&pkt, valid);
+                        m.frames_received
+                    };
+                    if let Ok(mut sz) = shared.stream_size.lock() {
+                        *sz = (pkt.width, pkt.height);
+                    }
+                    let _ = decoder.decode(&pkt);
+                    if let Some(limit) = cfg.target_frames {
+                        if frames_now >= limit {
+                            conn.close();
+                            break 'outer;
+                        }
+                    }
+                }
+                Ok(ServerEvent::CursorShape(pkt)) => {
+                    signal_fn(ViewerSignal::CursorShape(pkt));
+                }
+                Ok(ServerEvent::ClipboardUpdate(text)) => {
+                    shared.clipboard.apply_from_guest(text);
+                }
+                Ok(ServerEvent::ClipboardData(payload)) => {
+                    shared.clipboard.apply_payload_from_guest(payload);
+                }
+                Ok(ServerEvent::MonitorLayout(layout)) => {
+                    if let Ok(mut mons) = shared.monitors.lock() {
+                        *mons = layout.monitors;
+                        let current = shared.selected_monitor.load(Ordering::Relaxed);
+                        if !mons.is_empty() && !mons.iter().any(|m| m.id == current) {
+                            let fallback = mons
+                                .iter()
+                                .find(|m| m.primary)
+                                .map(|m| m.id)
+                                .unwrap_or(mons[0].id);
+                            shared.selected_monitor.store(fallback, Ordering::Relaxed);
+                        }
+                    }
+                }
+                Ok(ServerEvent::FileTransferAck(ack)) => {
+                    if ack.ok {
+                        log::info!(
+                            "File transfer #{} completed: {} ({})",
+                            ack.transfer_id,
+                            ack.guest_path.as_deref().unwrap_or("/mnt/client-share"),
+                            ack.message
+                        );
+                        let short = ack
+                            .guest_path
+                            .as_deref()
+                            .and_then(|p| p.rsplit('/').next())
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or("file");
+                        let guest_path = ack
+                            .guest_path
+                            .clone()
+                            .unwrap_or_else(|| "/mnt/client-share".to_string());
+                        signal_fn(ViewerSignal::FileUploaded(guest_path));
+                        signal_fn(ViewerSignal::StatusNotice(format!("Uploaded {short}")));
+                    } else if ack.message != "cancelled" {
+                        log::warn!(
+                            "File transfer #{} failed: {}",
+                            ack.transfer_id,
+                            ack.message
+                        );
+                        signal_fn(ViewerSignal::StatusNotice(format!(
+                            "Upload error: {}",
+                            ack.message
+                        )));
+                    }
+                }
+                Ok(ServerEvent::UsbRedirControl(ctrl)) => {
+                    log::info!(
+                        "USB redir control from host: slot={} action={:?} vid={:?} pid={:?} label={:?}",
+                        ctrl.slot,
+                        ctrl.action,
+                        ctrl.vendor_id,
+                        ctrl.product_id,
+                        ctrl.label
+                    );
+                }
+                Ok(ServerEvent::UsbRedirData { slot, data }) => {
+                    usb_mgr.handle_host_data(slot, &data);
+                }
+                Ok(ServerEvent::Pong { pong, received_us }) => {
+                    let rtt = received_us.saturating_sub(pong.client_ts_us);
+                    shared.latest_rtt_us.store(rtt, Ordering::Relaxed);
+                    if let Ok(mut m) = shared.metrics.lock() {
+                        m.record_rtt(rtt);
+                    }
+                }
+                Ok(ServerEvent::GpuRpcResponse(_)) => {}
+                Ok(ServerEvent::Disconnected(reason)) => {
+                    dropped_offset =
+                        dropped_offset.saturating_add(conn.dropped_frames.load(Ordering::Relaxed));
+                    if let Ok(mut w) = shared.writer.lock() {
+                        *w = None;
+                    }
+                    if stop_flag.load(Ordering::Relaxed) {
+                        break 'outer;
+                    }
+                    if cfg.auto_reconnect {
+                        log::warn!("disconnected ({reason}); reconnecting in {backoff_ms} ms");
+                        if let Ok(mut m) = shared.metrics.lock() {
+                            m.reconnects += 1;
+                        }
+                        thread::sleep(Duration::from_millis(backoff_ms));
+                        backoff_ms = (backoff_ms * 2).min(5000);
+                        continue 'outer;
+                    }
+                    final_error = Some(format!("disconnected: {reason}"));
+                    break 'outer;
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    if !stop_flag.load(Ordering::Relaxed) && !cfg.auto_reconnect {
+                        final_error = Some("connection closed".to_string());
+                    }
+                    break 'outer;
+                }
+            }
+        }
+    }
+
+    if let Ok(mut w) = shared.writer.lock() {
+        *w = None;
+    }
+    if let Ok(mut a) = shared.audio.lock() {
+        *a = None;
+    }
+    if let Ok(mut m) = shared.mic.lock() {
+        *m = None;
+    }
+    if let Ok(mut u) = shared.active_usb.lock() {
+        u.clear();
+    }
+    signal_fn(ViewerSignal::SessionFinished);
+
+    let metrics = shared
+        .metrics
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .clone();
+    SessionReport::from_session(
+        cfg.endpoint(),
+        "gui",
+        cfg.vm_id,
+        last_ack.as_ref(),
+        &metrics,
+        compute_report,
+        final_error,
+    )
+}

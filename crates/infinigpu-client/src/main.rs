@@ -2,14 +2,17 @@ mod api;
 mod audio;
 mod cli;
 mod clipboard;
+mod config;
 mod decoder;
 mod dialogs;
 mod files;
+mod gpui_launcher;
 mod gpui_viewer;
 mod grab;
 mod gui;
 mod launcher;
 mod protocol;
+mod session;
 mod stats;
 mod ui;
 mod usb;
@@ -131,6 +134,8 @@ pub fn run_headless(cfg: &ClientConfig) -> SessionReport {
             Ok(ServerEvent::GpuRpcResponse(_))
             | Ok(ServerEvent::CursorShape(_))
             | Ok(ServerEvent::ClipboardUpdate(_))
+            | Ok(ServerEvent::ClipboardData(_))
+            | Ok(ServerEvent::MonitorLayout(_))
             | Ok(ServerEvent::FileTransferAck(_))
             | Ok(ServerEvent::UsbRedirControl(_))
             | Ok(ServerEvent::UsbRedirData { .. }) => {}
@@ -232,11 +237,17 @@ fn main() -> ExitCode {
     };
 
     if cfg.launch_picker && display_available() {
-        return match launcher::run_launcher(cfg) {
+        return match gpui_launcher::run_gpui_launcher(cfg.clone()) {
             Ok(()) => ExitCode::SUCCESS,
             Err(e) => {
-                eprintln!("error: {e}");
-                ExitCode::FAILURE
+                log::warn!("GPUI launcher initialization failed ({e}); falling back to winit launcher");
+                match launcher::run_launcher(cfg) {
+                    Ok(()) => ExitCode::SUCCESS,
+                    Err(e2) => {
+                        eprintln!("error: {e2}");
+                        ExitCode::FAILURE
+                    }
+                }
             }
         };
     }
@@ -318,6 +329,7 @@ mod tests {
                 height: 720,
                 fps: 60,
                 error: None,
+                session_token: None,
             };
             Frame::json(MsgType::AuthAck, 1, &ack)
                 .unwrap()
@@ -423,6 +435,10 @@ mod tests {
             port,
             ticket: "test-ticket".into(),
             vm_id: "vm-test-1".into(),
+            vm_name: None,
+            allow_plaintext: true,
+            initial_server_url: None,
+            session_token: None,
             preferred_gpu: Some(0),
             preferred_codec: Some(VideoCodec::H264),
             width: Some(1280),

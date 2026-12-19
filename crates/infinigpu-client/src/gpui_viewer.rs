@@ -1,16 +1,18 @@
+use crate::audio::{list_input_devices, list_output_devices};
 use crate::cli::ClientConfig;
-use crate::clipboard::ClipboardSync;
+use crate::config::{load_saved_config, save_client_config};
 use crate::decoder::DecodedFrame;
 use crate::dialogs::{pick_directory, pick_file};
 use crate::files::{
-    upload_path_cancelable, DirShareEvent, DirShareWatcher, FOLDER_TOO_LARGE_MSG,
+    upload_path_with_progress, DirShareEvent, DirShareWatcher, UploadProgress, FOLDER_TOO_LARGE_MSG,
 };
-use crate::gui::{
-    clamp_even_dimensions, input_sender_worker, network_worker, SharedGuiState, UsbCommand,
-    ViewerSignal,
+use crate::grab::KeyboardGrabber;
+use crate::session::{
+    clamp_even_dimensions, format_status_notice, input_sender_worker, network_worker,
+    SharedGuiState, UsbCommand, ViewerSignal,
 };
-use crate::stats::{SessionMetrics, SessionReport};
-use crate::usb::{list_usb_devices, UsbDeviceInfo, MAX_USB_SLOTS};
+use crate::stats::SessionReport;
+use crate::usb::{list_usb_devices, UsbDeviceInfo};
 use gpui::{
     div, img, prelude::*, px, rgb, rgba, size, App, Bounds, Context, ExternalPaths, FocusHandle,
     KeyDownEvent, KeyUpEvent, Modifiers, ModifiersChangedEvent, MouseButton, MouseDownEvent,
@@ -20,13 +22,13 @@ use gpui::{
 };
 use gpui_platform::application;
 use image::{Frame as ImageFrame, RgbaImage};
-use infinigpu_proto::InputEvent;
+use infinigpu_proto::{InputEvent, MAX_USB_SLOTS};
 use smallvec::smallvec;
 use std::collections::HashSet;
 use std::future::Future;
 use std::path::PathBuf;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::task::{Context as TaskContext, Poll, Waker};
 use std::thread::{self, JoinHandle};
@@ -35,7 +37,8 @@ use std::time::{Duration, Instant};
 /// Configuration for the GPUI interactive viewer window.
 pub type ViewerConfig = ClientConfig;
 
-// Harbor dark palette
+#[cfg(test)]
+use crate::session::LIBUSB_ACCESS_FRIENDLY_MSG;
 const BG_APP: u32 = 0x0c0e14;
 const BG_SURFACE: u32 = 0x141722;
 const BG_ELEVATED: u32 = 0x1c2030;
@@ -53,6 +56,9 @@ const TEXT_SECONDARY: u32 = 0x94a3b8;
 const TEXT_MUTED: u32 = 0x64748b;
 
 const TOP_BAR_HEIGHT: f32 = 38.0;
+const AUTO_HIDE_DELAY: Duration = Duration::from_secs(3);
+const BAR_REVEAL_ZONE_Y: f32 = 8.0;
+const BAR_HOVER_ZONE_Y: f32 = 56.0;
 const TOAST_DURATION: Duration = Duration::from_secs(4);
 const RESIZE_DEBOUNCE: Duration = Duration::from_millis(220);
 const MAX_RECENT_UPLOADS: usize = 12;
@@ -62,20 +68,12 @@ const RESOLUTION_PRESETS: &[(&str, u16, u16)] = &[
     ("1920 × 1080 (Full HD)", 1920, 1080),
     ("2560 × 1440 (QHD)", 2560, 1440),
 ];
-const LIBUSB_ACCESS_FRIENDLY_MSG: &str = "USB permission denied — run ./infinigpu/scripts/install-usb-udev-rules.sh once in your terminal, then click Connect again.";
-
-fn format_status_notice(msg: String) -> String {
-    if msg.contains("LIBUSB_ERROR_ACCESS") {
-        LIBUSB_ACCESS_FRIENDLY_MSG.to_string()
-    } else {
-        msg
-    }
-}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ActivePopover {
     None,
     Usb,
+    Audio,
     Files,
     Display,
 }
@@ -83,10 +81,15 @@ enum ActivePopover {
 #[derive(Debug, Clone)]
 enum UiBgEvent {
     UsbDevicesScanned(Vec<UsbDeviceInfo>),
+    AudioDevicesScanned {
+        outputs: Vec<String>,
+        inputs: Vec<String>,
+    },
     FilePickedForUpload(PathBuf),
     DirShareSelected(PathBuf),
     DirShareStatus(DirShareEvent),
     FileUploadedLocal(String),
+    UploadProgress(UploadProgress),
     UploadFinished {
         cancel: Arc<AtomicBool>,
         toast: Option<String>,
@@ -94,6 +97,7 @@ enum UiBgEvent {
     Toast(String),
     ClearFilePicker,
     ClearDirPicker,
+    ReleaseGrab,
 }
 
 /// Lightweight single-consumer async wakeup primitive (zero extra crate deps).
@@ -330,6 +334,7 @@ impl SessionRuntime {
 struct GpuiViewer {
     vm_label: String,
     shared: Arc<SharedGuiState>,
+    stop_flag: Arc<AtomicBool>,
     input_tx: mpsc::Sender<InputEvent>,
     usb_cmd_tx: mpsc::Sender<UsbCommand>,
     signal_rx: mpsc::Receiver<ViewerSignal>,
@@ -346,17 +351,31 @@ struct GpuiViewer {
 
     // Toolbar & popovers
     bar_collapsed: bool,
+    bar_pinned: bool,
+    last_bar_activity: Instant,
+    cursor_over_bar: bool,
+    hud_visible: bool,
     popover: ActivePopover,
     mic_enabled: bool,
+    audio_muted: bool,
+    grabber: KeyboardGrabber,
 
     // USB state
     usb_devices: Vec<UsbDeviceInfo>,
     usb_scanning: bool,
 
+    // Audio device selection state
+    audio_outputs: Vec<String>,
+    audio_inputs: Vec<String>,
+    audio_scanning: bool,
+    selected_output_device: Option<String>,
+    selected_input_device: Option<String>,
+
     // Files & folder share state
     active_dir_share: Option<(PathBuf, DirShareWatcher)>,
     upload_cancel: Option<Arc<AtomicBool>>,
     uploading_active: bool,
+    upload_progress: Option<UploadProgress>,
     recent_uploads: Vec<String>,
     file_picker_open: Arc<AtomicBool>,
     dir_picker_open: Arc<AtomicBool>,
@@ -381,6 +400,7 @@ impl GpuiViewer {
     fn new(
         cfg: &ClientConfig,
         shared: Arc<SharedGuiState>,
+        stop_flag: Arc<AtomicBool>,
         input_tx: mpsc::Sender<InputEvent>,
         usb_cmd_tx: mpsc::Sender<UsbCommand>,
         signal_rx: mpsc::Receiver<ViewerSignal>,
@@ -397,11 +417,19 @@ impl GpuiViewer {
             wakeup: Arc::clone(&wakeup),
         };
 
-        let vm_label = if cfg.vm_id.is_empty() {
-            cfg.endpoint()
-        } else {
-            cfg.vm_id.clone()
-        };
+        let vm_label = cfg
+            .vm_name
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .map(ToString::to_string)
+            .unwrap_or_else(|| {
+                if cfg.vm_id.is_empty() {
+                    cfg.endpoint()
+                } else {
+                    cfg.vm_id.clone()
+                }
+            });
+        let saved_cfg = load_saved_config();
 
         let bounds_sub = cx.observe_window_bounds(window, |this, window, cx| {
             this.schedule_resize_from_window(window);
@@ -413,6 +441,9 @@ impl GpuiViewer {
                 this.sync_host_clipboard();
             } else {
                 this.release_all_keys();
+                if this.grabber.is_active() || this.grabber.is_mouse_active() {
+                    this.grabber.release(None);
+                }
             }
             cx.notify();
         });
@@ -476,6 +507,19 @@ impl GpuiViewer {
                             }
                         }
                     }
+                    if !viewer.bar_pinned
+                        && !viewer.bar_collapsed
+                        && viewer.popover == ActivePopover::None
+                        && !viewer.cursor_over_bar
+                    {
+                        let elapsed = now.saturating_duration_since(viewer.last_bar_activity);
+                        if elapsed >= AUTO_HIDE_DELAY {
+                            viewer.bar_collapsed = true;
+                            dirty = true;
+                        } else {
+                            sleep_dur = sleep_dur.min(AUTO_HIDE_DELAY - elapsed);
+                        }
+                    }
                     if dirty {
                         cx.notify();
                     }
@@ -496,6 +540,7 @@ impl GpuiViewer {
         let mut viewer = Self {
             vm_label,
             shared,
+            stop_flag,
             input_tx,
             usb_cmd_tx,
             signal_rx,
@@ -507,13 +552,25 @@ impl GpuiViewer {
             current_render_image: None,
             connected: false,
             bar_collapsed: false,
+            bar_pinned: saved_cfg.toolbar_pinned,
+            last_bar_activity: Instant::now(),
+            cursor_over_bar: false,
+            hud_visible: false,
             popover: ActivePopover::None,
             mic_enabled: cfg.mic_enabled,
+            audio_muted: false,
+            grabber: KeyboardGrabber::new(),
             usb_devices: Vec::new(),
             usb_scanning: false,
+            audio_outputs: Vec::new(),
+            audio_inputs: Vec::new(),
+            audio_scanning: false,
+            selected_output_device: None,
+            selected_input_device: None,
             active_dir_share: None,
             upload_cancel: None,
             uploading_active: false,
+            upload_progress: None,
             recent_uploads: Vec::new(),
             file_picker_open: Arc::new(AtomicBool::new(false)),
             dir_picker_open: Arc::new(AtomicBool::new(false)),
@@ -531,6 +588,11 @@ impl GpuiViewer {
 
         // Kick off an initial background USB scan so the menu is immediately populated.
         viewer.rescan_usb_devices();
+        // Wire input channel & optional tablet/stylus listener (no-op if unsupported).
+        viewer.grabber.set_input_tx(viewer.input_tx.clone());
+        viewer
+            .grabber
+            .start_tablet_listener(window, viewer.input_tx.clone());
         // Sync initial viewport size once connected (important on Wayland/Niri when opened tiled).
         viewer.schedule_resize_from_window(window);
         viewer
@@ -578,6 +640,12 @@ impl GpuiViewer {
                 ViewerSignal::UpdateTitle(title) => {
                     if !title.contains("Reconnecting") && !title.contains("Connecting") {
                         self.connected = true;
+                        // Resync mute flag after a fresh reconnect creates a new AudioPlayer.
+                        if let Ok(guard) = self.shared.audio.lock() {
+                            if let Some(audio) = guard.as_ref() {
+                                self.audio_muted = audio.is_muted();
+                            }
+                        }
                     }
                     dirty = true;
                 }
@@ -599,7 +667,15 @@ impl GpuiViewer {
                     self.record_recent_upload(guest_path);
                     dirty = true;
                 }
-                ViewerSignal::CursorShape(_) | ViewerSignal::ReleaseGrab => {}
+                ViewerSignal::CursorShape(_) => {}
+                ViewerSignal::ReleaseGrab => {
+                    if self.grabber.is_active() || self.grabber.is_mouse_active() {
+                        self.release_all_keys();
+                        self.grabber.release(None);
+                        self.show_toast("Input capture released");
+                        dirty = true;
+                    }
+                }
                 ViewerSignal::SessionFinished => {
                     self.session_finished = true;
                     self.connected = false;
@@ -627,14 +703,19 @@ impl GpuiViewer {
                 UiBgEvent::FileUploadedLocal(guest_path) => {
                     self.record_recent_upload(guest_path);
                 }
+                UiBgEvent::UploadProgress(prog) => {
+                    self.upload_progress = Some(prog);
+                }
                 UiBgEvent::UploadFinished { cancel, toast } => {
                     if let Some(active) = &self.upload_cancel {
                         if Arc::ptr_eq(active, &cancel) {
                             self.upload_cancel = None;
                             self.uploading_active = false;
+                            self.upload_progress = None;
                         }
                     } else {
                         self.uploading_active = false;
+                        self.upload_progress = None;
                     }
                     if let Some(msg) = toast {
                         self.show_toast(msg);
@@ -648,6 +729,18 @@ impl GpuiViewer {
                 }
                 UiBgEvent::ClearDirPicker => {
                     self.dir_picker_open.store(false, Ordering::Release);
+                }
+                UiBgEvent::ReleaseGrab => {
+                    if self.grabber.is_active() || self.grabber.is_mouse_active() {
+                        self.release_all_keys();
+                        self.grabber.release(None);
+                        self.show_toast("Input capture released");
+                    }
+                }
+                UiBgEvent::AudioDevicesScanned { outputs, inputs } => {
+                    self.audio_outputs = outputs;
+                    self.audio_inputs = inputs;
+                    self.audio_scanning = false;
                 }
             }
         }
@@ -697,11 +790,8 @@ impl GpuiViewer {
     }
 
     fn canvas_top_offset(&self) -> f32 {
-        if self.bar_collapsed {
-            0.0
-        } else {
-            TOP_BAR_HEIGHT
-        }
+        // The toolbar floats over the canvas so showing/hiding it never triggers stream resize.
+        0.0
     }
 
     fn is_writer_ready(&self) -> bool {
@@ -834,6 +924,7 @@ impl GpuiViewer {
                 .spawn(move || drop(watcher));
         }
         self.uploading_active = false;
+        self.upload_progress = None;
         self.show_toast("Transfer cancelled");
     }
 
@@ -885,8 +976,17 @@ impl GpuiViewer {
         let _ = thread::Builder::new()
             .name("infinigpu-file-upload".into())
             .spawn(move || {
-                let toast = match upload_path_cancelable(&path, None, &transfer_id, &writer, &cancel)
-                {
+                let tx_prog = tx.clone();
+                let toast = match upload_path_with_progress(
+                    &path,
+                    None,
+                    &transfer_id,
+                    &writer,
+                    &cancel,
+                    move |prog| {
+                        let _ = tx_prog.send(UiBgEvent::UploadProgress(prog));
+                    },
+                ) {
                     Ok(count) => {
                         let _ = tx.send(UiBgEvent::FileUploadedLocal(format!(
                             "/mnt/client-share/{name}"
@@ -1040,7 +1140,17 @@ impl GpuiViewer {
                         .and_then(|n| n.to_str())
                         .unwrap_or("file")
                         .to_string();
-                    match upload_path_cancelable(path, None, &transfer_id, &writer, &cancel) {
+                    let tx_prog = tx.clone();
+                    match upload_path_with_progress(
+                        path,
+                        None,
+                        &transfer_id,
+                        &writer,
+                        &cancel,
+                        move |prog| {
+                            let _ = tx_prog.send(UiBgEvent::UploadProgress(prog));
+                        },
+                    ) {
                         Ok(n) => {
                             total += n;
                             let _ = tx.send(UiBgEvent::FileUploadedLocal(format!(
@@ -1075,16 +1185,232 @@ impl GpuiViewer {
             });
     }
 
-    fn handle_key_down(&mut self, ev: &KeyDownEvent, _window: &mut Window, cx: &mut Context<Self>) {
-        if ev.keystroke.key == "escape" && self.popover != ActivePopover::None {
+    fn touch_bar(&mut self) {
+        self.last_bar_activity = Instant::now();
+        self.bar_collapsed = false;
+    }
+
+    fn toggle_pin(&mut self) {
+        self.bar_pinned = !self.bar_pinned;
+        self.last_bar_activity = Instant::now();
+        let pinned = self.bar_pinned;
+        let _ = thread::Builder::new()
+            .name("infinigpu-save-cfg".into())
+            .spawn(move || {
+                let mut saved = load_saved_config();
+                saved.toolbar_pinned = pinned;
+                save_client_config(&saved);
+            });
+        self.show_toast(if self.bar_pinned {
+            "Toolbar pinned"
+        } else {
+            "Toolbar unpinned (auto-hide after 3s)"
+        });
+    }
+
+    fn toggle_audio_mute(&mut self) {
+        let muted_opt = self
+            .shared
+            .audio
+            .lock()
+            .ok()
+            .and_then(|g| g.as_ref().map(|a| a.toggle_mute()));
+        if let Some(muted) = muted_opt {
+            self.audio_muted = muted;
+            self.show_toast(if muted {
+                "Audio muted"
+            } else {
+                "Audio unmuted"
+            });
+        }
+    }
+
+    fn toggle_grab(&mut self, window: &Window) {
+        if self.grabber.is_active() {
+            self.release_all_keys();
+            self.grabber.release(None);
+            self.show_toast("Input capture released");
+        } else {
+            let tx = self.input_tx.clone();
+            let ui_tx = Mutex::new(self.ui_bg_tx.clone());
+            let on_release = Arc::new(move || {
+                if let Ok(sender) = ui_tx.lock() {
+                    let _ = sender.send(UiBgEvent::ReleaseGrab);
+                }
+            });
+            self.grabber.acquire_with_handles(window, tx, on_release);
+            self.show_toast("Keyboard captured — press Ctrl+Alt+G to release");
+        }
+        self.touch_bar();
+    }
+
+    fn rescan_audio_devices(&mut self) {
+        if self.audio_scanning {
+            return;
+        }
+        self.audio_scanning = true;
+        if let Some(cur_out) = self
+            .shared
+            .audio
+            .lock()
+            .ok()
+            .and_then(|g| g.as_ref().and_then(|a| a.current_device_name()))
+        {
+            self.selected_output_device = Some(cur_out);
+        }
+        if let Some(cur_in) = self
+            .shared
+            .mic
+            .lock()
+            .ok()
+            .and_then(|g| g.as_ref().and_then(|m| m.current_device_name()))
+        {
+            self.selected_input_device = Some(cur_in);
+        }
+        let ui_tx = self.ui_bg_tx.clone();
+        let _ = thread::Builder::new()
+            .name("infinigpu-audio-scan".into())
+            .spawn(move || {
+                let outputs = list_output_devices();
+                let inputs = list_input_devices();
+                let _ = ui_tx.send(UiBgEvent::AudioDevicesScanned { outputs, inputs });
+            });
+    }
+
+    fn select_output_device(&mut self, name: Option<String>) {
+        self.selected_output_device = name.clone();
+        let label = name
+            .as_deref()
+            .unwrap_or("System Default")
+            .to_string();
+        if let Some(audio) = self.shared.audio.lock().ok().and_then(|g| g.clone()) {
+            let _ = thread::Builder::new()
+                .name("infinigpu-audio-out".into())
+                .spawn(move || audio.set_output_device(name));
+        }
+        self.show_toast(format!("Audio output: {label}"));
+    }
+
+    fn select_input_device(&mut self, name: Option<String>) {
+        self.selected_input_device = name.clone();
+        let label = name
+            .as_deref()
+            .unwrap_or("System Default")
+            .to_string();
+        if let Some(mic) = self.shared.mic.lock().ok().and_then(|g| g.clone()) {
+            let _ = thread::Builder::new()
+                .name("infinigpu-audio-in".into())
+                .spawn(move || mic.set_input_device(name));
+        }
+        self.show_toast(format!("Microphone: {label}"));
+    }
+
+    fn toggle_relative_mouse(&mut self) {
+        let next = !self.grabber.is_relative_mouse();
+        self.grabber.set_relative_mouse(next);
+        self.shared.relative_mouse.store(next, Ordering::Relaxed);
+        self.show_toast(if next {
+            "Relative mouse enabled (FPS / 3D mode)"
+        } else {
+            "Relative mouse disabled (absolute mode)"
+        });
+        self.touch_bar();
+    }
+
+    fn toggle_mouse_grab(&mut self, window: &Window) {
+        if self.grabber.is_mouse_active() {
+            self.grabber.release_mouse_handles();
+            self.show_toast("Mouse capture released");
+        } else if self
+            .grabber
+            .acquire_mouse_handles_with_input(window, self.input_tx.clone())
+        {
+            let rel = self.shared.relative_mouse.load(Ordering::Relaxed);
+            self.grabber.set_relative_mouse(rel);
+            self.show_toast("Mouse captured — press Ctrl+Alt+G to release");
+        } else {
+            self.show_toast("Mouse capture unavailable on this display server");
+        }
+        self.touch_bar();
+    }
+
+    fn open_or_toggle_popover(&mut self, target: ActivePopover) {
+        self.touch_bar();
+        if self.popover == target {
             self.popover = ActivePopover::None;
+        } else {
+            self.release_all_keys();
+            if self.grabber.is_active() || self.grabber.is_mouse_active() {
+                self.grabber.release(None);
+            }
+            self.popover = target;
+            if target == ActivePopover::Usb {
+                self.rescan_usb_devices();
+            } else if target == ActivePopover::Audio {
+                self.rescan_audio_devices();
+            }
+        }
+    }
+
+    fn disconnect(&mut self, window: &mut Window) {
+        self.release_all_keys();
+        self.grabber.release(None);
+        self.stop_flag.store(true, Ordering::SeqCst);
+        window.remove_window();
+    }
+
+    fn handle_key_down(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let key_lower = ev.keystroke.key.to_ascii_lowercase();
+        let mods = ev.keystroke.modifiers;
+
+        if key_lower == "escape" && self.popover != ActivePopover::None {
+            self.popover = ActivePopover::None;
+            self.last_bar_activity = Instant::now();
             cx.notify();
             return;
         }
+
+        // Ctrl+Alt+T: show/hide floating toolbar pill
+        if mods.control && mods.alt && key_lower == "t" {
+            self.bar_collapsed = !self.bar_collapsed;
+            self.last_bar_activity = Instant::now();
+            if self.bar_collapsed {
+                self.popover = ActivePopover::None;
+            }
+            cx.notify();
+            return;
+        }
+
+        // Ctrl+Alt+P: pin/unpin toolbar
+        if mods.control && mods.alt && key_lower == "p" {
+            self.toggle_pin();
+            cx.notify();
+            return;
+        }
+
+        // Ctrl+Alt+G: release/toggle keyboard & mouse capture
+        if mods.control && mods.alt && key_lower == "g" {
+            if self.grabber.is_active() || self.grabber.is_mouse_active() {
+                self.release_all_keys();
+                self.grabber.release(None);
+                self.show_toast("Input capture released");
+            } else {
+                self.toggle_grab(window);
+            }
+            cx.notify();
+            return;
+        }
+
+        // Ctrl+Alt+M: toggle mouse capture
+        if mods.control && mods.alt && key_lower == "m" {
+            self.toggle_mouse_grab(window);
+            cx.notify();
+            return;
+        }
+
         if self.popover != ActivePopover::None {
             return;
         }
-        let key_lower = ev.keystroke.key.to_ascii_lowercase();
         if let Some(scancode) = gpui_key_to_xt_scancode(&key_lower) {
             self.pressed_scancodes.insert(scancode);
             self.send_input(InputEvent::Key {
@@ -1146,9 +1472,27 @@ impl GpuiViewer {
         &mut self,
         ev: &MouseMoveEvent,
         window: &mut Window,
-        _cx: &mut Context<Self>,
+        cx: &mut Context<Self>,
     ) {
+        let pos_x = f32::from(ev.position.x);
+        let pos_y = f32::from(ev.position.y);
+        let win_w = f32::from(window.viewport_size().width);
+        let near_center = (pos_x - win_w * 0.5).abs() <= 420.0;
+        let was_over = self.cursor_over_bar;
+        self.cursor_over_bar = pos_y <= BAR_HOVER_ZONE_Y && near_center;
+        if pos_y <= BAR_REVEAL_ZONE_Y && self.bar_collapsed {
+            self.touch_bar();
+            cx.notify();
+        } else if self.cursor_over_bar {
+            self.last_bar_activity = Instant::now();
+        } else if was_over && !self.cursor_over_bar {
+            self.last_bar_activity = Instant::now();
+        }
+
         if self.popover != ActivePopover::None {
+            return;
+        }
+        if self.grabber.is_mouse_active() && self.grabber.is_relative_mouse() {
             return;
         }
         let (x, y) = self.map_point_to_stream(ev.position, window);
@@ -1243,21 +1587,22 @@ impl GpuiViewer {
             .unwrap_or_default()
     }
 
-    fn render_top_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let (sw, sh) = self
-            .shared
-            .stream_size
-            .lock()
-            .map(|g| *g)
-            .unwrap_or((1280, 720));
+    fn render_floating_pill(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let fps = self.shared.live_fps_x10.load(Ordering::Relaxed) as f32 / 10.0;
         let rtt_ms = self.shared.latest_rtt_us.load(Ordering::Relaxed) as f32 / 1000.0;
-        let active_usb = self.active_usb_snapshot();
-        let usb_count = active_usb.len();
+        let usb_count = self.active_usb_snapshot().len();
         let usb_open = self.popover == ActivePopover::Usb;
+        let audio_open = self.popover == ActivePopover::Audio;
         let files_open = self.popover == ActivePopover::Files;
         let display_open = self.popover == ActivePopover::Display;
         let sharing_active = self.active_dir_share.is_some();
+        let grab_active = self.grabber.is_active();
+        let mouse_active = self.grabber.is_mouse_active();
+        let relative_mouse = self.grabber.is_relative_mouse();
+        let capture_active = grab_active || mouse_active;
+        let hud_open = self.hud_visible;
+        let audio_muted = self.audio_muted;
+        let pinned = self.bar_pinned;
 
         let status_dot_color = if self.connected {
             rgb(ACCENT_EMERALD)
@@ -1267,92 +1612,102 @@ impl GpuiViewer {
 
         let stats_text = if self.connected {
             if rtt_ms > 0.05 {
-                format!("{sw}x{sh} · {fps:.0} fps · {rtt_ms:.1} ms")
+                format!("{rtt_ms:.0}ms · {fps:.0}fps")
             } else {
-                format!("{sw}x{sh} · {fps:.0} fps")
+                format!("{fps:.0}fps")
             }
         } else {
             "Connecting…".to_string()
         };
 
         div()
-            .w_full()
-            .h(px(TOP_BAR_HEIGHT))
-            .flex_shrink_0()
-            .bg(rgb(BG_SURFACE))
-            .border_b_1()
-            .border_color(rgb(BORDER_SUBTLE))
-            .px_3()
+            .absolute()
+            .top(px(10.0))
+            .left_0()
+            .right_0()
             .flex()
             .flex_row()
-            .items_center()
-            .justify_between()
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            // Left: Connection dot + InfiniGPU + VM name + live stats
+            .justify_center()
             .child(
                 div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap_2()
-                    .child(
-                        div()
-                            .w(px(8.0))
-                            .h(px(8.0))
-                            .rounded_full()
-                            .bg(status_dot_color),
-                    )
-                    .child(
-                        div()
-                            .text_xs()
-                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                            .text_color(rgb(TEXT_PRIMARY))
-                            .child("InfiniGPU"),
-                    )
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(rgb(TEXT_MUTED))
-                            .child("·"),
-                    )
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(rgb(TEXT_SECONDARY))
-                            .child(self.vm_label.clone()),
-                    )
-                    .child(
-                        div()
-                            .px_2()
-                            .py(px(2.0))
-                            .rounded_sm()
-                            .bg(rgb(BG_ELEVATED))
-                            .border_1()
-                            .border_color(rgb(BORDER_SUBTLE))
-                            .text_xs()
-                            .text_color(rgb(TEXT_SECONDARY))
-                            .child(stats_text),
-                    ),
-            )
-            // Right: USB, Files, Mic, Display, Hide bar
-            .child(
-                div()
+                    .id("floating-toolbar-pill")
+                    .occlude()
+                    .h(px(TOP_BAR_HEIGHT))
+                    .rounded_full()
+                    .bg(rgba(0x141722e6))
+                    .border_1()
+                    .border_color(rgb(BORDER_SUBTLE))
+                    .shadow_lg()
+                    .px_3()
                     .flex()
                     .flex_row()
                     .items_center()
                     .gap_1p5()
-                    // USB button
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    // Status + RTT/FPS (click toggles HUD)
                     .child(
                         div()
-                            .id("btn-usb")
-                            .px_2p5()
+                            .id("btn-hud")
+                            .px_2()
                             .py(px(4.0))
-                            .rounded_md()
+                            .rounded_full()
                             .cursor_pointer()
                             .flex()
                             .flex_row()
                             .items_center()
                             .gap_1p5()
+                            .border_1()
+                            .bg(if hud_open {
+                                rgb(ACCENT_PURPLE)
+                            } else {
+                                rgb(BG_ELEVATED)
+                            })
+                            .border_color(if hud_open {
+                                rgb(ACCENT_PURPLE)
+                            } else {
+                                rgb(BORDER_SUBTLE)
+                            })
+                            .text_xs()
+                            .text_color(rgb(TEXT_PRIMARY))
+                            .hover(|s| {
+                                s.bg(if hud_open {
+                                    rgb(ACCENT_PURPLE_HOVER)
+                                } else {
+                                    rgb(BG_HOVER)
+                                })
+                            })
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.hud_visible = !this.hud_visible;
+                                this.touch_bar();
+                                cx.notify();
+                            }))
+                            .child(
+                                div()
+                                    .w(px(7.0))
+                                    .h(px(7.0))
+                                    .rounded_full()
+                                    .bg(status_dot_color),
+                            )
+                            .child(stats_text)
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(rgb(TEXT_MUTED))
+                                    .child("HUD"),
+                            ),
+                    )
+                    // USB button
+                    .child(
+                        div()
+                            .id("btn-usb")
+                            .px_2()
+                            .py(px(4.0))
+                            .rounded_full()
+                            .cursor_pointer()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap_1()
                             .text_xs()
                             .font_weight(gpui::FontWeight::MEDIUM)
                             .border_1()
@@ -1375,12 +1730,7 @@ impl GpuiViewer {
                                 })
                             })
                             .on_click(cx.listener(|this, _, _, cx| {
-                                if this.popover == ActivePopover::Usb {
-                                    this.popover = ActivePopover::None;
-                                } else {
-                                    this.popover = ActivePopover::Usb;
-                                    this.rescan_usb_devices();
-                                }
+                                this.open_or_toggle_popover(ActivePopover::Usb);
                                 cx.notify();
                             }))
                             .child("USB")
@@ -1388,7 +1738,7 @@ impl GpuiViewer {
                                 el.child(
                                     div()
                                         .px_1p5()
-                                        .py(px(1.0))
+                                        .py(px(0.5))
                                         .rounded_full()
                                         .bg(rgb(ACCENT_EMERALD))
                                         .text_xs()
@@ -1398,70 +1748,18 @@ impl GpuiViewer {
                                 )
                             }),
                     )
-                    // Files button
-                    .child(
-                        div()
-                            .id("btn-files")
-                            .px_2p5()
-                            .py(px(4.0))
-                            .rounded_md()
-                            .cursor_pointer()
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .gap_1p5()
-                            .text_xs()
-                            .font_weight(gpui::FontWeight::MEDIUM)
-                            .border_1()
-                            .bg(if files_open {
-                                rgb(ACCENT_PURPLE)
-                            } else {
-                                rgb(BG_ELEVATED)
-                            })
-                            .border_color(if files_open {
-                                rgb(ACCENT_PURPLE)
-                            } else {
-                                rgb(BORDER_SUBTLE)
-                            })
-                            .text_color(rgb(TEXT_PRIMARY))
-                            .hover(|s| {
-                                s.bg(if files_open {
-                                    rgb(ACCENT_PURPLE_HOVER)
-                                } else {
-                                    rgb(BG_HOVER)
-                                })
-                            })
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.popover = if this.popover == ActivePopover::Files {
-                                    ActivePopover::None
-                                } else {
-                                    ActivePopover::Files
-                                };
-                                cx.notify();
-                            }))
-                            .child("Files")
-                            .when(sharing_active, |el| {
-                                el.child(
-                                    div()
-                                        .w(px(6.0))
-                                        .h(px(6.0))
-                                        .rounded_full()
-                                        .bg(rgb(ACCENT_EMERALD)),
-                                )
-                            }),
-                    )
-                    // Mic toggle button
+                    // Mic toggle
                     .child(
                         div()
                             .id("btn-mic")
-                            .px_2p5()
+                            .px_2()
                             .py(px(4.0))
-                            .rounded_md()
+                            .rounded_full()
                             .cursor_pointer()
                             .flex()
                             .flex_row()
                             .items_center()
-                            .gap_1p5()
+                            .gap_1()
                             .text_xs()
                             .font_weight(gpui::FontWeight::MEDIUM)
                             .border_1()
@@ -1487,8 +1785,17 @@ impl GpuiViewer {
                                     rgb(BG_HOVER)
                                 })
                             })
+                            .on_mouse_down(
+                                MouseButton::Right,
+                                cx.listener(|this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.open_or_toggle_popover(ActivePopover::Audio);
+                                    cx.notify();
+                                }),
+                            )
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.toggle_mic();
+                                this.touch_bar();
                                 cx.notify();
                             }))
                             .child(
@@ -1502,20 +1809,134 @@ impl GpuiViewer {
                                         rgb(TEXT_MUTED)
                                     }),
                             )
-                            .child(if self.mic_enabled { "Mic On" } else { "Mic Off" }),
+                            .child(if self.mic_enabled { "Mic On" } else { "Mic" }),
+                    )
+                    // Audio mute toggle
+                    .child(
+                        div()
+                            .id("btn-audio")
+                            .px_2()
+                            .py(px(4.0))
+                            .rounded_full()
+                            .cursor_pointer()
+                            .text_xs()
+                            .font_weight(gpui::FontWeight::MEDIUM)
+                            .border_1()
+                            .bg(if audio_muted {
+                                rgb(ACCENT_RED_DARK)
+                            } else {
+                                rgb(BG_ELEVATED)
+                            })
+                            .border_color(if audio_muted {
+                                rgb(ACCENT_RED)
+                            } else {
+                                rgb(BORDER_SUBTLE)
+                            })
+                            .text_color(if audio_muted {
+                                rgb(ACCENT_RED)
+                            } else {
+                                rgb(TEXT_PRIMARY)
+                            })
+                            .hover(|s| s.bg(rgb(BG_HOVER)))
+                            .on_mouse_down(
+                                MouseButton::Right,
+                                cx.listener(|this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.open_or_toggle_popover(ActivePopover::Audio);
+                                    cx.notify();
+                                }),
+                            )
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.toggle_audio_mute();
+                                this.touch_bar();
+                                cx.notify();
+                            }))
+                            .child(if audio_muted { "Muted" } else { "Audio" }),
+                    )
+                    // Audio device selector chevron
+                    .child(
+                        div()
+                            .id("btn-audio-menu")
+                            .px(px(6.0))
+                            .py(px(4.0))
+                            .rounded_full()
+                            .cursor_pointer()
+                            .text_xs()
+                            .border_1()
+                            .bg(if audio_open {
+                                rgb(ACCENT_PURPLE)
+                            } else {
+                                rgb(BG_ELEVATED)
+                            })
+                            .border_color(if audio_open {
+                                rgb(ACCENT_PURPLE)
+                            } else {
+                                rgb(BORDER_SUBTLE)
+                            })
+                            .text_color(rgb(TEXT_SECONDARY))
+                            .hover(|s| s.bg(rgb(BG_HOVER)).text_color(rgb(TEXT_PRIMARY)))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.open_or_toggle_popover(ActivePopover::Audio);
+                                cx.notify();
+                            }))
+                            .child("▾"),
+                    )
+                    // Files button
+                    .child(
+                        div()
+                            .id("btn-files")
+                            .px_2()
+                            .py(px(4.0))
+                            .rounded_full()
+                            .cursor_pointer()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap_1()
+                            .text_xs()
+                            .font_weight(gpui::FontWeight::MEDIUM)
+                            .border_1()
+                            .bg(if files_open {
+                                rgb(ACCENT_PURPLE)
+                            } else {
+                                rgb(BG_ELEVATED)
+                            })
+                            .border_color(if files_open {
+                                rgb(ACCENT_PURPLE)
+                            } else {
+                                rgb(BORDER_SUBTLE)
+                            })
+                            .text_color(rgb(TEXT_PRIMARY))
+                            .hover(|s| {
+                                s.bg(if files_open {
+                                    rgb(ACCENT_PURPLE_HOVER)
+                                } else {
+                                    rgb(BG_HOVER)
+                                })
+                            })
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.open_or_toggle_popover(ActivePopover::Files);
+                                cx.notify();
+                            }))
+                            .child("Files")
+                            .when(sharing_active, |el| {
+                                el.child(
+                                    div()
+                                        .w(px(6.0))
+                                        .h(px(6.0))
+                                        .rounded_full()
+                                        .bg(rgb(ACCENT_EMERALD)),
+                                )
+                            }),
                     )
                     // Display menu button
                     .child(
                         div()
                             .id("btn-display")
-                            .px_2p5()
+                            .px_2()
                             .py(px(4.0))
-                            .rounded_md()
+                            .rounded_full()
                             .cursor_pointer()
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .gap_1p5()
                             .text_xs()
                             .font_weight(gpui::FontWeight::MEDIUM)
                             .border_1()
@@ -1538,96 +1959,353 @@ impl GpuiViewer {
                                 })
                             })
                             .on_click(cx.listener(|this, _, _, cx| {
-                                this.popover = if this.popover == ActivePopover::Display {
-                                    ActivePopover::None
-                                } else {
-                                    ActivePopover::Display
-                                };
+                                this.open_or_toggle_popover(ActivePopover::Display);
                                 cx.notify();
                             }))
                             .child("Display"),
                     )
-                    // Hide bar toggle
+                    // Keyboard Grab toggle
                     .child(
                         div()
-                            .id("btn-hide-bar")
+                            .id("btn-grab")
                             .px_2()
                             .py(px(4.0))
-                            .rounded_md()
+                            .rounded_full()
+                            .cursor_pointer()
+                            .text_xs()
+                            .font_weight(gpui::FontWeight::MEDIUM)
+                            .border_1()
+                            .bg(if grab_active {
+                                rgb(ACCENT_PURPLE)
+                            } else {
+                                rgb(BG_ELEVATED)
+                            })
+                            .border_color(if grab_active {
+                                rgb(ACCENT_PURPLE)
+                            } else {
+                                rgb(BORDER_SUBTLE)
+                            })
+                            .text_color(rgb(TEXT_PRIMARY))
+                            .hover(|s| {
+                                s.bg(if grab_active {
+                                    rgb(ACCENT_PURPLE_HOVER)
+                                } else {
+                                    rgb(BG_HOVER)
+                                })
+                            })
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.toggle_grab(window);
+                                cx.notify();
+                            }))
+                            .child(if grab_active { "Keys On" } else { "Keys" }),
+                    )
+                    // Mouse Capture toggle
+                    .child(
+                        div()
+                            .id("btn-mouse-grab")
+                            .px_2()
+                            .py(px(4.0))
+                            .rounded_full()
+                            .cursor_pointer()
+                            .text_xs()
+                            .font_weight(gpui::FontWeight::MEDIUM)
+                            .border_1()
+                            .bg(if mouse_active {
+                                rgb(ACCENT_PURPLE)
+                            } else {
+                                rgb(BG_ELEVATED)
+                            })
+                            .border_color(if mouse_active {
+                                rgb(ACCENT_PURPLE)
+                            } else {
+                                rgb(BORDER_SUBTLE)
+                            })
+                            .text_color(rgb(TEXT_PRIMARY))
+                            .hover(|s| {
+                                s.bg(if mouse_active {
+                                    rgb(ACCENT_PURPLE_HOVER)
+                                } else {
+                                    rgb(BG_HOVER)
+                                })
+                            })
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.toggle_mouse_grab(window);
+                                cx.notify();
+                            }))
+                            .child(if mouse_active {
+                                if relative_mouse {
+                                    "Mouse (Rel)"
+                                } else {
+                                    "Mouse On"
+                                }
+                            } else {
+                                "Mouse"
+                            }),
+                    )
+                    // Relative mouse mode toggle (visible while mouse is captured)
+                    .when(mouse_active, |el| {
+                        el.child(
+                            div()
+                                .id("btn-mouse-rel")
+                                .px_2()
+                                .py(px(4.0))
+                                .rounded_full()
+                                .cursor_pointer()
+                                .text_xs()
+                                .font_weight(gpui::FontWeight::MEDIUM)
+                                .border_1()
+                                .bg(if relative_mouse {
+                                    rgb(ACCENT_EMERALD_DARK)
+                                } else {
+                                    rgb(BG_ELEVATED)
+                                })
+                                .border_color(if relative_mouse {
+                                    rgb(ACCENT_EMERALD)
+                                } else {
+                                    rgb(BORDER_SUBTLE)
+                                })
+                                .text_color(if relative_mouse {
+                                    rgb(ACCENT_EMERALD)
+                                } else {
+                                    rgb(TEXT_SECONDARY)
+                                })
+                                .hover(|s| s.bg(rgb(BG_HOVER)).text_color(rgb(TEXT_PRIMARY)))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.toggle_relative_mouse();
+                                    cx.notify();
+                                }))
+                                .child("Rel"),
+                        )
+                    })
+                    // Visible release shortcut hint whenever keyboard or mouse is captured
+                    .when(capture_active, |el| {
+                        el.child(
+                            div()
+                                .px_2()
+                                .py(px(2.0))
+                                .rounded_full()
+                                .bg(rgb(BG_APP))
+                                .border_1()
+                                .border_color(rgb(ACCENT_AMBER))
+                                .text_xs()
+                                .text_color(rgb(ACCENT_AMBER))
+                                .child("Release: Ctrl+Alt+G"),
+                        )
+                    })
+                    // Pin / Unpin
+                    .child(
+                        div()
+                            .id("btn-pin")
+                            .px_2()
+                            .py(px(4.0))
+                            .rounded_full()
                             .cursor_pointer()
                             .text_xs()
                             .border_1()
-                            .bg(rgb(BG_ELEVATED))
-                            .border_color(rgb(BORDER_SUBTLE))
-                            .text_color(rgb(TEXT_SECONDARY))
+                            .bg(if pinned {
+                                rgb(BG_HOVER)
+                            } else {
+                                rgb(BG_ELEVATED)
+                            })
+                            .border_color(if pinned {
+                                rgb(ACCENT_PURPLE)
+                            } else {
+                                rgb(BORDER_SUBTLE)
+                            })
+                            .text_color(if pinned {
+                                rgb(TEXT_PRIMARY)
+                            } else {
+                                rgb(TEXT_SECONDARY)
+                            })
                             .hover(|s| s.bg(rgb(BG_HOVER)).text_color(rgb(TEXT_PRIMARY)))
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.bar_collapsed = true;
-                                this.popover = ActivePopover::None;
-                                this.schedule_resize_from_window(window);
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.toggle_pin();
                                 cx.notify();
                             }))
-                            .child("Hide bar"),
+                            .child(if pinned { "Pinned" } else { "Pin" }),
+                    )
+                    // Disconnect
+                    .child(
+                        div()
+                            .id("btn-disconnect")
+                            .px_2()
+                            .py(px(4.0))
+                            .rounded_full()
+                            .cursor_pointer()
+                            .text_xs()
+                            .font_weight(gpui::FontWeight::MEDIUM)
+                            .border_1()
+                            .bg(rgb(ACCENT_RED_DARK))
+                            .border_color(rgb(ACCENT_RED))
+                            .text_color(rgb(ACCENT_RED))
+                            .hover(|s| s.bg(rgb(ACCENT_RED)).text_color(rgb(TEXT_PRIMARY)))
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.disconnect(window);
+                                cx.notify();
+                            }))
+                            .child("Disconnect"),
                     ),
+            )
+    }
+
+    fn render_hud_overlay(&self) -> impl IntoElement {
+        let (sw, sh) = self
+            .shared
+            .stream_size
+            .lock()
+            .map(|g| *g)
+            .unwrap_or((1280, 720));
+        let fps = self.shared.live_fps_x10.load(Ordering::Relaxed) as f32 / 10.0;
+        let rtt_ms = self.shared.latest_rtt_us.load(Ordering::Relaxed) as f32 / 1000.0;
+        let enc_ms = self.shared.encode_us.load(Ordering::Relaxed) as f32 / 1000.0;
+        let dropped = self.shared.dropped_frames.load(Ordering::Relaxed);
+        let tls = self.shared.tls_active.load(Ordering::Relaxed);
+        let codec = self.shared.codec_label();
+        let bitrate_kbps = self.shared.target_bitrate_kbps.load(Ordering::Relaxed);
+        let monitor_count = self.shared.monitors.lock().map(|g| g.len()).unwrap_or(0);
+        let selected_monitor = self.shared.selected_monitor.load(Ordering::Relaxed);
+        let bitrate_suffix = if bitrate_kbps >= 1000 {
+            format!(" · {:.1} Mbps", bitrate_kbps as f32 / 1000.0)
+        } else if bitrate_kbps > 0 {
+            format!(" · {bitrate_kbps} kbps")
+        } else {
+            String::new()
+        };
+        let monitor_suffix = if monitor_count > 1 {
+            format!(" · Display {}", selected_monitor + 1)
+        } else {
+            String::new()
+        };
+        let gpu = self
+            .shared
+            .gpu_name
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_default();
+        let gpu_line = if gpu.is_empty() {
+            "GPU: —".to_string()
+        } else {
+            format!("GPU: {gpu}")
+        };
+        let tls_line = if tls {
+            format!("TLS · Drop: {dropped} frames")
+        } else {
+            format!("Plaintext (local) · Drop: {dropped} frames")
+        };
+
+        div()
+            .absolute()
+            .top(px(14.0))
+            .left(px(14.0))
+            .px_3()
+            .py_2()
+            .rounded_md()
+            .bg(rgba(0x0c0e14cc))
+            .border_1()
+            .border_color(rgb(BORDER_SUBTLE))
+            .flex()
+            .flex_col()
+            .gap(px(2.0))
+            .text_xs()
+            .text_color(rgb(TEXT_PRIMARY))
+            .child(format!(
+                "{codec} · {sw}×{sh} @ {fps:.1} fps{bitrate_suffix}{monitor_suffix}"
+            ))
+            .child(
+                div()
+                    .text_color(rgb(TEXT_SECONDARY))
+                    .child(format!("RTT {rtt_ms:.1} ms · Encode {enc_ms:.1} ms")),
+            )
+            .child(div().text_color(rgb(TEXT_SECONDARY)).child(gpu_line))
+            .child(
+                div()
+                    .text_color(if tls {
+                        rgb(ACCENT_EMERALD)
+                    } else {
+                        rgb(ACCENT_AMBER)
+                    })
+                    .child(tls_line),
             )
     }
 
     fn render_collapsed_pill(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let usb_count = self.active_usb_snapshot().len();
+        let capture_active = self.grabber.is_active() || self.grabber.is_mouse_active();
+        let has_badges = usb_count > 0 || self.mic_enabled || capture_active;
+
         div()
-            .id("btn-show-bar")
             .absolute()
-            .top(px(8.0))
-            .right(px(10.0))
-            .px_2p5()
-            .py(px(4.0))
-            .rounded_full()
-            .cursor_pointer()
-            .bg(rgba(0x141722e6))
-            .border_1()
-            .border_color(rgb(BORDER_SUBTLE))
-            .shadow_md()
+            .top(px(6.0))
+            .left_0()
+            .right_0()
             .flex()
             .flex_row()
-            .items_center()
-            .gap_1p5()
-            .text_xs()
-            .text_color(rgb(TEXT_PRIMARY))
-            .hover(|s| s.bg(rgb(BG_HOVER)))
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .on_click(cx.listener(|this, _, window, cx| {
-                this.bar_collapsed = false;
-                this.schedule_resize_from_window(window);
-                cx.notify();
-            }))
+            .justify_center()
             .child(
                 div()
-                    .w(px(6.0))
-                    .h(px(6.0))
+                    .id("btn-show-bar")
+                    .occlude()
+                    .cursor_pointer()
                     .rounded_full()
-                    .bg(if self.connected {
-                        rgb(ACCENT_EMERALD)
+                    .bg(if has_badges {
+                        rgba(0x141722d9)
                     } else {
-                        rgb(ACCENT_AMBER)
+                        rgba(0x94a3b859)
+                    })
+                    .when(has_badges, |el| {
+                        el.px_2p5()
+                            .py(px(3.0))
+                            .border_1()
+                            .border_color(rgb(BORDER_SUBTLE))
+                            .shadow_md()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap_1p5()
+                            .text_xs()
+                            .text_color(rgb(TEXT_PRIMARY))
+                    })
+                    .when(!has_badges, |el| el.w(px(48.0)).h(px(4.0)))
+                    .hover(|s| s.bg(rgb(BG_HOVER)))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.touch_bar();
+                        cx.notify();
+                    }))
+                    .when(has_badges, |el| {
+                        el.child(
+                            div()
+                                .w(px(18.0))
+                                .h(px(3.0))
+                                .rounded_full()
+                                .bg(rgb(TEXT_MUTED)),
+                        )
+                    })
+                    .when(self.mic_enabled, |el| {
+                        el.child(
+                            div()
+                                .text_xs()
+                                .text_color(rgb(ACCENT_EMERALD))
+                                .child("MIC"),
+                        )
+                    })
+                    .when(usb_count > 0, |el| {
+                        el.child(
+                            div()
+                                .text_xs()
+                                .text_color(rgb(ACCENT_EMERALD))
+                                .child(format!("{usb_count} USB")),
+                        )
+                    })
+                    .when(capture_active, |el| {
+                        el.child(
+                            div()
+                                .text_xs()
+                                .text_color(rgb(ACCENT_AMBER))
+                                .child("Captured (Ctrl+Alt+G)"),
+                        )
                     }),
             )
-            .child("Show bar")
-            .when(usb_count > 0, |el| {
-                el.child(
-                    div()
-                        .text_xs()
-                        .text_color(rgb(ACCENT_EMERALD))
-                        .child(format!("· {usb_count} USB")),
-                )
-            })
-            .when(self.mic_enabled, |el| {
-                el.child(
-                    div()
-                        .text_xs()
-                        .text_color(rgb(ACCENT_EMERALD))
-                        .child("· MIC"),
-                )
-            })
     }
 
     fn render_usb_popover(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -1814,7 +2492,8 @@ impl GpuiViewer {
 
         div()
             .absolute()
-            .top(px(TOP_BAR_HEIGHT + 8.0))
+            .top(px(TOP_BAR_HEIGHT + 16.0))
+            .occlude()
             .right(px(12.0))
             .w(px(390.0))
             .max_h(px(460.0))
@@ -1946,7 +2625,8 @@ impl GpuiViewer {
 
         div()
             .absolute()
-            .top(px(TOP_BAR_HEIGHT + 8.0))
+            .top(px(TOP_BAR_HEIGHT + 16.0))
+            .occlude()
             .right(px(12.0))
             .w(px(390.0))
             .max_h(px(480.0))
@@ -2207,9 +2887,250 @@ impl GpuiViewer {
             )
     }
 
+    fn render_audio_popover(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let outputs = self.audio_outputs.clone();
+        let inputs = self.audio_inputs.clone();
+        let sel_out = self.selected_output_device.clone();
+        let sel_in = self.selected_input_device.clone();
+        let scanning = self.audio_scanning;
+
+        div()
+            .absolute()
+            .top(px(TOP_BAR_HEIGHT + 16.0))
+            .occlude()
+            .left(px(12.0))
+            .w(px(300.0))
+            .bg(rgb(BG_SURFACE))
+            .border_1()
+            .border_color(rgb(BORDER_SUBTLE))
+            .rounded_lg()
+            .shadow_lg()
+            .p_3()
+            .flex()
+            .flex_col()
+            .gap_2p5()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            // Header
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(rgb(TEXT_PRIMARY))
+                            .child("Audio & Microphone"),
+                    )
+                    .child(
+                        div()
+                            .id("btn-audio-close")
+                            .w(px(24.0))
+                            .h(px(24.0))
+                            .rounded_md()
+                            .cursor_pointer()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_sm()
+                            .text_color(rgb(TEXT_SECONDARY))
+                            .hover(|s| s.bg(rgb(BG_HOVER)).text_color(rgb(TEXT_PRIMARY)))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.popover = ActivePopover::None;
+                                cx.notify();
+                            }))
+                            .child("×"),
+                    ),
+            )
+            // Output devices
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(rgb(TEXT_SECONDARY))
+                            .child("Output (Speakers)"),
+                    )
+                    .child(
+                        div()
+                            .id("audio-output-list")
+                            .max_h(px(130.0))
+                            .overflow_y_scroll()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .child({
+                                let active = sel_out.is_none();
+                                div()
+                                    .id("audio-out-default")
+                                    .w_full()
+                                    .px_2p5()
+                                    .py(px(6.0))
+                                    .rounded_md()
+                                    .cursor_pointer()
+                                    .bg(if active {
+                                        rgb(ACCENT_EMERALD_DARK)
+                                    } else {
+                                        rgb(BG_ELEVATED)
+                                    })
+                                    .border_1()
+                                    .border_color(if active {
+                                        rgb(ACCENT_EMERALD)
+                                    } else {
+                                        rgb(BORDER_SUBTLE)
+                                    })
+                                    .text_xs()
+                                    .text_color(rgb(TEXT_PRIMARY))
+                                    .hover(|s| s.bg(rgb(BG_HOVER)))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.select_output_device(None);
+                                        cx.notify();
+                                    }))
+                                    .child("System Default")
+                            })
+                            .children(outputs.into_iter().enumerate().map(|(idx, dev)| {
+                                let active = sel_out.as_deref() == Some(dev.as_str());
+                                let dev_click = dev.clone();
+                                div()
+                                    .id(("audio-out-dev", idx))
+                                    .w_full()
+                                    .px_2p5()
+                                    .py(px(6.0))
+                                    .rounded_md()
+                                    .cursor_pointer()
+                                    .bg(if active {
+                                        rgb(ACCENT_EMERALD_DARK)
+                                    } else {
+                                        rgb(BG_ELEVATED)
+                                    })
+                                    .border_1()
+                                    .border_color(if active {
+                                        rgb(ACCENT_EMERALD)
+                                    } else {
+                                        rgb(BORDER_SUBTLE)
+                                    })
+                                    .text_xs()
+                                    .text_color(rgb(TEXT_PRIMARY))
+                                    .overflow_hidden()
+                                    .whitespace_nowrap()
+                                    .hover(|s| s.bg(rgb(BG_HOVER)))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.select_output_device(Some(dev_click.clone()));
+                                        cx.notify();
+                                    }))
+                                    .child(dev)
+                            })),
+                    ),
+            )
+            // Input devices
+            .child(
+                div()
+                    .pt_2()
+                    .border_t_1()
+                    .border_color(rgb(BORDER_SUBTLE))
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(rgb(TEXT_SECONDARY))
+                            .child(if scanning {
+                                "Input (Microphone) · Scanning…"
+                            } else {
+                                "Input (Microphone)"
+                            }),
+                    )
+                    .child(
+                        div()
+                            .id("audio-input-list")
+                            .max_h(px(130.0))
+                            .overflow_y_scroll()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .child({
+                                let active = sel_in.is_none();
+                                div()
+                                    .id("audio-in-default")
+                                    .w_full()
+                                    .px_2p5()
+                                    .py(px(6.0))
+                                    .rounded_md()
+                                    .cursor_pointer()
+                                    .bg(if active {
+                                        rgb(ACCENT_EMERALD_DARK)
+                                    } else {
+                                        rgb(BG_ELEVATED)
+                                    })
+                                    .border_1()
+                                    .border_color(if active {
+                                        rgb(ACCENT_EMERALD)
+                                    } else {
+                                        rgb(BORDER_SUBTLE)
+                                    })
+                                    .text_xs()
+                                    .text_color(rgb(TEXT_PRIMARY))
+                                    .hover(|s| s.bg(rgb(BG_HOVER)))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.select_input_device(None);
+                                        cx.notify();
+                                    }))
+                                    .child("System Default")
+                            })
+                            .children(inputs.into_iter().enumerate().map(|(idx, dev)| {
+                                let active = sel_in.as_deref() == Some(dev.as_str());
+                                let dev_click = dev.clone();
+                                div()
+                                    .id(("audio-in-dev", idx))
+                                    .w_full()
+                                    .px_2p5()
+                                    .py(px(6.0))
+                                    .rounded_md()
+                                    .cursor_pointer()
+                                    .bg(if active {
+                                        rgb(ACCENT_EMERALD_DARK)
+                                    } else {
+                                        rgb(BG_ELEVATED)
+                                    })
+                                    .border_1()
+                                    .border_color(if active {
+                                        rgb(ACCENT_EMERALD)
+                                    } else {
+                                        rgb(BORDER_SUBTLE)
+                                    })
+                                    .text_xs()
+                                    .text_color(rgb(TEXT_PRIMARY))
+                                    .overflow_hidden()
+                                    .whitespace_nowrap()
+                                    .hover(|s| s.bg(rgb(BG_HOVER)))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.select_input_device(Some(dev_click.clone()));
+                                        cx.notify();
+                                    }))
+                                    .child(dev)
+                            })),
+                    ),
+            )
+    }
+
     fn render_display_menu(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
         let is_auto = self.locked_resolution.is_none();
         let is_fullscreen = window.is_fullscreen();
+        let monitors = self
+            .shared
+            .monitors
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_default();
+        let selected_monitor = self.shared.selected_monitor.load(Ordering::Relaxed);
         let fit_label = match self.window_canvas_dimensions(window) {
             Some((w, h)) => format!("Fit Window (Auto · {w}×{h})"),
             None => "Fit Window (Auto)".to_string(),
@@ -2217,7 +3138,8 @@ impl GpuiViewer {
 
         div()
             .absolute()
-            .top(px(TOP_BAR_HEIGHT + 8.0))
+            .top(px(TOP_BAR_HEIGHT + 16.0))
+            .occlude()
             .right(px(12.0))
             .w(px(270.0))
             .bg(rgb(BG_SURFACE))
@@ -2315,6 +3237,70 @@ impl GpuiViewer {
                         )
                     }),
             )
+            // Multi-monitor switcher (when guest exposes monitors)
+            .when(!monitors.is_empty(), |el| {
+                el.child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .text_color(rgb(TEXT_SECONDARY))
+                                .child("Monitors"),
+                        )
+                        .children(monitors.into_iter().map(|m| {
+                            let active = m.id == selected_monitor;
+                            let id = m.id;
+                            let name = m.name.clone();
+                            let label = if m.primary {
+                                format!("{} · {}×{} (Primary)", m.name, m.width, m.height)
+                            } else {
+                                format!("{} · {}×{}", m.name, m.width, m.height)
+                            };
+                            div()
+                                .id(("btn-monitor", id as usize))
+                                .w_full()
+                                .px_2p5()
+                                .py(px(6.0))
+                                .rounded_md()
+                                .cursor_pointer()
+                                .bg(if active {
+                                    rgb(ACCENT_PURPLE)
+                                } else {
+                                    rgb(BG_ELEVATED)
+                                })
+                                .border_1()
+                                .border_color(if active {
+                                    rgb(ACCENT_PURPLE)
+                                } else {
+                                    rgb(BORDER_SUBTLE)
+                                })
+                                .text_xs()
+                                .font_weight(gpui::FontWeight::MEDIUM)
+                                .text_color(rgb(TEXT_PRIMARY))
+                                .overflow_hidden()
+                                .whitespace_nowrap()
+                                .hover(|s| {
+                                    s.bg(if active {
+                                        rgb(ACCENT_PURPLE_HOVER)
+                                    } else {
+                                        rgb(BG_HOVER)
+                                    })
+                                })
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.shared.selected_monitor.store(id, Ordering::Relaxed);
+                                    this.send_input(InputEvent::SelectDisplay { display_id: id });
+                                    this.show_toast(format!("Switched to {name}"));
+                                    this.popover = ActivePopover::None;
+                                    cx.notify();
+                                }))
+                                .child(label)
+                        })),
+                )
+            })
             // Resolution presets
             .child(
                 div()
@@ -2417,10 +3403,34 @@ impl GpuiViewer {
 
     fn render_toast(&self, msg: String, cx: &mut Context<Self>) -> impl IntoElement {
         let uploading = self.uploading_active;
+        let progress = self.upload_progress.clone();
+        let (title_line, pct_opt) = if uploading {
+            if let Some(ref p) = progress {
+                let pct = if p.total_bytes > 0 {
+                    ((p.bytes_sent.saturating_mul(100)) / p.total_bytes).min(100)
+                } else {
+                    0
+                };
+                let mb = p.total_bytes as f64 / (1024.0 * 1024.0);
+                let size_str = if mb >= 1.0 {
+                    format!("{mb:.1} MB")
+                } else {
+                    format!("{:.0} KB", p.total_bytes as f64 / 1024.0)
+                };
+                (format!("↑ {}   {}% · {}", p.name, pct, size_str), Some(pct as f32))
+            } else {
+                (msg, None)
+            }
+        } else {
+            (msg, None)
+        };
+
         div()
             .absolute()
+            .occlude()
             .bottom(px(14.0))
             .right(px(14.0))
+            .min_w(px(280.0))
             .max_w(px(480.0))
             .px_3()
             .py_2()
@@ -2434,51 +3444,75 @@ impl GpuiViewer {
             })
             .shadow_lg()
             .flex()
-            .flex_row()
-            .items_center()
-            .gap_2()
+            .flex_col()
+            .gap_1p5()
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .child(
                 div()
-                    .w(px(7.0))
-                    .h(px(7.0))
-                    .flex_shrink_0()
-                    .rounded_full()
-                    .bg(if uploading {
-                        rgb(ACCENT_AMBER)
-                    } else {
-                        rgb(ACCENT_EMERALD)
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        div()
+                            .w(px(7.0))
+                            .h(px(7.0))
+                            .flex_shrink_0()
+                            .rounded_full()
+                            .bg(if uploading {
+                                rgb(ACCENT_AMBER)
+                            } else {
+                                rgb(ACCENT_EMERALD)
+                            }),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .whitespace_normal()
+                            .text_xs()
+                            .text_color(rgb(TEXT_PRIMARY))
+                            .child(title_line),
+                    )
+                    .when(uploading, |el| {
+                        el.child(
+                            div()
+                                .id("btn-toast-cancel")
+                                .flex_shrink_0()
+                                .ml_1()
+                                .px_2()
+                                .py(px(3.0))
+                                .rounded_md()
+                                .cursor_pointer()
+                                .bg(rgb(ACCENT_RED))
+                                .text_xs()
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .text_color(rgb(TEXT_PRIMARY))
+                                .hover(|s| s.opacity(0.85))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.cancel_active_transfer();
+                                    this.upload_progress = None;
+                                    cx.notify();
+                                }))
+                                .child("Cancel"),
+                        )
                     }),
             )
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .whitespace_normal()
-                    .text_xs()
-                    .text_color(rgb(TEXT_PRIMARY))
-                    .child(msg),
-            )
-            .when(uploading, |el| {
+            .when_some(pct_opt, |el, pct| {
                 el.child(
                     div()
-                        .id("btn-toast-cancel")
-                        .flex_shrink_0()
-                        .ml_1()
-                        .px_2()
-                        .py(px(3.0))
-                        .rounded_md()
-                        .cursor_pointer()
-                        .bg(rgb(ACCENT_RED))
-                        .text_xs()
-                        .font_weight(gpui::FontWeight::SEMIBOLD)
-                        .text_color(rgb(TEXT_PRIMARY))
-                        .hover(|s| s.opacity(0.85))
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.cancel_active_transfer();
-                            cx.notify();
-                        }))
-                        .child("Cancel"),
+                        .w_full()
+                        .h(px(4.0))
+                        .rounded_full()
+                        .bg(rgb(BG_ELEVATED))
+                        .overflow_hidden()
+                        .child(
+                            div()
+                                .h_full()
+                                .w(gpui::relative(pct / 100.0))
+                                .rounded_full()
+                                .bg(rgb(ACCENT_PURPLE)),
+                        ),
                 )
             })
     }
@@ -2521,6 +3555,7 @@ impl Render for GpuiViewer {
             .on_mouse_up(MouseButton::Middle, cx.listener(Self::handle_canvas_mouse_up))
             .on_scroll(cx.listener(Self::handle_canvas_scroll))
             .on_drop(cx.listener(|this, paths: &ExternalPaths, _, cx| {
+                this.touch_bar();
                 this.upload_dropped_paths(paths.paths());
                 cx.notify();
             }))
@@ -2532,25 +3567,83 @@ impl Render for GpuiViewer {
                 )
             })
             .when(self.current_render_image.is_none(), |el| {
+                let last_error = self
+                    .shared
+                    .last_error
+                    .lock()
+                    .ok()
+                    .and_then(|g| g.clone());
                 el.child(
                     div()
                         .flex()
                         .flex_col()
                         .items_center()
-                        .gap_2()
+                        .gap_3()
+                        .px_6()
                         .child(
                             div()
-                                .text_base()
-                                .font_weight(gpui::FontWeight::SEMIBOLD)
-                                .text_color(rgb(TEXT_PRIMARY))
-                                .child(format!("Connecting to {}…", self.vm_label)),
+                                .flex()
+                                .flex_col()
+                                .items_center()
+                                .gap_1()
+                                .child(
+                                    div()
+                                        .text_base()
+                                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                                        .text_color(rgb(TEXT_PRIMARY))
+                                        .child(format!("Connecting to {}…", self.vm_label)),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(rgb(TEXT_MUTED))
+                                        .child(if last_error.is_some() {
+                                            "Connection encountered an error"
+                                        } else {
+                                            "Waiting for first GPU video frame"
+                                        }),
+                                ),
                         )
-                        .child(
-                            div()
-                                .text_xs()
-                                .text_color(rgb(TEXT_MUTED))
-                                .child("Waiting for first GPU video frame"),
-                        ),
+                        .when_some(last_error, |col, err| {
+                            col.child(
+                                div()
+                                    .max_w(px(460.0))
+                                    .px_4()
+                                    .py_3()
+                                    .rounded_lg()
+                                    .bg(rgb(ACCENT_RED_DARK))
+                                    .border_1()
+                                    .border_color(rgb(ACCENT_RED))
+                                    .text_xs()
+                                    .text_color(rgb(0xfca5a5))
+                                    .text_center()
+                                    .whitespace_normal()
+                                    .child(err),
+                            )
+                            .child(
+                                div()
+                                    .id("btn-connect-err-disconnect")
+                                    .px_4()
+                                    .py(px(7.0))
+                                    .rounded_lg()
+                                    .cursor_pointer()
+                                    .bg(rgb(BG_ELEVATED))
+                                    .border_1()
+                                    .border_color(rgb(BORDER_SUBTLE))
+                                    .text_xs()
+                                    .font_weight(gpui::FontWeight::MEDIUM)
+                                    .text_color(rgb(TEXT_PRIMARY))
+                                    .hover(|s| s.bg(rgb(BG_HOVER)))
+                                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                        cx.stop_propagation();
+                                    })
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.disconnect(window);
+                                        cx.notify();
+                                    }))
+                                    .child("Disconnect"),
+                            )
+                        }),
                 )
             });
 
@@ -2565,13 +3658,19 @@ impl Render for GpuiViewer {
             .on_key_down(cx.listener(Self::handle_key_down))
             .on_key_up(cx.listener(Self::handle_key_up))
             .on_modifiers_changed(cx.listener(Self::handle_modifiers_changed))
-            .when(!self.bar_collapsed, |el| el.child(self.render_top_bar(cx)))
             .child(video_surface)
+            .when(self.hud_visible, |el| el.child(self.render_hud_overlay()))
+            .when(!self.bar_collapsed, |el| {
+                el.child(self.render_floating_pill(cx))
+            })
             .when(self.bar_collapsed, |el| {
                 el.child(self.render_collapsed_pill(cx))
             })
             .when(self.popover == ActivePopover::Usb, |el| {
                 el.child(self.render_usb_popover(cx))
+            })
+            .when(self.popover == ActivePopover::Audio, |el| {
+                el.child(self.render_audio_popover(cx))
             })
             .when(self.popover == ActivePopover::Files, |el| {
                 el.child(self.render_files_popover(cx))
@@ -2586,19 +3685,10 @@ impl Render for GpuiViewer {
 /// Launches the GPUI GPU-accelerated viewer window and returns the full `SessionReport` on exit.
 pub fn run_gpui_viewer_with_report(cfg: ClientConfig) -> Result<SessionReport, String> {
     let stop_flag = Arc::new(AtomicBool::new(false));
-    let shared = Arc::new(SharedGuiState {
-        latest_frame: Mutex::new(None),
-        writer: Mutex::new(None),
-        audio: Mutex::new(None),
-        mic: Mutex::new(None),
-        active_usb: Mutex::new(Vec::new()),
-        transfer_id: Arc::new(AtomicU32::new(1)),
-        clipboard: Arc::new(ClipboardSync::new()),
-        metrics: Mutex::new(SessionMetrics::new()),
-        stream_size: Mutex::new((cfg.width.unwrap_or(1280), cfg.height.unwrap_or(720))),
-        live_fps_x10: AtomicU32::new(0),
-        latest_rtt_us: AtomicU64::new(0),
-    });
+    let shared = Arc::new(SharedGuiState::new(
+        cfg.width.unwrap_or(1280),
+        cfg.height.unwrap_or(720),
+    ));
 
     let (input_tx, input_rx) = mpsc::channel::<InputEvent>();
     let (usb_cmd_tx, usb_cmd_rx) = mpsc::channel::<UsbCommand>();
@@ -2634,8 +3724,9 @@ pub fn run_gpui_viewer_with_report(cfg: ClientConfig) -> Result<SessionReport, S
     }));
 
     let init_w = cfg.width.unwrap_or(1280) as f32;
-    let init_h = cfg.height.unwrap_or(720) as f32 + TOP_BAR_HEIGHT;
-    let window_title: SharedString = format!("InfiniGPU — {}", cfg.vm_id).into();
+    let init_h = cfg.height.unwrap_or(720) as f32;
+    let title_label = cfg.vm_name.as_deref().unwrap_or(&cfg.vm_id);
+    let window_title: SharedString = format!("InfiniGPU — {title_label}").into();
 
     let signal_rx_holder = Arc::new(Mutex::new(Some(signal_rx)));
     let wakeup_for_app = Arc::clone(&wakeup);
@@ -2666,6 +3757,7 @@ pub fn run_gpui_viewer_with_report(cfg: ClientConfig) -> Result<SessionReport, S
         };
 
         let shared_c = Arc::clone(&shared_for_app);
+        let stop_c = Arc::clone(&stop_flag);
         let input_tx_c = input_tx.clone();
         let usb_cmd_tx_c = usb_cmd_tx.clone();
         let rx_opt = signal_rx_holder
@@ -2681,6 +3773,7 @@ pub fn run_gpui_viewer_with_report(cfg: ClientConfig) -> Result<SessionReport, S
                 GpuiViewer::new(
                     &cfg_c,
                     shared_c,
+                    stop_c,
                     input_tx_c,
                     usb_cmd_tx_c,
                     rx,

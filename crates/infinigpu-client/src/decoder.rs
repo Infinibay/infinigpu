@@ -5,8 +5,11 @@ use gpu_video::parameters::{
 use gpu_video::{BytesDecoderH264, DecoderEvent, EncodedInputChunk, VideoInstance};
 use infinigpu_proto::{VideoCodec, VideoFramePacket};
 use openh264::formats::YUVSource;
+use std::io::{Read, Write};
+use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Condvar, Mutex, OnceLock};
+use std::thread::{self, JoinHandle};
 #[cfg(target_os = "macos")]
 use std::time::Duration;
 
@@ -612,27 +615,339 @@ fn split_annex_b_nals(data: &[u8]) -> Vec<&[u8]> {
     out
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HwDecMode {
+    Auto,
+    Force,
+    Off,
+}
+
+fn parse_hwdec_mode(raw: Option<&str>) -> HwDecMode {
+    match raw.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
+        Some("0" | "false" | "off" | "no") => HwDecMode::Off,
+        Some("1" | "true" | "on" | "yes" | "force") => HwDecMode::Force,
+        _ => HwDecMode::Auto,
+    }
+}
+
+fn env_hwdec_mode() -> HwDecMode {
+    let raw = std::env::var("INFINIGPU_HWDEC").ok();
+    parse_hwdec_mode(raw.as_deref())
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(dead_code)]
+enum FfmpegHwBackend {
+    Vaapi,
+    Cuvid,
+    VideoToolbox,
+    D3d11va,
+    Software,
+}
+
+fn ffmpeg_available() -> bool {
+    static AVAILABLE: OnceLock<bool> = OnceLock::new();
+    *AVAILABLE.get_or_init(|| {
+        Command::new("ffmpeg")
+            .args(["-hide_banner", "-loglevel", "error", "-version"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success())
+    })
+}
+
+fn ffmpeg_hwaccels_output() -> &'static str {
+    static OUT: OnceLock<String> = OnceLock::new();
+    OUT.get_or_init(|| {
+        Command::new("ffmpeg")
+            .args(["-hide_banner", "-loglevel", "error", "-hwaccels"])
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .and_then(|o| String::from_utf8(o.stdout).ok())
+            .unwrap_or_default()
+    })
+}
+
+fn is_linux_nvidia_present() -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        std::path::Path::new("/dev/nvidiactl").exists()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        false
+    }
+}
+
+fn ffmpeg_has_hwaccel(name: &str) -> bool {
+    ffmpeg_hwaccels_output()
+        .lines()
+        .any(|line| line.trim().eq_ignore_ascii_case(name))
+}
+
+fn select_ffmpeg_hw_backend(
+    mode: HwDecMode,
+    codec: VideoCodec,
+    allow_software: bool,
+) -> Option<FfmpegHwBackend> {
+    if !ffmpeg_available() {
+        return None;
+    }
+    if mode != HwDecMode::Off {
+        #[cfg(target_os = "linux")]
+        {
+            let nvidia = is_linux_nvidia_present();
+            if mode == HwDecMode::Force && nvidia && ffmpeg_has_hwaccel("cuda") {
+                return Some(FfmpegHwBackend::Cuvid);
+            }
+            if !nvidia && ffmpeg_has_hwaccel("vaapi") {
+                return Some(FfmpegHwBackend::Vaapi);
+            }
+        }
+        #[cfg(target_os = "macos")]
+        {
+            if ffmpeg_has_hwaccel("videotoolbox") {
+                return Some(FfmpegHwBackend::VideoToolbox);
+            }
+        }
+        #[cfg(target_os = "windows")]
+        {
+            if ffmpeg_has_hwaccel("d3d11va") {
+                return Some(FfmpegHwBackend::D3d11va);
+            }
+        }
+    }
+    let _ = codec;
+    if allow_software {
+        Some(FfmpegHwBackend::Software)
+    } else {
+        None
+    }
+}
+
+fn build_ffmpeg_decoder_args(codec: VideoCodec, backend: FfmpegHwBackend) -> Option<Vec<String>> {
+    let (in_fmt, cuvid_dec, sw_dec) = match codec {
+        VideoCodec::H264 => ("h264", "h264_cuvid", "h264"),
+        VideoCodec::Hevc => ("hevc", "hevc_cuvid", "hevc"),
+        VideoCodec::Av1 => ("obu", "av1_cuvid", "av1"),
+        VideoCodec::RawBgra => return None,
+    };
+
+    let mut args: Vec<String> = vec![
+        "-hide_banner".into(),
+        "-loglevel".into(),
+        "error".into(),
+        "-flags".into(),
+        "low_delay".into(),
+        "-fflags".into(),
+        "nobuffer".into(),
+    ];
+
+    match backend {
+        FfmpegHwBackend::Vaapi => {
+            args.extend(["-hwaccel".into(), "vaapi".into()]);
+        }
+        FfmpegHwBackend::VideoToolbox => {
+            args.extend(["-hwaccel".into(), "videotoolbox".into()]);
+        }
+        FfmpegHwBackend::D3d11va => {
+            args.extend(["-hwaccel".into(), "d3d11va".into()]);
+        }
+        FfmpegHwBackend::Cuvid => {
+            args.extend(["-hwaccel".into(), "cuda".into()]);
+            args.extend(["-c:v".into(), cuvid_dec.into()]);
+        }
+        FfmpegHwBackend::Software => {
+            args.extend(["-c:v".into(), sw_dec.into()]);
+        }
+    }
+
+    args.extend([
+        "-f".into(),
+        in_fmt.into(),
+        "-i".into(),
+        "pipe:0".into(),
+        "-f".into(),
+        "rawvideo".into(),
+        "-pix_fmt".into(),
+        "bgra".into(),
+        "pipe:1".into(),
+    ]);
+    Some(args)
+}
+
+/// Low-latency streaming `ffmpeg` subprocess decoder used for HEVC/AV1 (and as an
+/// `INFINIGPU_HWDEC=auto|1` hardware decode probe when native `gpu-video` H.264 is absent).
+struct FfmpegSubprocessDecoder {
+    codec: VideoCodec,
+    backend: FfmpegHwBackend,
+    dims: (u16, u16),
+    child: Child,
+    stdin: Option<ChildStdin>,
+    rx: Option<mpsc::Receiver<DecodedFrame>>,
+    reader: Option<JoinHandle<()>>,
+    dead: Arc<AtomicBool>,
+}
+
+impl FfmpegSubprocessDecoder {
+    fn spawn(
+        codec: VideoCodec,
+        backend: FfmpegHwBackend,
+        width: u16,
+        height: u16,
+        on_frame: Option<FrameCallback>,
+    ) -> Result<Self, String> {
+        let args = build_ffmpeg_decoder_args(codec, backend)
+            .ok_or_else(|| format!("unsupported ffmpeg codec {codec:?}"))?;
+        let mut child = Command::new("ffmpeg")
+            .args(&args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|e| format!("failed to spawn ffmpeg ({backend:?}): {e}"))?;
+
+        let stdin = child
+            .stdin
+            .take()
+            .ok_or_else(|| "ffmpeg stdin unavailable".to_string())?;
+        let mut stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| "ffmpeg stdout unavailable".to_string())?;
+
+        let frame_bytes = (width as usize)
+            .checked_mul(height as usize)
+            .and_then(|px| px.checked_mul(4))
+            .ok_or_else(|| "frame dimensions overflow".to_string())?;
+        if frame_bytes == 0 {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err("zero-sized frame".to_string());
+        }
+
+        let (tx, rx) = if on_frame.is_none() {
+            let (tx, rx) = mpsc::channel();
+            (Some(tx), Some(rx))
+        } else {
+            (None, None)
+        };
+        let dead = Arc::new(AtomicBool::new(false));
+        let dead_c = Arc::clone(&dead);
+        let w = width as u32;
+        let h = height as u32;
+
+        let reader = thread::Builder::new()
+            .name(format!("infinigpu-ffdec-{codec:?}"))
+            .spawn(move || {
+                let mut buf = vec![0u8; frame_bytes];
+                while stdout.read_exact(&mut buf).is_ok() {
+                    let mut bgra = buf.clone();
+                    for px in bgra.chunks_exact_mut(4) {
+                        px[3] = 0xFF;
+                    }
+                    let frame = DecodedFrame {
+                        width: w,
+                        height: h,
+                        bgra,
+                    };
+                    if let Some(cb) = &on_frame {
+                        cb(frame);
+                    } else if let Some(tx) = &tx {
+                        if tx.send(frame).is_err() {
+                            break;
+                        }
+                    }
+                }
+                dead_c.store(true, Ordering::Release);
+            })
+            .map_err(|e| format!("failed to spawn ffmpeg reader thread: {e}"))?;
+
+        Ok(Self {
+            codec,
+            backend,
+            dims: (width, height),
+            child,
+            stdin: Some(stdin),
+            rx,
+            reader: Some(reader),
+            dead,
+        })
+    }
+
+    fn decode(&mut self, data: &[u8]) -> Result<Option<DecodedFrame>, String> {
+        if self.dead.load(Ordering::Acquire) {
+            return Err("ffmpeg decoder exited".into());
+        }
+        let Some(stdin) = self.stdin.as_mut() else {
+            return Err("ffmpeg stdin closed".into());
+        };
+        stdin
+            .write_all(data)
+            .and_then(|()| stdin.flush())
+            .map_err(|e| format!("ffmpeg write failed: {e}"))?;
+
+        if let Some(rx) = &self.rx {
+            let mut latest = None;
+            while let Ok(f) = rx.try_recv() {
+                latest = Some(f);
+            }
+            Ok(latest)
+        } else {
+            Ok(None)
+        }
+    }
+}
+
+impl Drop for FfmpegSubprocessDecoder {
+    fn drop(&mut self) {
+        self.stdin.take();
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        if let Some(h) = self.reader.take() {
+            let _ = h.join();
+        }
+    }
+}
+
 pub struct FrameDecoder {
+    hwdec_mode: HwDecMode,
     hw_h264: Option<NativeHwDecoder>,
     hw_h264_unavailable: bool,
+    ffmpeg_dec: Option<FfmpegSubprocessDecoder>,
+    ffmpeg_h264_hw_unavailable: bool,
+    ffmpeg_hevc_unavailable: bool,
+    ffmpeg_av1_unavailable: bool,
     openh264: Option<openh264::decoder::Decoder>,
     openh264_dims: (u16, u16),
     openh264_consecutive_errs: u32,
     openh264_unavailable: bool,
-    hevc_warned: bool,
     on_frame: Option<FrameCallback>,
 }
 
 impl FrameDecoder {
     pub fn new() -> Self {
+        let hwdec_mode = env_hwdec_mode();
+        if hwdec_mode == HwDecMode::Off {
+            log::info!("INFINIGPU_HWDEC=0: hardware decoding disabled (using OpenH264 for H.264)");
+        }
         Self {
+            hwdec_mode,
             hw_h264: None,
-            hw_h264_unavailable: false,
+            hw_h264_unavailable: hwdec_mode == HwDecMode::Off,
+            ffmpeg_dec: None,
+            ffmpeg_h264_hw_unavailable: hwdec_mode == HwDecMode::Off,
+            ffmpeg_hevc_unavailable: false,
+            ffmpeg_av1_unavailable: false,
             openh264: None,
             openh264_dims: (0, 0),
             openh264_consecutive_errs: 0,
             openh264_unavailable: false,
-            hevc_warned: false,
             on_frame: None,
         }
     }
@@ -640,8 +955,9 @@ impl FrameDecoder {
     /// Registers a zero-latency push callback invoked immediately when a frame is decoded.
     pub fn set_frame_callback(&mut self, cb: FrameCallback) {
         self.on_frame = Some(cb);
-        // Reset any existing hardware decoder so the next frame initializes with the callback wired.
+        // Reset any existing decoder so the next frame initializes with the callback wired.
         self.hw_h264 = None;
+        self.ffmpeg_dec = None;
     }
 
     fn emit_frame(&self, frame: DecodedFrame) -> Option<DecodedFrame> {
@@ -683,14 +999,35 @@ impl FrameDecoder {
                 if let Some(res) = self.decode_via_hw_h264(pkt) {
                     return res;
                 }
+                if !self.ffmpeg_h264_hw_unavailable {
+                    if let Some(res) = self.decode_via_ffmpeg(pkt, false) {
+                        return res;
+                    }
+                    self.ffmpeg_h264_hw_unavailable = true;
+                }
                 self.decode_via_openh264(pkt)
             }
             VideoCodec::Hevc => {
-                if !self.hevc_warned {
+                if !self.ffmpeg_hevc_unavailable {
+                    if let Some(res) = self.decode_via_ffmpeg(pkt, true) {
+                        return res;
+                    }
+                    self.ffmpeg_hevc_unavailable = true;
                     log::warn!(
-                        "HEVC stream received, but native in-process HEVC decoding is not yet supported by gpu-video 0.5; request H.264 instead"
+                        "HEVC stream received, but neither hardware nor ffmpeg HEVC decoding is available; request H.264 instead"
                     );
-                    self.hevc_warned = true;
+                }
+                None
+            }
+            VideoCodec::Av1 => {
+                if !self.ffmpeg_av1_unavailable {
+                    if let Some(res) = self.decode_via_ffmpeg(pkt, true) {
+                        return res;
+                    }
+                    self.ffmpeg_av1_unavailable = true;
+                    log::warn!(
+                        "AV1 stream received, but neither hardware nor ffmpeg AV1 decoding is available; request H.264 instead"
+                    );
                 }
                 None
             }
@@ -744,6 +1081,71 @@ impl FrameDecoder {
                     log::debug!("Native hardware H.264 decode error (waiting for IDR): {e}");
                 }
                 Some(None)
+            }
+        }
+    }
+
+    fn decode_via_ffmpeg(
+        &mut self,
+        pkt: &VideoFramePacket,
+        allow_software: bool,
+    ) -> Option<Option<DecodedFrame>> {
+        let needs_respawn = match &self.ffmpeg_dec {
+            Some(dec) => dec.codec != pkt.codec || dec.dims != (pkt.width, pkt.height),
+            None => true,
+        };
+        if needs_respawn {
+            self.ffmpeg_dec = None;
+            let backend = select_ffmpeg_hw_backend(self.hwdec_mode, pkt.codec, allow_software)?;
+            match FfmpegSubprocessDecoder::spawn(
+                pkt.codec,
+                backend,
+                pkt.width,
+                pkt.height,
+                self.on_frame.clone(),
+            ) {
+                Ok(dec) => {
+                    log::info!(
+                        "Initialized ffmpeg {:?} decoder ({:?}, {}x{}, low_delay)",
+                        pkt.codec,
+                        backend,
+                        pkt.width,
+                        pkt.height
+                    );
+                    self.ffmpeg_dec = Some(dec);
+                }
+                Err(e) => {
+                    log::warn!("ffmpeg {:?} ({:?}) init failed: {e}", pkt.codec, backend);
+                    return None;
+                }
+            }
+        }
+        let dec = self.ffmpeg_dec.as_mut()?;
+        match dec.decode(&pkt.data) {
+            Ok(frame) => Some(frame),
+            Err(e) => {
+                let backend = dec.backend;
+                log::warn!("ffmpeg {:?} ({:?}) decode error: {e}", pkt.codec, backend);
+                self.ffmpeg_dec = None;
+                if allow_software && backend != FfmpegHwBackend::Software {
+                    if let Ok(sw) = FfmpegSubprocessDecoder::spawn(
+                        pkt.codec,
+                        FfmpegHwBackend::Software,
+                        pkt.width,
+                        pkt.height,
+                        self.on_frame.clone(),
+                    ) {
+                        log::info!(
+                            "Falling back to ffmpeg software {:?} decoder ({}x{})",
+                            pkt.codec,
+                            pkt.width,
+                            pkt.height
+                        );
+                        self.ffmpeg_dec = Some(sw);
+                        return Some(None);
+                    }
+                }
+                None
             }
         }
     }
@@ -890,6 +1292,34 @@ mod tests {
         assert_eq!(frame.width, 2);
         assert_eq!(frame.height, 1);
         assert_eq!(frame.bgra, vec![0x11, 0x22, 0x33, 0xFF, 0xAA, 0xBB, 0xCC, 0xFF]);
+    }
+
+    #[test]
+    fn parses_hwdec_env_modes() {
+        assert_eq!(parse_hwdec_mode(None), HwDecMode::Auto);
+        assert_eq!(parse_hwdec_mode(Some("auto")), HwDecMode::Auto);
+        assert_eq!(parse_hwdec_mode(Some("1")), HwDecMode::Force);
+        assert_eq!(parse_hwdec_mode(Some("true")), HwDecMode::Force);
+        assert_eq!(parse_hwdec_mode(Some("0")), HwDecMode::Off);
+        assert_eq!(parse_hwdec_mode(Some("OFF")), HwDecMode::Off);
+    }
+
+    #[test]
+    fn builds_low_delay_ffmpeg_args_for_codecs() {
+        let vaapi_h264 = build_ffmpeg_decoder_args(VideoCodec::H264, FfmpegHwBackend::Vaapi).unwrap();
+        assert!(vaapi_h264.windows(2).any(|w| w == ["-hwaccel", "vaapi"]));
+        assert!(vaapi_h264.windows(2).any(|w| w == ["-flags", "low_delay"]));
+        assert!(vaapi_h264.windows(2).any(|w| w == ["-fflags", "nobuffer"]));
+        assert!(vaapi_h264.windows(2).any(|w| w == ["-f", "h264"]));
+
+        let cuvid_h264 = build_ffmpeg_decoder_args(VideoCodec::H264, FfmpegHwBackend::Cuvid).unwrap();
+        assert!(cuvid_h264.windows(2).any(|w| w == ["-c:v", "h264_cuvid"]));
+
+        let av1_sw = build_ffmpeg_decoder_args(VideoCodec::Av1, FfmpegHwBackend::Software).unwrap();
+        assert!(av1_sw.windows(2).any(|w| w == ["-f", "obu"]));
+        assert!(av1_sw.windows(2).any(|w| w == ["-pix_fmt", "bgra"]));
+
+        assert!(build_ffmpeg_decoder_args(VideoCodec::RawBgra, FfmpegHwBackend::Software).is_none());
     }
 
     #[test]
