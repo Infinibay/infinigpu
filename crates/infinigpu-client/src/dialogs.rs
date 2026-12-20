@@ -144,7 +144,7 @@ pub fn pick_usb_action(
     {
         let mut zenity_args = vec![
             "--list".to_string(),
-            "--title=InfiniGPU - USB Redirection".to_string(),
+            "--title=Infinibay Client - USB Redirection".to_string(),
             format!("--text=Select a USB device to attach or detach (up to {MAX_USB_SLOTS} slots):"),
             "--column=Action".to_string(),
             "--column=VID:PID".to_string(),
@@ -169,7 +169,7 @@ pub fn pick_usb_action(
 
         let mut kdialog_args = vec![
             "--title".to_string(),
-            "InfiniGPU - USB Redirection".to_string(),
+            "Infinibay Client - USB Redirection".to_string(),
             "--menu".to_string(),
             format!("Select a USB device to attach or detach (up to {MAX_USB_SLOTS} slots):"),
         ];

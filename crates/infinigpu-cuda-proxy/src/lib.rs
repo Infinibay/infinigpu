@@ -19,6 +19,8 @@
 //!   (up to [`MAX_KERNEL_PARAMS`] entries). Passing both `kernelParams` and `extra`,
 //!   or exceeding [`MAX_KERNEL_PARAMS`], returns `CUDA_ERROR_INVALID_VALUE`.
 
+#![allow(clippy::missing_safety_doc)]
+
 pub mod rpc;
 
 use infinigpu_proto::cuda_rpc::{CudaKernelParams, CudaRpcReq, CudaRpcResp, MAX_KERNEL_PARAMS};
@@ -63,8 +65,8 @@ pub const CUDA_ERROR_NOT_SUPPORTED: CUresult = 801;
 pub const CUDA_ERROR_UNKNOWN: CUresult = 999;
 
 pub const CU_LAUNCH_PARAM_END: *mut c_void = ptr::null_mut();
-pub const CU_LAUNCH_PARAM_BUFFER_POINTER: *mut c_void = 1usize as *mut c_void;
-pub const CU_LAUNCH_PARAM_BUFFER_SIZE: *mut c_void = 2usize as *mut c_void;
+pub const CU_LAUNCH_PARAM_BUFFER_POINTER: *mut c_void = ptr::without_provenance_mut(1);
+pub const CU_LAUNCH_PARAM_BUFFER_SIZE: *mut c_void = ptr::without_provenance_mut(2);
 
 const CU_GET_PROC_ADDRESS_SUCCESS: c_int = 0;
 const CU_GET_PROC_ADDRESS_SYMBOL_NOT_FOUND: c_int = 1;

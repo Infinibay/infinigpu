@@ -96,6 +96,8 @@ pub enum EngineError {
     },
     #[error("context not found: {0}")]
     ContextNotFound(u64),
+    #[error("permission denied: {0}")]
+    PermissionDenied(String),
     #[error("buffer not found: {0}")]
     BufferNotFound(u64),
     #[error("VRAM quota exceeded: requested {requested} bytes, used {used}/{quota} bytes")]
@@ -120,7 +122,10 @@ impl EngineError {
                 vk::Result::ERROR_OUT_OF_DEVICE_MEMORY.as_raw()
             }
             EngineError::GpuCapacityReached(_, _) => vk::Result::ERROR_TOO_MANY_OBJECTS.as_raw(),
-            EngineError::InvalidGpu(_) | EngineError::ContextNotFound(_) | EngineError::BufferNotFound(_) => {
+            EngineError::InvalidGpu(_)
+            | EngineError::ContextNotFound(_)
+            | EngineError::PermissionDenied(_)
+            | EngineError::BufferNotFound(_) => {
                 vk::Result::ERROR_INITIALIZATION_FAILED.as_raw()
             }
             _ => vk::Result::ERROR_UNKNOWN.as_raw(),
@@ -522,20 +527,59 @@ impl VulkanEngine {
     /// Processes a `VramReclaimAck` from a donor VM, updating its soft-cap (never below `min_mb`)
     /// and waking up any blocked requester waiting for this donor.
     pub fn handle_reclaim_ack(&self, ack: VramReclaimAck) {
+        let _ = self.handle_reclaim_ack_for_session(ack, None);
+    }
+
+    /// Session-scoped `VramReclaimAck` handler enforcing `context.session_lease_id == session_lease_id`
+    /// when `session_lease_id` is `Some`. Returns `true` if the ACK was accepted.
+    pub fn handle_reclaim_ack_for_session(
+        &self,
+        ack: VramReclaimAck,
+        session_lease_id: Option<u64>,
+    ) -> bool {
         if let Ok(mut st) = self.state.lock() {
-            if let Some(ctx_arc) = st.contexts.get(&ack.context_id) {
-                if let Ok(mut ctx) = ctx_arc.lock() {
-                    let new_current = ack
-                        .new_current_mb
-                        .clamp(ctx.vram_min_mb, ctx.vram_current_mb);
-                    ctx.vram_current_mb = new_current;
-                    ctx.vram_quota_bytes = new_current.saturating_mul(1024 * 1024);
+            let Some(ctx_arc) = st.contexts.get(&ack.context_id) else {
+                return false;
+            };
+            if let Ok(mut ctx) = ctx_arc.lock() {
+                if let Some(lid) = session_lease_id {
+                    if ctx.session_lease_id != Some(lid) {
+                        warn!(
+                            "Rejected cross-tenant VramReclaimAck for ctx={} from lease={}",
+                            ack.context_id, lid
+                        );
+                        return false;
+                    }
                 }
+                let new_current = ack
+                    .new_current_mb
+                    .clamp(ctx.vram_min_mb, ctx.vram_current_mb);
+                ctx.vram_current_mb = new_current;
+                ctx.vram_quota_bytes = new_current.saturating_mul(1024 * 1024);
+            } else {
+                return false;
             }
             if let Some(tx) = st.pending_reclaims.remove(&ack.context_id) {
                 let _ = tx.send(ack);
             }
+            return true;
         }
+        false
+    }
+
+    /// Returns the live effective VRAM soft-cap (in MiB) for a session lease,
+    /// checking its active contexts first and falling back to the session lease record.
+    pub fn session_current_vram_mb(&self, lease_id: u64) -> Option<u64> {
+        let st = self.state.lock().ok()?;
+        let mut ctx_max: Option<u64> = None;
+        for ctx_arc in st.contexts.values() {
+            if let Ok(ctx) = ctx_arc.lock() {
+                if ctx.session_lease_id == Some(lease_id) {
+                    ctx_max = Some(ctx_max.map_or(ctx.vram_current_mb, |m| m.max(ctx.vram_current_mb)));
+                }
+            }
+        }
+        ctx_max.or_else(|| st.session_leases.get(&lease_id).map(|l| l.vram_current_mb))
     }
 
     /// Returns `(min_mb, max_mb, current_mb)` for a live context.
@@ -1044,23 +1088,61 @@ impl VulkanEngine {
         Ok((context_id, gpu.info.clone(), min_mb))
     }
 
-    fn get_context_arc(&self, context_id: u64) -> Result<Arc<Mutex<GpuContext>>, EngineError> {
-        let st = self
-            .state
-            .lock()
-            .map_err(|_| EngineError::Internal("lock poisoned".into()))?;
-        st.contexts
-            .get(&context_id)
-            .cloned()
-            .ok_or(EngineError::ContextNotFound(context_id))
+    fn get_context_arc_for_session(
+        &self,
+        context_id: u64,
+        session_lease_id: Option<u64>,
+    ) -> Result<Arc<Mutex<GpuContext>>, EngineError> {
+        let ctx_arc = {
+            let st = self
+                .state
+                .lock()
+                .map_err(|_| EngineError::Internal("lock poisoned".into()))?;
+            st.contexts
+                .get(&context_id)
+                .cloned()
+                .ok_or(EngineError::ContextNotFound(context_id))?
+        };
+        if let Some(expected_lease) = session_lease_id {
+            let ctx = ctx_arc
+                .lock()
+                .map_err(|_| EngineError::Internal("context lock poisoned".into()))?;
+            if ctx.session_lease_id != Some(expected_lease) {
+                return Err(EngineError::PermissionDenied(format!(
+                    "context {context_id} does not belong to this session"
+                )));
+            }
+        }
+        Ok(ctx_arc)
     }
 
     pub fn destroy_context(&self, context_id: u64) -> Result<(), EngineError> {
+        self.destroy_context_for_session(context_id, None)
+    }
+
+    pub fn destroy_context_for_session(
+        &self,
+        context_id: u64,
+        session_lease_id: Option<u64>,
+    ) -> Result<(), EngineError> {
         let ctx_arc = {
             let mut st = self
                 .state
                 .lock()
                 .map_err(|_| EngineError::Internal("lock poisoned".into()))?;
+            if let Some(expected_lease) = session_lease_id {
+                let Some(existing) = st.contexts.get(&context_id) else {
+                    return Err(EngineError::ContextNotFound(context_id));
+                };
+                let ctx = existing
+                    .lock()
+                    .map_err(|_| EngineError::Internal("context lock poisoned".into()))?;
+                if ctx.session_lease_id != Some(expected_lease) {
+                    return Err(EngineError::PermissionDenied(format!(
+                        "context {context_id} does not belong to this session"
+                    )));
+                }
+            }
             st.reclaim_notifiers.remove(&context_id);
             st.pending_reclaims.remove(&context_id);
             st.contexts
@@ -1078,6 +1160,15 @@ impl VulkanEngine {
     /// (clamped to `[min_mb, max_mb]`), drawing from the GPU's free burst pool first and then
     /// cooperatively reclaiming excess above `min_mb` from peer contexts on the same GPU.
     pub fn request_vram(&self, context_id: u64, target_mb: u64) -> Result<VramAdjustment, EngineError> {
+        self.request_vram_for_session(context_id, target_mb, None)
+    }
+
+    pub fn request_vram_for_session(
+        &self,
+        context_id: u64,
+        target_mb: u64,
+        session_lease_id: Option<u64>,
+    ) -> Result<VramAdjustment, EngineError> {
         let (gpu_index, min_mb, max_mb, needed, shortfall) = {
             let st = self
                 .state
@@ -1091,6 +1182,13 @@ impl VulkanEngine {
                 let mut ctx = ctx_arc
                     .lock()
                     .map_err(|_| EngineError::Internal("context lock poisoned".into()))?;
+                if let Some(expected_lease) = session_lease_id {
+                    if ctx.session_lease_id != Some(expected_lease) {
+                        return Err(EngineError::PermissionDenied(format!(
+                            "context {context_id} does not belong to this session"
+                        )));
+                    }
+                }
                 ctx.last_activity_us = now_us();
                 (ctx.gpu_index, ctx.vram_min_mb, ctx.vram_max_mb, ctx.vram_current_mb)
             };
@@ -1156,6 +1254,13 @@ impl VulkanEngine {
         let mut ctx = ctx_arc
             .lock()
             .map_err(|_| EngineError::Internal("context lock poisoned".into()))?;
+        if let Some(expected_lease) = session_lease_id {
+            if ctx.session_lease_id != Some(expected_lease) {
+                return Err(EngineError::PermissionDenied(format!(
+                    "context {context_id} does not belong to this session"
+                )));
+            }
+        }
         let max_add = ctx.vram_max_mb.saturating_sub(ctx.vram_current_mb);
         let granted_mb = needed.min(avail).min(max_add);
         ctx.vram_current_mb = ctx.vram_current_mb.saturating_add(granted_mb);
@@ -1186,7 +1291,16 @@ impl VulkanEngine {
     /// Cooperatively shrinks `context_id`'s current VRAM soft-cap toward `target_mb`
     /// (clamped to `[min_mb, current_mb]`), returning freed capacity to the GPU burst pool.
     pub fn release_vram(&self, context_id: u64, target_mb: u64) -> Result<VramAdjustment, EngineError> {
-        let ctx_arc = self.get_context_arc(context_id)?;
+        self.release_vram_for_session(context_id, target_mb, None)
+    }
+
+    pub fn release_vram_for_session(
+        &self,
+        context_id: u64,
+        target_mb: u64,
+        session_lease_id: Option<u64>,
+    ) -> Result<VramAdjustment, EngineError> {
+        let ctx_arc = self.get_context_arc_for_session(context_id, session_lease_id)?;
         let mut ctx = ctx_arc
             .lock()
             .map_err(|_| EngineError::Internal("context lock poisoned".into()))?;
@@ -1209,7 +1323,17 @@ impl VulkanEngine {
     }
 
     pub fn allocate_buffer(&self, context_id: u64, size_bytes: u64, usage: u32) -> Result<u64, EngineError> {
-        let ctx_arc = self.get_context_arc(context_id)?;
+        self.allocate_buffer_for_session(context_id, size_bytes, usage, None)
+    }
+
+    pub fn allocate_buffer_for_session(
+        &self,
+        context_id: u64,
+        size_bytes: u64,
+        usage: u32,
+        session_lease_id: Option<u64>,
+    ) -> Result<u64, EngineError> {
+        let ctx_arc = self.get_context_arc_for_session(context_id, session_lease_id)?;
         let mut ctx = ctx_arc
             .lock()
             .map_err(|_| EngineError::Internal("context lock poisoned".into()))?;
@@ -1252,7 +1376,16 @@ impl VulkanEngine {
     }
 
     pub fn free_buffer(&self, context_id: u64, buffer_id: u64) -> Result<(), EngineError> {
-        let ctx_arc = self.get_context_arc(context_id)?;
+        self.free_buffer_for_session(context_id, buffer_id, None)
+    }
+
+    pub fn free_buffer_for_session(
+        &self,
+        context_id: u64,
+        buffer_id: u64,
+        session_lease_id: Option<u64>,
+    ) -> Result<(), EngineError> {
+        let ctx_arc = self.get_context_arc_for_session(context_id, session_lease_id)?;
         let mut ctx = ctx_arc
             .lock()
             .map_err(|_| EngineError::Internal("context lock poisoned".into()))?;
@@ -1271,7 +1404,18 @@ impl VulkanEngine {
     }
 
     pub fn upload_buffer(&self, context_id: u64, buffer_id: u64, offset: u64, data: &[u8]) -> Result<(), EngineError> {
-        let ctx_arc = self.get_context_arc(context_id)?;
+        self.upload_buffer_for_session(context_id, buffer_id, offset, data, None)
+    }
+
+    pub fn upload_buffer_for_session(
+        &self,
+        context_id: u64,
+        buffer_id: u64,
+        offset: u64,
+        data: &[u8],
+        session_lease_id: Option<u64>,
+    ) -> Result<(), EngineError> {
+        let ctx_arc = self.get_context_arc_for_session(context_id, session_lease_id)?;
         let ctx = ctx_arc
             .lock()
             .map_err(|_| EngineError::Internal("context lock poisoned".into()))?;
@@ -1300,7 +1444,18 @@ impl VulkanEngine {
     }
 
     pub fn read_buffer(&self, context_id: u64, buffer_id: u64, offset: u64, size: u64) -> Result<Vec<u8>, EngineError> {
-        let ctx_arc = self.get_context_arc(context_id)?;
+        self.read_buffer_for_session(context_id, buffer_id, offset, size, None)
+    }
+
+    pub fn read_buffer_for_session(
+        &self,
+        context_id: u64,
+        buffer_id: u64,
+        offset: u64,
+        size: u64,
+        session_lease_id: Option<u64>,
+    ) -> Result<Vec<u8>, EngineError> {
+        let ctx_arc = self.get_context_arc_for_session(context_id, session_lease_id)?;
         let ctx = ctx_arc
             .lock()
             .map_err(|_| EngineError::Internal("context lock poisoned".into()))?;
@@ -1337,11 +1492,21 @@ impl VulkanEngine {
         elements: u32,
         multiplier: f32,
     ) -> Result<(String, u32, f64, u32), EngineError> {
+        self.run_compute_verify_for_session(context_id, elements, multiplier, None)
+    }
+
+    pub fn run_compute_verify_for_session(
+        &self,
+        context_id: u64,
+        elements: u32,
+        multiplier: f32,
+        session_lease_id: Option<u64>,
+    ) -> Result<(String, u32, f64, u32), EngineError> {
         let t0 = Instant::now();
         let count = elements.clamp(1, 16 * 1024 * 1024);
         let byte_len = (count as u64) * std::mem::size_of::<f32>() as u64;
 
-        let ctx_arc = self.get_context_arc(context_id)?;
+        let ctx_arc = self.get_context_arc_for_session(context_id, session_lease_id)?;
         let ctx = ctx_arc
             .lock()
             .map_err(|_| EngineError::Internal("context lock poisoned".into()))?;
@@ -1570,7 +1735,7 @@ impl VulkanEngine {
             };
         };
 
-        let ctx_arc = match self.get_context_arc(context_id) {
+        let ctx_arc = match self.get_context_arc_for_session(context_id, None) {
             Ok(c) => c,
             Err(e) => {
                 return VkRpcResp::Error {
@@ -1663,19 +1828,21 @@ impl VulkanEngine {
                     message: e.to_string(),
                 },
             },
-            GpuRpcRequest::DestroyContext { context_id } => match self.destroy_context(context_id) {
-                Ok(()) => GpuRpcResponse::Ok {
-                    exec_us: t0.elapsed().as_micros() as u32,
-                },
-                Err(e) => GpuRpcResponse::Error {
-                    vk_result: e.vk_result_code(),
-                    message: e.to_string(),
-                },
-            },
+            GpuRpcRequest::DestroyContext { context_id } => {
+                match self.destroy_context_for_session(context_id, session_lease_id) {
+                    Ok(()) => GpuRpcResponse::Ok {
+                        exec_us: t0.elapsed().as_micros() as u32,
+                    },
+                    Err(e) => GpuRpcResponse::Error {
+                        vk_result: e.vk_result_code(),
+                        message: e.to_string(),
+                    },
+                }
+            }
             GpuRpcRequest::RequestVram {
                 context_id,
                 target_mb,
-            } => match self.request_vram(context_id, target_mb) {
+            } => match self.request_vram_for_session(context_id, target_mb, session_lease_id) {
                 Ok(adj) => GpuRpcResponse::VramAdjusted {
                     context_id: adj.context_id,
                     min_mb: adj.min_mb,
@@ -1693,7 +1860,7 @@ impl VulkanEngine {
             GpuRpcRequest::ReleaseVram {
                 context_id,
                 target_mb,
-            } => match self.release_vram(context_id, target_mb) {
+            } => match self.release_vram_for_session(context_id, target_mb, session_lease_id) {
                 Ok(adj) => GpuRpcResponse::VramAdjusted {
                     context_id: adj.context_id,
                     min_mb: adj.min_mb,
@@ -1712,7 +1879,12 @@ impl VulkanEngine {
                 context_id,
                 size_bytes,
                 usage,
-            } => match self.allocate_buffer(context_id, size_bytes, usage) {
+            } => match self.allocate_buffer_for_session(
+                context_id,
+                size_bytes,
+                usage,
+                session_lease_id,
+            ) {
                 Ok(buffer_id) => GpuRpcResponse::BufferAllocated {
                     buffer_id,
                     size_bytes,
@@ -1726,7 +1898,7 @@ impl VulkanEngine {
             GpuRpcRequest::FreeBuffer {
                 context_id,
                 buffer_id,
-            } => match self.free_buffer(context_id, buffer_id) {
+            } => match self.free_buffer_for_session(context_id, buffer_id, session_lease_id) {
                 Ok(()) => GpuRpcResponse::Ok {
                     exec_us: t0.elapsed().as_micros() as u32,
                 },
@@ -1740,7 +1912,13 @@ impl VulkanEngine {
                 buffer_id,
                 offset,
                 data,
-            } => match self.upload_buffer(context_id, buffer_id, offset, &data) {
+            } => match self.upload_buffer_for_session(
+                context_id,
+                buffer_id,
+                offset,
+                &data,
+                session_lease_id,
+            ) {
                 Ok(()) => GpuRpcResponse::Ok {
                     exec_us: t0.elapsed().as_micros() as u32,
                 },
@@ -1754,7 +1932,13 @@ impl VulkanEngine {
                 buffer_id,
                 offset,
                 size,
-            } => match self.read_buffer(context_id, buffer_id, offset, size) {
+            } => match self.read_buffer_for_session(
+                context_id,
+                buffer_id,
+                offset,
+                size,
+                session_lease_id,
+            ) {
                 Ok(data) => GpuRpcResponse::BufferData {
                     data,
                     exec_us: t0.elapsed().as_micros() as u32,
@@ -1768,7 +1952,12 @@ impl VulkanEngine {
                 context_id,
                 elements,
                 multiplier,
-            } => match self.run_compute_verify(context_id, elements, multiplier) {
+            } => match self.run_compute_verify_for_session(
+                context_id,
+                elements,
+                multiplier,
+                session_lease_id,
+            ) {
                 Ok((gpu_name, elements, checksum, exec_us)) => GpuRpcResponse::ComputeVerified {
                     gpu_name,
                     elements,
@@ -2208,5 +2397,80 @@ mod tests {
         for cid in ctx_ids {
             engine.destroy_context(cid).expect("destroy_context");
         }
+    }
+
+    #[test]
+    fn cross_tenant_context_isolation_blocks_other_sessions() {
+        let engine = VulkanEngine::new(DEFAULT_HOST_VRAM_RESERVE_MB).expect("VulkanEngine");
+        let lease_a = engine.acquire_session_gpu(Some(0), None, None).unwrap();
+        let lease_b = engine.acquire_session_gpu(Some(0), None, None).unwrap();
+
+        let resp = engine.handle_rpc_for_session(
+            GpuRpcRequest::CreateContext {
+                gpu_index: lease_a.info.gpu_index,
+                vram_quota_mb: Some(128),
+                vram_min_mb: None,
+                vram_max_mb: None,
+            },
+            Some(lease_a.lease_id),
+        );
+        let ctx_a = match resp {
+            GpuRpcResponse::ContextCreated { context_id, .. } => context_id,
+            other => panic!("expected ContextCreated, got {other:?}"),
+        };
+
+        // Tenant B must be denied every context_id-taking RPC against Tenant A's context.
+        for bad_req in [
+            GpuRpcRequest::RequestVram {
+                context_id: ctx_a,
+                target_mb: 256,
+            },
+            GpuRpcRequest::ReleaseVram {
+                context_id: ctx_a,
+                target_mb: 64,
+            },
+            GpuRpcRequest::AllocateBuffer {
+                context_id: ctx_a,
+                size_bytes: 1024,
+                usage: 0,
+            },
+            GpuRpcRequest::ReadBuffer {
+                context_id: ctx_a,
+                buffer_id: 1,
+                offset: 0,
+                size: 64,
+            },
+            GpuRpcRequest::DestroyContext { context_id: ctx_a },
+        ] {
+            match engine.handle_rpc_for_session(bad_req, Some(lease_b.lease_id)) {
+                GpuRpcResponse::Error { message, .. } => {
+                    assert!(
+                        message.contains("permission denied"),
+                        "expected permission denied, got: {message}"
+                    );
+                }
+                other => panic!("cross-tenant RPC must fail with Error, got {other:?}"),
+            }
+        }
+
+        // Tenant B must also be blocked from forging a VramReclaimAck for Tenant A's context.
+        let ack_applied = engine.handle_reclaim_ack_for_session(
+            VramReclaimAck {
+                context_id: ctx_a,
+                released_mb: 64,
+                new_current_mb: 64,
+            },
+            Some(lease_b.lease_id),
+        );
+        assert!(!ack_applied, "cross-tenant VramReclaimAck must be rejected");
+
+        // Tenant A can still cleanly destroy its own context.
+        let ok_destroy = engine.handle_rpc_for_session(
+            GpuRpcRequest::DestroyContext { context_id: ctx_a },
+            Some(lease_a.lease_id),
+        );
+        assert!(matches!(ok_destroy, GpuRpcResponse::Ok { .. }));
+        engine.release_session_gpu(lease_a.lease_id);
+        engine.release_session_gpu(lease_b.lease_id);
     }
 }

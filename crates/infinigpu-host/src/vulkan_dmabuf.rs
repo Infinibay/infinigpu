@@ -27,7 +27,10 @@ const DRM_FORMAT_XRGB8888: u32 = u32::from_le_bytes(*b"XR24");
 const DRM_FORMAT_ARGB8888: u32 = u32::from_le_bytes(*b"AR24");
 const DRM_FORMAT_XBGR8888: u32 = u32::from_le_bytes(*b"XB24");
 const DRM_FORMAT_ABGR8888: u32 = u32::from_le_bytes(*b"AB24");
+const DRM_FORMAT_MOD_LINEAR: u64 = 0;
 const DRM_FORMAT_MOD_INVALID: u64 = 0x00ff_ffff_ffff_ffff;
+const MAX_DMABUF_WIDTH: u32 = 7680;
+const MAX_DMABUF_HEIGHT: u32 = 4320;
 
 /// Number of persistent staging buffers for ping-ponging GPU readback and CPU publish.
 pub const STAGING_SLOTS: usize = 2;
@@ -403,19 +406,24 @@ impl VulkanDmabufImporter {
                 .map_err(|e| format!("vkCreateInstance: {e}"))?
         };
 
-        let phys_devs = unsafe {
-            instance
-                .enumerate_physical_devices()
-                .map_err(|e| format!("enumerate_physical_devices: {e}"))?
+        let phys_devs = match unsafe { instance.enumerate_physical_devices() } {
+            Ok(d) => d,
+            Err(e) => {
+                unsafe { instance.destroy_instance(None) };
+                return Err(format!("enumerate_physical_devices: {e}"));
+            }
         };
-        let phys = *phys_devs
+        let Some(&phys) = phys_devs
             .get(gpu_index as usize)
             .or_else(|| phys_devs.first())
-            .ok_or_else(|| "no Vulkan physical devices found".to_string())?;
+        else {
+            unsafe { instance.destroy_instance(None) };
+            return Err("no Vulkan physical devices found".to_string());
+        };
 
         let mem_props = unsafe { instance.get_physical_device_memory_properties(phys) };
         let qf_props = unsafe { instance.get_physical_device_queue_family_properties(phys) };
-        let qf_index = qf_props
+        let Some(qf_index) = qf_props
             .iter()
             .position(|q| q.queue_flags.contains(vk::QueueFlags::TRANSFER))
             .or_else(|| {
@@ -423,14 +431,19 @@ impl VulkanDmabufImporter {
                     .iter()
                     .position(|q| q.queue_flags.contains(vk::QueueFlags::GRAPHICS))
             })
-            .ok_or_else(|| "no transfer/graphics queue family".to_string())?
-            as u32;
+            .map(|i| i as u32)
+        else {
+            unsafe { instance.destroy_instance(None) };
+            return Err("no transfer/graphics queue family".to_string());
+        };
 
         // Verify required DMA-BUF extensions exist.
-        let avail = unsafe {
-            instance
-                .enumerate_device_extension_properties(phys)
-                .map_err(|e| format!("enumerate_device_extension_properties: {e}"))?
+        let avail = match unsafe { instance.enumerate_device_extension_properties(phys) } {
+            Ok(a) => a,
+            Err(e) => {
+                unsafe { instance.destroy_instance(None) };
+                return Err(format!("enumerate_device_extension_properties: {e}"));
+            }
         };
         let has_ext = |name: &CStr| {
             avail.iter().any(|p| {
@@ -458,10 +471,12 @@ impl VulkanDmabufImporter {
         let dev_info = vk::DeviceCreateInfo::default()
             .queue_create_infos(&q_info)
             .enabled_extension_names(&ext_ptrs);
-        let device = unsafe {
-            instance
-                .create_device(phys, &dev_info, None)
-                .map_err(|e| format!("vkCreateDevice: {e}"))?
+        let device = match unsafe { instance.create_device(phys, &dev_info, None) } {
+            Ok(d) => d,
+            Err(e) => {
+                unsafe { instance.destroy_instance(None) };
+                return Err(format!("vkCreateDevice: {e}"));
+            }
         };
         let ext_mem_fd = external_memory_fd::Device::new(&instance, &device);
         let queue = unsafe { device.get_device_queue(qf_index, 0) };
@@ -469,25 +484,50 @@ impl VulkanDmabufImporter {
         let pool_info = vk::CommandPoolCreateInfo::default()
             .queue_family_index(qf_index)
             .flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER);
-        let cmd_pool = unsafe {
-            device
-                .create_command_pool(&pool_info, None)
-                .map_err(|e| format!("vkCreateCommandPool: {e}"))?
+        let cmd_pool = match unsafe { device.create_command_pool(&pool_info, None) } {
+            Ok(p) => p,
+            Err(e) => {
+                unsafe {
+                    device.destroy_device(None);
+                    instance.destroy_instance(None);
+                }
+                return Err(format!("vkCreateCommandPool: {e}"));
+            }
         };
         let alloc_info = vk::CommandBufferAllocateInfo::default()
             .command_pool(cmd_pool)
             .level(vk::CommandBufferLevel::PRIMARY)
             .command_buffer_count(1);
-        let cmd_buf = unsafe {
-            device
-                .allocate_command_buffers(&alloc_info)
-                .map_err(|e| format!("vkAllocateCommandBuffers: {e}"))?[0]
+        let cmd_buf = match unsafe { device.allocate_command_buffers(&alloc_info) } {
+            Ok(mut bufs) if !bufs.is_empty() => bufs.remove(0),
+            Ok(_) => {
+                unsafe {
+                    device.destroy_command_pool(cmd_pool, None);
+                    device.destroy_device(None);
+                    instance.destroy_instance(None);
+                }
+                return Err("vkAllocateCommandBuffers returned empty vec".to_string());
+            }
+            Err(e) => {
+                unsafe {
+                    device.destroy_command_pool(cmd_pool, None);
+                    device.destroy_device(None);
+                    instance.destroy_instance(None);
+                }
+                return Err(format!("vkAllocateCommandBuffers: {e}"));
+            }
         };
         let fence_info = vk::FenceCreateInfo::default();
-        let fence = unsafe {
-            device
-                .create_fence(&fence_info, None)
-                .map_err(|e| format!("vkCreateFence: {e}"))?
+        let fence = match unsafe { device.create_fence(&fence_info, None) } {
+            Ok(f) => f,
+            Err(e) => {
+                unsafe {
+                    device.destroy_command_pool(cmd_pool, None);
+                    device.destroy_device(None);
+                    instance.destroy_instance(None);
+                }
+                return Err(format!("vkCreateFence: {e}"));
+            }
         };
 
         Ok(Self {
@@ -678,10 +718,7 @@ impl VulkanDmabufImporter {
         Ok(())
     }
 
-    /// Imports (or selects from the LRU cache) a DMA-BUF scanout fd from QEMU (`ScanoutDMABUF`).
-    ///
-    /// When `(width, height)` differs from [`Self::staging_dims`], the caller must ensure no
-    /// background reader is currently accessing previously returned [`StagedFrame`] pointers.
+    /// Imports (or selects from the LRU cache) a single-plane DMA-BUF scanout fd from QEMU.
     #[allow(clippy::too_many_arguments)]
     pub fn set_scanout(
         &mut self,
@@ -694,10 +731,49 @@ impl VulkanDmabufImporter {
         modifier: u64,
         y0_top: bool,
     ) -> Result<(), String> {
-        if raw_fd < 0 || width == 0 || height == 0 {
+        self.set_scanout_planes(
+            raw_fd,
+            width,
+            height,
+            &[stride],
+            &[offset],
+            1,
+            fourcc,
+            modifier,
+            y0_top,
+        )
+    }
+
+    /// Imports (or selects from the LRU cache) a single- or multi-plane DMA-BUF scanout fd from
+    /// QEMU (`ScanoutDMABUF`), properly handling `DRM_FORMAT_MOD_INVALID` linear stride/offset
+    /// and multi-plane modifiers (e.g. AMD DCC / Intel CCS aux planes).
+    #[allow(clippy::too_many_arguments)]
+    pub fn set_scanout_planes(
+        &mut self,
+        raw_fd: RawFd,
+        width: u32,
+        height: u32,
+        strides: &[u32],
+        offsets: &[u32],
+        num_planes: u32,
+        fourcc: u32,
+        modifier: u64,
+        y0_top: bool,
+    ) -> Result<(), String> {
+        if raw_fd < 0
+            || width == 0
+            || height == 0
+            || width > MAX_DMABUF_WIDTH
+            || height > MAX_DMABUF_HEIGHT
+        {
             self.current_idx = None;
-            return Err("invalid DMA-BUF scanout parameters".into());
+            return Err(format!(
+                "invalid DMA-BUF scanout parameters (fd={raw_fd}, dims={width}x{height})"
+            ));
         }
+        let stride = strides.first().copied().unwrap_or(0);
+        let offset = offsets.first().copied().unwrap_or(0);
+        let plane_count = (num_planes as usize).clamp(1, strides.len().min(offsets.len()).max(1));
 
         let (vk_format, swap_rb) = match fourcc {
             DRM_FORMAT_XRGB8888 | DRM_FORMAT_ARGB8888 => (vk::Format::B8G8R8A8_UNORM, false),
@@ -752,47 +828,98 @@ impl VulkanDmabufImporter {
             ));
         }
 
-        let mut ext_img_info = vk::ExternalMemoryImageCreateInfo::default()
-            .handle_types(vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT);
-
-        let plane_layouts = [vk::SubresourceLayout {
-            offset: offset as u64,
-            size: 0,
-            row_pitch: stride as u64,
-            array_pitch: 0,
-            depth_pitch: 0,
-        }];
-        let use_modifier = modifier != DRM_FORMAT_MOD_INVALID;
-        let mut drm_mod_info = vk::ImageDrmFormatModifierExplicitCreateInfoEXT::default()
-            .drm_format_modifier(modifier)
-            .plane_layouts(&plane_layouts);
-
-        let mut img_info = vk::ImageCreateInfo::default()
-            .image_type(vk::ImageType::TYPE_2D)
-            .format(vk_format)
-            .extent(vk::Extent3D {
-                width,
-                height,
-                depth: 1,
-            })
-            .mip_levels(1)
-            .array_layers(1)
-            .samples(vk::SampleCountFlags::TYPE_1)
-            .tiling(if use_modifier {
-                vk::ImageTiling::DRM_FORMAT_MODIFIER_EXT
-            } else {
-                vk::ImageTiling::LINEAR
-            })
-            .usage(vk::ImageUsageFlags::TRANSFER_SRC)
-            .sharing_mode(vk::SharingMode::EXCLUSIVE)
-            .initial_layout(vk::ImageLayout::UNDEFINED)
-            .push_next(&mut ext_img_info);
-        if use_modifier {
-            img_info = img_info.push_next(&mut drm_mod_info);
+        let mut plane_layouts: Vec<vk::SubresourceLayout> = Vec::with_capacity(plane_count);
+        for p in 0..plane_count {
+            plane_layouts.push(vk::SubresourceLayout {
+                offset: offsets.get(p).copied().unwrap_or(0) as u64,
+                size: 0,
+                row_pitch: strides.get(p).copied().unwrap_or(0) as u64,
+                array_pitch: 0,
+                depth_pitch: 0,
+            });
         }
 
-        let image = match unsafe { self.device.create_image(&img_info, None) } {
-            Ok(img) => img,
+        // For DRM_FORMAT_MOD_INVALID (implicit linear), prefer DRM_FORMAT_MOD_LINEAR with
+        // explicit stride/offset layout so Vulkan honors the exact DMA-BUF pitch and offset;
+        // fall back to VK_IMAGE_TILING_LINEAR only if the driver rejects explicit linear modifier.
+        let effective_modifier = if modifier == DRM_FORMAT_MOD_INVALID {
+            DRM_FORMAT_MOD_LINEAR
+        } else {
+            modifier
+        };
+
+        let create_with_explicit_mod = |mod_val: u64, layouts: &[vk::SubresourceLayout]| {
+            let mut ext_img_info = vk::ExternalMemoryImageCreateInfo::default()
+                .handle_types(vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT);
+            let mut drm_mod_info = vk::ImageDrmFormatModifierExplicitCreateInfoEXT::default()
+                .drm_format_modifier(mod_val)
+                .plane_layouts(layouts);
+            let img_info = vk::ImageCreateInfo::default()
+                .image_type(vk::ImageType::TYPE_2D)
+                .format(vk_format)
+                .extent(vk::Extent3D {
+                    width,
+                    height,
+                    depth: 1,
+                })
+                .mip_levels(1)
+                .array_layers(1)
+                .samples(vk::SampleCountFlags::TYPE_1)
+                .tiling(vk::ImageTiling::DRM_FORMAT_MODIFIER_EXT)
+                .usage(vk::ImageUsageFlags::TRANSFER_SRC)
+                .sharing_mode(vk::SharingMode::EXCLUSIVE)
+                .initial_layout(vk::ImageLayout::UNDEFINED)
+                .push_next(&mut ext_img_info)
+                .push_next(&mut drm_mod_info);
+            unsafe { self.device.create_image(&img_info, None) }
+        };
+
+        let (image, bind_offset) = match create_with_explicit_mod(effective_modifier, &plane_layouts) {
+            Ok(img) => (img, 0u64),
+            Err(mod_err) if modifier == DRM_FORMAT_MOD_INVALID => {
+                // Fallback to VK_IMAGE_TILING_LINEAR and validate driver subresource layout.
+                let mut ext_img_info = vk::ExternalMemoryImageCreateInfo::default()
+                    .handle_types(vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT);
+                let img_info = vk::ImageCreateInfo::default()
+                    .image_type(vk::ImageType::TYPE_2D)
+                    .format(vk_format)
+                    .extent(vk::Extent3D {
+                        width,
+                        height,
+                        depth: 1,
+                    })
+                    .mip_levels(1)
+                    .array_layers(1)
+                    .samples(vk::SampleCountFlags::TYPE_1)
+                    .tiling(vk::ImageTiling::LINEAR)
+                    .usage(vk::ImageUsageFlags::TRANSFER_SRC)
+                    .sharing_mode(vk::SharingMode::EXCLUSIVE)
+                    .initial_layout(vk::ImageLayout::UNDEFINED)
+                    .push_next(&mut ext_img_info);
+                match unsafe { self.device.create_image(&img_info, None) } {
+                    Ok(img) => {
+                        let sub = vk::ImageSubresource {
+                            aspect_mask: vk::ImageAspectFlags::COLOR,
+                            mip_level: 0,
+                            array_layer: 0,
+                        };
+                        let layout = unsafe { self.device.get_image_subresource_layout(img, sub) };
+                        if stride > 0 && layout.row_pitch != stride as u64 {
+                            debug!(
+                                "DMA-BUF LINEAR fallback stride mismatch (vk={} vs dmabuf={}) after explicit linear err: {}",
+                                layout.row_pitch, stride, mod_err
+                            );
+                        }
+                        (img, offset as u64)
+                    }
+                    Err(lin_err) => {
+                        unsafe { libc::close(dup_fd) };
+                        return Err(format!(
+                            "vkCreateImage(DMA-BUF mod=INVALID: linear_mod={mod_err}, linear={lin_err})"
+                        ));
+                    }
+                }
+            }
             Err(e) => {
                 unsafe { libc::close(dup_fd) };
                 return Err(format!("vkCreateImage(DMA-BUF mod=0x{modifier:x}): {e}"));
@@ -826,15 +953,18 @@ impl VulkanDmabufImporter {
                 "no compatible Vulkan memory type for DMA-BUF".to_string()
             })?;
 
+        let alloc_size = mem_reqs.size.saturating_add(bind_offset);
         let mut import_info = vk::ImportMemoryFdInfoKHR::default()
             .handle_type(vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT)
             .fd(dup_fd);
         let mut ded_info = vk::MemoryDedicatedAllocateInfo::default().image(image);
-        let alloc_info = vk::MemoryAllocateInfo::default()
-            .allocation_size(mem_reqs.size)
+        let mut alloc_info = vk::MemoryAllocateInfo::default()
+            .allocation_size(alloc_size)
             .memory_type_index(mem_type)
-            .push_next(&mut import_info)
-            .push_next(&mut ded_info);
+            .push_next(&mut import_info);
+        if bind_offset == 0 {
+            alloc_info = alloc_info.push_next(&mut ded_info);
+        }
 
         let memory = match unsafe { self.device.allocate_memory(&alloc_info, None) } {
             Ok(m) => m,
@@ -846,7 +976,7 @@ impl VulkanDmabufImporter {
                 return Err(format!("vkAllocateMemory(DMA-BUF): {e}"));
             }
         };
-        if let Err(e) = unsafe { self.device.bind_image_memory(image, memory, 0) } {
+        if let Err(e) = unsafe { self.device.bind_image_memory(image, memory, bind_offset) } {
             unsafe {
                 self.device.destroy_image(image, None);
                 self.device.free_memory(memory, None);

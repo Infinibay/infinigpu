@@ -26,8 +26,8 @@ use qemu_display::{
     Audio, AudioInHandler, AudioOutHandler, Console, ConsoleListenerHandler, Cursor, MouseButton,
     MouseSet, PCMInfo, Scanout, ScanoutDMABUF, Update, UpdateDMABUF, Volume,
 };
-use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::collections::{HashMap, VecDeque};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
 use std::sync::{mpsc, Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
@@ -204,6 +204,10 @@ impl Drop for FramePublisher {
 }
 
 struct ListenerImpl {
+    display_id: u8,
+    active_display: Arc<AtomicU8>,
+    console_fb_sizes: Arc<Mutex<HashMap<u8, (u16, u16)>>>,
+    listener_disconnected: Arc<AtomicBool>,
     slot: ExternalFrameSlot,
     cursor_slot: Arc<CursorSlot>,
     fb_size: Arc<AtomicU32>,
@@ -229,7 +233,24 @@ struct ListenerImpl {
 }
 
 impl ListenerImpl {
+    #[inline]
+    fn is_active_display(&self) -> bool {
+        self.active_display.load(Ordering::Acquire) == self.display_id
+    }
+
+    fn record_display_fb_size(&self, w: u16, h: u16) {
+        if let Ok(mut map) = self.console_fb_sizes.lock() {
+            map.insert(self.display_id, (w, h));
+        }
+        if self.is_active_display() {
+            self.fb_size.store(pack_dims(w, h), Ordering::Relaxed);
+        }
+    }
+
     fn push_bgra_slice(&mut self, bgra: &[u8], w: u16, h: u16) {
+        if !self.is_active_display() {
+            return;
+        }
         let expected = (w as usize) * (h as usize) * 4;
         if w == 0 || h == 0 || bgra.len() < expected {
             return;
@@ -251,6 +272,9 @@ impl ListenerImpl {
     }
 
     fn capture_dmabuf(&mut self, ctx: &str) {
+        if !self.is_active_display() {
+            return;
+        }
         if self.publisher.is_async() {
             let slot_idx = self.publisher.acquire_slot();
             let Some(ref importer) = self.importer else {
@@ -319,8 +343,7 @@ impl ConsoleListenerHandler for ListenerImpl {
         }
         self.fb_w = w as u16;
         self.fb_h = h as u16;
-        self.fb_size
-            .store(pack_dims(self.fb_w, self.fb_h), Ordering::Relaxed);
+        self.record_display_fb_size(self.fb_w, self.fb_h);
         self.local_fb.resize(w * h * 4, 0);
         for row in 0..h {
             let src_off = row * stride;
@@ -367,6 +390,14 @@ impl ConsoleListenerHandler for ListenerImpl {
     }
 
     async fn scanout_dmabuf(&mut self, scanout: ScanoutDMABUF) {
+        if scanout.width == 0 || scanout.height == 0 || scanout.width > 7680 || scanout.height > 4320
+        {
+            warn!(
+                "Ignoring out-of-range ScanoutDMABUF dimensions {}x{}",
+                scanout.width, scanout.height
+            );
+            return;
+        }
         let Some(ref mut importer) = self.importer else {
             warn!("Received ScanoutDMABUF but VulkanDmabufImporter is unavailable");
             return;
@@ -381,12 +412,13 @@ impl ConsoleListenerHandler for ListenerImpl {
         let Some(ref mut importer) = self.importer else {
             return;
         };
-        match importer.set_scanout(
+        match importer.set_scanout_planes(
             fd0,
             scanout.width,
             scanout.height,
-            scanout.stride[0],
-            scanout.offset[0],
+            &scanout.stride,
+            &scanout.offset,
+            scanout.num_planes,
             scanout.fourcc,
             scanout.modifier,
             scanout.y0_top,
@@ -400,8 +432,7 @@ impl ConsoleListenerHandler for ListenerImpl {
                 self.logged_no_active_scanout = false;
                 self.fb_w = new_w;
                 self.fb_h = new_h;
-                self.fb_size
-                    .store(pack_dims(self.fb_w, self.fb_h), Ordering::Relaxed);
+                self.record_display_fb_size(self.fb_w, self.fb_h);
                 if !was_active || dims_changed || !self.has_seen_update_dmabuf {
                     self.capture_dmabuf("scanout");
                 }
@@ -448,6 +479,9 @@ impl ConsoleListenerHandler for ListenerImpl {
     async fn mouse_set(&mut self, _set: MouseSet) {}
 
     async fn cursor_define(&mut self, cursor: Cursor) {
+        if !self.is_active_display() {
+            return;
+        }
         let w = cursor.width.max(0) as u16;
         let h = cursor.height.max(0) as u16;
         if w > MAX_CURSOR_DIM || h > MAX_CURSOR_DIM {
@@ -484,7 +518,11 @@ impl ConsoleListenerHandler for ListenerImpl {
     }
 
     fn disconnected(&mut self) {
-        debug!("QEMU D-Bus display listener disconnected");
+        debug!(
+            "QEMU D-Bus display listener (display={}) disconnected",
+            self.display_id
+        );
+        self.listener_disconnected.store(true, Ordering::Release);
         self.publisher.wait_idle();
         if let Some(ref mut importer) = self.importer {
             importer.clear_scanout_cache();
@@ -551,14 +589,16 @@ impl AudioInHandler for DbusAudioInHandler {
 
     async fn fini(&mut self, _id: u64) {
         self.enabled = false;
+        if let Ok(mut q) = self.buf.lock() {
+            q.clear();
+        }
     }
 
     async fn set_enabled(&mut self, _id: u64, enabled: bool) {
         self.enabled = enabled;
-        if !enabled {
-            if let Ok(mut q) = self.buf.lock() {
-                q.clear();
-            }
+        // Always flush stale buffered PCM both on disable and right when recording starts.
+        if let Ok(mut q) = self.buf.lock() {
+            q.clear();
         }
     }
 
@@ -568,6 +608,12 @@ impl AudioInHandler for DbusAudioInHandler {
         let want = (size as usize).min(65_536);
         if want == 0 {
             return Vec::new();
+        }
+        if !self.enabled {
+            if let Ok(mut q) = self.buf.lock() {
+                q.clear();
+            }
+            return vec![0u8; want];
         }
         let mut out = Vec::with_capacity(want);
         if let Ok(mut q) = self.buf.lock() {
@@ -591,7 +637,7 @@ pub struct DbusBridge {
     target_size: Arc<AtomicU32>,
     cursor_slot: Arc<CursorSlot>,
     monitors: Arc<Mutex<Vec<MonitorInfo>>>,
-    input_tx: mpsc::Sender<InputEvent>,
+    input_tx: mpsc::Sender<(InputEvent, Option<(u16, u16)>)>,
     audio_in_buf: Arc<Mutex<VecDeque<u8>>>,
     worker: Mutex<Option<JoinHandle<()>>>,
 }
@@ -612,7 +658,7 @@ impl DbusBridge {
         let target_size = Arc::new(AtomicU32::new(pack_dims(target_width, target_height)));
         let cursor_slot = Arc::new(CursorSlot::new());
         let monitors = Arc::new(Mutex::new(Vec::<MonitorInfo>::new()));
-        let (input_tx, input_rx) = mpsc::channel::<InputEvent>();
+        let (input_tx, input_rx) = mpsc::channel::<(InputEvent, Option<(u16, u16)>)>();
         let audio_in_buf = Arc::new(Mutex::new(VecDeque::with_capacity(32_768)));
 
         let addr_for_thread = socket_path.clone();
@@ -719,12 +765,18 @@ impl DbusBridge {
     }
 
     pub fn send_input(&self, event: &InputEvent) {
+        self.send_input_with_source_size(event, None);
+    }
+
+    /// Injects an `InputEvent` using the caller session's actual `(stream_w, stream_h)`
+    /// coordinate space so concurrent sessions or resize transitions never misalign clicks.
+    pub fn send_input_with_source_size(&self, event: &InputEvent, src_size: Option<(u16, u16)>) {
         if let InputEvent::Resize { width, height } = event {
             let w = (*width).clamp(640, 3840) & !1;
             let h = (*height).clamp(480, 2160) & !1;
             self.set_target_size(w, h);
         }
-        let _ = self.input_tx.send(event.clone());
+        let _ = self.input_tx.send((event.clone(), src_size));
     }
 
     /// Queues client microphone PCM S16LE bytes for QEMU's `-audiodev dbus` input listener.
@@ -772,10 +824,21 @@ async fn run_dbus_loop(
     target_size: Arc<AtomicU32>,
     cursor_slot: Arc<CursorSlot>,
     monitors: Arc<Mutex<Vec<MonitorInfo>>>,
-    input_rx: mpsc::Receiver<InputEvent>,
+    input_rx: mpsc::Receiver<(InputEvent, Option<(u16, u16)>)>,
     audio_publish: Option<AudioPublishFn>,
     audio_in_buf: Arc<Mutex<VecDeque<u8>>>,
 ) {
+    // Defense-in-depth against D-Bus address parameter injection (e.g. ';' or ',' in socket path).
+    if socket_path.is_empty()
+        || socket_path.contains(';')
+        || socket_path.contains(',')
+        || socket_path.contains('\0')
+        || socket_path.contains("..")
+    {
+        warn!("Refusing unsafe QEMU D-Bus socket path: {:?}", socket_path);
+        connected.store(false, Ordering::Relaxed);
+        return;
+    }
     let dbus_addr = if socket_path.starts_with("unix:") {
         socket_path.clone()
     } else {
@@ -911,7 +974,7 @@ async fn run_dbus_session(
     target_size: &Arc<AtomicU32>,
     cursor_slot: &Arc<CursorSlot>,
     monitors: &Arc<Mutex<Vec<MonitorInfo>>>,
-    input_rx: &mpsc::Receiver<InputEvent>,
+    input_rx: &mpsc::Receiver<(InputEvent, Option<(u16, u16)>)>,
     audio_publish: &Option<AudioPublishFn>,
     audio_in_buf: &Arc<Mutex<VecDeque<u8>>>,
 ) -> Result<(), String> {
@@ -921,48 +984,12 @@ async fn run_dbus_session(
         .await
         .map_err(|e| format!("dbus connect failed: {e}"))?;
 
-    let console = Console::new(&conn, 0)
+    let primary = Console::new(&conn, 0)
         .await
         .map_err(|e| format!("Console_0 init failed: {e}"))?;
 
-    let importer = match VulkanDmabufImporter::new(gpu_index) {
-        Ok(imp) => Some(imp),
-        Err(e) => {
-            warn!("VulkanDmabufImporter init failed ({e}); 2D Scanout only");
-            None
-        }
-    };
-
-    let publisher = FramePublisher::spawn(
-        slot.clone(),
-        target_size.clone(),
-        frames_captured.clone(),
-    );
-
-    let listener = ListenerImpl {
-        slot: slot.clone(),
-        cursor_slot: cursor_slot.clone(),
-        fb_size: fb_size.clone(),
-        target_size: target_size.clone(),
-        frames_captured: frames_captured.clone(),
-        publisher,
-        importer,
-        local_fb: Vec::new(),
-        sw_pool: FrameBufPool::new(4),
-        fb_w: 0,
-        fb_h: 0,
-        dmabuf_active: false,
-        has_seen_update_dmabuf: false,
-        logged_no_active_scanout: false,
-    };
-
-    console
-        .register_listener(listener)
-        .await
-        .map_err(|e| format!("register_listener failed: {e}"))?;
-
     let (consoles, discovered_monitors) =
-        enumerate_graphic_consoles(&conn, console, fb_size).await;
+        enumerate_graphic_consoles(&conn, primary, fb_size).await;
     if consoles.len() > 1 {
         info!(
             "Discovered {} QEMU D-Bus graphic consoles on {dbus_addr}",
@@ -970,7 +997,60 @@ async fn run_dbus_session(
         );
     }
     if let Ok(mut g) = monitors.lock() {
-        *g = discovered_monitors;
+        *g = discovered_monitors.clone();
+    }
+
+    let active_display = Arc::new(AtomicU8::new(0));
+    let console_fb_sizes: Arc<Mutex<HashMap<u8, (u16, u16)>>> = Arc::new(Mutex::new(
+        discovered_monitors
+            .iter()
+            .filter(|m| m.width > 0 && m.height > 0)
+            .map(|m| (m.id, (m.width, m.height)))
+            .collect(),
+    ));
+    let listener_disconnected = Arc::new(AtomicBool::new(false));
+
+    for (idx, console) in consoles.iter().enumerate() {
+        let importer = match VulkanDmabufImporter::new(gpu_index) {
+            Ok(imp) => Some(imp),
+            Err(e) => {
+                if idx == 0 {
+                    warn!("VulkanDmabufImporter init failed ({e}); 2D Scanout only");
+                }
+                None
+            }
+        };
+        let publisher = FramePublisher::spawn(
+            slot.clone(),
+            target_size.clone(),
+            frames_captured.clone(),
+        );
+        let listener = ListenerImpl {
+            display_id: idx as u8,
+            active_display: Arc::clone(&active_display),
+            console_fb_sizes: Arc::clone(&console_fb_sizes),
+            listener_disconnected: Arc::clone(&listener_disconnected),
+            slot: slot.clone(),
+            cursor_slot: cursor_slot.clone(),
+            fb_size: fb_size.clone(),
+            target_size: target_size.clone(),
+            frames_captured: frames_captured.clone(),
+            publisher,
+            importer,
+            local_fb: Vec::new(),
+            sw_pool: FrameBufPool::new(4),
+            fb_w: 0,
+            fb_h: 0,
+            dmabuf_active: false,
+            has_seen_update_dmabuf: false,
+            logged_no_active_scanout: false,
+        };
+        if let Err(e) = console.register_listener(listener).await {
+            if idx == 0 {
+                return Err(format!("register_listener(0) failed: {e}"));
+            }
+            warn!("register_listener({idx}) failed on {dbus_addr}: {e}");
+        }
     }
 
     // Optional `-audiodev dbus` out & in (microphone) listeners.
@@ -1028,20 +1108,26 @@ async fn run_dbus_session(
     // Forward viewer input events to QEMU D-Bus Mouse / Keyboard / Console over the session
     // connection (independent of the P2P scanout listener thread), coalescing consecutive
     // MouseMove events so high-rate mice never back up sequential D-Bus RPCs.
-    let mut pending_batch: Vec<InputEvent> = Vec::with_capacity(16);
+    let mut pending_batch: Vec<(InputEvent, Option<(u16, u16)>)> = Vec::with_capacity(16);
     let mut input_state = InputDispatchState::default();
     while !stop.load(Ordering::Relaxed) {
+        if listener_disconnected.load(Ordering::Acquire) {
+            return Err("QEMU D-Bus display listener disconnected".into());
+        }
         match input_rx.recv_timeout(Duration::from_millis(20)) {
             Ok(first) => {
                 pending_batch.clear();
                 pending_batch.push(first);
-                while let Ok(ev) = input_rx.try_recv() {
+                while let Ok((ev, src_sz)) = input_rx.try_recv() {
                     if let (
-                        Some(InputEvent::MouseMove {
-                            x: px,
-                            y: py,
-                            absolute: pabs,
-                        }),
+                        Some((
+                            InputEvent::MouseMove {
+                                x: px,
+                                y: py,
+                                absolute: pabs,
+                            },
+                            psrc,
+                        )),
                         InputEvent::MouseMove { x, y, absolute },
                     ) = (pending_batch.last_mut(), &ev)
                     {
@@ -1049,6 +1135,7 @@ async fn run_dbus_session(
                             if *absolute {
                                 *px = *x;
                                 *py = *y;
+                                *psrc = src_sz;
                             } else {
                                 *px = px.saturating_add(*x);
                                 *py = py.saturating_add(*y);
@@ -1057,15 +1144,18 @@ async fn run_dbus_session(
                         }
                     }
                     if let (
-                        Some(InputEvent::Stylus {
-                            x: px,
-                            y: py,
-                            pressure: pp,
-                            tilt_x: ptx,
-                            tilt_y: pty,
-                            buttons: pb,
-                            in_range: pr,
-                        }),
+                        Some((
+                            InputEvent::Stylus {
+                                x: px,
+                                y: py,
+                                pressure: pp,
+                                tilt_x: ptx,
+                                tilt_y: pty,
+                                buttons: pb,
+                                in_range: pr,
+                            },
+                            psrc,
+                        )),
                         InputEvent::Stylus {
                             x,
                             y,
@@ -1083,17 +1173,21 @@ async fn run_dbus_session(
                             *pp = *pressure;
                             *ptx = *tilt_x;
                             *pty = *tilt_y;
+                            *psrc = src_sz;
                             continue;
                         }
                     }
-                    pending_batch.push(ev);
+                    pending_batch.push((ev, src_sz));
                 }
-                for ev in pending_batch.drain(..) {
+                for (ev, src_sz) in pending_batch.drain(..) {
                     if let Err(e) = dispatch_dbus_input(
                         &consoles,
                         &ev,
+                        src_sz,
                         fb_size,
                         target_size,
+                        &active_display,
+                        &console_fb_sizes,
                         &mut input_state,
                     )
                     .await
@@ -1116,12 +1210,20 @@ async fn run_dbus_session(
     Ok(())
 }
 
-fn map_abs_coords(x: i32, y: i32, fb_size: &AtomicU32, target_size: &AtomicU32) -> Option<(u32, u32)> {
+fn map_abs_coords(
+    x: i32,
+    y: i32,
+    fb_size: &AtomicU32,
+    target_size: &AtomicU32,
+    src_size: Option<(u16, u16)>,
+) -> Option<(u32, u32)> {
     let (fb_w, fb_h) = unpack_dims(fb_size.load(Ordering::Relaxed));
     if fb_w == 0 || fb_h == 0 {
         return None;
     }
-    let (tgt_w, tgt_h) = unpack_dims(target_size.load(Ordering::Relaxed));
+    let (tgt_w, tgt_h) = src_size
+        .filter(|&(w, h)| w > 0 && h > 0)
+        .unwrap_or_else(|| unpack_dims(target_size.load(Ordering::Relaxed)));
     let max_x = fb_w.saturating_sub(1) as u64;
     let max_y = fb_h.saturating_sub(1) as u64;
     if tgt_w > 0 && tgt_h > 0 && (tgt_w != fb_w || tgt_h != fb_h) {
@@ -1153,27 +1255,40 @@ async fn sync_mouse_button(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn dispatch_dbus_input(
     consoles: &[Console],
     ev: &InputEvent,
+    src_size: Option<(u16, u16)>,
     fb_size: &AtomicU32,
     target_size: &AtomicU32,
+    active_display: &AtomicU8,
+    console_fb_sizes: &Mutex<HashMap<u8, (u16, u16)>>,
     state: &mut InputDispatchState,
 ) -> Result<(), zbus::Error> {
     let idx = (state.active_display as usize).min(consoles.len().saturating_sub(1));
     let console = &consoles[idx];
     match ev {
         InputEvent::SelectDisplay { display_id } => {
-            if (*display_id as usize) < consoles.len() {
-                state.active_display = *display_id;
-                debug!("D-Bus input routed to display {}", display_id);
+            let next_id = if (*display_id as usize) < consoles.len() {
+                *display_id
             } else {
-                state.active_display = 0;
+                0
+            };
+            state.active_display = next_id;
+            active_display.store(next_id, Ordering::Release);
+            if let Ok(map) = console_fb_sizes.lock() {
+                if let Some(&(w, h)) = map.get(&next_id) {
+                    if w > 0 && h > 0 {
+                        fb_size.store(pack_dims(w, h), Ordering::Relaxed);
+                    }
+                }
             }
+            debug!("D-Bus video & input routed to display {}", next_id);
         }
         InputEvent::MouseMove { x, y, absolute } => {
             if *absolute {
-                if let Some((mx, my)) = map_abs_coords(*x, *y, fb_size, target_size) {
+                if let Some((mx, my)) = map_abs_coords(*x, *y, fb_size, target_size, src_size) {
                     console.mouse.set_abs_position(mx, my).await?;
                 }
             } else if *x != 0 || *y != 0 {
@@ -1203,7 +1318,7 @@ async fn dispatch_dbus_input(
                 debug!("Forwarding stylus input via QEMU D-Bus absolute tablet fallback");
             }
             if *in_range || *pressure > 0.0 {
-                if let Some((mx, my)) = map_abs_coords(*x, *y, fb_size, target_size) {
+                if let Some((mx, my)) = map_abs_coords(*x, *y, fb_size, target_size, src_size) {
                     console.mouse.set_abs_position(mx, my).await?;
                 }
             }
@@ -1242,19 +1357,32 @@ async fn dispatch_dbus_input(
                 console.mouse.release(btn).await?;
             }
         }
-        InputEvent::MouseWheel { dy, .. } => {
-            if *dy == 0 {
-                return Ok(());
+        InputEvent::MouseWheel { dx, dy } => {
+            if *dy != 0 {
+                let btn = if *dy > 0 {
+                    MouseButton::WheelUp
+                } else {
+                    MouseButton::WheelDown
+                };
+                let steps = ((*dy as i32).unsigned_abs() / 120).clamp(1, 8);
+                for _ in 0..steps {
+                    console.mouse.press(btn).await?;
+                    console.mouse.release(btn).await?;
+                }
             }
-            let btn = if *dy > 0 {
-                MouseButton::WheelUp
-            } else {
-                MouseButton::WheelDown
-            };
-            let steps = ((*dy as i32).unsigned_abs() / 120).clamp(1, 8);
-            for _ in 0..steps {
-                console.mouse.press(btn).await?;
-                console.mouse.release(btn).await?;
+            if *dx != 0 {
+                // QEMU org.qemu.Display1.Mouse maps INPUT_BUTTON_WHEEL_LEFT=7, WHEEL_RIGHT=8.
+                let raw_btn: u32 = if *dx < 0 { 7 } else { 8 };
+                let steps = ((*dx as i32).unsigned_abs() / 120).clamp(1, 8);
+                for _ in 0..steps {
+                    if let Err(e) = console.mouse.inner().call_method("Press", &(raw_btn,)).await {
+                        if is_transient_input_error(&e) {
+                            break;
+                        }
+                        return Err(e);
+                    }
+                    let _ = console.mouse.inner().call_method("Release", &(raw_btn,)).await;
+                }
             }
         }
         InputEvent::Key { scancode, pressed } => {

@@ -6,16 +6,175 @@ use cpal::{
 };
 use infinigpu_proto::{now_us, AudioCodec, AudioPacket};
 use log::{debug, info, warn};
-use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, AtomicU64, Ordering};
-use std::sync::{mpsc, Arc, Mutex};
+use std::cell::UnsafeCell;
+use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
+/// Pre-buffer target (~12 ms) before playback starts or resumes after an underrun.
+const PREBUFFER_MS: usize = 12;
 /// Maximum buffered audio duration (~50ms) before oldest samples are trimmed down to
 /// `TARGET_BUFFER_MS` to keep latency low without per-packet trim crackle.
 const MAX_BUFFER_MS: usize = 50;
 const TARGET_BUFFER_MS: usize = 30;
+/// Fade-out length (samples) when an audio underrun occurs to avoid harsh clicks.
+const UNDERRUN_FADE_SAMPLES: usize = 64;
+/// Fixed capacity (power of two) for the lock-free SPSC sample ring buffers (~1.36s @ 48 kHz stereo).
+const RING_CAPACITY: usize = 1 << 17; // 131072 f32 samples
+
+/// Lock-free single-producer / single-consumer ring buffer for real-time audio callbacks.
+/// Neither the audio output callback nor the microphone capture callback ever locks a mutex
+/// or allocates on the heap.
+struct SpscRing {
+    buf: Box<[UnsafeCell<f32>]>,
+    mask: usize,
+    head: AtomicUsize, // consumer read index
+    tail: AtomicUsize, // producer write index
+    clear_req: AtomicBool,
+}
+
+unsafe impl Send for SpscRing {}
+unsafe impl Sync for SpscRing {}
+
+impl SpscRing {
+    fn new(capacity_pow2: usize) -> Self {
+        assert!(capacity_pow2.is_power_of_two() && capacity_pow2 >= 64);
+        let mut v = Vec::with_capacity(capacity_pow2);
+        for _ in 0..capacity_pow2 {
+            v.push(UnsafeCell::new(0.0));
+        }
+        Self {
+            buf: v.into_boxed_slice(),
+            mask: capacity_pow2 - 1,
+            head: AtomicUsize::new(0),
+            tail: AtomicUsize::new(0),
+            clear_req: AtomicBool::new(false),
+        }
+    }
+
+    #[inline]
+    fn len(&self) -> usize {
+        let tail = self.tail.load(Ordering::Acquire);
+        let head = self.head.load(Ordering::Acquire);
+        tail.wrapping_sub(head)
+    }
+
+    #[inline]
+    fn capacity(&self) -> usize {
+        self.buf.len()
+    }
+
+    /// Requests the consumer to discard all queued samples on its next poll.
+    fn request_clear(&self) {
+        self.clear_req.store(true, Ordering::Release);
+    }
+
+    /// Resets indices directly when no consumer is active (e.g. stream stopped).
+    fn reset_inactive(&self) {
+        self.clear_req.store(false, Ordering::Release);
+        self.head.store(0, Ordering::Release);
+        self.tail.store(0, Ordering::Release);
+    }
+
+    /// Consumer-side helper: honors any pending clear request.
+    #[inline]
+    fn poll_clear(&self) -> bool {
+        if self.clear_req.swap(false, Ordering::AcqRel) {
+            let tail = self.tail.load(Ordering::Acquire);
+            self.head.store(tail, Ordering::Release);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Producer-side push. Drops oldest samples only if ring is completely full (rare).
+    fn push_slice(&self, src: &[f32]) -> usize {
+        let cap = self.capacity();
+        let mut tail = self.tail.load(Ordering::Relaxed);
+        let head = self.head.load(Ordering::Acquire);
+        let avail = cap.saturating_sub(tail.wrapping_sub(head));
+        let to_write = src.len().min(avail);
+        for &s in &src[..to_write] {
+            unsafe {
+                *self.buf[tail & self.mask].get() = s;
+            }
+            tail = tail.wrapping_add(1);
+        }
+        self.tail.store(tail, Ordering::Release);
+        to_write
+    }
+
+    /// Consumer-side pop of one sample.
+    #[inline]
+    fn pop(&self) -> Option<f32> {
+        let head = self.head.load(Ordering::Relaxed);
+        let tail = self.tail.load(Ordering::Acquire);
+        if head == tail {
+            return None;
+        }
+        let val = unsafe { *self.buf[head & self.mask].get() };
+        self.head.store(head.wrapping_add(1), Ordering::Release);
+        Some(val)
+    }
+
+    /// Consumer-side trim: advances `head` to leave at most `target` samples queued,
+    /// aligned to `frame_align` samples so multi-channel L/R order is preserved.
+    #[inline]
+    fn trim_to(&self, max_samples: usize, target_samples: usize, frame_align: usize) {
+        let head = self.head.load(Ordering::Relaxed);
+        let tail = self.tail.load(Ordering::Acquire);
+        let len = tail.wrapping_sub(head);
+        if len > max_samples {
+            let align = frame_align.max(1);
+            let excess = ((len.saturating_sub(target_samples)) / align) * align;
+            if excess > 0 {
+                self.head.store(head.wrapping_add(excess), Ordering::Release);
+            }
+        }
+    }
+
+    /// Consumer-side drain up to `out.len()` samples.
+    fn pop_into(&self, out: &mut Vec<f32>, max_count: usize) {
+        let mut head = self.head.load(Ordering::Relaxed);
+        let tail = self.tail.load(Ordering::Acquire);
+        let avail = tail.wrapping_sub(head).min(max_count);
+        out.reserve(avail);
+        for _ in 0..avail {
+            let val = unsafe { *self.buf[head & self.mask].get() };
+            out.push(val);
+            head = head.wrapping_add(1);
+        }
+        self.head.store(head, Ordering::Release);
+    }
+}
+
+/// Stateful linear resampler carrying fractional phase across consecutive packets.
+struct PlaybackResampler {
+    phase: f64,
+    last_src_rate: usize,
+    last_dev_rate: usize,
+    last_in_ch: usize,
+    last_frame: Vec<f32>,
+}
+
+impl PlaybackResampler {
+    fn new() -> Self {
+        Self {
+            phase: 0.0,
+            last_src_rate: 0,
+            last_dev_rate: 0,
+            last_in_ch: 0,
+            last_frame: Vec::new(),
+        }
+    }
+
+    fn reset(&mut self) {
+        self.phase = 0.0;
+        self.last_frame.clear();
+    }
+}
 /// Native sample rate of PipeWire/PulseAudio and InfiniGPU audio streams.
 const PREFERRED_SAMPLE_RATE: u32 = 48_000;
 /// Preferred playback buffer size in frames.
@@ -34,6 +193,39 @@ const PREFERRED_OUTPUT_BUFFER_FRAMES: u32 = 2048;
 #[cfg(not(target_os = "linux"))]
 const PREFERRED_OUTPUT_BUFFER_FRAMES: u32 = 256;
 
+/// Returns `true` for raw ALSA virtual/plugin aliases on Linux that clutter the
+/// device picker (resamplers, surround downmixers, null sink, duplicate `default`).
+#[cfg(target_os = "linux")]
+fn is_linux_alsa_noise_device(name: &str) -> bool {
+    let lower = name.trim().to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "default"
+            | "null"
+            | "oss"
+            | "jack"
+            | "lavrate"
+            | "samplerate"
+            | "speexrate"
+            | "upmix"
+            | "vdownmix"
+            | "speex"
+    ) || lower.starts_with("surround")
+        || lower.starts_with("iec958")
+        || lower.starts_with("dmix:")
+        || lower.starts_with("dsnoop:")
+        || lower.starts_with("front:")
+        || lower.starts_with("hw:")
+        || lower.starts_with("plughw:")
+        || lower.starts_with("usbstream:")
+        || lower.starts_with("hdmi:")
+}
+
+#[cfg(not(target_os = "linux"))]
+fn is_linux_alsa_noise_device(_name: &str) -> bool {
+    false
+}
+
 /// Lists available audio output device names on the local host via `cpal`.
 #[allow(dead_code)]
 pub fn list_output_devices() -> Vec<String> {
@@ -44,7 +236,7 @@ pub fn list_output_devices() -> Vec<String> {
     let mut names = Vec::new();
     for dev in devices {
         if let Ok(name) = dev.name() {
-            if !name.is_empty() && !names.contains(&name) {
+            if !name.is_empty() && !is_linux_alsa_noise_device(&name) && !names.contains(&name) {
                 names.push(name);
             }
         }
@@ -62,7 +254,7 @@ pub fn list_input_devices() -> Vec<String> {
     let mut names = Vec::new();
     for dev in devices {
         if let Ok(name) = dev.name() {
-            if !name.is_empty() && !names.contains(&name) {
+            if !name.is_empty() && !is_linux_alsa_noise_device(&name) && !names.contains(&name) {
                 names.push(name);
             }
         }
@@ -73,7 +265,8 @@ pub fn list_input_devices() -> Vec<String> {
 /// Low-latency cross-platform audio output player backed by `cpal`
 /// (ALSA/PipeWire on Linux, WASAPI on Windows, CoreAudio on macOS).
 pub struct AudioPlayer {
-    ring: Arc<Mutex<VecDeque<f32>>>,
+    ring: Arc<SpscRing>,
+    resampler: Mutex<PlaybackResampler>,
     muted: Arc<AtomicBool>,
     stop: Arc<AtomicBool>,
     device_rate: Arc<AtomicU32>,
@@ -90,7 +283,7 @@ impl AudioPlayer {
     /// If no audio output device is available (e.g. headless server), gracefully
     /// degrades to a no-op without failing the session.
     pub fn start(enabled: bool) -> Arc<Self> {
-        let ring = Arc::new(Mutex::new(VecDeque::with_capacity(8192)));
+        let ring = Arc::new(SpscRing::new(RING_CAPACITY));
         let muted = Arc::new(AtomicBool::new(!enabled));
         let stop = Arc::new(AtomicBool::new(false));
         let device_rate = Arc::new(AtomicU32::new(48_000));
@@ -121,6 +314,7 @@ impl AudioPlayer {
 
         Arc::new(Self {
             ring,
+            resampler: Mutex::new(PlaybackResampler::new()),
             muted,
             stop,
             device_rate,
@@ -161,8 +355,9 @@ impl AudioPlayer {
         let prev = self.muted.fetch_xor(true, Ordering::Relaxed);
         let now_muted = !prev;
         if now_muted {
-            if let Ok(mut q) = self.ring.lock() {
-                q.clear();
+            self.ring.request_clear();
+            if let Ok(mut rs) = self.resampler.lock() {
+                rs.reset();
             }
         }
         now_muted
@@ -192,52 +387,65 @@ impl AudioPlayer {
         let dev_ch = self.device_channels.load(Ordering::Relaxed).max(1) as usize;
         let src_rate = pkt.sample_rate as usize;
 
-        // Frame-aligned bounds so trimming never splits a multi-channel sample frame
-        // (which would swap L/R channels on odd sample rates like 44.1 kHz).
-        let max_samples = ((dev_rate * MAX_BUFFER_MS) / 1000).max(1) * dev_ch;
-        let target_samples = ((dev_rate * TARGET_BUFFER_MS) / 1000).max(1) * dev_ch;
-
+        const INV_I16: f32 = 1.0 / 32768.0;
         if src_rate == dev_rate && in_ch == dev_ch {
             // Fast path: no resampling or channel remapping needed (e.g. 48 kHz stereo).
-            const INV_I16: f32 = 1.0 / 32768.0;
-            if let Ok(mut q) = self.ring.lock() {
-                for chunk in pkt.data.chunks_exact(2).take(in_frames * in_ch) {
-                    q.push_back(i16::from_le_bytes([chunk[0], chunk[1]]) as f32 * INV_I16);
-                }
-                if q.len() > max_samples {
-                    let excess = ((q.len() - target_samples) / dev_ch) * dev_ch;
-                    q.drain(..excess);
-                }
+            let mut converted = Vec::with_capacity(in_frames * in_ch);
+            for chunk in pkt.data.as_chunks::<2>().0.iter().take(in_frames * in_ch) {
+                converted.push(i16::from_le_bytes(*chunk) as f32 * INV_I16);
             }
+            self.ring.push_slice(&converted);
             return;
         }
 
-        // Decode interleaved S16LE -> f32 and convert channels + sample rate.
-        let out_frames = ((in_frames as u64 * dev_rate as u64) / src_rate as u64).max(1) as usize;
-        let mut converted = Vec::with_capacity(out_frames * dev_ch);
-        let ratio = src_rate as f64 / dev_rate as f64;
+        // Decode interleaved S16LE -> f32 and convert channels + sample rate with continuous phase.
+        let mut rs = self.resampler.lock().unwrap_or_else(|p| p.into_inner());
+        if rs.last_src_rate != src_rate || rs.last_dev_rate != dev_rate || rs.last_in_ch != in_ch {
+            rs.reset();
+            rs.last_src_rate = src_rate;
+            rs.last_dev_rate = dev_rate;
+            rs.last_in_ch = in_ch;
+        }
+        let step = src_rate as f64 / dev_rate as f64;
+        let est_out = ((in_frames as f64 / step).ceil() as usize + 2) * dev_ch;
+        let mut converted = Vec::with_capacity(est_out);
 
-        for out_f in 0..out_frames {
-            let src_pos = out_f as f64 * ratio;
-            let idx0 = (src_pos as usize).min(in_frames - 1);
-            let idx1 = (idx0 + 1).min(in_frames - 1);
-            let frac = (src_pos - idx0 as f64) as f32;
+        let sample_at = |frame_idx: isize, c: usize, prev: &[f32]| -> f32 {
+            if frame_idx < 0 {
+                prev.get(c).copied().unwrap_or(0.0)
+            } else {
+                let idx = (frame_idx as usize).min(in_frames - 1);
+                read_i16_le(&pkt.data, idx * in_ch + c) as f32 * INV_I16
+            }
+        };
 
+        let mut pos = rs.phase;
+        let limit = in_frames as f64;
+        while pos < limit {
+            let f0 = pos.floor() as isize;
+            let f1 = f0 + 1;
+            let frac = (pos - f0 as f64) as f32;
             for c in 0..dev_ch {
                 let src_c = c.min(in_ch - 1);
-                let s0 = read_i16_le(&pkt.data, idx0 * in_ch + src_c) as f32 / 32768.0;
-                let s1 = read_i16_le(&pkt.data, idx1 * in_ch + src_c) as f32 / 32768.0;
+                let s0 = sample_at(f0, src_c, &rs.last_frame);
+                let s1 = if (f1 as usize) < in_frames {
+                    sample_at(f1, src_c, &rs.last_frame)
+                } else {
+                    s0
+                };
                 converted.push(s0 + (s1 - s0) * frac);
             }
+            pos += step;
         }
+        rs.phase = pos - limit;
+        rs.last_frame.clear();
+        for c in 0..in_ch {
+            rs.last_frame
+                .push(read_i16_le(&pkt.data, (in_frames - 1) * in_ch + c) as f32 * INV_I16);
+        }
+        drop(rs);
 
-        if let Ok(mut q) = self.ring.lock() {
-            q.extend(converted);
-            if q.len() > max_samples {
-                let excess = ((q.len() - target_samples) / dev_ch) * dev_ch;
-                q.drain(..excess);
-            }
-        }
+        self.ring.push_slice(&converted);
     }
 }
 
@@ -256,32 +464,101 @@ fn read_i16_le(bytes: &[u8], sample_idx: usize) -> i16 {
     i16::from_le_bytes([bytes[off], bytes[off + 1]])
 }
 
+/// Per-callback playback state implementing pre-buffer hysteresis and underrun fade-out
+/// without locks or allocations on the real-time audio thread.
+struct OutputCallbackState {
+    primed: bool,
+    last_sample: f32,
+    fade_remaining: usize,
+    prebuffer_samples: usize,
+    max_samples: usize,
+    target_samples: usize,
+    channels: usize,
+}
+
+impl OutputCallbackState {
+    fn new(rate: u32, channels: u16) -> Self {
+        let r = (rate as usize).max(8000);
+        let ch = (channels as usize).max(1);
+        Self {
+            primed: false,
+            last_sample: 0.0,
+            fade_remaining: 0,
+            prebuffer_samples: ((r * PREBUFFER_MS) / 1000).max(1) * ch,
+            max_samples: ((r * MAX_BUFFER_MS) / 1000).max(1) * ch,
+            target_samples: ((r * TARGET_BUFFER_MS) / 1000).max(1) * ch,
+            channels: ch,
+        }
+    }
+
+    #[inline]
+    fn fill_f32(&mut self, ring: &SpscRing, muted: &AtomicBool, out_len: usize, mut emit: impl FnMut(usize, f32)) {
+        if ring.poll_clear() || muted.load(Ordering::Relaxed) {
+            self.primed = false;
+            self.last_sample = 0.0;
+            self.fade_remaining = 0;
+            for i in 0..out_len {
+                emit(i, 0.0);
+            }
+            return;
+        }
+        ring.trim_to(self.max_samples, self.target_samples, self.channels);
+        if !self.primed {
+            if ring.len() < self.prebuffer_samples {
+                for i in 0..out_len {
+                    emit(i, 0.0);
+                }
+                return;
+            }
+            self.primed = true;
+            self.fade_remaining = 0;
+        }
+        for i in 0..out_len {
+            if let Some(s) = ring.pop() {
+                self.last_sample = s;
+                emit(i, s);
+            } else {
+                // Underrun: smoothly ramp down to 0 and re-enter pre-buffer hysteresis.
+                if self.primed {
+                    self.primed = false;
+                    self.fade_remaining = UNDERRUN_FADE_SAMPLES;
+                }
+                let s = if self.fade_remaining > 0 {
+                    let gain = self.fade_remaining as f32 / UNDERRUN_FADE_SAMPLES as f32;
+                    self.fade_remaining -= 1;
+                    self.last_sample * gain
+                } else {
+                    self.last_sample = 0.0;
+                    0.0
+                };
+                emit(i, s);
+            }
+        }
+    }
+}
+
 fn build_output_stream_for_format(
     device: &cpal::Device,
     config: &StreamConfig,
     sample_format: SampleFormat,
-    ring: &Arc<Mutex<VecDeque<f32>>>,
+    ring: &Arc<SpscRing>,
     muted: &Arc<AtomicBool>,
 ) -> Result<cpal::Stream, cpal::BuildStreamError> {
     let err_fn = |err| debug!("InfiniGPU audio stream error: {err}");
+    let rate = config.sample_rate.0;
+    let channels = config.channels;
     match sample_format {
         SampleFormat::F32 => {
             let r = ring.clone();
             let m = muted.clone();
+            let mut st = OutputCallbackState::new(rate, channels);
             device.build_output_stream(
                 config,
                 move |data: &mut [f32], _| {
-                    if m.load(Ordering::Relaxed) {
-                        data.fill(0.0);
-                        return;
-                    }
-                    if let Ok(mut q) = r.lock() {
-                        for sample in data.iter_mut() {
-                            *sample = q.pop_front().unwrap_or(0.0);
-                        }
-                    } else {
-                        data.fill(0.0);
-                    }
+                    let len = data.len();
+                    st.fill_f32(&r, &m, len, |i, s| {
+                        data[i] = s;
+                    });
                 },
                 err_fn,
                 None,
@@ -290,21 +567,14 @@ fn build_output_stream_for_format(
         SampleFormat::I16 => {
             let r = ring.clone();
             let m = muted.clone();
+            let mut st = OutputCallbackState::new(rate, channels);
             device.build_output_stream(
                 config,
                 move |data: &mut [i16], _| {
-                    if m.load(Ordering::Relaxed) {
-                        data.fill(0);
-                        return;
-                    }
-                    if let Ok(mut q) = r.lock() {
-                        for sample in data.iter_mut() {
-                            let f = q.pop_front().unwrap_or(0.0).clamp(-1.0, 1.0);
-                            *sample = (f * 32767.0) as i16;
-                        }
-                    } else {
-                        data.fill(0);
-                    }
+                    let len = data.len();
+                    st.fill_f32(&r, &m, len, |i, s| {
+                        data[i] = (s.clamp(-1.0, 1.0) * 32767.0) as i16;
+                    });
                 },
                 err_fn,
                 None,
@@ -313,21 +583,14 @@ fn build_output_stream_for_format(
         SampleFormat::U16 => {
             let r = ring.clone();
             let m = muted.clone();
+            let mut st = OutputCallbackState::new(rate, channels);
             device.build_output_stream(
                 config,
                 move |data: &mut [u16], _| {
-                    if m.load(Ordering::Relaxed) {
-                        data.fill(u16::MAX / 2);
-                        return;
-                    }
-                    if let Ok(mut q) = r.lock() {
-                        for sample in data.iter_mut() {
-                            let f = q.pop_front().unwrap_or(0.0).clamp(-1.0, 1.0);
-                            *sample = ((f * 0.5 + 0.5) * u16::MAX as f32) as u16;
-                        }
-                    } else {
-                        data.fill(u16::MAX / 2);
-                    }
+                    let len = data.len();
+                    st.fill_f32(&r, &m, len, |i, s| {
+                        data[i] = ((s.clamp(-1.0, 1.0) * 0.5 + 0.5) * u16::MAX as f32) as u16;
+                    });
                 },
                 err_fn,
                 None,
@@ -450,8 +713,9 @@ fn wait_for_stop_or_device_change(stop: &AtomicBool, device_version: &AtomicU64,
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_audio_thread(
-    ring: Arc<Mutex<VecDeque<f32>>>,
+    ring: Arc<SpscRing>,
     muted: Arc<AtomicBool>,
     stop: Arc<AtomicBool>,
     device_rate: Arc<AtomicU32>,
@@ -479,7 +743,7 @@ fn run_audio_thread(
         };
 
         let sample_format = supported.sample_format();
-        let supported_buf = supported.buffer_size().clone();
+        let supported_buf = *supported.buffer_size();
         let mut config: StreamConfig = supported.into();
         let env_buf = std::env::var("INFINIGPU_AUDIO_BUFFER_FRAMES").ok();
         config.buffer_size = resolve_output_buffer_size(&supported_buf, env_buf.as_deref());
@@ -539,9 +803,7 @@ fn run_audio_thread(
 
         active.store(false, Ordering::Relaxed);
         drop(stream);
-        if let Ok(mut q) = ring.lock() {
-            q.clear();
-        }
+        ring.reset_inactive();
     }
 }
 
@@ -549,6 +811,11 @@ const CAPTURE_TARGET_RATE: u32 = 48_000;
 const CAPTURE_TARGET_CHANNELS: u8 = 2;
 /// 10ms of 48 kHz stereo S16LE = 480 frames * 2 ch * 2 bytes = 1920 bytes.
 const CAPTURE_CHUNK_BYTES: usize = 480 * 2 * 2;
+/// Cap mic backlog at 80ms (8 chunks) so a stalled connection never causes unbounded growth.
+const CAPTURE_MAX_ACCUM_BYTES: usize = CAPTURE_CHUNK_BYTES * 8;
+
+/// Optional callback notified when microphone capture fails to initialize or disables itself.
+pub type MicStatusCallback = Arc<dyn Fn(String) + Send + Sync>;
 
 /// Cross-platform microphone capture backed by `cpal`, converting audio to
 /// 48 kHz stereo PCM S16LE and streaming `MsgType::AudioInPacket` frames.
@@ -561,7 +828,16 @@ pub struct AudioCapture {
 }
 
 impl AudioCapture {
+    #[allow(dead_code)]
     pub fn start(initially_enabled: bool, writer: ClientWriter) -> Arc<Self> {
+        Self::start_with_status(initially_enabled, writer, None)
+    }
+
+    pub fn start_with_status(
+        initially_enabled: bool,
+        writer: ClientWriter,
+        on_status: Option<MicStatusCallback>,
+    ) -> Arc<Self> {
         let enabled = Arc::new(AtomicBool::new(initially_enabled));
         let stop = Arc::new(AtomicBool::new(false));
         let desired_device = Arc::new(Mutex::new(None));
@@ -573,7 +849,7 @@ impl AudioCapture {
 
         let handle = thread::Builder::new()
             .name("infinigpu-mic".into())
-            .spawn(move || run_capture_thread(en_c, stop_c, writer, dev_c, ver_c))
+            .spawn(move || run_capture_thread(en_c, stop_c, writer, dev_c, ver_c, on_status))
             .ok();
 
         Arc::new(Self {
@@ -627,52 +903,103 @@ impl Drop for AudioCapture {
     }
 }
 
-/// Converts interleaved `f32` samples from `(src_rate, src_ch)` into 48 kHz stereo S16LE bytes.
-fn resample_to_48k_stereo_s16le(samples: &[f32], src_rate: u32, src_ch: usize) -> Vec<u8> {
-    if src_ch == 0 || src_rate == 0 || samples.len() < src_ch {
-        return Vec::new();
+/// Stateful linear resampler carrying fractional phase across packets so odd rates
+/// (e.g. 44.1 kHz -> 48 kHz) produce glitch-free continuous audio without boundary clicks.
+struct CaptureResampler {
+    phase: f64,
+    last_l: f32,
+    last_r: f32,
+}
+
+impl CaptureResampler {
+    fn new() -> Self {
+        Self {
+            phase: 0.0,
+            last_l: 0.0,
+            last_r: 0.0,
+        }
     }
-    let in_frames = samples.len() / src_ch;
-    let target_rate = CAPTURE_TARGET_RATE as usize;
-    let src_rate_usize = src_rate as usize;
-    let out_frames = if src_rate_usize == target_rate {
-        in_frames
-    } else {
-        ((in_frames as u64 * target_rate as u64) / src_rate_usize as u64).max(1) as usize
-    };
 
-    let mut out = Vec::with_capacity(out_frames * 4);
-    let ratio = src_rate_usize as f64 / target_rate as f64;
+    fn resample_into(&mut self, samples: &[f32], src_rate: u32, src_ch: usize, out: &mut Vec<u8>) {
+        if src_ch == 0 || src_rate == 0 || samples.len() < src_ch {
+            return;
+        }
+        let in_frames = samples.len() / src_ch;
+        let target_rate = CAPTURE_TARGET_RATE as usize;
+        let src_rate_usize = src_rate as usize;
 
-    for out_f in 0..out_frames {
-        let src_pos = if src_rate_usize == target_rate {
-            out_f as f64
-        } else {
-            out_f as f64 * ratio
+        if src_rate_usize == target_rate {
+            out.reserve(in_frames * 4);
+            for f in 0..in_frames {
+                let (l, r) = if src_ch == 1 {
+                    let s = samples[f];
+                    (s, s)
+                } else {
+                    (samples[f * src_ch], samples[f * src_ch + 1])
+                };
+                let li = (l.clamp(-1.0, 1.0) * 32767.0) as i16;
+                let ri = (r.clamp(-1.0, 1.0) * 32767.0) as i16;
+                out.extend_from_slice(&li.to_le_bytes());
+                out.extend_from_slice(&ri.to_le_bytes());
+            }
+            let last = in_frames - 1;
+            self.last_l = samples[last * src_ch];
+            self.last_r = if src_ch == 1 {
+                self.last_l
+            } else {
+                samples[last * src_ch + 1]
+            };
+            self.phase = 0.0;
+            return;
+        }
+
+        let step = src_rate_usize as f64 / target_rate as f64;
+        let est_frames = (in_frames as f64 / step).ceil() as usize + 2;
+        out.reserve(est_frames * 4);
+
+        let frame_lr = |idx: isize, last_l: f32, last_r: f32| -> (f32, f32) {
+            if idx < 0 {
+                (last_l, last_r)
+            } else {
+                let i = (idx as usize).min(in_frames - 1);
+                if src_ch == 1 {
+                    let s = samples[i];
+                    (s, s)
+                } else {
+                    (samples[i * src_ch], samples[i * src_ch + 1])
+                }
+            }
         };
-        let idx0 = (src_pos as usize).min(in_frames - 1);
-        let idx1 = (idx0 + 1).min(in_frames - 1);
-        let frac = (src_pos - idx0 as f64) as f32;
 
-        let (l, r) = if src_ch == 1 {
-            let s0 = samples[idx0];
-            let s1 = samples[idx1];
-            let s = s0 + (s1 - s0) * frac;
-            (s, s)
+        let mut pos = self.phase;
+        let limit = in_frames as f64;
+        while pos < limit {
+            let f0 = pos.floor() as isize;
+            let f1 = f0 + 1;
+            let frac = (pos - f0 as f64) as f32;
+            let (l0, r0) = frame_lr(f0, self.last_l, self.last_r);
+            let (l1, r1) = if (f1 as usize) < in_frames {
+                frame_lr(f1, self.last_l, self.last_r)
+            } else {
+                (l0, r0)
+            };
+            let l = l0 + (l1 - l0) * frac;
+            let r = r0 + (r1 - r0) * frac;
+            let li = (l.clamp(-1.0, 1.0) * 32767.0) as i16;
+            let ri = (r.clamp(-1.0, 1.0) * 32767.0) as i16;
+            out.extend_from_slice(&li.to_le_bytes());
+            out.extend_from_slice(&ri.to_le_bytes());
+            pos += step;
+        }
+        self.phase = pos - limit;
+        let last = in_frames - 1;
+        self.last_l = samples[last * src_ch];
+        self.last_r = if src_ch == 1 {
+            self.last_l
         } else {
-            let l0 = samples[idx0 * src_ch];
-            let l1 = samples[idx1 * src_ch];
-            let r0 = samples[idx0 * src_ch + 1];
-            let r1 = samples[idx1 * src_ch + 1];
-            (l0 + (l1 - l0) * frac, r0 + (r1 - r0) * frac)
+            samples[last * src_ch + 1]
         };
-
-        let li = (l.clamp(-1.0, 1.0) * 32767.0) as i16;
-        let ri = (r.clamp(-1.0, 1.0) * 32767.0) as i16;
-        out.extend_from_slice(&li.to_le_bytes());
-        out.extend_from_slice(&ri.to_le_bytes());
     }
-    out
 }
 
 fn run_capture_thread(
@@ -681,7 +1008,15 @@ fn run_capture_thread(
     writer: ClientWriter,
     desired_device: Arc<Mutex<Option<String>>>,
     device_version: Arc<AtomicU64>,
+    on_status: Option<MicStatusCallback>,
 ) {
+    let notify_err = |msg: String| {
+        warn!("InfiniGPU mic: {msg}");
+        if let Some(cb) = &on_status {
+            cb(format!("Microphone unavailable: {msg}"));
+        }
+    };
+
     while !stop.load(Ordering::Relaxed) {
         if !enabled.load(Ordering::Relaxed) {
             thread::sleep(Duration::from_millis(50));
@@ -692,14 +1027,14 @@ fn run_capture_thread(
         let target_name = desired_device.lock().ok().and_then(|g| g.clone());
         let host = cpal::default_host();
         let Some(device) = find_input_device(&host, target_name.as_deref()) else {
-            warn!("InfiniGPU mic: no default input device available");
+            notify_err("no default input device available".into());
             enabled.store(false, Ordering::Relaxed);
             continue;
         };
         let supported = match select_input_config(&device) {
             Ok(cfg) => cfg,
             Err(e) => {
-                warn!("InfiniGPU mic: {e}");
+                notify_err(e);
                 enabled.store(false, Ordering::Relaxed);
                 continue;
             }
@@ -710,33 +1045,34 @@ fn run_capture_thread(
         let src_rate = config.sample_rate.0;
         let src_ch = config.channels as usize;
 
-        let (pcm_tx, pcm_rx) = mpsc::sync_channel::<Vec<u8>>(16);
+        // Lock-free SPSC ring: RT callback only writes normalized f32 samples with zero locks
+        // and zero heap allocations; resampling runs on this background thread.
+        let capture_ring = Arc::new(SpscRing::new(RING_CAPACITY));
         let err_fn = |err| debug!("InfiniGPU mic stream error: {err}");
 
         let stream = match sample_format {
             SampleFormat::F32 => {
-                let tx = pcm_tx.clone();
+                let r = Arc::clone(&capture_ring);
                 device.build_input_stream(
                     &config,
                     move |data: &[f32], _| {
-                        let bytes = resample_to_48k_stereo_s16le(data, src_rate, src_ch);
-                        if !bytes.is_empty() {
-                            let _ = tx.try_send(bytes);
-                        }
+                        r.push_slice(data);
                     },
                     err_fn,
                     None,
                 )
             }
             SampleFormat::I16 => {
-                let tx = pcm_tx.clone();
+                let r = Arc::clone(&capture_ring);
                 device.build_input_stream(
                     &config,
                     move |data: &[i16], _| {
-                        let f32_buf: Vec<f32> = data.iter().map(|&s| s as f32 / 32768.0).collect();
-                        let bytes = resample_to_48k_stereo_s16le(&f32_buf, src_rate, src_ch);
-                        if !bytes.is_empty() {
-                            let _ = tx.try_send(bytes);
+                        let mut tmp = [0.0f32; 512];
+                        for chunk in data.chunks(tmp.len()) {
+                            for (dst, &s) in tmp.iter_mut().zip(chunk.iter()) {
+                                *dst = s as f32 * (1.0 / 32768.0);
+                            }
+                            r.push_slice(&tmp[..chunk.len()]);
                         }
                     },
                     err_fn,
@@ -744,17 +1080,16 @@ fn run_capture_thread(
                 )
             }
             SampleFormat::U16 => {
-                let tx = pcm_tx.clone();
+                let r = Arc::clone(&capture_ring);
                 device.build_input_stream(
                     &config,
                     move |data: &[u16], _| {
-                        let f32_buf: Vec<f32> = data
-                            .iter()
-                            .map(|&s| (s as f32 / u16::MAX as f32) * 2.0 - 1.0)
-                            .collect();
-                        let bytes = resample_to_48k_stereo_s16le(&f32_buf, src_rate, src_ch);
-                        if !bytes.is_empty() {
-                            let _ = tx.try_send(bytes);
+                        let mut tmp = [0.0f32; 512];
+                        for chunk in data.chunks(tmp.len()) {
+                            for (dst, &s) in tmp.iter_mut().zip(chunk.iter()) {
+                                *dst = (s as f32 / u16::MAX as f32) * 2.0 - 1.0;
+                            }
+                            r.push_slice(&tmp[..chunk.len()]);
                         }
                     },
                     err_fn,
@@ -762,7 +1097,7 @@ fn run_capture_thread(
                 )
             }
             other => {
-                warn!("InfiniGPU mic: unsupported sample format {other:?}");
+                notify_err(format!("unsupported sample format {other:?}"));
                 enabled.store(false, Ordering::Relaxed);
                 continue;
             }
@@ -771,14 +1106,14 @@ fn run_capture_thread(
         let stream = match stream {
             Ok(s) => s,
             Err(e) => {
-                warn!("InfiniGPU mic: failed to build input stream: {e}");
+                notify_err(format!("failed to build input stream: {e}"));
                 enabled.store(false, Ordering::Relaxed);
                 continue;
             }
         };
 
         if let Err(e) = stream.play() {
-            warn!("InfiniGPU mic: failed to start input stream: {e}");
+            notify_err(format!("failed to start input stream: {e}"));
             enabled.store(false, Ordering::Relaxed);
             continue;
         }
@@ -791,31 +1126,52 @@ fn run_capture_thread(
             sample_format
         );
 
+        let mut resampler = CaptureResampler::new();
+        let mut raw_f32: Vec<f32> = Vec::with_capacity(4096);
+        let mut leftover_f32: Vec<f32> = Vec::new();
         let mut accum: Vec<u8> = Vec::with_capacity(CAPTURE_CHUNK_BYTES * 2);
+
         while !stop.load(Ordering::Relaxed)
             && enabled.load(Ordering::Relaxed)
             && device_version.load(Ordering::SeqCst) == ver
         {
-            match pcm_rx.recv_timeout(Duration::from_millis(50)) {
-                Ok(chunk) => {
-                    accum.extend_from_slice(&chunk);
-                    while accum.len() >= CAPTURE_CHUNK_BYTES {
-                        let data: Vec<u8> = accum.drain(..CAPTURE_CHUNK_BYTES).collect();
-                        let pkt = AudioPacket {
-                            codec: AudioCodec::PcmS16Le,
-                            channels: CAPTURE_TARGET_CHANNELS,
-                            sample_rate: CAPTURE_TARGET_RATE,
-                            timestamp_us: now_us(),
-                            data,
-                        };
-                        if let Err(e) = writer.send_audio_in(&pkt) {
-                            debug!("InfiniGPU mic send error: {e}");
-                            break;
-                        }
-                    }
+            raw_f32.clear();
+            if !leftover_f32.is_empty() {
+                raw_f32.extend_from_slice(&leftover_f32);
+                leftover_f32.clear();
+            }
+            capture_ring.pop_into(&mut raw_f32, 8192);
+            if raw_f32.len() < src_ch {
+                leftover_f32.extend_from_slice(&raw_f32);
+                thread::sleep(Duration::from_millis(5));
+                continue;
+            }
+            let aligned_len = (raw_f32.len() / src_ch) * src_ch;
+            if aligned_len < raw_f32.len() {
+                leftover_f32.extend_from_slice(&raw_f32[aligned_len..]);
+            }
+            resampler.resample_into(&raw_f32[..aligned_len], src_rate, src_ch, &mut accum);
+
+            // Prevent unbounded growth if the network writer stalls or errors out.
+            if accum.len() > CAPTURE_MAX_ACCUM_BYTES {
+                let drop_bytes = ((accum.len() - CAPTURE_CHUNK_BYTES * 2) / 4) * 4;
+                accum.drain(..drop_bytes);
+            }
+
+            while accum.len() >= CAPTURE_CHUNK_BYTES {
+                let data: Vec<u8> = accum.drain(..CAPTURE_CHUNK_BYTES).collect();
+                let pkt = AudioPacket {
+                    codec: AudioCodec::PcmS16Le,
+                    channels: CAPTURE_TARGET_CHANNELS,
+                    sample_rate: CAPTURE_TARGET_RATE,
+                    timestamp_us: now_us(),
+                    data,
+                };
+                if let Err(e) = writer.send_audio_in(&pkt) {
+                    debug!("InfiniGPU mic send error: {e}");
+                    accum.clear();
+                    break;
                 }
-                Err(mpsc::RecvTimeoutError::Timeout) => {}
-                Err(mpsc::RecvTimeoutError::Disconnected) => break,
             }
         }
 

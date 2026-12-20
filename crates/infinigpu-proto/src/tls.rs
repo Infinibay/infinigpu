@@ -149,13 +149,9 @@ impl Read for SplitTlsReader {
 
             let mut offset = 0;
             while offset < n {
-                // Lock `tx_tcp` before `conn` so any alerts/post-handshake writes remain ordered.
-                let mut tx = self
-                    .inner
-                    .tx_tcp
-                    .lock()
-                    .map_err(|_| io::Error::other("TLS tx lock poisoned"))?;
-                let to_send = {
+                // Process incoming TLS bytes under `conn` only so slow outgoing video writes
+                // holding `tx_tcp` cannot stall mouse/keyboard reads.
+                let needs_write = {
                     let mut conn = self
                         .inner
                         .conn
@@ -176,11 +172,28 @@ impl Read for SplitTlsReader {
                     if io_state.peer_has_closed() {
                         self.inner.peer_closed.store(true, Ordering::Release);
                     }
-                    drain_wants_write(&mut conn)?
+                    conn.wants_write()
                 };
-                if !to_send.is_empty() {
-                    tx.write_all(&to_send)?;
-                    tx.flush()?;
+                // Only acquire `tx_tcp` -> `conn` (preserving lock ordering) when rustls actually
+                // queued a post-handshake message or alert to transmit.
+                if needs_write {
+                    let mut tx = self
+                        .inner
+                        .tx_tcp
+                        .lock()
+                        .map_err(|_| io::Error::other("TLS tx lock poisoned"))?;
+                    let to_send = {
+                        let mut conn = self
+                            .inner
+                            .conn
+                            .lock()
+                            .map_err(|_| io::Error::other("TLS conn lock poisoned"))?;
+                        drain_wants_write(&mut conn)?
+                    };
+                    if !to_send.is_empty() {
+                        tx.write_all(&to_send)?;
+                        tx.flush()?;
+                    }
                 }
             }
         }
@@ -207,6 +220,40 @@ impl Write for SplitTlsWriter {
             let n = write_plaintext(&mut conn, buf)?;
             let enc = drain_wants_write(&mut conn)?;
             (n, enc)
+        };
+        if !encrypted.is_empty() {
+            tx.write_all(&encrypted)?;
+            tx.flush()?;
+        }
+        Ok(written)
+    }
+
+    fn write_vectored(&mut self, bufs: &[io::IoSlice<'_>]) -> io::Result<usize> {
+        let mut tx = self
+            .inner
+            .tx_tcp
+            .lock()
+            .map_err(|_| io::Error::other("TLS tx lock poisoned"))?;
+        let (written, encrypted) = {
+            let mut conn = self
+                .inner
+                .conn
+                .lock()
+                .map_err(|_| io::Error::other("TLS conn lock poisoned"))?;
+            let mut total = 0usize;
+            for slice in bufs {
+                let mut rem: &[u8] = slice;
+                while !rem.is_empty() {
+                    let n = write_plaintext(&mut conn, rem)?;
+                    if n == 0 {
+                        break;
+                    }
+                    total += n;
+                    rem = &rem[n..];
+                }
+            }
+            let enc = drain_wants_write(&mut conn)?;
+            (total, enc)
         };
         if !encrypted.is_empty() {
             tx.write_all(&encrypted)?;
@@ -360,6 +407,13 @@ impl Write for StreamWriter {
         match self {
             Self::Plain(s) => s.write(buf),
             Self::Tls(w) => w.write(buf),
+        }
+    }
+
+    fn write_vectored(&mut self, bufs: &[io::IoSlice<'_>]) -> io::Result<usize> {
+        match self {
+            Self::Plain(s) => s.write_vectored(bufs),
+            Self::Tls(w) => w.write_vectored(bufs),
         }
     }
 

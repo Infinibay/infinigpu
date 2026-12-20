@@ -10,7 +10,7 @@ From the repository root (PowerShell / Git Bash on Windows, or Linux with `x86_6
 ./infinigpu/scripts/build-packages.sh exe
 ```
 
-The resulting installer is written to `infinigpu/dist/InfiniGPU-Client-<version>-setup.exe`.
+The resulting installer is written to `infinigpu/dist/Infinibay-Client-<version>-win-x64.exe`.
 
 ## Optional USB Redirection Assets
 
@@ -55,7 +55,7 @@ When `ISCC.exe` is installed inside `~/.wine/drive_c/Program Files (x86)/Inno Se
 
 ### Windows: Azure Trusted Signing
 
-Set the following GitHub Actions secrets to sign both `infinigpu-client.exe` and `InfiniGPU-Client-<version>-setup.exe` with `azure/trusted-signing-action`:
+Set the following GitHub Actions secrets to sign both `infinigpu-client.exe` and `Infinibay-Client-<version>-win-x64.exe` with `azure/trusted-signing-action`:
 
 | Secret | Description |
 | --- | --- |
@@ -72,11 +72,11 @@ Set the following GitHub Actions secrets to sign both `infinigpu-client.exe` and
 If you use [SignPath.io](https://signpath.io/) (for example via their Open Source program):
 
 1. Create a project and signing policy in SignPath and add a `SIGNPATH_API_TOKEN` repository secret.
-2. Replace or supplement the `azure/trusted-signing-action` steps in `.github/workflows/release-client.yml` with `signpath/github-action-submit-signing-request` pointing at `infinigpu/target/release/infinigpu-client.exe` and `infinigpu/dist/InfiniGPU-Client-*-setup.exe`.
+2. Replace or supplement the `azure/trusted-signing-action` steps in `.github/workflows/release-client.yml` with `signpath/github-action-submit-signing-request` pointing at `infinigpu/target/release/infinigpu-client.exe` and `infinigpu/dist/Infinibay-Client-*-win-x64.exe`.
 
 ### macOS: Developer ID Signing & Notarization
 
-Set the following secrets to sign `Infinibay.app` and the universal `.dmg` with hardened runtime, then submit and staple via `xcrun notarytool`:
+Set the following secrets to sign `Infinibay Client.app` and the universal `.dmg` with hardened runtime, then submit and staple via `xcrun notarytool`:
 
 | Secret | Description |
 | --- | --- |

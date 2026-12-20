@@ -3,14 +3,14 @@ set -euo pipefail
 
 # Registers the `infinibay://` (and legacy `infinigpu://`) URI schemes and `.infinibay`
 # connection files on Linux desktops (Wayland/Niri/X11), plus installs the standalone
-# desktop launcher entry so opening "InfiniGPU Client" launches the Login & VM Picker.
+# desktop launcher entry so opening "Infinibay Client" launches the Login & VM Picker.
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 CLIENT_BIN="${CLIENT_BIN:-$ROOT_DIR/target/release/infinigpu-client}"
 APP_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/applications"
 MIME_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/mime"
-DESKTOP_FILE="$APP_DIR/infinigpu-client.desktop"
+DESKTOP_FILE="$APP_DIR/infinibay-client.desktop"
 
 if [[ ! -x "$CLIENT_BIN" ]]; then
   echo "ERROR: $CLIENT_BIN not found. Build it first: cd infinigpu && cargo build --release -p infinigpu-client" >&2
@@ -22,7 +22,7 @@ cat > "$MIME_DIR/packages/infinibay-connection.xml" <<'EOF'
 <?xml version="1.0" encoding="UTF-8"?>
 <mime-info xmlns="http://www.freedesktop.org/standards/shared-mime-info">
   <mime-type type="application/x-infinibay-connection">
-    <comment>Infinibay InfiniGPU Connection File</comment>
+    <comment>Infinibay Connection File</comment>
     <glob pattern="*.infinibay"/>
   </mime-type>
 </mime-info>
@@ -38,19 +38,20 @@ fi
 
 cat > "$DESKTOP_FILE" <<EOF
 [Desktop Entry]
-Name=InfiniGPU Client
-Comment=Low-latency GPU-accelerated desktop viewer for Infinibay
+Name=Infinibay Client
+Comment=Infinibay Client (powered by InfiniGPU) — low-latency GPU-accelerated desktop viewer
 Exec=$EXEC_BIN -- %u
 Terminal=false
 Type=Application
 MimeType=x-scheme-handler/infinibay;x-scheme-handler/infinigpu;application/x-infinibay-connection;
 Categories=Network;RemoteAccess;
+StartupWMClass=infinibay-client
 EOF
 
 if command -v xdg-mime >/dev/null 2>&1; then
-  xdg-mime default infinigpu-client.desktop x-scheme-handler/infinibay
-  xdg-mime default infinigpu-client.desktop x-scheme-handler/infinigpu
-  xdg-mime default infinigpu-client.desktop application/x-infinibay-connection
+  xdg-mime default infinibay-client.desktop x-scheme-handler/infinibay
+  xdg-mime default infinibay-client.desktop x-scheme-handler/infinigpu
+  xdg-mime default infinibay-client.desktop application/x-infinibay-connection
 fi
 if command -v update-mime-database >/dev/null 2>&1; then
   update-mime-database "$MIME_DIR" 2>/dev/null || true

@@ -1,9 +1,10 @@
 [Desktop Entry]
-Name=InfiniGPU Client
-Comment=Low-latency GPU-accelerated desktop viewer for Infinibay
+Name=Infinibay Client
+Comment=Infinibay Client (powered by InfiniGPU) — low-latency GPU-accelerated desktop viewer
 Exec=/usr/bin/infinigpu-client -- %u
 Icon=infinibay-client
 Terminal=false
 Type=Application
 MimeType=x-scheme-handler/infinibay;x-scheme-handler/infinigpu;application/x-infinibay-connection;
 Categories=Network;RemoteAccess;
+StartupWMClass=infinibay-client

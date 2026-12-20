@@ -1,12 +1,15 @@
 use crate::abr::AbrController;
 use crate::cuda_dispatcher::CudaSessionState;
 use crate::file_bridge::FileTransferSession;
+use crate::helios_present::{
+    spawn_helios_present_server, HeliosPresentRegistry, HeliosPresentTelemetry,
+};
 use crate::nvenc_encoder::{
     generate_test_frame_bgra, EncoderStatsSnapshot, ExternalFrameSlot, FramePixelFormat,
     GlobalEncoderStats, NvencEncoder,
 };
 use crate::rfb_bridge::{
-    probe_rfb_reachable, scale_bgra_nearest, BridgeStatus, DisplayBridge, VmBridgeRegistry,
+    probe_rfb_reachable, scale_bgra_nearest_into, BridgeStatus, DisplayBridge, VmBridgeRegistry,
 };
 use crate::spice_audio::{derive_spice_addr_from_rfb, SpiceAudioRegistry};
 use crate::usb_bridge::UsbRedirSession;
@@ -18,18 +21,18 @@ use infinigpu_proto::tls::{
 };
 use infinigpu_proto::vk_rpc::{VkRpcReq, VkRpcResp};
 use infinigpu_proto::{
-    decode_file_transfer_chunk, decode_usb_redir_data, now_us, verify_ticket_claims, AudioPacket,
-    AuthAck, AuthHello, BitrateFeedback, ClientKind, ClipboardPayload, FileTransferAck,
-    FileTransferCancel, FileTransferEnd, FileTransferStart, Frame, GpuRpcRequest, GpuRpcResponse,
-    GpuTelemetryEntry, InputEvent, MonitorInfo, MonitorLayoutMsg, MsgType, PingPong,
-    UsbRedirAction, UsbRedirControl, VideoCodec, VideoFramePacket, VramReclaimAck,
-    VramReclaimRequest, PRE_AUTH_MAX_PAYLOAD_LEN,
+    decode_file_transfer_chunk, decode_usb_redir_data, is_valid_vm_id, now_us,
+    verify_ticket_claims, AudioPacket, AuthAck, AuthHello, BitrateFeedback, ClientKind,
+    ClipboardPayload, FileTransferAck, FileTransferCancel, FileTransferEnd, FileTransferStart,
+    Frame, GpuRpcRequest, GpuRpcResponse, GpuTelemetryEntry, InputEvent, MonitorInfo,
+    MonitorLayoutMsg, MsgType, PingPong, UsbRedirAction, UsbRedirControl, VideoCodec,
+    VideoFramePacket, VramReclaimAck, VramReclaimRequest, PRE_AUTH_MAX_PAYLOAD_LEN,
 };
 use log::{debug, error, info, warn};
 use rand::RngCore;
 use rustls::{Connection as RustlsConnection, ServerConfig as RustlsServerConfig, ServerConnection};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{IpAddr, TcpListener, TcpStream};
@@ -166,15 +169,24 @@ pub fn load_tls_config_from_env() -> io::Result<Option<Arc<RustlsServerConfig>>>
                     )
                 })?;
 
-            let cfg = RustlsServerConfig::builder()
-                .with_no_client_auth()
-                .with_single_cert(certs, key)
-                .map_err(|e| {
-                    io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        format!("invalid TLS certificate/key configuration: {e}"),
-                    )
-                })?;
+            #[allow(deprecated)]
+            let provider = Arc::new(rustls::crypto::ring::default_provider());
+            let cfg = RustlsServerConfig::builder_with_provider(provider)
+                .with_safe_default_protocol_versions()
+            .map_err(|e| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("invalid TLS protocol versions: {e}"),
+                )
+            })?
+            .with_no_client_auth()
+            .with_single_cert(certs, key)
+            .map_err(|e| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("invalid TLS certificate/key configuration: {e}"),
+                )
+            })?;
             info!("InfiniGPU TLS enabled (cert={})", cert_path);
             Ok(Some(Arc::new(cfg)))
         }
@@ -200,6 +212,7 @@ pub struct ServerConfig {
     pub bind_addr: String,
     pub http_bind_addr: String,
     pub internal_bind_addr: Option<String>,
+    pub helios_present_sock: Option<std::path::PathBuf>,
     pub secret: Option<String>,
     pub dev_no_auth: bool,
 }
@@ -229,6 +242,7 @@ pub struct TelemetryResponse {
     pub active_sessions: Vec<SessionRecord>,
     pub encoder_stats: EncoderStatsSnapshot,
     pub attached_bridges: Vec<BridgeStatus>,
+    pub helios_present: HeliosPresentTelemetry,
 }
 
 #[derive(Debug, Deserialize)]
@@ -288,6 +302,7 @@ struct HealthResponse {
 pub struct HostState {
     pub engine: Arc<VulkanEngine>,
     pub encoder_stats: Arc<GlobalEncoderStats>,
+    pub helios_present: Arc<HeliosPresentRegistry>,
     pub bridges: VmBridgeRegistry,
     pub audio_bridges: SpiceAudioRegistry,
     pub secret: Option<String>,
@@ -295,6 +310,9 @@ pub struct HostState {
     pub tls_config: Option<Arc<RustlsServerConfig>>,
     /// Optional `ivshmem-plain` shared memory region loaded from `INFINIGPU_IVSHMEM_PATH`.
     pub ivshmem: Option<Arc<IvshmemRegion>>,
+    /// Set when a dedicated guest-only listener (`INFINIGPU_INTERNAL_BIND` or `AF_VSOCK`) is active,
+    /// causing the public viewer listener to reject `GuestIcd`/`GuestAgent` connections.
+    pub dedicated_guest_listener: AtomicBool,
     sessions: Mutex<HashMap<String, SessionRecord>>,
     vm_frame_slots: Mutex<HashMap<String, ExternalFrameSlot>>,
     vm_vram_policies: Mutex<HashMap<String, (u64, u64)>>,
@@ -309,6 +327,7 @@ impl HostState {
         Self {
             engine,
             encoder_stats: Arc::new(GlobalEncoderStats::default()),
+            helios_present: Arc::new(HeliosPresentRegistry::new()),
             bridges: VmBridgeRegistry::new(),
             audio_bridges: SpiceAudioRegistry::new(),
             secret,
@@ -318,6 +337,7 @@ impl HostState {
                 warn!("Failed to map INFINIGPU_IVSHMEM_PATH: {e}");
                 None
             }),
+            dedicated_guest_listener: AtomicBool::new(false),
             sessions: Mutex::new(HashMap::new()),
             vm_frame_slots: Mutex::new(HashMap::new()),
             vm_vram_policies: Mutex::new(HashMap::new()),
@@ -434,12 +454,28 @@ impl HostState {
         }
     }
 
-    fn vm_frame_slot(&self, vm_id: &str) -> ExternalFrameSlot {
+    pub fn vm_frame_slot(&self, vm_id: &str) -> ExternalFrameSlot {
         let mut map = self
             .vm_frame_slots
             .lock()
             .unwrap_or_else(|p| p.into_inner());
         map.entry(vm_id.to_string()).or_default().clone()
+    }
+
+    /// Returns `(target_refresh_mhz, client_vrr_enabled)` for the active viewer of `vm_id`,
+    /// defaulting to 60 Hz (`60_000` mHz) when no viewer is connected.
+    pub fn viewer_target_refresh_mhz(&self, vm_id: &str) -> (u32, bool) {
+        let fps = self
+            .sessions
+            .lock()
+            .ok()
+            .and_then(|map| {
+                map.values()
+                    .find(|s| s.vm_id == vm_id && s.client_kind == ClientKind::Viewer)
+                    .map(|s| s.fps)
+            })
+            .unwrap_or(60);
+        ((fps.max(1) as u32).saturating_mul(1_000), false)
     }
 
     pub fn attach_vm_bridge(
@@ -479,8 +515,18 @@ impl HostState {
     pub fn detach_vm_bridge(&self, vm_id: &str) -> bool {
         self.audio_bridges.detach(vm_id);
         let was_attached = self.bridges.detach(vm_id);
-        if was_attached {
-            self.vm_frame_slot(vm_id).clear();
+        let has_active_sessions = self
+            .sessions
+            .lock()
+            .ok()
+            .is_some_and(|m| m.values().any(|s| s.vm_id == vm_id));
+        if let Ok(mut slots) = self.vm_frame_slots.lock() {
+            if let Some(slot) = slots.get(vm_id) {
+                slot.clear();
+            }
+            if !has_active_sessions {
+                slots.remove(vm_id);
+            }
         }
         was_attached
     }
@@ -542,6 +588,7 @@ impl HostState {
             active_sessions: self.active_sessions(),
             encoder_stats: self.encoder_stats.snapshot(),
             attached_bridges: self.bridges.list(),
+            helios_present: self.helios_present.telemetry(),
         }
     }
 }
@@ -591,6 +638,7 @@ pub fn run_servers(config: ServerConfig, state: Arc<HostState>) -> std::io::Resu
 
     if let Some(ref internal_addr) = config.internal_bind_addr {
         let internal_listener = TcpListener::bind(internal_addr)?;
+        state.dedicated_guest_listener.store(true, Ordering::Release);
         info!(
             "InfiniGPU internal guest-only plaintext TCP server listening on {}",
             internal_addr
@@ -611,10 +659,13 @@ pub fn run_servers(config: ServerConfig, state: Arc<HostState>) -> std::io::Resu
             if port > 0 {
                 let vsock_state = state.clone();
                 match vsock::spawn_vsock_listener(port, vsock_state) {
-                    Ok(()) => info!(
-                        "InfiniGPU guest-only AF_VSOCK server listening on VMADDR_CID_ANY:{}",
-                        port
-                    ),
+                    Ok(()) => {
+                        state.dedicated_guest_listener.store(true, Ordering::Release);
+                        info!(
+                            "InfiniGPU guest-only AF_VSOCK server listening on VMADDR_CID_ANY:{}",
+                            port
+                        );
+                    }
                     Err(e) => warn!(
                         "Failed to start AF_VSOCK listener on port {}: {}",
                         port, e
@@ -623,6 +674,22 @@ pub fn run_servers(config: ServerConfig, state: Arc<HostState>) -> std::io::Resu
             }
         }
     }
+
+    let _helios_present_guard = if let Some(ref sock_path) = config.helios_present_sock {
+        match spawn_helios_present_server(sock_path.clone(), Arc::clone(&state)) {
+            Ok(srv) => Some(srv),
+            Err(e) => {
+                warn!(
+                    "Failed to start Helios zero-copy present HPRS server on {}: {}",
+                    sock_path.display(),
+                    e
+                );
+                None
+            }
+        }
+    } else {
+        None
+    };
 
     serve_tcp_loop(tcp_listener, state);
     Ok(())
@@ -658,6 +725,7 @@ fn serve_tcp_loop_with_mode(
             }
             Err(e) => {
                 error!("TCP accept error: {}", e);
+                thread::sleep(Duration::from_millis(50));
             }
         }
     }
@@ -683,6 +751,7 @@ pub fn serve_http_loop(listener: TcpListener, state: Arc<HostState>) {
             }
             Err(e) => {
                 error!("HTTP accept error: {}", e);
+                thread::sleep(Duration::from_millis(50));
             }
         }
     }
@@ -740,6 +809,15 @@ fn read_bounded_line(reader: &mut impl BufRead, max_len: usize) -> BoundedLine {
     }
 }
 
+fn is_loopback_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => v4.is_loopback(),
+        IpAddr::V6(v6) => {
+            v6.is_loopback() || v6.to_ipv4_mapped().is_some_and(|v4| v4.is_loopback())
+        }
+    }
+}
+
 fn is_loopback_or_private_ip(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(v4) => v4.is_loopback() || v4.is_private(),
@@ -767,7 +845,9 @@ fn is_control_plane_authorized(
     provided_secret: Option<&str>,
     state: &HostState,
 ) -> bool {
-    if peer_ip.is_some_and(is_loopback_or_private_ip) {
+    // Allow host/sidecar loopback (`127.0.0.1` / `::1`) OR valid `X-InfiniGPU-Secret`.
+    // NEVER bypass auth for arbitrary RFC1918 private IPs (`10/8`, `172.16/12`, `192.168/16`).
+    if peer_ip.is_some_and(is_loopback_ip) {
         return true;
     }
     if let (Some(expected), Some(actual)) = (state.secret.as_deref(), provided_secret) {
@@ -776,22 +856,42 @@ fn is_control_plane_authorized(
     false
 }
 
-/// Validates an RFB target address (`host:port`) to prevent SSRF:
-/// allows only `localhost`, loopback (`127.0.0.1`, `::1`), or RFC1918 private IPs.
+/// Validates an RFB or QEMU D-Bus target address to prevent SSRF and D-Bus address injection.
 fn validate_rfb_addr(addr: &str) -> Result<String, &'static str> {
     let trimmed = addr.trim();
     if trimmed.is_empty() {
         return Err("rfb_addr must not be empty");
     }
 
-    // Allow local QEMU D-Bus display sockets under /tmp/infinigpu-dbus/ or /run/infinigpu-dbus/.
+    // Allow local QEMU D-Bus display sockets strictly as a single safe filename under
+    // /tmp/infinigpu-dbus/ or /run/infinigpu-dbus/, with no D-Bus delimiters (';', ',') or symlinks.
     if let Some(sock) = trimmed.strip_prefix("dbus:") {
-        if sock.contains("..")
-            || sock.contains('\\')
-            || sock.contains('\0')
-            || (!sock.starts_with("/tmp/infinigpu-dbus/") && !sock.starts_with("/run/infinigpu-dbus/"))
-        {
+        let (dir_prefix, filename) = if let Some(rest) = sock.strip_prefix("/tmp/infinigpu-dbus/") {
+            ("/tmp/infinigpu-dbus", rest)
+        } else if let Some(rest) = sock.strip_prefix("/run/infinigpu-dbus/") {
+            ("/run/infinigpu-dbus", rest)
+        } else {
             return Err("dbus socket path must be under /tmp/infinigpu-dbus/ or /run/infinigpu-dbus/");
+        };
+        if filename.is_empty()
+            || filename.len() > 128
+            || filename.starts_with('.')
+            || filename.contains("..")
+            || !filename
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+        {
+            return Err("dbus socket filename contains disallowed characters");
+        }
+        if let Ok(meta) = std::fs::symlink_metadata(dir_prefix) {
+            if meta.file_type().is_symlink() {
+                return Err("dbus socket directory must not be a symbolic link");
+            }
+        }
+        if let Ok(meta) = std::fs::symlink_metadata(sock) {
+            if meta.file_type().is_symlink() {
+                return Err("dbus socket path must not be a symbolic link");
+            }
         }
         return Ok(trimmed.to_string());
     }
@@ -943,8 +1043,15 @@ fn handle_http_client(mut stream: TcpStream, state: Arc<HostState>) {
             ("200 OK", serde_json::to_string(&resp).unwrap_or_else(|_| "{}".into()))
         }
         ("GET", "/telemetry") => {
-            let resp = state.telemetry_snapshot();
-            ("200 OK", serde_json::to_string(&resp).unwrap_or_else(|_| "{}".into()))
+            if !is_control_plane_authorized(peer_ip, provided_secret.as_deref(), &state) {
+                (
+                    "403 Forbidden",
+                    r#"{"error":"control plane access denied"}"#.to_string(),
+                )
+            } else {
+                let resp = state.telemetry_snapshot();
+                ("200 OK", serde_json::to_string(&resp).unwrap_or_else(|_| "{}".into()))
+            }
         }
         ("POST", p) => {
             if let Some(vm_id) = parse_vm_attach_route(p) {
@@ -1137,6 +1244,11 @@ fn handle_tcp_client(
     let hello: AuthHello =
         serde_json::from_slice(&first.payload).map_err(|e| format!("parse AuthHello: {e}"))?;
 
+    if !is_valid_vm_id(&hello.vm_id) {
+        send_auth_error(&mut writer, first.seq, "invalid vm_id");
+        return Err("invalid vm_id".into());
+    }
+
     if internal_guest_only && hello.client_kind == ClientKind::Viewer {
         send_auth_error(
             &mut writer,
@@ -1144,6 +1256,18 @@ fn handle_tcp_client(
             "internal listener accepts guest clients only",
         );
         return Err("internal listener accepts guest clients only".into());
+    }
+
+    if !internal_guest_only
+        && hello.client_kind != ClientKind::Viewer
+        && state.dedicated_guest_listener.load(Ordering::Acquire)
+    {
+        send_auth_error(
+            &mut writer,
+            first.seq,
+            "guest clients must connect via dedicated internal/vsock listener",
+        );
+        return Err("guest clients rejected on public viewer listener".into());
     }
 
     // 2. Reconnect token OR fail-closed HMAC ticket verification + vm_id binding + single-use jti.
@@ -1184,6 +1308,14 @@ fn handle_tcp_client(
             Some(claims) if claims.vm_id != hello.vm_id => {
                 send_auth_error(&mut writer, first.seq, "ticket vm_id mismatch");
                 return Err("ticket vm_id mismatch".into());
+            }
+            Some(claims) if !claims.scope.allows(hello.client_kind) => {
+                send_auth_error(
+                    &mut writer,
+                    first.seq,
+                    "ticket scope does not permit requested client kind",
+                );
+                return Err("ticket scope mismatch".into());
             }
             Some(claims) => {
                 if let Some(ref jti) = claims.jti {
@@ -1347,30 +1479,34 @@ fn handle_viewer_session(
     let writer = Arc::new(Mutex::new(writer_stream));
     let stop = Arc::new(AtomicBool::new(false));
     let resize_req: Arc<Mutex<Option<(u16, u16)>>> = Arc::new(Mutex::new(None));
+    let session_stream_size = Arc::new(AtomicU32::new(
+        ((init_width as u32) << 16) | (init_height as u32),
+    ));
     let video_seq = Arc::new(AtomicU32::new(1));
 
     let slot = state.vm_frame_slot(&vm_id);
 
-    // Auto-attach fallback RFB bridge if no bridge is attached yet and INFINIGPU_DEFAULT_RFB_ADDR
-    // (default 127.0.0.1:6000) accepts a TCP connection within 100ms.
-    if let Some(existing) = state.bridges.get(&vm_id) {
-        existing.set_target_size(init_width, init_height);
-    } else {
-        let default_rfb = std::env::var("INFINIGPU_DEFAULT_RFB_ADDR")
-            .unwrap_or_else(|_| "127.0.0.1:6000".to_string());
-        let default_rfb = default_rfb.trim();
-        if !default_rfb.is_empty() && probe_rfb_reachable(default_rfb, Duration::from_millis(100)) {
-            info!(
-                "Auto-attaching default RFB bridge for vm={} -> {}",
-                vm_id, default_rfb
-            );
-            state.attach_vm_bridge(
-                vm_id.clone(),
-                default_rfb.to_string(),
-                init_width,
-                init_height,
-                gpu_index,
-            );
+    // Opt-in dev auto-attach ONLY when `--dev-no-auth` is active AND `INFINIGPU_DEFAULT_RFB_ADDR`
+    // is explicitly configured (never silently attach 127.0.0.1:6000 in production).
+    if state.dev_no_auth && state.bridges.get(&vm_id).is_none() {
+        if let Ok(raw_default_rfb) = std::env::var("INFINIGPU_DEFAULT_RFB_ADDR") {
+            let default_rfb = raw_default_rfb.trim();
+            if !default_rfb.is_empty()
+                && validate_rfb_addr(default_rfb).is_ok()
+                && probe_rfb_reachable(default_rfb, Duration::from_millis(100))
+            {
+                info!(
+                    "Auto-attaching explicit INFINIGPU_DEFAULT_RFB_ADDR bridge for vm={} -> {}",
+                    vm_id, default_rfb
+                );
+                state.attach_vm_bridge(
+                    vm_id.clone(),
+                    default_rfb.to_string(),
+                    init_width,
+                    init_height,
+                    gpu_index,
+                );
+            }
         }
     }
 
@@ -1397,6 +1533,7 @@ fn handle_viewer_session(
     let audio_thread = thread::spawn(move || {
         let mut last_cursor_gen: u64 = 0;
         let mut last_guest_clip_gen: u64 = 0;
+        let mut last_guest_rich_clip_gen: u64 = 0;
         let mut last_monitors: Vec<MonitorInfo> = Vec::new();
         while !audio_stop.load(Ordering::Relaxed) {
             if let Some(bridge) = cursor_state.bridges.get(&cursor_vm_id) {
@@ -1448,6 +1585,27 @@ fn handle_viewer_session(
                     Err(_) => break,
                 }
             }
+            if let Some((gen, item)) =
+                clipboard_hub.snapshot_guest_rich_if_newer(last_guest_rich_clip_gen)
+            {
+                last_guest_rich_clip_gen = gen;
+                let clip_pkt = ClipboardPayload {
+                    mime: item.mime,
+                    data: item.data,
+                };
+                if let Ok(encoded) = clip_pkt.encode() {
+                    let seq = audio_seq.fetch_add(1, Ordering::Relaxed);
+                    let frame = Frame::new(MsgType::ClipboardData, seq, encoded);
+                    match audio_writer.lock() {
+                        Ok(mut w) => {
+                            if frame.write_to(&mut *w).is_err() {
+                                break;
+                            }
+                        }
+                        Err(_) => break,
+                    }
+                }
+            }
             match audio_rx.recv_timeout(Duration::from_millis(25)) {
                 Ok(pkt) => {
                     let seq = audio_seq.fetch_add(1, Ordering::Relaxed);
@@ -1468,10 +1626,11 @@ fn handle_viewer_session(
     });
 
     let video_slot = slot.clone();
+    let video_stream_size = session_stream_size.clone();
     let video_thread = thread::spawn(move || {
         let mut cur_w = init_width;
         let mut cur_h = init_height;
-        let mut encoder = match NvencEncoder::new(
+        let mut encoder: Option<NvencEncoder> = match NvencEncoder::new(
             gpu_index,
             cur_w,
             cur_h,
@@ -1479,24 +1638,43 @@ fn handle_viewer_session(
             codec,
             Some(stream_stats.clone()),
         ) {
-            Ok(enc) => enc,
+            Ok(enc) => Some(enc),
             Err(e) => {
                 error!("Failed to initialize encoder for viewer: {}", e);
+                stream_stop.store(true, Ordering::Relaxed);
+                if let Ok(w) = stream_writer.lock() {
+                    w.shutdown();
+                }
                 return;
             }
         };
 
         // Wait for genuinely new frames (wakes immediately via condvar on every VM frame),
-        // falling back to a low-rate 250ms keepalive when idle so the NVENC encoder is always
-        // 100% idle and ready the instant a new frame arrives (zero duplicate-frame queue stall).
+        // pacing output to `min_frame_interval = 1s / fps` so bursts coalesce cleanly and
+        // falling back to a low-rate 250ms keepalive when idle.
         let keepalive_interval = Duration::from_millis(250);
+        let min_frame_interval = Duration::from_secs_f64(1.0 / (fps.max(1) as f64));
+        let mut last_sent_at: Option<Instant> = None;
         let mut last_gen: u64 = 0;
+        let mut last_force_idr_epoch: u64 = video_slot.force_idr_epoch();
         let mut frame_idx: u64 = 0;
         let mut encoded_buf: Vec<u8> = Vec::with_capacity(256 * 1024);
+        let mut scale_buf: Vec<u8> = Vec::new();
         let mut force_next_idr = false;
         let mut last_applied_kbps: u32 = 0;
 
         while !stream_stop.load(Ordering::Relaxed) {
+            // Pace consecutive frames to the negotiated FPS so newer slot frames coalesce.
+            if let Some(prev_at) = last_sent_at {
+                let elapsed = prev_at.elapsed();
+                if elapsed < min_frame_interval {
+                    thread::sleep((min_frame_interval - elapsed).min(Duration::from_millis(8)));
+                    if stream_stop.load(Ordering::Relaxed) {
+                        break;
+                    }
+                }
+            }
+
             let wait_timeout = if frame_idx == 0 {
                 Duration::from_millis(16)
             } else {
@@ -1507,13 +1685,21 @@ fn handle_viewer_session(
                 break;
             }
 
-            // Check if client requested a resize.
+            let idr_epoch = video_slot.force_idr_epoch();
+            if idr_epoch != last_force_idr_epoch {
+                last_force_idr_epoch = idr_epoch;
+                force_next_idr = true;
+            }
+
+            // Check if client requested a resize; drop old encoder BEFORE allocating the new one.
+            let mut resized_this_tick = false;
             if let Ok(mut req) = stream_resize.lock() {
                 if let Some((nw, nh)) = req.take() {
                     let nw = nw.clamp(640, 3840) & !1;
                     let nh = nh.clamp(480, 2160) & !1;
                     if nw != cur_w || nh != cur_h {
-                        if let Ok(new_enc) = NvencEncoder::new(
+                        drop(encoder.take());
+                        match NvencEncoder::new(
                             gpu_index,
                             nw,
                             nh,
@@ -1521,41 +1707,94 @@ fn handle_viewer_session(
                             codec,
                             Some(stream_stats.clone()),
                         ) {
-                            encoder = new_enc;
-                            cur_w = nw;
-                            cur_h = nh;
-                            force_next_idr = false;
-                            last_applied_kbps = 0;
-                            if let Ok(mut ctrl) = stream_abr.lock() {
-                                ctrl.on_resize(nw, nh);
-                                stream_target_bitrate.store(ctrl.target_kbps(), Ordering::Relaxed);
+                            Ok(new_enc) => {
+                                encoder = Some(new_enc);
+                                cur_w = nw;
+                                cur_h = nh;
+                                video_stream_size.store(
+                                    ((cur_w as u32) << 16) | (cur_h as u32),
+                                    Ordering::Relaxed,
+                                );
+                                force_next_idr = false;
+                                last_applied_kbps = 0;
+                                resized_this_tick = true;
+                                if let Ok(mut ctrl) = stream_abr.lock() {
+                                    ctrl.on_resize(nw, nh);
+                                    stream_target_bitrate
+                                        .store(ctrl.target_kbps(), Ordering::Relaxed);
+                                }
+                            }
+                            Err(e) => {
+                                warn!(
+                                    "Resize encoder init ({nw}x{nh}) failed: {e}; restoring {cur_w}x{cur_h}"
+                                );
+                                match NvencEncoder::new(
+                                    gpu_index,
+                                    cur_w,
+                                    cur_h,
+                                    fps,
+                                    codec,
+                                    Some(stream_stats.clone()),
+                                ) {
+                                    Ok(restored) => {
+                                        encoder = Some(restored);
+                                        last_applied_kbps = 0;
+                                        resized_this_tick = true;
+                                    }
+                                    Err(e2) => {
+                                        error!("Failed to restore viewer encoder: {e2}");
+                                        break;
+                                    }
+                                }
                             }
                         }
                     }
                 }
             }
 
+            let Some(ref mut enc_ref) = encoder else {
+                break;
+            };
+
             let desired_kbps = stream_target_bitrate.load(Ordering::Relaxed);
-            if desired_kbps > 0 && desired_kbps != last_applied_kbps {
-                encoder.set_target_bitrate_kbps(desired_kbps);
+            if AbrController::should_reconfigure(last_applied_kbps, desired_kbps) {
+                enc_ref.set_target_bitrate_kbps(desired_kbps);
                 last_applied_kbps = desired_kbps;
             }
 
             let encoded_res = match frame_opt {
                 Some((gen, ew, eh, fmt, data)) => {
+                    let is_static_keepalive = gen == last_gen && frame_idx > 0 && !resized_this_tick;
                     last_gen = gen;
                     let res = if ew == cur_w && eh == cur_h {
-                        encoder.encode_frame_into(&data, fmt, force_next_idr, &mut encoded_buf)
+                        enc_ref.encode_frame_into_ex(
+                            &data,
+                            fmt,
+                            force_next_idr,
+                            is_static_keepalive,
+                            &mut encoded_buf,
+                        )
                     } else if ew > 0 && eh > 0 {
-                        // scale_bgra_nearest copies 4-byte pixels verbatim, preserving Bgra/Rgba.
-                        let scaled = scale_bgra_nearest(&data, ew, eh, cur_w, cur_h);
-                        encoder.encode_frame_into(&scaled, fmt, force_next_idr, &mut encoded_buf)
+                        // Reuse per-viewer `scale_buf` and skip rescaling on static keepalives.
+                        if !is_static_keepalive
+                            || scale_buf.len() != (cur_w as usize) * (cur_h as usize) * 4
+                        {
+                            scale_bgra_nearest_into(&data, ew, eh, cur_w, cur_h, &mut scale_buf);
+                        }
+                        enc_ref.encode_frame_into_ex(
+                            &scale_buf,
+                            fmt,
+                            force_next_idr,
+                            is_static_keepalive,
+                            &mut encoded_buf,
+                        )
                     } else {
                         let bgra = generate_test_frame_bgra(cur_w, cur_h, frame_idx, gpu_index);
-                        encoder.encode_frame_into(
+                        enc_ref.encode_frame_into_ex(
                             &bgra,
                             FramePixelFormat::Bgra,
                             force_next_idr,
+                            false,
                             &mut encoded_buf,
                         )
                     };
@@ -1564,10 +1803,11 @@ fn handle_viewer_session(
                 }
                 None => {
                     let bgra = generate_test_frame_bgra(cur_w, cur_h, frame_idx, gpu_index);
-                    encoder.encode_frame_into(
+                    enc_ref.encode_frame_into_ex(
                         &bgra,
                         FramePixelFormat::Bgra,
                         force_next_idr,
+                        false,
                         &mut encoded_buf,
                     )
                 }
@@ -1581,14 +1821,19 @@ fn handle_viewer_session(
                         break;
                     };
                     // If the TCP send queue is backed up, drop this frame cleanly before writing
-                    // any bytes (preserving framing) and force an IDR once the queue drains.
-                    if stream_unsent_bytes(&w).is_some_and(|u| u >= VIEWER_DROP_QUEUE_BYTES) {
+                    // any bytes (preserving framing), notify ABR, and force an IDR once drained.
+                    if let Some(unsent) = stream_unsent_bytes(&w).filter(|&u| u >= VIEWER_DROP_QUEUE_BYTES) {
                         drop(w);
                         force_next_idr = true;
+                        if let Ok(mut ctrl) = stream_abr.lock() {
+                            let new_kbps = ctrl.on_feedback(1, 0, unsent);
+                            stream_target_bitrate.store(new_kbps, Ordering::Relaxed);
+                        }
                         debug!(
-                            "Dropped video frame {} due to backed-up TCP send queue; forcing next IDR",
-                            enc.frame_id
+                            "Dropped video frame {} due to backed-up TCP send queue ({} B); forcing next IDR",
+                            enc.frame_id, unsent
                         );
+                        last_sent_at = Some(Instant::now());
                         continue;
                     }
                     let write_res = VideoFramePacket::write_framed_to(
@@ -1606,6 +1851,7 @@ fn handle_viewer_session(
                     if write_res.is_err() {
                         break;
                     }
+                    last_sent_at = Some(Instant::now());
                 }
                 Err(e) => {
                     warn!("Encoder frame error: {}", e);
@@ -1615,34 +1861,64 @@ fn handle_viewer_session(
 
             frame_idx += 1;
         }
+
+        // Signal reader and audio threads to tear down promptly if video_thread exited first.
+        stream_stop.store(true, Ordering::Relaxed);
+        if let Ok(w) = stream_writer.lock() {
+            w.shutdown();
+        }
     });
 
+    let _ = lease_id;
     let mut usb_session = UsbRedirSession::new(vm_id.clone(), writer.clone(), video_seq.clone());
     let mut file_session = FileTransferSession::new(vm_id.clone());
     let mut audio_in_packets: u64 = 0;
     let mut audio_in_unsupported_logged = false;
+    let mut held_keys: HashSet<u32> = HashSet::new();
+    let mut held_buttons: HashSet<u8> = HashSet::new();
 
     // Reader loop: concurrently handle InputEvent, AudioInPacket, USB redir,
-    // FileTransfer, Ping, and GpuRpcRequest.
+    // FileTransfer, Ping, BitrateFeedback, and ClipboardData.
     let read_result = loop {
         match Frame::read_from(&mut reader_stream) {
             Ok(frame) => match frame.msg_type {
                 MsgType::InputEvent => {
                     if let Ok(evt) = serde_json::from_slice::<InputEvent>(&frame.payload) {
-                        if let InputEvent::Resize { width, height } = evt {
-                            let w = width.clamp(640, 3840) & !1;
-                            let h = height.clamp(480, 2160) & !1;
-                            if let Ok(mut r) = resize_req.lock() {
-                                *r = Some((w, h));
+                        match evt {
+                            InputEvent::Resize { width, height } => {
+                                let w = width.clamp(640, 3840) & !1;
+                                let h = height.clamp(480, 2160) & !1;
+                                if let Ok(mut r) = resize_req.lock() {
+                                    *r = Some((w, h));
+                                }
+                                slot.notify_waiters();
                             }
-                            slot.notify_waiters();
-                        } else if let InputEvent::Clipboard { ref text } = evt {
-                            state
-                                .audio_bridges
-                                .set_host_clipboard(&vm_id, text.clone());
+                            InputEvent::Clipboard { ref text } => {
+                                state
+                                    .audio_bridges
+                                    .set_host_clipboard(&vm_id, text.clone());
+                            }
+                            InputEvent::Key { scancode, pressed } => {
+                                if pressed {
+                                    held_keys.insert(scancode);
+                                } else {
+                                    held_keys.remove(&scancode);
+                                }
+                            }
+                            InputEvent::MouseButton { button, pressed } => {
+                                if pressed {
+                                    held_buttons.insert(button);
+                                } else {
+                                    held_buttons.remove(&button);
+                                }
+                            }
+                            _ => {}
                         }
                         if let Some(bridge) = state.bridges.get(&vm_id) {
-                            bridge.send_input(&evt);
+                            let packed = session_stream_size.load(Ordering::Relaxed);
+                            let sw = (packed >> 16) as u16;
+                            let sh = (packed & 0xFFFF) as u16;
+                            bridge.send_input_with_source_size(&evt, Some((sw, sh)));
                         } else {
                             debug!("Viewer input event: {:?}", evt);
                         }
@@ -1789,12 +2065,10 @@ fn handle_viewer_session(
                     }
                 }
                 MsgType::GpuRpcRequest => {
-                    let resp = match serde_json::from_slice::<GpuRpcRequest>(&frame.payload) {
-                        Ok(req) => state.engine.handle_rpc_for_session(req, Some(lease_id)),
-                        Err(e) => GpuRpcResponse::Error {
-                            vk_result: -13,
-                            message: format!("invalid RPC payload: {e}"),
-                        },
+                    // Viewer sessions are strictly forbidden from invoking guest GPU RPCs.
+                    let resp = GpuRpcResponse::Error {
+                        vk_result: -3,
+                        message: "GPU RPC is not permitted on viewer sessions".into(),
                     };
                     if let Ok(resp_frame) = Frame::json(MsgType::GpuRpcResponse, frame.seq, &resp) {
                         let mut w = writer.lock().map_err(|_| "writer lock".to_string())?;
@@ -1804,9 +2078,9 @@ fn handle_viewer_session(
                     }
                 }
                 MsgType::VramReclaimAck => {
-                    if let Ok(ack) = serde_json::from_slice::<VramReclaimAck>(&frame.payload) {
-                        state.engine.handle_reclaim_ack(ack);
-                    }
+                    // Reject/ignore VramReclaimAck on viewer sessions so viewers cannot forge
+                    // donor VRAM acknowledgements for other tenants' contexts.
+                    debug!("Ignoring VramReclaimAck on viewer session for vm={}", vm_id);
                 }
                 MsgType::BitrateFeedback => {
                     if let Ok(fb) = serde_json::from_slice::<BitrateFeedback>(&frame.payload) {
@@ -1832,9 +2106,13 @@ fn handle_viewer_session(
                                     bridge.send_input(&InputEvent::Clipboard { text });
                                 }
                             }
+                        } else if clip.mime.eq_ignore_ascii_case("image/png") {
+                            state
+                                .audio_bridges
+                                .set_host_clipboard_data(&vm_id, clip.mime, clip.data);
                         } else {
                             debug!(
-                                "Received rich clipboard payload vm={} mime={} bytes={}",
+                                "Ignoring unsupported clipboard mime vm={} mime={} bytes={}",
                                 vm_id,
                                 clip.mime,
                                 clip.data.len()
@@ -1854,11 +2132,36 @@ fn handle_viewer_session(
             vm_id, audio_in_packets
         );
     }
-    drop(usb_session);
-    drop(file_session);
 
+    // Release any keys or mouse buttons still held when the viewer disconnected so the
+    // guest VM never gets stuck keys/buttons.
+    if !held_keys.is_empty() || !held_buttons.is_empty() {
+        if let Some(bridge) = state.bridges.get(&vm_id) {
+            for scancode in held_keys.drain() {
+                bridge.send_input(&InputEvent::Key {
+                    scancode,
+                    pressed: false,
+                });
+            }
+            for button in held_buttons.drain() {
+                bridge.send_input(&InputEvent::MouseButton {
+                    button,
+                    pressed: false,
+                });
+            }
+        }
+    }
+
+    // Signal stop, wake frame slot, and shutdown writer BEFORE tearing down USB/threads so
+    // any blocked TCP write unblocks immediately.
     stop.store(true, Ordering::Relaxed);
     slot.notify_waiters();
+    if let Ok(w) = writer.lock() {
+        w.shutdown();
+    }
+
+    drop(usb_session);
+    drop(file_session);
     let _ = video_thread.join();
     let _ = audio_thread.join();
     read_result
@@ -1880,7 +2183,8 @@ fn handle_guest_session<R: Read, W: Write + Send + 'static>(
     let mut present_encoder: Option<NvencEncoder> = None;
     let slot = state.vm_frame_slot(&vm_id);
     let mut owned_contexts: Vec<u64> = Vec::new();
-    let mut cuda_session = CudaSessionState::new(vram_current_mb.saturating_mul(1024 * 1024));
+    let mut cuda_session =
+        CudaSessionState::new_for_gpu(gpu_index, vram_current_mb.saturating_mul(1024 * 1024));
 
     let res = loop {
         let frame = match Frame::read_from(&mut reader_stream) {
@@ -1906,52 +2210,67 @@ fn handle_guest_session<R: Read, W: Write + Send + 'static>(
                         "Received VramReclaimAck from vm={} ctx={} released={} MiB new_current={} MiB",
                         vm_id, ack.context_id, ack.released_mb, ack.new_current_mb
                     );
-                    state.engine.handle_reclaim_ack(ack);
+                    if state
+                        .engine
+                        .handle_reclaim_ack_for_session(ack, Some(lease_id))
+                    {
+                        if let Some(cur_mb) = state.engine.session_current_vram_mb(lease_id) {
+                            cuda_session.set_vram_quota_bytes(cur_mb.saturating_mul(1024 * 1024));
+                        }
+                    }
                 }
             }
             MsgType::GpuRpcRequest => {
                 let resp = match serde_json::from_slice::<GpuRpcRequest>(&frame.payload) {
                     Ok(GpuRpcRequest::PresentFrame {
-                        context_id: _,
+                        context_id,
                         width,
                         height,
                         frame_index,
                     }) => {
-                        let w = width.clamp(64, 3840) & !1;
-                        let h = height.clamp(64, 2160) & !1;
-                        let need_new = present_encoder
-                            .as_ref()
-                            .map(|e| e.width() != w || e.height() != h)
-                            .unwrap_or(true);
-                        if need_new {
-                            present_encoder = NvencEncoder::new(
-                                gpu_index,
-                                w,
-                                h,
-                                fps,
-                                codec,
-                                Some(state.encoder_stats.clone()),
-                            )
-                            .ok();
-                        }
-                        let bgra = generate_test_frame_bgra(w, h, frame_index, gpu_index);
-                        slot.push(w, h, bgra.clone());
-                        match present_encoder.as_mut() {
-                            Some(enc) => match enc.encode_frame(&bgra) {
-                                Ok(ef) => GpuRpcResponse::FramePresented {
-                                    frame_id: frame_index,
-                                    encode_us: ef.encode_us,
-                                    encoded_bytes: ef.data.len(),
+                        if context_id != 0 && !owned_contexts.contains(&context_id) {
+                            GpuRpcResponse::Error {
+                                vk_result: -3,
+                                message: format!("context {context_id} does not belong to this session"),
+                            }
+                        } else {
+                            let w = width.clamp(64, 3840) & !1;
+                            let h = height.clamp(64, 2160) & !1;
+                            let need_new = present_encoder
+                                .as_ref()
+                                .map(|e| e.width() != w || e.height() != h)
+                                .unwrap_or(true);
+                            if need_new {
+                                drop(present_encoder.take());
+                                present_encoder = NvencEncoder::new(
+                                    gpu_index,
+                                    w,
+                                    h,
+                                    fps,
+                                    codec,
+                                    Some(state.encoder_stats.clone()),
+                                )
+                                .ok();
+                            }
+                            let bgra = generate_test_frame_bgra(w, h, frame_index, gpu_index);
+                            slot.push(w, h, bgra.clone());
+                            match present_encoder.as_mut() {
+                                Some(enc) => match enc.encode_frame(&bgra) {
+                                    Ok(ef) => GpuRpcResponse::FramePresented {
+                                        frame_id: frame_index,
+                                        encode_us: ef.encode_us,
+                                        encoded_bytes: ef.data.len(),
+                                    },
+                                    Err(e) => GpuRpcResponse::Error {
+                                        vk_result: -13,
+                                        message: e.to_string(),
+                                    },
                                 },
-                                Err(e) => GpuRpcResponse::Error {
+                                None => GpuRpcResponse::Error {
                                     vk_result: -13,
-                                    message: e.to_string(),
+                                    message: "failed to initialize present encoder".into(),
                                 },
-                            },
-                            None => GpuRpcResponse::Error {
-                                vk_result: -13,
-                                message: "failed to initialize present encoder".into(),
-                            },
+                            }
                         }
                     }
                     Ok(req) => {
@@ -1978,9 +2297,15 @@ fn handle_guest_session<R: Read, W: Write + Send + 'static>(
                             );
                             owned_contexts.push(cid);
                         }
+                        if let GpuRpcResponse::VramAdjusted { current_mb, .. } = &resp {
+                            cuda_session
+                                .set_vram_quota_bytes(current_mb.saturating_mul(1024 * 1024));
+                        }
                         if let Some(cid) = destroy_cid {
-                            owned_contexts.retain(|&c| c != cid);
-                            state.engine.unregister_reclaim_notifier(cid);
+                            if matches!(resp, GpuRpcResponse::Ok { .. }) {
+                                owned_contexts.retain(|&c| c != cid);
+                                state.engine.unregister_reclaim_notifier(cid);
+                            }
                         }
                         resp
                     }
@@ -2007,36 +2332,21 @@ fn handle_guest_session<R: Read, W: Write + Send + 'static>(
                                     message: format!("context {cid} does not belong to this session"),
                                 }
                             } else {
-                                let mut on_direct = |pw: u32, ph: u32, fmt: i32, pixels: Vec<u8>, _fid: u64| {
-                                    let (Ok(w16), Ok(h16)) = (u16::try_from(pw), u16::try_from(ph)) else {
-                                        return;
+                                // Push raw guest pixels directly into the shared frame slot so
+                                // connected viewers encode once without throwaway double-encoding.
+                                let mut on_direct =
+                                    |pw: u32, ph: u32, fmt: i32, pixels: Vec<u8>, _fid: u64| {
+                                        let (Ok(w16), Ok(h16)) =
+                                            (u16::try_from(pw), u16::try_from(ph))
+                                        else {
+                                            return;
+                                        };
+                                        let pix_fmt = match fmt {
+                                            44 | 50 => FramePixelFormat::Bgra, // B8G8R8A8_UNORM / SRGB
+                                            _ => FramePixelFormat::Rgba,
+                                        };
+                                        slot.push_with_format(w16, h16, pix_fmt, pixels);
                                     };
-                                    let pix_fmt = match fmt {
-                                        44 | 50 => FramePixelFormat::Bgra, // B8G8R8A8_UNORM / SRGB
-                                        _ => FramePixelFormat::Rgba,
-                                    };
-                                    if w16 >= 2 && h16 >= 2 && (w16 & 1) == 0 && (h16 & 1) == 0 && pix_fmt == FramePixelFormat::Bgra {
-                                        let need_new = present_encoder
-                                            .as_ref()
-                                            .map(|e| e.width() != w16 || e.height() != h16)
-                                            .unwrap_or(true);
-                                        if need_new {
-                                            present_encoder = NvencEncoder::new(
-                                                gpu_index,
-                                                w16,
-                                                h16,
-                                                fps,
-                                                codec,
-                                                Some(state.encoder_stats.clone()),
-                                            )
-                                            .ok();
-                                        }
-                                        if let Some(enc) = present_encoder.as_mut() {
-                                            let _ = enc.encode_frame(&pixels);
-                                        }
-                                    }
-                                    slot.push_with_format(w16, h16, pix_fmt, pixels);
-                                };
                                 state.engine.handle_vk_bin(req, Some(&mut on_direct))
                             }
                         } else {
@@ -2064,6 +2374,10 @@ fn handle_guest_session<R: Read, W: Write + Send + 'static>(
                 }
             }
             MsgType::CudaRpcReq => {
+                // Keep CUDA VRAM quota synchronized with live elastic VRAM policy & peer reclaims.
+                if let Some(cur_mb) = state.engine.session_current_vram_mb(lease_id) {
+                    cuda_session.set_vram_quota_bytes(cur_mb.saturating_mul(1024 * 1024));
+                }
                 let resp = match CudaRpcReq::decode_frame(&frame) {
                     Ok(req) => cuda_session.dispatch(req),
                     Err(e) => CudaRpcResp::Error {
@@ -2388,6 +2702,7 @@ mod vsock {
                     continue;
                 }
                 error!("AF_VSOCK accept error: {}", err);
+                thread::sleep(Duration::from_millis(50));
                 continue;
             }
             let stream = VsockStream(unsafe { OwnedFd::from_raw_fd(client_fd) });
@@ -2431,6 +2746,11 @@ mod vsock {
         let hello: AuthHello =
             serde_json::from_slice(&first.payload).map_err(|e| format!("parse AuthHello: {e}"))?;
 
+        if !is_valid_vm_id(&hello.vm_id) {
+            send_auth_error(&mut writer, first.seq, "invalid vm_id");
+            return Err("invalid vm_id".into());
+        }
+
         // AF_VSOCK listener is strictly guest-only (`internal_guest_only = true`).
         if hello.client_kind == ClientKind::Viewer {
             send_auth_error(
@@ -2466,6 +2786,14 @@ mod vsock {
                 Some(claims) if claims.vm_id != hello.vm_id => {
                     send_auth_error(&mut writer, first.seq, "ticket vm_id mismatch");
                     return Err("ticket vm_id mismatch".into());
+                }
+                Some(claims) if !claims.scope.allows(hello.client_kind) => {
+                    send_auth_error(
+                        &mut writer,
+                        first.seq,
+                        "ticket scope does not permit requested client kind",
+                    );
+                    return Err("ticket scope mismatch".into());
                 }
                 Some(claims) => {
                     if let Some(ref jti) = claims.jti {
@@ -2576,7 +2904,7 @@ mod vsock {
 mod tests {
     use super::*;
     use crate::vulkan_engine::DEFAULT_HOST_VRAM_RESERVE_MB;
-    use infinigpu_proto::sign_ticket;
+    use infinigpu_proto::{sign_ticket, sign_ticket_with_scope, TicketScope};
     use std::io::Read;
     use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -2600,13 +2928,15 @@ mod tests {
             .duration_since(UNIX_EPOCH)
             .unwrap()
             .as_secs();
-        let ticket = sign_ticket(&secret, "vm-test-1", now_s + 60);
+        let guest_ticket =
+            sign_ticket_with_scope(&secret, "vm-test-1", now_s + 60, TicketScope::Guest);
+        let viewer_ticket = sign_ticket(&secret, "vm-test-1", now_s + 60);
 
         // 1. Test GuestIcd auth + EnumeratePhysicalDevices + CreateContext + RunComputeVerify
         let mut guest = TcpStream::connect(tcp_addr).unwrap();
         guest.set_nodelay(true).unwrap();
         let hello = AuthHello {
-            ticket: ticket.clone(),
+            ticket: guest_ticket,
             client_kind: ClientKind::GuestIcd,
             vm_id: "vm-test-1".into(),
             preferred_gpu: Some(0),
@@ -2707,7 +3037,7 @@ mod tests {
         let mut viewer = TcpStream::connect(tcp_addr).unwrap();
         viewer.set_nodelay(true).unwrap();
         let v_hello = AuthHello {
-            ticket,
+            ticket: viewer_ticket,
             client_kind: ClientKind::Viewer,
             vm_id: "vm-test-1".into(),
             preferred_gpu: None,
@@ -3100,7 +3430,7 @@ mod tests {
     fn base64url_encode(input: &[u8]) -> String {
         const TABLE: &[u8; 64] =
             b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
-        let mut out = String::with_capacity((input.len() * 4 + 2) / 3);
+        let mut out = String::with_capacity((input.len() * 4).div_ceil(3));
         let mut i = 0;
         while i + 3 <= input.len() {
             let n = ((input[i] as u32) << 16)
@@ -3153,7 +3483,7 @@ mod tests {
             msg.push(0);
         }
         msg.extend_from_slice(&bit_len.to_be_bytes());
-        for chunk in msg.chunks_exact(64) {
+        for chunk in msg.as_chunks::<64>().0 {
             let mut w = [0u32; 64];
             for i in 0..16 {
                 w[i] = u32::from_be_bytes(chunk[i * 4..i * 4 + 4].try_into().unwrap());
@@ -3401,5 +3731,123 @@ mod tests {
         let g_ack: AuthAck =
             serde_json::from_slice(&Frame::read_from(&mut guest).unwrap().payload).unwrap();
         assert!(g_ack.ok, "guest auth failed: {:?}", g_ack.error);
+    }
+
+    #[test]
+    fn viewer_ticket_cannot_auth_as_guest_and_viewer_cannot_invoke_gpu_rpc() {
+        let engine =
+            Arc::new(VulkanEngine::new(DEFAULT_HOST_VRAM_RESERVE_MB).expect("VulkanEngine"));
+        let secret = "scope-hardening-secret";
+        let state = Arc::new(HostState::new(engine, Some(secret.to_string()), false));
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let st = state.clone();
+        thread::spawn(move || serve_tcp_loop(listener, st));
+
+        // 1. Viewer-scoped ticket MUST be rejected when claiming ClientKind::GuestIcd.
+        let future_s = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs()
+            + 120;
+        let viewer_ticket = infinigpu_proto::sign_ticket(secret, "vm-scope-1", future_s);
+        let mut bad_guest = TcpStream::connect(addr).unwrap();
+        Frame::json(
+            MsgType::AuthHello,
+            1,
+            &AuthHello {
+                ticket: viewer_ticket.clone(),
+                client_kind: ClientKind::GuestIcd,
+                vm_id: "vm-scope-1".into(),
+                preferred_gpu: None,
+                preferred_codec: None,
+                width: None,
+                height: None,
+                fps: None,
+                vram_min_mb: None,
+                vram_max_mb: None,
+                session_token: None,
+            },
+        )
+        .unwrap()
+        .write_to(&mut bad_guest)
+        .unwrap();
+        let bad_ack: AuthAck =
+            serde_json::from_slice(&Frame::read_from(&mut bad_guest).unwrap().payload).unwrap();
+        assert!(!bad_ack.ok);
+
+        // 2. Same viewer ticket succeeds for ClientKind::Viewer, but GpuRpcRequest is rejected.
+        let mut viewer = TcpStream::connect(addr).unwrap();
+        viewer.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        Frame::json(
+            MsgType::AuthHello,
+            1,
+            &AuthHello {
+                ticket: viewer_ticket,
+                client_kind: ClientKind::Viewer,
+                vm_id: "vm-scope-1".into(),
+                preferred_gpu: None,
+                preferred_codec: Some(VideoCodec::RawBgra),
+                width: Some(64),
+                height: Some(64),
+                fps: Some(15),
+                vram_min_mb: None,
+                vram_max_mb: None,
+                session_token: None,
+            },
+        )
+        .unwrap()
+        .write_to(&mut viewer)
+        .unwrap();
+        let ok_ack: AuthAck =
+            serde_json::from_slice(&Frame::read_from(&mut viewer).unwrap().payload).unwrap();
+        assert!(ok_ack.ok);
+
+        Frame::json(MsgType::GpuRpcRequest, 2, &GpuRpcRequest::EnumeratePhysicalDevices)
+            .unwrap()
+            .write_to(&mut viewer)
+            .unwrap();
+        let mut got_rpc_err = false;
+        for _ in 0..32 {
+            let f = Frame::read_from(&mut viewer).unwrap();
+            if f.msg_type == MsgType::GpuRpcResponse {
+                let resp: GpuRpcResponse = serde_json::from_slice(&f.payload).unwrap();
+                assert!(matches!(resp, GpuRpcResponse::Error { .. }));
+                got_rpc_err = true;
+                break;
+            }
+        }
+        assert!(got_rpc_err, "viewer GpuRpcRequest must receive Error response");
+    }
+
+    #[test]
+    fn control_plane_auth_rejects_rfc1918_and_blocks_dbus_injection() {
+        let engine =
+            Arc::new(VulkanEngine::new(DEFAULT_HOST_VRAM_RESERVE_MB).expect("VulkanEngine"));
+        let state = HostState::new(engine, Some("ctrl-secret".to_string()), false);
+
+        let loopback: IpAddr = "127.0.0.1".parse().unwrap();
+        let rfc1918: IpAddr = "172.18.0.5".parse().unwrap();
+
+        // Loopback allowed without secret (service:backend compat); RFC1918 denied without secret.
+        assert!(is_control_plane_authorized(Some(loopback), None, &state));
+        assert!(!is_control_plane_authorized(Some(rfc1918), None, &state));
+        assert!(!is_control_plane_authorized(
+            Some(rfc1918),
+            Some("wrong-secret"),
+            &state
+        ));
+        assert!(is_control_plane_authorized(
+            Some(rfc1918),
+            Some("ctrl-secret"),
+            &state
+        ));
+
+        // D-Bus address injection attempts must be blocked by validate_rfb_addr.
+        assert!(validate_rfb_addr("dbus:/run/infinibay/vm-1.sock;unix:path=/etc/passwd").is_err());
+        assert!(validate_rfb_addr("dbus:/run/infinibay/vm-1.sock,guid=1234").is_err());
+        assert!(validate_rfb_addr("dbus:/run/infinibay/../evil.sock").is_err());
+        assert!(validate_rfb_addr("dbus:/run/infinibay/.hidden.sock").is_err());
     }
 }

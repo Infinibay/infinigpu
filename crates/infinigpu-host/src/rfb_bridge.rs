@@ -220,13 +220,19 @@ impl RfbBridge {
 
     /// Injects a live HID `InputEvent` into the attached QEMU VM over RFB.
     pub fn send_input(&self, event: &InputEvent) {
+        self.send_input_with_source_size(event, None);
+    }
+
+    pub fn send_input_with_source_size(&self, event: &InputEvent, src_size: Option<(u16, u16)>) {
         match event {
             InputEvent::MouseMove { x, y, absolute } => {
                 let (fb_w, fb_h) = self.fb_size();
                 if fb_w == 0 || fb_h == 0 {
                     return;
                 }
-                let (tgt_w, tgt_h) = self.target_size.lock().map(|g| *g).unwrap_or((0, 0));
+                let (tgt_w, tgt_h) = src_size
+                    .filter(|&(w, h)| w > 0 && h > 0)
+                    .unwrap_or_else(|| self.target_size.lock().map(|g| *g).unwrap_or((0, 0)));
                 let mut ptr = match self.pointer.lock() {
                     Ok(g) => g,
                     Err(_) => return,
@@ -256,12 +262,12 @@ impl RfbBridge {
                 self.write_raw(&msg);
             }
             InputEvent::MouseButton { button, pressed } => {
+                // RFB bits 3/4/5/6 are mouse wheel Up/Down/Left/Right, NEVER side/extra buttons!
+                // Only map Left (0/1), Middle (2), Right (3) onto RFB pointer mask bits 0..=2.
                 let bit: u8 = match *button {
                     0 | 1 => 1 << 0, // Left
                     2 => 1 << 1,     // Middle
                     3 => 1 << 2,     // Right
-                    4 => 1 << 3,
-                    5 => 1 << 4,
                     _ => return,
                 };
                 let mut ptr = match self.pointer.lock() {
@@ -358,7 +364,9 @@ impl RfbBridge {
                 if fb_w == 0 || fb_h == 0 {
                     return;
                 }
-                let (tgt_w, tgt_h) = self.target_size.lock().map(|g| *g).unwrap_or((0, 0));
+                let (tgt_w, tgt_h) = src_size
+                    .filter(|&(w, h)| w > 0 && h > 0)
+                    .unwrap_or_else(|| self.target_size.lock().map(|g| *g).unwrap_or((0, 0)));
                 let mut ptr = match self.pointer.lock() {
                     Ok(g) => g,
                     Err(_) => return,
@@ -508,9 +516,13 @@ impl DisplayBridge {
     }
 
     pub fn send_input(&self, event: &InputEvent) {
+        self.send_input_with_source_size(event, None);
+    }
+
+    pub fn send_input_with_source_size(&self, event: &InputEvent, src_size: Option<(u16, u16)>) {
         match self {
-            Self::Rfb(b) => b.send_input(event),
-            Self::Dbus(b) => b.send_input(event),
+            Self::Rfb(b) => b.send_input_with_source_size(event, src_size),
+            Self::Dbus(b) => b.send_input_with_source_size(event, src_size),
         }
     }
 
@@ -966,6 +978,15 @@ fn run_rfb_session(
                         }
                         ENCODING_CURSOR => {
                             // RFB RichCursor (-239): (rx, ry) = hotspot, (rw, rh) = cursor size.
+                            // Enforce MAX_CURSOR_DIM BEFORE allocating to prevent OOM from oversized headers.
+                            if rw > MAX_CURSOR_DIM as usize || rh > MAX_CURSOR_DIM as usize {
+                                return Err(io::Error::new(
+                                    io::ErrorKind::InvalidData,
+                                    format!(
+                                        "RFB cursor dimensions {rw}x{rh} exceed max {MAX_CURSOR_DIM}x{MAX_CURSOR_DIM}"
+                                    ),
+                                ));
+                            }
                             let pixel_bytes = rw
                                 .checked_mul(rh)
                                 .and_then(|n| n.checked_mul(4))
@@ -999,8 +1020,7 @@ fn run_rfb_session(
                                     visible: false,
                                     rgba: Vec::new(),
                                 });
-                            } else if rw <= MAX_CURSOR_DIM as usize && rh <= MAX_CURSOR_DIM as usize
-                            {
+                            } else {
                                 let mut rgba = vec![0u8; pixel_bytes];
                                 let mut any_visible = false;
                                 for y in 0..rh {

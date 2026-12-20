@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Builds distributable packages for `infinigpu-client` into `infinigpu/dist/`.
+# Builds distributable packages for Infinibay Client (`infinigpu-client`, powered by InfiniGPU) into `infinigpu/dist/`.
 #
 # Supported targets:
 #   deb       - Debian/Ubuntu .deb (via cargo-deb or dpkg-deb on Linux)
 #   appimage  - Linux .AppImage (via linuxdeploy or appimagetool on Linux)
-#   dmg       - macOS Infinibay.app + .dmg (via create-dmg or hdiutil on macOS)
+#   dmg       - macOS Infinibay Client.app + .dmg (via create-dmg or hdiutil on macOS)
 #   exe       - Windows Inno Setup .exe (via ISCC/iscc; native Windows or cross-compiled .exe)
 #   all       - Attempt all four targets
 #   auto      - Build all targets native to the current OS (default)
@@ -111,7 +111,7 @@ build_deb() {
   ensure_linux_release
   local arch out_deb
   arch="$(deb_arch)"
-  out_deb="${DIST_DIR}/infinigpu-client_${VERSION}_${arch}.deb"
+  out_deb="${DIST_DIR}/infinibay-client_${VERSION}_${arch}.deb"
 
   if command -v cargo-deb >/dev/null 2>&1; then
     echo "==> Packaging .deb via cargo-deb..."
@@ -122,6 +122,7 @@ build_deb() {
     stage="$(mktemp -d)"
     trap 'rm -rf "$stage"' RETURN
     install -Dm0755 "${ROOT_DIR}/target/release/infinigpu-client" "${stage}/usr/bin/infinigpu-client"
+    ln -sfn infinigpu-client "${stage}/usr/bin/infinibay-client"
     install -Dm0644 "${PKG_DIR}/linux/infinibay-client.desktop" "${stage}/usr/share/applications/infinibay-client.desktop"
     install -Dm0644 "${PKG_DIR}/linux/infinibay-connection.xml" "${stage}/usr/share/mime/packages/infinibay-connection.xml"
     install -Dm0644 "${PKG_DIR}/linux/70-infinigpu-usb.rules" "${stage}/etc/udev/rules.d/70-infinigpu-usb.rules"
@@ -131,7 +132,10 @@ build_deb() {
     local installed_kb
     installed_kb="$(du -sk "$stage" | awk '{print $1}')"
     cat > "${stage}/DEBIAN/control" <<EOF
-Package: infinigpu-client
+Package: infinibay-client
+Provides: infinigpu-client
+Replaces: infinigpu-client
+Conflicts: infinigpu-client
 Version: ${VERSION}
 Section: net
 Priority: optional
@@ -139,10 +143,10 @@ Architecture: ${arch}
 Installed-Size: ${installed_kb}
 Maintainer: Infinibay Engineering <support@infinibay.net>
 Depends: libusb-1.0-0, libusbredirhost1, libwayland-client0 | libx11-6
-Description: Low-latency GPU-accelerated desktop viewer for Infinibay
- Native InfiniGPU streaming client with 1-click connect (infinibay:// and
- .infinibay files), floating toolbar, USB 3.0 redirection, audio/mic, and
- file transfer support.
+Description: Infinibay Client (powered by InfiniGPU) - low-latency GPU desktop viewer
+ Native Infinibay Client (powered by InfiniGPU) with 1-click connect
+ (infinibay:// and .infinibay files, plus legacy infinigpu://), floating
+ toolbar, USB 3.0 redirection, audio/mic, and file transfer support.
 EOF
     dpkg-deb --build --root-owner-group "$stage" "$out_deb"
     rm -rf "$stage"
@@ -164,9 +168,10 @@ build_appimage() {
   local appdir out_img
   appdir="$(mktemp -d)/AppDir"
   trap 'rm -rf "$(dirname "$appdir")"' RETURN
-  out_img="${DIST_DIR}/InfiniGPU-Client-${VERSION}-${HOST_ARCH}.AppImage"
+  out_img="${DIST_DIR}/Infinibay-Client-${VERSION}.AppImage"
 
   install -Dm0755 "${ROOT_DIR}/target/release/infinigpu-client" "${appdir}/usr/bin/infinigpu-client"
+  ln -sfn infinigpu-client "${appdir}/usr/bin/infinibay-client"
   install -Dm0644 "${PKG_DIR}/linux/infinibay-connection.xml" "${appdir}/usr/share/mime/packages/infinibay-connection.xml"
   install -Dm0644 "${PKG_DIR}/linux/infinibay-client.svg" "${appdir}/infinibay-client.svg"
   install -Dm0644 "${PKG_DIR}/linux/infinibay-client.svg" "${appdir}/usr/share/icons/hicolor/scalable/apps/infinibay-client.svg"
@@ -210,7 +215,7 @@ build_dmg() {
   local stage app_dir bin_dst arch_label out_dmg
   stage="$(mktemp -d)"
   trap 'rm -rf "$stage"' RETURN
-  app_dir="${stage}/Infinibay.app"
+  app_dir="${stage}/Infinibay Client.app"
   bin_dst="${app_dir}/Contents/MacOS/infinigpu-client"
   mkdir -p "${app_dir}/Contents/MacOS" "${app_dir}/Contents/Resources" "${app_dir}/Contents/Frameworks"
 
@@ -248,21 +253,21 @@ build_dmg() {
     install_name_tool -change "$libusb_path" "@executable_path/../Frameworks/${base}" "$bin_dst"
   fi
 
-  out_dmg="${DIST_DIR}/InfiniGPU-Client-${VERSION}-macos-${arch_label}.dmg"
+  out_dmg="${DIST_DIR}/Infinibay-Client-${VERSION}.dmg"
   rm -f "$out_dmg"
   if command -v create-dmg >/dev/null 2>&1; then
     echo "==> Packaging .dmg via create-dmg..."
     create-dmg \
-      --volname "InfiniGPU Client ${VERSION}" \
+      --volname "Infinibay Client ${VERSION}" \
       --window-size 600 400 \
       --icon-size 100 \
       --app-drop-link 425 180 \
-      --icon "Infinibay.app" 175 180 \
+      --icon "Infinibay Client.app" 175 180 \
       "$out_dmg" "$app_dir"
   else
     echo "==> Packaging .dmg via hdiutil..."
     ln -s /Applications "${stage}/Applications"
-    hdiutil create -volname "InfiniGPU Client ${VERSION}" -srcfolder "$stage" -ov -format UDZO "$out_dmg"
+    hdiutil create -volname "Infinibay Client ${VERSION}" -srcfolder "$stage" -ov -format UDZO "$out_dmg"
   fi
   rm -rf "$stage"
   trap - RETURN
@@ -347,10 +352,10 @@ build_exe() {
     "/DOutputDir=${iscc_out_dir}" \
     "${extra_args[@]}" \
     "$iscc_iss_file"
-  echo "OK: ${DIST_DIR}/InfiniGPU-Client-${VERSION}-setup.exe"
+  echo "OK: ${DIST_DIR}/Infinibay-Client-${VERSION}-win-x64.exe"
 }
 
-echo "InfiniGPU Client Packager v${VERSION} (host: ${HOST_OS}/${HOST_ARCH})"
+echo "Infinibay Client Packager v${VERSION} (host: ${HOST_OS}/${HOST_ARCH})"
 echo "Targets: ${EXPANDED[*]}"
 echo ""
 

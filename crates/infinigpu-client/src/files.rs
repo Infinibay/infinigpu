@@ -6,7 +6,7 @@ use std::fs::{self, File};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -114,11 +114,10 @@ where
             .send_file_transfer_chunk(transfer_id, &buf[..n])
             .map_err(|e| format!("failed to send FileTransferChunk for '{rel_path}': {e}"))?;
         bytes_sent = bytes_sent.saturating_add(n as u64);
-        let pct = if total_bytes > 0 {
-            (bytes_sent.saturating_mul(100)) / total_bytes
-        } else {
-            100
-        };
+        let pct = bytes_sent
+            .saturating_mul(100)
+            .checked_div(total_bytes)
+            .unwrap_or(100);
         if last_emit.elapsed() >= PROGRESS_THROTTLE || pct > last_pct || bytes_sent >= total_bytes {
             last_emit = Instant::now();
             last_pct = pct;
@@ -337,6 +336,7 @@ pub struct DirShareWatcher {
 }
 
 impl DirShareWatcher {
+    #[allow(dead_code)]
     pub fn start(local_dir: PathBuf, next_id: Arc<AtomicU32>, writer: ClientWriter) -> Self {
         Self::start_with_events(local_dir, next_id, writer, |_| {})
     }
@@ -345,6 +345,21 @@ impl DirShareWatcher {
         local_dir: PathBuf,
         next_id: Arc<AtomicU32>,
         writer: ClientWriter,
+        on_event: F,
+    ) -> Self
+    where
+        F: Fn(DirShareEvent) + Send + 'static,
+    {
+        let writer_slot = Arc::new(Mutex::new(Some(writer)));
+        Self::start_with_shared_writer(local_dir, next_id, writer_slot, on_event)
+    }
+
+    /// Starts watching `local_dir` and looks up the live `ClientWriter` dynamically from
+    /// `writer_slot` on every sync cycle so folder sharing survives session reconnects.
+    pub fn start_with_shared_writer<F>(
+        local_dir: PathBuf,
+        next_id: Arc<AtomicU32>,
+        writer_slot: Arc<Mutex<Option<ClientWriter>>>,
         on_event: F,
     ) -> Self
     where
@@ -367,80 +382,33 @@ impl DirShareWatcher {
                     local_dir.display()
                 );
 
+                let current_writer = || -> Option<ClientWriter> {
+                    writer_slot.lock().ok().and_then(|g| g.clone())
+                };
+
                 let mut prev: HashMap<String, (u64, SystemTime)> = HashMap::new();
-
-                // Initial full sync
-                let mut initial = HashMap::new();
-                let mut total_bytes = 0u64;
-                if let Err(e) = scan_dir_recursive(
-                    &local_dir,
-                    &local_dir,
-                    "shared",
-                    &thread_stop,
-                    &mut total_bytes,
-                    &mut initial,
-                ) {
-                    if thread_stop.load(Ordering::Relaxed) {
-                        on_event(DirShareEvent::Cancelled);
-                    } else if e == FOLDER_TOO_LARGE_MSG {
-                        warn!("DirShareWatcher: {e} ('{}')", local_dir.display());
-                        on_event(DirShareEvent::TooLarge(e));
-                    } else {
-                        warn!("DirShareWatcher initial scan error: {e}");
-                        on_event(DirShareEvent::Error(e));
-                    }
-                    return;
-                }
-
-                let total_initial = initial.len();
-                if total_initial > 0 {
-                    on_event(DirShareEvent::SyncStarted {
-                        file_count: total_initial,
-                    });
-                }
-                let mut synced_initial = 0usize;
-                for (remote_rel, (full_path, len, mtime)) in initial {
-                    if thread_stop.load(Ordering::Relaxed) {
-                        on_event(DirShareEvent::Cancelled);
-                        return;
-                    }
-                    match upload_single_file(
-                        &full_path,
-                        &remote_rel,
-                        &next_id,
-                        &writer,
-                        &thread_stop,
-                        &|_| {},
-                    ) {
-                        Ok(()) => {
-                            prev.insert(remote_rel, (len, mtime));
-                            synced_initial += 1;
-                        }
-                        Err(e) if thread_stop.load(Ordering::Relaxed) => {
-                            debug!("DirShareWatcher initial upload cancelled: {e}");
-                            on_event(DirShareEvent::Cancelled);
-                            return;
-                        }
-                        Err(e) => {
-                            warn!("DirShareWatcher initial upload error: {e}");
-                        }
-                    }
-                }
-                on_event(DirShareEvent::Synced {
-                    file_count: synced_initial,
-                });
-
-                // Poll every 2 seconds for changes
+                let mut initial_done = false;
                 let sleep_slice = Duration::from_millis(200);
+
                 while !thread_stop.load(Ordering::Relaxed) {
-                    let mut slept = Duration::ZERO;
-                    while slept < POLL_INTERVAL {
-                        if thread_stop.load(Ordering::Relaxed) {
-                            return;
+                    if initial_done {
+                        let mut slept = Duration::ZERO;
+                        while slept < POLL_INTERVAL {
+                            if thread_stop.load(Ordering::Relaxed) {
+                                return;
+                            }
+                            thread::sleep(sleep_slice);
+                            slept += sleep_slice;
                         }
-                        thread::sleep(sleep_slice);
-                        slept += sleep_slice;
                     }
+
+                    let Some(writer) = current_writer() else {
+                        // Currently disconnected/reconnecting — wait until live writer returns.
+                        if !initial_done {
+                            thread::sleep(sleep_slice);
+                        }
+                        continue;
+                    };
 
                     let mut current = HashMap::new();
                     let mut poll_bytes = 0u64;
@@ -453,6 +421,7 @@ impl DirShareWatcher {
                         &mut current,
                     ) {
                         if thread_stop.load(Ordering::Relaxed) {
+                            on_event(DirShareEvent::Cancelled);
                             return;
                         }
                         if e == FOLDER_TOO_LARGE_MSG {
@@ -461,6 +430,7 @@ impl DirShareWatcher {
                             return;
                         }
                         warn!("DirShareWatcher scan error: {e}");
+                        initial_done = true;
                         continue;
                     }
 
@@ -486,11 +456,14 @@ impl DirShareWatcher {
                                 on_event(DirShareEvent::Cancelled);
                                 return;
                             }
+                            let Some(live_w) = current_writer() else {
+                                break;
+                            };
                             match upload_single_file(
                                 &full_path,
                                 &remote_rel,
                                 &next_id,
-                                &writer,
+                                &live_w,
                                 &thread_stop,
                                 &|_| {},
                             ) {
@@ -499,21 +472,25 @@ impl DirShareWatcher {
                                     synced_batch += 1;
                                 }
                                 Err(e) if thread_stop.load(Ordering::Relaxed) => {
-                                    debug!("DirShareWatcher update cancelled: {e}");
+                                    debug!("DirShareWatcher upload cancelled: {e}");
                                     on_event(DirShareEvent::Cancelled);
                                     return;
                                 }
                                 Err(e) => {
-                                    warn!("DirShareWatcher update error: {e}");
+                                    warn!("DirShareWatcher upload error: {e}");
+                                    break;
                                 }
                             }
                         }
-                        if synced_batch > 0 {
+                        if synced_batch > 0 || !initial_done {
                             on_event(DirShareEvent::Synced {
                                 file_count: synced_batch,
                             });
                         }
+                    } else if !initial_done {
+                        on_event(DirShareEvent::Synced { file_count: 0 });
                     }
+                    initial_done = true;
 
                     // Detect deleted files
                     let deleted: Vec<String> = prev
@@ -525,10 +502,11 @@ impl DirShareWatcher {
                         if thread_stop.load(Ordering::Relaxed) {
                             return;
                         }
-                        if let Err(e) = delete_remote_path(&remote_rel, &next_id, &writer) {
-                            warn!("DirShareWatcher delete error: {e}");
+                        if delete_remote_path(&remote_rel, &next_id, &writer).is_ok() {
+                            prev.remove(&remote_rel);
+                        } else {
+                            break;
                         }
-                        prev.remove(&remote_rel);
                     }
                 }
             })

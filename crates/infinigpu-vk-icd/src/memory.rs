@@ -159,7 +159,7 @@ mod ivshmem {
         }
 
         pub(super) fn free(&self, offset: usize, size: usize) {
-            if size == 0 || offset % PAGE_SIZE != 0 || size % PAGE_SIZE != 0 {
+            if size == 0 || !offset.is_multiple_of(PAGE_SIZE) || !size.is_multiple_of(PAGE_SIZE) {
                 return;
             }
             let Some(end) = offset.checked_add(size) else {
@@ -329,10 +329,16 @@ impl MappedRegion {
         }
         let first_page = local_start / PAGE_SIZE;
         let last_page = (local_end - 1) / PAGE_SIZE;
-        for p in first_page..=last_page {
+        for (p, hash_slot) in self
+            .page_hashes
+            .iter_mut()
+            .enumerate()
+            .take(last_page + 1)
+            .skip(first_page)
+        {
             let p_start = p * PAGE_SIZE;
             let p_end = (p_start + PAGE_SIZE).min(bytes.len());
-            self.page_hashes[p] = hash_page(&bytes[p_start..p_end]);
+            *hash_slot = hash_page(&bytes[p_start..p_end]);
         }
     }
 

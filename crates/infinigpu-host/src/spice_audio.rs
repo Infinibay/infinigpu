@@ -3,9 +3,9 @@ use log::{debug, info, warn};
 use rsa::pkcs8::DecodePublicKey;
 use rsa::{Oaep, RsaPublicKey};
 use sha1::Sha1;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::io::{self, Read, Write};
-use std::net::TcpStream;
+use std::net::{TcpStream, ToSocketAddrs};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -45,6 +45,7 @@ const VD_AGENT_CLIPBOARD_GRAB: u32 = 7;
 const VD_AGENT_CLIPBOARD_REQUEST: u32 = 8;
 
 const VD_AGENT_CLIPBOARD_UTF8_TEXT: u32 = 1;
+const VD_AGENT_CLIPBOARD_IMAGE_PNG: u32 = 2;
 const VD_AGENT_CLIPBOARD_SELECTION_CLIPBOARD: u8 = 0;
 
 const VD_AGENT_CAP_CLIPBOARD_BY_DEMAND: u32 = 1 << 5;
@@ -119,14 +120,23 @@ impl SpiceAudioEntry {
     }
 }
 
+/// Typed clipboard item stored in [`ClipboardHub`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClipboardItem {
+    pub mime: String,
+    pub data: Vec<u8>,
+}
+
 /// Per-VM bidirectional clipboard hub shared between SPICE `vdagent` (guest)
 /// and connected InfiniGPU viewers (host).
 #[derive(Default)]
 pub struct ClipboardHub {
     /// Latest text copied INSIDE the guest VM (VM -> Host).
     guest_text: Mutex<(u64, Option<String>)>,
-    /// Latest text copied on the HOST client (Host -> VM).
-    host_text: Mutex<(u64, Option<String>)>,
+    /// Latest rich payload (e.g. `image/png`) copied INSIDE the guest VM (VM -> Host).
+    guest_rich: Mutex<(u64, Option<ClipboardItem>)>,
+    /// Latest clipboard payload copied on the HOST client (Host -> VM).
+    host_item: Mutex<(u64, Option<ClipboardItem>)>,
 }
 
 impl ClipboardHub {
@@ -147,6 +157,22 @@ impl ClipboardHub {
         }
     }
 
+    pub fn publish_rich_from_guest(&self, mime: String, data: Vec<u8>) {
+        if data.is_empty() || data.len() > MAX_CLIPBOARD_BYTES {
+            return;
+        }
+        if let Ok(mut g) = self.guest_rich.lock() {
+            if g.1
+                .as_ref()
+                .is_some_and(|prev| prev.mime == mime && prev.data == data)
+            {
+                return;
+            }
+            g.0 = g.0.wrapping_add(1);
+            g.1 = Some(ClipboardItem { mime, data });
+        }
+    }
+
     pub fn snapshot_guest_if_newer(&self, last_gen: u64) -> Option<(u64, String)> {
         let g = self.guest_text.lock().ok()?;
         if g.0 != last_gen {
@@ -156,27 +182,40 @@ impl ClipboardHub {
         }
     }
 
-    pub fn publish_from_host(&self, text: String) {
-        if text.len() > MAX_CLIPBOARD_BYTES {
-            return;
-        }
-        if let Ok(mut h) = self.host_text.lock() {
-            h.0 = h.0.wrapping_add(1);
-            h.1 = Some(text);
-        }
-    }
-
-    pub fn snapshot_host_if_newer(&self, last_gen: u64) -> Option<(u64, String)> {
-        let h = self.host_text.lock().ok()?;
-        if h.0 != last_gen {
-            h.1.as_ref().map(|t| (h.0, t.clone()))
+    pub fn snapshot_guest_rich_if_newer(&self, last_gen: u64) -> Option<(u64, ClipboardItem)> {
+        let g = self.guest_rich.lock().ok()?;
+        if g.0 != last_gen {
+            g.1.as_ref().map(|item| (g.0, item.clone()))
         } else {
             None
         }
     }
 
-    pub fn current_host_text(&self) -> Option<String> {
-        self.host_text.lock().ok().and_then(|h| h.1.clone())
+    pub fn publish_from_host(&self, text: String) {
+        self.publish_host_item("text/plain".to_string(), text.into_bytes());
+    }
+
+    pub fn publish_host_item(&self, mime: String, data: Vec<u8>) {
+        if data.len() > MAX_CLIPBOARD_BYTES {
+            return;
+        }
+        if let Ok(mut h) = self.host_item.lock() {
+            h.0 = h.0.wrapping_add(1);
+            h.1 = Some(ClipboardItem { mime, data });
+        }
+    }
+
+    pub fn snapshot_host_item_if_newer(&self, last_gen: u64) -> Option<(u64, ClipboardItem)> {
+        let h = self.host_item.lock().ok()?;
+        if h.0 != last_gen {
+            h.1.as_ref().map(|item| (h.0, item.clone()))
+        } else {
+            None
+        }
+    }
+
+    pub fn current_host_item(&self) -> Option<ClipboardItem> {
+        self.host_item.lock().ok().and_then(|h| h.1.clone())
     }
 }
 
@@ -298,6 +337,10 @@ impl SpiceAudioRegistry {
         self.clipboard(vm_id).publish_from_host(text);
     }
 
+    pub fn set_host_clipboard_data(&self, vm_id: &str, mime: String, data: Vec<u8>) {
+        self.clipboard(vm_id).publish_host_item(mime, data);
+    }
+
     pub fn subscribe(&self, vm_id: &str) -> Receiver<Arc<AudioPacket>> {
         self.hub(vm_id).subscribe()
     }
@@ -306,20 +349,27 @@ impl SpiceAudioRegistry {
         let hub = self.hub(&vm_id);
         let record = self.record_bridge(&vm_id);
         let clipboard = self.clipboard(&vm_id);
-        let mut bridges = self.bridges.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(existing) = bridges.get(&vm_id) {
-            if existing.addr == spice_addr && !existing.stop.load(Ordering::Relaxed) {
-                if let Ok(mut g) = global_record_bridges().lock() {
-                    g.insert(spice_addr, Arc::clone(&record));
+        let old = {
+            let mut bridges = self.bridges.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(existing) = bridges.get(&vm_id) {
+                if existing.addr == spice_addr && !existing.stop.load(Ordering::Relaxed) {
+                    if let Ok(mut g) = global_record_bridges().lock() {
+                        g.insert(spice_addr, Arc::clone(&record));
+                    }
+                    return;
                 }
-                return;
             }
-        }
-        if let Some(mut old) = bridges.remove(&vm_id) {
-            if let Ok(mut g) = global_record_bridges().lock() {
-                g.remove(&old.addr);
+            let removed = bridges.remove(&vm_id);
+            if let Some(ref prev) = removed {
+                if let Ok(mut g) = global_record_bridges().lock() {
+                    g.remove(&prev.addr);
+                }
             }
-            old.shutdown();
+            removed
+        };
+        // Shut down any replaced bridge outside `self.bridges` lock so concurrent callers never stall.
+        if let Some(mut prev) = old {
+            prev.shutdown();
         }
 
         if let Ok(mut g) = global_record_bridges().lock() {
@@ -339,6 +389,7 @@ impl SpiceAudioRegistry {
             "Attached SPICE audio bridge for vm={} -> {}",
             vm_id, spice_addr
         );
+        let mut bridges = self.bridges.lock().unwrap_or_else(|e| e.into_inner());
         bridges.insert(
             vm_id,
             SpiceAudioEntry {
@@ -350,13 +401,36 @@ impl SpiceAudioRegistry {
     }
 
     pub fn detach(&self, vm_id: &str) {
-        let mut bridges = self.bridges.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(mut entry) = bridges.remove(vm_id) {
-            if let Ok(mut g) = global_record_bridges().lock() {
-                g.remove(&entry.addr);
+        let removed = {
+            let mut bridges = self.bridges.lock().unwrap_or_else(|e| e.into_inner());
+            let entry = bridges.remove(vm_id);
+            if let Some(ref e) = entry {
+                if let Ok(mut g) = global_record_bridges().lock() {
+                    g.remove(&e.addr);
+                }
             }
+            entry
+        };
+        if let Some(mut entry) = removed {
             entry.shutdown();
             info!("Detached SPICE audio bridge for vm={}", vm_id);
+        }
+        // Clean up per-VM hubs, record bridges, and clipboards once no active bridge remains.
+        let still_attached = self
+            .bridges
+            .lock()
+            .ok()
+            .is_some_and(|b| b.contains_key(vm_id));
+        if !still_attached {
+            if let Ok(mut h) = self.hubs.lock() {
+                h.remove(vm_id);
+            }
+            if let Ok(mut r) = self.record_bridges.lock() {
+                r.remove(vm_id);
+            }
+            if let Ok(mut c) = self.clipboards.lock() {
+                c.remove(vm_id);
+            }
         }
     }
 }
@@ -454,11 +528,18 @@ struct SpiceConn {
     stream: TcpStream,
     mini_header: bool,
     serial: u64,
+    /// Preserves partial header bytes across read timeouts to prevent framing desync.
+    hdr_buf: [u8; 18],
+    hdr_filled: usize,
 }
 
 impl SpiceConn {
     fn connect(addr: &str, connection_id: u32, channel_type: u8, channel_id: u8) -> io::Result<Self> {
-        let mut stream = TcpStream::connect(addr)?;
+        let sock_addr = addr
+            .to_socket_addrs()?
+            .next()
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "invalid SPICE address"))?;
+        let mut stream = TcpStream::connect_timeout(&sock_addr, Duration::from_secs(2))?;
         let _ = stream.set_nodelay(true);
         let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
         let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
@@ -569,39 +650,45 @@ impl SpiceConn {
             stream,
             mini_header,
             serial: 1,
+            hdr_buf: [0u8; 18],
+            hdr_filled: 0,
         })
     }
 
-    fn read_msg(&mut self) -> io::Result<Option<(u16, Vec<u8>)>> {
-        let (msg_type, msg_size) = if self.mini_header {
-            let mut hdr = [0u8; 6];
-            match self.stream.read_exact(&mut hdr) {
-                Ok(()) => {}
+    fn read_msg(&mut self, stop: &AtomicBool) -> io::Result<Option<(u16, Vec<u8>)>> {
+        let hdr_len = if self.mini_header { 6 } else { 18 };
+        while self.hdr_filled < hdr_len {
+            if stop.load(Ordering::Relaxed) {
+                return Ok(None);
+            }
+            match self.stream.read(&mut self.hdr_buf[self.hdr_filled..hdr_len]) {
+                Ok(0) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "SPICE socket closed",
+                    ));
+                }
+                Ok(n) => self.hdr_filled += n,
                 Err(e)
                     if e.kind() == io::ErrorKind::WouldBlock
                         || e.kind() == io::ErrorKind::TimedOut =>
                 {
+                    // Preserve `self.hdr_filled` partial bytes across timeouts.
                     return Ok(None);
                 }
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
                 Err(e) => return Err(e),
             }
-            let t = u16::from_le_bytes(hdr[0..2].try_into().unwrap());
-            let sz = u32::from_le_bytes(hdr[2..6].try_into().unwrap()) as usize;
+        }
+        self.hdr_filled = 0;
+
+        let (msg_type, msg_size) = if self.mini_header {
+            let t = u16::from_le_bytes(self.hdr_buf[0..2].try_into().unwrap());
+            let sz = u32::from_le_bytes(self.hdr_buf[2..6].try_into().unwrap()) as usize;
             (t, sz)
         } else {
-            let mut hdr = [0u8; 18];
-            match self.stream.read_exact(&mut hdr) {
-                Ok(()) => {}
-                Err(e)
-                    if e.kind() == io::ErrorKind::WouldBlock
-                        || e.kind() == io::ErrorKind::TimedOut =>
-                {
-                    return Ok(None);
-                }
-                Err(e) => return Err(e),
-            }
-            let t = u16::from_le_bytes(hdr[8..10].try_into().unwrap());
-            let sz = u32::from_le_bytes(hdr[10..14].try_into().unwrap()) as usize;
+            let t = u16::from_le_bytes(self.hdr_buf[8..10].try_into().unwrap());
+            let sz = u32::from_le_bytes(self.hdr_buf[10..14].try_into().unwrap()) as usize;
             (t, sz)
         };
 
@@ -614,9 +701,14 @@ impl SpiceConn {
 
         let mut payload = vec![0u8; msg_size];
         if msg_size > 0 {
-            // Ensure we finish reading the payload even if timeout ticks mid-message.
             let mut read = 0;
             while read < msg_size {
+                if stop.load(Ordering::Relaxed) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::Interrupted,
+                        "SPICE reader stopped mid-message",
+                    ));
+                }
                 match self.stream.read(&mut payload[read..]) {
                     Ok(0) => {
                         return Err(io::Error::new(
@@ -627,7 +719,8 @@ impl SpiceConn {
                     Ok(n) => read += n,
                     Err(e)
                         if e.kind() == io::ErrorKind::WouldBlock
-                            || e.kind() == io::ErrorKind::TimedOut =>
+                            || e.kind() == io::ErrorKind::TimedOut
+                            || e.kind() == io::ErrorKind::Interrupted =>
                     {
                         continue;
                     }
@@ -667,60 +760,114 @@ impl SpiceConn {
     }
 }
 
-fn send_vdagent_msg(conn: &mut SpiceConn, msg_type: u32, body: &[u8]) -> io::Result<()> {
-    // VDAgentMessage header: protocol(u32), type(u32), opaque(u64), size(u32) = 20 bytes
-    let mut full = Vec::with_capacity(20 + body.len());
-    full.extend_from_slice(&VD_AGENT_PROTOCOL.to_le_bytes());
-    full.extend_from_slice(&msg_type.to_le_bytes());
-    full.extend_from_slice(&0u64.to_le_bytes());
-    full.extend_from_slice(&(body.len() as u32).to_le_bytes());
-    full.extend_from_slice(body);
-
-    for chunk in full.chunks(VD_AGENT_MAX_DATA_SIZE) {
-        conn.write_msg(SPICE_MSGC_MAIN_AGENT_DATA, chunk)?;
-    }
-    Ok(())
+/// Flow-controlled SPICE vdagent transmitter obeying `SPICE_MSG_MAIN_AGENT_TOKEN`.
+struct VdAgentTx {
+    tokens: u32,
+    pending_chunks: VecDeque<Vec<u8>>,
 }
 
-fn send_vdagent_announce_caps(conn: &mut SpiceConn, request: u32) -> io::Result<()> {
+impl VdAgentTx {
+    fn new(initial_tokens: u32) -> Self {
+        Self {
+            tokens: initial_tokens,
+            pending_chunks: VecDeque::new(),
+        }
+    }
+
+    fn reset(&mut self, initial_tokens: u32) {
+        self.tokens = initial_tokens;
+        self.pending_chunks.clear();
+    }
+
+    fn add_tokens(&mut self, conn: &mut SpiceConn, count: u32) -> io::Result<()> {
+        self.tokens = self.tokens.saturating_add(count);
+        self.flush(conn)
+    }
+
+    fn send(&mut self, conn: &mut SpiceConn, msg_type: u32, body: &[u8]) -> io::Result<()> {
+        // VDAgentMessage header: protocol(u32), type(u32), opaque(u64), size(u32) = 20 bytes
+        let mut full = Vec::with_capacity(20 + body.len());
+        full.extend_from_slice(&VD_AGENT_PROTOCOL.to_le_bytes());
+        full.extend_from_slice(&msg_type.to_le_bytes());
+        full.extend_from_slice(&0u64.to_le_bytes());
+        full.extend_from_slice(&(body.len() as u32).to_le_bytes());
+        full.extend_from_slice(body);
+
+        for chunk in full.chunks(VD_AGENT_MAX_DATA_SIZE) {
+            if self.pending_chunks.len() >= 1024 {
+                break;
+            }
+            self.pending_chunks.push_back(chunk.to_vec());
+        }
+        self.flush(conn)
+    }
+
+    fn flush(&mut self, conn: &mut SpiceConn) -> io::Result<()> {
+        while self.tokens > 0 {
+            let Some(chunk) = self.pending_chunks.pop_front() else {
+                break;
+            };
+            self.tokens -= 1;
+            conn.write_msg(SPICE_MSGC_MAIN_AGENT_DATA, &chunk)?;
+        }
+        Ok(())
+    }
+}
+
+fn send_vdagent_announce_caps(
+    tx: &mut VdAgentTx,
+    conn: &mut SpiceConn,
+    request: u32,
+) -> io::Result<()> {
     let caps: u32 = VD_AGENT_CAP_CLIPBOARD_BY_DEMAND | VD_AGENT_CAP_CLIPBOARD_SELECTION;
     let mut body = Vec::with_capacity(8);
     body.extend_from_slice(&request.to_le_bytes());
     body.extend_from_slice(&caps.to_le_bytes());
-    send_vdagent_msg(conn, VD_AGENT_ANNOUNCE_CAPABILITIES, &body)
+    tx.send(conn, VD_AGENT_ANNOUNCE_CAPABILITIES, &body)
 }
 
-fn send_vdagent_clipboard_grab(conn: &mut SpiceConn, use_selection: bool) -> io::Result<()> {
+fn send_vdagent_clipboard_grab(
+    tx: &mut VdAgentTx,
+    conn: &mut SpiceConn,
+    use_selection: bool,
+    clip_type: u32,
+) -> io::Result<()> {
     let mut body = Vec::with_capacity(8);
     if use_selection {
         body.extend_from_slice(&[VD_AGENT_CLIPBOARD_SELECTION_CLIPBOARD, 0, 0, 0]);
     }
-    body.extend_from_slice(&VD_AGENT_CLIPBOARD_UTF8_TEXT.to_le_bytes());
-    send_vdagent_msg(conn, VD_AGENT_CLIPBOARD_GRAB, &body)
+    body.extend_from_slice(&clip_type.to_le_bytes());
+    tx.send(conn, VD_AGENT_CLIPBOARD_GRAB, &body)
 }
 
-fn send_vdagent_clipboard_request(conn: &mut SpiceConn, use_selection: bool) -> io::Result<()> {
+fn send_vdagent_clipboard_request(
+    tx: &mut VdAgentTx,
+    conn: &mut SpiceConn,
+    use_selection: bool,
+    clip_type: u32,
+) -> io::Result<()> {
     let mut body = Vec::with_capacity(8);
     if use_selection {
         body.extend_from_slice(&[VD_AGENT_CLIPBOARD_SELECTION_CLIPBOARD, 0, 0, 0]);
     }
-    body.extend_from_slice(&VD_AGENT_CLIPBOARD_UTF8_TEXT.to_le_bytes());
-    send_vdagent_msg(conn, VD_AGENT_CLIPBOARD_REQUEST, &body)
+    body.extend_from_slice(&clip_type.to_le_bytes());
+    tx.send(conn, VD_AGENT_CLIPBOARD_REQUEST, &body)
 }
 
 fn send_vdagent_clipboard_data(
+    tx: &mut VdAgentTx,
     conn: &mut SpiceConn,
     use_selection: bool,
-    text: &str,
+    clip_type: u32,
+    bytes: &[u8],
 ) -> io::Result<()> {
-    let bytes = text.as_bytes();
     let mut body = Vec::with_capacity(8 + bytes.len());
     if use_selection {
         body.extend_from_slice(&[VD_AGENT_CLIPBOARD_SELECTION_CLIPBOARD, 0, 0, 0]);
     }
-    body.extend_from_slice(&VD_AGENT_CLIPBOARD_UTF8_TEXT.to_le_bytes());
+    body.extend_from_slice(&clip_type.to_le_bytes());
     body.extend_from_slice(bytes);
-    send_vdagent_msg(conn, VD_AGENT_CLIPBOARD, &body)
+    tx.send(conn, VD_AGENT_CLIPBOARD, &body)
 }
 
 fn run_spice_record_loop(
@@ -738,7 +885,7 @@ fn run_spice_record_loop(
     let mut recording = false;
 
     while !session_stop.load(Ordering::Relaxed) && !global_stop.load(Ordering::Relaxed) {
-        match record_conn.read_msg() {
+        match record_conn.read_msg(&session_stop) {
             Ok(Some((SPICE_MSG_PING, payload))) => {
                 if record_conn.handle_ping(&payload).is_err() {
                     break;
@@ -810,16 +957,23 @@ fn run_spice_audio_session(
 
     let mut session_id: Option<u32> = None;
     let mut init_agent_connected = false;
+    let mut init_agent_tokens: u32 = 10;
     for _ in 0..20 {
         if stop.load(Ordering::Relaxed) {
             return Ok(());
         }
-        if let Some((msg_type, payload)) = main_conn.read_msg()? {
+        if let Some((msg_type, payload)) = main_conn.read_msg(stop)? {
             if msg_type == SPICE_MSG_MAIN_INIT && payload.len() >= 4 {
                 session_id = Some(u32::from_le_bytes(payload[0..4].try_into().unwrap()));
                 if payload.len() >= 20 {
                     init_agent_connected =
                         u32::from_le_bytes(payload[16..20].try_into().unwrap()) != 0;
+                }
+                if payload.len() >= 24 {
+                    let toks = u32::from_le_bytes(payload[20..24].try_into().unwrap());
+                    if toks > 0 {
+                        init_agent_tokens = toks;
+                    }
                 }
                 break;
             } else if msg_type == SPICE_MSG_PING {
@@ -880,166 +1034,236 @@ fn run_spice_audio_session(
             .stream
             .set_read_timeout(Some(Duration::from_millis(50)));
         let mut agent_ready = init_agent_connected;
+        let mut agent_tx = VdAgentTx::new(init_agent_tokens);
         let mut use_selection = true;
         let mut last_host_clip_gen: u64 = 0;
         let mut agent_rx_buf: Vec<u8> = Vec::new();
-        let mut agent_expected_total: Option<usize> = None;
 
         if agent_ready {
             let _ = main_conn.write_msg(SPICE_MSGC_MAIN_AGENT_START, &16u32.to_le_bytes());
-            let _ = send_vdagent_announce_caps(&mut main_conn, 1);
+            let _ = send_vdagent_announce_caps(&mut agent_tx, &mut main_conn, 1);
         }
 
         while !main_stop_clone.load(Ordering::Relaxed) && !global_stop.load(Ordering::Relaxed) {
-            // If host copied new text, grab guest clipboard so Ctrl+V in the VM fetches it.
+            // If host copied new text/image, grab guest clipboard so Ctrl+V in the VM fetches it.
             if agent_ready {
-                if let Some((gen, _)) = main_clipboard.snapshot_host_if_newer(last_host_clip_gen) {
+                if let Some((gen, item)) =
+                    main_clipboard.snapshot_host_item_if_newer(last_host_clip_gen)
+                {
                     last_host_clip_gen = gen;
-                    if let Err(e) = send_vdagent_clipboard_grab(&mut main_conn, use_selection) {
+                    let clip_type = if item.mime.eq_ignore_ascii_case("image/png") {
+                        VD_AGENT_CLIPBOARD_IMAGE_PNG
+                    } else {
+                        VD_AGENT_CLIPBOARD_UTF8_TEXT
+                    };
+                    if let Err(e) = send_vdagent_clipboard_grab(
+                        &mut agent_tx,
+                        &mut main_conn,
+                        use_selection,
+                        clip_type,
+                    ) {
                         debug!("SPICE vdagent clipboard grab failed (vm={}): {}", main_vm_id, e);
                     }
                 }
             }
 
-            match main_conn.read_msg() {
+            match main_conn.read_msg(&main_stop_clone) {
                 Ok(Some((SPICE_MSG_PING, payload))) => {
                     if main_conn.handle_ping(&payload).is_err() {
                         break;
                     }
                 }
-                Ok(Some((SPICE_MSG_MAIN_AGENT_CONNECTED, _)))
-                | Ok(Some((SPICE_MSG_MAIN_AGENT_CONNECTED_TOKENS, _))) => {
+                Ok(Some((SPICE_MSG_MAIN_AGENT_CONNECTED, _))) => {
                     agent_ready = true;
+                    agent_tx.reset(10);
                     agent_rx_buf.clear();
-                    agent_expected_total = None;
                     let _ = main_conn.write_msg(SPICE_MSGC_MAIN_AGENT_START, &16u32.to_le_bytes());
-                    let _ = send_vdagent_announce_caps(&mut main_conn, 1);
+                    let _ = send_vdagent_announce_caps(&mut agent_tx, &mut main_conn, 1);
                     info!("SPICE vdagent clipboard connected for vm={}", main_vm_id);
+                }
+                Ok(Some((SPICE_MSG_MAIN_AGENT_CONNECTED_TOKENS, payload))) => {
+                    let toks = if payload.len() >= 4 {
+                        u32::from_le_bytes(payload[0..4].try_into().unwrap()).max(1)
+                    } else {
+                        10
+                    };
+                    agent_ready = true;
+                    agent_tx.reset(toks);
+                    agent_rx_buf.clear();
+                    let _ = main_conn.write_msg(SPICE_MSGC_MAIN_AGENT_START, &16u32.to_le_bytes());
+                    let _ = send_vdagent_announce_caps(&mut agent_tx, &mut main_conn, 1);
+                    info!(
+                        "SPICE vdagent clipboard connected (tokens={}) for vm={}",
+                        toks, main_vm_id
+                    );
                 }
                 Ok(Some((SPICE_MSG_MAIN_AGENT_DISCONNECTED, _))) => {
                     agent_ready = false;
+                    agent_tx.reset(0);
                     agent_rx_buf.clear();
-                    agent_expected_total = None;
                 }
-                Ok(Some((SPICE_MSG_MAIN_AGENT_TOKEN, _))) => {}
+                Ok(Some((SPICE_MSG_MAIN_AGENT_TOKEN, payload))) => {
+                    if payload.len() >= 4 {
+                        let toks = u32::from_le_bytes(payload[0..4].try_into().unwrap());
+                        if agent_tx.add_tokens(&mut main_conn, toks).is_err() {
+                            break;
+                        }
+                    }
+                }
                 Ok(Some((SPICE_MSG_MAIN_AGENT_DATA, payload))) => {
                     // Return 1 flow-control token per chunk so vdagent never stalls.
                     let _ = main_conn.write_msg(SPICE_MSGC_MAIN_AGENT_TOKEN, &1u32.to_le_bytes());
                     if agent_rx_buf.len() + payload.len() > MAX_CLIPBOARD_BYTES + 64 {
                         agent_rx_buf.clear();
-                        agent_expected_total = None;
                         continue;
                     }
                     agent_rx_buf.extend_from_slice(&payload);
-                    if agent_expected_total.is_none() && agent_rx_buf.len() >= 20 {
+                    // Drain ALL complete VDAgentMessages present in `agent_rx_buf`.
+                    while agent_rx_buf.len() >= 20 {
                         let body_sz = u32::from_le_bytes(agent_rx_buf[16..20].try_into().unwrap())
                             as usize;
                         if body_sz > MAX_CLIPBOARD_BYTES {
                             agent_rx_buf.clear();
-                            continue;
+                            break;
                         }
-                        agent_expected_total = Some(20 + body_sz);
-                    }
-                    if let Some(total) = agent_expected_total {
-                        if agent_rx_buf.len() >= total {
-                            let msg_type =
-                                u32::from_le_bytes(agent_rx_buf[4..8].try_into().unwrap());
-                            let body = &agent_rx_buf[20..total];
-                            match msg_type {
-                                VD_AGENT_ANNOUNCE_CAPABILITIES => {
-                                    if body.len() >= 8 {
-                                        let req = u32::from_le_bytes(body[0..4].try_into().unwrap());
-                                        let caps =
-                                            u32::from_le_bytes(body[4..8].try_into().unwrap());
-                                        use_selection =
-                                            (caps & VD_AGENT_CAP_CLIPBOARD_SELECTION) != 0;
-                                        if req != 0 {
-                                            let _ = send_vdagent_announce_caps(&mut main_conn, 0);
-                                        }
+                        let total = 20 + body_sz;
+                        if agent_rx_buf.len() < total {
+                            break;
+                        }
+                        let msg_type = u32::from_le_bytes(agent_rx_buf[4..8].try_into().unwrap());
+                        let body = &agent_rx_buf[20..total];
+                        match msg_type {
+                            VD_AGENT_ANNOUNCE_CAPABILITIES => {
+                                if body.len() >= 8 {
+                                    let req = u32::from_le_bytes(body[0..4].try_into().unwrap());
+                                    let caps = u32::from_le_bytes(body[4..8].try_into().unwrap());
+                                    use_selection =
+                                        (caps & VD_AGENT_CAP_CLIPBOARD_SELECTION) != 0;
+                                    if req != 0 {
+                                        let _ = send_vdagent_announce_caps(
+                                            &mut agent_tx,
+                                            &mut main_conn,
+                                            0,
+                                        );
                                     }
                                 }
-                                VD_AGENT_CLIPBOARD_GRAB => {
-                                    let (sel_ok, types_slice) = if use_selection {
-                                        if body.len() >= 4 {
-                                            (
-                                                body[0] == VD_AGENT_CLIPBOARD_SELECTION_CLIPBOARD,
-                                                &body[4..],
-                                            )
-                                        } else {
-                                            (false, &[][..])
-                                        }
-                                    } else {
-                                        (true, body)
-                                    };
-                                    if sel_ok {
-                                        let has_utf8 = types_slice.as_chunks::<4>().0.iter().any(|c| {
-                                            u32::from_le_bytes(*c) == VD_AGENT_CLIPBOARD_UTF8_TEXT
-                                        });
-                                        if has_utf8 {
-                                            let _ = send_vdagent_clipboard_request(
-                                                &mut main_conn,
-                                                use_selection,
-                                            );
-                                        }
-                                    }
-                                }
-                                VD_AGENT_CLIPBOARD => {
-                                    let (sel_ok, rest) = if use_selection {
-                                        if body.len() >= 8 {
-                                            (
-                                                body[0] == VD_AGENT_CLIPBOARD_SELECTION_CLIPBOARD,
-                                                &body[4..],
-                                            )
-                                        } else {
-                                            (false, &[][..])
-                                        }
-                                    } else {
-                                        (body.len() >= 4, body)
-                                    };
-                                    if sel_ok && rest.len() >= 4 {
-                                        let clip_type =
-                                            u32::from_le_bytes(rest[0..4].try_into().unwrap());
-                                        if clip_type == VD_AGENT_CLIPBOARD_UTF8_TEXT {
-                                            let text = String::from_utf8_lossy(&rest[4..])
-                                                .trim_end_matches('\0')
-                                                .to_string();
-                                            main_clipboard.publish_from_guest(text);
-                                        }
-                                    }
-                                }
-                                VD_AGENT_CLIPBOARD_REQUEST => {
-                                    let (sel_ok, rest) = if use_selection {
-                                        if body.len() >= 8 {
-                                            (
-                                                body[0] == VD_AGENT_CLIPBOARD_SELECTION_CLIPBOARD,
-                                                &body[4..],
-                                            )
-                                        } else {
-                                            (false, &[][..])
-                                        }
-                                    } else {
-                                        (body.len() >= 4, body)
-                                    };
-                                    if sel_ok && rest.len() >= 4 {
-                                        let req_type =
-                                            u32::from_le_bytes(rest[0..4].try_into().unwrap());
-                                        if req_type == VD_AGENT_CLIPBOARD_UTF8_TEXT {
-                                            let text = main_clipboard
-                                                .current_host_text()
-                                                .unwrap_or_default();
-                                            let _ = send_vdagent_clipboard_data(
-                                                &mut main_conn,
-                                                use_selection,
-                                                &text,
-                                            );
-                                        }
-                                    }
-                                }
-                                _ => {}
                             }
-                            agent_rx_buf.drain(..total);
-                            agent_expected_total = None;
+                            VD_AGENT_CLIPBOARD_GRAB => {
+                                let (sel_ok, types_slice) = if use_selection {
+                                    if body.len() >= 4 {
+                                        (
+                                            body[0] == VD_AGENT_CLIPBOARD_SELECTION_CLIPBOARD,
+                                            &body[4..],
+                                        )
+                                    } else {
+                                        (false, &[][..])
+                                    }
+                                } else {
+                                    (true, body)
+                                };
+                                if sel_ok {
+                                    let has_utf8 = types_slice.as_chunks::<4>().0.iter().any(|c| {
+                                        u32::from_le_bytes(*c) == VD_AGENT_CLIPBOARD_UTF8_TEXT
+                                    });
+                                    let has_png = types_slice.as_chunks::<4>().0.iter().any(|c| {
+                                        u32::from_le_bytes(*c) == VD_AGENT_CLIPBOARD_IMAGE_PNG
+                                    });
+                                    if has_utf8 {
+                                        let _ = send_vdagent_clipboard_request(
+                                            &mut agent_tx,
+                                            &mut main_conn,
+                                            use_selection,
+                                            VD_AGENT_CLIPBOARD_UTF8_TEXT,
+                                        );
+                                    } else if has_png {
+                                        let _ = send_vdagent_clipboard_request(
+                                            &mut agent_tx,
+                                            &mut main_conn,
+                                            use_selection,
+                                            VD_AGENT_CLIPBOARD_IMAGE_PNG,
+                                        );
+                                    }
+                                }
+                            }
+                            VD_AGENT_CLIPBOARD => {
+                                let (sel_ok, rest) = if use_selection {
+                                    if body.len() >= 8 {
+                                        (
+                                            body[0] == VD_AGENT_CLIPBOARD_SELECTION_CLIPBOARD,
+                                            &body[4..],
+                                        )
+                                    } else {
+                                        (false, &[][..])
+                                    }
+                                } else {
+                                    (body.len() >= 4, body)
+                                };
+                                if sel_ok && rest.len() >= 4 {
+                                    let clip_type =
+                                        u32::from_le_bytes(rest[0..4].try_into().unwrap());
+                                    if clip_type == VD_AGENT_CLIPBOARD_UTF8_TEXT {
+                                        let text = String::from_utf8_lossy(&rest[4..])
+                                            .trim_end_matches('\0')
+                                            .to_string();
+                                        main_clipboard.publish_from_guest(text);
+                                    } else if clip_type == VD_AGENT_CLIPBOARD_IMAGE_PNG
+                                        && rest.len() > 4
+                                    {
+                                        main_clipboard.publish_rich_from_guest(
+                                            "image/png".to_string(),
+                                            rest[4..].to_vec(),
+                                        );
+                                    }
+                                }
+                            }
+                            VD_AGENT_CLIPBOARD_REQUEST => {
+                                let (sel_ok, rest) = if use_selection {
+                                    if body.len() >= 8 {
+                                        (
+                                            body[0] == VD_AGENT_CLIPBOARD_SELECTION_CLIPBOARD,
+                                            &body[4..],
+                                        )
+                                    } else {
+                                        (false, &[][..])
+                                    }
+                                } else {
+                                    (body.len() >= 4, body)
+                                };
+                                if sel_ok && rest.len() >= 4 {
+                                    let req_type =
+                                        u32::from_le_bytes(rest[0..4].try_into().unwrap());
+                                    if req_type == VD_AGENT_CLIPBOARD_UTF8_TEXT {
+                                        let bytes = main_clipboard
+                                            .current_host_item()
+                                            .filter(|it| it.mime.starts_with("text/"))
+                                            .map(|it| it.data)
+                                            .unwrap_or_default();
+                                        let _ = send_vdagent_clipboard_data(
+                                            &mut agent_tx,
+                                            &mut main_conn,
+                                            use_selection,
+                                            VD_AGENT_CLIPBOARD_UTF8_TEXT,
+                                            &bytes,
+                                        );
+                                    } else if req_type == VD_AGENT_CLIPBOARD_IMAGE_PNG {
+                                        let bytes = main_clipboard
+                                            .current_host_item()
+                                            .filter(|it| it.mime.eq_ignore_ascii_case("image/png"))
+                                            .map(|it| it.data)
+                                            .unwrap_or_default();
+                                        let _ = send_vdagent_clipboard_data(
+                                            &mut agent_tx,
+                                            &mut main_conn,
+                                            use_selection,
+                                            VD_AGENT_CLIPBOARD_IMAGE_PNG,
+                                            &bytes,
+                                        );
+                                    }
+                                }
+                            }
+                            _ => {}
                         }
+                        agent_rx_buf.drain(..total);
                     }
                 }
                 Ok(Some(_)) | Ok(None) => {}
@@ -1057,7 +1281,7 @@ fn run_spice_audio_session(
         if stop.load(Ordering::Relaxed) {
             break Ok(());
         }
-        match playback_conn.read_msg() {
+        match playback_conn.read_msg(stop) {
             Ok(None) => continue,
             Ok(Some((SPICE_MSG_PING, payload))) => {
                 if let Err(e) = playback_conn.handle_ping(&payload) {

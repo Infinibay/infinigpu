@@ -2401,7 +2401,7 @@ impl BinCodec for PresentMode {
 // ---------------------------------------------------------------------------
 
 fn validate_spirv_len(len: usize) -> VkResult<()> {
-    if len == 0 || len % 4 != 0 {
+    if len == 0 || !len.is_multiple_of(4) {
         return Err(VkCodecError::InvalidSpirvLength(len));
     }
     Ok(())

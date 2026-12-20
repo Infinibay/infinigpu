@@ -436,10 +436,7 @@ impl InfinibayApi {
 
         let mut host = parsed.host;
         // If backend returned loopback while we're talking to a remote API host, dial the API host.
-        if (host == "127.0.0.1" || host == "localhost")
-            && self.host != "127.0.0.1"
-            && self.host != "localhost"
-        {
+        if is_loopback_host(&host) && !is_loopback_host(&self.host) {
             host = self.host.clone();
         }
 
@@ -468,14 +465,35 @@ impl InfinibayApi {
             .map_err(|e| format!("Failed to serialize GraphQL request: {e}"))?;
 
         let endpoint = format!("{}:{}", self.host, self.port);
-        let addr = endpoint
+        let addrs: Vec<_> = endpoint
             .to_socket_addrs()
             .map_err(|e| format!("Could not resolve {endpoint}: {e}"))?
-            .next()
-            .ok_or_else(|| format!("No address resolved for {endpoint}"))?;
+            .collect();
+        if addrs.is_empty() {
+            return Err(format!("No address resolved for {endpoint}"));
+        }
 
-        let tcp = TcpStream::connect_timeout(&addr, HTTP_TIMEOUT)
-            .map_err(|e| format!("Cannot connect to {endpoint}: {e}"))?;
+        let mut last_err = None;
+        let mut connected = None;
+        for addr in &addrs {
+            match TcpStream::connect_timeout(addr, HTTP_TIMEOUT) {
+                Ok(stream) => {
+                    connected = Some(stream);
+                    break;
+                }
+                Err(e) => {
+                    last_err = Some(e);
+                }
+            }
+        }
+        let tcp = connected.ok_or_else(|| {
+            format!(
+                "Cannot connect to {endpoint}: {}",
+                last_err
+                    .map(|e| e.to_string())
+                    .unwrap_or_else(|| "no reachable addresses".to_string())
+            )
+        })?;
         let _ = tcp.set_read_timeout(Some(HTTP_TIMEOUT));
         let _ = tcp.set_write_timeout(Some(HTTP_TIMEOUT));
 

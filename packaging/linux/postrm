@@ -1,5 +1,10 @@
 #!/bin/sh
 set -e
+if [ "$1" = "remove" ] || [ "$1" = "purge" ]; then
+  if [ -L /usr/bin/infinibay-client ]; then
+    rm -f /usr/bin/infinibay-client
+  fi
+fi
 if command -v update-desktop-database >/dev/null 2>&1; then
   update-desktop-database /usr/share/applications >/dev/null 2>&1 || true
 fi

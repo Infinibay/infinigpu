@@ -1024,9 +1024,9 @@ unsafe extern "system" fn vk_queue_present_khr(
                     *info.p_results.add(i) = res;
                 }
             }
-            if overall == vk::Result::SUCCESS && res != vk::Result::SUCCESS {
-                overall = res;
-            } else if overall == vk::Result::SUBOPTIMAL_KHR && res.as_raw() < 0 {
+            if (overall == vk::Result::SUCCESS && res != vk::Result::SUCCESS)
+                || (overall == vk::Result::SUBOPTIMAL_KHR && res.as_raw() < 0)
+            {
                 overall = res;
             }
         }
@@ -1168,7 +1168,7 @@ mod linux_wayland {
         static API: OnceLock<Option<WaylandApi>> = OnceLock::new();
         API.get_or_init(|| unsafe {
             let lib = linux_dl::dlopen(
-                b"libwayland-client.so.0\0".as_ptr() as *const c_char,
+                c"libwayland-client.so.0".as_ptr(),
                 linux_dl::RTLD_LAZY | linux_dl::RTLD_LOCAL,
             );
             if lib.is_null() {
@@ -1195,20 +1195,12 @@ mod linux_wayland {
                     b"wl_proxy_marshal_array_constructor_versioned\0",
                 )?,
                 proxy_destroy: linux_dl::sym(lib, b"wl_proxy_destroy\0")?,
-                registry_interface: linux_dl::dlsym(
-                    lib,
-                    b"wl_registry_interface\0".as_ptr() as *const c_char,
-                ) as usize,
-                shm_interface: linux_dl::dlsym(lib, b"wl_shm_interface\0".as_ptr() as *const c_char)
+                registry_interface: linux_dl::dlsym(lib, c"wl_registry_interface".as_ptr())
                     as usize,
-                shm_pool_interface: linux_dl::dlsym(
-                    lib,
-                    b"wl_shm_pool_interface\0".as_ptr() as *const c_char,
-                ) as usize,
-                buffer_interface: linux_dl::dlsym(
-                    lib,
-                    b"wl_buffer_interface\0".as_ptr() as *const c_char,
-                ) as usize,
+                shm_interface: linux_dl::dlsym(lib, c"wl_shm_interface".as_ptr()) as usize,
+                shm_pool_interface: linux_dl::dlsym(lib, c"wl_shm_pool_interface".as_ptr())
+                    as usize,
+                buffer_interface: linux_dl::dlsym(lib, c"wl_buffer_interface".as_ptr()) as usize,
             })
             .filter(|a| {
                 a.registry_interface != 0
@@ -1411,7 +1403,7 @@ mod linux_wayland {
             }
 
             unsafe {
-                let fd = memfd_create(b"infinigpu-vk-shm\0".as_ptr() as *const c_char, MFD_CLOEXEC);
+                let fd = memfd_create(c"infinigpu-vk-shm".as_ptr(), MFD_CLOEXEC);
                 if fd < 0 {
                     return false;
                 }
@@ -1599,7 +1591,7 @@ mod linux_xcb {
     use super::linux_dl;
     use super::{copy_rows_to_bgra, is_rgba_format};
     use ash::vk;
-    use std::ffi::{c_char, c_int, c_void};
+    use std::ffi::{c_int, c_void};
     use std::ptr;
     use std::sync::OnceLock;
 
@@ -1674,7 +1666,7 @@ mod linux_xcb {
         static API: OnceLock<Option<XcbApi>> = OnceLock::new();
         API.get_or_init(|| unsafe {
             let lib = linux_dl::dlopen(
-                b"libxcb.so.1\0".as_ptr() as *const c_char,
+                c"libxcb.so.1".as_ptr(),
                 linux_dl::RTLD_LAZY | linux_dl::RTLD_LOCAL,
             );
             if lib.is_null() {

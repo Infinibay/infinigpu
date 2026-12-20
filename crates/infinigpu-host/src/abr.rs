@@ -24,6 +24,7 @@ pub const CONGESTION_RTT_US: u64 = 100_000;
 #[derive(Debug, Clone)]
 pub struct AbrController {
     current_kbps: u32,
+    max_kbps: u32,
     width: u16,
     height: u16,
     last_update: Instant,
@@ -32,15 +33,18 @@ pub struct AbrController {
 }
 
 impl AbrController {
-    /// Creates a controller initialized with a resolution-scaled starting bitrate.
+    /// Creates a controller initialized with a resolution-scaled starting bitrate
+    /// and a per-resolution ceiling (`2.5x` initial, capped at `MAX_BITRATE_KBPS`).
     pub fn new(width: u16, height: u16) -> Self {
         Self::new_at(width, height, Instant::now())
     }
 
     /// Creates a controller with an explicit starting timestamp (useful for tests).
     pub fn new_at(width: u16, height: u16, now: Instant) -> Self {
+        let initial = Self::initial_bitrate_kbps(width, height);
         Self {
-            current_kbps: Self::initial_bitrate_kbps(width, height),
+            current_kbps: initial,
+            max_kbps: Self::max_bitrate_kbps(width, height),
             width,
             height,
             last_update: now,
@@ -50,8 +54,10 @@ impl AbrController {
 
     /// Creates a controller starting at an explicit bitrate (clamped to `[MIN, MAX]`).
     pub fn with_initial_kbps(kbps: u32, now: Instant) -> Self {
+        let clamped = kbps.clamp(MIN_BITRATE_KBPS, MAX_BITRATE_KBPS);
         Self {
-            current_kbps: kbps.clamp(MIN_BITRATE_KBPS, MAX_BITRATE_KBPS),
+            current_kbps: clamped,
+            max_kbps: MAX_BITRATE_KBPS,
             width: 1920,
             height: 1080,
             last_update: now,
@@ -70,9 +76,33 @@ impl AbrController {
         (scaled as u32).clamp(MIN_BITRATE_KBPS, MAX_BITRATE_KBPS)
     }
 
+    /// Resolution-aware upper bitrate cap (`2.5x` initial bitrate, clamped to `[MIN, MAX]`).
+    pub fn max_bitrate_kbps(width: u16, height: u16) -> u32 {
+        let init = Self::initial_bitrate_kbps(width, height) as u64;
+        ((init * 5) / 2).clamp(MIN_BITRATE_KBPS as u64, MAX_BITRATE_KBPS as u64) as u32
+    }
+
+    /// Returns `true` when `desired_kbps` differs from `applied_kbps` by at least 8%
+    /// (preventing frequent hardware encoder reconfigurations on small ABR steps).
+    pub fn should_reconfigure(applied_kbps: u32, desired_kbps: u32) -> bool {
+        if desired_kbps == 0 {
+            return false;
+        }
+        if applied_kbps == 0 {
+            return true;
+        }
+        let diff = applied_kbps.abs_diff(desired_kbps) as u64;
+        diff.saturating_mul(100) >= (applied_kbps as u64).saturating_mul(8)
+    }
+
     /// Returns the current target bitrate in kbps.
     pub fn target_kbps(&self) -> u32 {
         self.current_kbps
+    }
+
+    /// Returns the active ceiling for the current resolution.
+    pub fn max_kbps(&self) -> u32 {
+        self.max_kbps
     }
 
     /// Updates the stream resolution and re-scales the target bitrate proportionally.
@@ -80,14 +110,17 @@ impl AbrController {
         if width == 0 || height == 0 || (width == self.width && height == self.height) {
             return;
         }
+        let new_max = Self::max_bitrate_kbps(width, height);
         let old_pixels = (self.width as u64) * (self.height as u64);
         let new_pixels = (width as u64) * (height as u64);
-        if old_pixels > 0 {
-            let scaled = ((self.current_kbps as u64) * new_pixels + old_pixels / 2) / old_pixels;
-            self.current_kbps = (scaled as u32).clamp(MIN_BITRATE_KBPS, MAX_BITRATE_KBPS);
+        if let Some(scaled) = ((self.current_kbps as u64) * new_pixels + old_pixels / 2)
+            .checked_div(old_pixels)
+        {
+            self.current_kbps = (scaled as u32).clamp(MIN_BITRATE_KBPS, new_max);
         } else {
             self.current_kbps = Self::initial_bitrate_kbps(width, height);
         }
+        self.max_kbps = new_max;
         self.width = width;
         self.height = height;
         self.frac_kbps = 0.0;
@@ -131,7 +164,7 @@ impl AbrController {
 
         if congested {
             let reduced = ((self.current_kbps as f64) * DECREASE_FACTOR).round() as u32;
-            self.current_kbps = reduced.clamp(MIN_BITRATE_KBPS, MAX_BITRATE_KBPS);
+            self.current_kbps = reduced.clamp(MIN_BITRATE_KBPS, self.max_kbps);
             self.frac_kbps = 0.0;
         } else if unsent_bytes == 0 {
             let delta = INCREASE_KBPS_PER_SEC * elapsed_secs + self.frac_kbps;
@@ -140,7 +173,7 @@ impl AbrController {
             self.current_kbps = self
                 .current_kbps
                 .saturating_add(whole)
-                .clamp(MIN_BITRATE_KBPS, MAX_BITRATE_KBPS);
+                .clamp(MIN_BITRATE_KBPS, self.max_kbps);
         }
 
         self.current_kbps

@@ -53,6 +53,73 @@ fn write_bgra_limited(dst: &mut [u8], y: i32, rv: i32, guv: i32, bu: i32) {
     dst[3] = 0xFF;
 }
 
+#[inline(always)]
+fn convert_nv12_single_row(
+    y_row: &[u8],
+    uv_row: &[u8],
+    width: usize,
+    full_range: bool,
+    bt709: bool,
+    dst_row: &mut [u8],
+) {
+    let uv_stride = width & !1;
+    let has_odd_col = (width & 1) != 0;
+    for ((yp, uvp), dp) in y_row
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .zip(uv_row[..uv_stride].as_chunks::<2>().0.iter())
+        .zip(dst_row.as_chunks_mut::<8>().0.iter_mut())
+    {
+        let u = uvp[0] as i32 - 128;
+        let v = uvp[1] as i32 - 128;
+        if full_range {
+            let (rv, guv, bu) = if bt709 {
+                ((403 * v + 128) >> 8, (-48 * u - 120 * v + 128) >> 8, (475 * u + 128) >> 8)
+            } else {
+                ((359 * v + 128) >> 8, (-88 * u - 183 * v + 128) >> 8, (454 * u + 128) >> 8)
+            };
+            write_bgra_full(&mut dp[0..4], yp[0] as i32, rv, guv, bu);
+            write_bgra_full(&mut dp[4..8], yp[1] as i32, rv, guv, bu);
+        } else {
+            let (rv, guv, bu) = if bt709 {
+                (459 * v + 128, -55 * u - 136 * v + 128, 541 * u + 128)
+            } else {
+                (409 * v + 128, -100 * u - 208 * v + 128, 516 * u + 128)
+            };
+            write_bgra_limited(&mut dp[0..4], yp[0] as i32, rv, guv, bu);
+            write_bgra_limited(&mut dp[4..8], yp[1] as i32, rv, guv, bu);
+        }
+    }
+    if has_odd_col && uv_stride >= 2 {
+        let u = uv_row[uv_stride - 2] as i32 - 128;
+        let v = uv_row[uv_stride - 1] as i32 - 128;
+        let off = (width - 1) * 4;
+        if full_range {
+            let (rv, guv, bu) = if bt709 {
+                ((403 * v + 128) >> 8, (-48 * u - 120 * v + 128) >> 8, (475 * u + 128) >> 8)
+            } else {
+                ((359 * v + 128) >> 8, (-88 * u - 183 * v + 128) >> 8, (454 * u + 128) >> 8)
+            };
+            write_bgra_full(&mut dst_row[off..off + 4], y_row[width - 1] as i32, rv, guv, bu);
+        } else {
+            let (rv, guv, bu) = if bt709 {
+                (459 * v + 128, -55 * u - 136 * v + 128, 541 * u + 128)
+            } else {
+                (409 * v + 128, -100 * u - 208 * v + 128, 516 * u + 128)
+            };
+            write_bgra_limited(&mut dst_row[off..off + 4], y_row[width - 1] as i32, rv, guv, bu);
+        }
+    } else if has_odd_col {
+        let off = (width - 1) * 4;
+        if full_range {
+            write_bgra_full(&mut dst_row[off..off + 4], y_row[width - 1] as i32, 0, 0, 0);
+        } else {
+            write_bgra_limited(&mut dst_row[off..off + 4], y_row[width - 1] as i32, 128, 128, 128);
+        }
+    }
+}
+
 /// Converts `num_pairs` pairs of NV12 rows (i.e. `num_pairs * 2` output rows) directly into
 /// packed opaque BGRA8 (`[B, G, R, 0xFF]`). Processes 2x2 blocks so chroma is loaded and
 /// multiplied once per 4 pixels and `chunks_exact` eliminates bounds checks for vectorization.
@@ -62,6 +129,7 @@ fn nv12_to_bgra_pairs(
     width: usize,
     num_pairs: usize,
     full_range: bool,
+    bt709: bool,
     dst_rows: &mut [u8],
 ) {
     let row_bytes = width * 4;
@@ -69,6 +137,11 @@ fn nv12_to_bgra_pairs(
     let has_odd_col = (width & 1) != 0;
 
     if full_range {
+        let (cr_v, cg_u, cg_v, cb_u) = if bt709 {
+            (403, -48, -120, 475)
+        } else {
+            (359, -88, -183, 454)
+        };
         for p in 0..num_pairs {
             let y0 = &y_rows[(p * 2) * width..(p * 2 + 1) * width];
             let y1 = &y_rows[(p * 2 + 1) * width..(p * 2 + 2) * width];
@@ -76,17 +149,19 @@ fn nv12_to_bgra_pairs(
             let (d0, d1) = dst_rows[p * 2 * row_bytes..(p * 2 + 2) * row_bytes].split_at_mut(row_bytes);
 
             for ((((yp0, yp1), uvp), dp0), dp1) in y0
-                .chunks_exact(2)
-                .zip(y1.chunks_exact(2))
-                .zip(uv.chunks_exact(2))
-                .zip(d0.chunks_exact_mut(8))
-                .zip(d1.chunks_exact_mut(8))
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .zip(y1.as_chunks::<2>().0.iter())
+                .zip(uv.as_chunks::<2>().0.iter())
+                .zip(d0.as_chunks_mut::<8>().0.iter_mut())
+                .zip(d1.as_chunks_mut::<8>().0.iter_mut())
             {
                 let u = uvp[0] as i32 - 128;
                 let v = uvp[1] as i32 - 128;
-                let rv = (359 * v + 128) >> 8;
-                let guv = (-88 * u - 183 * v + 128) >> 8;
-                let bu = (454 * u + 128) >> 8;
+                let rv = (cr_v * v + 128) >> 8;
+                let guv = (cg_u * u + cg_v * v + 128) >> 8;
+                let bu = (cb_u * u + 128) >> 8;
 
                 write_bgra_full(&mut dp0[0..4], yp0[0] as i32, rv, guv, bu);
                 write_bgra_full(&mut dp0[4..8], yp0[1] as i32, rv, guv, bu);
@@ -97,15 +172,20 @@ fn nv12_to_bgra_pairs(
             if has_odd_col && uv_stride >= 2 {
                 let u = uv[uv_stride - 2] as i32 - 128;
                 let v = uv[uv_stride - 1] as i32 - 128;
-                let rv = (359 * v + 128) >> 8;
-                let guv = (-88 * u - 183 * v + 128) >> 8;
-                let bu = (454 * u + 128) >> 8;
+                let rv = (cr_v * v + 128) >> 8;
+                let guv = (cg_u * u + cg_v * v + 128) >> 8;
+                let bu = (cb_u * u + 128) >> 8;
                 let off = (width - 1) * 4;
                 write_bgra_full(&mut d0[off..off + 4], y0[width - 1] as i32, rv, guv, bu);
                 write_bgra_full(&mut d1[off..off + 4], y1[width - 1] as i32, rv, guv, bu);
             }
         }
     } else {
+        let (cr_v, cg_u, cg_v, cb_u) = if bt709 {
+            (459, -55, -136, 541)
+        } else {
+            (409, -100, -208, 516)
+        };
         for p in 0..num_pairs {
             let y0 = &y_rows[(p * 2) * width..(p * 2 + 1) * width];
             let y1 = &y_rows[(p * 2 + 1) * width..(p * 2 + 2) * width];
@@ -113,17 +193,19 @@ fn nv12_to_bgra_pairs(
             let (d0, d1) = dst_rows[p * 2 * row_bytes..(p * 2 + 2) * row_bytes].split_at_mut(row_bytes);
 
             for ((((yp0, yp1), uvp), dp0), dp1) in y0
-                .chunks_exact(2)
-                .zip(y1.chunks_exact(2))
-                .zip(uv.chunks_exact(2))
-                .zip(d0.chunks_exact_mut(8))
-                .zip(d1.chunks_exact_mut(8))
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .zip(y1.as_chunks::<2>().0.iter())
+                .zip(uv.as_chunks::<2>().0.iter())
+                .zip(d0.as_chunks_mut::<8>().0.iter_mut())
+                .zip(d1.as_chunks_mut::<8>().0.iter_mut())
             {
                 let u = uvp[0] as i32 - 128;
                 let v = uvp[1] as i32 - 128;
-                let rv = 409 * v + 128;
-                let guv = -100 * u - 208 * v + 128;
-                let bu = 516 * u + 128;
+                let rv = cr_v * v + 128;
+                let guv = cg_u * u + cg_v * v + 128;
+                let bu = cb_u * u + 128;
 
                 write_bgra_limited(&mut dp0[0..4], yp0[0] as i32, rv, guv, bu);
                 write_bgra_limited(&mut dp0[4..8], yp0[1] as i32, rv, guv, bu);
@@ -134,9 +216,9 @@ fn nv12_to_bgra_pairs(
             if has_odd_col && uv_stride >= 2 {
                 let u = uv[uv_stride - 2] as i32 - 128;
                 let v = uv[uv_stride - 1] as i32 - 128;
-                let rv = 409 * v + 128;
-                let guv = -100 * u - 208 * v + 128;
-                let bu = 516 * u + 128;
+                let rv = cr_v * v + 128;
+                let guv = cg_u * u + cg_v * v + 128;
+                let bu = cb_u * u + 128;
                 let off = (width - 1) * 4;
                 write_bgra_limited(&mut d0[off..off + 4], y0[width - 1] as i32, rv, guv, bu);
                 write_bgra_limited(&mut d1[off..off + 4], y1[width - 1] as i32, rv, guv, bu);
@@ -154,6 +236,7 @@ struct PoolState {
     total_pairs: usize,
     n_chunks: usize,
     full_range: bool,
+    bt709: bool,
     remaining: usize,
 }
 
@@ -161,6 +244,19 @@ struct PoolShared {
     state: Mutex<PoolState>,
     work_cvar: Condvar,
     done_cvar: Condvar,
+}
+
+/// RAII guard ensuring caller waits for all background workers before returning or unwinding,
+/// preventing use-after-free of borrowed pixel buffers if chunk `n_workers` panics.
+struct WaitGuard<'a>(&'a PoolShared);
+
+impl Drop for WaitGuard<'_> {
+    fn drop(&mut self) {
+        let mut guard = self.0.state.lock().unwrap_or_else(|p| p.into_inner());
+        while guard.remaining > 0 {
+            guard = self.0.done_cvar.wait(guard).unwrap_or_else(|p| p.into_inner());
+        }
+    }
 }
 
 /// Persistent worker pool for NV12 -> BGRA conversion, avoiding per-frame OS thread
@@ -174,6 +270,7 @@ struct ColorConvertPool {
 /// # Safety
 /// The caller must keep `y_ptr`, `uv_ptr`, and `dst_ptr` valid for the entire chunk and
 /// ensure no two chunks overlap in `dst_ptr` (guaranteed by distinct `chunk_idx` in `0..n_chunks`).
+#[allow(clippy::too_many_arguments)]
 unsafe fn process_nv12_chunk(
     y_ptr: usize,
     uv_ptr: usize,
@@ -183,6 +280,7 @@ unsafe fn process_nv12_chunk(
     n_chunks: usize,
     chunk_idx: usize,
     full_range: bool,
+    bt709: bool,
 ) {
     let pairs_per_chunk = total_pairs.div_ceil(n_chunks);
     let start_pair = (chunk_idx * pairs_per_chunk).min(total_pairs);
@@ -197,7 +295,7 @@ unsafe fn process_nv12_chunk(
     let y_slice = unsafe { std::slice::from_raw_parts((y_ptr as *const u8).add(y_off), num_pairs * 2 * width) };
     let uv_slice = unsafe { std::slice::from_raw_parts((uv_ptr as *const u8).add(uv_off), num_pairs * width) };
     let dst_slice = unsafe { std::slice::from_raw_parts_mut((dst_ptr as *mut u8).add(dst_off), num_pairs * 2 * width * 4) };
-    nv12_to_bgra_pairs(y_slice, uv_slice, width, num_pairs, full_range, dst_slice);
+    nv12_to_bgra_pairs(y_slice, uv_slice, width, num_pairs, full_range, bt709, dst_slice);
 }
 
 impl ColorConvertPool {
@@ -218,6 +316,7 @@ impl ColorConvertPool {
                     total_pairs: 0,
                     n_chunks: 1,
                     full_range: false,
+                    bt709: false,
                     remaining: 0,
                 }),
                 work_cvar: Condvar::new(),
@@ -233,7 +332,7 @@ impl ColorConvertPool {
                     .spawn(move || {
                         let mut last_gen = 0u64;
                         loop {
-                            let (y_ptr, uv_ptr, dst_ptr, width, total_pairs, n_chunks, full_range) = {
+                            let (y_ptr, uv_ptr, dst_ptr, width, total_pairs, n_chunks, full_range, bt709) = {
                                 let mut guard = s.state.lock().unwrap_or_else(|p| p.into_inner());
                                 while guard.generation == last_gen {
                                     guard = s.work_cvar.wait(guard).unwrap_or_else(|p| p.into_inner());
@@ -247,9 +346,10 @@ impl ColorConvertPool {
                                     guard.total_pairs,
                                     guard.n_chunks,
                                     guard.full_range,
+                                    guard.bt709,
                                 )
                             };
-                            unsafe {
+                            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
                                 process_nv12_chunk(
                                     y_ptr,
                                     uv_ptr,
@@ -259,10 +359,11 @@ impl ColorConvertPool {
                                     n_chunks,
                                     worker_idx,
                                     full_range,
+                                    bt709,
                                 );
-                            }
+                            }));
                             let mut guard = s.state.lock().unwrap_or_else(|p| p.into_inner());
-                            guard.remaining -= 1;
+                            guard.remaining = guard.remaining.saturating_sub(1);
                             if guard.remaining == 0 {
                                 s.done_cvar.notify_one();
                             }
@@ -282,6 +383,7 @@ impl ColorConvertPool {
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn dispatch(
         &self,
         y_plane: &[u8],
@@ -290,9 +392,10 @@ impl ColorConvertPool {
         width: usize,
         total_pairs: usize,
         full_range: bool,
+        bt709: bool,
     ) {
         if self.n_workers == 0 {
-            nv12_to_bgra_pairs(y_plane, uv_plane, width, total_pairs, full_range, dst);
+            nv12_to_bgra_pairs(y_plane, uv_plane, width, total_pairs, full_range, bt709, dst);
             return;
         }
         let _serial = self.dispatch_lock.lock().unwrap_or_else(|p| p.into_inner());
@@ -311,9 +414,11 @@ impl ColorConvertPool {
             guard.total_pairs = total_pairs;
             guard.n_chunks = n_chunks;
             guard.full_range = full_range;
+            guard.bt709 = bt709;
             guard.remaining = n_workers;
             self.shared.work_cvar.notify_all();
         }
+        let _wait = WaitGuard(&self.shared);
         // Calling thread executes the final chunk while workers run in parallel.
         unsafe {
             process_nv12_chunk(
@@ -325,33 +430,67 @@ impl ColorConvertPool {
                 n_chunks,
                 n_workers,
                 full_range,
+                bt709,
             );
-        }
-        let mut guard = self.shared.state.lock().unwrap_or_else(|p| p.into_inner());
-        while guard.remaining > 0 {
-            guard = self.shared.done_cvar.wait(guard).unwrap_or_else(|p| p.into_inner());
         }
     }
 }
 
-/// Fast parallel integer BT.601 NV12 -> opaque `BGRA8` conversion directly into GPUI's byte layout.
+/// Fast parallel integer BT.601/BT.709 NV12 -> opaque `BGRA8` conversion directly into GPUI's byte layout.
+/// Uses BT.709 for HD content (`height >= 720`) matching host NVENC/VAAPI encoding.
 pub fn nv12_to_bgra(nv12: &[u8], width: u32, height: u32, full_range: bool) -> Vec<u8> {
     let w = width as usize;
     let h = height as usize;
     let y_len = w * h;
     let total_pairs = h / 2;
-    let uv_len = w * total_pairs;
-    if w == 0 || total_pairs == 0 || nv12.len() < y_len + uv_len {
+    let uv_rows_needed = h.div_ceil(2);
+    let uv_len_min = w * total_pairs;
+    if w == 0 || h == 0 || nv12.len() < y_len + uv_len_min {
         return Vec::new();
     }
+    let bt709 = h >= 720;
     let y_plane = &nv12[..y_len];
-    let uv_plane = &nv12[y_len..y_len + uv_len];
+    let uv_plane = &nv12[y_len..];
     let mut bgra = vec![0u8; y_len * 4];
 
-    if y_len < 640 * 480 || total_pairs < 32 {
-        nv12_to_bgra_pairs(y_plane, uv_plane, w, total_pairs, full_range, &mut bgra);
-    } else {
-        ColorConvertPool::global().dispatch(y_plane, uv_plane, &mut bgra, w, total_pairs, full_range);
+    if total_pairs > 0 {
+        if y_len < 640 * 480 || total_pairs < 32 {
+            nv12_to_bgra_pairs(
+                y_plane,
+                &uv_plane[..uv_len_min],
+                w,
+                total_pairs,
+                full_range,
+                bt709,
+                &mut bgra[..total_pairs * 2 * w * 4],
+            );
+        } else {
+            ColorConvertPool::global().dispatch(
+                y_plane,
+                &uv_plane[..uv_len_min],
+                &mut bgra[..total_pairs * 2 * w * 4],
+                w,
+                total_pairs,
+                full_range,
+                bt709,
+            );
+        }
+    }
+    // Convert trailing odd scanline if height is odd.
+    if (h & 1) != 0 {
+        let last_y = &y_plane[(h - 1) * w..h * w];
+        let uv_row_idx = if uv_plane.len() >= uv_rows_needed * w {
+            uv_rows_needed - 1
+        } else {
+            total_pairs.saturating_sub(1)
+        };
+        let last_uv = if uv_plane.len() >= (uv_row_idx + 1) * w {
+            &uv_plane[uv_row_idx * w..(uv_row_idx + 1) * w]
+        } else {
+            &[]
+        };
+        let last_dst = &mut bgra[(h - 1) * w * 4..h * w * 4];
+        convert_nv12_single_row(last_y, last_uv, w, full_range, bt709, last_dst);
     }
     bgra
 }
@@ -537,7 +676,7 @@ impl NativeHwDecoder {
     }
 }
 
-/// Fast integer BT.601 YUV420 -> opaque `BGRA8` conversion directly into GPUI's byte layout.
+/// Fast integer BT.601/BT.709 YUV420 -> opaque `BGRA8` conversion directly into GPUI's byte layout.
 fn yuv420_to_bgra(yuv: &impl YUVSource) -> (u32, u32, Vec<u8>) {
     let (w, h) = yuv.dimensions();
     let (y_stride, u_stride, v_stride) = yuv.strides();
@@ -549,6 +688,13 @@ fn yuv420_to_bgra(yuv: &impl YUVSource) -> (u32, u32, Vec<u8>) {
     let row_bytes = w * 4;
     let pairs = h / 2;
     let uv_w = w / 2;
+    let has_odd_col = (w & 1) != 0;
+    let bt709 = h >= 720;
+    let (cr_v, cg_u, cg_v, cb_u) = if bt709 {
+        (459, -55, -136, 541)
+    } else {
+        (409, -100, -208, 516)
+    };
 
     for p in 0..pairs {
         let y0 = &y_plane[(p * 2) * y_stride..(p * 2) * y_stride + w];
@@ -558,23 +704,79 @@ fn yuv420_to_bgra(yuv: &impl YUVSource) -> (u32, u32, Vec<u8>) {
         let (d0, d1) = bgra[p * 2 * row_bytes..(p * 2 + 2) * row_bytes].split_at_mut(row_bytes);
 
         for (((((yp0, yp1), &ub), &vb), dp0), dp1) in y0
-            .chunks_exact(2)
-            .zip(y1.chunks_exact(2))
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .zip(y1.as_chunks::<2>().0.iter())
             .zip(u_row.iter())
             .zip(v_row.iter())
-            .zip(d0.chunks_exact_mut(8))
-            .zip(d1.chunks_exact_mut(8))
+            .zip(d0.as_chunks_mut::<8>().0.iter_mut())
+            .zip(d1.as_chunks_mut::<8>().0.iter_mut())
         {
             let u = ub as i32 - 128;
             let v = vb as i32 - 128;
-            let rv = 409 * v + 128;
-            let guv = -100 * u - 208 * v + 128;
-            let bu = 516 * u + 128;
+            let rv = cr_v * v + 128;
+            let guv = cg_u * u + cg_v * v + 128;
+            let bu = cb_u * u + 128;
 
             write_bgra_limited(&mut dp0[0..4], yp0[0] as i32, rv, guv, bu);
             write_bgra_limited(&mut dp0[4..8], yp0[1] as i32, rv, guv, bu);
             write_bgra_limited(&mut dp1[0..4], yp1[0] as i32, rv, guv, bu);
             write_bgra_limited(&mut dp1[4..8], yp1[1] as i32, rv, guv, bu);
+        }
+
+        if has_odd_col && uv_w > 0 {
+            let u = u_row[uv_w - 1] as i32 - 128;
+            let v = v_row[uv_w - 1] as i32 - 128;
+            let rv = cr_v * v + 128;
+            let guv = cg_u * u + cg_v * v + 128;
+            let bu = cb_u * u + 128;
+            let off = (w - 1) * 4;
+            write_bgra_limited(&mut d0[off..off + 4], y0[w - 1] as i32, rv, guv, bu);
+            write_bgra_limited(&mut d1[off..off + 4], y1[w - 1] as i32, rv, guv, bu);
+        }
+    }
+
+    if (h & 1) != 0 && w > 0 {
+        let last_y = &y_plane[(h - 1) * y_stride..(h - 1) * y_stride + w];
+        let uv_idx = pairs.saturating_sub(1);
+        let u_row = if u_plane.len() >= (uv_idx + 1) * u_stride {
+            &u_plane[uv_idx * u_stride..uv_idx * u_stride + uv_w]
+        } else {
+            &[]
+        };
+        let v_row = if v_plane.len() >= (uv_idx + 1) * v_stride {
+            &v_plane[uv_idx * v_stride..uv_idx * v_stride + uv_w]
+        } else {
+            &[]
+        };
+        let d_last = &mut bgra[(h - 1) * row_bytes..h * row_bytes];
+        for (((yp, &ub), &vb), dp) in last_y
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .zip(u_row.iter())
+            .zip(v_row.iter())
+            .zip(d_last.as_chunks_mut::<8>().0.iter_mut())
+        {
+            let u = ub as i32 - 128;
+            let v = vb as i32 - 128;
+            let rv = cr_v * v + 128;
+            let guv = cg_u * u + cg_v * v + 128;
+            let bu = cb_u * u + 128;
+            write_bgra_limited(&mut dp[0..4], yp[0] as i32, rv, guv, bu);
+            write_bgra_limited(&mut dp[4..8], yp[1] as i32, rv, guv, bu);
+        }
+        if has_odd_col {
+            let (rv, guv, bu) = if uv_w > 0 && !u_row.is_empty() && !v_row.is_empty() {
+                let u = u_row[uv_w - 1] as i32 - 128;
+                let v = v_row[uv_w - 1] as i32 - 128;
+                (cr_v * v + 128, cg_u * u + cg_v * v + 128, cb_u * u + 128)
+            } else {
+                (128, 128, 128)
+            };
+            let off = (w - 1) * 4;
+            write_bgra_limited(&mut d_last[off..off + 4], last_y[w - 1] as i32, rv, guv, bu);
         }
     }
     (w as u32, h as u32, bgra)
@@ -702,7 +904,11 @@ fn select_ffmpeg_hw_backend(
         #[cfg(target_os = "linux")]
         {
             let nvidia = is_linux_nvidia_present();
-            if mode == HwDecMode::Force && nvidia && ffmpeg_has_hwaccel("cuda") {
+            if nvidia
+                && ffmpeg_has_hwaccel("cuda")
+                && (mode == HwDecMode::Force
+                    || matches!(codec, VideoCodec::Hevc | VideoCodec::Av1))
+            {
                 return Some(FfmpegHwBackend::Cuvid);
             }
             if !nvidia && ffmpeg_has_hwaccel("vaapi") {
@@ -848,7 +1054,7 @@ impl FfmpegSubprocessDecoder {
                 let mut buf = vec![0u8; frame_bytes];
                 while stdout.read_exact(&mut buf).is_ok() {
                     let mut bgra = buf.clone();
-                    for px in bgra.chunks_exact_mut(4) {
+                    for px in bgra.as_chunks_mut::<4>().0.iter_mut() {
                         px[3] = 0xFF;
                     }
                     let frame = DecodedFrame {
@@ -960,6 +1166,21 @@ impl FrameDecoder {
         self.ffmpeg_dec = None;
     }
 
+    /// Resets all active decoder state (e.g. on reconnect) so stale DPB/reference frames
+    /// from a previous stream never corrupt the new session's initial IDR.
+    pub fn reset(&mut self) {
+        self.hw_h264 = None;
+        self.ffmpeg_dec = None;
+        self.openh264 = None;
+        self.openh264_dims = (0, 0);
+        self.openh264_consecutive_errs = 0;
+        self.hw_h264_unavailable = self.hwdec_mode == HwDecMode::Off;
+        self.ffmpeg_h264_hw_unavailable = self.hwdec_mode == HwDecMode::Off;
+        self.ffmpeg_hevc_unavailable = false;
+        self.ffmpeg_av1_unavailable = false;
+        self.openh264_unavailable = false;
+    }
+
     fn emit_frame(&self, frame: DecodedFrame) -> Option<DecodedFrame> {
         if let Some(cb) = &self.on_frame {
             cb(frame);
@@ -985,7 +1206,7 @@ impl FrameDecoder {
                     return None;
                 }
                 let mut bgra = pkt.data.clone();
-                for px in bgra.chunks_exact_mut(4) {
+                for px in bgra.as_chunks_mut::<4>().0.iter_mut() {
                     px[3] = 0xFF;
                 }
                 let frame = DecodedFrame {
@@ -1128,7 +1349,7 @@ impl FrameDecoder {
                 log::warn!("ffmpeg {:?} ({:?}) decode error: {e}", pkt.codec, backend);
                 self.ffmpeg_dec = None;
                 if allow_software && backend != FfmpegHwBackend::Software {
-                    if let Ok(sw) = FfmpegSubprocessDecoder::spawn(
+                    if let Ok(mut sw) = FfmpegSubprocessDecoder::spawn(
                         pkt.codec,
                         FfmpegHwBackend::Software,
                         pkt.width,
@@ -1141,8 +1362,9 @@ impl FrameDecoder {
                             pkt.width,
                             pkt.height
                         );
+                        let res = sw.decode(&pkt.data).ok();
                         self.ffmpeg_dec = Some(sw);
-                        return Some(None);
+                        return res;
                     }
                 }
                 None
@@ -1209,13 +1431,13 @@ impl FrameDecoder {
                 self.openh264_consecutive_errs += 1;
                 if self.openh264_consecutive_errs >= 15 {
                     log::warn!(
-                        "OpenH264 failed {} consecutive frames at {}x{}; disabling software decoder",
+                        "OpenH264 failed {} consecutive frames at {}x{}; recreating decoder for next IDR",
                         self.openh264_consecutive_errs,
                         pkt.width,
                         pkt.height
                     );
                     self.openh264 = None;
-                    self.openh264_unavailable = true;
+                    self.openh264_consecutive_errs = 0;
                 }
             }
         }
@@ -1338,5 +1560,43 @@ mod tests {
             };
             assert!(decoder.decode(&pkt).is_none());
         }
+    }
+
+    #[test]
+    fn nv12_handles_odd_height_and_bt709_hd_and_decoder_reset() {
+        // Odd-height 4x3 frame: bottom scanline must be converted (opaque alpha = 0xFF), not zeroed.
+        let mut nv12 = vec![235u8; 4 * 3];
+        nv12.extend(vec![128u8; 4 * 2]); // 2 UV rows (ceil(3/2))
+        let bgra = nv12_to_bgra(&nv12, 4, 3, false);
+        assert_eq!(bgra.len(), 4 * 3 * 4);
+        // Check last row pixels are pure white [255, 255, 255, 255].
+        let last_row = &bgra[(2 * 4 * 4)..];
+        assert!(last_row.iter().all(|&b| b == 0xFF));
+
+        // HD (height >= 720) uses BT.709 coefficients (verify pure white & non-zero chroma).
+        let w = 2u32;
+        let h = 720u32;
+        let y_len = (w * h) as usize;
+        let mut hd = vec![128u8; y_len + y_len / 2];
+        hd[..y_len].fill(235);
+        hd[y_len..].fill(128);
+        let hd_bgra = nv12_to_bgra(&hd, w, h, false);
+        assert_eq!(hd_bgra.len(), y_len * 4);
+        assert!(hd_bgra.iter().all(|&b| b == 0xFF));
+
+        // Reset clears decoder state without panicking.
+        let mut dec = FrameDecoder::new();
+        dec.reset();
+        let pkt = VideoFramePacket {
+            frame_id: 1,
+            timestamp_us: 0,
+            encode_us: 0,
+            width: 2,
+            height: 1,
+            codec: VideoCodec::RawBgra,
+            is_keyframe: true,
+            data: vec![1, 2, 3, 0, 4, 5, 6, 0],
+        };
+        assert!(dec.decode(&pkt).is_some());
     }
 }

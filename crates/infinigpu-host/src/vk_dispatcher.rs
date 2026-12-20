@@ -2144,7 +2144,7 @@ impl VkContextState {
             return missing_handle("memory", mem_id);
         };
         let len = data.len() as u64;
-        if offset.checked_add(len).map_or(true, |end| end > entry.size) {
+        if offset.checked_add(len).is_none_or(|end| end > entry.size) {
             return vk_err(
                 vk::Result::ERROR_MEMORY_MAP_FAILED,
                 format!(
@@ -2214,7 +2214,7 @@ impl VkContextState {
                 format!("InvalidateMemory size {size} exceeds max payload"),
             );
         }
-        if offset.checked_add(size).map_or(true, |end| end > entry.size) {
+        if offset.checked_add(size).is_none_or(|end| end > entry.size) {
             return vk_err(
                 vk::Result::ERROR_MEMORY_MAP_FAILED,
                 format!(
@@ -2545,7 +2545,7 @@ impl VkContextState {
     // -----------------------------------------------------------------------
 
     fn create_shader_module(&mut self, code: &[u8]) -> VkRpcResp {
-        if code.len() < 4 || code.len() % 4 != 0 {
+        if code.len() < 4 || !code.len().is_multiple_of(4) {
             return vk_err(
                 vk::Result::ERROR_INVALID_SHADER_NV,
                 format!("invalid SPIR-V length: {}", code.len()),
@@ -2559,8 +2559,10 @@ impl VkContextState {
             );
         }
         let words: Vec<u32> = code
-            .chunks_exact(4)
-            .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|&c| u32::from_le_bytes(c))
             .collect();
         let info = vk::ShaderModuleCreateInfo::default().code(&words);
         match unsafe { self.device.create_shader_module(&info, None) } {

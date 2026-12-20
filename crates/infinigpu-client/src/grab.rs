@@ -25,6 +25,7 @@ pub struct KeyboardGrabber {
     relative_mouse: bool,
     mouse_active_flag: Arc<AtomicBool>,
     relative_mouse_flag: Arc<AtomicBool>,
+    cursor_hidden: bool,
     input_tx: Option<Sender<InputEvent>>,
     #[cfg(target_os = "linux")]
     wayland: Option<wayland_impl::WaylandShortcutInhibitor>,
@@ -34,11 +35,19 @@ pub struct KeyboardGrabber {
     wayland_relative: Option<wayland_impl::WaylandRelativePointer>,
     #[cfg(target_os = "linux")]
     wayland_tablet: Option<wayland_impl::WaylandTabletListener>,
+    #[cfg(target_os = "linux")]
+    wayland_cursor: Option<wayland_impl::WaylandCursorHider>,
     #[cfg(target_os = "windows")]
     windows: Option<windows_impl::WindowsKeyHook>,
     #[cfg(target_os = "windows")]
+    windows_cursor_clip: Option<windows_impl::WindowsCursorClip>,
+    #[cfg(target_os = "windows")]
     windows_raw_mouse: Option<windows_impl::WindowsRawMouse>,
 }
+
+/// Optional callback transforming Wayland surface-local `(x, y)` coordinates into
+/// guest stream coordinates (accounting for aspect-ratio letterboxing).
+pub type StylusCoordMapper = Arc<dyn Fn(f64, f64) -> (i32, i32) + Send + Sync>;
 
 impl KeyboardGrabber {
     pub fn new() -> Self {
@@ -48,6 +57,7 @@ impl KeyboardGrabber {
             relative_mouse: false,
             mouse_active_flag: Arc::new(AtomicBool::new(false)),
             relative_mouse_flag: Arc::new(AtomicBool::new(false)),
+            cursor_hidden: false,
             input_tx: None,
             #[cfg(target_os = "linux")]
             wayland: None,
@@ -57,10 +67,67 @@ impl KeyboardGrabber {
             wayland_relative: None,
             #[cfg(target_os = "linux")]
             wayland_tablet: None,
+            #[cfg(target_os = "linux")]
+            wayland_cursor: None,
             #[cfg(target_os = "windows")]
             windows: None,
             #[cfg(target_os = "windows")]
+            windows_cursor_clip: None,
+            #[cfg(target_os = "windows")]
             windows_raw_mouse: None,
+        }
+    }
+
+    /// Returns `true` if the local OS cursor is actively hidden over the viewer surface.
+    #[allow(dead_code)]
+    pub fn is_cursor_hidden(&self) -> bool {
+        self.cursor_hidden
+    }
+
+    /// Hides or restores the local OS cursor over the viewer surface (used when the guest
+    /// hides its hardware cursor via `CursorShapePacket { visible: false }`).
+    #[allow(dead_code)]
+    pub fn set_cursor_hidden<W: HasWindowHandle + HasDisplayHandle>(
+        &mut self,
+        window: &W,
+        hidden: bool,
+    ) {
+        if self.cursor_hidden == hidden {
+            return;
+        }
+        #[cfg(target_os = "linux")]
+        {
+            if hidden {
+                if self.wayland_cursor.is_none() {
+                    match wayland_impl::WaylandCursorHider::try_start(window) {
+                        Ok(Some(hider)) => self.wayland_cursor = Some(hider),
+                        Ok(None) => return,
+                        Err(e) => {
+                            log::debug!("Wayland cursor hider unavailable: {e}");
+                            return;
+                        }
+                    }
+                }
+                if let Some(ref hider) = self.wayland_cursor {
+                    hider.set_hidden(true);
+                    self.cursor_hidden = true;
+                }
+            } else {
+                if let Some(ref hider) = self.wayland_cursor {
+                    hider.set_hidden(false);
+                }
+                self.cursor_hidden = false;
+            }
+        }
+        #[cfg(target_os = "windows")]
+        {
+            let _ = window;
+            windows_impl::set_cursor_visible(!hidden);
+            self.cursor_hidden = hidden;
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+        {
+            let _ = (window, hidden);
         }
     }
 
@@ -106,13 +173,14 @@ impl KeyboardGrabber {
         self.acquire_mouse_handles(window)
     }
 
-    /// Starts the optional stylus/tablet listener (`zwp_tablet_manager_v2` on Linux Wayland).
-    /// Graceful no-op on non-Linux platforms or compositors without tablet-v2 support.
+    /// Starts the optional stylus/tablet listener (`zwp_tablet_manager_v2` on Linux Wayland)
+    /// with an optional coordinate mapper for aspect-ratio letterbox transformation.
     #[allow(dead_code)]
-    pub fn start_tablet_listener<W: HasWindowHandle + HasDisplayHandle>(
+    pub fn start_tablet_listener_with_mapper<W: HasWindowHandle + HasDisplayHandle>(
         &mut self,
         window: &W,
         input_tx: Sender<InputEvent>,
+        mapper: Option<StylusCoordMapper>,
     ) {
         self.input_tx = Some(input_tx.clone());
         #[cfg(target_os = "linux")]
@@ -120,7 +188,7 @@ impl KeyboardGrabber {
             if self.wayland_tablet.is_some() {
                 return;
             }
-            match wayland_impl::WaylandTabletListener::try_start(window, input_tx) {
+            match wayland_impl::WaylandTabletListener::try_start(window, input_tx, mapper) {
                 Ok(Some(listener)) => {
                     log::info!("Wayland tablet-v2 stylus listener active");
                     self.wayland_tablet = Some(listener);
@@ -135,8 +203,19 @@ impl KeyboardGrabber {
         }
         #[cfg(not(target_os = "linux"))]
         {
-            let _ = window;
+            let _ = (window, mapper);
         }
+    }
+
+    /// Starts the optional stylus/tablet listener (`zwp_tablet_manager_v2` on Linux Wayland).
+    /// Graceful no-op on non-Linux platforms or compositors without tablet-v2 support.
+    #[allow(dead_code)]
+    pub fn start_tablet_listener<W: HasWindowHandle + HasDisplayHandle>(
+        &mut self,
+        window: &W,
+        input_tx: Sender<InputEvent>,
+    ) {
+        self.start_tablet_listener_with_mapper(window, input_tx, None);
     }
 
     pub fn acquire_mouse_handles<W: HasWindowHandle + HasDisplayHandle>(
@@ -148,9 +227,12 @@ impl KeyboardGrabber {
         }
         #[cfg(target_os = "linux")]
         {
-            match wayland_impl::WaylandPointerConfine::try_acquire(window) {
+            match wayland_impl::WaylandPointerConfine::try_acquire(window, self.relative_mouse) {
                 Ok(Some(c)) => {
-                    log::info!("Wayland pointer-constraints confinement active");
+                    log::info!(
+                        "Wayland pointer-constraints {} active",
+                        if self.relative_mouse { "lock" } else { "confinement" }
+                    );
                     self.wayland_pointer = Some(c);
                     self.mouse_active = true;
                     self.mouse_active_flag.store(true, Ordering::Release);
@@ -185,21 +267,35 @@ impl KeyboardGrabber {
         }
         #[cfg(target_os = "windows")]
         {
-            let _ = window;
-            if let Some(tx) = self.input_tx.clone() {
-                match windows_impl::WindowsRawMouse::try_start(
-                    tx,
-                    Arc::clone(&self.mouse_active_flag),
-                    Arc::clone(&self.relative_mouse_flag),
-                ) {
-                    Ok(raw) => {
-                        log::info!("Windows RawInput relative mouse capture active");
-                        self.windows_raw_mouse = Some(raw);
-                    }
-                    Err(e) => {
-                        log::debug!("Windows RawInput mouse capture unavailable: {e}");
+            let clip_ok = match windows_impl::WindowsCursorClip::try_acquire(window) {
+                Ok(clip) => {
+                    self.windows_cursor_clip = Some(clip);
+                    true
+                }
+                Err(e) => {
+                    log::warn!("Windows ClipCursor failed: {e}");
+                    false
+                }
+            };
+            if clip_ok {
+                self.mouse_active = true;
+                self.mouse_active_flag.store(true, Ordering::Release);
+                if let Some(tx) = self.input_tx.clone() {
+                    match windows_impl::WindowsRawMouse::try_start(
+                        tx,
+                        Arc::clone(&self.mouse_active_flag),
+                        Arc::clone(&self.relative_mouse_flag),
+                    ) {
+                        Ok(raw) => {
+                            log::info!("Windows RawInput relative mouse capture active");
+                            self.windows_raw_mouse = Some(raw);
+                        }
+                        Err(e) => {
+                            log::debug!("Windows RawInput mouse capture unavailable: {e}");
+                        }
                     }
                 }
+                return true;
             }
         }
         #[cfg(not(any(target_os = "linux", target_os = "windows")))]
@@ -223,6 +319,7 @@ impl KeyboardGrabber {
         #[cfg(target_os = "windows")]
         {
             self.windows_raw_mouse = None;
+            self.windows_cursor_clip = None;
         }
     }
 
@@ -292,10 +389,20 @@ impl KeyboardGrabber {
     }
 
     pub fn release(&mut self, window: Option<&Window>) {
+        if self.cursor_hidden {
+            #[cfg(target_os = "linux")]
+            if let Some(ref hider) = self.wayland_cursor {
+                hider.set_hidden(false);
+            }
+            #[cfg(target_os = "windows")]
+            windows_impl::set_cursor_visible(true);
+            self.cursor_hidden = false;
+        }
         if !self.active && !self.mouse_active {
             #[cfg(target_os = "linux")]
             {
                 self.wayland_tablet = None;
+                self.wayland_cursor = None;
             }
             return;
         }
@@ -309,11 +416,13 @@ impl KeyboardGrabber {
             self.wayland_relative = None;
             self.wayland_pointer = None;
             self.wayland_tablet = None;
+            self.wayland_cursor = None;
         }
         #[cfg(target_os = "windows")]
         {
             self.windows = None;
             self.windows_raw_mouse = None;
+            self.windows_cursor_clip = None;
         }
         self.active = false;
         self.mouse_active = false;
@@ -354,6 +463,7 @@ mod wayland_impl {
     };
     use wayland_protocols::wp::pointer_constraints::zv1::client::{
         zwp_confined_pointer_v1::ZwpConfinedPointerV1,
+        zwp_locked_pointer_v1::ZwpLockedPointerV1,
         zwp_pointer_constraints_v1::{Lifetime, ZwpPointerConstraintsV1},
     };
     use wayland_protocols::wp::relative_pointer::zv1::client::{
@@ -631,15 +741,33 @@ mod wayland_impl {
         }
     }
 
+    impl Dispatch<ZwpLockedPointerV1, ()> for PointerConfineState {
+        fn event(
+            _: &mut Self,
+            _: &ZwpLockedPointerV1,
+            _: wayland_protocols::wp::pointer_constraints::zv1::client::zwp_locked_pointer_v1::Event,
+            _: &(),
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
+        }
+    }
+
+    enum WaylandPointerConstraint {
+        Confined(ZwpConfinedPointerV1),
+        Locked(ZwpLockedPointerV1),
+    }
+
     pub struct WaylandPointerConfine {
         conn: Connection,
         pointer: WlPointer,
-        confined: ZwpConfinedPointerV1,
+        constraint: WaylandPointerConstraint,
     }
 
     impl WaylandPointerConfine {
         pub fn try_acquire<W: HasWindowHandle + HasDisplayHandle>(
             window: &W,
+            prefer_lock: bool,
         ) -> Result<Option<Self>, String> {
             let display_handle = window
                 .display_handle()
@@ -681,27 +809,43 @@ mod wayland_impl {
             };
 
             let pointer = seat.get_pointer(&qh, ());
-            let confined = constraints.confine_pointer(
-                &wl_surface,
-                &pointer,
-                None,
-                Lifetime::Persistent,
-                &qh,
-                (),
-            );
+            let constraint = if prefer_lock {
+                let locked = constraints.lock_pointer(
+                    &wl_surface,
+                    &pointer,
+                    None,
+                    Lifetime::Persistent,
+                    &qh,
+                    (),
+                );
+                WaylandPointerConstraint::Locked(locked)
+            } else {
+                let confined = constraints.confine_pointer(
+                    &wl_surface,
+                    &pointer,
+                    None,
+                    Lifetime::Persistent,
+                    &qh,
+                    (),
+                );
+                WaylandPointerConstraint::Confined(confined)
+            };
             let _ = conn.flush();
 
             Ok(Some(Self {
                 conn,
                 pointer,
-                confined,
+                constraint,
             }))
         }
     }
 
     impl Drop for WaylandPointerConfine {
         fn drop(&mut self) {
-            self.confined.destroy();
+            match &self.constraint {
+                WaylandPointerConstraint::Confined(c) => c.destroy(),
+                WaylandPointerConstraint::Locked(l) => l.destroy(),
+            }
             if self.pointer.version() >= 3 {
                 self.pointer.release();
             }
@@ -907,6 +1051,7 @@ mod wayland_impl {
         seat: Option<WlSeat>,
         manager: Option<ZwpTabletManagerV2>,
         input_tx: Sender<InputEvent>,
+        mapper: Option<super::StylusCoordMapper>,
         x: i32,
         y: i32,
         pressure: f32,
@@ -1053,8 +1198,14 @@ mod wayland_impl {
                     state.dirty = true;
                 }
                 zwp_tablet_tool_v2::Event::Motion { x, y } => {
-                    state.x = x.round() as i32;
-                    state.y = y.round() as i32;
+                    if let Some(ref map) = state.mapper {
+                        let (mx, my) = map(x, y);
+                        state.x = mx;
+                        state.y = my;
+                    } else {
+                        state.x = x.round() as i32;
+                        state.y = y.round() as i32;
+                    }
                     state.dirty = true;
                 }
                 zwp_tablet_tool_v2::Event::Pressure { pressure } => {
@@ -1084,19 +1235,17 @@ mod wayland_impl {
                     }
                     state.dirty = true;
                 }
-                zwp_tablet_tool_v2::Event::Frame { .. } => {
-                    if state.dirty && state.in_range {
-                        let _ = state.input_tx.send(InputEvent::Stylus {
-                            x: state.x,
-                            y: state.y,
-                            pressure: state.pressure,
-                            tilt_x: state.tilt_x,
-                            tilt_y: state.tilt_y,
-                            buttons: state.buttons,
-                            in_range: state.in_range,
-                        });
-                        state.dirty = false;
-                    }
+                zwp_tablet_tool_v2::Event::Frame { .. } if state.dirty && state.in_range => {
+                    let _ = state.input_tx.send(InputEvent::Stylus {
+                        x: state.x,
+                        y: state.y,
+                        pressure: state.pressure,
+                        tilt_x: state.tilt_x,
+                        tilt_y: state.tilt_y,
+                        buttons: state.buttons,
+                        in_range: state.in_range,
+                    });
+                    state.dirty = false;
                 }
                 _ => {}
             }
@@ -1112,6 +1261,7 @@ mod wayland_impl {
         pub fn try_start<W: HasWindowHandle + HasDisplayHandle>(
             window: &W,
             input_tx: Sender<InputEvent>,
+            mapper: Option<super::StylusCoordMapper>,
         ) -> Result<Option<Self>, String> {
             let display_handle = window
                 .display_handle()
@@ -1129,6 +1279,7 @@ mod wayland_impl {
                 seat: None,
                 manager: None,
                 input_tx,
+                mapper,
                 x: 0,
                 y: 0,
                 pressure: 0.0,
@@ -1172,6 +1323,174 @@ mod wayland_impl {
 
     impl Drop for WaylandTabletListener {
         fn drop(&mut self) {
+            self.stop.store(true, Ordering::Release);
+            if let Some(h) = self.handle.take() {
+                let _ = h.join();
+            }
+        }
+    }
+
+    struct CursorHideState {
+        seat: Option<WlSeat>,
+        hidden: Arc<AtomicBool>,
+        last_serial: u32,
+        pointer_inside: bool,
+    }
+
+    impl Dispatch<wl_registry::WlRegistry, ()> for CursorHideState {
+        fn event(
+            state: &mut Self,
+            registry: &wl_registry::WlRegistry,
+            event: wl_registry::Event,
+            _: &(),
+            _: &Connection,
+            qh: &QueueHandle<Self>,
+        ) {
+            if let wl_registry::Event::Global {
+                name,
+                interface,
+                version,
+            } = event
+            {
+                if interface == WlSeat::interface().name && state.seat.is_none() {
+                    state.seat = Some(registry.bind::<WlSeat, _, _>(name, version.min(5), qh, ()));
+                }
+            }
+        }
+    }
+
+    impl Dispatch<WlSeat, ()> for CursorHideState {
+        fn event(
+            _: &mut Self,
+            _: &WlSeat,
+            _: wayland_client::protocol::wl_seat::Event,
+            _: &(),
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
+        }
+    }
+
+    impl Dispatch<WlPointer, ()> for CursorHideState {
+        fn event(
+            state: &mut Self,
+            pointer: &WlPointer,
+            event: wayland_client::protocol::wl_pointer::Event,
+            _: &(),
+            conn: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
+            use wayland_client::protocol::wl_pointer::Event;
+            match event {
+                Event::Enter { serial, .. } => {
+                    state.last_serial = serial;
+                    state.pointer_inside = true;
+                    if state.hidden.load(Ordering::Acquire) {
+                        pointer.set_cursor(serial, None, 0, 0);
+                        let _ = conn.flush();
+                    }
+                }
+                Event::Leave { .. } => {
+                    state.pointer_inside = false;
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// Lightweight Wayland cursor hider using `wl_pointer::set_cursor(serial, None, 0, 0)`.
+    pub struct WaylandCursorHider {
+        hidden: Arc<AtomicBool>,
+        stop: Arc<AtomicBool>,
+        handle: Option<JoinHandle<()>>,
+    }
+
+    impl WaylandCursorHider {
+        pub fn try_start<W: HasWindowHandle + HasDisplayHandle>(
+            window: &W,
+        ) -> Result<Option<Self>, String> {
+            let display_handle = window
+                .display_handle()
+                .map_err(|e| format!("display_handle error: {e}"))?;
+            let RawDisplayHandle::Wayland(wl_disp) = display_handle.as_raw() else {
+                return Ok(None);
+            };
+            let backend = unsafe { Backend::from_foreign_display(wl_disp.display.as_ptr().cast()) };
+            let conn = Connection::from_backend(backend);
+
+            let mut event_queue = conn.new_event_queue::<CursorHideState>();
+            let qh = event_queue.handle();
+            let _registry = conn.display().get_registry(&qh, ());
+            let hidden = Arc::new(AtomicBool::new(false));
+            let mut state = CursorHideState {
+                seat: None,
+                hidden: Arc::clone(&hidden),
+                last_serial: 0,
+                pointer_inside: false,
+            };
+            event_queue
+                .roundtrip(&mut state)
+                .map_err(|e| format!("wayland roundtrip failed: {e}"))?;
+            let Some(seat) = state.seat.take() else {
+                return Ok(None);
+            };
+            let pointer = seat.get_pointer(&qh, ());
+            let _ = conn.flush();
+
+            let stop = Arc::new(AtomicBool::new(false));
+            let stop_c = Arc::clone(&stop);
+            let hidden_c = Arc::clone(&hidden);
+            let handle = thread::Builder::new()
+                .name("infinigpu-wl-cursor".into())
+                .spawn(move || {
+                    let _keep_registry = _registry;
+                    let _keep_seat = seat;
+                    let mut applied_hidden = false;
+                    while !stop_c.load(Ordering::Acquire) {
+                        let want_hidden = hidden_c.load(Ordering::Acquire);
+                        if want_hidden != applied_hidden && state.pointer_inside && state.last_serial != 0 {
+                            if want_hidden {
+                                pointer.set_cursor(state.last_serial, None, 0, 0);
+                                let _ = conn.flush();
+                            }
+                            applied_hidden = want_hidden;
+                        }
+                        let _ = event_queue.dispatch_pending(&mut state);
+                        let _ = conn.flush();
+                        if let Some(guard) = event_queue.prepare_read() {
+                            let fd = guard.connection_fd().as_raw_fd();
+                            if poll_readable(fd, 15) {
+                                let _ = guard.read();
+                                let _ = event_queue.dispatch_pending(&mut state);
+                            } else {
+                                drop(guard);
+                            }
+                        } else {
+                            thread::sleep(Duration::from_millis(2));
+                        }
+                    }
+                    if pointer.version() >= 3 {
+                        pointer.release();
+                    }
+                    let _ = conn.flush();
+                })
+                .map_err(|e| format!("failed to spawn cursor hider thread: {e}"))?;
+
+            Ok(Some(Self {
+                hidden,
+                stop,
+                handle: Some(handle),
+            }))
+        }
+
+        pub fn set_hidden(&self, hidden: bool) {
+            self.hidden.store(hidden, Ordering::Release);
+        }
+    }
+
+    impl Drop for WaylandCursorHider {
+        fn drop(&mut self) {
+            self.hidden.store(false, Ordering::Release);
             self.stop.store(true, Ordering::Release);
             if let Some(h) = self.handle.take() {
                 let _ = h.join();
@@ -1235,6 +1554,8 @@ mod windows_impl {
     struct HookContext {
         input_tx: Sender<InputEvent>,
         on_release: Arc<dyn Fn() + Send + Sync>,
+        intercepted_tab: bool,
+        intercepted_esc: bool,
     }
 
     static HOOK_CTX: OnceLock<Mutex<Option<HookContext>>> = OnceLock::new();
@@ -1267,26 +1588,47 @@ mod windows_impl {
                 }
 
                 // Intercept WM-level keys (Win, Alt+Tab, Alt+Esc) and forward to VM.
-                let intercepted_scancode: Option<u32> = match kb.vk_code {
-                    VK_LWIN => Some(0xDB), // 0x80 | 0x5B
-                    VK_RWIN => Some(0xDC), // 0x80 | 0x5C
-                    VK_TAB if alt_down => Some(0x0F),
-                    VK_ESCAPE if alt_down => Some(0x01),
-                    _ => None,
-                };
+                // Track intercepted Tab/Esc across key-up even if Alt was released first so keys never stick.
+                if let Some(lock) = HOOK_CTX.get() {
+                    if let Ok(mut guard) = lock.lock() {
+                        if let Some(ctx) = guard.as_mut() {
+                            let intercepted_scancode: Option<u32> = match kb.vk_code {
+                                VK_LWIN => Some(0xDB), // 0x80 | 0x5B
+                                VK_RWIN => Some(0xDC), // 0x80 | 0x5C
+                                VK_TAB => {
+                                    if is_down && alt_down {
+                                        ctx.intercepted_tab = true;
+                                        Some(0x0F)
+                                    } else if is_up && ctx.intercepted_tab {
+                                        ctx.intercepted_tab = false;
+                                        Some(0x0F)
+                                    } else {
+                                        None
+                                    }
+                                }
+                                VK_ESCAPE => {
+                                    if is_down && alt_down {
+                                        ctx.intercepted_esc = true;
+                                        Some(0x01)
+                                    } else if is_up && ctx.intercepted_esc {
+                                        ctx.intercepted_esc = false;
+                                        Some(0x01)
+                                    } else {
+                                        None
+                                    }
+                                }
+                                _ => None,
+                            };
 
-                if let Some(scancode) = intercepted_scancode {
-                    if let Some(lock) = HOOK_CTX.get() {
-                        if let Ok(guard) = lock.lock() {
-                            if let Some(ctx) = guard.as_ref() {
+                            if let Some(scancode) = intercepted_scancode {
                                 let _ = ctx.input_tx.send(InputEvent::Key {
                                     scancode,
                                     pressed: is_down,
                                 });
+                                return 1;
                             }
                         }
                     }
-                    return 1;
                 }
             }
         }
@@ -1307,6 +1649,8 @@ mod windows_impl {
                 *guard = Some(HookContext {
                     input_tx,
                     on_release,
+                    intercepted_tab: false,
+                    intercepted_esc: false,
                 });
             }
             let handle = unsafe {
@@ -1343,10 +1687,94 @@ mod windows_impl {
     const RID_INPUT: u32 = 0x10000003;
     const RIDEV_INPUTSINK: u32 = 0x00000100;
     const RIM_TYPEMOUSE: u32 = 0;
-    const MOUSE_MOVE_RELATIVE: u16 = 0;
+    const MOUSE_MOVE_ABSOLUTE: u16 = 0x0001;
     const HID_USAGE_PAGE_GENERIC: u16 = 0x01;
     const HID_USAGE_GENERIC_MOUSE: u16 = 0x02;
     const HWND_MESSAGE: isize = -3;
+
+    #[repr(C)]
+    struct Rect {
+        left: i32,
+        top: i32,
+        right: i32,
+        bottom: i32,
+    }
+
+    #[repr(C)]
+    struct Point {
+        x: i32,
+        y: i32,
+    }
+
+    #[link(name = "user32")]
+    extern "system" {
+        fn ClipCursor(lp_rect: *const Rect) -> i32;
+        fn GetClientRect(hwnd: *mut c_void, lp_rect: *mut Rect) -> i32;
+        fn ClientToScreen(hwnd: *mut c_void, lp_point: *mut Point) -> i32;
+        fn ShowCursor(b_show: i32) -> i32;
+    }
+
+    pub fn set_cursor_visible(visible: bool) {
+        unsafe {
+            ShowCursor(if visible { 1 } else { 0 });
+        }
+    }
+
+    /// Confines the Windows cursor to the viewer window's client rectangle via `ClipCursor`,
+    /// automatically releasing confinement (`ClipCursor(NULL)`) on drop.
+    pub struct WindowsCursorClip;
+
+    impl WindowsCursorClip {
+        pub fn try_acquire<W: raw_window_handle::HasWindowHandle>(window: &W) -> Result<Self, String> {
+            let wh = window
+                .window_handle()
+                .map_err(|e| format!("window_handle error: {e}"))?;
+            let raw_window_handle::RawWindowHandle::Win32(win32) = wh.as_raw() else {
+                return Err("not a Win32 window handle".into());
+            };
+            let hwnd = win32.hwnd.get() as *mut c_void;
+            unsafe {
+                let mut rc = Rect {
+                    left: 0,
+                    top: 0,
+                    right: 0,
+                    bottom: 0,
+                };
+                if GetClientRect(hwnd, &mut rc) == 0 {
+                    return Err("GetClientRect failed".into());
+                }
+                let mut tl = Point {
+                    x: rc.left,
+                    y: rc.top,
+                };
+                let mut br = Point {
+                    x: rc.right,
+                    y: rc.bottom,
+                };
+                if ClientToScreen(hwnd, &mut tl) == 0 || ClientToScreen(hwnd, &mut br) == 0 {
+                    return Err("ClientToScreen failed".into());
+                }
+                let screen_rc = Rect {
+                    left: tl.x,
+                    top: tl.y,
+                    right: br.x,
+                    bottom: br.y,
+                };
+                if ClipCursor(&screen_rc) == 0 {
+                    return Err("ClipCursor failed".into());
+                }
+            }
+            Ok(Self)
+        }
+    }
+
+    impl Drop for WindowsCursorClip {
+        fn drop(&mut self) {
+            unsafe {
+                ClipCursor(std::ptr::null());
+            }
+        }
+    }
 
     #[repr(C)]
     struct RawInputDevice {
@@ -1512,7 +1940,7 @@ mod windows_impl {
                             );
                             if rc != u32::MAX
                                 && raw.header.dw_type == RIM_TYPEMOUSE
-                                && raw.mouse.us_flags == MOUSE_MOVE_RELATIVE
+                                && (raw.mouse.us_flags & MOUSE_MOVE_ABSOLUTE) == 0
                                 && (raw.mouse.l_last_x != 0 || raw.mouse.l_last_y != 0)
                             {
                                 let _ = input_tx.send(InputEvent::MouseMove {

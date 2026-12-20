@@ -1,3 +1,4 @@
+use infinigpu_host::helios_present::present_sock_path_from_env;
 use infinigpu_host::server::{load_tls_config_from_env, run_servers, HostState, ServerConfig};
 use infinigpu_host::vulkan_engine::{VulkanEngine, DEFAULT_HOST_VRAM_RESERVE_MB};
 use log::{error, info, warn};
@@ -69,11 +70,13 @@ fn main() {
         }
     };
 
+    let helios_present_sock = present_sock_path_from_env();
     let state = Arc::new(HostState::new(engine, secret, dev_no_auth).with_tls_config(tls_config));
     let config = ServerConfig {
         bind_addr,
         http_bind_addr,
         internal_bind_addr,
+        helios_present_sock,
         secret: state.secret.clone(),
         dev_no_auth,
     };

@@ -966,12 +966,14 @@ pub unsafe extern "system" fn vkGetPhysicalDeviceProperties(
             return;
         }
         // Minimal fallback from EnumeratePhysicalDevices summary if binary query failed.
-        let mut out = vk::PhysicalDeviceProperties::default();
-        out.api_version = phys.info.api_version;
-        out.driver_version = phys.info.driver_version;
-        out.vendor_id = phys.info.vendor_id;
-        out.device_id = phys.info.device_id;
-        out.device_type = vk::PhysicalDeviceType::from_raw(phys.info.device_type as i32);
+        let mut out = vk::PhysicalDeviceProperties {
+            api_version: phys.info.api_version,
+            driver_version: phys.info.driver_version,
+            vendor_id: phys.info.vendor_id,
+            device_id: phys.info.device_id,
+            device_type: vk::PhysicalDeviceType::from_raw(phys.info.device_type as i32),
+            ..Default::default()
+        };
         write_c_string(&mut out.device_name, &phys.info.device_name);
         *p_properties = out;
     });
@@ -993,7 +995,7 @@ pub unsafe extern "system" fn vkGetPhysicalDeviceProperties2(
         let Some(d) = phys.detailed() else {
             return;
         };
-        let mut p_next = (*p_properties).p_next as *mut c_void;
+        let mut p_next = (*p_properties).p_next;
         while !p_next.is_null() {
             let base = &mut *(p_next as *mut vk::BaseOutStructure<'_>);
             match base.s_type {
@@ -1103,7 +1105,7 @@ pub unsafe extern "system" fn vkGetPhysicalDeviceFeatures2(
         }
         vkGetPhysicalDeviceFeatures(physical_device, &mut (*p_features).features);
         let detailed = phys.detailed();
-        let mut p_next = (*p_features).p_next as *mut c_void;
+        let mut p_next = (*p_features).p_next;
         while !p_next.is_null() {
             let base = &mut *(p_next as *mut vk::BaseOutStructure<'_>);
             match base.s_type {
@@ -2648,7 +2650,7 @@ pub unsafe extern "system" fn vkCreateShaderModule(
             return vk::Result::ERROR_INITIALIZATION_FAILED;
         }
         let info = &*p_create_info;
-        if info.code_size == 0 || info.code_size % 4 != 0 || info.p_code.is_null() {
+        if info.code_size == 0 || !info.code_size.is_multiple_of(4) || info.p_code.is_null() {
             return vk::Result::ERROR_INVALID_SHADER_NV;
         }
         let code = std::slice::from_raw_parts(info.p_code as *const u8, info.code_size).to_vec();
@@ -3317,7 +3319,7 @@ pub unsafe extern "system" fn vkCreateGraphicsPipelines(
                     None
                 } else {
                     let ms = &*ci.p_multisample_state;
-                    let mask_words = ((ms.rasterization_samples.as_raw().max(1)) as usize + 31) / 32;
+                    let mask_words = ((ms.rasterization_samples.as_raw().max(1)) as usize).div_ceil(32);
                     let sample_mask = if ms.p_sample_mask.is_null() {
                         Vec::new()
                     } else {

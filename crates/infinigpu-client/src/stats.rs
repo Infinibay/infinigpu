@@ -1,6 +1,10 @@
 use infinigpu_proto::{AuthAck, VideoCodec, VideoFramePacket};
 use serde::Serialize;
+use std::collections::VecDeque;
 use std::time::Instant;
+
+/// Maximum sliding-window metric samples retained in memory (prevents unbounded growth in long sessions).
+pub const MAX_METRIC_SAMPLES: usize = 600;
 
 /// Validates codec-level integrity of a received `VideoFramePacket`.
 ///
@@ -80,8 +84,8 @@ pub struct SessionMetrics {
     pub keyframes: u64,
     pub invalid_frames: u64,
     pub total_bytes: u64,
-    pub encode_us_samples: Vec<u32>,
-    pub rtt_us_samples: Vec<u64>,
+    pub encode_us_samples: VecDeque<u32>,
+    pub rtt_us_samples: VecDeque<u64>,
     pub pings_sent: u64,
     pub pongs_received: u64,
     pub input_events_sent: u64,
@@ -98,8 +102,8 @@ impl SessionMetrics {
             keyframes: 0,
             invalid_frames: 0,
             total_bytes: 0,
-            encode_us_samples: Vec::with_capacity(256),
-            rtt_us_samples: Vec::with_capacity(64),
+            encode_us_samples: VecDeque::with_capacity(MAX_METRIC_SAMPLES),
+            rtt_us_samples: VecDeque::with_capacity(MAX_METRIC_SAMPLES),
             pings_sent: 0,
             pongs_received: 0,
             input_events_sent: 0,
@@ -124,12 +128,18 @@ impl SessionMetrics {
             self.invalid_frames += 1;
         }
         self.total_bytes += pkt.data.len() as u64;
-        self.encode_us_samples.push(pkt.encode_us);
+        if self.encode_us_samples.len() >= MAX_METRIC_SAMPLES {
+            self.encode_us_samples.pop_front();
+        }
+        self.encode_us_samples.push_back(pkt.encode_us);
     }
 
     pub fn record_rtt(&mut self, rtt_us: u64) {
         self.pongs_received += 1;
-        self.rtt_us_samples.push(rtt_us);
+        if self.rtt_us_samples.len() >= MAX_METRIC_SAMPLES {
+            self.rtt_us_samples.pop_front();
+        }
+        self.rtt_us_samples.push_back(rtt_us);
     }
 
     pub fn elapsed_secs(&self) -> f64 {
@@ -165,7 +175,8 @@ impl SessionMetrics {
     }
 
     pub fn p99_encode_us(&self) -> u32 {
-        percentile_u32(&self.encode_us_samples, 0.99)
+        let slice_vec: Vec<u32> = self.encode_us_samples.iter().copied().collect();
+        percentile_u32(&slice_vec, 0.99)
     }
 
     pub fn avg_rtt_us(&self) -> f64 {
@@ -298,7 +309,7 @@ impl SessionReport {
 
     pub fn format_human(&self) -> String {
         let mut out = String::new();
-        out.push_str("=== InfiniGPU Client Session Summary ===\n");
+        out.push_str("=== Infinibay Client Session Summary ===\n");
         out.push_str(&format!(
             "Status         : {}\n",
             if self.ok { "OK" } else { "FAILED" }
@@ -454,5 +465,27 @@ mod tests {
         assert_eq!(metrics.p99_encode_us(), 990);
         assert!((metrics.avg_encode_us() - 505.0).abs() < 1e-6);
         assert!((metrics.avg_rtt_us() - 500.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn session_metrics_bounds_sample_rings() {
+        let mut metrics = SessionMetrics::new();
+        let pkt = VideoFramePacket {
+            frame_id: 1,
+            timestamp_us: 0,
+            encode_us: 500,
+            width: 4,
+            height: 2,
+            codec: VideoCodec::RawBgra,
+            is_keyframe: true,
+            data: vec![0u8; 32],
+        };
+        for _ in 0..(MAX_METRIC_SAMPLES + 250) {
+            metrics.record_frame(&pkt, true);
+            metrics.record_rtt(1200);
+        }
+        assert_eq!(metrics.encode_us_samples.len(), MAX_METRIC_SAMPLES);
+        assert_eq!(metrics.rtt_us_samples.len(), MAX_METRIC_SAMPLES);
+        assert_eq!(metrics.frames_received, (MAX_METRIC_SAMPLES + 250) as u64);
     }
 }

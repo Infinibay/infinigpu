@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 authors.workspace = true
-description = "Multiplatform InfiniGPU streaming and Vulkan compute verification client"
+description = "Infinibay Client (powered by InfiniGPU) — low-latency GPU-accelerated desktop viewer"
 
 [dependencies]
 infinigpu-proto = { path = "../infinigpu-proto", features = ["tls"] }
@@ -46,7 +46,10 @@ softbuffer = "0.4"
 gpui_platform = "0.3"
 
 [package.metadata.deb]
-name = "infinigpu-client"
+name = "infinibay-client"
+provides = "infinigpu-client"
+replaces = "infinigpu-client"
+conflicts = "infinigpu-client"
 maintainer = "Infinibay Engineering <support@infinibay.net>"
 copyright = "2026, Infinibay Engineering"
 section = "net"

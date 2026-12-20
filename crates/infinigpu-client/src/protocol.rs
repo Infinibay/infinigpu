@@ -327,7 +327,7 @@ impl ClientConnection {
             (r, w, false)
         } else {
             let tls_cfg = build_tls_client_config()
-                .map_err(|e| ProtocolError::Io(std::io::Error::new(std::io::ErrorKind::Other, e)))?;
+                .map_err(|e| ProtocolError::Io(std::io::Error::other(e)))?;
             let host_clean = cfg
                 .host
                 .strip_prefix('[')
@@ -340,9 +340,8 @@ impl ClientConnection {
                     format!("invalid TLS server name '{}'", cfg.host),
                 ))
             })?;
-            let tls_conn = rustls::ClientConnection::new(tls_cfg, server_name).map_err(|e| {
-                ProtocolError::Io(std::io::Error::new(std::io::ErrorKind::Other, e))
-            })?;
+            let tls_conn = rustls::ClientConnection::new(tls_cfg, server_name)
+                .map_err(|e| ProtocolError::Io(std::io::Error::other(e)))?;
             let (r, w, ver) =
                 complete_handshake_and_split(tcp, rustls::Connection::Client(tls_conn))?;
             log::info!("TLS handshake complete with {} ({:?})", endpoint, ver);
@@ -386,7 +385,7 @@ impl ClientConnection {
             seq: Arc::new(AtomicU32::new(2)),
         };
 
-        let (tx, rx) = mpsc::sync_channel::<ServerEvent>(64);
+        let (tx, rx) = mpsc::sync_channel::<ServerEvent>(8);
         let stop_flag = Arc::new(AtomicBool::new(false));
         let stop_clone = Arc::clone(&stop_flag);
         let dropped_frames = Arc::new(AtomicU64::new(0));
@@ -405,7 +404,7 @@ impl ClientConnection {
                     }
                     match Frame::read_from(&mut reader) {
                         Ok(frame) => match frame.msg_type {
-                            MsgType::VideoFrame => match VideoFramePacket::decode(&frame.payload) {
+                            MsgType::VideoFrame => match VideoFramePacket::decode_owned(frame.payload) {
                                 Ok(pkt) => {
                                     if pkt.is_keyframe {
                                         if tx.send(ServerEvent::VideoFrame(pkt)).is_err() {

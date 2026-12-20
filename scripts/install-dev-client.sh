@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Builds and installs `infinigpu-client` for local Linux development:
+# Builds and installs Infinibay Client (`infinigpu-client`) for local Linux development:
 # - Compiles release (default) or debug binary
-# - Links it into ~/.local/bin/infinigpu-client (or copies with --copy)
+# - Links it into ~/.local/bin/infinigpu-client and ~/.local/bin/infinibay-client (or copies with --copy)
 # - Registers infinibay://, infinigpu://, .infinibay MIME type, and desktop entry
 # - Optionally installs USB redirection udev rules (--with-udev, prompts sudo)
 
@@ -11,6 +11,7 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 BIN_DIR="${HOME}/.local/bin"
 LINK_PATH="${BIN_DIR}/infinigpu-client"
+ALIAS_PATH="${BIN_DIR}/infinibay-client"
 
 PROFILE="release"
 SKIP_BUILD=false
@@ -60,10 +61,12 @@ fi
 mkdir -p "$BIN_DIR"
 if [[ "$COPY_BIN" == "true" ]]; then
   install -m 0755 "$CLIENT_BIN" "$LINK_PATH"
-  echo "==> Copied binary to ${LINK_PATH}"
+  ln -sfn infinigpu-client "$ALIAS_PATH"
+  echo "==> Copied binary to ${LINK_PATH} and symlinked ${ALIAS_PATH}"
 else
   ln -sfn "$CLIENT_BIN" "$LINK_PATH"
-  echo "==> Symlinked ${LINK_PATH} -> ${CLIENT_BIN}"
+  ln -sfn infinigpu-client "$ALIAS_PATH"
+  echo "==> Symlinked ${LINK_PATH} -> ${CLIENT_BIN} (and ${ALIAS_PATH})"
 fi
 
 echo "==> Registering desktop entry, URI schemes, and .infinibay MIME handler..."
@@ -81,6 +84,6 @@ fi
 
 echo ""
 echo "Ready! You can now:"
-echo "  - Launch standalone (login + VM picker): infinigpu-client"
-echo "  - Local loopback without TLS cert:       infinigpu-client --insecure-allow-plaintext <uri>"
-echo "  - Open from your app launcher:           InfiniGPU Client"
+echo "  - Launch standalone (login + VM picker): infinibay-client  (or infinigpu-client)"
+echo "  - Local loopback without TLS cert:       infinibay-client --insecure-allow-plaintext <uri>"
+echo "  - Open from your app launcher:           Infinibay Client"

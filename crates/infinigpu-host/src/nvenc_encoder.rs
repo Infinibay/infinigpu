@@ -12,7 +12,7 @@ use infinigpu_proto::VideoCodec;
 use log::{debug, info, warn};
 use serde::Serialize;
 use std::num::NonZeroU32;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -41,6 +41,17 @@ pub enum FramePixelFormat {
     Bgra,
     /// `[R, G, B, A/X]` (e.g. `DRM_FORMAT_XBGR8888` / `XB24` `0x34324258`).
     Rgba,
+}
+
+impl FramePixelFormat {
+    /// Maps a Vulkan `VkFormat` integer value to `FramePixelFormat`.
+    pub fn from_vk_format(vk_format: i32) -> Self {
+        match vk_format {
+            // VK_FORMAT_R8G8B8A8_UNORM (37) .. VK_FORMAT_R8G8B8A8_SRGB (43)
+            37..=43 => Self::Rgba,
+            _ => Self::Bgra,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -79,6 +90,8 @@ pub struct EncoderStatsSnapshot {
 #[derive(Default)]
 pub struct GlobalEncoderStats {
     inner: Mutex<GlobalStatsInner>,
+    in_flight_frames: AtomicU32,
+    last_encode_us: AtomicU32,
 }
 
 #[derive(Default)]
@@ -88,6 +101,14 @@ struct GlobalStatsInner {
     bytes_encoded: u64,
     active_encoders: u32,
     nvenc_encoders: u32,
+}
+
+struct EncodeInFlightGuard(Arc<GlobalEncoderStats>);
+
+impl Drop for EncodeInFlightGuard {
+    fn drop(&mut self) {
+        self.0.in_flight_frames.fetch_sub(1, Ordering::AcqRel);
+    }
 }
 
 impl GlobalEncoderStats {
@@ -109,7 +130,21 @@ impl GlobalEncoderStats {
         }
     }
 
+    fn enter_encode(stats: Arc<GlobalEncoderStats>) -> EncodeInFlightGuard {
+        stats.in_flight_frames.fetch_add(1, Ordering::AcqRel);
+        EncodeInFlightGuard(stats)
+    }
+
+    pub fn in_flight_frames(&self) -> u32 {
+        self.in_flight_frames.load(Ordering::Acquire)
+    }
+
+    pub fn last_encode_us(&self) -> u32 {
+        self.last_encode_us.load(Ordering::Relaxed)
+    }
+
     pub fn record_frame(&self, encode_us: u32, bytes: usize) {
+        self.last_encode_us.store(encode_us, Ordering::Relaxed);
         if let Ok(mut g) = self.inner.lock() {
             g.frames_encoded += 1;
             g.total_encode_us += encode_us as u64;
@@ -141,6 +176,7 @@ const MAX_RECYCLED_FRAME_BYTES: usize = 64 * 1024 * 1024;
 struct ExternalFrameInner {
     generation: u64,
     wake_epoch: u64,
+    force_idr_epoch: u64,
     frame: Option<(u16, u16, FramePixelFormat, Arc<Vec<u8>>)>,
     recycle_pool: Vec<Vec<u8>>,
 }
@@ -285,6 +321,7 @@ impl ExternalFrameSlot {
     }
 
     /// Same as `wait_for_frame`, also returning the stored `FramePixelFormat`.
+    #[allow(clippy::type_complexity)]
     pub fn wait_for_frame_with_format(
         &self,
         last_gen: u64,
@@ -324,25 +361,47 @@ impl ExternalFrameSlot {
         })
     }
 
+    /// Signals viewers consuming this slot that an IDR keyframe was explicitly requested
+    /// (for example via Helios `PRESENT_FLAG_FORCE_IDR`).
+    pub fn request_force_idr(&self) {
+        let (lock, cvar) = &*self.inner;
+        if let Ok(mut guard) = lock.lock() {
+            guard.force_idr_epoch = guard.force_idr_epoch.wrapping_add(1);
+            cvar.notify_all();
+        }
+    }
+
+    pub fn force_idr_epoch(&self) -> u64 {
+        let (lock, _) = &*self.inner;
+        lock.lock().map(|g| g.force_idr_epoch).unwrap_or(0)
+    }
+
     pub fn clear(&self) {
         let (lock, _) = &*self.inner;
-        let prev = lock.lock().ok().and_then(|mut guard| guard.frame.take());
+        let (prev, pool) = lock
+            .lock()
+            .ok()
+            .map(|mut guard| {
+                (
+                    guard.frame.take(),
+                    std::mem::take(&mut guard.recycle_pool),
+                )
+            })
+            .unwrap_or((None, Vec::new()));
         drop(prev);
+        drop(pool);
     }
 }
 
-/// Resolution-scaled target `(average_bps, max_bps)` shared across NVENC and Vulkan Video.
+/// Resolution-scaled target `(average_bps, max_bps)` shared across NVENC, Vulkan Video, and ABR.
 fn target_bitrate_bps(width: u32, height: u32) -> (u32, u32) {
-    let pixels = (width as u64) * (height as u64);
-    if pixels <= 1280 * 800 {
-        (8_000_000, 12_000_000)
-    } else if pixels <= 1920 * 1200 {
-        (16_000_000, 24_000_000)
-    } else if pixels <= 2560 * 1600 {
-        (25_000_000, 35_000_000)
-    } else {
-        (35_000_000, 50_000_000)
-    }
+    let avg_kbps = crate::abr::AbrController::initial_bitrate_kbps(
+        width.min(u16::MAX as u32) as u16,
+        height.min(u16::MAX as u32) as u16,
+    );
+    let avg_bps = avg_kbps.saturating_mul(1_000);
+    let max_bps = avg_bps.saturating_mul(3) / 2;
+    (avg_bps, max_bps)
 }
 
 enum VulkanEncoderInner {
@@ -357,8 +416,14 @@ struct VulkanVideoEncoderWorker {
     encoder: VulkanEncoderInner,
     rx: Receiver<Vec<u8>>,
     nv12_buf: Vec<u8>,
+    has_nv12_frame: bool,
+    gpu_index: u32,
     width: u32,
     height: u32,
+    fps: u16,
+    codec: VideoCodec,
+    active_bitrate_kbps: u32,
+    pending_bitrate_kbps: u32,
     pts: u64,
     adapter_name: String,
 }
@@ -371,14 +436,26 @@ impl VulkanVideoEncoderWorker {
         fps: u16,
         codec: VideoCodec,
     ) -> Result<Self, EncoderError> {
+        let initial_kbps = crate::abr::AbrController::initial_bitrate_kbps(width, height);
+        Self::with_bitrate(gpu_index, width, height, fps, codec, initial_kbps)
+    }
+
+    fn with_bitrate(
+        gpu_index: u32,
+        width: u16,
+        height: u16,
+        fps: u16,
+        codec: VideoCodec,
+        bitrate_kbps: u32,
+    ) -> Result<Self, EncoderError> {
         let w = width as u32;
         let h = height as u32;
         let w_nz = NonZeroU32::new(w).ok_or_else(|| EncoderError::Spawn("width is 0".into()))?;
         let h_nz = NonZeroU32::new(h).ok_or_else(|| EncoderError::Spawn("height is 0".into()))?;
         let fps_u32 = (fps.max(1)) as u32;
-        let (avg_bps, max_bps) = target_bitrate_bps(w, h);
-        let avg_bps = avg_bps as u64;
-        let max_bps = max_bps as u64;
+        let avg_kbps = bitrate_kbps.clamp(MIN_BITRATE_KBPS, MAX_BITRATE_KBPS);
+        let avg_bps = (avg_kbps as u64).saturating_mul(1_000);
+        let max_bps = avg_bps.saturating_mul(3) / 2;
 
         let instance = VideoInstance::new(&VideoInstanceDescriptor::default())
             .map_err(|e| EncoderError::Spawn(format!("Vulkan Video instance init failed: {e}")))?;
@@ -500,8 +577,14 @@ impl VulkanVideoEncoderWorker {
                         encoder,
                         rx,
                         nv12_buf: vec![0u8; (w as usize) * (h as usize) * 3 / 2],
+                        has_nv12_frame: false,
+                        gpu_index,
                         width: w,
                         height: h,
+                        fps,
+                        codec,
+                        active_bitrate_kbps: avg_kbps,
+                        pending_bitrate_kbps: avg_kbps,
                         pts: 0,
                         adapter_name,
                     });
@@ -517,20 +600,54 @@ impl VulkanVideoEncoderWorker {
         )))
     }
 
+    fn set_target_bitrate_kbps(&mut self, kbps: u32) {
+        self.pending_bitrate_kbps = kbps.clamp(MIN_BITRATE_KBPS, MAX_BITRATE_KBPS);
+    }
+
+    fn maybe_reconfigure_bitrate(&mut self, force_keyframe: bool) {
+        if self.pending_bitrate_kbps == self.active_bitrate_kbps {
+            return;
+        }
+        let diff = self.pending_bitrate_kbps.abs_diff(self.active_bitrate_kbps);
+        let significant =
+            force_keyframe || diff.saturating_mul(100) >= self.active_bitrate_kbps.saturating_mul(15);
+        if !significant {
+            return;
+        }
+        if let Ok(rebuilt) = Self::with_bitrate(
+            self.gpu_index,
+            self.width as u16,
+            self.height as u16,
+            self.fps,
+            self.codec,
+            self.pending_bitrate_kbps,
+        ) {
+            self.encoder = rebuilt.encoder;
+            self.rx = rebuilt.rx;
+            self.active_bitrate_kbps = rebuilt.active_bitrate_kbps;
+            self.pts = 0;
+        }
+    }
+
     fn encode_into(
         &mut self,
         pixels: &[u8],
         format: FramePixelFormat,
         force_keyframe: bool,
+        reuse_last_nv12: bool,
         out: &mut Vec<u8>,
     ) -> Result<(), EncoderError> {
-        rgbx_to_nv12(
-            pixels,
-            format,
-            self.width as usize,
-            self.height as usize,
-            &mut self.nv12_buf,
-        );
+        self.maybe_reconfigure_bitrate(force_keyframe);
+        if !(reuse_last_nv12 && self.has_nv12_frame) {
+            rgbx_to_nv12(
+                pixels,
+                format,
+                self.width as usize,
+                self.height as usize,
+                &mut self.nv12_buf,
+            );
+            self.has_nv12_frame = true;
+        }
         let frame = InputFrame {
             data: RawFrameRef {
                 frame: &self.nv12_buf,
@@ -561,10 +678,10 @@ impl VulkanVideoEncoderWorker {
     }
 }
 
-/// Fast parallel integer BT.601 BGRA8/RGBA8 -> NV12 conversion directly into `dst`
-/// (Y plane then interleaved UV). Processes 2x2 pixel blocks in one pass so chroma
-/// subsampling and luma writes share cache lines.
-fn rgbx_to_nv12_rows<const IS_RGBA: bool>(
+/// Fast parallel integer BGRA8/RGBA8 -> NV12 conversion directly into `dst`
+/// (Y plane then interleaved UV). Uses BT.709 limited-range for HD (`height >= 720`)
+/// and BT.601 limited-range for SD (`height < 720`) to match the client decoder.
+fn rgbx_to_nv12_rows<const IS_RGBA: bool, const BT709: bool>(
     src_rows: &[u8],
     width: usize,
     y_rows: &mut [u8],
@@ -612,17 +729,25 @@ fn rgbx_to_nv12_rows<const IS_RGBA: bool>(
                 )
             };
 
-            dy0[0] = (((66 * r00 + 129 * g00 + 25 * b00 + 128) >> 8) + 16) as u8;
-            dy0[1] = (((66 * r01 + 129 * g01 + 25 * b01 + 128) >> 8) + 16) as u8;
-            dy1[0] = (((66 * r10 + 129 * g10 + 25 * b10 + 128) >> 8) + 16) as u8;
-            dy1[1] = (((66 * r11 + 129 * g11 + 25 * b11 + 128) >> 8) + 16) as u8;
-
             let r_avg = (r00 + r01 + r10 + r11 + 2) >> 2;
             let g_avg = (g00 + g01 + g10 + g11 + 2) >> 2;
             let b_avg = (b00 + b01 + b10 + b11 + 2) >> 2;
 
-            duv[0] = (((-38 * r_avg - 74 * g_avg + 112 * b_avg + 128) >> 8) + 128) as u8;
-            duv[1] = (((112 * r_avg - 94 * g_avg - 18 * b_avg + 128) >> 8) + 128) as u8;
+            if BT709 {
+                dy0[0] = (((47 * r00 + 157 * g00 + 16 * b00 + 128) >> 8) + 16) as u8;
+                dy0[1] = (((47 * r01 + 157 * g01 + 16 * b01 + 128) >> 8) + 16) as u8;
+                dy1[0] = (((47 * r10 + 157 * g10 + 16 * b10 + 128) >> 8) + 16) as u8;
+                dy1[1] = (((47 * r11 + 157 * g11 + 16 * b11 + 128) >> 8) + 16) as u8;
+                duv[0] = (((-26 * r_avg - 86 * g_avg + 112 * b_avg + 128) >> 8) + 128) as u8;
+                duv[1] = (((112 * r_avg - 102 * g_avg - 10 * b_avg + 128) >> 8) + 128) as u8;
+            } else {
+                dy0[0] = (((66 * r00 + 129 * g00 + 25 * b00 + 128) >> 8) + 16) as u8;
+                dy0[1] = (((66 * r01 + 129 * g01 + 25 * b01 + 128) >> 8) + 16) as u8;
+                dy1[0] = (((66 * r10 + 129 * g10 + 25 * b10 + 128) >> 8) + 16) as u8;
+                dy1[1] = (((66 * r11 + 129 * g11 + 25 * b11 + 128) >> 8) + 16) as u8;
+                duv[0] = (((-38 * r_avg - 74 * g_avg + 112 * b_avg + 128) >> 8) + 128) as u8;
+                duv[1] = (((112 * r_avg - 94 * g_avg - 18 * b_avg + 128) >> 8) + 128) as u8;
+            }
         }
     }
 }
@@ -637,6 +762,7 @@ struct ConvertJob {
     total_pairs: usize,
     chunks: usize,
     is_rgba: bool,
+    is_bt709: bool,
 }
 
 struct ConvertPoolShared {
@@ -666,6 +792,21 @@ impl Drop for WorkerDoneGuard<'_> {
     }
 }
 
+/// Ensures the calling thread ALWAYS waits for all worker threads to finish accessing
+/// borrowed caller slices before unwinding or returning (preventing UAF on panic).
+struct WaitGuard<'a>(&'a ConvertPoolShared);
+
+impl Drop for WaitGuard<'_> {
+    fn drop(&mut self) {
+        if self.0.remaining.load(Ordering::Acquire) != 0 {
+            let mut g = self.0.done_mu.lock().unwrap_or_else(|p| p.into_inner());
+            while self.0.remaining.load(Ordering::Acquire) != 0 {
+                g = self.0.done_cv.wait(g).unwrap_or_else(|p| p.into_inner());
+            }
+        }
+    }
+}
+
 unsafe fn run_convert_chunk(job: ConvertJob, chunk_idx: usize) {
     let pairs_per_chunk = job.total_pairs.div_ceil(job.chunks);
     let start_pair = chunk_idx * pairs_per_chunk;
@@ -677,17 +818,18 @@ unsafe fn run_convert_chunk(job: ConvertJob, chunk_idx: usize) {
     let y_off = start_pair * 2 * job.width;
     let uv_off = start_pair * job.width;
 
-    // SAFETY: Caller holds `dispatch_lock` and blocks until every worker finishes,
+    // SAFETY: Caller holds `dispatch_lock` and blocks via `WaitGuard` until every worker finishes,
     // verified slice lengths cover `total_pairs`, and each `chunk_idx` operates on
     // strictly disjoint row-pair ranges.
     let src = std::slice::from_raw_parts((job.src_ptr as *const u8).add(src_off), count * 2 * job.width * 4);
     let y = std::slice::from_raw_parts_mut((job.y_ptr as *mut u8).add(y_off), count * 2 * job.width);
     let uv = std::slice::from_raw_parts_mut((job.uv_ptr as *mut u8).add(uv_off), count * job.width);
 
-    if job.is_rgba {
-        rgbx_to_nv12_rows::<true>(src, job.width, y, uv);
-    } else {
-        rgbx_to_nv12_rows::<false>(src, job.width, y, uv);
+    match (job.is_rgba, job.is_bt709) {
+        (true, true) => rgbx_to_nv12_rows::<true, true>(src, job.width, y, uv),
+        (true, false) => rgbx_to_nv12_rows::<true, false>(src, job.width, y, uv),
+        (false, true) => rgbx_to_nv12_rows::<false, true>(src, job.width, y, uv),
+        (false, false) => rgbx_to_nv12_rows::<false, false>(src, job.width, y, uv),
     }
 }
 
@@ -725,8 +867,11 @@ impl ColorConvertPool {
                             seen_gen = job.generation;
                             let _done = WorkerDoneGuard(&s);
                             if chunk_idx < job.chunks {
-                                // SAFETY: See `run_convert_chunk` and `dispatch`.
-                                unsafe { run_convert_chunk(job, chunk_idx) };
+                                // Catch panics so worker threads never exit and deadlock future frames.
+                                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                    // SAFETY: See `run_convert_chunk` and `dispatch`.
+                                    unsafe { run_convert_chunk(job, chunk_idx) };
+                                }));
                             }
                         }
                     })
@@ -743,6 +888,7 @@ impl ColorConvertPool {
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn dispatch(
         &self,
         src: &[u8],
@@ -751,6 +897,7 @@ impl ColorConvertPool {
         y_plane: &mut [u8],
         uv_plane: &mut [u8],
         is_rgba: bool,
+        is_bt709: bool,
     ) {
         assert!(src.len() >= total_pairs * 2 * width * 4);
         assert!(y_plane.len() >= total_pairs * 2 * width);
@@ -773,20 +920,16 @@ impl ColorConvertPool {
             g.total_pairs = total_pairs;
             g.chunks = chunks;
             g.is_rgba = is_rgba;
+            g.is_bt709 = is_bt709;
             *g
         };
+        let _wait = WaitGuard(&self.shared);
         self.shared.wake.notify_all();
 
-        // Calling thread processes chunk 0 directly.
-        // SAFETY: Disjoint slice, buffers remain live until after the wait loop below.
+        // Calling thread processes chunk 0 directly; `_wait` guarantees workers complete
+        // before returning or unwinding.
+        // SAFETY: Disjoint slice, buffers remain live until after `_wait` drops.
         unsafe { run_convert_chunk(job, 0) };
-
-        if self.shared.remaining.load(Ordering::Acquire) != 0 {
-            let mut g = self.shared.done_mu.lock().unwrap_or_else(|p| p.into_inner());
-            while self.shared.remaining.load(Ordering::Acquire) != 0 {
-                g = self.shared.done_cv.wait(g).unwrap_or_else(|p| p.into_inner());
-            }
-        }
     }
 }
 
@@ -798,6 +941,7 @@ pub fn rgbx_to_nv12(
     dst: &mut [u8],
 ) {
     let is_rgba = matches!(format, FramePixelFormat::Rgba);
+    let is_bt709 = height >= 720;
     let y_plane_len = width * height;
     let (y_plane, uv_plane) = dst.split_at_mut(y_plane_len);
     let total_pairs = height / 2;
@@ -805,15 +949,16 @@ pub fn rgbx_to_nv12(
     if width * height >= 640 * 480 && total_pairs >= 32 {
         let pool = ColorConvertPool::global();
         if pool.worker_count > 0 {
-            pool.dispatch(src, width, total_pairs, y_plane, uv_plane, is_rgba);
+            pool.dispatch(src, width, total_pairs, y_plane, uv_plane, is_rgba, is_bt709);
             return;
         }
     }
 
-    if is_rgba {
-        rgbx_to_nv12_rows::<true>(src, width, y_plane, uv_plane);
-    } else {
-        rgbx_to_nv12_rows::<false>(src, width, y_plane, uv_plane);
+    match (is_rgba, is_bt709) {
+        (true, true) => rgbx_to_nv12_rows::<true, true>(src, width, y_plane, uv_plane),
+        (true, false) => rgbx_to_nv12_rows::<true, false>(src, width, y_plane, uv_plane),
+        (false, true) => rgbx_to_nv12_rows::<false, true>(src, width, y_plane, uv_plane),
+        (false, false) => rgbx_to_nv12_rows::<false, false>(src, width, y_plane, uv_plane),
     }
 }
 
@@ -851,6 +996,7 @@ impl Nv12Staging {
 struct NativeNvencWorker {
     encoder: rusty_nvenc::Encoder,
     nv12_buf: Nv12Staging,
+    has_nv12_frame: bool,
     width: u32,
     height: u32,
     fps: u32,
@@ -915,6 +1061,7 @@ impl NativeNvencWorker {
         Ok(Self {
             encoder,
             nv12_buf,
+            has_nv12_frame: false,
             width: w,
             height: h,
             fps: fps_u32,
@@ -936,15 +1083,19 @@ impl NativeNvencWorker {
         pixels: &[u8],
         format: FramePixelFormat,
         force_keyframe: bool,
+        reuse_last_nv12: bool,
         out: &mut Vec<u8>,
     ) -> Result<(), EncoderError> {
-        rgbx_to_nv12(
-            pixels,
-            format,
-            self.width as usize,
-            self.height as usize,
-            self.nv12_buf.as_mut_slice(),
-        );
+        if !(reuse_last_nv12 && self.has_nv12_frame) {
+            rgbx_to_nv12(
+                pixels,
+                format,
+                self.width as usize,
+                self.height as usize,
+                self.nv12_buf.as_mut_slice(),
+            );
+            self.has_nv12_frame = true;
+        }
         let mut frame = rusty_nvenc::Frame::from_nv12(
             self.nv12_buf.as_slice(),
             self.width,
@@ -1192,7 +1343,8 @@ impl NvencEncoder {
         match self.worker.as_mut() {
             Some(EncoderBackend::NativeNvenc(native)) => native.set_target_bitrate_kbps(clamped),
             Some(EncoderBackend::Vaapi(va)) => va.set_target_bitrate_kbps(clamped),
-            Some(EncoderBackend::VulkanVideo(_)) | None => {}
+            Some(EncoderBackend::VulkanVideo(vk)) => vk.set_target_bitrate_kbps(clamped),
+            None => {}
         }
     }
 
@@ -1220,6 +1372,19 @@ impl NvencEncoder {
         force_keyframe: bool,
         out: &mut Vec<u8>,
     ) -> Result<EncodedFrameMeta, EncoderError> {
+        self.encode_frame_into_ex(pixels, format, force_keyframe, false, out)
+    }
+
+    /// Same as [`Self::encode_frame_into`], with `reuse_last_nv12` allowing static keepalive ticks
+    /// to skip redundant CPU RGBx -> NV12 conversion when the framebuffer generation is unchanged.
+    pub fn encode_frame_into_ex(
+        &mut self,
+        pixels: &[u8],
+        format: FramePixelFormat,
+        force_keyframe: bool,
+        reuse_last_nv12: bool,
+        out: &mut Vec<u8>,
+    ) -> Result<EncodedFrameMeta, EncoderError> {
         let expected = (self.width as usize) * (self.height as usize) * 4;
         if pixels.len() != expected {
             return Err(EncoderError::InvalidFrameSize {
@@ -1228,6 +1393,7 @@ impl NvencEncoder {
             });
         }
 
+        let _in_flight = self.stats.clone().map(GlobalEncoderStats::enter_encode);
         let t0 = Instant::now();
         let frame_id = self.frame_counter;
         self.frame_counter += 1;
@@ -1267,7 +1433,7 @@ impl NvencEncoder {
         }
 
         let want_idr = force_keyframe || frame_id == 0;
-        match self.encode_via_worker_into(pixels, format, want_idr, out) {
+        match self.encode_via_worker_into(pixels, format, want_idr, reuse_last_nv12, out) {
             Ok(()) => {
                 let encode_us = t0.elapsed().as_micros() as u32;
                 let is_keyframe = detect_keyframe(out, self.codec);
@@ -1315,7 +1481,7 @@ impl NvencEncoder {
                 }
 
                 let t1 = Instant::now();
-                self.encode_via_worker_into(pixels, format, true, out)?;
+                self.encode_via_worker_into(pixels, format, true, false, out)?;
                 let encode_us = t1.elapsed().as_micros() as u32;
                 let is_keyframe = detect_keyframe(out, self.codec);
                 if let Some(ref s) = self.stats {
@@ -1340,14 +1506,17 @@ impl NvencEncoder {
         pixels: &[u8],
         format: FramePixelFormat,
         force_keyframe: bool,
+        reuse_last_nv12: bool,
         out: &mut Vec<u8>,
     ) -> Result<(), EncoderError> {
         let backend = self.worker.as_mut().ok_or(EncoderError::ProcessExited)?;
         match backend {
             EncoderBackend::NativeNvenc(native) => {
-                native.encode_into(pixels, format, force_keyframe, out)
+                native.encode_into(pixels, format, force_keyframe, reuse_last_nv12, out)
             }
-            EncoderBackend::VulkanVideo(vk) => vk.encode_into(pixels, format, force_keyframe, out),
+            EncoderBackend::VulkanVideo(vk) => {
+                vk.encode_into(pixels, format, force_keyframe, reuse_last_nv12, out)
+            }
             EncoderBackend::Vaapi(va) => va.encode_into(pixels, format, force_keyframe, out),
         }
     }
@@ -1579,7 +1748,7 @@ mod tests {
             let bgra = generate_test_frame_bgra(640, 360, idx, 0);
             let t0 = Instant::now();
             let mut data = Vec::new();
-            vk.encode_into(&bgra, FramePixelFormat::Bgra, idx == 0, &mut data)
+            vk.encode_into(&bgra, FramePixelFormat::Bgra, idx == 0, false, &mut data)
                 .expect("vulkan video encode");
             assert!(!data.is_empty(), "frame {idx} must be non-empty");
             if idx == 0 {

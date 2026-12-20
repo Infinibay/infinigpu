@@ -312,7 +312,7 @@ impl LauncherApp {
         self.focused_field = LoginField::Password;
         self.mode = AppMode::Login;
         if let Some(win) = &self.window {
-            win.set_title("InfiniGPU Client - Sign In");
+            win.set_title("Infinibay Client - Sign In");
         }
         self.request_redraw();
     }
@@ -454,7 +454,7 @@ impl LauncherApp {
         }
         if let Some(win) = &self.window {
             win.set_fullscreen(None);
-            win.set_title("InfiniGPU Client - Virtual Desktops");
+            win.set_title("Infinibay Client - Virtual Desktops");
         }
         self.rescan_usb_devices();
         self.refresh_machines();
@@ -526,7 +526,7 @@ impl LauncherApp {
         // Small violet accent bar
         fill_rounded_rect(buf, bw, bh, Rect::new(x, y, 36, 4), 2, ACCENT);
         y += 14;
-        draw_text(buf, bw, bh, x, y, "INFINIGPU", TEXT_PRIMARY, 2);
+        draw_text(buf, bw, bh, x, y, "INFINIBAY CLIENT", TEXT_PRIMARY, 2);
         y += 22;
         draw_text(
             buf,
@@ -675,7 +675,7 @@ impl LauncherApp {
         fill_rect(buf, bw, bh, Rect::new(0, 0, bw as i32, header_h), CARD_BG);
         fill_rect(buf, bw, bh, Rect::new(0, header_h - 1, bw as i32, 1), BORDER_COLOR);
 
-        draw_text(buf, bw, bh, 24, 16, "INFINIGPU", TEXT_PRIMARY, 2);
+        draw_text(buf, bw, bh, 24, 16, "INFINIBAY CLIENT", TEXT_PRIMARY, 2);
         let subtitle = self
             .user
             .as_ref()
@@ -1310,7 +1310,7 @@ impl ApplicationHandler<LauncherEvent> for LauncherApp {
             return;
         }
         let attrs = Window::default_attributes()
-            .with_title("InfiniGPU Client - Sign In")
+            .with_title("Infinibay Client - Sign In")
             .with_inner_size(LogicalSize::new(880u32, 600u32));
         match event_loop.create_window(attrs) {
             Ok(win) => {
@@ -1350,7 +1350,7 @@ impl ApplicationHandler<LauncherEvent> for LauncherApp {
                         self.info_message = None;
                         self.mode = AppMode::VmPicker;
                         if let Some(win) = &self.window {
-                            win.set_title("InfiniGPU Client - Virtual Desktops");
+                            win.set_title("Infinibay Client - Virtual Desktops");
                         }
                         self.rescan_usb_devices();
                     }
@@ -1410,7 +1410,7 @@ impl ApplicationHandler<LauncherEvent> for LauncherApp {
                 if let Some(win) = &self.window {
                     win.set_visible(true);
                     win.focus_window();
-                    win.set_title("InfiniGPU Client - Virtual Desktops");
+                    win.set_title("Infinibay Client - Virtual Desktops");
                 }
                 self.rescan_usb_devices();
                 self.refresh_machines();

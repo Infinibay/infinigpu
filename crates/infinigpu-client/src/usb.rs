@@ -84,7 +84,7 @@ mod linux {
     use std::ffi::{c_char, c_int, c_long, c_uchar, c_void, CStr, CString};
     use std::ptr;
     use std::sync::atomic::{AtomicBool, Ordering};
-    use std::sync::{Arc, Condvar, Mutex};
+    use std::sync::{mpsc, Arc, Condvar, Mutex};
     use std::thread::{self, JoinHandle};
 
     pub use infinigpu_proto::MAX_USB_SLOTS;
@@ -364,10 +364,53 @@ mod linux {
         priv_ptr: *mut SlotPriv,
         writer: ClientWriter,
         stop: Arc<AtomicBool>,
+        host_data_tx: Option<mpsc::SyncSender<Vec<u8>>>,
+        host_data_thread: Option<JoinHandle<()>>,
         event_thread: Option<JoinHandle<()>>,
     }
 
     unsafe impl Send for ActiveSlot {}
+
+    /// RAII guard that frees `usbredirhost`, `libusb_context`, `SlotPriv`, and notifies
+    /// the host to detach if thread spawning fails during `attach()`.
+    struct UsbInitGuard {
+        slot: u8,
+        vid: u16,
+        pid: u16,
+        label: String,
+        ctx: *mut LibusbContext,
+        host: *mut UsbredirHost,
+        priv_ptr: *mut SlotPriv,
+        writer: ClientWriter,
+        armed: bool,
+    }
+
+    impl Drop for UsbInitGuard {
+        fn drop(&mut self) {
+            if !self.armed {
+                return;
+            }
+            unsafe {
+                if !self.host.is_null() {
+                    usbredirhost_close(self.host);
+                }
+                if !self.ctx.is_null() {
+                    libusb_exit(self.ctx);
+                }
+                if !self.priv_ptr.is_null() {
+                    drop(Box::from_raw(self.priv_ptr));
+                }
+            }
+            let detach_ctrl = UsbRedirControl {
+                slot: self.slot,
+                action: UsbRedirAction::Detach,
+                vendor_id: Some(self.vid),
+                product_id: Some(self.pid),
+                label: Some(self.label.clone()),
+            };
+            let _ = self.writer.send_usb_redir_control(&detach_ctrl);
+        }
+    }
 
     impl ActiveSlot {
         fn flush_writes_locked(host: *mut UsbredirHost) {
@@ -380,32 +423,29 @@ mod linux {
             }
         }
 
+        /// Enqueues incoming host USB data onto the slot's bounded worker queue so USB I/O
+        /// and libusb locks never block the main video receive loop.
         fn handle_host_data(&self, bytes: &[u8]) {
             if bytes.is_empty() {
                 return;
             }
-            unsafe {
-                let state = &*self.priv_ptr;
-                if let Ok(mut q) = state.read_queue.lock() {
-                    q.extend(bytes);
-                }
-            }
-            if let Ok(guard) = self.host.lock() {
-                if !guard.0.is_null() {
-                    let rc = unsafe { usbredirhost_read_guest_data(guard.0) };
-                    if rc < 0 {
-                        warn!(
-                            "usbredir[slot {}] read_guest_data returned {rc}",
-                            self.slot
-                        );
-                    }
-                    Self::flush_writes_locked(guard.0);
+            if let Some(tx) = &self.host_data_tx {
+                if tx.try_send(bytes.to_vec()).is_err() {
+                    debug!(
+                        "usbredir[slot {}] host data queue full/closed; dropping {} bytes",
+                        self.slot,
+                        bytes.len()
+                    );
                 }
             }
         }
 
         fn shutdown(&mut self) {
             self.stop.store(true, Ordering::SeqCst);
+            self.host_data_tx.take();
+            if let Some(handle) = self.host_data_thread.take() {
+                let _ = handle.join();
+            }
             if let Some(handle) = self.event_thread.take() {
                 let _ = handle.join();
             }
@@ -610,6 +650,18 @@ mod linux {
                 // Flush initial hello + device_connect packets immediately.
                 ActiveSlot::flush_writes_locked(host_ptr);
 
+                let mut init_guard = UsbInitGuard {
+                    slot,
+                    vid,
+                    pid,
+                    label: label.clone(),
+                    ctx,
+                    host: host_ptr,
+                    priv_ptr,
+                    writer: writer.clone(),
+                    armed: true,
+                };
+
                 let host_arc = Arc::new(Mutex::new(SendPtr(host_ptr)));
                 let stop = Arc::new(AtomicBool::new(false));
                 let thread_stop = Arc::clone(&stop);
@@ -617,7 +669,39 @@ mod linux {
                 let thread_ctx = SendPtr(ctx);
                 let thread_priv = SendPtr(priv_ptr);
 
-                let event_thread = thread::Builder::new()
+                let (host_data_tx, host_data_rx) = mpsc::sync_channel::<Vec<u8>>(64);
+                let rx_stop = Arc::clone(&stop);
+                let rx_host = Arc::clone(&host_arc);
+                let rx_priv = SendPtr(priv_ptr);
+
+                let host_data_thread = thread::Builder::new()
+                    .name(format!("infinigpu-usb-rx-{slot}"))
+                    .spawn(move || {
+                        let priv_wrap = rx_priv;
+                        while let Ok(bytes) = host_data_rx.recv() {
+                            if rx_stop.load(Ordering::Relaxed) {
+                                break;
+                            }
+                            let state = &*priv_wrap.0;
+                            if let Ok(mut q) = state.read_queue.lock() {
+                                q.extend(&bytes);
+                            }
+                            if let Ok(guard) = rx_host.lock() {
+                                if !guard.0.is_null() {
+                                    let rc = usbredirhost_read_guest_data(guard.0);
+                                    if rc < 0 {
+                                        warn!(
+                                            "usbredir[slot {slot}] read_guest_data returned {rc}"
+                                        );
+                                    }
+                                    ActiveSlot::flush_writes_locked(guard.0);
+                                }
+                            }
+                        }
+                    })
+                    .map_err(|e| format!("failed to spawn USB host-data thread: {e}"))?;
+
+                let event_thread = match thread::Builder::new()
                     .name(format!("infinigpu-usb-{slot}"))
                     .spawn(move || {
                         let ctx_ptr = thread_ctx;
@@ -643,8 +727,17 @@ mod linux {
                                 }
                             }
                         }
-                    })
-                    .map_err(|e| format!("failed to spawn USB event thread: {e}"))?;
+                    }) {
+                    Ok(h) => h,
+                    Err(e) => {
+                        stop.store(true, Ordering::SeqCst);
+                        drop(host_data_tx);
+                        let _ = host_data_thread.join();
+                        return Err(format!("failed to spawn USB event thread: {e}"));
+                    }
+                };
+
+                init_guard.armed = false;
 
                 info!(
                     "USB device {:04x}:{:04x} ({label}) attached to slot {slot}",
@@ -661,6 +754,8 @@ mod linux {
                     priv_ptr,
                     writer,
                     stop,
+                    host_data_tx: Some(host_data_tx),
+                    host_data_thread: Some(host_data_thread),
                     event_thread: Some(event_thread),
                 });
 

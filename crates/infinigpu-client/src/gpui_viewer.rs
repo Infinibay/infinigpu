@@ -2,7 +2,6 @@ use crate::audio::{list_input_devices, list_output_devices};
 use crate::cli::ClientConfig;
 use crate::config::{load_saved_config, save_client_config};
 use crate::decoder::DecodedFrame;
-use crate::dialogs::{pick_directory, pick_file};
 use crate::files::{
     upload_path_with_progress, DirShareEvent, DirShareWatcher, UploadProgress, FOLDER_TOO_LARGE_MSG,
 };
@@ -14,17 +13,17 @@ use crate::session::{
 use crate::stats::SessionReport;
 use crate::usb::{list_usb_devices, UsbDeviceInfo};
 use gpui::{
-    div, img, prelude::*, px, rgb, rgba, size, App, Bounds, Context, ExternalPaths, FocusHandle,
-    KeyDownEvent, KeyUpEvent, Modifiers, ModifiersChangedEvent, MouseButton, MouseDownEvent,
-    MouseMoveEvent, MouseUpEvent, NavigationDirection, ObjectFit, RenderImage, ScrollDelta,
-    ScrollEvent, SharedString, Subscription, TitlebarOptions, Window, WindowBounds,
-    WindowOptions,
+    div, img, prelude::*, px, rgb, rgba, size, App, Bounds, Context, CursorStyle, ExternalPaths,
+    FocusHandle, KeyDownEvent, KeyUpEvent, Modifiers, ModifiersChangedEvent, MouseButton,
+    MouseDownEvent, MouseMoveEvent, MouseUpEvent, NavigationDirection, ObjectFit,
+    PathPromptOptions, RenderImage, ScrollDelta, ScrollEvent, SharedString, Subscription,
+    TitlebarOptions, Window, WindowBounds, WindowOptions,
 };
 use gpui_platform::application;
 use image::{Frame as ImageFrame, RgbaImage};
-use infinigpu_proto::{InputEvent, MAX_USB_SLOTS};
+use infinigpu_proto::{CursorShapePacket, InputEvent, MAX_USB_SLOTS};
 use smallvec::smallvec;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::path::PathBuf;
 use std::pin::Pin;
@@ -85,8 +84,6 @@ enum UiBgEvent {
         outputs: Vec<String>,
         inputs: Vec<String>,
     },
-    FilePickedForUpload(PathBuf),
-    DirShareSelected(PathBuf),
     DirShareStatus(DirShareEvent),
     FileUploadedLocal(String),
     UploadProgress(UploadProgress),
@@ -94,9 +91,6 @@ enum UiBgEvent {
         cancel: Arc<AtomicBool>,
         toast: Option<String>,
     },
-    Toast(String),
-    ClearFilePicker,
-    ClearDirPicker,
     ReleaseGrab,
 }
 
@@ -221,6 +215,18 @@ pub(crate) fn gpui_key_to_xt_scancode(key: &str) -> Option<u32> {
         "f10" => 0x44,
         "f11" => 0x57,
         "f12" => 0x58,
+        "f13" => 0x64,
+        "f14" => 0x65,
+        "f15" => 0x66,
+        "f16" => 0x67,
+        "f17" => 0x68,
+        "f18" => 0x69,
+        "f19" => 0x6A,
+        "f20" => 0x6B,
+        "f21" => 0x6C,
+        "f22" => 0x6D,
+        "f23" => 0x6E,
+        "f24" => 0x76,
 
         // Number row
         "`" | "~" => 0x29,
@@ -294,11 +300,42 @@ pub(crate) fn gpui_key_to_xt_scancode(key: &str) -> Option<u32> {
         "down" => 0xD0,
         "right" => 0xCD,
 
-        // Modifiers (if delivered directly)
-        "shift" => 0x2A,
-        "control" => 0x1D,
-        "alt" => 0x38,
-        "platform" | "super" | "meta" => 0xDB,
+        // Numpad
+        "numlock" => 0x45,
+        "numpad0" => 0x52,
+        "numpad1" => 0x4F,
+        "numpad2" => 0x50,
+        "numpad3" => 0x51,
+        "numpad4" => 0x4B,
+        "numpad5" => 0x4C,
+        "numpad6" => 0x4D,
+        "numpad7" => 0x47,
+        "numpad8" => 0x48,
+        "numpad9" => 0x49,
+        "numpaddecimal" => 0x53,
+        "numpadadd" => 0x4E,
+        "numpadsubtract" => 0x4A,
+        "numpadmultiply" => 0x37,
+        "numpaddivide" => 0xB5,
+        "numpadenter" => 0x9C,
+        "numpadequal" => 0x59,
+
+        // System & International keys
+        "printscreen" | "snapshot" => 0xB7,
+        "scrolllock" => 0x46,
+        "pause" => 0xC5,
+        "contextmenu" | "menu" => 0xDD,
+        "intlbackslash" => 0x56,
+
+        // Modifiers (distinguish Left vs Right / AltGr)
+        "shift" | "shiftleft" | "lshift" => 0x2A,
+        "shiftright" | "rshift" => 0x36,
+        "control" | "controlleft" | "lcontrol" | "lctrl" => 0x1D,
+        "controlright" | "rcontrol" | "rctrl" => 0x9D,
+        "alt" | "altleft" | "lalt" => 0x38,
+        "altright" | "ralt" | "altgr" | "altgraph" => 0xB8,
+        "platform" | "super" | "meta" | "metaleft" | "lsuper" | "lmeta" => 0xDB,
+        "metaright" | "rsuper" | "rmeta" => 0xDC,
 
         _ => return None,
     };
@@ -385,14 +422,97 @@ struct GpuiViewer {
 
     // Input & resize tracking
     pressed_scancodes: HashSet<u32>,
+    key_to_scancode: HashMap<String, u32>,
     last_modifiers: Modifiers,
+    remote_cursor_visible: bool,
+    remote_cursor_image: Option<(Arc<RenderImage>, u16, u16, u16, u16)>,
+    last_cursor_pos: Option<(f32, f32)>,
+    viewport_size_shared: Arc<Mutex<(f64, f64)>>,
     scroll_accum_x: f64,
     scroll_accum_y: f64,
     pending_resize: Option<(Instant, u16, u16)>,
     last_sent_resize: Option<(u16, u16)>,
     locked_resolution: Option<(u16, u16)>,
     last_observed_canvas: Option<(u16, u16)>,
+    host_display_aspect: f64,
+    last_viewport_size: Option<(f32, f32)>,
+    last_aspect_snap: Option<(f32, f32, Instant)>,
     session_finished: bool,
+}
+
+fn cursor_packet_to_render_image(pkt: &CursorShapePacket) -> Option<Arc<RenderImage>> {
+    if pkt.width == 0 || pkt.height == 0 {
+        return None;
+    }
+    let expected = (pkt.width as usize)
+        .checked_mul(pkt.height as usize)?
+        .checked_mul(4)?;
+    if pkt.rgba.len() != expected {
+        return None;
+    }
+    // GPUI RenderImage expects BGRA8; swap R and B from wire RGBA8.
+    let mut bgra = pkt.rgba.clone();
+    for px in bgra.as_chunks_mut::<4>().0.iter_mut() {
+        px.swap(0, 2);
+    }
+    let img_buf = RgbaImage::from_raw(pkt.width as u32, pkt.height as u32, bgra)?;
+    Some(Arc::new(RenderImage::new(smallvec![ImageFrame::new(
+        img_buf
+    )])))
+}
+
+/// Computes the target window aspect ratio: uses `locked_resolution`'s aspect when a
+/// fixed resolution is locked, otherwise preserves the host monitor's aspect ratio.
+pub(crate) fn effective_window_aspect(
+    locked_resolution: Option<(u16, u16)>,
+    host_display_aspect: f64,
+) -> f64 {
+    if let Some((w, h)) = locked_resolution {
+        if w > 0 && h > 0 {
+            return (w as f64) / (h as f64);
+        }
+    }
+    if host_display_aspect.is_finite() && host_display_aspect > 0.1 {
+        host_display_aspect
+    } else {
+        16.0 / 9.0
+    }
+}
+
+/// Computes the largest centered `(x, y, w, h)` rectangle with `w / h == aspect`
+/// that fits inside `(container_w, container_h)`.
+fn fit_aspect_rect(container_w: f64, container_h: f64, aspect: f64) -> (f64, f64, f64, f64) {
+    let cw = container_w.max(1.0);
+    let ch = container_h.max(1.0);
+    let a = if aspect.is_finite() && aspect > 0.1 {
+        aspect
+    } else {
+        16.0 / 9.0
+    };
+    let (w, h) = if cw / ch > a {
+        let h = ch;
+        let w = (h * a).min(cw);
+        (w, h)
+    } else {
+        let w = cw;
+        let h = (w / a).min(ch);
+        (w, h)
+    };
+    let x = ((cw - w) * 0.5).max(0.0);
+    let y = ((ch - h) * 0.5).max(0.0);
+    (x, y, w.max(1.0), h.max(1.0))
+}
+
+fn detect_display_geometry(window: &Window, cx: &App) -> (f64, Option<(f32, f32)>) {
+    if let Some(disp) = window.display(cx) {
+        let b = disp.bounds();
+        let dw = f32::from(b.size.width);
+        let dh = f32::from(b.size.height);
+        if dw > 1.0 && dh > 1.0 {
+            return ((dw as f64) / (dh as f64), Some((dw, dh)));
+        }
+    }
+    (16.0 / 9.0, None)
 }
 
 impl GpuiViewer {
@@ -432,6 +552,7 @@ impl GpuiViewer {
         let saved_cfg = load_saved_config();
 
         let bounds_sub = cx.observe_window_bounds(window, |this, window, cx| {
+            this.enforce_window_aspect_ratio(window, cx);
             this.schedule_resize_from_window(window);
             cx.notify();
         });
@@ -537,6 +658,14 @@ impl GpuiViewer {
         })
         .detach();
 
+        let (init_aspect, _) = detect_display_geometry(window, cx);
+        let init_vp = window.viewport_size();
+        let init_vp_pair = (f32::from(init_vp.width), f32::from(init_vp.height));
+        let viewport_size_shared = Arc::new(Mutex::new((
+            init_vp_pair.0.max(1.0) as f64,
+            init_vp_pair.1.max(1.0) as f64,
+        )));
+
         let mut viewer = Self {
             vm_label,
             shared,
@@ -576,23 +705,50 @@ impl GpuiViewer {
             dir_picker_open: Arc::new(AtomicBool::new(false)),
             toast: None,
             pressed_scancodes: HashSet::new(),
+            key_to_scancode: HashMap::new(),
             last_modifiers: Modifiers::default(),
+            remote_cursor_visible: true,
+            remote_cursor_image: None,
+            last_cursor_pos: None,
+            viewport_size_shared: Arc::clone(&viewport_size_shared),
             scroll_accum_x: 0.0,
             scroll_accum_y: 0.0,
             pending_resize: None,
             last_sent_resize: None,
             locked_resolution: None,
             last_observed_canvas: None,
+            host_display_aspect: init_aspect,
+            last_viewport_size: Some(init_vp_pair),
+            last_aspect_snap: None,
             session_finished: false,
         };
 
         // Kick off an initial background USB scan so the menu is immediately populated.
         viewer.rescan_usb_devices();
-        // Wire input channel & optional tablet/stylus listener (no-op if unsupported).
+        // Wire input channel & optional tablet/stylus listener with aspect-ratio mapping.
         viewer.grabber.set_input_tx(viewer.input_tx.clone());
-        viewer
-            .grabber
-            .start_tablet_listener(window, viewer.input_tx.clone());
+        let stylus_shared = Arc::clone(&viewer.shared);
+        let stylus_vp = Arc::clone(&viewport_size_shared);
+        let stylus_mapper: crate::grab::StylusCoordMapper = Arc::new(move |sx, sy| {
+            let (cw, ch) = stylus_vp.lock().map(|g| *g).unwrap_or((1280.0, 720.0));
+            let (sw, sh) = stylus_shared
+                .stream_size
+                .lock()
+                .map(|g| *g)
+                .unwrap_or((1280, 720));
+            let stream_aspect = (sw.max(1) as f64) / (sh.max(1) as f64);
+            let (img_x, img_y, img_w, img_h) = fit_aspect_rect(cw, ch, stream_aspect);
+            let rel_x = ((sx - img_x) / img_w).clamp(0.0, 1.0);
+            let rel_y = ((sy - img_y) / img_h).clamp(0.0, 1.0);
+            let mx = (rel_x * sw.saturating_sub(1) as f64).round() as i32;
+            let my = (rel_y * sh.saturating_sub(1) as f64).round() as i32;
+            (mx, my)
+        });
+        viewer.grabber.start_tablet_listener_with_mapper(
+            window,
+            viewer.input_tx.clone(),
+            Some(stylus_mapper),
+        );
         // Sync initial viewport size once connected (important on Wayland/Niri when opened tiled).
         viewer.schedule_resize_from_window(window);
         viewer
@@ -638,18 +794,35 @@ impl GpuiViewer {
                     dirty = true;
                 }
                 ViewerSignal::UpdateTitle(title) => {
-                    if !title.contains("Reconnecting") && !title.contains("Connecting") {
+                    if title.contains("Reconnecting") || title.contains("Connection failed") {
+                        self.connected = false;
+                    } else if !title.contains("Connecting") {
                         self.connected = true;
-                        // Resync mute flag after a fresh reconnect creates a new AudioPlayer.
+                        // Resync mute and mic flags after a fresh reconnect creates new audio handles.
                         if let Ok(guard) = self.shared.audio.lock() {
                             if let Some(audio) = guard.as_ref() {
                                 self.audio_muted = audio.is_muted();
+                            }
+                        }
+                        if let Ok(guard) = self.shared.mic.lock() {
+                            if let Some(mic) = guard.as_ref() {
+                                self.mic_enabled = mic.is_enabled();
                             }
                         }
                     }
                     dirty = true;
                 }
                 ViewerSignal::StatusNotice(msg) => {
+                    // Sync mic button state if microphone failed to initialize on background thread.
+                    if msg.starts_with("Microphone unavailable:") {
+                        if let Ok(guard) = self.shared.mic.lock() {
+                            if let Some(mic) = guard.as_ref() {
+                                self.mic_enabled = mic.is_enabled();
+                            } else {
+                                self.mic_enabled = false;
+                            }
+                        }
+                    }
                     // Suppress the old keyboard-only shortcut hint in the GPUI toolbar viewer,
                     // and avoid per-file toast spam while uploading or syncing a folder.
                     let is_file_ack_spam = msg.starts_with("Uploaded ")
@@ -667,7 +840,23 @@ impl GpuiViewer {
                     self.record_recent_upload(guest_path);
                     dirty = true;
                 }
-                ViewerSignal::CursorShape(_) => {}
+                ViewerSignal::CursorShape(pkt) => {
+                    self.remote_cursor_visible = pkt.visible;
+                    if pkt.visible && pkt.width > 0 && pkt.height > 0 {
+                        if let Some(render_img) = cursor_packet_to_render_image(&pkt) {
+                            self.remote_cursor_image = Some((
+                                render_img,
+                                pkt.width,
+                                pkt.height,
+                                pkt.hotspot_x,
+                                pkt.hotspot_y,
+                            ));
+                        }
+                    } else if !pkt.visible {
+                        self.remote_cursor_image = None;
+                    }
+                    dirty = true;
+                }
                 ViewerSignal::ReleaseGrab => {
                     if self.grabber.is_active() || self.grabber.is_mouse_active() {
                         self.release_all_keys();
@@ -690,12 +879,6 @@ impl GpuiViewer {
                 UiBgEvent::UsbDevicesScanned(devs) => {
                     self.usb_devices = devs;
                     self.usb_scanning = false;
-                }
-                UiBgEvent::FilePickedForUpload(path) => {
-                    self.start_file_upload(path);
-                }
-                UiBgEvent::DirShareSelected(dir) => {
-                    self.start_dir_share(dir);
                 }
                 UiBgEvent::DirShareStatus(ev) => {
                     self.handle_dir_share_event(ev);
@@ -720,15 +903,6 @@ impl GpuiViewer {
                     if let Some(msg) = toast {
                         self.show_toast(msg);
                     }
-                }
-                UiBgEvent::Toast(msg) => {
-                    self.show_toast(msg);
-                }
-                UiBgEvent::ClearFilePicker => {
-                    self.file_picker_open.store(false, Ordering::Release);
-                }
-                UiBgEvent::ClearDirPicker => {
-                    self.dir_picker_open.store(false, Ordering::Release);
                 }
                 UiBgEvent::ReleaseGrab => {
                     if self.grabber.is_active() || self.grabber.is_mouse_active() {
@@ -768,17 +942,42 @@ impl GpuiViewer {
 
     fn sync_host_clipboard(&self) {
         let clipboard = Arc::clone(&self.shared.clipboard);
+        let writer_slot = Arc::clone(&self.shared.writer);
         let tx = self.input_tx.clone();
         let _ = thread::Builder::new()
             .name("infinigpu-clip-sync".into())
             .spawn(move || {
-                if let Some(text) = clipboard.poll_host_change() {
-                    let _ = tx.send(InputEvent::Clipboard { text });
-                }
+                Self::send_host_clipboard_payload(&clipboard, &writer_slot, &tx);
             });
     }
 
+    fn sync_host_clipboard_before_paste(&self) {
+        Self::send_host_clipboard_payload(
+            &self.shared.clipboard,
+            &self.shared.writer,
+            &self.input_tx,
+        );
+    }
+
+    fn send_host_clipboard_payload(
+        clipboard: &crate::clipboard::ClipboardSync,
+        writer_slot: &Arc<Mutex<Option<crate::protocol::ClientWriter>>>,
+        input_tx: &mpsc::Sender<InputEvent>,
+    ) {
+        let Some(payload) = clipboard.poll_host_payload() else {
+            return;
+        };
+        if payload.mime == "text/plain" {
+            if let Ok(text) = String::from_utf8(payload.data) {
+                let _ = input_tx.send(InputEvent::Clipboard { text });
+            }
+        } else if let Some(writer) = writer_slot.lock().ok().and_then(|g| g.clone()) {
+            let _ = writer.send_clipboard_data(&payload);
+        }
+    }
+
     fn release_all_keys(&mut self) {
+        self.key_to_scancode.clear();
         let held: Vec<u32> = self.pressed_scancodes.drain().collect();
         for scancode in held {
             self.send_input(InputEvent::Key {
@@ -802,15 +1001,96 @@ impl GpuiViewer {
             .unwrap_or(false)
     }
 
+    fn enforce_window_aspect_ratio(&mut self, window: &mut Window, cx: &App) {
+        let (host_aspect, disp_bounds) = detect_display_geometry(window, cx);
+        self.host_display_aspect = host_aspect;
+        let aspect = effective_window_aspect(self.locked_resolution, host_aspect);
+
+        let vp = window.viewport_size();
+        let cur_w = f32::from(vp.width);
+        let cur_h = f32::from(vp.height);
+        if let Ok(mut vp_shared) = self.viewport_size_shared.lock() {
+            *vp_shared = (cur_w.max(1.0) as f64, cur_h.max(1.0) as f64);
+        }
+        if cur_w < 1.0 || cur_h < 1.0 {
+            return;
+        }
+        if window.is_fullscreen() {
+            self.last_viewport_size = Some((cur_w, cur_h));
+            return;
+        }
+
+        let expected_h = (cur_w as f64 / aspect) as f32;
+        if (cur_h - expected_h).abs() <= 2.0 {
+            self.last_viewport_size = Some((cur_w, cur_h));
+            return;
+        }
+
+        // Guard against fighting a tiling compositor (e.g. Niri) that rejects our aspect snap.
+        if let Some((sw, sh, at)) = self.last_aspect_snap {
+            if (sw - cur_w).abs() <= 2.0
+                && (sh - cur_h).abs() <= 2.0
+                && at.elapsed() < Duration::from_millis(400)
+            {
+                self.last_viewport_size = Some((cur_w, cur_h));
+                return;
+            }
+        }
+
+        let (prev_w, prev_h) = self.last_viewport_size.unwrap_or((cur_w, cur_h));
+        let dw = (cur_w - prev_w).abs();
+        let dh = (cur_h - prev_h).abs();
+
+        let (max_w, max_h) = disp_bounds
+            .map(|(w, h)| ((w - 16.0).max(640.0), (h - 48.0).max(360.0)))
+            .unwrap_or((3840.0, 2160.0));
+        let min_w = 640.0_f32;
+        let min_h = (min_w as f64 / aspect).round().max(360.0) as f32;
+
+        let (mut new_w, mut new_h) = if dw >= dh {
+            let w = cur_w.clamp(min_w, max_w);
+            let h = (w as f64 / aspect).round() as f32;
+            (w, h)
+        } else {
+            let h = cur_h.clamp(min_h, max_h);
+            let w = (h as f64 * aspect).round() as f32;
+            (w, h)
+        };
+
+        if new_h > max_h {
+            new_h = max_h;
+            new_w = (new_h as f64 * aspect).round() as f32;
+        }
+        if new_w > max_w {
+            new_w = max_w;
+            new_h = (new_w as f64 / aspect).round() as f32;
+        }
+        if new_w < min_w {
+            new_w = min_w;
+            new_h = (new_w as f64 / aspect).round() as f32;
+        }
+        if new_h < min_h {
+            new_h = min_h;
+            new_w = (new_h as f64 * aspect).round() as f32;
+        }
+
+        self.last_aspect_snap = Some((cur_w, cur_h, Instant::now()));
+        self.last_viewport_size = Some((new_w, new_h));
+        window.resize(size(px(new_w), px(new_h)));
+    }
+
     fn window_canvas_dimensions(&self, window: &Window) -> Option<(u16, u16)> {
         let vp = window.viewport_size();
-        let raw_w = f32::from(vp.width);
-        let raw_h = f32::from(vp.height);
+        let raw_w = f32::from(vp.width) as f64;
+        let raw_h = (f32::from(vp.height) - self.canvas_top_offset()) as f64;
         if raw_w < 1.0 || raw_h < 1.0 {
             return None;
         }
-        let h = (raw_h - self.canvas_top_offset()).max(1.0);
-        Some(clamp_even_dimensions(raw_w.round() as u32, h.round() as u32))
+        let (_, _, fit_w, fit_h) = fit_aspect_rect(raw_w, raw_h, self.host_display_aspect);
+        Some(clamp_even_dimensions(
+            fit_w.round() as u32,
+            fit_h.round() as u32,
+        ))
     }
 
     fn schedule_resize_from_window(&mut self, window: &Window) {
@@ -837,8 +1117,9 @@ impl GpuiViewer {
         }
     }
 
-    fn enable_fit_window(&mut self, window: &Window) {
+    fn enable_fit_window(&mut self, window: &mut Window, cx: &App) {
         self.locked_resolution = None;
+        self.enforce_window_aspect_ratio(window, cx);
         if let Some((w, h)) = self.window_canvas_dimensions(window) {
             self.last_observed_canvas = Some((w, h));
             self.send_resize_now(w, h);
@@ -849,9 +1130,10 @@ impl GpuiViewer {
         }
     }
 
-    fn set_locked_resolution(&mut self, width: u16, height: u16) {
+    fn set_locked_resolution(&mut self, width: u16, height: u16, window: &mut Window, cx: &App) {
         let (w, h) = clamp_even_dimensions(width as u32, height as u32);
         self.locked_resolution = Some((w, h));
+        self.enforce_window_aspect_ratio(window, cx);
         self.send_resize_now(w, h);
         self.show_toast(format!("Resolution set to {w}×{h}"));
     }
@@ -861,8 +1143,8 @@ impl GpuiViewer {
         let top_offset = self.canvas_top_offset();
         let canvas_w = f32::from(vp.width).max(1.0) as f64;
         let canvas_h = (f32::from(vp.height) - top_offset).max(1.0) as f64;
-        let local_x = (f32::from(pos.x) as f64).clamp(0.0, canvas_w);
-        let local_y = ((f32::from(pos.y) - top_offset) as f64).clamp(0.0, canvas_h);
+        let local_x = f32::from(pos.x) as f64;
+        let local_y = (f32::from(pos.y) - top_offset) as f64;
 
         let (sw, sh) = self
             .shared
@@ -870,8 +1152,12 @@ impl GpuiViewer {
             .lock()
             .map(|g| *g)
             .unwrap_or((1280, 720));
-        let mx = ((local_x / canvas_w) * sw as f64).clamp(0.0, sw as f64) as i32;
-        let my = ((local_y / canvas_h) * sh as f64).clamp(0.0, sh as f64) as i32;
+        let stream_aspect = (sw.max(1) as f64) / (sh.max(1) as f64);
+        let (img_x, img_y, img_w, img_h) = fit_aspect_rect(canvas_w, canvas_h, stream_aspect);
+        let rel_x = ((local_x - img_x) / img_w).clamp(0.0, 1.0);
+        let rel_y = ((local_y - img_y) / img_h).clamp(0.0, 1.0);
+        let mx = (rel_x * sw.saturating_sub(1) as f64).round() as i32;
+        let my = (rel_y * sh.saturating_sub(1) as f64).round() as i32;
         (mx, my)
     }
 
@@ -928,25 +1214,36 @@ impl GpuiViewer {
         self.show_toast("Transfer cancelled");
     }
 
-    fn trigger_file_upload_picker(&mut self) {
+    fn trigger_file_upload_picker(&mut self, cx: &mut Context<Self>) {
         if self.file_picker_open.swap(true, Ordering::AcqRel) {
             return;
         }
-        let tx = self.ui_bg_tx.clone();
-        let _ = thread::Builder::new()
-            .name("infinigpu-file-picker".into())
-            .spawn(move || {
-                match pick_file("Upload File to VM (/mnt/client-share)") {
-                    Ok(Some(path)) => {
-                        let _ = tx.send(UiBgEvent::FilePickedForUpload(path));
+        let rx = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some("Upload File to VM (/mnt/client-share)".into()),
+        });
+        let flag = Arc::clone(&self.file_picker_open);
+        cx.spawn(async move |this, cx| {
+            let outcome = rx.await;
+            flag.store(false, Ordering::Release);
+            let _ = this.update(cx, |viewer, cx| {
+                match outcome {
+                    Ok(Ok(Some(paths))) => {
+                        if let Some(path) = paths.into_iter().next() {
+                            viewer.start_file_upload(path);
+                        }
                     }
-                    Ok(None) => {}
-                    Err(e) => {
-                        let _ = tx.send(UiBgEvent::Toast(format!("File picker error: {e}")));
+                    Ok(Ok(None)) | Err(_) => {}
+                    Ok(Err(e)) => {
+                        viewer.show_toast(format!("File picker error: {e}"));
                     }
                 }
-                let _ = tx.send(UiBgEvent::ClearFilePicker);
+                cx.notify();
             });
+        })
+        .detach();
     }
 
     fn start_file_upload(&mut self, path: PathBuf) {
@@ -1001,33 +1298,43 @@ impl GpuiViewer {
             });
     }
 
-    fn trigger_dir_share_picker(&mut self) {
+    fn trigger_dir_share_picker(&mut self, cx: &mut Context<Self>) {
         if self.dir_picker_open.swap(true, Ordering::AcqRel) {
             return;
         }
-        let tx = self.ui_bg_tx.clone();
-        let _ = thread::Builder::new()
-            .name("infinigpu-dir-picker".into())
-            .spawn(move || {
-                match pick_directory("Select Local Folder to Share with VM") {
-                    Ok(Some(dir)) => {
-                        let _ = tx.send(UiBgEvent::DirShareSelected(dir));
+        let rx = cx.prompt_for_paths(PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: Some("Select Local Folder to Share with VM".into()),
+        });
+        let flag = Arc::clone(&self.dir_picker_open);
+        cx.spawn(async move |this, cx| {
+            let outcome = rx.await;
+            flag.store(false, Ordering::Release);
+            let _ = this.update(cx, |viewer, cx| {
+                match outcome {
+                    Ok(Ok(Some(paths))) => {
+                        if let Some(dir) = paths.into_iter().next() {
+                            viewer.start_dir_share(dir);
+                        }
                     }
-                    Ok(None) => {}
-                    Err(e) => {
-                        let _ = tx.send(UiBgEvent::Toast(format!("Folder picker error: {e}")));
+                    Ok(Ok(None)) | Err(_) => {}
+                    Ok(Err(e)) => {
+                        viewer.show_toast(format!("Folder picker error: {e}"));
                     }
                 }
-                let _ = tx.send(UiBgEvent::ClearDirPicker);
+                cx.notify();
             });
+        })
+        .detach();
     }
 
     fn start_dir_share(&mut self, dir: PathBuf) {
-        let writer = self.shared.writer.lock().ok().and_then(|g| g.clone());
-        let Some(writer) = writer else {
+        if !self.is_writer_ready() {
             self.show_toast("Cannot share folder: not connected to VM");
             return;
-        };
+        }
         // Stop any existing watcher before starting the new one.
         if let Some((_prev_dir, prev_watcher)) = self.active_dir_share.take() {
             prev_watcher.cancel();
@@ -1036,10 +1343,10 @@ impl GpuiViewer {
                 .spawn(move || drop(prev_watcher));
         }
         let tx = self.ui_bg_tx.clone();
-        let watcher = DirShareWatcher::start_with_events(
+        let watcher = DirShareWatcher::start_with_shared_writer(
             dir.clone(),
             Arc::clone(&self.shared.transfer_id),
-            writer,
+            Arc::clone(&self.shared.writer),
             move |ev| {
                 let _ = tx.send(UiBgEvent::DirShareStatus(ev));
             },
@@ -1305,10 +1612,17 @@ impl GpuiViewer {
         self.show_toast(format!("Microphone: {label}"));
     }
 
-    fn toggle_relative_mouse(&mut self) {
+    fn toggle_relative_mouse(&mut self, window: &Window) {
         let next = !self.grabber.is_relative_mouse();
         self.grabber.set_relative_mouse(next);
         self.shared.relative_mouse.store(next, Ordering::Relaxed);
+        if self.grabber.is_mouse_active() {
+            // Re-acquire pointer constraint so Wayland switches between confine_pointer and lock_pointer.
+            self.grabber.release_mouse_handles();
+            let _ = self
+                .grabber
+                .acquire_mouse_handles_with_input(window, self.input_tx.clone());
+        }
         self.show_toast(if next {
             "Relative mouse enabled (FPS / 3D mode)"
         } else {
@@ -1408,10 +1722,35 @@ impl GpuiViewer {
             return;
         }
 
-        if self.popover != ActivePopover::None {
+        // F11 (when not grabbed) or Ctrl+Alt+F: toggle fullscreen
+        if (key_lower == "f11" && !self.grabber.is_active())
+            || (mods.control && mods.alt && key_lower == "f")
+        {
+            window.toggle_fullscreen();
+            cx.notify();
             return;
         }
+
+        if self.popover != ActivePopover::None {
+            self.release_all_keys();
+            return;
+        }
+
+        // Sync host clipboard right before forwarding Ctrl+V / Cmd+V / Shift+Insert
+        // so text and PNG images are already in the guest clipboard when paste triggers.
+        if !ev.is_held
+            && (((mods.control || mods.platform) && key_lower == "v")
+                || (mods.shift && key_lower == "insert"))
+        {
+            self.sync_host_clipboard_before_paste();
+        }
+
         if let Some(scancode) = gpui_key_to_xt_scancode(&key_lower) {
+            // Deduplicate OS auto-repeat events; the guest OS handles key repeat natively.
+            if ev.is_held || self.pressed_scancodes.contains(&scancode) {
+                return;
+            }
+            self.key_to_scancode.insert(key_lower, scancode);
             self.pressed_scancodes.insert(scancode);
             self.send_input(InputEvent::Key {
                 scancode,
@@ -1421,16 +1760,19 @@ impl GpuiViewer {
     }
 
     fn handle_key_up(&mut self, ev: &KeyUpEvent, _window: &mut Window, _cx: &mut Context<Self>) {
-        if self.popover != ActivePopover::None {
-            return;
-        }
         let key_lower = ev.keystroke.key.to_ascii_lowercase();
-        if let Some(scancode) = gpui_key_to_xt_scancode(&key_lower) {
-            self.pressed_scancodes.remove(&scancode);
-            self.send_input(InputEvent::Key {
-                scancode,
-                pressed: false,
-            });
+        let scancode = self
+            .key_to_scancode
+            .remove(&key_lower)
+            .or_else(|| gpui_key_to_xt_scancode(&key_lower));
+        if let Some(scancode) = scancode {
+            // Always release a key that was previously pressed, even if a popover opened meanwhile.
+            if self.pressed_scancodes.remove(&scancode) || self.popover == ActivePopover::None {
+                self.send_input(InputEvent::Key {
+                    scancode,
+                    pressed: false,
+                });
+            }
         }
     }
 
@@ -1476,6 +1818,7 @@ impl GpuiViewer {
     ) {
         let pos_x = f32::from(ev.position.x);
         let pos_y = f32::from(ev.position.y);
+        self.last_cursor_pos = Some((pos_x, pos_y));
         let win_w = f32::from(window.viewport_size().width);
         let near_center = (pos_x - win_w * 0.5).abs() <= 420.0;
         let was_over = self.cursor_over_bar;
@@ -1483,11 +1826,15 @@ impl GpuiViewer {
         if pos_y <= BAR_REVEAL_ZONE_Y && self.bar_collapsed {
             self.touch_bar();
             cx.notify();
-        } else if self.cursor_over_bar {
-            self.last_bar_activity = Instant::now();
-        } else if was_over && !self.cursor_over_bar {
+        } else if self.cursor_over_bar || was_over {
             self.last_bar_activity = Instant::now();
         }
+
+        let want_hidden = !self.cursor_over_bar
+            && self.popover == ActivePopover::None
+            && (!self.remote_cursor_visible
+                || (self.grabber.is_mouse_active() && self.grabber.is_relative_mouse()));
+        self.grabber.set_cursor_hidden(window, want_hidden);
 
         if self.popover != ActivePopover::None {
             return;
@@ -1515,12 +1862,14 @@ impl GpuiViewer {
             cx.notify();
             return;
         }
-        let (x, y) = self.map_point_to_stream(ev.position, window);
-        self.send_input(InputEvent::MouseMove {
-            x,
-            y,
-            absolute: true,
-        });
+        if !(self.grabber.is_mouse_active() && self.grabber.is_relative_mouse()) {
+            let (x, y) = self.map_point_to_stream(ev.position, window);
+            self.send_input(InputEvent::MouseMove {
+                x,
+                y,
+                absolute: true,
+            });
+        }
         self.send_input(InputEvent::MouseButton {
             button: mouse_button_to_proto(ev.button),
             pressed: true,
@@ -2070,8 +2419,8 @@ impl GpuiViewer {
                                     rgb(TEXT_SECONDARY)
                                 })
                                 .hover(|s| s.bg(rgb(BG_HOVER)).text_color(rgb(TEXT_PRIMARY)))
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.toggle_relative_mouse();
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.toggle_relative_mouse(window);
                                     cx.notify();
                                 }))
                                 .child("Rel"),
@@ -2613,7 +2962,9 @@ impl GpuiViewer {
                     .border_color(rgb(BORDER_SUBTLE))
                     .text_xs()
                     .text_color(rgb(TEXT_MUTED))
-                    .child("Supports Xbox/PS controllers, USB headsets, flash drives (max 2 devices)"),
+                    .child(format!(
+                        "Supports Xbox/PS controllers, USB headsets, flash drives (max {MAX_USB_SLOTS} devices)"
+                    )),
             )
     }
 
@@ -2695,7 +3046,7 @@ impl GpuiViewer {
                             .text_center()
                             .hover(|s| s.bg(rgb(ACCENT_PURPLE_HOVER)))
                             .on_click(cx.listener(|this, _, _, cx| {
-                                this.trigger_file_upload_picker();
+                                this.trigger_file_upload_picker(cx);
                                 cx.notify();
                             }))
                             .child("Upload File to VM…"),
@@ -2717,7 +3068,7 @@ impl GpuiViewer {
                             .text_center()
                             .hover(|s| s.bg(rgb(BG_HOVER)))
                             .on_click(cx.listener(|this, _, _, cx| {
-                                this.trigger_dir_share_picker();
+                                this.trigger_dir_share_picker(cx);
                                 cx.notify();
                             }))
                             .child("Share Local Folder…"),
@@ -2969,6 +3320,7 @@ impl GpuiViewer {
                                 let active = sel_out.is_none();
                                 div()
                                     .id("audio-out-default")
+                                    .flex_shrink_0()
                                     .w_full()
                                     .px_2p5()
                                     .py(px(6.0))
@@ -2999,6 +3351,7 @@ impl GpuiViewer {
                                 let dev_click = dev.clone();
                                 div()
                                     .id(("audio-out-dev", idx))
+                                    .flex_shrink_0()
                                     .w_full()
                                     .px_2p5()
                                     .py(px(6.0))
@@ -3060,6 +3413,7 @@ impl GpuiViewer {
                                 let active = sel_in.is_none();
                                 div()
                                     .id("audio-in-default")
+                                    .flex_shrink_0()
                                     .w_full()
                                     .px_2p5()
                                     .py(px(6.0))
@@ -3090,6 +3444,7 @@ impl GpuiViewer {
                                 let dev_click = dev.clone();
                                 div()
                                     .id(("audio-in-dev", idx))
+                                    .flex_shrink_0()
                                     .w_full()
                                     .px_2p5()
                                     .py(px(6.0))
@@ -3222,7 +3577,7 @@ impl GpuiViewer {
                         }
                     })
                     .on_click(cx.listener(|this, _, window, cx| {
-                        this.enable_fit_window(window);
+                        this.enable_fit_window(window, cx);
                         this.popover = ActivePopover::None;
                         cx.notify();
                     }))
@@ -3348,8 +3703,8 @@ impl GpuiViewer {
                                     rgb(BG_HOVER)
                                 })
                             })
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.set_locked_resolution(w, h);
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.set_locked_resolution(w, h, window, cx);
                                 this.popover = ActivePopover::None;
                                 cx.notify();
                             }))
@@ -3406,11 +3761,12 @@ impl GpuiViewer {
         let progress = self.upload_progress.clone();
         let (title_line, pct_opt) = if uploading {
             if let Some(ref p) = progress {
-                let pct = if p.total_bytes > 0 {
-                    ((p.bytes_sent.saturating_mul(100)) / p.total_bytes).min(100)
-                } else {
-                    0
-                };
+                let pct = p
+                    .bytes_sent
+                    .saturating_mul(100)
+                    .checked_div(p.total_bytes)
+                    .map(|v| v.min(100))
+                    .unwrap_or(0);
                 let mb = p.total_bytes as f64 / (1024.0 * 1024.0);
                 let size_str = if mb >= 1.0 {
                     format!("{mb:.1} MB")
@@ -3535,6 +3891,19 @@ impl Render for GpuiViewer {
             .filter(|(_, exp)| self.uploading_active || Instant::now() < *exp)
             .map(|(m, _)| m.clone());
 
+        let last_error = self
+            .shared
+            .last_error
+            .lock()
+            .ok()
+            .and_then(|g| g.clone());
+        let show_status_overlay =
+            self.current_render_image.is_none() || !self.connected || self.session_finished;
+        let show_custom_cursor = self.remote_cursor_visible
+            && self.grabber.is_cursor_hidden()
+            && !self.cursor_over_bar
+            && self.popover == ActivePopover::None;
+
         let video_surface = div()
             .id("vm-video-surface")
             .relative()
@@ -3543,6 +3912,7 @@ impl Render for GpuiViewer {
             .h_full()
             .overflow_hidden()
             .bg(rgb(BG_APP))
+            .cursor(CursorStyle::Arrow)
             .flex()
             .items_center()
             .justify_center()
@@ -3550,9 +3920,25 @@ impl Render for GpuiViewer {
             .on_mouse_down(MouseButton::Left, cx.listener(Self::handle_canvas_mouse_down))
             .on_mouse_down(MouseButton::Right, cx.listener(Self::handle_canvas_mouse_down))
             .on_mouse_down(MouseButton::Middle, cx.listener(Self::handle_canvas_mouse_down))
+            .on_mouse_down(
+                MouseButton::Navigate(NavigationDirection::Back),
+                cx.listener(Self::handle_canvas_mouse_down),
+            )
+            .on_mouse_down(
+                MouseButton::Navigate(NavigationDirection::Forward),
+                cx.listener(Self::handle_canvas_mouse_down),
+            )
             .on_mouse_up(MouseButton::Left, cx.listener(Self::handle_canvas_mouse_up))
             .on_mouse_up(MouseButton::Right, cx.listener(Self::handle_canvas_mouse_up))
             .on_mouse_up(MouseButton::Middle, cx.listener(Self::handle_canvas_mouse_up))
+            .on_mouse_up(
+                MouseButton::Navigate(NavigationDirection::Back),
+                cx.listener(Self::handle_canvas_mouse_up),
+            )
+            .on_mouse_up(
+                MouseButton::Navigate(NavigationDirection::Forward),
+                cx.listener(Self::handle_canvas_mouse_up),
+            )
             .on_scroll(cx.listener(Self::handle_canvas_scroll))
             .on_drop(cx.listener(|this, paths: &ExternalPaths, _, cx| {
                 this.touch_bar();
@@ -3563,21 +3949,59 @@ impl Render for GpuiViewer {
                 el.child(
                     img(render_img)
                         .size_full()
-                        .object_fit(ObjectFit::Fill),
+                        .object_fit(ObjectFit::Contain),
                 )
             })
-            .when(self.current_render_image.is_none(), |el| {
-                let last_error = self
-                    .shared
-                    .last_error
-                    .lock()
-                    .ok()
-                    .and_then(|g| g.clone());
+            .when(show_custom_cursor, |el| {
+                if let (Some((ref cur_img, cw, ch, hx, hy)), Some((px_x, px_y))) =
+                    (&self.remote_cursor_image, self.last_cursor_pos)
+                {
+                    el.child(
+                        div()
+                            .absolute()
+                            .left(px(px_x - *hx as f32))
+                            .top(px(px_y - *hy as f32))
+                            .w(px(*cw as f32))
+                            .h(px(*ch as f32))
+                            .child(img(Arc::clone(cur_img)).size_full()),
+                    )
+                } else {
+                    el
+                }
+            })
+            .when(show_status_overlay, |el| {
+                let has_frame = self.current_render_image.is_some();
+                let heading = if self.session_finished {
+                    format!("Disconnected from {}", self.vm_label)
+                } else if has_frame {
+                    format!("Reconnecting to {}…", self.vm_label)
+                } else {
+                    format!("Connecting to {}…", self.vm_label)
+                };
+                let subtitle = if last_error.is_some() {
+                    if self.session_finished {
+                        "Session ended"
+                    } else {
+                        "Connection interrupted — retrying automatically"
+                    }
+                } else if has_frame {
+                    "Restoring GPU stream"
+                } else {
+                    "Waiting for first GPU video frame"
+                };
                 el.child(
                     div()
+                        .absolute()
+                        .inset_0()
+                        .bg(if has_frame {
+                            rgba(0x0c0e14b8)
+                        } else {
+                            rgba(0x0c0e1400)
+                        })
                         .flex()
                         .flex_col()
                         .items_center()
+                        .justify_center()
                         .gap_3()
                         .px_6()
                         .child(
@@ -3591,17 +4015,13 @@ impl Render for GpuiViewer {
                                         .text_base()
                                         .font_weight(gpui::FontWeight::SEMIBOLD)
                                         .text_color(rgb(TEXT_PRIMARY))
-                                        .child(format!("Connecting to {}…", self.vm_label)),
+                                        .child(heading),
                                 )
                                 .child(
                                     div()
                                         .text_xs()
                                         .text_color(rgb(TEXT_MUTED))
-                                        .child(if last_error.is_some() {
-                                            "Connection encountered an error"
-                                        } else {
-                                            "Waiting for first GPU video frame"
-                                        }),
+                                        .child(subtitle),
                                 ),
                         )
                         .when_some(last_error, |col, err| {
@@ -3723,10 +4143,8 @@ pub fn run_gpui_viewer_with_report(cfg: ClientConfig) -> Result<SessionReport, S
         worker_handle: Some(worker_handle),
     }));
 
-    let init_w = cfg.width.unwrap_or(1280) as f32;
-    let init_h = cfg.height.unwrap_or(720) as f32;
     let title_label = cfg.vm_name.as_deref().unwrap_or(&cfg.vm_id);
-    let window_title: SharedString = format!("InfiniGPU — {title_label}").into();
+    let window_title: SharedString = format!("Infinibay Client — {title_label}").into();
 
     let signal_rx_holder = Arc::new(Mutex::new(Some(signal_rx)));
     let wakeup_for_app = Arc::clone(&wakeup);
@@ -3744,6 +4162,27 @@ pub fn run_gpui_viewer_with_report(cfg: ClientConfig) -> Result<SessionReport, S
         })
         .detach();
 
+        let (init_w, init_h) = match (cfg_for_app.width, cfg_for_app.height) {
+            (Some(w), Some(h)) => (w as f32, h as f32),
+            _ => {
+                let aspect = cx
+                    .primary_display()
+                    .map(|d| {
+                        let b = d.bounds();
+                        let dw = f32::from(b.size.width) as f64;
+                        let dh = f32::from(b.size.height) as f64;
+                        if dw > 1.0 && dh > 1.0 {
+                            dw / dh
+                        } else {
+                            16.0 / 9.0
+                        }
+                    })
+                    .unwrap_or(16.0 / 9.0);
+                let w = 1280.0_f64;
+                let h = (w / aspect).round().max(480.0);
+                (w as f32, h as f32)
+            }
+        };
         let bounds = Bounds::centered(None, size(px(init_w), px(init_h)), cx);
         let options = WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
@@ -3751,8 +4190,8 @@ pub fn run_gpui_viewer_with_report(cfg: ClientConfig) -> Result<SessionReport, S
                 title: Some(window_title.clone()),
                 ..Default::default()
             }),
-            app_id: Some("infinigpu-client".to_string()),
-            window_min_size: Some(size(px(640.0), px(480.0))),
+            app_id: Some("infinibay-client".to_string()),
+            window_min_size: Some(size(px(640.0), px(360.0))),
             ..Default::default()
         };
 
@@ -3860,5 +4299,25 @@ mod tests {
             format_status_notice("Connected to VM".to_string()),
             "Connected to VM"
         );
+    }
+
+    #[test]
+    fn effective_window_aspect_respects_locked_resolution_and_preserves_host_aspect() {
+        let host_16_9 = 16.0 / 9.0;
+        // Unlocked preserves host display aspect ratio.
+        assert!((effective_window_aspect(None, host_16_9) - host_16_9).abs() < 1e-6);
+        // Locked resolution overrides aspect ratio to match the locked resolution.
+        assert!((effective_window_aspect(Some((1600, 1200)), host_16_9) - (4.0 / 3.0)).abs() < 1e-6);
+        assert!((effective_window_aspect(Some((2560, 1080)), host_16_9) - (2560.0 / 1080.0)).abs() < 1e-6);
+    }
+
+    #[test]
+    fn maps_extended_modifiers_and_numpad_scancodes() {
+        assert_eq!(gpui_key_to_xt_scancode("altgr"), Some(0xB8));
+        assert_eq!(gpui_key_to_xt_scancode("rcontrol"), Some(0x9D));
+        assert_eq!(gpui_key_to_xt_scancode("rshift"), Some(0x36));
+        assert_eq!(gpui_key_to_xt_scancode("numpadenter"), Some(0x9C));
+        assert_eq!(gpui_key_to_xt_scancode("numpaddivide"), Some(0xB5));
+        assert_eq!(gpui_key_to_xt_scancode("printscreen"), Some(0xB7));
     }
 }

@@ -211,8 +211,8 @@ fn main() -> ExitCode {
             println!("No non-hub USB devices found.");
         } else {
             println!(
-                "{:<11} {:<9} {:<16} {}",
-                "VID:PID", "BUS:ADDR", "CLASS", "DEVICE"
+                "{:<11} {:<9} {:<16} DEVICE",
+                "VID:PID", "BUS:ADDR", "CLASS"
             );
             for dev in devices {
                 println!(

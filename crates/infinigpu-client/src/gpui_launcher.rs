@@ -8,14 +8,13 @@ use crate::api::{
     load_saved_config, save_client_config, InfiniGpuConnection, InfinibayApi, MachineInfo, UserInfo,
 };
 use crate::cli::ClientConfig;
-use crate::dialogs::pick_directory;
 use crate::launcher::spawn_gpui_viewer_process;
 use crate::usb::{list_usb_devices, UsbDeviceInfo};
 use infinigpu_proto::MAX_USB_SLOTS;
 use gpui::{
-    div, img, prelude::*, px, rgb, rgba, size, App, Bounds, Context, FocusHandle, FontWeight,
-    Image, ImageFormat, KeyDownEvent, MouseButton, ObjectFit, RenderImage, SharedString,
-    TitlebarOptions, Window, WindowBounds, WindowOptions,
+    div, img, prelude::*, px, rgb, rgba, size, App, Bounds, ClipboardItem, Context, FocusHandle,
+    FontWeight, Image, ImageFormat, KeyDownEvent, MouseButton, ObjectFit, PathPromptOptions,
+    RenderImage, SharedString, TitlebarOptions, Window, WindowBounds, WindowOptions,
 };
 use gpui_platform::application;
 use image::{Frame as ImageFrame, RgbaImage};
@@ -70,8 +69,8 @@ const FOOTER_PILL_BG: u32 = 0x0c0e148c;
 const FOOTER_PILL_TEXT: u32 = 0xf8fafcc7;
 
 const CARET_BLINK_INTERVAL: Duration = Duration::from_millis(530);
-const TITLE_LOGIN: &str = "InfiniGPU Client — Sign In";
-const TITLE_PICKER: &str = "InfiniGPU Client — Virtual Desktops";
+const TITLE_LOGIN: &str = "Infinibay Client — Sign In";
+const TITLE_PICKER: &str = "Infinibay Client — Virtual Desktops";
 
 // ---------------------------------------------------------------------------
 // Async wakeup primitive (same convention as `gpui_viewer.rs`)
@@ -516,16 +515,8 @@ impl TextFieldState {
     }
 }
 
-fn read_clipboard_text() -> Option<String> {
-    let mut board = arboard::Clipboard::new().ok()?;
-    board.get_text().ok()
-}
-
-fn write_clipboard_text(text: &str) {
-    if let Ok(mut board) = arboard::Clipboard::new() {
-        let _ = board.set_text(text.to_string());
-    }
-}
+// Clipboard operations in the GPUI launcher use GPUI's native `cx.read_from_clipboard()`
+// and `cx.write_to_clipboard()` directly on the UI thread (no `arboard` re-init per keystroke).
 
 // ---------------------------------------------------------------------------
 // Launcher state & events
@@ -574,7 +565,6 @@ enum LauncherEvent {
         result: Result<InfiniGpuConnection, String>,
     },
     UsbDevicesLoaded(Vec<UsbDeviceInfo>),
-    ShareDirPicked(Result<Option<PathBuf>, String>),
     ViewerExited {
         vm_name: String,
         error: Option<String>,
@@ -889,17 +879,38 @@ impl GpuiLauncher {
         });
     }
 
-    fn pick_share_dir(&mut self) {
+    fn pick_share_dir(&mut self, cx: &mut Context<Self>) {
         if self.picking_share_dir {
             return;
         }
         self.picking_share_dir = true;
         self.error_message = None;
-        let tx = self.tx.clone();
-        thread::spawn(move || {
-            let res = pick_directory("Select Local Folder to Share with Desktop");
-            tx.send(LauncherEvent::ShareDirPicked(res));
+        let rx = cx.prompt_for_paths(PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: Some("Select Local Folder to Share with Desktop".into()),
         });
+        cx.spawn(async move |this, cx| {
+            let outcome = rx.await;
+            let _ = this.update(cx, |launcher, cx| {
+                launcher.picking_share_dir = false;
+                match outcome {
+                    Ok(Ok(Some(paths))) => {
+                        if let Some(dir) = paths.into_iter().next() {
+                            launcher.share_dir = Some(dir);
+                            launcher.error_message = None;
+                        }
+                    }
+                    Ok(Ok(None)) | Err(_) => {}
+                    Ok(Err(e)) => {
+                        launcher.error_message = Some(format!("Folder picker error: {e}"));
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     fn toggle_usb(&mut self, vid: u16, pid: u16) {
@@ -920,7 +931,7 @@ impl GpuiLauncher {
         }
     }
 
-    fn launch_viewer(&mut self, vm_name: String, conn: InfiniGpuConnection, window: &mut Window) {
+    fn launch_viewer(&mut self, vm_name: String, conn: InfiniGpuConnection) {
         let mut cfg = self.base_cfg.clone();
         cfg.host = conn.host;
         cfg.port = conn.port;
@@ -939,8 +950,8 @@ impl GpuiLauncher {
         match spawn_gpui_viewer_process(&cfg) {
             Ok((mut child, tmp_path)) => {
                 self.error_message = None;
-                self.busy_message = Some(format!("Connected to {vm_name}…"));
-                window.minimize_window();
+                // Keep launcher responsive while viewer runs (do not hold `busy_message` lock).
+                self.info_message = Some(format!("Opened desktop viewer for {vm_name}."));
                 let tx = self.tx.clone();
                 let _ = thread::Builder::new()
                     .name("infinigpu-viewer-wait".into())
@@ -1022,7 +1033,7 @@ impl GpuiLauncher {
                     self.busy_message = None;
                     match result {
                         Ok(conn) => {
-                            self.launch_viewer(vm_name, conn, window);
+                            self.launch_viewer(vm_name, conn);
                         }
                         Err(e) => {
                             self.error_message = Some(format!("Cannot connect to {vm_name}: {e}"));
@@ -1032,19 +1043,6 @@ impl GpuiLauncher {
                 LauncherEvent::UsbDevicesLoaded(devices) => {
                     self.usb_scanning = false;
                     self.usb_devices = devices;
-                }
-                LauncherEvent::ShareDirPicked(res) => {
-                    self.picking_share_dir = false;
-                    match res {
-                        Ok(Some(path)) => {
-                            self.share_dir = Some(path);
-                            self.error_message = None;
-                        }
-                        Ok(None) => {}
-                        Err(e) => {
-                            self.error_message = Some(e);
-                        }
-                    }
                 }
                 LauncherEvent::ViewerExited { vm_name, error } => {
                     self.busy_message = None;
@@ -1149,7 +1147,7 @@ impl GpuiLauncher {
                 return;
             }
             "v" if primary => {
-                if let Some(clip) = read_clipboard_text() {
+                if let Some(clip) = cx.read_from_clipboard().and_then(|item| item.text()) {
                     self.active_field_mut().insert(&clip);
                     self.reset_caret();
                     cx.notify();
@@ -1165,7 +1163,7 @@ impl GpuiLauncher {
                         LoginField::Password => unreachable!(),
                     };
                     if field.select_all && !field.value.is_empty() {
-                        write_clipboard_text(&field.value);
+                        cx.write_to_clipboard(ClipboardItem::new_string(field.value.clone()));
                     }
                 }
                 return;
@@ -1196,6 +1194,7 @@ impl GpuiLauncher {
     // Rendering: Sign-In screen
     // -----------------------------------------------------------------------
 
+    #[allow(clippy::too_many_arguments)]
     fn render_login_input(
         &self,
         id: &'static str,
@@ -1527,7 +1526,7 @@ impl GpuiLauncher {
                             .border_color(rgba(0xffffff10))
                             .text_xs()
                             .text_color(rgba(FOOTER_PILL_TEXT))
-                            .child("InfiniGPU Native Client · Zero-CLI"),
+                            .child("Infinibay Client · Powered by InfiniGPU"),
                     ),
             )
     }
@@ -2078,7 +2077,7 @@ impl GpuiLauncher {
                                     .flex()
                                     .items_center()
                                     .on_click(cx.listener(|this, _, _, cx| {
-                                        this.pick_share_dir();
+                                        this.pick_share_dir(cx);
                                         cx.notify();
                                     }))
                                     .child(if picking {
@@ -2586,7 +2585,7 @@ pub fn run_gpui_launcher(base_cfg: ClientConfig) -> Result<(), String> {
                 title: Some(SharedString::from(TITLE_LOGIN)),
                 ..Default::default()
             }),
-            app_id: Some("infinigpu-client".to_string()),
+            app_id: Some("infinibay-client".to_string()),
             window_min_size: Some(size(px(520.0), px(560.0))),
             ..Default::default()
         };
@@ -2603,9 +2602,9 @@ pub fn run_gpui_launcher(base_cfg: ClientConfig) -> Result<(), String> {
                 if let Ok(mut g) = err_holder.lock() {
                     *g = Some(format!("failed to open GPUI launcher window: {e}"));
                 }
-                let _ = cx.update(|cx| cx.quit());
+                cx.update(|cx| cx.quit());
             } else {
-                let _ = cx.update(|cx| cx.activate(true));
+                cx.update(|cx| cx.activate(true));
             }
         })
         .detach();

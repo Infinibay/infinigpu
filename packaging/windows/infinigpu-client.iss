@@ -1,4 +1,4 @@
-; Inno Setup script for InfiniGPU Client (per-user install by default, no admin required).
+; Inno Setup script for Infinibay Client (powered by InfiniGPU; per-user install by default, no admin required).
 ; Pass /DAppVersion=0.1.0 /DBinPath=...\infinigpu-client.exe /DOutputDir=...\dist
 ; Optional: /DDllsDir=...\dlls (for libusb-1.0.dll / usbredirhost.dll)
 
@@ -11,7 +11,7 @@
 #ifndef OutputDir
   #define OutputDir "..\..\dist"
 #endif
-#define AppName "InfiniGPU Client"
+#define AppName "Infinibay Client"
 #define AppPublisher "Infinibay"
 #define AppURL "https://infinibay.net"
 #define AppExeName "infinigpu-client.exe"
@@ -25,12 +25,12 @@ AppVersion={#AppVersion}
 AppPublisher={#AppPublisher}
 AppPublisherURL={#AppURL}
 AppSupportURL={#AppURL}
-DefaultDirName={localappdata}\Infinibay\InfiniGPU
+DefaultDirName={localappdata}\Infinibay\Client
 DefaultGroupName=Infinibay
 PrivilegesRequired=lowest
 PrivilegesRequiredOverridesAllowed=dialog
 OutputDir={#OutputDir}
-OutputBaseFilename=InfiniGPU-Client-{#AppVersion}-setup
+OutputBaseFilename=Infinibay-Client-{#AppVersion}-win-x64
 Compression=lzma2/ultra64
 SolidCompression=yes
 WizardStyle=modern

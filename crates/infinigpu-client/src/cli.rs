@@ -14,7 +14,7 @@ pub const DEFAULT_HEADLESS_FRAMES: u64 = 60;
 
 #[derive(Debug, Error)]
 pub enum CliError {
-    #[error("invalid infinigpu URI: {0}")]
+    #[error("invalid connection URI: {0}")]
     InvalidUri(String),
     #[error("invalid --usb device specification: {0}")]
     InvalidUsbDevice(String),
@@ -24,6 +24,7 @@ pub enum CliError {
 pub enum CodecArg {
     H264,
     Hevc,
+    Av1,
     Raw,
 }
 
@@ -32,6 +33,7 @@ impl From<CodecArg> for VideoCodec {
         match value {
             CodecArg::H264 => VideoCodec::H264,
             CodecArg::Hevc => VideoCodec::Hevc,
+            CodecArg::Av1 => VideoCodec::Av1,
             CodecArg::Raw => VideoCodec::RawBgra,
         }
     }
@@ -41,7 +43,7 @@ impl From<CodecArg> for VideoCodec {
 #[command(
     name = "infinigpu-client",
     version,
-    about = "Multiplatform InfiniGPU remote GPU streaming and Vulkan compute verification client"
+    about = "Infinibay Client (powered by InfiniGPU) — remote GPU streaming and Vulkan compute verification client"
 )]
 pub struct CliArgs {
     /// Optional positional URI (`infinibay://connect?...` or `infinigpu://...`) or `.infinibay` file path
@@ -80,7 +82,7 @@ pub struct CliArgs {
     #[arg(long, value_name = "INDEX")]
     pub gpu: Option<u32>,
 
-    /// Preferred video codec (h264, hevc, raw)
+    /// Preferred video codec (h264, hevc, av1, raw)
     #[arg(long, value_enum)]
     pub codec: Option<CodecArg>,
 
@@ -136,7 +138,7 @@ pub struct CliArgs {
     #[arg(long)]
     pub list_usb: bool,
 
-    /// Redirect a local USB device (VID:PID hex, e.g. 045e:02ea) on connect (repeatable, max 2)
+    /// Redirect a local USB device (VID:PID hex, e.g. 045e:02ea) on connect (repeatable, max 4)
     #[arg(long = "usb", value_name = "VID:PID")]
     pub usb_devices: Vec<String>,
 
@@ -210,12 +212,10 @@ impl ClientConfig {
 
         let file_path: Option<PathBuf> = args.file.clone().or(positional_file);
 
-        let raw_uri = args.uri.as_deref().or_else(|| {
-            if positional_is_file {
-                None
-            } else {
-                args.positional_uri.as_deref()
-            }
+        let raw_uri = args.uri.as_deref().or(if positional_is_file {
+            None
+        } else {
+            args.positional_uri.as_deref()
         });
 
         let mut uri_host: Option<String> = None;
@@ -259,6 +259,14 @@ impl ClientConfig {
             log::debug!("Parsing connection URI: {}", redact_uri(u));
             let parsed =
                 parse_connection_uri(u).map_err(|e| CliError::InvalidUri(e.to_string()))?;
+            if parsed.tls == Some(false) {
+                if !is_loopback_host(&parsed.host) {
+                    return Err(CliError::InvalidUri(
+                        "plaintext (tls=0) is only allowed for loopback hosts".into(),
+                    ));
+                }
+                file_allow_plaintext = true;
+            }
             uri_host = Some(parsed.host);
             uri_port = Some(parsed.port);
             if !parsed.ticket.is_empty() {

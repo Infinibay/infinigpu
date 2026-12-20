@@ -115,7 +115,7 @@ impl ViewerController {
             cfg.height.unwrap_or(720),
         ));
 
-        let base_title = format!("InfiniGPU - Connecting to {}...", cfg.endpoint());
+        let base_title = format!("Infinibay Client - Connecting to {}...", cfg.endpoint());
         log::info!(
             "Shortcuts: Ctrl+Shift+M Mic · Ctrl+Shift+U USB · Ctrl+Shift+O Upload · Drag&Drop files"
         );
@@ -960,7 +960,7 @@ impl ViewerController {
             let src_w = frame.width as usize;
             let src_h = frame.height as usize;
             if src_w == dst_w && src_h == dst_h && frame.bgra.len() >= buffer.len() * 4 {
-                for (dst, px) in buffer.iter_mut().zip(frame.bgra.chunks_exact(4)) {
+                for (dst, px) in buffer.iter_mut().zip(frame.bgra.as_chunks::<4>().0.iter()) {
                     *dst = u32::from_le_bytes([px[0], px[1], px[2], 0]);
                 }
             } else if src_w > 0 && src_h > 0 && frame.bgra.len() >= src_w * src_h * 4 {
@@ -982,7 +982,7 @@ impl ViewerController {
             }
         } else {
             buffer.fill(0x000B_0F19);
-            let msg = "Connecting to InfiniGPU stream...";
+            let msg = "Connecting via InfiniGPU...";
             let (tw, th) = measure_text(msg, 2);
             let cy = ((dst_h as i32) - th) / 2;
             draw_text(

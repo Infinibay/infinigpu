@@ -16,6 +16,9 @@ use std::path::{Component, Path, PathBuf};
 /// Maximum size accepted for a single uploaded file (2 GiB).
 pub const MAX_FILE_TRANSFER_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 
+/// Maximum concurrent in-flight uploads per viewer session (prevents FD exhaustion DoS).
+pub const MAX_CONCURRENT_TRANSFERS: usize = 16;
+
 /// Default per-VM share directory quota (10 GiB), overrideable via `INFINIGPU_SHARE_QUOTA_BYTES`.
 pub const DEFAULT_VM_SHARE_QUOTA_BYTES: u64 = 10 * 1024 * 1024 * 1024;
 
@@ -288,7 +291,7 @@ mod unix_fs {
                 dir_fd.as_raw_fd(),
                 temp_name.as_ptr(),
                 flags,
-                0o600 as libc::c_uint,
+                0o644 as libc::c_uint,
             )
         };
         if fd < 0 {
@@ -312,6 +315,23 @@ mod unix_fs {
             Ok(())
         } else {
             Err(io::Error::last_os_error())
+        }
+    }
+
+    pub fn entry_size_at(dir_fd: &OwnedFd, name: &CString) -> Option<u64> {
+        let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        let rc = unsafe {
+            libc::fstatat(
+                dir_fd.as_raw_fd(),
+                name.as_ptr(),
+                &mut st,
+                libc::AT_SYMLINK_NOFOLLOW,
+            )
+        };
+        if rc == 0 && (st.st_mode & libc::S_IFMT) == libc::S_IFREG {
+            Some(st.st_size.max(0) as u64)
+        } else {
+            None
         }
     }
 
@@ -362,6 +382,7 @@ pub struct FileTransferSession {
     base_dir: PathBuf,
     max_file_bytes: u64,
     quota_bytes: u64,
+    cached_used_bytes: Option<u64>,
     active: HashMap<u32, InFlightTransfer>,
 }
 
@@ -377,6 +398,7 @@ impl FileTransferSession {
             base_dir,
             max_file_bytes,
             quota_bytes: configured_vm_share_quota_bytes(),
+            cached_used_bytes: None,
             active: HashMap::new(),
         }
     }
@@ -391,6 +413,25 @@ impl FileTransferSession {
         if !is_safe_vm_id(&self.vm_id) {
             return Err(format!("invalid vm_id for file share: {:?}", self.vm_id));
         }
+        // Reject symbolic links on `<shares>` parent and `<vm_id>` base directory before creating/opening.
+        if let Some(shares_dir) = self.base_dir.parent() {
+            if let Ok(meta) = fs::symlink_metadata(shares_dir) {
+                if meta.file_type().is_symlink() {
+                    return Err(format!(
+                        "share parent dir {} must not be a symbolic link",
+                        shares_dir.display()
+                    ));
+                }
+            }
+        }
+        if let Ok(meta) = fs::symlink_metadata(&self.base_dir) {
+            if meta.file_type().is_symlink() {
+                return Err(format!(
+                    "share base dir {} must not be a symbolic link",
+                    self.base_dir.display()
+                ));
+            }
+        }
         fs::create_dir_all(&self.base_dir).map_err(|e| {
             format!(
                 "failed to create share dir {}: {}",
@@ -398,6 +439,14 @@ impl FileTransferSession {
                 e
             )
         })?;
+        if let Ok(meta) = fs::symlink_metadata(&self.base_dir) {
+            if meta.file_type().is_symlink() {
+                return Err(format!(
+                    "share base dir {} must not be a symbolic link",
+                    self.base_dir.display()
+                ));
+            }
+        }
         fs::canonicalize(&self.base_dir).map_err(|e| {
             format!(
                 "failed to canonicalize share dir {}: {}",
@@ -405,6 +454,15 @@ impl FileTransferSession {
                 e
             )
         })
+    }
+
+    fn used_bytes(&mut self, canon_base: &Path) -> u64 {
+        if let Some(cached) = self.cached_used_bytes {
+            return cached;
+        }
+        let scanned = dir_size_bytes(canon_base);
+        self.cached_used_bytes = Some(scanned);
+        scanned
     }
 
     /// Handles `FileTransferStart`.
@@ -540,8 +598,12 @@ impl FileTransferSession {
                     });
                 }
             }
+            let removed_size = unix_fs::entry_size_at(&parent_fd, &target_cstr).unwrap_or(0);
             return Some(match unix_fs::unlink_at(&parent_fd, &target_cstr) {
                 Ok(()) => {
+                    if let Some(ref mut used) = self.cached_used_bytes {
+                        *used = used.saturating_sub(removed_size);
+                    }
                     info!(
                         "Deleted synced file vm={} path={}",
                         self.vm_id,
@@ -632,27 +694,47 @@ impl FileTransferSession {
             prev.cleanup_temp();
         }
 
-        // Enforce per-VM share directory quota (including remaining bytes of concurrent uploads).
-        let used_bytes = dir_size_bytes(&canon_base);
+        if self.active.len() >= MAX_CONCURRENT_TRANSFERS {
+            return Some(FileTransferAck {
+                transfer_id: req.transfer_id,
+                ok: false,
+                message: format!(
+                    "too many concurrent file transfers (max {MAX_CONCURRENT_TRANSFERS})"
+                ),
+                guest_path: None,
+            });
+        }
+
+        // Enforce per-VM share directory quota (cached + remaining bytes of concurrent uploads).
+        let used_bytes = self.used_bytes(&canon_base);
         let in_flight_remaining: u64 = self
             .active
             .values()
-            .map(|e| e.expected_bytes.saturating_sub(e.written_bytes))
+            .map(|e| e.expected_bytes)
             .fold(0u64, u64::saturating_add);
         if used_bytes
             .saturating_add(in_flight_remaining)
             .saturating_add(req.total_bytes)
             > self.quota_bytes
         {
-            return Some(FileTransferAck {
-                transfer_id: req.transfer_id,
-                ok: false,
-                message: format!(
-                    "VM share quota exceeded: {} bytes used (+ {} in-flight) + {} requested exceeds {} byte limit",
-                    used_bytes, in_flight_remaining, req.total_bytes, self.quota_bytes
-                ),
-                guest_path: None,
-            });
+            // Re-scan once on quota rejection in case files were deleted inside the guest.
+            let fresh_used = dir_size_bytes(&canon_base);
+            self.cached_used_bytes = Some(fresh_used);
+            if fresh_used
+                .saturating_add(in_flight_remaining)
+                .saturating_add(req.total_bytes)
+                > self.quota_bytes
+            {
+                return Some(FileTransferAck {
+                    transfer_id: req.transfer_id,
+                    ok: false,
+                    message: format!(
+                        "VM share quota exceeded: {} bytes used (+ {} in-flight) + {} requested exceeds {} byte limit",
+                        fresh_used, in_flight_remaining, req.total_bytes, self.quota_bytes
+                    ),
+                    guest_path: None,
+                });
+            }
         }
 
         let parent = match target_path.parent() {
@@ -731,7 +813,8 @@ impl FileTransferSession {
                     });
                 }
             }
-            let temp_file_str = format!(".{file_name}.infinigpu-part-{}", req.transfer_id);
+            // Short temp filename avoids ENAMETOOLONG when uploading files near 255-byte names.
+            let temp_file_str = format!(".infinigpu-part-{}", req.transfer_id);
             let temp_name = match unix_fs::cstr(&temp_file_str) {
                 Ok(c) => c,
                 Err(msg) => {
@@ -789,11 +872,7 @@ impl FileTransferSession {
                 }
             }
 
-            let file_name = target_path
-                .file_name()
-                .and_then(|n| n.to_str())
-                .unwrap_or("upload");
-            let temp_path = parent.join(format!(".{file_name}.infinigpu-part-{}", req.transfer_id));
+            let temp_path = parent.join(format!(".infinigpu-part-{}", req.transfer_id));
 
             if let Ok(meta) = fs::symlink_metadata(&temp_path) {
                 if meta.file_type().is_symlink() {
@@ -901,6 +980,20 @@ impl FileTransferSession {
             }
         };
 
+        if entry.written_bytes != entry.expected_bytes {
+            let written = entry.written_bytes;
+            let expected = entry.expected_bytes;
+            entry.cleanup_temp();
+            return FileTransferAck {
+                transfer_id,
+                ok: false,
+                message: format!(
+                    "incomplete file transfer: wrote {written} of {expected} bytes"
+                ),
+                guest_path: None,
+            };
+        }
+
         if let Err(e) = entry.file.flush() {
             entry.cleanup_temp();
             return FileTransferAck {
@@ -946,6 +1039,7 @@ impl FileTransferSession {
                     guest_path: None,
                 };
             }
+            let prev_size = unix_fs::entry_size_at(&parent_fd, &target_name).unwrap_or(0);
             if let Err(e) = unix_fs::rename_at(&parent_fd, &temp_name, &target_name) {
                 let _ = unix_fs::unlink_at(&parent_fd, &temp_name);
                 return FileTransferAck {
@@ -954,6 +1048,9 @@ impl FileTransferSession {
                     message: format!("failed to commit file {}: {}", rel_display, e),
                     guest_path: None,
                 };
+            }
+            if let Some(ref mut used) = self.cached_used_bytes {
+                *used = used.saturating_sub(prev_size).saturating_add(written_bytes);
             }
         }
 
@@ -1143,7 +1240,7 @@ mod tests {
         }
 
         // Verify partial temp file was removed on Drop.
-        assert!(!base.join(".partial.dat.infinigpu-part-4").exists());
+        assert!(!base.join(".infinigpu-part-4").exists());
         assert!(!base.join("partial.dat").exists());
 
         let _ = fs::remove_dir_all(&base);
@@ -1171,7 +1268,7 @@ mod tests {
         // Plant a symlink file inside the share pointing to an outside file.
         symlink(&victim, base.join("escape_file.txt")).unwrap();
         // Plant a symlink at the temp upload path pointing to an outside file.
-        symlink(&victim, base.join(".temp_target.txt.infinigpu-part-99")).unwrap();
+        symlink(&victim, base.join(".infinigpu-part-99")).unwrap();
 
         let mut sess = FileTransferSession::with_base_dir("vm-sec".into(), base.clone(), 4096);
 
@@ -1245,7 +1342,7 @@ mod tests {
             .is_none());
         assert!(sess.handle_chunk(7, b"partial-data").is_none());
 
-        let temp_path = base.join(".video.bin.infinigpu-part-7");
+        let temp_path = base.join(".infinigpu-part-7");
         assert!(temp_path.exists(), "temp file should exist before cancel");
 
         assert!(sess.cancel_transfer(7));

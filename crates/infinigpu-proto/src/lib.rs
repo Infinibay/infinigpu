@@ -1118,8 +1118,66 @@ pub fn now_us() -> u64 {
         .as_micros() as u64
 }
 
+/// Authorized client scope carried by a signed ticket.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TicketScope {
+    Viewer,
+    Guest,
+    GuestIcd,
+    GuestAgent,
+}
+
+impl TicketScope {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Viewer => "viewer",
+            Self::Guest => "guest",
+            Self::GuestIcd => "guest_icd",
+            Self::GuestAgent => "guest_agent",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "viewer" => Some(Self::Viewer),
+            "guest" => Some(Self::Guest),
+            "guest_icd" => Some(Self::GuestIcd),
+            "guest_agent" => Some(Self::GuestAgent),
+            _ => None,
+        }
+    }
+
+    /// Returns `true` iff this ticket scope authorizes the requested [`ClientKind`].
+    /// A `"viewer"` ticket can NEVER authorize `GuestIcd` or `GuestAgent`, and vice versa.
+    pub fn allows(self, kind: ClientKind) -> bool {
+        matches!(
+            (self, kind),
+            (Self::Viewer, ClientKind::Viewer)
+                | (Self::Guest, ClientKind::GuestIcd | ClientKind::GuestAgent)
+                | (Self::GuestIcd, ClientKind::GuestIcd)
+                | (Self::GuestAgent, ClientKind::GuestAgent)
+        )
+    }
+}
+
 pub fn sign_ticket(secret: &str, vm_id: &str, expires_unix_s: u64) -> String {
     let body = format!("{vm_id}.{expires_unix_s}");
+    let mut mac = HmacSha256::new_from_slice(secret.as_bytes()).expect("HMAC key");
+    mac.update(body.as_bytes());
+    let sig = hex::encode(mac.finalize().into_bytes());
+    format!("{body}.{sig}")
+}
+
+/// Signs a native ticket bound to a specific [`TicketScope`].
+/// Format: `<vm_id>.<expires_unix_s>.<scope>.<hex(hmac_sha256)>`.
+pub fn sign_ticket_with_scope(
+    secret: &str,
+    vm_id: &str,
+    expires_unix_s: u64,
+    scope: TicketScope,
+) -> String {
+    let body = format!("{vm_id}.{expires_unix_s}.{}", scope.as_str());
     let mut mac = HmacSha256::new_from_slice(secret.as_bytes()).expect("HMAC key");
     mac.update(body.as_bytes());
     let sig = hex::encode(mac.finalize().into_bytes());
@@ -1134,14 +1192,29 @@ fn decode_base64url_nopad(input: &str) -> Option<Vec<u8>> {
     let mut out = Vec::with_capacity((bytes.len() * 3) / 4);
     let mut buf: u32 = 0;
     let mut bits: u8 = 0;
+    let mut pad_count: usize = 0;
     for &b in bytes {
+        if pad_count > 0 {
+            if b == b'=' {
+                pad_count += 1;
+                if pad_count > 2 {
+                    return None;
+                }
+                continue;
+            }
+            // Reject any trailing bytes after padding '='.
+            return None;
+        }
         let val = match b {
             b'A'..=b'Z' => b - b'A',
             b'a'..=b'z' => b - b'a' + 26,
             b'0'..=b'9' => b - b'0' + 52,
             b'-' => 62,
             b'_' => 63,
-            b'=' => break,
+            b'=' => {
+                pad_count = 1;
+                continue;
+            }
             _ => return None,
         };
         buf = (buf << 6) | u32::from(val);
@@ -1150,6 +1223,12 @@ fn decode_base64url_nopad(input: &str) -> Option<Vec<u8>> {
             bits -= 8;
             out.push(((buf >> bits) & 0xff) as u8);
         }
+    }
+    if pad_count > 0 && !bytes.len().is_multiple_of(4) {
+        return None;
+    }
+    if bits > 0 && (buf & ((1u32 << bits) - 1)) != 0 {
+        return None;
     }
     Some(out)
 }
@@ -1160,6 +1239,10 @@ struct BackendSessionTicketPayload {
     exp: u64,
     #[serde(default)]
     jti: Option<String>,
+    #[serde(default)]
+    scope: Option<String>,
+    #[serde(default)]
+    kind: Option<String>,
 }
 
 /// Verified ticket claims returned by [`verify_ticket_claims`].
@@ -1168,6 +1251,7 @@ pub struct VerifiedTicket {
     pub vm_id: String,
     pub exp_s: u64,
     pub jti: Option<String>,
+    pub scope: TicketScope,
 }
 
 fn verify_backend_session_ticket(
@@ -1188,6 +1272,26 @@ fn verify_backend_session_ticket(
     if payload.mid.is_empty() {
         return None;
     }
+    // Resolve optional `scope`/`kind` claim. For backward compatibility with existing
+    // infinibay-backend viewer tickets that omit both fields, default to `TicketScope::Viewer`
+    // (which can NEVER authenticate as GuestIcd or GuestAgent).
+    let raw_scope = payload
+        .scope
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| payload.kind.as_deref().filter(|s| !s.trim().is_empty()));
+    let scope = match raw_scope {
+        Some(s) => TicketScope::parse(s)?,
+        None => TicketScope::Viewer,
+    };
+    if let (Some(s1), Some(s2)) = (
+        payload.scope.as_deref().filter(|s| !s.trim().is_empty()),
+        payload.kind.as_deref().filter(|s| !s.trim().is_empty()),
+    ) {
+        if TicketScope::parse(s1) != TicketScope::parse(s2) {
+            return None;
+        }
+    }
     // Backend InfiniGpuSessionManager encodes `exp` in epoch milliseconds.
     let exp_s = if payload.exp > 10_000_000_000 {
         payload.exp / 1000
@@ -1206,24 +1310,41 @@ fn verify_backend_session_ticket(
         vm_id: payload.mid,
         exp_s,
         jti,
+        scope,
     })
 }
 
 pub fn verify_ticket_claims(secret: &str, ticket: &str) -> Option<VerifiedTicket> {
-    // Support both ticket formats:
+    // Support three ticket formats:
     // 1. Backend InfiniGpuSessionManager: `<base64url(json)>.<base64url(hmac_sha256)>` (2 parts)
-    // 2. Native Rust `mint_ticket`: `<vm_id>.<exp_secs>.<hex(hmac_sha256)>` (3 parts)
+    // 2. Native Rust legacy `sign_ticket`: `<vm_id>.<exp_secs>.<hex(hmac_sha256)>` (viewer scope)
+    // 3. Native Rust scoped `sign_ticket_with_scope`: `<vm_id>.<exp_secs>.<scope>.<hex(hmac_sha256)>`
     let dot_count = ticket.bytes().filter(|&b| b == b'.').count();
     if dot_count == 1 {
         let (payload_b64, sig_b64) = ticket.split_once('.')?;
         return verify_backend_session_ticket(secret, payload_b64, sig_b64);
     }
 
-    let mut parts = ticket.rsplitn(3, '.');
-    let sig_hex = parts.next()?;
-    let exp_str = parts.next()?;
-    let vm_id = parts.next()?;
-    let exp: u64 = exp_str.parse().ok()?;
+    let (body, sig_hex) = ticket.rsplit_once('.')?;
+    let expected_sig = hex::decode(sig_hex).ok()?;
+    let mut mac = HmacSha256::new_from_slice(secret.as_bytes()).ok()?;
+    mac.update(body.as_bytes());
+    mac.verify_slice(&expected_sig).ok()?;
+
+    let (prefix, last_seg) = body.rsplit_once('.')?;
+    let (vm_id, exp, scope) = if let Ok(exp) = last_seg.parse::<u64>() {
+        // Legacy 3-part format: `<vm_id>.<exp>.<sig>` defaults to Viewer scope.
+        (prefix, exp, TicketScope::Viewer)
+    } else {
+        // Scoped 4-part format: `<vm_id>.<exp>.<scope>.<sig>`.
+        let scope = TicketScope::parse(last_seg)?;
+        let (vm_id, exp_str) = prefix.rsplit_once('.')?;
+        let exp: u64 = exp_str.parse().ok()?;
+        (vm_id, exp, scope)
+    };
+    if vm_id.is_empty() {
+        return None;
+    }
     let now_s = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
@@ -1231,15 +1352,11 @@ pub fn verify_ticket_claims(secret: &str, ticket: &str) -> Option<VerifiedTicket
     if exp < now_s {
         return None;
     }
-    let expected_sig = hex::decode(sig_hex).ok()?;
-    let body = format!("{vm_id}.{exp_str}");
-    let mut mac = HmacSha256::new_from_slice(secret.as_bytes()).ok()?;
-    mac.update(body.as_bytes());
-    mac.verify_slice(&expected_sig).ok()?;
     Some(VerifiedTicket {
         vm_id: vm_id.to_string(),
         exp_s: exp,
         jti: None,
+        scope,
     })
 }
 
@@ -1290,6 +1407,8 @@ pub fn is_valid_host(host: &str) -> bool {
 pub fn is_valid_vm_id(vm_id: &str) -> bool {
     !vm_id.is_empty()
         && vm_id.len() <= 128
+        && !vm_id.starts_with('.')
+        && !vm_id.contains("..")
         && vm_id
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
@@ -1365,6 +1484,7 @@ pub struct ConnectionUri {
     pub vm_id: Option<String>,
     pub ticket: String,
     pub name: Option<String>,
+    pub tls: Option<bool>,
     pub is_legacy: bool,
 }
 
@@ -1376,6 +1496,7 @@ impl std::fmt::Debug for ConnectionUri {
             .field("vm_id", &self.vm_id)
             .field("ticket", &if self.ticket.is_empty() { "" } else { "[REDACTED]" })
             .field("name", &self.name)
+            .field("tls", &self.tls)
             .field("is_legacy", &self.is_legacy)
             .finish()
     }
@@ -1407,6 +1528,7 @@ pub fn parse_connection_uri(raw: &str) -> Result<ConnectionUri, ProtoError> {
         let mut vm_id: Option<String> = None;
         let mut ticket = String::new();
         let mut name: Option<String> = None;
+        let mut tls: Option<bool> = None;
 
         for pair in query.split('&') {
             if pair.is_empty() {
@@ -1458,6 +1580,11 @@ pub fn parse_connection_uri(raw: &str) -> Result<ConnectionUri, ProtoError> {
                         name = Some(clean);
                     }
                 }
+                "tls" => match v.to_ascii_lowercase().as_str() {
+                    "0" | "false" => tls = Some(false),
+                    "1" | "true" => tls = Some(true),
+                    _ => return Err(ProtoError::InvalidUri("invalid tls parameter (expected 0|1|true|false)".into())),
+                },
                 _ => {
                     return Err(ProtoError::InvalidUri(format!(
                         "unsupported URI parameter '{k}'"
@@ -1474,6 +1601,7 @@ pub fn parse_connection_uri(raw: &str) -> Result<ConnectionUri, ProtoError> {
             vm_id: Some(vm_id),
             ticket,
             name,
+            tls,
             is_legacy: false,
         });
     }
@@ -1507,6 +1635,7 @@ pub fn parse_connection_uri(raw: &str) -> Result<ConnectionUri, ProtoError> {
             vm_id,
             ticket: legacy.ticket,
             name: None,
+            tls: None,
             is_legacy: true,
         });
     }
@@ -2198,5 +2327,93 @@ mod tests {
         };
         let sj = serde_json::to_string(&sty).unwrap();
         assert!(sj.contains("\"stylus\""));
+    }
+
+    #[test]
+    fn ticket_scope_isolation_and_backend_default() {
+        let secret = "test-scope-secret";
+        let future_s = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs()
+            + 120;
+        let viewer_legacy = sign_ticket(secret, "vm-1", future_s);
+        let claims = verify_ticket_claims(secret, &viewer_legacy).unwrap();
+        assert_eq!(claims.scope, TicketScope::Viewer);
+        assert!(claims.scope.allows(ClientKind::Viewer));
+        assert!(!claims.scope.allows(ClientKind::GuestIcd));
+        assert!(!claims.scope.allows(ClientKind::GuestAgent));
+
+        let guest_tkt = sign_ticket_with_scope(secret, "vm-1", future_s, TicketScope::Guest);
+        let g_claims = verify_ticket_claims(secret, &guest_tkt).unwrap();
+        assert_eq!(g_claims.scope, TicketScope::Guest);
+        assert!(!g_claims.scope.allows(ClientKind::Viewer));
+        assert!(g_claims.scope.allows(ClientKind::GuestIcd));
+        assert!(g_claims.scope.allows(ClientKind::GuestAgent));
+
+        // Backend JWT-style ticket without scope/kind MUST default to Viewer (backward compat).
+        let future_ms = (SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs()
+            + 120)
+            * 1000;
+        let payload_json = format!(r#"{{"mid":"vm-backend","exp":{future_ms},"jti":"j1"}}"#);
+        let b64_encode = |data: &[u8]| -> String {
+            const ALPH: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+            let mut out = String::new();
+            let mut i = 0;
+            while i < data.len() {
+                let b0 = data[i];
+                let b1 = if i + 1 < data.len() { data[i + 1] } else { 0 };
+                let b2 = if i + 2 < data.len() { data[i + 2] } else { 0 };
+                out.push(ALPH[(b0 >> 2) as usize] as char);
+                out.push(ALPH[(((b0 & 3) << 4) | (b1 >> 4)) as usize] as char);
+                if i + 1 < data.len() {
+                    out.push(ALPH[(((b1 & 0xf) << 2) | (b2 >> 6)) as usize] as char);
+                }
+                if i + 2 < data.len() {
+                    out.push(ALPH[(b2 & 0x3f) as usize] as char);
+                }
+                i += 3;
+            }
+            out
+        };
+        let p_b64 = b64_encode(payload_json.as_bytes());
+        let mut mac = HmacSha256::new_from_slice(secret.as_bytes()).unwrap();
+        mac.update(p_b64.as_bytes());
+        let sig_b64 = b64_encode(&mac.finalize().into_bytes());
+        let backend_ticket = format!("{p_b64}.{sig_b64}");
+        let bc = verify_ticket_claims(secret, &backend_ticket).unwrap();
+        assert_eq!(bc.vm_id, "vm-backend");
+        assert_eq!(bc.scope, TicketScope::Viewer);
+        assert!(bc.scope.allows(ClientKind::Viewer));
+        assert!(!bc.scope.allows(ClientKind::GuestIcd));
+
+        // Conflicting scope & kind must be rejected.
+        let bad_json =
+            format!(r#"{{"mid":"vm-backend","exp":{future_ms},"scope":"viewer","kind":"guest"}}"#);
+        let bad_p = b64_encode(bad_json.as_bytes());
+        let mut mac2 = HmacSha256::new_from_slice(secret.as_bytes()).unwrap();
+        mac2.update(bad_p.as_bytes());
+        let bad_sig = b64_encode(&mac2.finalize().into_bytes());
+        assert!(verify_ticket_claims(secret, &format!("{bad_p}.{bad_sig}")).is_none());
+    }
+
+    #[test]
+    fn vm_id_and_base64url_hardening() {
+        assert!(is_valid_vm_id("vm-01_prod.eu"));
+        assert!(!is_valid_vm_id(""));
+        assert!(!is_valid_vm_id(".hidden"));
+        assert!(!is_valid_vm_id(".."));
+        assert!(!is_valid_vm_id("vm..escape"));
+        assert!(!is_valid_vm_id("vm/01"));
+
+        // Base64url must reject trailing bytes after '=' and non-zero trailing bits.
+        assert_eq!(decode_base64url_nopad("Zm9v"), Some(b"foo".to_vec()));
+        assert_eq!(decode_base64url_nopad("Zm8="), Some(b"fo".to_vec()));
+        assert!(decode_base64url_nopad("Zm8=AAAA").is_none());
+        assert!(decode_base64url_nopad("Zm==").is_none());
+        assert!(decode_base64url_nopad("Z===").is_none());
     }
 }

@@ -22,8 +22,8 @@ pub const CUDA_ERROR_INVALID_HANDLE: i32 = 400;
 pub const CUDA_ERROR_UNKNOWN: i32 = 999;
 
 const CU_LAUNCH_PARAM_END: *mut c_void = std::ptr::null_mut();
-const CU_LAUNCH_PARAM_BUFFER_POINTER: *mut c_void = 1usize as *mut c_void;
-const CU_LAUNCH_PARAM_BUFFER_SIZE: *mut c_void = 2usize as *mut c_void;
+const CU_LAUNCH_PARAM_BUFFER_POINTER: *mut c_void = std::ptr::without_provenance_mut(1);
+const CU_LAUNCH_PARAM_BUFFER_SIZE: *mut c_void = std::ptr::without_provenance_mut(2);
 
 /// Maximum bytes returned in a single `MemcpyDtoH` response (headroom for framing).
 const MAX_CUDA_READBACK_BYTES: u64 = (MAX_PAYLOAD_LEN - 64) as u64;
@@ -233,8 +233,10 @@ fn is_range_owned(allocs: &HashMap<u64, u64>, ptr: u64, len: u64) -> bool {
     })
 }
 
-/// Per-guest-session CUDA Driver API state with VRAM quota and automatic reverse-order cleanup.
+/// Per-guest-session CUDA Driver API state with assigned-GPU isolation, VRAM quota,
+/// and automatic reverse-order cleanup.
 pub struct CudaSessionState {
+    assigned_gpu_index: u32,
     vram_quota_bytes: u64,
     allocated_bytes: u64,
     next_handle: u64,
@@ -245,7 +247,12 @@ unsafe impl Send for CudaSessionState {}
 
 impl CudaSessionState {
     pub fn new(vram_quota_bytes: u64) -> Self {
+        Self::new_for_gpu(0, vram_quota_bytes)
+    }
+
+    pub fn new_for_gpu(assigned_gpu_index: u32, vram_quota_bytes: u64) -> Self {
         Self {
+            assigned_gpu_index,
             vram_quota_bytes,
             allocated_bytes: 0,
             next_handle: 1,
@@ -253,12 +260,44 @@ impl CudaSessionState {
         }
     }
 
+    pub fn assigned_gpu_index(&self) -> u32 {
+        self.assigned_gpu_index
+    }
+
     pub fn set_vram_quota_bytes(&mut self, quota_bytes: u64) {
         self.vram_quota_bytes = quota_bytes;
     }
 
+    pub fn vram_quota_bytes(&self) -> u64 {
+        self.vram_quota_bytes
+    }
+
     pub fn allocated_bytes(&self) -> u64 {
         self.allocated_bytes
+    }
+
+    /// Resolves guest virtual ordinal `0` to the session's assigned physical GPU index.
+    /// Rejects any other ordinal so a guest cannot escape to another tenant's GPU.
+    #[cfg(unix)]
+    fn resolve_assigned_device(&self, lib: &CudaLib, ordinal: i32) -> Result<CuDevice, CudaRpcResp> {
+        if ordinal != 0 {
+            return Err(cu_err(
+                CUDA_ERROR_INVALID_DEVICE,
+                format!("guest ordinal {ordinal} out of range (session bound to single assigned GPU)"),
+            ));
+        }
+        let mut dev: CuDevice = 0;
+        let target = i32::try_from(self.assigned_gpu_index).map_err(|_| {
+            cu_err(CUDA_ERROR_INVALID_DEVICE, "assigned GPU index overflow")
+        })?;
+        let rc = unsafe { (lib.cu_device_get)(&mut dev, target) };
+        if rc != CUDA_SUCCESS {
+            return Err(cu_err(
+                rc,
+                format!("cuDeviceGet(assigned={}) failed: {rc}", self.assigned_gpu_index),
+            ));
+        }
+        Ok(dev)
     }
 
     #[inline]
@@ -351,23 +390,25 @@ impl CudaSessionState {
                 }
             }
             CudaRpcReq::DeviceGetCount => {
-                let mut count: c_int = 0;
-                let rc = unsafe { (lib.cu_device_get_count)(&mut count) };
+                let mut host_count: c_int = 0;
+                let rc = unsafe { (lib.cu_device_get_count)(&mut host_count) };
                 if rc == CUDA_SUCCESS {
-                    CudaRpcResp::DeviceCount { count }
+                    // Expose only the single GPU assigned to this session (virtual ordinal 0).
+                    let visible = if host_count > 0 && (self.assigned_gpu_index as c_int) < host_count {
+                        1
+                    } else {
+                        0
+                    };
+                    CudaRpcResp::DeviceCount { count: visible }
                 } else {
                     cu_err(rc, format!("cuDeviceGetCount failed: {rc}"))
                 }
             }
             CudaRpcReq::DeviceGetName { ordinal } => {
-                if ordinal < 0 {
-                    return cu_err(CUDA_ERROR_INVALID_DEVICE, "negative device ordinal");
-                }
-                let mut dev: CuDevice = 0;
-                let rc = unsafe { (lib.cu_device_get)(&mut dev, ordinal) };
-                if rc != CUDA_SUCCESS {
-                    return cu_err(rc, format!("cuDeviceGet({ordinal}) failed: {rc}"));
-                }
+                let dev = match self.resolve_assigned_device(lib, ordinal) {
+                    Ok(d) => d,
+                    Err(e) => return e,
+                };
                 let mut buf = [0u8; 256];
                 let rc = unsafe {
                     (lib.cu_device_get_name)(buf.as_mut_ptr() as *mut c_char, buf.len() as c_int, dev)
@@ -381,14 +422,10 @@ impl CudaSessionState {
                 CudaRpcResp::DeviceName { name }
             }
             CudaRpcReq::DeviceTotalMem { ordinal } => {
-                if ordinal < 0 {
-                    return cu_err(CUDA_ERROR_INVALID_DEVICE, "negative device ordinal");
-                }
-                let mut dev: CuDevice = 0;
-                let rc = unsafe { (lib.cu_device_get)(&mut dev, ordinal) };
-                if rc != CUDA_SUCCESS {
-                    return cu_err(rc, format!("cuDeviceGet({ordinal}) failed: {rc}"));
-                }
+                let dev = match self.resolve_assigned_device(lib, ordinal) {
+                    Ok(d) => d,
+                    Err(e) => return e,
+                };
                 let mut bytes: usize = 0;
                 let rc = unsafe { (lib.cu_device_total_mem)(&mut bytes, dev) };
                 if rc != CUDA_SUCCESS {
@@ -398,14 +435,10 @@ impl CudaSessionState {
                 CudaRpcResp::DeviceTotalMem { bytes: reported }
             }
             CudaRpcReq::DeviceGetAttribute { ordinal, attrib } => {
-                if ordinal < 0 {
-                    return cu_err(CUDA_ERROR_INVALID_DEVICE, "negative device ordinal");
-                }
-                let mut dev: CuDevice = 0;
-                let rc = unsafe { (lib.cu_device_get)(&mut dev, ordinal) };
-                if rc != CUDA_SUCCESS {
-                    return cu_err(rc, format!("cuDeviceGet({ordinal}) failed: {rc}"));
-                }
+                let dev = match self.resolve_assigned_device(lib, ordinal) {
+                    Ok(d) => d,
+                    Err(e) => return e,
+                };
                 let mut value: c_int = 0;
                 let rc = unsafe { (lib.cu_device_get_attribute)(&mut value, attrib, dev) };
                 if rc == CUDA_SUCCESS {
@@ -415,14 +448,10 @@ impl CudaSessionState {
                 }
             }
             CudaRpcReq::CtxCreate { flags, ordinal } => {
-                if ordinal < 0 {
-                    return cu_err(CUDA_ERROR_INVALID_DEVICE, "negative device ordinal");
-                }
-                let mut dev: CuDevice = 0;
-                let rc = unsafe { (lib.cu_device_get)(&mut dev, ordinal) };
-                if rc != CUDA_SUCCESS {
-                    return cu_err(rc, format!("cuDeviceGet({ordinal}) failed: {rc}"));
-                }
+                let dev = match self.resolve_assigned_device(lib, ordinal) {
+                    Ok(d) => d,
+                    Err(e) => return e,
+                };
                 let mut ctx: CuContext = std::ptr::null_mut();
                 let rc = unsafe { (lib.cu_ctx_create)(&mut ctx, flags, dev) };
                 if rc != CUDA_SUCCESS {
@@ -1207,5 +1236,31 @@ mod tests {
             CudaRpcResp::Ok
         ));
         assert_eq!(session.allocated_bytes(), 0);
+    }
+
+    #[test]
+    fn cuda_session_enforces_assigned_gpu_ordinal_isolation() {
+        let mut session = CudaSessionState::new_for_gpu(0, 64 * 1024 * 1024);
+        match session.dispatch(CudaRpcReq::Init { flags: 0 }) {
+            CudaRpcResp::Ok => {}
+            CudaRpcResp::Error { .. } => return, // no libcuda on this machine
+            other => panic!("unexpected Init response: {other:?}"),
+        }
+        // Guest sees at most 1 virtual GPU (ordinal 0 mapped to assigned_gpu_index).
+        if let CudaRpcResp::DeviceCount { count } = session.dispatch(CudaRpcReq::DeviceGetCount) {
+            assert!(count <= 1, "isolated guest must see at most 1 GPU, saw {count}");
+        }
+        // Attempting to access ordinal 1 must always be rejected.
+        assert!(matches!(
+            session.dispatch(CudaRpcReq::DeviceGetName { ordinal: 1 }),
+            CudaRpcResp::Error { .. }
+        ));
+        assert!(matches!(
+            session.dispatch(CudaRpcReq::CtxCreate {
+                ordinal: 1,
+                flags: 0,
+            }),
+            CudaRpcResp::Error { .. }
+        ));
     }
 }

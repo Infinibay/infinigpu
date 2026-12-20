@@ -10,7 +10,8 @@ use crate::protocol::{run_compute_verification, ClientConnection, ClientWriter, 
 use crate::stats::{validate_video_packet, ComputeVerifyReport, SessionMetrics, SessionReport};
 use crate::usb::{UsbRedirManager, MAX_USB_SLOTS};
 use infinigpu_proto::{
-    AuthAck, BitrateFeedback, CursorShapePacket, InputEvent, MonitorInfo, VideoCodec,
+    AuthAck, BitrateFeedback, CursorShapePacket, InputEvent, MonitorInfo, UsbRedirAction,
+    VideoCodec,
 };
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
@@ -49,7 +50,7 @@ pub(crate) enum UsbCommand {
 
 pub(crate) struct SharedGuiState {
     pub(crate) latest_frame: Mutex<Option<Arc<DecodedFrame>>>,
-    pub(crate) writer: Mutex<Option<ClientWriter>>,
+    pub(crate) writer: Arc<Mutex<Option<ClientWriter>>>,
     pub(crate) audio: Mutex<Option<Arc<AudioPlayer>>>,
     pub(crate) mic: Mutex<Option<Arc<AudioCapture>>>,
     pub(crate) active_usb: Mutex<Vec<(u8, u16, u16, String)>>,
@@ -76,7 +77,7 @@ impl SharedGuiState {
     pub(crate) fn new(width: u16, height: u16) -> Self {
         Self {
             latest_frame: Mutex::new(None),
-            writer: Mutex::new(None),
+            writer: Arc::new(Mutex::new(None)),
             audio: Mutex::new(None),
             mic: Mutex::new(None),
             active_usb: Mutex::new(Vec::new()),
@@ -127,6 +128,36 @@ fn send_input_now(shared: &SharedGuiState, ev: &InputEvent) {
     }
 }
 
+/// Merges a newly coalesced mouse move `(x, y, absolute)` with any previously deferred
+/// move so relative deltas are accumulated rather than overwritten during rate-limiting.
+pub(crate) fn merge_deferred_move(
+    deferred: &mut Option<(i32, i32, bool)>,
+    x: i32,
+    y: i32,
+    absolute: bool,
+) -> Option<(i32, i32, bool)> {
+    match deferred.take() {
+        None => {
+            *deferred = Some((x, y, absolute));
+            None
+        }
+        Some((dx, dy, false)) if !absolute => {
+            *deferred = Some((dx.saturating_add(x), dy.saturating_add(y), false));
+            None
+        }
+        Some((px, py, true)) if absolute => {
+            let _ = (px, py);
+            *deferred = Some((x, y, true));
+            None
+        }
+        Some(prev) => {
+            // Mode switch (relative <-> absolute): flush `prev` immediately and keep the new move.
+            *deferred = Some((x, y, absolute));
+            Some(prev)
+        }
+    }
+}
+
 pub(crate) fn input_sender_worker(
     rx: mpsc::Receiver<InputEvent>,
     shared: Arc<SharedGuiState>,
@@ -135,7 +166,7 @@ pub(crate) fn input_sender_worker(
     let mut pending: Option<InputEvent> = None;
     let mut deferred_move: Option<(i32, i32, bool)> = None;
     let mut last_sent_abs: Option<(i32, i32)> = None;
-    let mut last_move_sent_at = Instant::now() - Duration::from_secs(1);
+    let mut last_move_sent_at: Option<Instant> = None;
 
     let adaptive_interval = |x: i32, y: i32, absolute: bool, last: Option<(i32, i32)>| -> Duration {
         let dist = if absolute {
@@ -156,7 +187,10 @@ pub(crate) fn input_sender_worker(
     while !stop_flag.load(Ordering::Relaxed) {
         let wait_dur = if let Some((dx, dy, abs)) = deferred_move {
             let min_iv = adaptive_interval(dx, dy, abs, last_sent_abs);
-            min_iv.saturating_sub(last_move_sent_at.elapsed())
+            match last_move_sent_at {
+                Some(t) => min_iv.saturating_sub(t.elapsed()),
+                None => Duration::ZERO,
+            }
         } else {
             Duration::from_millis(50)
         };
@@ -172,7 +206,7 @@ pub(crate) fn input_sender_worker(
                             if absolute {
                                 last_sent_abs = Some((x, y));
                             }
-                            last_move_sent_at = Instant::now();
+                            last_move_sent_at = Some(Instant::now());
                         }
                     }
                     continue;
@@ -211,19 +245,47 @@ pub(crate) fn input_sender_worker(
                         break;
                     }
                 }
-                if absolute && last_sent_abs == Some((x, y)) {
+                if let Some((fx, fy, fabs)) =
+                    merge_deferred_move(&mut deferred_move, x, y, absolute)
+                {
+                    if !fabs || last_sent_abs != Some((fx, fy)) {
+                        send_input_now(
+                            &shared,
+                            &InputEvent::MouseMove {
+                                x: fx,
+                                y: fy,
+                                absolute: fabs,
+                            },
+                        );
+                        if fabs {
+                            last_sent_abs = Some((fx, fy));
+                        }
+                        last_move_sent_at = Some(Instant::now());
+                    }
+                }
+                let Some((mx, my, mabs)) = deferred_move else {
+                    continue;
+                };
+                if mabs && last_sent_abs == Some((mx, my)) {
+                    deferred_move = None;
                     continue;
                 }
-                let min_iv = adaptive_interval(x, y, absolute, last_sent_abs);
-                if last_move_sent_at.elapsed() >= min_iv || pending.is_some() {
+                let min_iv = adaptive_interval(mx, my, mabs, last_sent_abs);
+                let ready = last_move_sent_at.is_none_or(|t| t.elapsed() >= min_iv);
+                if ready || pending.is_some() {
                     deferred_move = None;
-                    send_input_now(&shared, &InputEvent::MouseMove { x, y, absolute });
-                    if absolute {
-                        last_sent_abs = Some((x, y));
+                    send_input_now(
+                        &shared,
+                        &InputEvent::MouseMove {
+                            x: mx,
+                            y: my,
+                            absolute: mabs,
+                        },
+                    );
+                    if mabs {
+                        last_sent_abs = Some((mx, my));
                     }
-                    last_move_sent_at = Instant::now();
-                } else {
-                    deferred_move = Some((x, y, absolute));
+                    last_move_sent_at = Some(Instant::now());
                 }
             }
             InputEvent::MouseWheel { mut dx, mut dy } => {
@@ -240,7 +302,7 @@ pub(crate) fn input_sender_worker(
                         if mabs {
                             last_sent_abs = Some((mx, my));
                         }
-                        last_move_sent_at = Instant::now();
+                        last_move_sent_at = Some(Instant::now());
                     }
                 }
                 while let Ok(next) = rx.try_recv() {
@@ -268,12 +330,36 @@ pub(crate) fn input_sender_worker(
                         if mabs {
                             last_sent_abs = Some((mx, my));
                         }
-                        last_move_sent_at = Instant::now();
+                        last_move_sent_at = Some(Instant::now());
                     }
                 }
                 send_input_now(&shared, &other);
             }
         }
+    }
+}
+
+fn interruptible_sleep(total_ms: u64, stop_flag: &AtomicBool) {
+    let mut remaining = total_ms;
+    while remaining > 0 && !stop_flag.load(Ordering::Relaxed) {
+        let step = remaining.min(25);
+        thread::sleep(Duration::from_millis(step));
+        remaining -= step;
+    }
+}
+
+fn clear_live_session_handles(shared: &SharedGuiState) {
+    if let Ok(mut w) = shared.writer.lock() {
+        *w = None;
+    }
+    if let Ok(mut a) = shared.audio.lock() {
+        *a = None;
+    }
+    if let Ok(mut m) = shared.mic.lock() {
+        *m = None;
+    }
+    if let Ok(mut u) = shared.active_usb.lock() {
+        u.clear();
     }
 }
 
@@ -313,9 +399,10 @@ pub(crate) fn network_worker(
         if let Ok(mut times) = cb_times.lock() {
             let now = Instant::now();
             times.push_back(now);
-            let cutoff = now - Duration::from_secs(1);
-            while times.front().is_some_and(|&t| t < cutoff) {
-                times.pop_front();
+            if let Some(cutoff) = now.checked_sub(Duration::from_secs(1)) {
+                while times.front().is_some_and(|&t| t < cutoff) {
+                    times.pop_front();
+                }
             }
             cb_shared
                 .live_fps_x10
@@ -331,11 +418,35 @@ pub(crate) fn network_worker(
     let ping_interval = Duration::from_millis(cfg.ping_interval_ms);
     let mut initial_uploads_done = false;
     let mut dropped_offset: u64 = 0;
+    // Persisted desired USB devices across reconnects (starts from CLI --usb and tracks mid-session changes).
+    let mut desired_usb: Vec<(u16, u16)> = cfg
+        .usb_devices
+        .iter()
+        .copied()
+        .take(MAX_USB_SLOTS)
+        .collect();
+    if cfg.usb_devices.len() > MAX_USB_SLOTS {
+        log::warn!(
+            "Only the first {MAX_USB_SLOTS} --usb devices are redirected ({} requested)",
+            cfg.usb_devices.len()
+        );
+    }
+
+    // Start directory watcher once across the session lifetime; it reads the live writer dynamically.
+    let _dir_watcher = cfg.share_dir.as_ref().map(|dir| {
+        DirShareWatcher::start_with_shared_writer(
+            dir.clone(),
+            Arc::clone(&shared.transfer_id),
+            Arc::clone(&shared.writer),
+            |_| {},
+        )
+    });
 
     'outer: while !stop_flag.load(Ordering::Relaxed) {
         let mut conn = match ClientConnection::connect(&cfg) {
             Ok(c) => {
                 backoff_ms = 250;
+                decoder.reset();
                 if let Ok(mut err) = shared.last_error.lock() {
                     *err = None;
                 }
@@ -352,15 +463,15 @@ pub(crate) fn network_worker(
                         m.reconnects += 1;
                     }
                     signal_fn(ViewerSignal::UpdateTitle(format!(
-                        "InfiniGPU - Reconnecting to {}...",
+                        "Infinibay Client - Reconnecting to {}...",
                         cfg.endpoint()
                     )));
-                    thread::sleep(Duration::from_millis(backoff_ms));
+                    interruptible_sleep(backoff_ms, &stop_flag);
                     backoff_ms = (backoff_ms * 2).min(5000);
                     continue 'outer;
                 }
                 signal_fn(ViewerSignal::UpdateTitle(format!(
-                    "InfiniGPU - Connection failed: {err_msg}"
+                    "Infinibay Client - Connection failed: {err_msg}"
                 )));
                 final_error = Some(err_msg);
                 break 'outer;
@@ -390,14 +501,21 @@ pub(crate) fn network_worker(
             *a = Some(conn.audio.clone());
         }
 
-        let mic_capture = AudioCapture::start(cfg.mic_enabled, conn.writer.clone());
+        let mic_sig = Arc::clone(&signal_fn);
+        let mic_capture = AudioCapture::start_with_status(
+            cfg.mic_enabled,
+            conn.writer.clone(),
+            Some(Arc::new(move |msg| {
+                mic_sig(ViewerSignal::StatusNotice(msg));
+            })),
+        );
         if let Ok(mut m) = shared.mic.lock() {
             *m = Some(Arc::clone(&mic_capture));
         }
 
         let mut usb_mgr = UsbRedirManager::new();
         let mut active_usb_slots: [Option<(u16, u16, String)>; MAX_USB_SLOTS] = Default::default();
-        for (idx, &(vid, pid)) in cfg.usb_devices.iter().take(MAX_USB_SLOTS).enumerate() {
+        for (idx, &(vid, pid)) in desired_usb.iter().take(MAX_USB_SLOTS).enumerate() {
             match usb_mgr.attach(idx as u8, vid, pid, conn.writer.clone()) {
                 Ok(label) => {
                     log::info!("Redirecting USB {vid:04x}:{pid:04x} ({label}) on slot {idx}");
@@ -409,12 +527,6 @@ pub(crate) fn network_worker(
             }
         }
         sync_active_usb(&shared, &active_usb_slots);
-        if cfg.usb_devices.len() > MAX_USB_SLOTS {
-            log::warn!(
-                "Only the first {MAX_USB_SLOTS} --usb devices are redirected ({} requested)",
-                cfg.usb_devices.len()
-            );
-        }
 
         if !initial_uploads_done && !cfg.upload_paths.is_empty() {
             initial_uploads_done = true;
@@ -440,16 +552,8 @@ pub(crate) fn network_worker(
                 });
         }
 
-        let _dir_watcher = cfg.share_dir.as_ref().map(|dir| {
-            DirShareWatcher::start(
-                dir.clone(),
-                Arc::clone(&shared.transfer_id),
-                conn.writer.clone(),
-            )
-        });
-
         signal_fn(ViewerSignal::UpdateTitle(format!(
-            "InfiniGPU - {} ({:?} {}x{}@{}fps)",
+            "Infinibay Client - {} ({:?} {}x{}@{}fps)",
             ack.gpu_name, ack.codec, ack.width, ack.height, ack.fps
         )));
         signal_fn(ViewerSignal::StatusNotice(
@@ -503,6 +607,9 @@ pub(crate) fn network_worker(
                                         "Attached USB {vid:04x}:{pid:04x} ({label}) mid-session on slot {slot_idx}"
                                     );
                                     active_usb_slots[slot_idx] = Some((vid, pid, label.clone()));
+                                    if !desired_usb.contains(&(vid, pid)) {
+                                        desired_usb.push((vid, pid));
+                                    }
                                     sync_active_usb(&shared, &active_usb_slots);
                                     signal_fn(ViewerSignal::StatusNotice(format!(
                                         "USB attached: {label} (slot {slot_idx})"
@@ -526,7 +633,9 @@ pub(crate) fn network_worker(
                     UsbCommand::DetachSlot(slot) => {
                         usb_mgr.detach(slot);
                         if (slot as usize) < MAX_USB_SLOTS {
-                            active_usb_slots[slot as usize] = None;
+                            if let Some((vid, pid, _)) = active_usb_slots[slot as usize].take() {
+                                desired_usb.retain(|&(v, p)| !(v == vid && p == pid));
+                            }
                         }
                         sync_active_usb(&shared, &active_usb_slots);
                         log::info!("Detached USB device on slot {slot} mid-session");
@@ -537,6 +646,7 @@ pub(crate) fn network_worker(
                     UsbCommand::DetachAll => {
                         usb_mgr.detach_all();
                         active_usb_slots = Default::default();
+                        desired_usb.clear();
                         sync_active_usb(&shared, &active_usb_slots);
                         log::info!("Detached all active USB devices mid-session");
                         signal_fn(ViewerSignal::StatusNotice(
@@ -659,6 +769,17 @@ pub(crate) fn network_worker(
                         ctrl.product_id,
                         ctrl.label
                     );
+                    if ctrl.action == UsbRedirAction::Detach && (ctrl.slot as usize) < MAX_USB_SLOTS
+                    {
+                        usb_mgr.detach(ctrl.slot);
+                        if active_usb_slots[ctrl.slot as usize].take().is_some() {
+                            sync_active_usb(&shared, &active_usb_slots);
+                            signal_fn(ViewerSignal::StatusNotice(format!(
+                                "Host detached USB slot {}",
+                                ctrl.slot
+                            )));
+                        }
+                    }
                 }
                 Ok(ServerEvent::UsbRedirData { slot, data }) => {
                     usb_mgr.handle_host_data(slot, &data);
@@ -674,18 +795,27 @@ pub(crate) fn network_worker(
                 Ok(ServerEvent::Disconnected(reason)) => {
                     dropped_offset =
                         dropped_offset.saturating_add(conn.dropped_frames.load(Ordering::Relaxed));
-                    if let Ok(mut w) = shared.writer.lock() {
-                        *w = None;
-                    }
+                    cfg.mic_enabled = mic_capture.is_enabled();
+                    clear_live_session_handles(&shared);
+                    usb_mgr.detach_all();
+                    drop(mic_capture);
+                    conn.close();
                     if stop_flag.load(Ordering::Relaxed) {
                         break 'outer;
+                    }
+                    if let Ok(mut err) = shared.last_error.lock() {
+                        *err = Some(format!("Disconnected: {reason}"));
                     }
                     if cfg.auto_reconnect {
                         log::warn!("disconnected ({reason}); reconnecting in {backoff_ms} ms");
                         if let Ok(mut m) = shared.metrics.lock() {
                             m.reconnects += 1;
                         }
-                        thread::sleep(Duration::from_millis(backoff_ms));
+                        signal_fn(ViewerSignal::UpdateTitle(format!(
+                            "Infinibay Client - Reconnecting to {}...",
+                            cfg.endpoint()
+                        )));
+                        interruptible_sleep(backoff_ms, &stop_flag);
                         backoff_ms = (backoff_ms * 2).min(5000);
                         continue 'outer;
                     }
@@ -694,9 +824,33 @@ pub(crate) fn network_worker(
                 }
                 Err(mpsc::RecvTimeoutError::Timeout) => {}
                 Err(mpsc::RecvTimeoutError::Disconnected) => {
-                    if !stop_flag.load(Ordering::Relaxed) && !cfg.auto_reconnect {
-                        final_error = Some("connection closed".to_string());
+                    dropped_offset =
+                        dropped_offset.saturating_add(conn.dropped_frames.load(Ordering::Relaxed));
+                    cfg.mic_enabled = mic_capture.is_enabled();
+                    clear_live_session_handles(&shared);
+                    usb_mgr.detach_all();
+                    drop(mic_capture);
+                    conn.close();
+                    if stop_flag.load(Ordering::Relaxed) {
+                        break 'outer;
                     }
+                    if let Ok(mut err) = shared.last_error.lock() {
+                        *err = Some("Connection closed".to_string());
+                    }
+                    if cfg.auto_reconnect {
+                        log::warn!("reader channel closed; reconnecting in {backoff_ms} ms");
+                        if let Ok(mut m) = shared.metrics.lock() {
+                            m.reconnects += 1;
+                        }
+                        signal_fn(ViewerSignal::UpdateTitle(format!(
+                            "Infinibay Client - Reconnecting to {}...",
+                            cfg.endpoint()
+                        )));
+                        interruptible_sleep(backoff_ms, &stop_flag);
+                        backoff_ms = (backoff_ms * 2).min(5000);
+                        continue 'outer;
+                    }
+                    final_error = Some("connection closed".to_string());
                     break 'outer;
                 }
             }
@@ -731,4 +885,31 @@ pub(crate) fn network_worker(
         compute_report,
         final_error,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn relative_mouse_deltas_accumulate_without_overwriting() {
+        let mut deferred = None;
+        assert_eq!(merge_deferred_move(&mut deferred, 5, -3, false), None);
+        assert_eq!(deferred, Some((5, -3, false)));
+
+        // Subsequent relative moves must accumulate (+=) instead of overwriting.
+        assert_eq!(merge_deferred_move(&mut deferred, 10, 7, false), None);
+        assert_eq!(deferred, Some((15, 4, false)));
+
+        // Switching to absolute flushes the accumulated relative delta and keeps the new absolute move.
+        assert_eq!(
+            merge_deferred_move(&mut deferred, 500, 300, true),
+            Some((15, 4, false))
+        );
+        assert_eq!(deferred, Some((500, 300, true)));
+
+        // Subsequent absolute moves overwrite cleanly.
+        assert_eq!(merge_deferred_move(&mut deferred, 640, 360, true), None);
+        assert_eq!(deferred, Some((640, 360, true)));
+    }
 }

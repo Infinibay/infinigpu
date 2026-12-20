@@ -1,5 +1,8 @@
 #!/bin/sh
 set -e
+if [ -x /usr/bin/infinigpu-client ] && [ ! -e /usr/bin/infinibay-client ]; then
+  ln -sfn infinigpu-client /usr/bin/infinibay-client
+fi
 if command -v update-desktop-database >/dev/null 2>&1; then
   update-desktop-database /usr/share/applications >/dev/null 2>&1 || true
 fi
