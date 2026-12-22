@@ -40,6 +40,9 @@ copy_lib "libnvcuvid.so.1" "$OUT_DIR"
 copy_lib "libnvidia-encode.so.1" "$OUT_DIR"
 copy_lib "libnvidia-ml.so.1" "$OUT_DIR"
 copy_lib "libnvidia-ptxjitcompiler.so.1" "$OUT_DIR"
+# Vulkan Ray Tracing (VK_KHR_acceleration_structure / VK_KHR_ray_tracing_pipeline) & OptiX
+copy_lib "libnvidia-rtcore.so.*" "$OUT_DIR"
+copy_lib "libnvoptix.so.1" "$OUT_DIR"
 
 mkdir -p "$OUT_DIR/bin"
 if command -v nvidia-smi >/dev/null 2>&1; then
