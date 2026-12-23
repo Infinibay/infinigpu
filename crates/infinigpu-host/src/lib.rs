@@ -2,6 +2,7 @@ pub mod abr;
 pub mod cuda_dispatcher;
 pub mod dbus_bridge;
 pub mod file_bridge;
+pub mod frame_arbiter;
 pub mod helios_present;
 pub mod nvenc_encoder;
 pub mod rfb_bridge;

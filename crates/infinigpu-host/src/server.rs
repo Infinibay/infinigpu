@@ -1,6 +1,9 @@
 use crate::abr::AbrController;
 use crate::cuda_dispatcher::CudaSessionState;
 use crate::file_bridge::FileTransferSession;
+use crate::frame_arbiter::FramePayload;
+#[cfg(unix)]
+use crate::helios_present::GpuDirectEncoder;
 use crate::helios_present::{
     spawn_helios_present_server, HeliosPresentRegistry, HeliosPresentTelemetry,
 };
@@ -30,14 +33,16 @@ use infinigpu_proto::{
 };
 use log::{debug, error, info, warn};
 use rand::RngCore;
-use rustls::{Connection as RustlsConnection, ServerConfig as RustlsServerConfig, ServerConnection};
+use rustls::{
+    Connection as RustlsConnection, ServerConfig as RustlsServerConfig, ServerConnection,
+};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{IpAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -53,6 +58,9 @@ const MAX_HTTP_BODY_BYTES: usize = 64 * 1024;
 const VIEWER_TCP_SNDBUF_BYTES: i32 = 1024 * 1024;
 /// Upper bound on blocking writes for a viewer socket before disconnecting a wedged peer.
 const VIEWER_TCP_WRITE_TIMEOUT: Duration = Duration::from_secs(2);
+/// Upper bound on waiting for a viewer's `video_thread` to exit during disconnect teardown so
+/// `SessionGuard` and `ConnectionGuard` can never leak behind a stalled GPU driver call.
+const VIEWER_VIDEO_JOIN_TIMEOUT: Duration = Duration::from_secs(2);
 /// Drop newly encoded video frames (and force IDR on recovery) when this many bytes are already
 /// sitting unsent in the kernel TCP send queue, keeping latency low and leaving headroom for
 /// audio, cursor, and control packets.
@@ -173,20 +181,20 @@ pub fn load_tls_config_from_env() -> io::Result<Option<Arc<RustlsServerConfig>>>
             let provider = Arc::new(rustls::crypto::ring::default_provider());
             let cfg = RustlsServerConfig::builder_with_provider(provider)
                 .with_safe_default_protocol_versions()
-            .map_err(|e| {
-                io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    format!("invalid TLS protocol versions: {e}"),
-                )
-            })?
-            .with_no_client_auth()
-            .with_single_cert(certs, key)
-            .map_err(|e| {
-                io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    format!("invalid TLS certificate/key configuration: {e}"),
-                )
-            })?;
+                .map_err(|e| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!("invalid TLS protocol versions: {e}"),
+                    )
+                })?
+                .with_no_client_auth()
+                .with_single_cert(certs, key)
+                .map_err(|e| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!("invalid TLS certificate/key configuration: {e}"),
+                    )
+                })?;
             info!("InfiniGPU TLS enabled (cert={})", cert_path);
             Ok(Some(Arc::new(cfg)))
         }
@@ -462,6 +470,15 @@ impl HostState {
         map.entry(vm_id.to_string()).or_default().clone()
     }
 
+    /// Returns `true` if at least one `ClientKind::Viewer` session is currently attached to `vm_id`.
+    /// Used by HPRS to short-circuit to pure GPU-only timeline pass-through when 0 viewers exist.
+    pub fn has_active_viewer(&self, vm_id: &str) -> bool {
+        self.sessions.lock().ok().is_some_and(|map| {
+            map.values()
+                .any(|s| s.vm_id == vm_id && s.client_kind == ClientKind::Viewer)
+        })
+    }
+
     /// Returns `(target_refresh_mhz, client_vrr_enabled)` for the active viewer of `vm_id`,
     /// defaulting to 60 Hz (`60_000` mHz) when no viewer is connected.
     pub fn viewer_target_refresh_mhz(&self, vm_id: &str) -> (u32, bool) {
@@ -625,7 +642,10 @@ pub fn run_servers(config: ServerConfig, state: Arc<HostState>) -> std::io::Resu
     let http_listener = TcpListener::bind(&config.http_bind_addr)?;
     let tcp_listener = TcpListener::bind(&config.bind_addr)?;
 
-    info!("InfiniGPU binary TCP server listening on {}", config.bind_addr);
+    info!(
+        "InfiniGPU binary TCP server listening on {}",
+        config.bind_addr
+    );
     info!(
         "InfiniGPU HTTP telemetry/health server listening on {}",
         config.http_bind_addr
@@ -638,7 +658,9 @@ pub fn run_servers(config: ServerConfig, state: Arc<HostState>) -> std::io::Resu
 
     if let Some(ref internal_addr) = config.internal_bind_addr {
         let internal_listener = TcpListener::bind(internal_addr)?;
-        state.dedicated_guest_listener.store(true, Ordering::Release);
+        state
+            .dedicated_guest_listener
+            .store(true, Ordering::Release);
         info!(
             "InfiniGPU internal guest-only plaintext TCP server listening on {}",
             internal_addr
@@ -660,16 +682,15 @@ pub fn run_servers(config: ServerConfig, state: Arc<HostState>) -> std::io::Resu
                 let vsock_state = state.clone();
                 match vsock::spawn_vsock_listener(port, vsock_state) {
                     Ok(()) => {
-                        state.dedicated_guest_listener.store(true, Ordering::Release);
+                        state
+                            .dedicated_guest_listener
+                            .store(true, Ordering::Release);
                         info!(
                             "InfiniGPU guest-only AF_VSOCK server listening on VMADDR_CID_ANY:{}",
                             port
                         );
                     }
-                    Err(e) => warn!(
-                        "Failed to start AF_VSOCK listener on port {}: {}",
-                        port, e
-                    ),
+                    Err(e) => warn!("Failed to start AF_VSOCK listener on port {}: {}", port, e),
                 }
             }
         }
@@ -871,7 +892,9 @@ fn validate_rfb_addr(addr: &str) -> Result<String, &'static str> {
         } else if let Some(rest) = sock.strip_prefix("/run/infinigpu-dbus/") {
             ("/run/infinigpu-dbus", rest)
         } else {
-            return Err("dbus socket path must be under /tmp/infinigpu-dbus/ or /run/infinigpu-dbus/");
+            return Err(
+                "dbus socket path must be under /tmp/infinigpu-dbus/ or /run/infinigpu-dbus/",
+            );
         };
         if filename.is_empty()
             || filename.len() > 128
@@ -1040,7 +1063,10 @@ fn handle_http_client(mut stream: TcpStream, state: Arc<HostState>) {
                 total_vram_allocated_current_mb,
                 total_vram_burst_free_mb,
             };
-            ("200 OK", serde_json::to_string(&resp).unwrap_or_else(|_| "{}".into()))
+            (
+                "200 OK",
+                serde_json::to_string(&resp).unwrap_or_else(|_| "{}".into()),
+            )
         }
         ("GET", "/telemetry") => {
             if !is_control_plane_authorized(peer_ip, provided_secret.as_deref(), &state) {
@@ -1050,7 +1076,10 @@ fn handle_http_client(mut stream: TcpStream, state: Arc<HostState>) {
                 )
             } else {
                 let resp = state.telemetry_snapshot();
-                ("200 OK", serde_json::to_string(&resp).unwrap_or_else(|_| "{}".into()))
+                (
+                    "200 OK",
+                    serde_json::to_string(&resp).unwrap_or_else(|_| "{}".into()),
+                )
             }
         }
         ("POST", p) => {
@@ -1100,55 +1129,54 @@ fn handle_http_client(mut stream: TcpStream, state: Arc<HostState>) {
                                 serde_json::json!({ "error": msg }).to_string(),
                             ),
                         },
-                            Err(e) => (
-                                "400 Bad Request",
-                                serde_json::json!({ "error": format!("invalid JSON body: {e}") })
-                                    .to_string(),
-                            ),
-                        }
+                        Err(e) => (
+                            "400 Bad Request",
+                            serde_json::json!({ "error": format!("invalid JSON body: {e}") })
+                                .to_string(),
+                        ),
                     }
-                } else if let Some(vm_id) = parse_vm_vram_policy_route(p) {
-                    if !is_control_plane_authorized(peer_ip, provided_secret.as_deref(), &state) {
-                        (
-                            "403 Forbidden",
-                            r#"{"error":"control plane access denied"}"#.to_string(),
-                        )
-                    } else {
-                        match serde_json::from_slice::<UpdateVramPolicyRequest>(&req_body) {
-                            Ok(req) => match state.update_vm_vram_policy(
-                                vm_id,
-                                req.vram_min_mb,
-                                req.vram_max_mb,
-                            ) {
-                                Ok(updated_leases) => {
-                                    let resp = UpdateVramPolicyResponse {
-                                        status: "updated",
-                                        vm_id: vm_id.to_string(),
-                                        vram_min_mb: req.vram_min_mb,
-                                        vram_max_mb: req.vram_max_mb,
-                                        updated_leases,
-                                    };
-                                    (
-                                        "200 OK",
-                                        serde_json::to_string(&resp)
-                                            .unwrap_or_else(|_| "{}".into()),
-                                    )
-                                }
-                                Err(msg) => (
-                                    "400 Bad Request",
-                                    serde_json::json!({ "error": msg }).to_string(),
-                                ),
-                            },
-                            Err(e) => (
-                                "400 Bad Request",
-                                serde_json::json!({ "error": format!("invalid JSON body: {e}") })
-                                    .to_string(),
-                            ),
-                        }
-                    }
-                } else {
-                    ("404 Not Found", r#"{"error":"not found"}"#.to_string())
                 }
+            } else if let Some(vm_id) = parse_vm_vram_policy_route(p) {
+                if !is_control_plane_authorized(peer_ip, provided_secret.as_deref(), &state) {
+                    (
+                        "403 Forbidden",
+                        r#"{"error":"control plane access denied"}"#.to_string(),
+                    )
+                } else {
+                    match serde_json::from_slice::<UpdateVramPolicyRequest>(&req_body) {
+                        Ok(req) => match state.update_vm_vram_policy(
+                            vm_id,
+                            req.vram_min_mb,
+                            req.vram_max_mb,
+                        ) {
+                            Ok(updated_leases) => {
+                                let resp = UpdateVramPolicyResponse {
+                                    status: "updated",
+                                    vm_id: vm_id.to_string(),
+                                    vram_min_mb: req.vram_min_mb,
+                                    vram_max_mb: req.vram_max_mb,
+                                    updated_leases,
+                                };
+                                (
+                                    "200 OK",
+                                    serde_json::to_string(&resp).unwrap_or_else(|_| "{}".into()),
+                                )
+                            }
+                            Err(msg) => (
+                                "400 Bad Request",
+                                serde_json::json!({ "error": msg }).to_string(),
+                            ),
+                        },
+                        Err(e) => (
+                            "400 Bad Request",
+                            serde_json::json!({ "error": format!("invalid JSON body: {e}") })
+                                .to_string(),
+                        ),
+                    }
+                }
+            } else {
+                ("404 Not Found", r#"{"error":"not found"}"#.to_string())
+            }
         }
         ("DELETE", p) => {
             if let Some(vm_id) = parse_vm_attach_route(p) {
@@ -1229,7 +1257,10 @@ fn handle_tcp_client(
         let (tls_r, tls_w, proto_ver) =
             complete_handshake_and_split(stream, RustlsConnection::Server(conn))
                 .map_err(|e| format!("TLS handshake failed ({peer}): {e}"))?;
-        debug!("TLS handshake completed for peer={} ({:?})", peer, proto_ver);
+        debug!(
+            "TLS handshake completed for peer={} ({:?})",
+            peer, proto_ver
+        );
         (StreamReader::Tls(tls_r), StreamWriter::Tls(tls_w))
     } else {
         split_plain(stream).map_err(|e| e.to_string())?
@@ -1350,16 +1381,17 @@ fn handle_tcp_client(
             hello.vram_max_mb.or_else(|| saved_policy.map(|p| p.1))
         }
     };
-    let alloc = match state
-        .engine
-        .acquire_session_gpu(hello.preferred_gpu, req_vram_min, req_vram_max)
-    {
-        Ok(a) => a,
-        Err(e) => {
-            send_auth_error(&mut writer, first.seq, &e.to_string());
-            return Err(e.to_string());
-        }
-    };
+    let alloc =
+        match state
+            .engine
+            .acquire_session_gpu(hello.preferred_gpu, req_vram_min, req_vram_max)
+        {
+            Ok(a) => a,
+            Err(e) => {
+                send_auth_error(&mut writer, first.seq, &e.to_string());
+                return Err(e.to_string());
+            }
+        };
     let gpu_info = alloc.info;
 
     let session_id = state.alloc_session_id();
@@ -1440,6 +1472,7 @@ fn handle_tcp_client(
             reader,
             writer,
             state,
+            session_id,
             hello.vm_id,
             alloc.lease_id,
             gpu_info.gpu_index,
@@ -1462,11 +1495,67 @@ fn handle_tcp_client(
     }
 }
 
+struct ThreadDoneSignal {
+    state: Mutex<bool>,
+    cv: Condvar,
+}
+
+impl ThreadDoneSignal {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            state: Mutex::new(false),
+            cv: Condvar::new(),
+        })
+    }
+
+    fn mark_done(&self) {
+        if let Ok(mut done) = self.state.lock() {
+            *done = true;
+            self.cv.notify_all();
+        }
+    }
+
+    fn wait_timeout(&self, timeout: Duration) -> bool {
+        let Ok(mut done) = self.state.lock() else {
+            return true;
+        };
+        if *done {
+            return true;
+        }
+        let deadline = Instant::now() + timeout;
+        while !*done {
+            let rem = deadline.saturating_duration_since(Instant::now());
+            if rem.is_zero() {
+                return false;
+            }
+            match self.cv.wait_timeout(done, rem) {
+                Ok((g, res)) => {
+                    done = g;
+                    if res.timed_out() {
+                        return *done;
+                    }
+                }
+                Err(_) => return true,
+            }
+        }
+        true
+    }
+}
+
+struct ThreadDoneGuard(Arc<ThreadDoneSignal>);
+
+impl Drop for ThreadDoneGuard {
+    fn drop(&mut self) {
+        self.0.mark_done();
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn handle_viewer_session(
     mut reader_stream: StreamReader,
     writer_stream: StreamWriter,
     state: Arc<HostState>,
+    session_id: String,
     vm_id: String,
     lease_id: u64,
     gpu_index: u32,
@@ -1541,11 +1630,9 @@ fn handle_viewer_session(
                 if !monitors.is_empty() && monitors != last_monitors {
                     last_monitors = monitors.clone();
                     let seq = audio_seq.fetch_add(1, Ordering::Relaxed);
-                    if let Ok(frame) = Frame::json(
-                        MsgType::MonitorLayout,
-                        seq,
-                        &MonitorLayoutMsg { monitors },
-                    ) {
+                    if let Ok(frame) =
+                        Frame::json(MsgType::MonitorLayout, seq, &MonitorLayoutMsg { monitors })
+                    {
                         match audio_writer.lock() {
                             Ok(mut w) => {
                                 if frame.write_to(&mut *w).is_err() {
@@ -1627,7 +1714,10 @@ fn handle_viewer_session(
 
     let video_slot = slot.clone();
     let video_stream_size = session_stream_size.clone();
+    let video_done = ThreadDoneSignal::new();
+    let video_done_worker = Arc::clone(&video_done);
     let video_thread = thread::spawn(move || {
+        let _done_guard = ThreadDoneGuard(video_done_worker);
         let mut cur_w = init_width;
         let mut cur_h = init_height;
         let mut encoder: Option<NvencEncoder> = match NvencEncoder::new(
@@ -1662,6 +1752,11 @@ fn handle_viewer_session(
         let mut scale_buf: Vec<u8> = Vec::new();
         let mut force_next_idr = false;
         let mut last_applied_kbps: u32 = 0;
+        #[cfg(unix)]
+        let mut gpu_direct_enc: Option<GpuDirectEncoder> = None;
+        #[cfg(unix)]
+        let mut last_gpu_direct_kbps: u32 = 0;
+        let mut last_was_gpu_direct = false;
 
         while !stream_stop.load(Ordering::Relaxed) {
             // Pace consecutive frames to the negotiated FPS so newer slot frames coalesce.
@@ -1680,7 +1775,7 @@ fn handle_viewer_session(
             } else {
                 keepalive_interval
             };
-            let frame_opt = video_slot.wait_for_frame_with_format(last_gen, wait_timeout);
+            let payload_opt = video_slot.wait_for_payload(last_gen, wait_timeout);
             if stream_stop.load(Ordering::Relaxed) {
                 break;
             }
@@ -1691,7 +1786,7 @@ fn handle_viewer_session(
                 force_next_idr = true;
             }
 
-            // Check if client requested a resize; drop old encoder BEFORE allocating the new one.
+            // Check if client requested a resize; drop old encoders BEFORE allocating the new one.
             let mut resized_this_tick = false;
             if let Ok(mut req) = stream_resize.lock() {
                 if let Some((nw, nh)) = req.take() {
@@ -1699,6 +1794,11 @@ fn handle_viewer_session(
                     let nh = nh.clamp(480, 2160) & !1;
                     if nw != cur_w || nh != cur_h {
                         drop(encoder.take());
+                        #[cfg(unix)]
+                        {
+                            drop(gpu_direct_enc.take());
+                            last_gpu_direct_kbps = 0;
+                        }
                         match NvencEncoder::new(
                             gpu_index,
                             nw,
@@ -1762,9 +1862,105 @@ fn handle_viewer_session(
                 last_applied_kbps = desired_kbps;
             }
 
-            let encoded_res = match frame_opt {
-                Some((gen, ew, eh, fmt, data)) => {
-                    let is_static_keepalive = gen == last_gen && frame_idx > 0 && !resized_this_tick;
+            let encoded_res = match payload_opt {
+                #[cfg(unix)]
+                Some((gen, FramePayload::GpuDirect(handle))) => {
+                    if !last_was_gpu_direct {
+                        force_next_idr = true;
+                        last_was_gpu_direct = true;
+                    }
+                    let is_static_keepalive =
+                        gen == last_gen && frame_idx > 0 && !resized_this_tick;
+                    last_gen = gen;
+                    let needs_init = !gpu_direct_enc
+                        .as_ref()
+                        .is_some_and(|e| e.matches_handle(&handle, cur_w, cur_h, fps, codec));
+                    if needs_init {
+                        drop(gpu_direct_enc.take());
+                        match GpuDirectEncoder::new_for_handle(
+                            &handle,
+                            cur_w,
+                            cur_h,
+                            fps,
+                            codec,
+                            desired_kbps,
+                            Some(stream_stats.clone()),
+                        ) {
+                            Ok(enc) => {
+                                gpu_direct_enc = Some(enc);
+                                last_gpu_direct_kbps = desired_kbps;
+                                force_next_idr = true;
+                            }
+                            Err(e) => {
+                                warn!(
+                                    "GpuDirectEncoder init failed (gpu={}): {e}",
+                                    handle.gpu_index
+                                );
+                            }
+                        }
+                    }
+                    if let Some(ref mut direct) = gpu_direct_enc {
+                        if AbrController::should_reconfigure(last_gpu_direct_kbps, desired_kbps) {
+                            direct.set_target_bitrate_kbps(desired_kbps);
+                            last_gpu_direct_kbps = desired_kbps;
+                        }
+                        let res = direct.encode_gpu_frame_into(
+                            &handle,
+                            force_next_idr,
+                            is_static_keepalive,
+                            &stream_stop,
+                            &mut encoded_buf,
+                        );
+                        match res {
+                            Ok(meta) => Ok(meta),
+                            Err(e) => {
+                                if stream_stop.load(Ordering::Acquire) {
+                                    handle.release_gpu_timeline();
+                                    drop(gpu_direct_enc.take());
+                                    break;
+                                }
+                                warn!(
+                                    "GpuDirectEncoder frame error (surface={:?}, aborted={}): {}",
+                                    handle.surface_key,
+                                    handle.is_aborted(),
+                                    e
+                                );
+                                handle.release_gpu_timeline();
+                                // Only demote HPRS override back to desktop when the surface was
+                                // actually aborted/unregistered (never on a single slow frame or
+                                // transient encoder recreate).
+                                if handle.is_aborted() {
+                                    video_slot.release_hprs_override(Some(handle.surface_key));
+                                    last_was_gpu_direct = false;
+                                }
+                                drop(gpu_direct_enc.take());
+                                last_gpu_direct_kbps = 0;
+                                force_next_idr = true;
+                                last_sent_at = Some(Instant::now());
+                                continue;
+                            }
+                        }
+                    } else {
+                        handle.release_gpu_timeline();
+                        last_sent_at = Some(Instant::now());
+                        continue;
+                    }
+                }
+                Some((
+                    gen,
+                    FramePayload::CpuRgbx {
+                        width: ew,
+                        height: eh,
+                        format: fmt,
+                        data,
+                    },
+                )) => {
+                    if last_was_gpu_direct {
+                        force_next_idr = true;
+                        last_was_gpu_direct = false;
+                    }
+                    let is_static_keepalive =
+                        gen == last_gen && frame_idx > 0 && !resized_this_tick;
                     last_gen = gen;
                     let res = if ew == cur_w && eh == cur_h {
                         enc_ref.encode_frame_into_ex(
@@ -1802,6 +1998,10 @@ fn handle_viewer_session(
                     res
                 }
                 None => {
+                    if last_was_gpu_direct {
+                        force_next_idr = true;
+                        last_was_gpu_direct = false;
+                    }
                     let bgra = generate_test_frame_bgra(cur_w, cur_h, frame_idx, gpu_index);
                     enc_ref.encode_frame_into_ex(
                         &bgra,
@@ -1822,7 +2022,12 @@ fn handle_viewer_session(
                     };
                     // If the TCP send queue is backed up, drop this frame cleanly before writing
                     // any bytes (preserving framing), notify ABR, and force an IDR once drained.
-                    if let Some(unsent) = stream_unsent_bytes(&w).filter(|&u| u >= VIEWER_DROP_QUEUE_BYTES) {
+                    // Use one strictly monotonic stream-level `frame_idx` across desktop
+                    // `NvencEncoder` and HPRS `GpuDirectEncoder` so `frame_id` never jumps backward.
+                    let stream_frame_id = frame_idx;
+                    if let Some(unsent) =
+                        stream_unsent_bytes(&w).filter(|&u| u >= VIEWER_DROP_QUEUE_BYTES)
+                    {
                         drop(w);
                         force_next_idr = true;
                         if let Ok(mut ctrl) = stream_abr.lock() {
@@ -1831,15 +2036,16 @@ fn handle_viewer_session(
                         }
                         debug!(
                             "Dropped video frame {} due to backed-up TCP send queue ({} B); forcing next IDR",
-                            enc.frame_id, unsent
+                            stream_frame_id, unsent
                         );
                         last_sent_at = Some(Instant::now());
+                        frame_idx += 1;
                         continue;
                     }
                     let write_res = VideoFramePacket::write_framed_to(
                         &mut *w,
                         seq,
-                        enc.frame_id,
+                        stream_frame_id,
                         now_us(),
                         enc.encode_us,
                         enc.width,
@@ -1894,9 +2100,7 @@ fn handle_viewer_session(
                                 slot.notify_waiters();
                             }
                             InputEvent::Clipboard { ref text } => {
-                                state
-                                    .audio_bridges
-                                    .set_host_clipboard(&vm_id, text.clone());
+                                state.audio_bridges.set_host_clipboard(&vm_id, text.clone());
                             }
                             InputEvent::Key { scancode, pressed } => {
                                 if pressed {
@@ -1953,7 +2157,8 @@ fn handle_viewer_session(
                             label: Some(format!("invalid UsbRedirControl payload: {e}")),
                         },
                     };
-                    if let Ok(resp_frame) = Frame::json(MsgType::UsbRedirControl, frame.seq, &reply) {
+                    if let Ok(resp_frame) = Frame::json(MsgType::UsbRedirControl, frame.seq, &reply)
+                    {
                         let mut w = writer.lock().map_err(|_| "writer lock".to_string())?;
                         if resp_frame.write_to(&mut *w).is_err() {
                             break Ok(());
@@ -1966,7 +2171,8 @@ fn handle_viewer_session(
                     }
                 }
                 MsgType::FileTransferStart => {
-                    let ack_opt = match serde_json::from_slice::<FileTransferStart>(&frame.payload) {
+                    let ack_opt = match serde_json::from_slice::<FileTransferStart>(&frame.payload)
+                    {
                         Ok(req) => file_session.handle_start(req),
                         Err(e) => Some(FileTransferAck {
                             transfer_id: 0,
@@ -1976,7 +2182,9 @@ fn handle_viewer_session(
                         }),
                     };
                     if let Some(ack) = ack_opt {
-                        if let Ok(ack_frame) = Frame::json(MsgType::FileTransferAck, frame.seq, &ack) {
+                        if let Ok(ack_frame) =
+                            Frame::json(MsgType::FileTransferAck, frame.seq, &ack)
+                        {
                             let mut w = writer.lock().map_err(|_| "writer lock".to_string())?;
                             if ack_frame.write_to(&mut *w).is_err() {
                                 break Ok(());
@@ -1995,7 +2203,9 @@ fn handle_viewer_session(
                         }),
                     };
                     if let Some(ack) = ack_opt {
-                        if let Ok(ack_frame) = Frame::json(MsgType::FileTransferAck, frame.seq, &ack) {
+                        if let Ok(ack_frame) =
+                            Frame::json(MsgType::FileTransferAck, frame.seq, &ack)
+                        {
                             let mut w = writer.lock().map_err(|_| "writer lock".to_string())?;
                             if ack_frame.write_to(&mut *w).is_err() {
                                 break Ok(());
@@ -2099,9 +2309,7 @@ fn handle_viewer_session(
                     if let Ok(clip) = ClipboardPayload::decode(&frame.payload) {
                         if clip.mime.starts_with("text/") {
                             if let Ok(text) = String::from_utf8(clip.data) {
-                                state
-                                    .audio_bridges
-                                    .set_host_clipboard(&vm_id, text.clone());
+                                state.audio_bridges.set_host_clipboard(&vm_id, text.clone());
                                 if let Some(bridge) = state.bridges.get(&vm_id) {
                                     bridge.send_input(&InputEvent::Clipboard { text });
                                 }
@@ -2152,9 +2360,13 @@ fn handle_viewer_session(
         }
     }
 
+    // Eagerly unregister this viewer session immediately upon TCP disconnect so `active_sessions`
+    // and `has_active_viewer` drop to zero right away even while worker threads finish teardown.
+    state.unregister_session(&session_id);
+
     // Signal stop, wake frame slot, and shutdown writer BEFORE tearing down USB/threads so
-    // any blocked TCP write unblocks immediately.
-    stop.store(true, Ordering::Relaxed);
+    // any blocked TCP write or render-timeline wait unblocks immediately.
+    stop.store(true, Ordering::Release);
     slot.notify_waiters();
     if let Ok(w) = writer.lock() {
         w.shutdown();
@@ -2162,8 +2374,15 @@ fn handle_viewer_session(
 
     drop(usb_session);
     drop(file_session);
-    let _ = video_thread.join();
     let _ = audio_thread.join();
+    if video_done.wait_timeout(VIEWER_VIDEO_JOIN_TIMEOUT) {
+        let _ = video_thread.join();
+    } else {
+        warn!(
+            "Viewer video_thread for session={} did not exit within {:?}; detaching to release GPU lease cleanly",
+            session_id, VIEWER_VIDEO_JOIN_TIMEOUT
+        );
+    }
     read_result
 }
 
@@ -2196,8 +2415,8 @@ fn handle_guest_session<R: Read, W: Write + Send + 'static>(
             MsgType::Ping => {
                 if let Ok(mut ping) = serde_json::from_slice::<PingPong>(&frame.payload) {
                     ping.server_ts_us = now_us();
-                    let pong = Frame::json(MsgType::Pong, frame.seq, &ping)
-                        .map_err(|e| e.to_string())?;
+                    let pong =
+                        Frame::json(MsgType::Pong, frame.seq, &ping).map_err(|e| e.to_string())?;
                     let mut w = writer.lock().map_err(|_| "writer lock".to_string())?;
                     if let Err(e) = pong.write_to(&mut *w) {
                         break Err(e.to_string());
@@ -2231,7 +2450,9 @@ fn handle_guest_session<R: Read, W: Write + Send + 'static>(
                         if context_id != 0 && !owned_contexts.contains(&context_id) {
                             GpuRpcResponse::Error {
                                 vk_result: -3,
-                                message: format!("context {context_id} does not belong to this session"),
+                                message: format!(
+                                    "context {context_id} does not belong to this session"
+                                ),
                             }
                         } else {
                             let w = width.clamp(64, 3840) & !1;
@@ -2329,7 +2550,9 @@ fn handle_guest_session<R: Read, W: Write + Send + 'static>(
                             if !owned_contexts.contains(&cid) {
                                 VkRpcResp::Error {
                                     vk_result: -3, // VK_ERROR_INITIALIZATION_FAILED
-                                    message: format!("context {cid} does not belong to this session"),
+                                    message: format!(
+                                        "context {cid} does not belong to this session"
+                                    ),
                                 }
                             } else {
                                 // Push raw guest pixels directly into the shared frame slot so
@@ -2505,7 +2728,10 @@ impl IvshmemRegion {
     }
 
     pub fn read_slice(&self, offset: usize, dst: &mut [u8]) -> bool {
-        if offset.checked_add(dst.len()).is_none_or(|end| end > self.len) {
+        if offset
+            .checked_add(dst.len())
+            .is_none_or(|end| end > self.len)
+        {
             return false;
         }
         #[cfg(target_os = "linux")]
@@ -2520,7 +2746,10 @@ impl IvshmemRegion {
     }
 
     pub fn write_slice(&self, offset: usize, src: &[u8]) -> bool {
-        if offset.checked_add(src.len()).is_none_or(|end| end > self.len) {
+        if offset
+            .checked_add(src.len())
+            .is_none_or(|end| end > self.len)
+        {
             return false;
         }
         #[cfg(target_os = "linux")]
@@ -2653,13 +2882,7 @@ mod vsock {
     }
 
     pub(super) fn spawn_vsock_listener(port: u32, state: Arc<HostState>) -> io::Result<()> {
-        let fd = unsafe {
-            libc::socket(
-                libc::AF_VSOCK,
-                libc::SOCK_STREAM | libc::SOCK_CLOEXEC,
-                0,
-            )
-        };
+        let fd = unsafe { libc::socket(libc::AF_VSOCK, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0) };
         if fd < 0 {
             return Err(io::Error::last_os_error());
         }
@@ -2816,16 +3039,17 @@ mod vsock {
             .and_then(|m| m.get(&hello.vm_id).copied());
         let req_vram_min = hello.vram_min_mb.or_else(|| saved_policy.map(|p| p.0));
         let req_vram_max = hello.vram_max_mb.or_else(|| saved_policy.map(|p| p.1));
-        let alloc = match state
-            .engine
-            .acquire_session_gpu(hello.preferred_gpu, req_vram_min, req_vram_max)
-        {
-            Ok(a) => a,
-            Err(e) => {
-                send_auth_error(&mut writer, first.seq, &e.to_string());
-                return Err(e.to_string());
-            }
-        };
+        let alloc =
+            match state
+                .engine
+                .acquire_session_gpu(hello.preferred_gpu, req_vram_min, req_vram_max)
+            {
+                Ok(a) => a,
+                Err(e) => {
+                    send_auth_error(&mut writer, first.seq, &e.to_string());
+                    return Err(e.to_string());
+                }
+            };
         let gpu_info = alloc.info;
         let session_id = state.alloc_session_id();
         let codec = hello.preferred_codec.unwrap_or(VideoCodec::H264);
@@ -2883,7 +3107,8 @@ mod vsock {
             error: None,
             session_token: None,
         };
-        let ack_frame = Frame::json(MsgType::AuthAck, first.seq, &ack).map_err(|e| e.to_string())?;
+        let ack_frame =
+            Frame::json(MsgType::AuthAck, first.seq, &ack).map_err(|e| e.to_string())?;
         ack_frame.write_to(&mut writer).map_err(|e| e.to_string())?;
 
         handle_guest_session(
@@ -2910,7 +3135,8 @@ mod tests {
 
     #[test]
     fn tcp_guest_rpc_and_viewer_stream_end_to_end() {
-        let engine = Arc::new(VulkanEngine::new(DEFAULT_HOST_VRAM_RESERVE_MB).expect("VulkanEngine"));
+        let engine =
+            Arc::new(VulkanEngine::new(DEFAULT_HOST_VRAM_RESERVE_MB).expect("VulkanEngine"));
         let secret = "test-hmac-secret".to_string();
         let state = Arc::new(HostState::new(engine, Some(secret.clone()), false));
 
@@ -3094,7 +3320,10 @@ mod tests {
             }
         }
         assert!(got_video, "viewer must receive live VideoFrame packets");
-        assert!(got_pong, "viewer must receive Pong concurrently with video stream");
+        assert!(
+            got_pong,
+            "viewer must receive Pong concurrently with video stream"
+        );
     }
 
     #[test]
@@ -3275,7 +3504,8 @@ mod tests {
 
     #[test]
     fn http_vm_attach_and_detach_endpoints() {
-        let engine = Arc::new(VulkanEngine::new(DEFAULT_HOST_VRAM_RESERVE_MB).expect("VulkanEngine"));
+        let engine =
+            Arc::new(VulkanEngine::new(DEFAULT_HOST_VRAM_RESERVE_MB).expect("VulkanEngine"));
         let state = Arc::new(HostState::new(engine, None, true));
 
         let http_listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -3311,7 +3541,8 @@ mod tests {
 
     #[test]
     fn tcp_rejects_ticket_vm_id_mismatch_and_fail_closed_missing_secret() {
-        let engine = Arc::new(VulkanEngine::new(DEFAULT_HOST_VRAM_RESERVE_MB).expect("VulkanEngine"));
+        let engine =
+            Arc::new(VulkanEngine::new(DEFAULT_HOST_VRAM_RESERVE_MB).expect("VulkanEngine"));
         let secret = "test-binding-secret".to_string();
         let state = Arc::new(HostState::new(engine.clone(), Some(secret.clone()), false));
 
@@ -3390,7 +3621,8 @@ mod tests {
 
     #[test]
     fn tcp_enforces_hmac_when_secret_is_set_even_if_dev_no_auth_true() {
-        let engine = Arc::new(VulkanEngine::new(DEFAULT_HOST_VRAM_RESERVE_MB).expect("VulkanEngine"));
+        let engine =
+            Arc::new(VulkanEngine::new(DEFAULT_HOST_VRAM_RESERVE_MB).expect("VulkanEngine"));
         let secret = "prod-secret-must-win".to_string();
         let state = Arc::new(HostState::new(engine, Some(secret), true));
 
@@ -3433,9 +3665,8 @@ mod tests {
         let mut out = String::with_capacity((input.len() * 4).div_ceil(3));
         let mut i = 0;
         while i + 3 <= input.len() {
-            let n = ((input[i] as u32) << 16)
-                | ((input[i + 1] as u32) << 8)
-                | (input[i + 2] as u32);
+            let n =
+                ((input[i] as u32) << 16) | ((input[i + 1] as u32) << 8) | (input[i + 2] as u32);
             out.push(TABLE[((n >> 18) & 63) as usize] as char);
             out.push(TABLE[((n >> 12) & 63) as usize] as char);
             out.push(TABLE[((n >> 6) & 63) as usize] as char);
@@ -3529,7 +3760,10 @@ mod tests {
     }
 
     fn sign_backend_jti_ticket(secret: &str, vm_id: &str, jti: &str, exp_s: u64) -> String {
-        let payload_json = format!(r#"{{"mid":"{vm_id}","jti":"{jti}","exp":{}}}"#, exp_s * 1000);
+        let payload_json = format!(
+            r#"{{"mid":"{vm_id}","jti":"{jti}","exp":{}}}"#,
+            exp_s * 1000
+        );
         let payload_b64 = base64url_encode(payload_json.as_bytes());
         let mut key_block = [0u8; 64];
         let kb = secret.as_bytes();
@@ -3779,7 +4013,9 @@ mod tests {
 
         // 2. Same viewer ticket succeeds for ClientKind::Viewer, but GpuRpcRequest is rejected.
         let mut viewer = TcpStream::connect(addr).unwrap();
-        viewer.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        viewer
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
         Frame::json(
             MsgType::AuthHello,
             1,
@@ -3804,10 +4040,14 @@ mod tests {
             serde_json::from_slice(&Frame::read_from(&mut viewer).unwrap().payload).unwrap();
         assert!(ok_ack.ok);
 
-        Frame::json(MsgType::GpuRpcRequest, 2, &GpuRpcRequest::EnumeratePhysicalDevices)
-            .unwrap()
-            .write_to(&mut viewer)
-            .unwrap();
+        Frame::json(
+            MsgType::GpuRpcRequest,
+            2,
+            &GpuRpcRequest::EnumeratePhysicalDevices,
+        )
+        .unwrap()
+        .write_to(&mut viewer)
+        .unwrap();
         let mut got_rpc_err = false;
         for _ in 0..32 {
             let f = Frame::read_from(&mut viewer).unwrap();
@@ -3818,7 +4058,10 @@ mod tests {
                 break;
             }
         }
-        assert!(got_rpc_err, "viewer GpuRpcRequest must receive Error response");
+        assert!(
+            got_rpc_err,
+            "viewer GpuRpcRequest must receive Error response"
+        );
     }
 
     #[test]

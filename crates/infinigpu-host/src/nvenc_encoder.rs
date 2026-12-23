@@ -177,7 +177,7 @@ struct ExternalFrameInner {
     generation: u64,
     wake_epoch: u64,
     force_idr_epoch: u64,
-    frame: Option<(u16, u16, FramePixelFormat, Arc<Vec<u8>>)>,
+    arbiter: crate::frame_arbiter::FrameSourceArbiter,
     recycle_pool: Vec<Vec<u8>>,
 }
 
@@ -191,7 +191,8 @@ impl ExternalFrameInner {
     }
 }
 
-/// Shared slot for externally pushed frames (e.g., via `PresentFrame`, RFB bridge, or D-Bus DMA-BUF).
+/// Shared slot for externally pushed frames (desktop D-Bus DMA-BUF / RFB / `PresentFrame` and
+/// zero-copy Helios HPRS GPU-resident frames), arbitrated by `FrameSourceArbiter`.
 /// Supports both `Bgra` (default) and `Rgba` (`XB24`) frames without extra channel-swap passes,
 /// plus optional buffer recycling via `acquire_buffer` / `recycle_arc`.
 #[derive(Clone, Default)]
@@ -209,7 +210,13 @@ impl ExternalFrameSlot {
                 .iter()
                 .position(|b| b.len() == len)
                 .or_else(|| g.recycle_pool.iter().position(|b| b.capacity() >= len))
-                .or_else(|| if g.recycle_pool.is_empty() { None } else { Some(0) });
+                .or_else(|| {
+                    if g.recycle_pool.is_empty() {
+                        None
+                    } else {
+                        Some(0)
+                    }
+                });
             pos.map(|i| g.recycle_pool.swap_remove(i))
         });
         match recycled {
@@ -269,22 +276,106 @@ impl ExternalFrameSlot {
         data: Arc<Vec<u8>>,
     ) {
         let (lock, cvar) = &*self.inner;
-        let dropped_arc = if let Ok(mut guard) = lock.lock() {
+        let now = Instant::now();
+        let (dropped_arc, dropped_hprs) = if let Ok(mut guard) = lock.lock() {
+            let outcome = guard.arbiter.push_desktop(width, height, format, data, now);
+            if outcome.request_idr {
+                guard.force_idr_epoch = guard.force_idr_epoch.wrapping_add(1);
+            }
+            if outcome.published_to_viewers {
+                guard.generation = guard.generation.wrapping_add(1);
+                cvar.notify_all();
+            }
+            let leftover =
+                outcome
+                    .replaced_desktop
+                    .and_then(|old_arc| match Arc::try_unwrap(old_arc) {
+                        Ok(vec) => {
+                            guard.stash_buffer(vec);
+                            None
+                        }
+                        Err(still_shared) => Some(still_shared),
+                    });
+            #[cfg(unix)]
+            let dropped_hprs = outcome.dropped_hprs;
+            #[cfg(not(unix))]
+            let dropped_hprs: Option<()> = None;
+            (leftover, dropped_hprs)
+        } else {
+            (None, None)
+        };
+        // Drop any still-shared Arc or expired HPRS GpuFrameHandle strictly outside the mutex.
+        drop(dropped_arc);
+        drop(dropped_hprs);
+    }
+
+    /// Pushes an HPRS GPU-resident swapchain frame, activating/renewing the 250 ms rolling
+    /// display override lease and waking all viewers immediately.
+    #[cfg(unix)]
+    pub fn push_hprs_gpu_frame(
+        &self,
+        handle: Arc<crate::helios_present::GpuFrameHandle>,
+        force_idr: bool,
+    ) {
+        let (lock, cvar) = &*self.inner;
+        let now = Instant::now();
+        let replaced = if let Ok(mut guard) = lock.lock() {
+            let outcome = guard.arbiter.push_hprs_gpu(handle, now);
             guard.generation = guard.generation.wrapping_add(1);
-            let prev = guard.frame.replace((width, height, format, data));
+            if force_idr || outcome.request_idr {
+                guard.force_idr_epoch = guard.force_idr_epoch.wrapping_add(1);
+            }
             cvar.notify_all();
-            prev.and_then(|(_, _, _, old_arc)| match Arc::try_unwrap(old_arc) {
-                Ok(vec) => {
-                    guard.stash_buffer(vec);
-                    None
-                }
-                Err(still_shared) => Some(still_shared),
-            })
+            outcome.replaced_hprs
         } else {
             None
         };
-        // Drop any still-shared Arc (or large deallocation) outside the mutex.
-        drop(dropped_arc);
+        // Drop any coalesced/superseded GpuFrameHandle outside the mutex so RAII timeline
+        // signaling (`wait -> signal`) runs without holding the slot lock.
+        drop(replaced);
+    }
+
+    /// Releases an active HPRS override (on `UnregisterSurface`, `PRESENT_FLAG_DEMOTE_DESKTOP`,
+    /// or HPRS socket disconnect) and immediately restores the cached desktop frame with an IDR.
+    pub fn release_hprs_override(&self, surface_key: Option<(u64, u64)>) {
+        let (lock, cvar) = &*self.inner;
+        let dropped = if let Ok(mut guard) = lock.lock() {
+            let outcome = guard.arbiter.release_hprs_override(surface_key);
+            if outcome.released {
+                guard.force_idr_epoch = guard.force_idr_epoch.wrapping_add(1);
+                if outcome.restored_desktop {
+                    guard.generation = guard.generation.wrapping_add(1);
+                } else {
+                    guard.wake_epoch = guard.wake_epoch.wrapping_add(1);
+                }
+                cvar.notify_all();
+            }
+            #[cfg(unix)]
+            let dropped = outcome.dropped_hprs;
+            #[cfg(not(unix))]
+            let dropped: Option<()> = None;
+            dropped
+        } else {
+            None
+        };
+        drop(dropped);
+    }
+
+    /// Returns `true` if HPRS zero-copy currently owns the display override lease.
+    pub fn is_hprs_override_active(&self) -> bool {
+        let (lock, _) = &*self.inner;
+        lock.lock()
+            .map(|g| g.arbiter.is_hprs_override_active(Instant::now()))
+            .unwrap_or(false)
+    }
+
+    /// Returns `true` when desktop capture can skip redundant GPU->CPU staging readback because
+    /// HPRS owns the display AND a cached desktop frame is already held for instant restoration.
+    pub fn should_skip_desktop_capture(&self) -> bool {
+        let (lock, _) = &*self.inner;
+        lock.lock()
+            .map(|g| g.arbiter.should_skip_desktop_capture(Instant::now()))
+            .unwrap_or(false)
     }
 
     pub fn generation(&self) -> u64 {
@@ -292,7 +383,7 @@ impl ExternalFrameSlot {
         lock.lock().map(|g| g.generation).unwrap_or(0)
     }
 
-    /// Wakes all threads blocked in `wait_for_frame*` without updating the frame or generation.
+    /// Wakes all threads blocked in `wait_for_*` without updating the frame or generation.
     pub fn notify_waiters(&self) {
         let (lock, cvar) = &*self.inner;
         if let Ok(mut guard) = lock.lock() {
@@ -303,9 +394,87 @@ impl ExternalFrameSlot {
 
     pub fn latest(&self) -> Option<(u16, u16, Arc<Vec<u8>>)> {
         let (lock, _) = &*self.inner;
-        lock.lock()
-            .ok()
-            .and_then(|g| g.frame.as_ref().map(|(w, h, _, d)| (*w, *h, d.clone())))
+        lock.lock().ok().and_then(|g| {
+            g.arbiter
+                .cached_desktop()
+                .map(|(w, h, _, d)| (*w, *h, d.clone()))
+        })
+    }
+
+    /// Waits up to `timeout` for a frame payload (`CpuRgbx` or `GpuDirect`) newer than `last_gen`,
+    /// automatically expiring any elapsed 250 ms HPRS override lease and restoring the cached
+    /// desktop with an IDR bump.
+    pub fn wait_for_payload(
+        &self,
+        last_gen: u64,
+        timeout: Duration,
+    ) -> Option<(u64, crate::frame_arbiter::FramePayload)> {
+        let (lock, cvar) = &*self.inner;
+        let (result, dropped_hprs) = {
+            let mut guard = lock.lock().ok()?;
+            let start_wake = guard.wake_epoch;
+            let mut expired_handle = None;
+
+            let check_lease =
+                |g: &mut ExternalFrameInner, now: Instant, dropped_out: &mut Option<_>| {
+                    let rel = g.arbiter.check_expiry(now);
+                    if rel.released {
+                        g.force_idr_epoch = g.force_idr_epoch.wrapping_add(1);
+                        if rel.restored_desktop {
+                            g.generation = g.generation.wrapping_add(1);
+                        }
+                        #[cfg(unix)]
+                        {
+                            *dropped_out = rel.dropped_hprs;
+                        }
+                    }
+                };
+
+            let now = Instant::now();
+            check_lease(&mut guard, now, &mut expired_handle);
+
+            if guard.generation == last_gen || guard.arbiter.active_payload(now).is_none() {
+                let deadline = now + timeout;
+                loop {
+                    let cur = Instant::now();
+                    check_lease(&mut guard, cur, &mut expired_handle);
+                    if (guard.generation != last_gen && guard.arbiter.active_payload(cur).is_some())
+                        || guard.wake_epoch != start_wake
+                    {
+                        break;
+                    }
+                    // Wake promptly at either the caller deadline or the HPRS lease expiry.
+                    let target = match guard.arbiter.next_lease_expiry() {
+                        Some(exp) if exp < deadline => exp,
+                        _ => deadline,
+                    };
+                    let rem = target.saturating_duration_since(cur);
+                    if rem.is_zero() {
+                        if cur >= deadline {
+                            break;
+                        }
+                        continue;
+                    }
+                    let (g, res) = cvar.wait_timeout(guard, rem).ok()?;
+                    guard = g;
+                    if res.timed_out() && Instant::now() >= deadline {
+                        let cur2 = Instant::now();
+                        check_lease(&mut guard, cur2, &mut expired_handle);
+                        break;
+                    }
+                }
+            }
+
+            let final_now = Instant::now();
+            check_lease(&mut guard, final_now, &mut expired_handle);
+            let out = guard
+                .arbiter
+                .active_payload(final_now)
+                .map(|payload| (guard.generation, payload));
+            (out, expired_handle)
+        };
+        drop(dropped_hprs);
+        result
     }
 
     /// Waits up to `timeout` for a frame newer than `last_gen` to arrive.
@@ -330,9 +499,9 @@ impl ExternalFrameSlot {
         let (lock, cvar) = &*self.inner;
         let mut guard = lock.lock().ok()?;
         let start_wake = guard.wake_epoch;
-        if guard.generation == last_gen || guard.frame.is_none() {
+        if guard.generation == last_gen || guard.arbiter.cached_desktop().is_none() {
             let deadline = Instant::now() + timeout;
-            while (guard.generation == last_gen || guard.frame.is_none())
+            while (guard.generation == last_gen || guard.arbiter.cached_desktop().is_none())
                 && guard.wake_epoch == start_wake
             {
                 let rem = deadline.saturating_duration_since(Instant::now());
@@ -347,16 +516,16 @@ impl ExternalFrameSlot {
             }
         }
         guard
-            .frame
-            .as_ref()
+            .arbiter
+            .cached_desktop()
             .map(|(w, h, fmt, data)| (guard.generation, *w, *h, *fmt, data.clone()))
     }
 
     pub fn take(&self) -> Option<(u16, u16, Vec<u8>)> {
         let (lock, _) = &*self.inner;
         lock.lock().ok().and_then(|mut g| {
-            g.frame
-                .take()
+            g.arbiter
+                .take_desktop()
                 .map(|(w, h, _, arc)| (w, h, Arc::try_unwrap(arc).unwrap_or_else(|a| (*a).clone())))
         })
     }
@@ -378,17 +547,16 @@ impl ExternalFrameSlot {
 
     pub fn clear(&self) {
         let (lock, _) = &*self.inner;
-        let (prev, pool) = lock
+        let (prev, hprs, pool) = lock
             .lock()
             .ok()
             .map(|mut guard| {
-                (
-                    guard.frame.take(),
-                    std::mem::take(&mut guard.recycle_pool),
-                )
+                let (prev, hprs) = guard.arbiter.clear();
+                (prev, hprs, std::mem::take(&mut guard.recycle_pool))
             })
-            .unwrap_or((None, Vec::new()));
+            .unwrap_or((None, None, Vec::new()));
         drop(prev);
+        drop(hprs);
         drop(pool);
     }
 }
@@ -484,11 +652,13 @@ impl VulkanVideoEncoderWorker {
         let info = adapter.info().clone();
         let adapter_name = format!("{} ({})", info.name, info.driver_name);
 
-        let device = adapter.create_device(&VideoDeviceDescriptor::default()).map_err(|e| {
-            EncoderError::Spawn(format!(
-                "Vulkan Video device init failed on {adapter_name}: {e}"
-            ))
-        })?;
+        let device = adapter
+            .create_device(&VideoDeviceDescriptor::default())
+            .map_err(|e| {
+                EncoderError::Spawn(format!(
+                    "Vulkan Video device init failed on {adapter_name}: {e}"
+                ))
+            })?;
 
         let input_parameters = VideoParameters {
             width: w_nz,
@@ -609,8 +779,8 @@ impl VulkanVideoEncoderWorker {
             return;
         }
         let diff = self.pending_bitrate_kbps.abs_diff(self.active_bitrate_kbps);
-        let significant =
-            force_keyframe || diff.saturating_mul(100) >= self.active_bitrate_kbps.saturating_mul(15);
+        let significant = force_keyframe
+            || diff.saturating_mul(100) >= self.active_bitrate_kbps.saturating_mul(15);
         if !significant {
             return;
         }
@@ -692,12 +862,16 @@ fn rgbx_to_nv12_rows<const IS_RGBA: bool, const BT709: bool>(
     for pair in 0..pair_rows {
         let s_off = pair * 2 * row_bytes;
         let src0 = src_rows[s_off..s_off + row_bytes].as_chunks::<8>().0;
-        let src1 = src_rows[s_off + row_bytes..s_off + 2 * row_bytes].as_chunks::<8>().0;
+        let src1 = src_rows[s_off + row_bytes..s_off + 2 * row_bytes]
+            .as_chunks::<8>()
+            .0;
         let y_off = pair * 2 * width;
         let (y_r0, y_r1) = y_rows[y_off..y_off + 2 * width].split_at_mut(width);
         let y_row0 = y_r0.as_chunks_mut::<2>().0;
         let y_row1 = y_r1.as_chunks_mut::<2>().0;
-        let uv_row = uv_rows[pair * width..(pair + 1) * width].as_chunks_mut::<2>().0;
+        let uv_row = uv_rows[pair * width..(pair + 1) * width]
+            .as_chunks_mut::<2>()
+            .0;
 
         for ((((p0, p1), dy0), dy1), duv) in src0
             .iter()
@@ -708,24 +882,40 @@ fn rgbx_to_nv12_rows<const IS_RGBA: bool, const BT709: bool>(
         {
             let (r00, g00, b00, r01, g01, b01) = if IS_RGBA {
                 (
-                    p0[0] as i32, p0[1] as i32, p0[2] as i32,
-                    p0[4] as i32, p0[5] as i32, p0[6] as i32,
+                    p0[0] as i32,
+                    p0[1] as i32,
+                    p0[2] as i32,
+                    p0[4] as i32,
+                    p0[5] as i32,
+                    p0[6] as i32,
                 )
             } else {
                 (
-                    p0[2] as i32, p0[1] as i32, p0[0] as i32,
-                    p0[6] as i32, p0[5] as i32, p0[4] as i32,
+                    p0[2] as i32,
+                    p0[1] as i32,
+                    p0[0] as i32,
+                    p0[6] as i32,
+                    p0[5] as i32,
+                    p0[4] as i32,
                 )
             };
             let (r10, g10, b10, r11, g11, b11) = if IS_RGBA {
                 (
-                    p1[0] as i32, p1[1] as i32, p1[2] as i32,
-                    p1[4] as i32, p1[5] as i32, p1[6] as i32,
+                    p1[0] as i32,
+                    p1[1] as i32,
+                    p1[2] as i32,
+                    p1[4] as i32,
+                    p1[5] as i32,
+                    p1[6] as i32,
                 )
             } else {
                 (
-                    p1[2] as i32, p1[1] as i32, p1[0] as i32,
-                    p1[6] as i32, p1[5] as i32, p1[4] as i32,
+                    p1[2] as i32,
+                    p1[1] as i32,
+                    p1[0] as i32,
+                    p1[6] as i32,
+                    p1[5] as i32,
+                    p1[4] as i32,
                 )
             };
 
@@ -821,8 +1011,12 @@ unsafe fn run_convert_chunk(job: ConvertJob, chunk_idx: usize) {
     // SAFETY: Caller holds `dispatch_lock` and blocks via `WaitGuard` until every worker finishes,
     // verified slice lengths cover `total_pairs`, and each `chunk_idx` operates on
     // strictly disjoint row-pair ranges.
-    let src = std::slice::from_raw_parts((job.src_ptr as *const u8).add(src_off), count * 2 * job.width * 4);
-    let y = std::slice::from_raw_parts_mut((job.y_ptr as *mut u8).add(y_off), count * 2 * job.width);
+    let src = std::slice::from_raw_parts(
+        (job.src_ptr as *const u8).add(src_off),
+        count * 2 * job.width * 4,
+    );
+    let y =
+        std::slice::from_raw_parts_mut((job.y_ptr as *mut u8).add(y_off), count * 2 * job.width);
     let uv = std::slice::from_raw_parts_mut((job.uv_ptr as *mut u8).add(uv_off), count * job.width);
 
     match (job.is_rgba, job.is_bt709) {
@@ -868,10 +1062,11 @@ impl ColorConvertPool {
                             let _done = WorkerDoneGuard(&s);
                             if chunk_idx < job.chunks {
                                 // Catch panics so worker threads never exit and deadlock future frames.
-                                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                                    // SAFETY: See `run_convert_chunk` and `dispatch`.
-                                    unsafe { run_convert_chunk(job, chunk_idx) };
-                                }));
+                                let _ =
+                                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                        // SAFETY: See `run_convert_chunk` and `dispatch`.
+                                        unsafe { run_convert_chunk(job, chunk_idx) };
+                                    }));
                             }
                         }
                     })
@@ -949,7 +1144,15 @@ pub fn rgbx_to_nv12(
     if width * height >= 640 * 480 && total_pairs >= 32 {
         let pool = ColorConvertPool::global();
         if pool.worker_count > 0 {
-            pool.dispatch(src, width, total_pairs, y_plane, uv_plane, is_rgba, is_bt709);
+            pool.dispatch(
+                src,
+                width,
+                total_pairs,
+                y_plane,
+                uv_plane,
+                is_rgba,
+                is_bt709,
+            );
             return;
         }
     }
@@ -1007,7 +1210,9 @@ impl NativeNvencWorker {
     fn make_vbr(avg_bps: u32, max_bps: u32, fps: u32) -> rusty_nvenc::RateControl {
         let mut br = rusty_nvenc::Bitrate::new(avg_bps);
         br.max = Some(max_bps.max(avg_bps));
-        br.vbv_buffer_size = br.one_frame_vbv((fps.max(1), 1)).map(|v| v.saturating_mul(2));
+        br.vbv_buffer_size = br
+            .one_frame_vbv((fps.max(1), 1))
+            .map(|v| v.saturating_mul(2));
         br.vbv_initial_delay = br.vbv_buffer_size;
         rusty_nvenc::RateControl::Vbr(br)
     }
@@ -1193,7 +1398,10 @@ fn try_spawn_hardware_backend(
                     Some(EncoderBackend::VulkanVideo(Box::new(vk)))
                 }
                 Err(e) => {
-                    debug!("Vulkan Video {:?} init failed on {:?}: {}", codec, vendor, e);
+                    debug!(
+                        "Vulkan Video {:?} init failed on {:?}: {}",
+                        codec, vendor, e
+                    );
                     None
                 }
             }
@@ -1262,9 +1470,15 @@ impl NvencEncoder {
 
         if codec != VideoCodec::RawBgra {
             for &candidate in codec_fallback_chain(codec) {
-                if let Some(backend) =
-                    try_spawn_hardware_backend(gpu_index, &render_node, vendor, w, h, fps, candidate)
-                {
+                if let Some(backend) = try_spawn_hardware_backend(
+                    gpu_index,
+                    &render_node,
+                    vendor,
+                    w,
+                    h,
+                    fps,
+                    candidate,
+                ) {
                     if candidate != codec {
                         info!(
                             "Requested {:?} unavailable on GPU {} ({:?}); fell back to {:?}",
@@ -1533,7 +1747,12 @@ impl Drop for NvencEncoder {
 /// Generates an animated BGRA test frame with a smooth color gradient,
 /// a moving horizontal progress bar, and a binary frame-counter indicator bar
 /// so viewers can visually verify 60 FPS smoothness and frame continuity.
-pub fn generate_test_frame_bgra(width: u16, height: u16, frame_index: u64, gpu_index: u32) -> Vec<u8> {
+pub fn generate_test_frame_bgra(
+    width: u16,
+    height: u16,
+    frame_index: u64,
+    gpu_index: u32,
+) -> Vec<u8> {
     let w = width as usize;
     let h = height as usize;
     let mut buf = vec![0u8; w * h * 4];
@@ -1553,7 +1772,7 @@ pub fn generate_test_frame_bgra(width: u16, height: u16, frame_index: u64, gpu_i
                 let on = ((frame_index >> bit) & 1) != 0;
                 let off = row_off + x * 4;
                 if on {
-                    buf[off] = 0x20;     // B
+                    buf[off] = 0x20; // B
                     buf[off + 1] = 0xFF; // G
                     buf[off + 2] = 0x40; // R
                     buf[off + 3] = 0xFF; // A
@@ -1578,10 +1797,10 @@ pub fn generate_test_frame_bgra(width: u16, height: u16, frame_index: u64, gpu_i
                 buf[off + 3] = 0xFF;
             } else {
                 let x_grad = ((x * 255) / w.max(1)) as u8;
-                buf[off] = x_grad.wrapping_add(phase);     // B
-                buf[off + 1] = y_grad;                     // G
+                buf[off] = x_grad.wrapping_add(phase); // B
+                buf[off + 1] = y_grad; // G
                 buf[off + 2] = gpu_tint.wrapping_add(phase / 2); // R
-                buf[off + 3] = 0xFF;                       // A
+                buf[off + 3] = 0xFF; // A
             }
         }
     }
@@ -1727,8 +1946,8 @@ mod tests {
 
     #[test]
     fn raw_bgra_passthrough_works() {
-        let mut enc = NvencEncoder::new(0, 128, 128, 60, VideoCodec::RawBgra, None)
-            .expect("RawBgra encoder");
+        let mut enc =
+            NvencEncoder::new(0, 128, 128, 60, VideoCodec::RawBgra, None).expect("RawBgra encoder");
         let bgra = generate_test_frame_bgra(128, 128, 1, 0);
         let pkt = enc.encode_frame(&bgra).expect("passthrough");
         assert_eq!(pkt.data.len(), 128 * 128 * 4);
@@ -1752,16 +1971,23 @@ mod tests {
                 .expect("vulkan video encode");
             assert!(!data.is_empty(), "frame {idx} must be non-empty");
             if idx == 0 {
-                assert!(detect_keyframe(&data, VideoCodec::H264), "first frame must be keyframe");
+                assert!(
+                    detect_keyframe(&data, VideoCodec::H264),
+                    "first frame must be keyframe"
+                );
             }
-            eprintln!("vk encode frame {idx}: {} bytes in {:?}", data.len(), t0.elapsed());
+            eprintln!(
+                "vk encode frame {idx}: {} bytes in {:?}",
+                data.len(),
+                t0.elapsed()
+            );
         }
     }
 
     #[test]
     fn nvenc_to_vulkan_video_decode_zero_frame_delay() {
-        let mut enc = NvencEncoder::new(0, 640, 360, 60, VideoCodec::H264, None)
-            .expect("NvencEncoder::new");
+        let mut enc =
+            NvencEncoder::new(0, 640, 360, 60, VideoCodec::H264, None).expect("NvencEncoder::new");
 
         let instance = VideoInstance::new(&VideoInstanceDescriptor::default()).unwrap();
         let adapter = match instance
@@ -1772,7 +1998,9 @@ mod tests {
             Some(a) => a,
             None => return,
         };
-        let device = adapter.create_device(&VideoDeviceDescriptor::default()).unwrap();
+        let device = adapter
+            .create_device(&VideoDeviceDescriptor::default())
+            .unwrap();
         let (tx, rx) = mpsc::channel::<(u32, u32, usize)>();
         let mut dec = device
             .create_bytes_decoder_h264(
@@ -1805,7 +2033,11 @@ mod tests {
                 .unwrap_or_else(|e| panic!("frame {idx} did not decode immediately: {e}"));
             assert_eq!((w, h), (640, 360));
             assert_eq!(len, 640 * 360 * 3 / 2);
-            eprintln!("nvenc->vk decode frame {idx}: encode={}us decode={:?}", pkt.encode_us, t0.elapsed());
+            eprintln!(
+                "nvenc->vk decode frame {idx}: encode={}us decode={:?}",
+                pkt.encode_us,
+                t0.elapsed()
+            );
         }
     }
 

@@ -1,8 +1,8 @@
-use ash::vk;
 use crate::vk_dispatcher::{
     query_physical_device_format_properties, query_physical_device_info, request_context_id,
     DirectPresentCallback, VkContextState,
 };
+use ash::vk;
 use infinigpu_proto::vk_rpc::{VkRpcReq, VkRpcResp};
 use infinigpu_proto::{
     now_us, GpuRpcRequest, GpuRpcResponse, GpuTelemetryEntry, PhysicalDeviceInfo, VramReclaimAck,
@@ -125,9 +125,7 @@ impl EngineError {
             EngineError::InvalidGpu(_)
             | EngineError::ContextNotFound(_)
             | EngineError::PermissionDenied(_)
-            | EngineError::BufferNotFound(_) => {
-                vk::Result::ERROR_INITIALIZATION_FAILED.as_raw()
-            }
+            | EngineError::BufferNotFound(_) => vk::Result::ERROR_INITIALIZATION_FAILED.as_raw(),
             _ => vk::Result::ERROR_UNKNOWN.as_raw(),
         }
     }
@@ -224,10 +222,12 @@ impl GpuContext {
                 self.device.destroy_buffer(buf.buffer, None);
                 self.device.free_memory(buf.memory, None);
             }
-            self.device.destroy_descriptor_pool(self.descriptor_pool, None);
+            self.device
+                .destroy_descriptor_pool(self.descriptor_pool, None);
             self.device.destroy_pipeline(self.compute_pipeline, None);
             self.device.destroy_shader_module(self.shader_module, None);
-            self.device.destroy_pipeline_layout(self.pipeline_layout, None);
+            self.device
+                .destroy_pipeline_layout(self.pipeline_layout, None);
             self.device
                 .destroy_descriptor_set_layout(self.descriptor_set_layout, None);
             self.device.destroy_command_pool(self.command_pool, None);
@@ -318,8 +318,8 @@ impl Drop for VulkanEngine {
 
 impl VulkanEngine {
     pub fn new(host_vram_reserve_mb: u64) -> Result<Self, EngineError> {
-        let entry = unsafe { ash::Entry::load() }
-            .map_err(|e| EngineError::VulkanLoad(e.to_string()))?;
+        let entry =
+            unsafe { ash::Entry::load() }.map_err(|e| EngineError::VulkanLoad(e.to_string()))?;
 
         let app_name = c"infinigpu-host";
         let engine_name = c"InfiniGPU";
@@ -366,15 +366,15 @@ impl VulkanEngine {
         for pdev in phys_devices {
             let props = unsafe { instance.get_physical_device_properties(pdev) };
             let mem_props = unsafe { instance.get_physical_device_memory_properties(pdev) };
-            let queue_families = unsafe { instance.get_physical_device_queue_family_properties(pdev) };
-            let compute_family = match queue_families
-                .iter()
-                .enumerate()
-                .find(|(_, q)| q.queue_flags.contains(vk::QueueFlags::COMPUTE) && q.queue_count > 0)
-            {
-                Some((idx, _)) => idx as u32,
-                None => continue,
-            };
+            let queue_families =
+                unsafe { instance.get_physical_device_queue_family_properties(pdev) };
+            let compute_family =
+                match queue_families.iter().enumerate().find(|(_, q)| {
+                    q.queue_flags.contains(vk::QueueFlags::COMPUTE) && q.queue_count > 0
+                }) {
+                    Some((idx, _)) => idx as u32,
+                    None => continue,
+                };
 
             let name = unsafe { CStr::from_ptr(props.device_name.as_ptr()) }
                 .to_string_lossy()
@@ -499,7 +499,11 @@ impl VulkanEngine {
     pub fn usable_vram_mb(&self, gpu_index: u32) -> u64 {
         self.gpus
             .get(gpu_index as usize)
-            .map(|g| g.info.vram_total_mb.saturating_sub(self.host_vram_reserve_mb))
+            .map(|g| {
+                g.info
+                    .vram_total_mb
+                    .saturating_sub(self.host_vram_reserve_mb)
+            })
             .unwrap_or(0)
     }
 
@@ -509,6 +513,15 @@ impl VulkanEngine {
 
     pub fn get_gpu_info(&self, gpu_index: u32) -> Option<PhysicalDeviceInfo> {
         self.gpus.get(gpu_index as usize).map(|g| g.info.clone())
+    }
+
+    /// Returns the PCI bus address (e.g. `"0000:21:00.0"`) for `gpu_index`, used by HPRS to
+    /// match CUDA devices to Vulkan physical devices safely on multi-GPU hosts.
+    pub fn gpu_pci_bus(&self, gpu_index: u32) -> Option<String> {
+        self.gpus
+            .get(gpu_index as usize)
+            .map(|g| g.info.pci_bus.clone())
+            .filter(|s| !s.is_empty())
     }
 
     pub fn register_reclaim_notifier(&self, context_id: u64, notifier: ReclaimNotifier) {
@@ -575,7 +588,8 @@ impl VulkanEngine {
         for ctx_arc in st.contexts.values() {
             if let Ok(ctx) = ctx_arc.lock() {
                 if ctx.session_lease_id == Some(lease_id) {
-                    ctx_max = Some(ctx_max.map_or(ctx.vram_current_mb, |m| m.max(ctx.vram_current_mb)));
+                    ctx_max =
+                        Some(ctx_max.map_or(ctx.vram_current_mb, |m| m.max(ctx.vram_current_mb)));
                 }
             }
         }
@@ -1015,7 +1029,9 @@ impl VulkanEngine {
                     usable_vram_mb,
                 });
             }
-            alloc_cur.saturating_add(min_mb).saturating_sub(usable_vram_mb)
+            alloc_cur
+                .saturating_add(min_mb)
+                .saturating_sub(usable_vram_mb)
         };
 
         if need_reclaim > 0 {
@@ -1031,7 +1047,10 @@ impl VulkanEngine {
         let queue_infos = [queue_info];
         let device_info = vk::DeviceCreateInfo::default().queue_create_infos(&queue_infos);
 
-        let device = unsafe { self.instance.create_device(gpu.physical_device, &device_info, None)? };
+        let device = unsafe {
+            self.instance
+                .create_device(gpu.physical_device, &device_info, None)?
+        };
         let compute_queue = unsafe { device.get_device_queue(gpu.compute_queue_family, 0) };
 
         let pool_info = vk::CommandPoolCreateInfo::default()
@@ -1039,8 +1058,14 @@ impl VulkanEngine {
             .flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER);
         let command_pool = unsafe { device.create_command_pool(&pool_info, None)? };
 
-        let (descriptor_set_layout, pipeline_layout, shader_module, compute_pipeline, descriptor_pool, descriptor_set) =
-            create_compute_pipeline(&device)?;
+        let (
+            descriptor_set_layout,
+            pipeline_layout,
+            shader_module,
+            compute_pipeline,
+            descriptor_pool,
+            descriptor_set,
+        ) = create_compute_pipeline(&device)?;
 
         let context_id = self.next_context_id.fetch_add(1, Ordering::Relaxed);
         let mut ctx = GpuContext {
@@ -1159,7 +1184,11 @@ impl VulkanEngine {
     /// Elastic VRAM burst request: expands `context_id`'s current VRAM soft-cap up to `target_mb`
     /// (clamped to `[min_mb, max_mb]`), drawing from the GPU's free burst pool first and then
     /// cooperatively reclaiming excess above `min_mb` from peer contexts on the same GPU.
-    pub fn request_vram(&self, context_id: u64, target_mb: u64) -> Result<VramAdjustment, EngineError> {
+    pub fn request_vram(
+        &self,
+        context_id: u64,
+        target_mb: u64,
+    ) -> Result<VramAdjustment, EngineError> {
         self.request_vram_for_session(context_id, target_mb, None)
     }
 
@@ -1190,7 +1219,12 @@ impl VulkanEngine {
                     }
                 }
                 ctx.last_activity_us = now_us();
-                (ctx.gpu_index, ctx.vram_min_mb, ctx.vram_max_mb, ctx.vram_current_mb)
+                (
+                    ctx.gpu_index,
+                    ctx.vram_min_mb,
+                    ctx.vram_max_mb,
+                    ctx.vram_current_mb,
+                )
             };
 
             let clamped_target = target_mb.clamp(min_mb, max_mb);
@@ -1290,7 +1324,11 @@ impl VulkanEngine {
 
     /// Cooperatively shrinks `context_id`'s current VRAM soft-cap toward `target_mb`
     /// (clamped to `[min_mb, current_mb]`), returning freed capacity to the GPU burst pool.
-    pub fn release_vram(&self, context_id: u64, target_mb: u64) -> Result<VramAdjustment, EngineError> {
+    pub fn release_vram(
+        &self,
+        context_id: u64,
+        target_mb: u64,
+    ) -> Result<VramAdjustment, EngineError> {
         self.release_vram_for_session(context_id, target_mb, None)
     }
 
@@ -1322,7 +1360,12 @@ impl VulkanEngine {
         })
     }
 
-    pub fn allocate_buffer(&self, context_id: u64, size_bytes: u64, usage: u32) -> Result<u64, EngineError> {
+    pub fn allocate_buffer(
+        &self,
+        context_id: u64,
+        size_bytes: u64,
+        usage: u32,
+    ) -> Result<u64, EngineError> {
         self.allocate_buffer_for_session(context_id, size_bytes, usage, None)
     }
 
@@ -1403,7 +1446,13 @@ impl VulkanEngine {
         Ok(())
     }
 
-    pub fn upload_buffer(&self, context_id: u64, buffer_id: u64, offset: u64, data: &[u8]) -> Result<(), EngineError> {
+    pub fn upload_buffer(
+        &self,
+        context_id: u64,
+        buffer_id: u64,
+        offset: u64,
+        data: &[u8],
+    ) -> Result<(), EngineError> {
         self.upload_buffer_for_session(context_id, buffer_id, offset, data, None)
     }
 
@@ -1443,7 +1492,13 @@ impl VulkanEngine {
         Ok(())
     }
 
-    pub fn read_buffer(&self, context_id: u64, buffer_id: u64, offset: u64, size: u64) -> Result<Vec<u8>, EngineError> {
+    pub fn read_buffer(
+        &self,
+        context_id: u64,
+        buffer_id: u64,
+        offset: u64,
+        size: u64,
+    ) -> Result<Vec<u8>, EngineError> {
         self.read_buffer_for_session(context_id, buffer_id, offset, size, None)
     }
 
@@ -1471,12 +1526,10 @@ impl VulkanEngine {
         let mut out = vec![0u8; size as usize];
         if size > 0 {
             unsafe {
-                let ptr = ctx.device.map_memory(
-                    buf.memory,
-                    offset,
-                    size,
-                    vk::MemoryMapFlags::empty(),
-                )? as *const u8;
+                let ptr =
+                    ctx.device
+                        .map_memory(buf.memory, offset, size, vk::MemoryMapFlags::empty())?
+                        as *const u8;
                 std::ptr::copy_nonoverlapping(ptr, out.as_mut_ptr(), size as usize);
                 ctx.device.unmap_memory(buf.memory);
             }
@@ -1529,7 +1582,10 @@ impl VulkanEngine {
         // Upload input f32 data directly to GPU-visible Vulkan DeviceMemory.
         let mut expected_sum = 0.0f64;
         unsafe {
-            let ptr = ctx.device.map_memory(memory, 0, byte_len, vk::MemoryMapFlags::empty())? as *mut f32;
+            let ptr = ctx
+                .device
+                .map_memory(memory, 0, byte_len, vk::MemoryMapFlags::empty())?
+                as *mut f32;
             let slice = std::slice::from_raw_parts_mut(ptr, count as usize);
             for (i, slot) in slice.iter_mut().enumerate() {
                 let v = (i as f32) * 0.5;
@@ -1571,8 +1627,11 @@ impl VulkanEngine {
             let begin_info = vk::CommandBufferBeginInfo::default()
                 .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT);
             ctx.device.begin_command_buffer(cmd_buf, &begin_info)?;
-            ctx.device
-                .cmd_bind_pipeline(cmd_buf, vk::PipelineBindPoint::COMPUTE, ctx.compute_pipeline);
+            ctx.device.cmd_bind_pipeline(
+                cmd_buf,
+                vk::PipelineBindPoint::COMPUTE,
+                ctx.compute_pipeline,
+            );
             ctx.device.cmd_bind_descriptor_sets(
                 cmd_buf,
                 vk::PipelineBindPoint::COMPUTE,
@@ -1606,7 +1665,10 @@ impl VulkanEngine {
         }
 
         // Submit to the physical GPU compute queue and synchronize via vk::Fence.
-        let fence = unsafe { ctx.device.create_fence(&vk::FenceCreateInfo::default(), None)? };
+        let fence = unsafe {
+            ctx.device
+                .create_fence(&vk::FenceCreateInfo::default(), None)?
+        };
         let cmd_bufs = [cmd_buf];
         let submit_info = vk::SubmitInfo::default().command_buffers(&cmd_bufs);
         let submit_res = unsafe {
@@ -1619,7 +1681,10 @@ impl VulkanEngine {
         let mut actual_sum = 0.0f64;
         if submit_res.is_ok() {
             unsafe {
-                let ptr = ctx.device.map_memory(memory, 0, byte_len, vk::MemoryMapFlags::empty())? as *const f32;
+                let ptr = ctx
+                    .device
+                    .map_memory(memory, 0, byte_len, vk::MemoryMapFlags::empty())?
+                    as *const f32;
                 let slice = std::slice::from_raw_parts(ptr, count as usize);
                 for &val in slice {
                     actual_sum += val as f64;
@@ -1631,7 +1696,8 @@ impl VulkanEngine {
         // Always clean up temporary Vulkan objects.
         unsafe {
             ctx.device.destroy_fence(fence, None);
-            ctx.device.free_command_buffers(ctx.command_pool, &[cmd_buf]);
+            ctx.device
+                .free_command_buffers(ctx.command_pool, &[cmd_buf]);
             ctx.device.destroy_buffer(buffer, None);
             ctx.device.free_memory(memory, None);
         }
@@ -1664,7 +1730,9 @@ impl VulkanEngine {
                     .find(|r| r.pci_bus_norm == norm_pci)
                     .or_else(|| smi_rows.get(gpu.gpu_index as usize));
 
-                let vram_total_mb = smi.map(|r| r.vram_total_mb).unwrap_or(gpu.info.vram_total_mb);
+                let vram_total_mb = smi
+                    .map(|r| r.vram_total_mb)
+                    .unwrap_or(gpu.info.vram_total_mb);
                 let vram_usable_mb = vram_total_mb.saturating_sub(self.host_vram_reserve_mb);
                 let (vram_reserved_min_mb, vram_allocated_current_mb, active_vms) = st
                     .as_ref()
@@ -2069,10 +2137,11 @@ fn allocate_host_visible_buffer(
     let reqs = unsafe { device.get_buffer_memory_requirements(buffer) };
 
     let required = vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT;
-    let mem_type_idx = find_memory_type(mem_props, reqs.memory_type_bits, required).ok_or_else(|| {
-        unsafe { device.destroy_buffer(buffer, None) };
-        EngineError::Internal("no HOST_VISIBLE | HOST_COHERENT memory type found".into())
-    })?;
+    let mem_type_idx =
+        find_memory_type(mem_props, reqs.memory_type_bits, required).ok_or_else(|| {
+            unsafe { device.destroy_buffer(buffer, None) };
+            EngineError::Internal("no HOST_VISIBLE | HOST_COHERENT memory type found".into())
+        })?;
 
     let alloc_info = vk::MemoryAllocateInfo::default()
         .allocation_size(reqs.size)
@@ -2239,7 +2308,11 @@ mod tests {
         assert!(!devices.is_empty(), "expected at least one Vulkan GPU");
         for dev in &devices {
             assert!(dev.supports_vulkan);
-            assert!(dev.vram_total_mb > 0, "expected positive VRAM for {}", dev.device_name);
+            assert!(
+                dev.vram_total_mb > 0,
+                "expected positive VRAM for {}",
+                dev.device_name
+            );
             assert!(dev.render_node.starts_with("/dev/dri/renderD"));
         }
         let telem = engine.telemetry();
@@ -2274,9 +2347,13 @@ mod tests {
         assert!(exec_us < 5_000_000);
 
         // Verify buffer alloc/upload/readback + quota enforcement.
-        let buf_id = engine.allocate_buffer(ctx_id, 4096, 0).expect("allocate_buffer");
+        let buf_id = engine
+            .allocate_buffer(ctx_id, 4096, 0)
+            .expect("allocate_buffer");
         let payload = b"InfiniGPU real Vulkan buffer roundtrip!";
-        engine.upload_buffer(ctx_id, buf_id, 0, payload).expect("upload_buffer");
+        engine
+            .upload_buffer(ctx_id, buf_id, 0, payload)
+            .expect("upload_buffer");
         let readback = engine
             .read_buffer(ctx_id, buf_id, 0, payload.len() as u64)
             .expect("read_buffer");
@@ -2284,7 +2361,10 @@ mod tests {
 
         // Quota exceeded check (context quota is 512 MiB).
         let quota_err = engine.allocate_buffer(ctx_id, 1024 * 1024 * 1024, 0);
-        assert!(matches!(quota_err, Err(EngineError::VramQuotaExceeded { .. })));
+        assert!(matches!(
+            quota_err,
+            Err(EngineError::VramQuotaExceeded { .. })
+        ));
 
         engine.free_buffer(ctx_id, buf_id).expect("free_buffer");
         engine.destroy_context(ctx_id).expect("destroy_context");
@@ -2365,7 +2445,10 @@ mod tests {
         assert_eq!((vm1_min, vm1_max, vm1_cur), (2048, 8192, 4096));
         for &cid in &ctx_ids {
             let (mn, _mx, cur) = engine.get_context_vram(cid).unwrap();
-            assert!(cur >= mn, "VM context {cid} dropped below min_mb ({cur} < {mn})");
+            assert!(
+                cur >= mn,
+                "VM context {cid} dropped below min_mb ({cur} < {mn})"
+            );
         }
 
         // 4. Test explicit release_vram back toward min_mb.

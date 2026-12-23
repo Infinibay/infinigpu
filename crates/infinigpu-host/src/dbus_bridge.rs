@@ -275,6 +275,11 @@ impl ListenerImpl {
         if !self.is_active_display() {
             return;
         }
+        // Skip redundant GPU->staging->CPU readbacks while HPRS direct zero-copy owns the
+        // display and a cached desktop frame is already retained for instant restoration.
+        if self.slot.should_skip_desktop_capture() {
+            return;
+        }
         if self.publisher.is_async() {
             let slot_idx = self.publisher.acquire_slot();
             let Some(ref importer) = self.importer else {
@@ -390,7 +395,10 @@ impl ConsoleListenerHandler for ListenerImpl {
     }
 
     async fn scanout_dmabuf(&mut self, scanout: ScanoutDMABUF) {
-        if scanout.width == 0 || scanout.height == 0 || scanout.width > 7680 || scanout.height > 4320
+        if scanout.width == 0
+            || scanout.height == 0
+            || scanout.width > 7680
+            || scanout.height > 4320
         {
             warn!(
                 "Ignoring out-of-range ScanoutDMABUF dimensions {}x{}",
@@ -402,8 +410,7 @@ impl ConsoleListenerHandler for ListenerImpl {
             warn!("Received ScanoutDMABUF but VulkanDmabufImporter is unavailable");
             return;
         };
-        let staging_dims_changed =
-            importer.staging_dims() != Some((scanout.width, scanout.height));
+        let staging_dims_changed = importer.staging_dims() != Some((scanout.width, scanout.height));
         if staging_dims_changed {
             // Ensure the async publisher is not reading old staging buffers before reallocation.
             self.publisher.wait_idle();
@@ -729,11 +736,7 @@ impl DbusBridge {
 
     /// Returns the currently discovered QEMU graphic console layout.
     pub fn monitor_layout(&self) -> Vec<MonitorInfo> {
-        let mut list = self
-            .monitors
-            .lock()
-            .map(|g| g.clone())
-            .unwrap_or_default();
+        let mut list = self.monitors.lock().map(|g| g.clone()).unwrap_or_default();
         let (fb_w, fb_h) = self.fb_size();
         if let Some(primary) = list.first_mut() {
             if fb_w > 0 && fb_h > 0 && (primary.width != fb_w || primary.height != fb_h) {
@@ -988,8 +991,7 @@ async fn run_dbus_session(
         .await
         .map_err(|e| format!("Console_0 init failed: {e}"))?;
 
-    let (consoles, discovered_monitors) =
-        enumerate_graphic_consoles(&conn, primary, fb_size).await;
+    let (consoles, discovered_monitors) = enumerate_graphic_consoles(&conn, primary, fb_size).await;
     if consoles.len() > 1 {
         info!(
             "Discovered {} QEMU D-Bus graphic consoles on {dbus_addr}",
@@ -1020,11 +1022,8 @@ async fn run_dbus_session(
                 None
             }
         };
-        let publisher = FramePublisher::spawn(
-            slot.clone(),
-            target_size.clone(),
-            frames_captured.clone(),
-        );
+        let publisher =
+            FramePublisher::spawn(slot.clone(), target_size.clone(), frames_captured.clone());
         let listener = ListenerImpl {
             display_id: idx as u8,
             active_display: Arc::clone(&active_display),
@@ -1325,8 +1324,13 @@ async fn dispatch_dbus_input(
             let tip_down = *in_range && (*pressure > 0.0 || (*buttons & 1) != 0);
             let right_down = *in_range && (*buttons & 2) != 0;
             let middle_down = *in_range && (*buttons & 4) != 0;
-            sync_mouse_button(console, MouseButton::Left, &mut state.stylus_tip_down, tip_down)
-                .await?;
+            sync_mouse_button(
+                console,
+                MouseButton::Left,
+                &mut state.stylus_tip_down,
+                tip_down,
+            )
+            .await?;
             sync_mouse_button(
                 console,
                 MouseButton::Right,
@@ -1375,13 +1379,22 @@ async fn dispatch_dbus_input(
                 let raw_btn: u32 = if *dx < 0 { 7 } else { 8 };
                 let steps = ((*dx as i32).unsigned_abs() / 120).clamp(1, 8);
                 for _ in 0..steps {
-                    if let Err(e) = console.mouse.inner().call_method("Press", &(raw_btn,)).await {
+                    if let Err(e) = console
+                        .mouse
+                        .inner()
+                        .call_method("Press", &(raw_btn,))
+                        .await
+                    {
                         if is_transient_input_error(&e) {
                             break;
                         }
                         return Err(e);
                     }
-                    let _ = console.mouse.inner().call_method("Release", &(raw_btn,)).await;
+                    let _ = console
+                        .mouse
+                        .inner()
+                        .call_method("Release", &(raw_btn,))
+                        .await;
                 }
             }
         }
