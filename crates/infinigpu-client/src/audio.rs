@@ -12,12 +12,14 @@ use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
-/// Pre-buffer target (~12 ms) before playback starts or resumes after an underrun.
-const PREBUFFER_MS: usize = 12;
-/// Maximum buffered audio duration (~50ms) before oldest samples are trimmed down to
+/// Pre-buffer target (~24 ms) before playback starts or resumes after an underrun.
+/// Sized comfortably above Linux PipeWire's 512-frame (10.67 ms) ALSA callback period
+/// so normal ~5-12 ms host/network scheduling jitter never triggers underrun stutter.
+const PREBUFFER_MS: usize = 24;
+/// Maximum buffered audio duration (~70ms) before oldest samples are trimmed down to
 /// `TARGET_BUFFER_MS` to keep latency low without per-packet trim crackle.
-const MAX_BUFFER_MS: usize = 50;
-const TARGET_BUFFER_MS: usize = 30;
+const MAX_BUFFER_MS: usize = 70;
+const TARGET_BUFFER_MS: usize = 36;
 /// Fade-out length (samples) when an audio underrun occurs to avoid harsh clicks.
 const UNDERRUN_FADE_SAMPLES: usize = 64;
 /// Fixed capacity (power of two) for the lock-free SPSC sample ring buffers (~1.36s @ 48 kHz stereo).
@@ -1266,6 +1268,30 @@ mod tests {
         player.set_output_device(Some("Speakers".into()));
         assert!(!player.is_muted());
         assert_eq!(player.current_device_name().as_deref(), Some("Speakers"));
+    }
+
+    #[test]
+    fn output_callback_survives_10ms_jitter_without_underrun() {
+        let ring = SpscRing::new(RING_CAPACITY);
+        let muted = AtomicBool::new(false);
+        let mut cb = OutputCallbackState::new(48_000, 2);
+
+        // Prime with 24 ms (1152 stereo frames = 2304 f32 samples).
+        let prime_samples = vec![0.5f32; 1152 * 2];
+        ring.push_slice(&prime_samples);
+
+        // First Linux PipeWire callback pulls 512 stereo frames (10.67 ms) -> stays primed
+        // with ~13.3 ms (640 frames) headroom remaining!
+        let mut out = vec![0.0f32; 512 * 2];
+        cb.fill_f32(&ring, &muted, out.len(), |i, s| out[i] = s);
+        assert!(cb.primed);
+        assert!(out.iter().all(|&s| (s - 0.5).abs() < 1e-6));
+
+        // Even if the next packet is delayed by 10 ms and a second 512-frame callback fires
+        // BEFORE new data arrives, it still completes with zero underruns!
+        cb.fill_f32(&ring, &muted, out.len(), |i, s| out[i] = s);
+        assert!(cb.primed, "24ms prebuffer must absorb 10ms callback jitter without underrun");
+        assert!(out.iter().all(|&s| (s - 0.5).abs() < 1e-6));
     }
 
     #[test]

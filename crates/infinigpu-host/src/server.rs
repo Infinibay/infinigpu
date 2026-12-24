@@ -505,7 +505,7 @@ impl HostState {
     ) -> DisplayBridge {
         let audio_publish: Option<crate::dbus_bridge::AudioPublishFn> =
             if std::env::var("INFINIGPU_AUDIO_DISABLED").as_deref() != Ok("true") {
-                if rfb_addr.starts_with("dbus:") {
+                if rfb_addr.starts_with("dbus:") || rfb_addr.starts_with("hyperion:") {
                     let hub = self.audio_bridges.hub(&vm_id);
                     Some(Arc::new(move |pkt| hub.publish(Arc::new(pkt))))
                 } else {
@@ -916,6 +916,13 @@ fn validate_rfb_addr(addr: &str) -> Result<String, &'static str> {
                 return Err("dbus socket path must not be a symbolic link");
             }
         }
+        return Ok(trimmed.to_string());
+    }
+
+    // Allow local HyperionCtl Unix sockets strictly under /run/hyperion/, /tmp/, or
+    // /var/lib/infinibay/ (matching core's qmpSocketDir), with no traversal or symlinks.
+    if let Some(sock) = trimmed.strip_prefix("hyperion:") {
+        crate::hyperion_bridge::validate_hyperion_ctl_path(sock)?;
         return Ok(trimmed.to_string());
     }
 
@@ -2140,7 +2147,7 @@ fn handle_viewer_session(
                             audio_in_unsupported_logged = true;
                             debug!(
                                 "Viewer mic AudioInPacket received for vm={} ({}Hz {}ch), \
-                                 but active display bridge does not support D-Bus audio-in",
+                                 but active display bridge does not support audio-in",
                                 vm_id, pkt.sample_rate, pkt.channels
                             );
                         }
@@ -4092,5 +4099,14 @@ mod tests {
         assert!(validate_rfb_addr("dbus:/run/infinibay/vm-1.sock,guid=1234").is_err());
         assert!(validate_rfb_addr("dbus:/run/infinibay/../evil.sock").is_err());
         assert!(validate_rfb_addr("dbus:/run/infinibay/.hidden.sock").is_err());
+
+        // HyperionCtl Unix socket validation: allow safe local directories, block traversal/injection.
+        assert!(validate_rfb_addr("hyperion:/run/hyperion/vm-1.ctl").is_ok());
+        assert!(validate_rfb_addr("hyperion:/tmp/hyperion/vm-1.sock").is_ok());
+        assert!(validate_rfb_addr("hyperion:/var/lib/infinibay/sockets/vm-1.sock").is_ok());
+        assert!(validate_rfb_addr("hyperion:/etc/passwd").is_err());
+        assert!(validate_rfb_addr("hyperion:/run/hyperion/../evil.ctl").is_err());
+        assert!(validate_rfb_addr("hyperion:/run/hyperion/.hidden.ctl").is_err());
+        assert!(validate_rfb_addr("hyperion:/run/hyperion/vm-1.ctl;evil").is_err());
     }
 }

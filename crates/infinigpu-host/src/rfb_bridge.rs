@@ -442,12 +442,13 @@ impl Drop for RfbBridge {
     }
 }
 
-/// Unified display/input bridge supporting both zero-timer QEMU D-Bus (`-display dbus,gl=on`)
-/// and legacy RFB/VNC (`-vnc`).
+/// Unified display/input bridge supporting zero-timer QEMU D-Bus (`-display dbus,gl=on`),
+/// Hyperion VMM `HFB0` shared-memory + HyperionCtl (`hyperion:`), and legacy RFB/VNC (`-vnc`).
 #[derive(Clone)]
 pub enum DisplayBridge {
     Rfb(Arc<RfbBridge>),
     Dbus(Arc<crate::dbus_bridge::DbusBridge>),
+    Hyperion(Arc<crate::hyperion_bridge::HyperionBridge>),
 }
 
 impl DisplayBridge {
@@ -455,6 +456,7 @@ impl DisplayBridge {
         match self {
             Self::Rfb(b) => b.rfb_addr(),
             Self::Dbus(b) => b.addr(),
+            Self::Hyperion(b) => b.addr(),
         }
     }
 
@@ -462,6 +464,7 @@ impl DisplayBridge {
         match self {
             Self::Rfb(b) => b.is_connected(),
             Self::Dbus(b) => b.is_connected(),
+            Self::Hyperion(b) => b.is_connected(),
         }
     }
 
@@ -469,6 +472,7 @@ impl DisplayBridge {
         match self {
             Self::Rfb(b) => b.frames_captured(),
             Self::Dbus(b) => b.frames_captured(),
+            Self::Hyperion(b) => b.frames_captured(),
         }
     }
 
@@ -476,6 +480,7 @@ impl DisplayBridge {
         match self {
             Self::Rfb(b) => b.fb_size(),
             Self::Dbus(b) => b.fb_size(),
+            Self::Hyperion(b) => b.fb_size(),
         }
     }
 
@@ -483,12 +488,14 @@ impl DisplayBridge {
         match self {
             Self::Rfb(b) => b.cursor_slot(),
             Self::Dbus(b) => Arc::clone(b.cursor_slot()),
+            Self::Hyperion(b) => Arc::clone(b.cursor_slot()),
         }
     }
 
     pub fn monitor_layout(&self) -> Vec<MonitorInfo> {
         match self {
             Self::Dbus(b) => b.monitor_layout(),
+            Self::Hyperion(b) => b.monitor_layout(),
             Self::Rfb(b) => {
                 let (w, h) = b.fb_size();
                 if w > 0 && h > 0 {
@@ -512,6 +519,7 @@ impl DisplayBridge {
         match self {
             Self::Rfb(b) => b.set_target_size(width, height),
             Self::Dbus(b) => b.set_target_size(width, height),
+            Self::Hyperion(b) => b.set_target_size(width, height),
         }
     }
 
@@ -523,6 +531,7 @@ impl DisplayBridge {
         match self {
             Self::Rfb(b) => b.send_input_with_source_size(event, src_size),
             Self::Dbus(b) => b.send_input_with_source_size(event, src_size),
+            Self::Hyperion(b) => b.send_input_with_source_size(event, src_size),
         }
     }
 
@@ -535,6 +544,7 @@ impl DisplayBridge {
                 b.push_audio_in(pkt);
                 true
             }
+            Self::Hyperion(b) => b.push_audio_in(pkt),
         }
     }
 
@@ -542,6 +552,7 @@ impl DisplayBridge {
         match self {
             Self::Rfb(b) => b.stop(),
             Self::Dbus(b) => b.stop(),
+            Self::Hyperion(b) => b.stop(),
         }
     }
 }
@@ -590,6 +601,19 @@ impl VmBridgeRegistry {
                 vm_id, rfb_addr, gpu_index
             );
             DisplayBridge::Dbus(b)
+        } else if let Some(ctl_path) = rfb_addr.strip_prefix("hyperion:") {
+            let b = crate::hyperion_bridge::HyperionBridge::spawn(
+                ctl_path.to_string(),
+                slot,
+                target_width,
+                target_height,
+                audio_publish,
+            );
+            info!(
+                "Attached Hyperion display+audio bridge for vm={} -> {}",
+                vm_id, rfb_addr
+            );
+            DisplayBridge::Hyperion(b)
         } else {
             let b = RfbBridge::spawn(rfb_addr.clone(), slot, target_width, target_height);
             info!("Attached RFB bridge for vm={} -> {}", vm_id, rfb_addr);

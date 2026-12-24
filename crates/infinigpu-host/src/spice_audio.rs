@@ -85,9 +85,9 @@ impl AudioHub {
     }
 
     pub fn subscribe(&self) -> Receiver<Arc<AudioPacket>> {
-        // Bounded queue (~80-160ms of audio) so slow viewers drop stale audio
-        // rather than accumulating latency or stalling the reader.
-        let (tx, rx) = mpsc::sync_channel(8);
+        // Bounded queue (~100-240ms of 4-10ms audio packets) so brief TCP/NVENC
+        // writer contention never drops audio while slow viewers still drop stale packets.
+        let (tx, rx) = mpsc::sync_channel(24);
         if let Ok(mut subs) = self.subscribers.lock() {
             subs.push(tx);
         }
