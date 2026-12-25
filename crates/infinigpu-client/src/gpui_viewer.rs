@@ -688,7 +688,11 @@ impl GpuiViewer {
             popover: ActivePopover::None,
             mic_enabled: cfg.mic_enabled,
             audio_muted: false,
-            grabber: KeyboardGrabber::new(),
+            grabber: {
+                let mut g = KeyboardGrabber::new();
+                g.init_cursor_hider(window);
+                g
+            },
             usb_devices: Vec::new(),
             usb_scanning: false,
             audio_outputs: Vec::new(),

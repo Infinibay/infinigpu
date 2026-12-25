@@ -84,6 +84,30 @@ impl KeyboardGrabber {
         self.cursor_hidden
     }
 
+    /// Eagerly starts the Wayland cursor hider at window creation so its `wl_pointer`
+    /// receives the very first `wl_pointer::enter` event (and valid serial).
+    pub fn init_cursor_hider<W: HasWindowHandle + HasDisplayHandle>(&mut self, window: &W) {
+        #[cfg(target_os = "linux")]
+        {
+            if self.wayland_cursor.is_none() {
+                match wayland_impl::WaylandCursorHider::try_start(window) {
+                    Ok(Some(hider)) => {
+                        log::info!("WaylandCursorHider started at window init");
+                        self.wayland_cursor = Some(hider);
+                    }
+                    Ok(None) => {}
+                    Err(e) => {
+                        log::warn!("Wayland cursor hider unavailable at init: {e}");
+                    }
+                }
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = window;
+        }
+    }
+
     /// Hides or restores the local OS cursor over the viewer surface (used when the guest
     /// hides its hardware cursor via `CursorShapePacket { visible: false }`).
     #[allow(dead_code)]
@@ -1383,6 +1407,14 @@ mod wayland_impl {
             use wayland_client::protocol::wl_pointer::Event;
             match event {
                 Event::Enter { serial, .. } => {
+                    state.last_serial = serial;
+                    state.pointer_inside = true;
+                    if state.hidden.load(Ordering::Acquire) {
+                        pointer.set_cursor(serial, None, 0, 0);
+                        let _ = conn.flush();
+                    }
+                }
+                Event::Button { serial, .. } => {
                     state.last_serial = serial;
                     state.pointer_inside = true;
                     if state.hidden.load(Ordering::Acquire) {
