@@ -1832,7 +1832,8 @@ impl GpuiViewer {
 
         let want_hidden = !self.cursor_over_bar
             && self.popover == ActivePopover::None
-            && (!self.remote_cursor_visible
+            && ((self.connected && self.current_render_image.is_some())
+                || !self.remote_cursor_visible
                 || (self.grabber.is_mouse_active() && self.grabber.is_relative_mouse()));
         self.grabber.set_cursor_hidden(window, want_hidden);
 
@@ -3899,10 +3900,14 @@ impl Render for GpuiViewer {
             .and_then(|g| g.clone());
         let show_status_overlay =
             self.current_render_image.is_none() || !self.connected || self.session_finished;
+        let hide_local_cursor = !self.cursor_over_bar
+            && self.popover == ActivePopover::None
+            && ((self.connected && self.current_render_image.is_some())
+                || !self.remote_cursor_visible
+                || (self.grabber.is_mouse_active() && self.grabber.is_relative_mouse()));
         let show_custom_cursor = self.remote_cursor_visible
-            && self.grabber.is_cursor_hidden()
-            && !self.cursor_over_bar
-            && self.popover == ActivePopover::None;
+            && self.remote_cursor_image.is_some()
+            && hide_local_cursor;
 
         let video_surface = div()
             .id("vm-video-surface")
@@ -3912,7 +3917,7 @@ impl Render for GpuiViewer {
             .h_full()
             .overflow_hidden()
             .bg(rgb(BG_APP))
-            .cursor(CursorStyle::Arrow)
+            .when(!hide_local_cursor, |el| el.cursor(CursorStyle::Arrow))
             .flex()
             .items_center()
             .justify_center()
