@@ -1390,6 +1390,15 @@ mod wayland_impl {
                         let _ = conn.flush();
                     }
                 }
+                Event::Motion { .. } => {
+                    if state.pointer_inside
+                        && state.last_serial != 0
+                        && state.hidden.load(Ordering::Acquire)
+                    {
+                        pointer.set_cursor(state.last_serial, None, 0, 0);
+                        let _ = conn.flush();
+                    }
+                }
                 Event::Leave { .. } => {
                     state.pointer_inside = false;
                 }
@@ -1446,14 +1455,21 @@ mod wayland_impl {
                     let _keep_registry = _registry;
                     let _keep_seat = seat;
                     let mut applied_hidden = false;
+                    let mut last_hide_apply = std::time::Instant::now() - Duration::from_secs(1);
                     while !stop_c.load(Ordering::Acquire) {
                         let want_hidden = hidden_c.load(Ordering::Acquire);
-                        if want_hidden != applied_hidden && state.pointer_inside && state.last_serial != 0 {
-                            if want_hidden {
+                        if state.pointer_inside && state.last_serial != 0 {
+                            if want_hidden
+                                && (!applied_hidden
+                                    || last_hide_apply.elapsed() >= Duration::from_millis(50))
+                            {
                                 pointer.set_cursor(state.last_serial, None, 0, 0);
                                 let _ = conn.flush();
+                                applied_hidden = true;
+                                last_hide_apply = std::time::Instant::now();
+                            } else if !want_hidden && applied_hidden {
+                                applied_hidden = false;
                             }
-                            applied_hidden = want_hidden;
                         }
                         let _ = event_queue.dispatch_pending(&mut state);
                         let _ = conn.flush();
