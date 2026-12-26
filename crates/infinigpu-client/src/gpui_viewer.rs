@@ -66,6 +66,7 @@ const RESOLUTION_PRESETS: &[(&str, u16, u16)] = &[
     ("1600 × 900", 1600, 900),
     ("1920 × 1080 (Full HD)", 1920, 1080),
     ("2560 × 1440 (QHD)", 2560, 1440),
+    ("3840 × 2160 (4K UHD)", 3840, 2160),
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
