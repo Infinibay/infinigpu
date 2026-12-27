@@ -340,11 +340,15 @@ impl CudaDirectNvenc {
             stream_poisoned: false,
             stats,
         };
-        // Pre-allocate the persistent NV12 PTX surface during init (when no unsignaled
-        // GpuFrameHandle timeline is held) so `cuMemAllocPitch`/`nvEncRegisterResource` never
-        // trigger a CUDA context sync while a superseded frame is waiting on `gpu.stream`.
+        // Pre-allocate the persistent NV12 PTX surface AND pre-load the PTX converter module
+        // during init (when no unsignaled GpuFrameHandle timeline is held) so
+        // `cuMemAllocPitch`/`cuModuleLoadData`/`nvEncRegisterResource` never trigger a CUDA
+        // context sync while a superseded frame is waiting on `gpu.stream`.
         if let Err(e) = enc.ensure_nv12_surface() {
             warn!("CudaDirectNvenc NV12 pre-allocation failed (will retry lazily): {e}");
+        }
+        if let Err(e) = enc.gpu.ptx_converter() {
+            warn!("CudaDirectNvenc PTX module pre-load failed (will retry lazily): {e}");
         }
         Ok(enc)
     }

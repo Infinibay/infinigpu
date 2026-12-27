@@ -1912,7 +1912,7 @@ fn handle_viewer_session(
             } else {
                 keepalive_interval
             };
-            let payload_opt = video_slot.wait_for_payload(last_gen, wait_timeout);
+            let mut payload_opt = video_slot.wait_for_payload(last_gen, wait_timeout);
             if stream_stop.load(Ordering::Relaxed) {
                 break;
             }
@@ -1930,6 +1930,15 @@ fn handle_viewer_session(
                     let nw = nw.clamp(640, 3840) & !1;
                     let nh = nh.clamp(480, 2160) & !1;
                     if nw != cur_w || nh != cur_h {
+                        // Release any dequeued GpuFrameHandle timeline BEFORE destroying
+                        // `gpu_direct_enc` (`nvEncDestroyEncoder`/`cuMemFree`/`cuStreamDestroy`
+                        // sync `gpu.ctx`), otherwise a superseded frame waiting on `gpu.stream`
+                        // deadlocks against the unsignaled handle on this thread's stack.
+                        #[cfg(unix)]
+                        if let Some((_, FramePayload::GpuDirect(ref handle))) = payload_opt {
+                            handle.release_gpu_timeline();
+                        }
+                        payload_opt = None;
                         drop(encoder.take());
                         #[cfg(unix)]
                         {
