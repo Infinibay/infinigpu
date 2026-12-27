@@ -25,3 +25,4 @@ qemu-display = "0.2.1"
 zbus = { version = "5.0", features = ["p2p", "serde_bytes"] }
 async-trait = "0.1"
 futures-lite = "2"
+image = { version = "0.25", default-features = false, features = ["jpeg", "webp", "png"] }

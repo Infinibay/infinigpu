@@ -9,6 +9,7 @@ pub mod nvenc_encoder;
 pub mod rfb_bridge;
 pub mod server;
 pub mod spice_audio;
+pub mod thumbnail;
 pub mod usb_bridge;
 pub mod vaapi_encoder;
 pub mod vk_dispatcher;

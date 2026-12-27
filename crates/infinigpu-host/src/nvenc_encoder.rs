@@ -401,6 +401,21 @@ impl ExternalFrameSlot {
         })
     }
 
+    /// Returns the latest cached desktop frame along with its monotonic generation counter
+    /// and pixel format, plus whether an HPRS 3D override currently owns the display.
+    pub fn latest_with_format(
+        &self,
+    ) -> Option<(u64, u16, u16, FramePixelFormat, Arc<Vec<u8>>, bool)> {
+        let (lock, _) = &*self.inner;
+        lock.lock().ok().and_then(|g| {
+            let hprs_active = g.arbiter.is_hprs_override_active(Instant::now());
+            let gen = g.generation;
+            g.arbiter
+                .cached_desktop()
+                .map(|(w, h, fmt, d)| (gen, *w, *h, *fmt, d.clone(), hprs_active))
+        })
+    }
+
     /// Waits up to `timeout` for a frame payload (`CpuRgbx` or `GpuDirect`) newer than `last_gen`,
     /// automatically expiring any elapsed 250 ms HPRS override lease and restoring the cached
     /// desktop with an IDR bump.

@@ -201,6 +201,124 @@ pub fn validate_hyperion_ctl_path(sock_path: &str) -> Result<String, &'static st
     )
 }
 
+/// Result of a one-shot read-only snapshot from a Hyperion `HFB0` shared-memory framebuffer.
+#[cfg(unix)]
+pub enum Hfb0Snapshot {
+    /// `frame_seq` matched `skip_if_seq`; no pixel copy was performed.
+    Unchanged(u64),
+    /// Tightly packed 32-bit RGBX/BGRA frame read from RAM.
+    Frame {
+        frame_seq: u64,
+        width: u16,
+        height: u16,
+        format: FramePixelFormat,
+        data: Vec<u8>,
+    },
+}
+
+/// Read-only, zero-VM-exit snapshot of a Hyperion `HFB0` SHM framebuffer in RAM.
+/// Validates `path` against allowed SHM directories, checks `frame_seq` atomically before
+/// copying any pixels, and unmaps immediately on drop.
+#[cfg(unix)]
+pub fn snapshot_hfb0_frame(
+    shm_path: &str,
+    skip_if_seq: Option<u64>,
+) -> Result<Hfb0Snapshot, String> {
+    let validated = validate_hyperion_shm_path(shm_path)?;
+    let mapped = MappedHfb0::open(Path::new(&validated))?;
+    if mapped.is_shutdown() {
+        return Err("HFB0 framebuffer is shut down".into());
+    }
+    let seq = mapped.load_atomic_u64(OFF_FRAME_SEQ, Ordering::Acquire);
+    if seq == 0 {
+        return Err("HFB0 framebuffer has no published frames yet".into());
+    }
+    if skip_if_seq == Some(seq) {
+        return Ok(Hfb0Snapshot::Unchanged(seq));
+    }
+    let w = mapped.read_u32(OFF_WIDTH);
+    let h = mapped.read_u32(OFF_HEIGHT);
+    if w == 0 || h == 0 || w > MAX_FB_WIDTH || h > MAX_FB_HEIGHT {
+        return Err(format!("invalid HFB0 dimensions {w}x{h}"));
+    }
+    let stride = mapped.read_u32(OFF_STRIDE) as usize;
+    let row_bytes = (w as usize)
+        .checked_mul(4)
+        .ok_or_else(|| "HFB0 row_bytes overflow".to_string())?;
+    if stride < row_bytes {
+        return Err(format!("invalid HFB0 stride {stride} < {row_bytes}"));
+    }
+    let format = match mapped.read_u32(OFF_PIXEL_FORMAT) {
+        HFB0_FMT_RGBA => FramePixelFormat::Rgba,
+        _ => FramePixelFormat::Bgra,
+    };
+    let buf_count = mapped.read_u32(OFF_BUFFER_COUNT);
+    let active_idx = mapped.load_atomic_u32(OFF_ACTIVE_INDEX, Ordering::Acquire);
+    let buf0_off = mapped.read_u64(OFF_BUF0_OFFSET);
+    let buf1_off = mapped.read_u64(OFF_BUF1_OFFSET);
+    let slot_size = mapped.read_u64(OFF_SLOT_SIZE);
+
+    let buf_off = if buf_count >= 2 && (active_idx & 1) == 1 && buf1_off >= HFB0_HEADER_SIZE as u64
+    {
+        buf1_off
+    } else if buf0_off >= HFB0_HEADER_SIZE as u64 {
+        buf0_off
+    } else {
+        HFB0_HEADER_SIZE as u64
+    };
+
+    let needed_bytes = (h as usize - 1)
+        .checked_mul(stride)
+        .and_then(|v| v.checked_add(row_bytes))
+        .ok_or_else(|| "HFB0 needed_bytes overflow".to_string())?;
+    if slot_size > 0 && (needed_bytes as u64) > slot_size {
+        return Err("HFB0 frame exceeds slot_size".into());
+    }
+    let start = usize::try_from(buf_off).map_err(|_| "HFB0 buf_off overflow".to_string())?;
+    if start
+        .checked_add(needed_bytes)
+        .is_none_or(|end| end > mapped.len)
+    {
+        return Err("HFB0 frame out of mapped SHM bounds".into());
+    }
+
+    let tight_bytes = row_bytes
+        .checked_mul(h as usize)
+        .ok_or_else(|| "HFB0 tight_bytes overflow".to_string())?;
+    let mut data = vec![0u8; tight_bytes];
+    if stride == row_bytes {
+        // SAFETY: `start + tight_bytes <= mapped.len` verified above.
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                mapped.base.add(start),
+                data.as_mut_ptr(),
+                tight_bytes,
+            );
+        }
+    } else {
+        for row in 0..(h as usize) {
+            let src_off = start + row * stride;
+            let dst_off = row * row_bytes;
+            // SAFETY: `src_off + row_bytes <= start + needed_bytes <= mapped.len` verified above.
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    mapped.base.add(src_off),
+                    data.as_mut_ptr().add(dst_off),
+                    row_bytes,
+                );
+            }
+        }
+    }
+
+    Ok(Hfb0Snapshot::Frame {
+        frame_seq: seq,
+        width: w as u16,
+        height: h as u16,
+        format,
+        data,
+    })
+}
+
 /// Validates the `shm_path` returned by `vm.framebuffer_info` before opening/mapping.
 pub fn validate_hyperion_shm_path(shm_path: &str) -> Result<String, &'static str> {
     validate_safe_local_path(shm_path, &["/dev/shm/hyperion/", "/run/hyperion/", "/tmp/"])
