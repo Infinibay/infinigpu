@@ -1881,6 +1881,9 @@ impl GpuiViewer {
                 || !self.remote_cursor_visible
                 || (self.grabber.is_mouse_active() && self.grabber.is_relative_mouse()));
         self.grabber.set_cursor_hidden(window, want_hidden);
+        if self.remote_cursor_visible && self.remote_cursor_image.is_some() && want_hidden {
+            cx.notify();
+        }
 
         if self.popover != ActivePopover::None {
             return;
@@ -4181,7 +4184,23 @@ impl Render for GpuiViewer {
                 || (self.grabber.is_mouse_active() && self.grabber.is_relative_mouse()));
         let show_custom_cursor = self.remote_cursor_visible
             && self.remote_cursor_image.is_some()
-            && hide_local_cursor;
+            && hide_local_cursor
+            && !(self.grabber.is_mouse_active() && self.grabber.is_relative_mouse());
+        let cursor_top_offset = self.canvas_top_offset();
+        let cursor_scale = {
+            let vp = window.viewport_size();
+            let canvas_w = f32::from(vp.width).max(1.0) as f64;
+            let canvas_h = (f32::from(vp.height) - cursor_top_offset).max(1.0) as f64;
+            let (sw, sh) = self
+                .shared
+                .stream_size
+                .lock()
+                .map(|g| *g)
+                .unwrap_or((1920, 1080));
+            let stream_aspect = (sw.max(1) as f64) / (sh.max(1) as f64);
+            let (_, _, img_w, _) = fit_aspect_rect(canvas_w, canvas_h, stream_aspect);
+            ((img_w / (sw.max(1) as f64)) as f32).clamp(0.5, 2.0)
+        };
 
         let video_surface = div()
             .id("vm-video-surface")
@@ -4235,13 +4254,17 @@ impl Render for GpuiViewer {
                 if let (Some((ref cur_img, cw, ch, hx, hy)), Some((px_x, px_y))) =
                     (&self.remote_cursor_image, self.last_cursor_pos)
                 {
+                    let scaled_w = (*cw as f32) * cursor_scale;
+                    let scaled_h = (*ch as f32) * cursor_scale;
+                    let scaled_hx = (*hx as f32) * cursor_scale;
+                    let scaled_hy = (*hy as f32) * cursor_scale;
                     el.child(
                         div()
                             .absolute()
-                            .left(px(px_x - *hx as f32))
-                            .top(px(px_y - *hy as f32))
-                            .w(px(*cw as f32))
-                            .h(px(*ch as f32))
+                            .left(px(px_x - scaled_hx))
+                            .top(px(px_y - cursor_top_offset - scaled_hy))
+                            .w(px(scaled_w))
+                            .h(px(scaled_h))
                             .child(img(Arc::clone(cur_img)).size_full()),
                     )
                 } else {

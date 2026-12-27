@@ -70,6 +70,10 @@ pub struct HeliosPresentTelemetry {
     pub frames_fallback_staging: u64,
     pub frames_zero_viewer_passthrough: u64,
     pub demote_desktop_events: u64,
+    pub cursor_updates: u64,
+    pub cursor_visible: bool,
+    pub cursor_width: u16,
+    pub cursor_height: u16,
     pub last_encode_us: u32,
     pub in_flight_presents: u32,
 }
@@ -94,6 +98,9 @@ pub struct HeliosPresentRegistry {
     frames_fallback_staging: AtomicU64,
     frames_zero_viewer_passthrough: AtomicU64,
     demote_desktop_events: AtomicU64,
+    cursor_updates: AtomicU64,
+    cursor_visible: AtomicBool,
+    cursor_dims: AtomicU32,
     last_encode_us: AtomicU32,
     in_flight_presents: AtomicU32,
 }
@@ -138,6 +145,9 @@ impl HeliosPresentRegistry {
             frames_fallback_staging: AtomicU64::new(0),
             frames_zero_viewer_passthrough: AtomicU64::new(0),
             demote_desktop_events: AtomicU64::new(0),
+            cursor_updates: AtomicU64::new(0),
+            cursor_visible: AtomicBool::new(false),
+            cursor_dims: AtomicU32::new(0),
             last_encode_us: AtomicU32::new(0),
             in_flight_presents: AtomicU32::new(0),
         }
@@ -381,10 +391,25 @@ impl HeliosPresentRegistry {
                     let _ = sem.force_signal_on_recovery_stream(surf.max_timeline_value);
                 }
             }
-            // 3. Release HPRS display override to restore the desktop immediately.
+            // 3. Release HPRS display override to restore the desktop immediately and clear any
+            //    DirectZeroCopy cursor overlay so desktop DWM's software cursor is not duplicated.
+            self.cursor_visible.store(false, Ordering::Release);
+            self.cursor_dims.store(0, Ordering::Release);
             if let Some(st) = host_state {
                 let slot = st.vm_frame_slot(&surf.vm_id);
                 slot.release_hprs_override(Some(key));
+                if let Some(bridge) = st.bridges.get(&surf.vm_id) {
+                    bridge
+                        .cursor_slot()
+                        .publish(infinigpu_proto::CursorShapePacket {
+                            width: 0,
+                            height: 0,
+                            hotspot_x: 0,
+                            hotspot_y: 0,
+                            visible: false,
+                            rgba: Vec::new(),
+                        });
+                }
             }
             // 4. Destroy CUDA external resources off the HPRS IPC thread so the socket loop can
             //    never stall.
@@ -392,6 +417,68 @@ impl HeliosPresentRegistry {
             true
         } else {
             false
+        }
+    }
+
+    /// Publishes a guest hardware cursor update (`HPRS_MSG_SET_CURSOR`) for an active
+    /// `DirectZeroCopy` swapchain onto the VM's `CursorSlot` so viewers render the exact
+    /// Windows/game cursor with zero latency.
+    #[cfg(unix)]
+    pub fn handle_set_cursor(
+        &self,
+        hdr: &super::wire::SetCursorHeader,
+        rgba: &[u8],
+        host_state: Option<&HostState>,
+    ) {
+        let key = (hdr.vm_id_hash, hdr.surface_id);
+        let vm_id = {
+            let surfaces = self.surfaces.lock().unwrap_or_else(|p| p.into_inner());
+            surfaces.get(&key).map(|s| s.vm_id.clone())
+        };
+        let Some(vm_id) = vm_id else {
+            return;
+        };
+        let visible = (hdr.flags & super::wire::CURSOR_FLAG_VISIBLE) != 0
+            && hdr.width > 0
+            && hdr.height > 0
+            && hdr.width <= super::wire::MAX_HPRS_CURSOR_DIM
+            && hdr.height <= super::wire::MAX_HPRS_CURSOR_DIM;
+        let pkt = if visible {
+            let expected = (hdr.width as usize) * (hdr.height as usize) * 4;
+            if rgba.len() != expected {
+                return;
+            }
+            self.cursor_updates.fetch_add(1, Ordering::Relaxed);
+            self.cursor_visible.store(true, Ordering::Release);
+            self.cursor_dims.store(
+                ((hdr.width as u32) << 16) | (hdr.height as u32),
+                Ordering::Release,
+            );
+            infinigpu_proto::CursorShapePacket {
+                width: hdr.width,
+                height: hdr.height,
+                hotspot_x: hdr.hotspot_x,
+                hotspot_y: hdr.hotspot_y,
+                visible: true,
+                rgba: rgba.to_vec(),
+            }
+        } else {
+            self.cursor_updates.fetch_add(1, Ordering::Relaxed);
+            self.cursor_visible.store(false, Ordering::Release);
+            self.cursor_dims.store(0, Ordering::Release);
+            infinigpu_proto::CursorShapePacket {
+                width: 0,
+                height: 0,
+                hotspot_x: 0,
+                hotspot_y: 0,
+                visible: false,
+                rgba: Vec::new(),
+            }
+        };
+        if let Some(st) = host_state {
+            if let Some(bridge) = st.bridges.get(&vm_id) {
+                bridge.cursor_slot().publish(pkt);
+            }
         }
     }
 
@@ -468,8 +555,22 @@ impl HeliosPresentRegistry {
         // and pass through any pending timeline semaphore asynchronously on GPU.
         if (req.flags & PRESENT_FLAG_DEMOTE_DESKTOP) != 0 {
             self.demote_desktop_events.fetch_add(1, Ordering::Relaxed);
+            self.cursor_visible.store(false, Ordering::Release);
+            self.cursor_dims.store(0, Ordering::Release);
             if let Some(st) = host_state {
                 st.vm_frame_slot(&vm_id).release_hprs_override(Some(key));
+                if let Some(bridge) = st.bridges.get(&vm_id) {
+                    bridge
+                        .cursor_slot()
+                        .publish(infinigpu_proto::CursorShapePacket {
+                            width: 0,
+                            height: 0,
+                            hotspot_x: 0,
+                            hotspot_y: 0,
+                            visible: false,
+                            rgba: Vec::new(),
+                        });
+                }
             }
             if let Some(ref sem) = cuda_sem {
                 let _ = sem.passthrough_async(req.wait_timeline_value, req.signal_timeline_value);
@@ -600,6 +701,7 @@ impl HeliosPresentRegistry {
         #[cfg(not(unix))]
         let (active_surfaces, zero_copy_surfaces) = (0, 0);
 
+        let dims = self.cursor_dims.load(Ordering::Acquire);
         HeliosPresentTelemetry {
             active_surfaces,
             zero_copy_surfaces,
@@ -610,6 +712,10 @@ impl HeliosPresentRegistry {
                 .frames_zero_viewer_passthrough
                 .load(Ordering::Relaxed),
             demote_desktop_events: self.demote_desktop_events.load(Ordering::Relaxed),
+            cursor_updates: self.cursor_updates.load(Ordering::Relaxed),
+            cursor_visible: self.cursor_visible.load(Ordering::Acquire),
+            cursor_width: (dims >> 16) as u16,
+            cursor_height: (dims & 0xFFFF) as u16,
             last_encode_us: self.last_encode_us.load(Ordering::Relaxed),
             in_flight_presents: self.in_flight_presents.load(Ordering::Relaxed),
         }

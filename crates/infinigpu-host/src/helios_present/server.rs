@@ -26,9 +26,10 @@ use super::wire::DEFAULT_HELIOS_PRESENT_SOCK;
 
 #[cfg(unix)]
 use super::wire::{
-    read_u16_le, ExtraPlaneLayout, PresentSlot, RegisterSwapchainImage, UnregisterSurface,
-    HELIOS_PRESENT_MAGIC, HPRS_MSG_PRESENT_SLOT, HPRS_MSG_REGISTER_SWAPCHAIN_IMAGE,
-    HPRS_MSG_UNREGISTER_SURFACE, MAX_EXTRA_PLANES, PRESENT_FLAG_HAS_SYNC_FD, REG_FLAG_MULTI_PLANE,
+    read_u16_le, ExtraPlaneLayout, PresentSlot, RegisterSwapchainImage, SetCursorHeader,
+    UnregisterSurface, HELIOS_PRESENT_MAGIC, HPRS_MSG_PRESENT_SLOT,
+    HPRS_MSG_REGISTER_SWAPCHAIN_IMAGE, HPRS_MSG_SET_CURSOR, HPRS_MSG_UNREGISTER_SURFACE,
+    MAX_EXTRA_PLANES, MAX_HPRS_CURSOR_DIM, PRESENT_FLAG_HAS_SYNC_FD, REG_FLAG_MULTI_PLANE,
 };
 
 /// Resolves the HPRS socket path from `HELIOS_PRESENT_SOCK`, returning `None` if explicitly
@@ -255,8 +256,10 @@ fn handle_client_connection(
 
     let client_id = registry.alloc_client_id();
     let mut owned_surfaces: HashSet<(u64, u64)> = HashSet::new();
-    let mut pkt_buf =
-        [0u8; RegisterSwapchainImage::SIZE + MAX_EXTRA_PLANES * ExtraPlaneLayout::SIZE + 64];
+    let max_pkt_bytes = (SetCursorHeader::SIZE
+        + (MAX_HPRS_CURSOR_DIM as usize) * (MAX_HPRS_CURSOR_DIM as usize) * 4)
+        .max(RegisterSwapchainImage::SIZE + MAX_EXTRA_PLANES * ExtraPlaneLayout::SIZE + 64);
+    let mut pkt_buf = vec![0u8; max_pkt_bytes];
 
     while !stop.load(Ordering::Acquire) {
         let (n, fds) = match recv_seqpacket_with_fds(client.as_raw_fd(), &mut pkt_buf) {
@@ -346,6 +349,18 @@ fn handle_client_connection(
                     owned_surfaces.remove(&(unreg.vm_id_hash, unreg.surface_id));
                 } else {
                     warn!("Helios HPRS: truncated UnregisterSurface ({n} B)");
+                }
+            }
+            HPRS_MSG_SET_CURSOR => {
+                drop(fds);
+                if let Some(hdr) = SetCursorHeader::from_le_bytes(&pkt_buf[..n]) {
+                    registry.handle_set_cursor(
+                        &hdr,
+                        &pkt_buf[SetCursorHeader::SIZE..n],
+                        host_state.as_deref(),
+                    );
+                } else {
+                    warn!("Helios HPRS: truncated SetCursorHeader ({n} B)");
                 }
             }
             other => {

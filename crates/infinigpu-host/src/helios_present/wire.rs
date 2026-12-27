@@ -15,6 +15,10 @@ pub const HPRS_MSG_REGISTER_SWAPCHAIN_IMAGE: u16 = 1;
 pub const HPRS_MSG_PRESENT_SLOT: u16 = 2;
 pub const HPRS_MSG_PRESENT_ACK: u16 = 3;
 pub const HPRS_MSG_UNREGISTER_SURFACE: u16 = 4;
+pub const HPRS_MSG_SET_CURSOR: u16 = 5;
+
+pub const CURSOR_FLAG_VISIBLE: u16 = 1 << 0;
+pub const MAX_HPRS_CURSOR_DIM: u16 = 128;
 
 // RegisterSwapchainImage::flags bits
 pub const REG_FLAG_OPAQUE_FD: u16 = 1 << 0;
@@ -460,6 +464,74 @@ impl UnregisterSurface {
         b[6..8].copy_from_slice(&self.flags.to_le_bytes());
         b[8..16].copy_from_slice(&self.vm_id_hash.to_le_bytes());
         b[16..24].copy_from_slice(&self.surface_id.to_le_bytes());
+        b
+    }
+}
+
+/// Header for `HPRS_MSG_SET_CURSOR` (msg_type = 5), immediately followed in the same
+/// `SOCK_SEQPACKET` datagram by `width * height * 4` bytes of `RGBA8` pixels when
+/// `(flags & CURSOR_FLAG_VISIBLE) != 0`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SetCursorHeader {
+    pub magic: [u8; 4],
+    pub msg_type: u16,
+    pub flags: u16,
+    pub vm_id_hash: u64,
+    pub surface_id: u64,
+    pub width: u16,
+    pub height: u16,
+    pub hotspot_x: u16,
+    pub hotspot_y: u16,
+}
+
+const _: () = {
+    assert!(size_of::<SetCursorHeader>() == 32);
+    assert!(align_of::<SetCursorHeader>() == 8);
+    assert!(offset_of!(SetCursorHeader, magic) == 0);
+    assert!(offset_of!(SetCursorHeader, msg_type) == 4);
+    assert!(offset_of!(SetCursorHeader, flags) == 6);
+    assert!(offset_of!(SetCursorHeader, vm_id_hash) == 8);
+    assert!(offset_of!(SetCursorHeader, surface_id) == 16);
+    assert!(offset_of!(SetCursorHeader, width) == 24);
+    assert!(offset_of!(SetCursorHeader, height) == 26);
+    assert!(offset_of!(SetCursorHeader, hotspot_x) == 28);
+    assert!(offset_of!(SetCursorHeader, hotspot_y) == 30);
+};
+
+impl SetCursorHeader {
+    pub const SIZE: usize = size_of::<Self>();
+
+    pub fn from_le_bytes(b: &[u8]) -> Option<Self> {
+        if b.len() < Self::SIZE {
+            return None;
+        }
+        let mut magic = [0u8; 4];
+        magic.copy_from_slice(&b[0..4]);
+        Some(Self {
+            magic,
+            msg_type: read_u16_le(b, 4),
+            flags: read_u16_le(b, 6),
+            vm_id_hash: read_u64_le(b, 8),
+            surface_id: read_u64_le(b, 16),
+            width: read_u16_le(b, 24),
+            height: read_u16_le(b, 26),
+            hotspot_x: read_u16_le(b, 28),
+            hotspot_y: read_u16_le(b, 30),
+        })
+    }
+
+    pub fn to_le_bytes(&self) -> [u8; Self::SIZE] {
+        let mut b = [0u8; Self::SIZE];
+        b[0..4].copy_from_slice(&self.magic);
+        b[4..6].copy_from_slice(&self.msg_type.to_le_bytes());
+        b[6..8].copy_from_slice(&self.flags.to_le_bytes());
+        b[8..16].copy_from_slice(&self.vm_id_hash.to_le_bytes());
+        b[16..24].copy_from_slice(&self.surface_id.to_le_bytes());
+        b[24..26].copy_from_slice(&self.width.to_le_bytes());
+        b[26..28].copy_from_slice(&self.height.to_le_bytes());
+        b[28..30].copy_from_slice(&self.hotspot_x.to_le_bytes());
+        b[30..32].copy_from_slice(&self.hotspot_y.to_le_bytes());
         b
     }
 }

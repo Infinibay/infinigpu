@@ -417,7 +417,34 @@ fn seqpacket_register_demote_and_disconnect_cleanup() {
     assert_eq!(ack.status, PRESENT_ACK_STATUS_FALLBACK_STAGING);
     assert_eq!(registry.telemetry().active_surfaces, 1);
 
-    // Demote desktop flag returns OK and increments demote counter.
+    // Verify HPRS_MSG_SET_CURSOR visible -> hidden -> visible -> cleared on demote!
+    let mut cursor_pkt = Vec::with_capacity(
+        super::wire::SetCursorHeader::SIZE + 8 * 8 * 4,
+    );
+    let cursor_hdr = super::wire::SetCursorHeader {
+        magic: HELIOS_PRESENT_MAGIC,
+        msg_type: super::wire::HPRS_MSG_SET_CURSOR,
+        flags: super::wire::CURSOR_FLAG_VISIBLE,
+        vm_id_hash: reg.vm_id_hash,
+        surface_id: 99,
+        width: 8,
+        height: 8,
+        hotspot_x: 2,
+        hotspot_y: 3,
+    };
+    cursor_pkt.extend_from_slice(&cursor_hdr.to_le_bytes());
+    cursor_pkt.extend(std::iter::repeat_n(0xFFu8, 8 * 8 * 4));
+    send_with_fds(client.as_raw_fd(), &cursor_pkt, &[]);
+    let deadline_cur = Instant::now() + Duration::from_secs(2);
+    while registry.telemetry().cursor_updates == 0 && Instant::now() < deadline_cur {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let t_cur = registry.telemetry();
+    assert_eq!(t_cur.cursor_updates, 1);
+    assert!(t_cur.cursor_visible);
+    assert_eq!((t_cur.cursor_width, t_cur.cursor_height), (8, 8));
+
+    // Demote desktop flag returns OK, increments demote counter, and clears HPRS cursor.
     let mut ps_demote = ps;
     ps_demote.present_id = 2;
     ps_demote.flags = PRESENT_FLAG_DEMOTE_DESKTOP;
@@ -425,7 +452,10 @@ fn seqpacket_register_demote_and_disconnect_cleanup() {
     let ack2 = recv_ack(client.as_raw_fd());
     assert_eq!(ack2.present_id, 2);
     assert_eq!(ack2.status, PRESENT_ACK_STATUS_OK);
-    assert_eq!(registry.telemetry().demote_desktop_events, 1);
+    let t_demote = registry.telemetry();
+    assert_eq!(t_demote.demote_desktop_events, 1);
+    assert!(!t_demote.cursor_visible);
+    assert_eq!((t_demote.cursor_width, t_demote.cursor_height), (0, 0));
 
     // Closing client socket triggers deterministic cleanup of surface 99.
     drop(client);
