@@ -1485,6 +1485,8 @@ pub struct ConnectionUri {
     pub ticket: String,
     pub name: Option<String>,
     pub tls: Option<bool>,
+    pub api_url: Option<String>,
+    pub auth_token: Option<String>,
     pub is_legacy: bool,
 }
 
@@ -1497,6 +1499,8 @@ impl std::fmt::Debug for ConnectionUri {
             .field("ticket", &if self.ticket.is_empty() { "" } else { "[REDACTED]" })
             .field("name", &self.name)
             .field("tls", &self.tls)
+            .field("api_url", &self.api_url)
+            .field("auth_token", &self.auth_token.as_ref().map(|_| "[REDACTED]"))
             .field("is_legacy", &self.is_legacy)
             .finish()
     }
@@ -1529,6 +1533,8 @@ pub fn parse_connection_uri(raw: &str) -> Result<ConnectionUri, ProtoError> {
         let mut ticket = String::new();
         let mut name: Option<String> = None;
         let mut tls: Option<bool> = None;
+        let mut api_url: Option<String> = None;
+        let mut auth_token: Option<String> = None;
 
         for pair in query.split('&') {
             if pair.is_empty() {
@@ -1585,6 +1591,28 @@ pub fn parse_connection_uri(raw: &str) -> Result<ConnectionUri, ProtoError> {
                     "1" | "true" => tls = Some(true),
                     _ => return Err(ProtoError::InvalidUri("invalid tls parameter (expected 0|1|true|false)".into())),
                 },
+                "api" => {
+                    let decoded = percent_decode(v)?;
+                    if decoded.len() > 512
+                        || has_disallowed_control_chars(&decoded)
+                        || decoded.bytes().any(|b| b.is_ascii_whitespace())
+                        || (!decoded.starts_with("https://") && !decoded.starts_with("http://"))
+                    {
+                        return Err(ProtoError::InvalidUri("invalid api parameter".into()));
+                    }
+                    api_url = Some(decoded);
+                }
+                "token" => {
+                    let decoded = percent_decode(v)?;
+                    if decoded.is_empty()
+                        || decoded.len() > 1024
+                        || has_disallowed_control_chars(&decoded)
+                        || decoded.bytes().any(|b| b.is_ascii_whitespace())
+                    {
+                        return Err(ProtoError::InvalidUri("invalid token parameter".into()));
+                    }
+                    auth_token = Some(decoded);
+                }
                 _ => {
                     return Err(ProtoError::InvalidUri(format!(
                         "unsupported URI parameter '{k}'"
@@ -1602,6 +1630,8 @@ pub fn parse_connection_uri(raw: &str) -> Result<ConnectionUri, ProtoError> {
             ticket,
             name,
             tls,
+            api_url,
+            auth_token,
             is_legacy: false,
         });
     }
@@ -1636,6 +1666,8 @@ pub fn parse_connection_uri(raw: &str) -> Result<ConnectionUri, ProtoError> {
             ticket: legacy.ticket,
             name: None,
             tls: None,
+            api_url: None,
+            auth_token: None,
             is_legacy: true,
         });
     }
@@ -1654,6 +1686,8 @@ pub fn redact_uri(raw: &str) -> String {
                 .map(|pair| {
                     if pair.starts_with("ticket=") {
                         "ticket=[REDACTED]".to_string()
+                    } else if pair.starts_with("token=") {
+                        "token=[REDACTED]".to_string()
                     } else {
                         pair.to_string()
                     }
@@ -1706,6 +1740,8 @@ pub struct ConnectionFile {
     pub delete_after_open: bool,
     #[serde(default)]
     pub server_url: Option<String>,
+    #[serde(default)]
+    pub auth_token: Option<String>,
 }
 
 impl ConnectionFile {

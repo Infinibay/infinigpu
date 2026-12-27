@@ -1739,7 +1739,8 @@ pub(crate) fn spawn_gpui_viewer_process(
         ticket: cfg.ticket.clone(),
         expires_at: None,
         delete_after_open: true,
-        server_url: None,
+        server_url: cfg.initial_server_url.clone(),
+        auth_token: cfg.session_token.clone(),
     };
     let payload =
         serde_json::to_vec(&conn_file).map_err(|e| format!("serialize connection file: {e}"))?;

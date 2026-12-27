@@ -278,6 +278,18 @@ impl GpuDirectEncoder {
         }
     }
 
+    pub fn needs_array_registration(&self, handle: &GpuFrameHandle) -> bool {
+        match self {
+            Self::CudaNvenc(enc) => enc.needs_array_registration(handle),
+        }
+    }
+
+    pub fn prewarm_array_for_handle(&mut self, handle: &GpuFrameHandle) {
+        match self {
+            Self::CudaNvenc(enc) => enc.prewarm_array_for_handle(handle),
+        }
+    }
+
     pub fn encode_gpu_frame_into(
         &mut self,
         handle: &GpuFrameHandle,

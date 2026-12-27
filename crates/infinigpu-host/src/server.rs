@@ -313,6 +313,7 @@ pub struct HostState {
     pub helios_present: Arc<HeliosPresentRegistry>,
     pub bridges: VmBridgeRegistry,
     pub audio_bridges: SpiceAudioRegistry,
+    pub thumbnail_cache: crate::thumbnail::ThumbnailCache,
     pub secret: Option<String>,
     pub dev_no_auth: bool,
     pub tls_config: Option<Arc<RustlsServerConfig>>,
@@ -338,6 +339,7 @@ impl HostState {
             helios_present: Arc::new(HeliosPresentRegistry::new()),
             bridges: VmBridgeRegistry::new(),
             audio_bridges: SpiceAudioRegistry::new(),
+            thumbnail_cache: crate::thumbnail::ThumbnailCache::from_env(),
             secret,
             dev_no_auth,
             tls_config: None,
@@ -531,6 +533,7 @@ impl HostState {
 
     pub fn detach_vm_bridge(&self, vm_id: &str) -> bool {
         self.audio_bridges.detach(vm_id);
+        self.thumbnail_cache.invalidate_vm(vm_id);
         let was_attached = self.bridges.detach(vm_id);
         let has_active_sessions = self
             .sessions
@@ -808,6 +811,21 @@ fn parse_vm_vram_policy_route(path: &str) -> Option<&str> {
     Some(inner)
 }
 
+fn parse_vm_thumbnail_route(path: &str) -> Option<&str> {
+    let clean = path.split('?').next().unwrap_or(path);
+    let inner = clean.strip_prefix("/vm/")?.strip_suffix("/thumbnail")?;
+    if inner.is_empty()
+        || inner.starts_with('.')
+        || inner.contains('/')
+        || inner.contains('\\')
+        || inner.contains('\0')
+        || inner.contains("..")
+    {
+        return None;
+    }
+    Some(inner)
+}
+
 enum BoundedLine {
     Eof,
     Line(String),
@@ -963,6 +981,31 @@ fn write_http_response(stream: &mut TcpStream, status: &str, body: &str) {
     let _ = stream.flush();
 }
 
+fn write_http_binary_response(
+    stream: &mut TcpStream,
+    status: &str,
+    content_type: &str,
+    extra_headers: &[(&str, String)],
+    body: &[u8],
+) {
+    let mut head = format!(
+        "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\n",
+        body.len()
+    );
+    for (k, v) in extra_headers {
+        head.push_str(k);
+        head.push_str(": ");
+        head.push_str(v);
+        head.push_str("\r\n");
+    }
+    head.push_str("Connection: close\r\n\r\n");
+    let _ = stream.write_all(head.as_bytes());
+    if !body.is_empty() {
+        let _ = stream.write_all(body);
+    }
+    let _ = stream.flush();
+}
+
 fn handle_http_client(mut stream: TcpStream, state: Arc<HostState>) {
     let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
@@ -985,6 +1028,7 @@ fn handle_http_client(mut stream: TcpStream, state: Arc<HostState>) {
     // Read headers with strict count and line-length bounds.
     let mut content_length: usize = 0;
     let mut provided_secret: Option<String> = None;
+    let mut if_none_match: Option<String> = None;
     let mut header_count: usize = 0;
     loop {
         match read_bounded_line(&mut reader, MAX_HEADER_LINE_LEN) {
@@ -1037,6 +1081,8 @@ fn handle_http_client(mut stream: TcpStream, state: Arc<HostState>) {
                         }
                     } else if k.eq_ignore_ascii_case("x-infinigpu-secret") {
                         provided_secret = Some(v.trim().to_string());
+                    } else if k.eq_ignore_ascii_case("if-none-match") {
+                        if_none_match = Some(v.trim().to_string());
                     }
                 }
             }
@@ -1051,6 +1097,90 @@ fn handle_http_client(mut stream: TcpStream, state: Arc<HostState>) {
     let mut parts = request_line.split_whitespace();
     let method = parts.next().unwrap_or("");
     let path = parts.next().unwrap_or("");
+
+    // Binary image thumbnail endpoint: `GET` or `POST /vm/:id/thumbnail`
+    if matches!(method, "GET" | "POST") {
+        if let Some(vm_id) = parse_vm_thumbnail_route(path) {
+            if !is_control_plane_authorized(peer_ip, provided_secret.as_deref(), &state) {
+                write_http_response(
+                    &mut stream,
+                    "403 Forbidden",
+                    r#"{"error":"control plane access denied"}"#,
+                );
+                return;
+            }
+            let thumb_req: crate::thumbnail::ThumbnailRequest = if req_body.is_empty() {
+                Default::default()
+            } else {
+                match serde_json::from_slice(&req_body) {
+                    Ok(r) => r,
+                    Err(e) => {
+                        write_http_response(
+                            &mut stream,
+                            "400 Bad Request",
+                            &serde_json::json!({ "error": format!("invalid JSON body: {e}") })
+                                .to_string(),
+                        );
+                        return;
+                    }
+                }
+            };
+            let existing_slot = state
+                .vm_frame_slots
+                .lock()
+                .ok()
+                .and_then(|map| map.get(vm_id).cloned());
+            match crate::thumbnail::capture_or_cached_thumbnail(
+                vm_id,
+                existing_slot.as_ref(),
+                &state.thumbnail_cache,
+                &thumb_req,
+            ) {
+                Ok(thumb) => {
+                    let headers = vec![
+                        ("ETag", thumb.etag.clone()),
+                        ("X-Infinibay-Frame-Seq", thumb.frame_seq.to_string()),
+                        (
+                            "X-Infinibay-Privacy-Applied",
+                            thumb.privacy_applied.as_header_value().to_string(),
+                        ),
+                        ("X-Infinibay-Captured-At", thumb.captured_at_ms.to_string()),
+                        (
+                            "X-Infinibay-Cache",
+                            if thumb.cache_hit { "hit" } else { "miss" }.to_string(),
+                        ),
+                        ("X-Infinibay-Thumb-Width", thumb.width.to_string()),
+                        ("X-Infinibay-Thumb-Height", thumb.height.to_string()),
+                    ];
+                    if if_none_match.as_deref() == Some(thumb.etag.as_str()) {
+                        write_http_binary_response(
+                            &mut stream,
+                            "304 Not Modified",
+                            thumb.format.content_type(),
+                            &headers,
+                            &[],
+                        );
+                    } else {
+                        write_http_binary_response(
+                            &mut stream,
+                            "200 OK",
+                            thumb.format.content_type(),
+                            &headers,
+                            &thumb.bytes,
+                        );
+                    }
+                }
+                Err(msg) => {
+                    write_http_response(
+                        &mut stream,
+                        "404 Not Found",
+                        &serde_json::json!({ "error": msg }).to_string(),
+                    );
+                }
+            }
+            return;
+        }
+    }
 
     let (status, body) = match (method, path) {
         ("GET", "/health") => {
@@ -1883,6 +2013,10 @@ fn handle_viewer_session(
                         .as_ref()
                         .is_some_and(|e| e.matches_handle(&handle, cur_w, cur_h, fps, codec));
                     if needs_init {
+                        // Release this frame's timeline BEFORE creating/destroying NVENC on
+                        // `gpu.ctx` so a superseded frame queued on `gpu.stream` cannot deadlock
+                        // against NVENC/CUDA context synchronization during initialization.
+                        handle.release_gpu_timeline();
                         drop(gpu_direct_enc.take());
                         match GpuDirectEncoder::new_for_handle(
                             &handle,
@@ -1905,8 +2039,14 @@ fn handle_viewer_session(
                                 );
                             }
                         }
+                        continue;
                     }
                     if let Some(ref mut direct) = gpu_direct_enc {
+                        if !is_static_keepalive && direct.needs_array_registration(&handle) {
+                            handle.release_gpu_timeline();
+                            direct.prewarm_array_for_handle(&handle);
+                            continue;
+                        }
                         if AbrController::should_reconfigure(last_gpu_direct_kbps, desired_kbps) {
                             direct.set_target_bitrate_kbps(desired_kbps);
                             last_gpu_direct_kbps = desired_kbps;
@@ -3544,6 +3684,119 @@ mod tests {
         assert!(resp2.starts_with("HTTP/1.1 200 OK"), "resp2: {resp2}");
         assert!(resp2.contains(r#""was_attached":true"#));
         assert!(state.bridges.get("vm-qemu-1").is_none());
+    }
+
+    #[test]
+    fn http_vm_thumbnail_endpoint_enforces_auth_applies_privacy_blur_and_supports_etag() {
+        let engine =
+            Arc::new(VulkanEngine::new(DEFAULT_HOST_VRAM_RESERVE_MB).expect("VulkanEngine"));
+        let secret = "thumb-test-secret".to_string();
+        let state = Arc::new(HostState::new(engine, Some(secret.clone()), false));
+
+        // Seed an in-RAM desktop frame on vm-thumb-1
+        let slot = state.vm_frame_slot("vm-thumb-1");
+        let raw = vec![128u8; 320 * 180 * 4];
+        slot.push_with_format(320, 180, FramePixelFormat::Bgra, raw);
+
+        let http_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let http_addr = http_listener.local_addr().unwrap();
+        let st_http = state.clone();
+        thread::spawn(move || serve_http_loop(http_listener, st_http));
+
+        // 1. Control-plane auth rejects non-loopback without secret, accepts with valid secret
+        assert!(!is_control_plane_authorized(
+            Some("10.0.0.5".parse().unwrap()),
+            None,
+            &state
+        ));
+        assert!(is_control_plane_authorized(
+            Some("10.0.0.5".parse().unwrap()),
+            Some(&secret),
+            &state
+        ));
+
+        // 1b. GET with no window geometry -> 200 OK fail-closed full_fallback
+        let mut s_get = TcpStream::connect(http_addr).unwrap();
+        s_get
+            .write_all(b"GET /vm/vm-thumb-1/thumbnail HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            .unwrap();
+        let mut raw_get = Vec::new();
+        s_get.read_to_end(&mut raw_get).unwrap();
+        let split_get = raw_get
+            .windows(4)
+            .position(|w| w == b"\r\n\r\n")
+            .expect("GET header separator");
+        let head_get = String::from_utf8_lossy(&raw_get[..split_get]);
+        assert!(head_get.starts_with("HTTP/1.1 200 OK"), "head: {head_get}");
+        assert!(
+            head_get.contains("X-Infinibay-Privacy-Applied: full_fallback"),
+            "head: {head_get}"
+        );
+
+        // 2. Authorized POST with reliable window geometry -> 200 OK image/jpeg + windows blur
+        let body = serde_json::json!({
+            "width": 320,
+            "height": 180,
+            "format": "jpeg",
+            "privacy_mode": "windows",
+            "windows": {
+                "screen_width": 1920,
+                "screen_height": 1080,
+                "reliable": true,
+                "rects": [
+                    { "x": 100, "y": 80, "width": 800, "height": 600, "kind": "app" },
+                    { "x": 0, "y": 1040, "width": 1920, "height": 40, "kind": "dock" }
+                ]
+            }
+        })
+        .to_string();
+        let req = format!(
+            "POST /vm/vm-thumb-1/thumbnail HTTP/1.1\r\nHost: localhost\r\nX-InfiniGPU-Secret: {secret}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+            body.len(),
+            body
+        );
+        let mut s_ok = TcpStream::connect(http_addr).unwrap();
+        s_ok.write_all(req.as_bytes()).unwrap();
+        let mut raw_resp = Vec::new();
+        s_ok.read_to_end(&mut raw_resp).unwrap();
+        let split = raw_resp
+            .windows(4)
+            .position(|w| w == b"\r\n\r\n")
+            .expect("HTTP header separator");
+        let head = String::from_utf8_lossy(&raw_resp[..split]);
+        let img = &raw_resp[split + 4..];
+        assert!(head.starts_with("HTTP/1.1 200 OK"), "head: {head}");
+        assert!(head.contains("Content-Type: image/jpeg"), "head: {head}");
+        assert!(
+            head.contains("X-Infinibay-Privacy-Applied: windows"),
+            "head: {head}"
+        );
+        assert_eq!(&img[0..3], &[0xFF, 0xD8, 0xFF]);
+
+        let etag = head
+            .lines()
+            .find_map(|l| l.strip_prefix("ETag: "))
+            .expect("ETag header")
+            .trim()
+            .to_string();
+
+        // 3. Matching If-None-Match -> 304 Not Modified with 0 body bytes
+        let req_304 = format!(
+            "POST /vm/vm-thumb-1/thumbnail HTTP/1.1\r\nHost: localhost\r\nX-InfiniGPU-Secret: {secret}\r\nIf-None-Match: {etag}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+            body.len(),
+            body
+        );
+        let mut s_304 = TcpStream::connect(http_addr).unwrap();
+        s_304.write_all(req_304.as_bytes()).unwrap();
+        let mut raw_304 = Vec::new();
+        s_304.read_to_end(&mut raw_304).unwrap();
+        let split_304 = raw_304
+            .windows(4)
+            .position(|w| w == b"\r\n\r\n")
+            .expect("HTTP 304 header separator");
+        let head_304 = String::from_utf8_lossy(&raw_304[..split_304]);
+        assert!(head_304.starts_with("HTTP/1.1 304 Not Modified"), "head: {head_304}");
+        assert!(raw_304[split_304 + 4..].is_empty());
     }
 
     #[test]

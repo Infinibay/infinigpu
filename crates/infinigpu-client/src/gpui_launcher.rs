@@ -941,7 +941,14 @@ impl GpuiLauncher {
         let api_is_tls = self.api.as_ref().is_some_and(|a| a.is_tls());
         cfg.allow_plaintext = self.base_cfg.allow_plaintext
             || (infinigpu_proto::is_loopback_host(&cfg.host) && !api_is_tls);
-        cfg.session_token = None;
+        cfg.initial_server_url = conn
+            .api_url
+            .or_else(|| self.api.as_ref().map(|a| a.server_url().to_string()));
+        cfg.session_token = conn.auth_token.or_else(|| {
+            self.api
+                .as_ref()
+                .and_then(|a| a.bearer_token().map(ToString::to_string))
+        });
         cfg.headless = false;
         cfg.mic_enabled = self.mic_enabled;
         cfg.usb_devices = self.selected_usb.clone();

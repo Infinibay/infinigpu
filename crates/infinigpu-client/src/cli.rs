@@ -224,6 +224,7 @@ impl ClientConfig {
         let mut uri_vm_id: Option<String> = None;
         let mut vm_name: Option<String> = None;
         let mut initial_server_url: Option<String> = None;
+        let mut uri_session_token: Option<String> = None;
         let mut file_wants_launcher = false;
         let mut file_allow_plaintext = false;
 
@@ -242,6 +243,12 @@ impl ClientConfig {
                     uri_vm_id = Some(cf.vm_id);
                 }
                 vm_name = cf.vm_name.map(|n| sanitize_display_name(&n)).filter(|n| !n.is_empty());
+                if cf.server_url.as_deref().is_some_and(|s| !s.is_empty()) {
+                    initial_server_url = cf.server_url;
+                }
+                if cf.auth_token.as_deref().is_some_and(|s| !s.is_empty()) {
+                    uri_session_token = cf.auth_token;
+                }
                 if !cf.tls {
                     if !is_loopback_host(&cf.host) {
                         return Err(CliError::InvalidUri(
@@ -274,6 +281,12 @@ impl ClientConfig {
             }
             uri_vm_id = parsed.vm_id;
             vm_name = parsed.name;
+            if parsed.api_url.as_deref().is_some_and(|s| !s.is_empty()) {
+                initial_server_url = parsed.api_url;
+            }
+            if parsed.auth_token.as_deref().is_some_and(|s| !s.is_empty()) {
+                uri_session_token = parsed.auth_token;
+            }
         }
 
         let launch_picker = !args.headless
@@ -338,7 +351,7 @@ impl ClientConfig {
             vm_name,
             allow_plaintext,
             initial_server_url,
-            session_token: None,
+            session_token: uri_session_token,
             preferred_gpu: args.gpu,
             preferred_codec: args.codec.map(VideoCodec::from),
             width: args.width,

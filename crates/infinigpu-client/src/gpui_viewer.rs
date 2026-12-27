@@ -76,6 +76,14 @@ enum ActivePopover {
     Audio,
     Files,
     Display,
+    Power,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PowerConfirm {
+    None,
+    Restart,
+    PowerOff,
 }
 
 #[derive(Debug, Clone)]
@@ -91,6 +99,10 @@ enum UiBgEvent {
     UploadFinished {
         cancel: Arc<AtomicBool>,
         toast: Option<String>,
+    },
+    PowerActionFinished {
+        action: &'static str,
+        result: Result<(), String>,
     },
     ReleaseGrab,
 }
@@ -421,6 +433,13 @@ struct GpuiViewer {
     // Toast notification
     toast: Option<(String, Instant)>,
 
+    // Authenticated VM power actions
+    vm_id: String,
+    api_url: Option<String>,
+    auth_token: Option<String>,
+    power_confirm: PowerConfirm,
+    power_busy: bool,
+
     // Input & resize tracking
     pressed_scancodes: HashSet<u32>,
     key_to_scancode: HashMap<String, u32>,
@@ -709,6 +728,11 @@ impl GpuiViewer {
             file_picker_open: Arc::new(AtomicBool::new(false)),
             dir_picker_open: Arc::new(AtomicBool::new(false)),
             toast: None,
+            vm_id: cfg.vm_id.clone(),
+            api_url: cfg.initial_server_url.clone(),
+            auth_token: cfg.session_token.clone(),
+            power_confirm: PowerConfirm::None,
+            power_busy: false,
             pressed_scancodes: HashSet::new(),
             key_to_scancode: HashMap::new(),
             last_modifiers: Modifiers::default(),
@@ -914,6 +938,20 @@ impl GpuiViewer {
                         self.release_all_keys();
                         self.grabber.release(None);
                         self.show_toast("Input capture released");
+                    }
+                }
+                UiBgEvent::PowerActionFinished { action, result } => {
+                    self.power_busy = false;
+                    self.power_confirm = PowerConfirm::None;
+                    match result {
+                        Ok(()) => {
+                            self.popover = ActivePopover::None;
+                            self.show_toast(format!("{action} requested for {}", self.vm_label));
+                        }
+                        Err(e) => {
+                            log::warn!("VM {action} failed for {}: {e}", self.vm_id);
+                            self.show_toast(format!("{action} failed: {e}"));
+                        }
                     }
                 }
                 UiBgEvent::AudioDevicesScanned { outputs, inputs } => {
@@ -1655,6 +1693,7 @@ impl GpuiViewer {
 
     fn open_or_toggle_popover(&mut self, target: ActivePopover) {
         self.touch_bar();
+        self.power_confirm = PowerConfirm::None;
         if self.popover == target {
             self.popover = ActivePopover::None;
         } else {
@@ -1684,6 +1723,7 @@ impl GpuiViewer {
 
         if key_lower == "escape" && self.popover != ActivePopover::None {
             self.popover = ActivePopover::None;
+            self.power_confirm = PowerConfirm::None;
             self.last_bar_activity = Instant::now();
             cx.notify();
             return;
@@ -2479,6 +2519,39 @@ impl GpuiViewer {
                             }))
                             .child(if pinned { "Pinned" } else { "Pin" }),
                     )
+                    // Power menu (Restart / Power Off)
+                    .child({
+                        let power_open = self.popover == ActivePopover::Power;
+                        div()
+                            .id("btn-power")
+                            .px_2()
+                            .py(px(4.0))
+                            .rounded_full()
+                            .cursor_pointer()
+                            .text_xs()
+                            .border_1()
+                            .bg(if power_open {
+                                rgb(BG_HOVER)
+                            } else {
+                                rgb(BG_ELEVATED)
+                            })
+                            .border_color(if power_open {
+                                rgb(ACCENT_AMBER)
+                            } else {
+                                rgb(BORDER_SUBTLE)
+                            })
+                            .text_color(if power_open {
+                                rgb(TEXT_PRIMARY)
+                            } else {
+                                rgb(TEXT_SECONDARY)
+                            })
+                            .hover(|s| s.bg(rgb(BG_HOVER)).text_color(rgb(TEXT_PRIMARY)))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.open_or_toggle_popover(ActivePopover::Power);
+                                cx.notify();
+                            }))
+                            .child("Power")
+                    })
                     // Disconnect
                     .child(
                         div()
@@ -3762,6 +3835,202 @@ impl GpuiViewer {
             )
     }
 
+    fn trigger_power_action(&mut self, action: PowerConfirm) {
+        if self.power_busy {
+            return;
+        }
+        let (Some(api_url), Some(token)) = (self.api_url.clone(), self.auth_token.clone()) else {
+            self.show_toast("Power controls require an authenticated Infinibay session");
+            return;
+        };
+        if self.power_confirm != action {
+            self.power_confirm = action;
+            return;
+        }
+        self.power_busy = true;
+        let vm_id = self.vm_id.clone();
+        let tx = self.ui_bg_tx.clone();
+        let label = match action {
+            PowerConfirm::Restart => "Restart",
+            PowerConfirm::PowerOff => "Power Off",
+            PowerConfirm::None => return,
+        };
+        let _ = thread::Builder::new()
+            .name("infinigpu-vm-power".into())
+            .spawn(move || {
+                let result = crate::api::InfinibayApi::from_bearer_token(&api_url, &token)
+                    .and_then(|api| match action {
+                        PowerConfirm::Restart => api.restart_machine(&vm_id),
+                        PowerConfirm::PowerOff => api.power_off(&vm_id),
+                        PowerConfirm::None => Ok(()),
+                    });
+                let _ = tx.send(UiBgEvent::PowerActionFinished {
+                    action: label,
+                    result,
+                });
+            });
+    }
+
+    fn render_power_popover(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let authed = self.api_url.is_some() && self.auth_token.is_some();
+        let busy = self.power_busy;
+        let confirm = self.power_confirm;
+
+        div()
+            .id("popover-power")
+            .absolute()
+            .top(px(54.0))
+            .right(px(16.0))
+            .w(px(270.0))
+            .p_3()
+            .rounded_xl()
+            .bg(rgb(BG_SURFACE))
+            .border_1()
+            .border_color(rgb(BORDER_SUBTLE))
+            .flex()
+            .flex_col()
+            .gap_2()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(rgb(TEXT_PRIMARY))
+                            .child(format!("Power · {}", self.vm_label)),
+                    )
+                    .child(
+                        div()
+                            .id("btn-power-close")
+                            .px_2()
+                            .py(px(2.0))
+                            .rounded_md()
+                            .cursor_pointer()
+                            .text_xs()
+                            .text_color(rgb(TEXT_MUTED))
+                            .hover(|s| s.bg(rgb(BG_HOVER)).text_color(rgb(TEXT_PRIMARY)))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.popover = ActivePopover::None;
+                                this.power_confirm = PowerConfirm::None;
+                                cx.notify();
+                            }))
+                            .child("×"),
+                    ),
+            )
+            .when(!authed, |el| {
+                el.child(
+                    div()
+                        .px_2()
+                        .py_2()
+                        .rounded_md()
+                        .bg(rgb(BG_ELEVATED))
+                        .border_1()
+                        .border_color(rgb(BORDER_SUBTLE))
+                        .text_xs()
+                        .text_color(rgb(TEXT_MUTED))
+                        .whitespace_normal()
+                        .child("Connect from the Infinibay web console or launcher to enable Restart and Power Off."),
+                )
+            })
+            .when(authed, |el| {
+                let restart_armed = confirm == PowerConfirm::Restart;
+                let poweroff_armed = confirm == PowerConfirm::PowerOff;
+                el.child(
+                    div()
+                        .id("btn-power-restart")
+                        .w_full()
+                        .px_3()
+                        .py_2()
+                        .rounded_md()
+                        .cursor_pointer()
+                        .border_1()
+                        .bg(if restart_armed {
+                            rgb(ACCENT_AMBER)
+                        } else {
+                            rgb(BG_ELEVATED)
+                        })
+                        .border_color(if restart_armed {
+                            rgb(ACCENT_AMBER)
+                        } else {
+                            rgb(BORDER_SUBTLE)
+                        })
+                        .text_xs()
+                        .font_weight(gpui::FontWeight::MEDIUM)
+                        .text_color(if restart_armed {
+                            rgb(BG_APP)
+                        } else {
+                            rgb(ACCENT_AMBER)
+                        })
+                        .text_center()
+                        .hover(|s| {
+                            if restart_armed {
+                                s.opacity(0.9)
+                            } else {
+                                s.bg(rgb(BG_HOVER))
+                            }
+                        })
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.trigger_power_action(PowerConfirm::Restart);
+                            cx.notify();
+                        }))
+                        .child(if busy && restart_armed {
+                            "Restarting..."
+                        } else if restart_armed {
+                            "Click again to confirm Restart"
+                        } else {
+                            "Restart Desktop"
+                        }),
+                )
+                .child(
+                    div()
+                        .id("btn-power-off")
+                        .w_full()
+                        .px_3()
+                        .py_2()
+                        .rounded_md()
+                        .cursor_pointer()
+                        .border_1()
+                        .bg(if poweroff_armed {
+                            rgb(ACCENT_RED)
+                        } else {
+                            rgb(ACCENT_RED_DARK)
+                        })
+                        .border_color(rgb(ACCENT_RED))
+                        .text_xs()
+                        .font_weight(gpui::FontWeight::MEDIUM)
+                        .text_color(if poweroff_armed {
+                            rgb(TEXT_PRIMARY)
+                        } else {
+                            rgb(ACCENT_RED)
+                        })
+                        .text_center()
+                        .hover(|s| {
+                            if poweroff_armed {
+                                s.opacity(0.9)
+                            } else {
+                                s.bg(rgb(ACCENT_RED)).text_color(rgb(TEXT_PRIMARY))
+                            }
+                        })
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.trigger_power_action(PowerConfirm::PowerOff);
+                            cx.notify();
+                        }))
+                        .child(if busy && poweroff_armed {
+                            "Powering off..."
+                        } else if poweroff_armed {
+                            "Click again to confirm Power Off"
+                        } else {
+                            "Power Off Desktop"
+                        }),
+                )
+            })
+    }
+
     fn render_toast(&self, msg: String, cx: &mut Context<Self>) -> impl IntoElement {
         let uploading = self.uploading_active;
         let progress = self.upload_progress.clone();
@@ -4107,6 +4376,9 @@ impl Render for GpuiViewer {
             })
             .when(self.popover == ActivePopover::Display, |el| {
                 el.child(self.render_display_menu(window, cx))
+            })
+            .when(self.popover == ActivePopover::Power, |el| {
+                el.child(self.render_power_popover(cx))
             })
             .when_some(toast_msg, |el, msg| el.child(self.render_toast(msg, cx)))
     }

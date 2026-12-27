@@ -100,6 +100,8 @@ pub struct InfiniGpuConnection {
     pub vm_id: String,
     pub protocol: String,
     pub raw_link: String,
+    pub api_url: Option<String>,
+    pub auth_token: Option<String>,
 }
 
 #[allow(dead_code)]
@@ -217,6 +219,20 @@ impl InfinibayApi {
     #[allow(dead_code)]
     pub fn server_url(&self) -> &str {
         &self.server_url
+    }
+
+    pub fn from_bearer_token(server_url: &str, token: &str) -> Result<Self, String> {
+        let mut api = Self::new(server_url)?;
+        let tok = token.trim();
+        if tok.is_empty() {
+            return Err("Authentication token is required".to_string());
+        }
+        api.bearer_token = Some(tok.to_string());
+        Ok(api)
+    }
+
+    pub fn bearer_token(&self) -> Option<&str> {
+        self.bearer_token.as_deref()
     }
 
     pub fn login(&mut self, email: &str, password: &str) -> Result<UserInfo, String> {
@@ -392,6 +408,58 @@ impl InfinibayApi {
         }
     }
 
+    pub fn power_off(&self, machine_id: &str) -> Result<(), String> {
+        let query = r#"
+            mutation PowerOff($id: String!) {
+                powerOff(id: $id) {
+                    success
+                    message
+                }
+            }
+        "#;
+        let (data, _) = self.graphql_request(query, json!({ "id": machine_id }))?;
+        let res = data
+            .get("powerOff")
+            .and_then(|v| v.as_object())
+            .ok_or_else(|| "Unexpected powerOff response".to_string())?;
+        let ok = res.get("success").and_then(|v| v.as_bool()).unwrap_or(false);
+        if ok {
+            Ok(())
+        } else {
+            let msg = res
+                .get("message")
+                .and_then(|v| v.as_str())
+                .unwrap_or("Failed to power off VM");
+            Err(msg.to_string())
+        }
+    }
+
+    pub fn restart_machine(&self, machine_id: &str) -> Result<(), String> {
+        let query = r#"
+            mutation RestartMachine($id: String!) {
+                restartMachine(id: $id) {
+                    success
+                    message
+                }
+            }
+        "#;
+        let (data, _) = self.graphql_request(query, json!({ "id": machine_id }))?;
+        let res = data
+            .get("restartMachine")
+            .and_then(|v| v.as_object())
+            .ok_or_else(|| "Unexpected restartMachine response".to_string())?;
+        let ok = res.get("success").and_then(|v| v.as_bool()).unwrap_or(false);
+        if ok {
+            Ok(())
+        } else {
+            let msg = res
+                .get("message")
+                .and_then(|v| v.as_str())
+                .unwrap_or("Failed to restart VM");
+            Err(msg.to_string())
+        }
+    }
+
     pub fn get_infinigpu_connection(
         &self,
         machine_id: &str,
@@ -449,6 +517,8 @@ impl InfinibayApi {
             vm_id: machine_id.to_string(),
             protocol: "infinigpu".to_string(),
             raw_link: link,
+            api_url: parsed.api_url.or_else(|| Some(self.server_url.clone())),
+            auth_token: parsed.auth_token.or_else(|| self.bearer_token.clone()),
         })
     }
 

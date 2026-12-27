@@ -319,7 +319,7 @@ impl CudaDirectNvenc {
             "CudaDirectNvenc initialized (gpu={}, cuda_dev={}, {}x{} @ {}fps, {:?}, {} kbps, 0-PCIe GPU-resident)",
             gpu.gpu_index, gpu.device, w, h, fps_u32, codec, avg_kbps
         );
-        Ok(Self {
+        let mut enc = Self {
             api,
             gpu,
             io_stream,
@@ -339,7 +339,64 @@ impl CudaDirectNvenc {
             direct_array_enabled: true,
             stream_poisoned: false,
             stats,
+        };
+        // Pre-allocate the persistent NV12 PTX surface during init (when no unsignaled
+        // GpuFrameHandle timeline is held) so `cuMemAllocPitch`/`nvEncRegisterResource` never
+        // trigger a CUDA context sync while a superseded frame is waiting on `gpu.stream`.
+        if let Err(e) = enc.ensure_nv12_surface() {
+            warn!("CudaDirectNvenc NV12 pre-allocation failed (will retry lazily): {e}");
+        }
+        Ok(enc)
+    }
+
+    /// Returns `true` when `handle` will use the 1:1 `CUarray` fast path and its `CUarray` is not
+    /// yet registered with NVENC (so callers can release `handle`'s timeline before calling
+    /// `nvEncRegisterResource`, avoiding a CUDA context-sync deadlock with `gpu.stream`).
+    pub fn needs_array_registration(&self, handle: &GpuFrameHandle) -> bool {
+        if !self.direct_array_enabled {
+            return false;
+        }
+        #[allow(irrefutable_let_patterns)]
+        let GpuFramePayload::Cuda { image, .. } = &handle.payload else {
+            return false;
+        };
+        if image.width != self.width as u32 || image.height != self.height as u32 {
+            return false;
+        }
+        let buffer_fmt = match image.format {
+            CudaImageFormat::Bgra8 => NV_ENC_BUFFER_FORMAT_ARGB,
+            CudaImageFormat::Rgba8 => NV_ENC_BUFFER_FORMAT_ABGR,
+            _ => return false,
+        };
+        let array_ptr = image.array as usize;
+        !self.array_cache.iter().any(|e| {
+            e.array_ptr == array_ptr
+                && e.buffer_fmt == buffer_fmt
+                && e.weak.ptr_eq(&Arc::downgrade(image))
         })
+    }
+
+    /// Pre-registers `handle`'s `CUarray` with NVENC while no unsignaled timeline is held.
+    pub fn prewarm_array_for_handle(&mut self, handle: &GpuFrameHandle) {
+        if !self.direct_array_enabled {
+            return;
+        }
+        #[allow(irrefutable_let_patterns)]
+        let GpuFramePayload::Cuda { image, .. } = &handle.payload else {
+            return;
+        };
+        let buffer_fmt = match image.format {
+            CudaImageFormat::Bgra8 => NV_ENC_BUFFER_FORMAT_ARGB,
+            CudaImageFormat::Rgba8 => NV_ENC_BUFFER_FORMAT_ABGR,
+            _ => return,
+        };
+        if let Err(st) = self.get_or_register_cuda_array(image, buffer_fmt) {
+            warn!(
+                "CudaDirectNvenc CUarray prewarm failed (NVENCSTATUS={}); disabling direct array path",
+                st.0
+            );
+            self.direct_array_enabled = false;
+        }
     }
 
     pub fn set_target_bitrate_kbps(&mut self, kbps: u32) {
