@@ -4,13 +4,13 @@
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use std::sync::{mpsc, Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 #[cfg(unix)]
 use std::os::fd::OwnedFd;
 
-use log::{debug, info, warn};
+use log::{debug, error, info, warn};
 use serde::Serialize;
 
 use crate::server::HostState;
@@ -25,7 +25,8 @@ use super::wire::{
 
 #[cfg(unix)]
 use super::cuda_ext::{
-    CudaGpuContext, CudaImportedImage, CudaImportedTimelineSemaphore, GpuFrameHandle,
+    enqueue_deferred_drop, CudaGpuContext, CudaImportedImage, CudaImportedTimelineSemaphore,
+    GpuFrameHandle,
 };
 
 /// Maximum concurrent surfaces tracked across all VMs.
@@ -44,27 +45,6 @@ struct RegisteredSlot {
     _extra_planes: Vec<ExtraPlaneLayout>,
     _mem_fd: Option<OwnedFd>,
     cuda_image: Option<Arc<CudaImportedImage>>,
-}
-
-/// Offloads destruction of CUDA external-memory/semaphore resources off the `helios-hprs-client`
-/// IPC thread so `UnregisterSurface` and disconnect cleanup always complete in microseconds.
-#[cfg(unix)]
-fn enqueue_deferred_drop<T: Send + 'static>(val: T) {
-    static REAPER: OnceLock<mpsc::Sender<Box<dyn Send + 'static>>> = OnceLock::new();
-    let tx = REAPER.get_or_init(|| {
-        let (tx, rx) = mpsc::channel::<Box<dyn Send + 'static>>();
-        let _ = std::thread::Builder::new()
-            .name("helios-hprs-reaper".into())
-            .spawn(move || {
-                while let Ok(item) = rx.recv() {
-                    drop(item);
-                }
-            });
-        tx
-    });
-    if tx.send(Box::new(val)).is_err() {
-        // Fallback only if reaper thread could not spawn (never expected).
-    }
 }
 
 #[cfg(unix)]
@@ -180,7 +160,20 @@ impl HeliosPresentRegistry {
         };
         let mut guard = self.cuda_ctxs.lock().unwrap_or_else(|p| p.into_inner());
         if let Some(ctx) = guard.get(&key) {
-            return Ok(Arc::clone(ctx));
+            if !ctx.is_poisoned() {
+                return Ok(Arc::clone(ctx));
+            }
+            if ctx.uses_dedicated_context() {
+                error!(
+                    "Helios HPRS dedicated CUDA context for gpu_index={} was poisoned; recreating fresh context",
+                    gpu_index
+                );
+                if let Some(old_ctx) = guard.remove(&key) {
+                    enqueue_deferred_drop(old_ctx);
+                }
+            } else {
+                return Ok(Arc::clone(ctx));
+            }
         }
         let pci_bus = host_state.and_then(|st| st.engine.gpu_pci_bus(gpu_index));
         let ctx = Arc::new(CudaGpuContext::retain(

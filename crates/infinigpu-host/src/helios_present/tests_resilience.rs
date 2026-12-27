@@ -198,3 +198,193 @@ fn render_wait_timeout_config_exceeds_shader_compile_and_stays_below_lease() {
         assert!(MAX_CONSECUTIVE_RENDER_TIMEOUTS >= 2);
     }
 }
+
+#[test]
+fn cuda_fatal_error_classification_covers_xid31_poison_codes() {
+    use super::cuda_ffi::{
+        is_cuda_ctx_fatal_error, CUDA_ERROR_CONTEXT_IS_DESTROYED, CUDA_ERROR_ILLEGAL_ADDRESS,
+        CUDA_ERROR_LAUNCH_FAILED, CUDA_ERROR_NOT_READY, CUDA_SUCCESS,
+    };
+    assert!(is_cuda_ctx_fatal_error(CUDA_ERROR_ILLEGAL_ADDRESS));
+    assert!(is_cuda_ctx_fatal_error(CUDA_ERROR_LAUNCH_FAILED));
+    assert!(is_cuda_ctx_fatal_error(CUDA_ERROR_CONTEXT_IS_DESTROYED));
+    assert!(!is_cuda_ctx_fatal_error(CUDA_SUCCESS));
+    assert!(!is_cuda_ctx_fatal_error(CUDA_ERROR_NOT_READY));
+}
+
+/// Live-GPU stress test simulating rapid fullscreen `1080p (CUDAARRAY)` <-> `720p (PTX->NV12)`
+/// swapchain resize/destroy cycles (mirroring `vk_wsi_swapchain_present --stream-stress`).
+///
+/// Verifies:
+/// 1. `CachedArrayRegistration` holds strong `Arc<CudaImportedImage>` ownership so `CUarray`s are
+///    NEVER destroyed before `nvEncUnregisterResource`.
+/// 2. `needs_array_cache_maintenance` + `maintain_array_cache_for_handle` drains `io_stream`,
+///    unregisters aborted/superseded swapchains, and releases all `Arc<CudaImportedImage>`s
+///    promptly with zero VRAM leaks.
+/// 3. `CudaGpuContext::drain_stream_bounded` drains both `gpu.stream` and `recovery_stream`.
+/// 4. Zero CUDA context poisoning across 16 rapid resize/destroy generations.
+#[test]
+fn live_gpu_swapchain_resize_destroy_zero_uaf_and_strong_array_ownership() {
+    let Ok(gpu) = CudaGpuContext::retain(0, None, None).map(Arc::new) else {
+        eprintln!(
+            "Skipping live_gpu_swapchain_resize_destroy_zero_uaf_and_strong_array_ownership: no CUDA GPU"
+        );
+        return;
+    };
+
+    assert!(gpu.drain_gpu_stream_bounded(Duration::from_millis(100)));
+    assert!(gpu.drain_recovery_stream_bounded(Duration::from_millis(100)));
+
+    let mut enc = match CudaDirectNvenc::new(
+        Arc::clone(&gpu),
+        1920,
+        1080,
+        60,
+        VideoCodec::H264,
+        15_000,
+        None,
+    ) {
+        Ok(e) => e,
+        Err(e) => {
+            eprintln!("Skipping live resize/destroy stress test: NVENC init unavailable ({e})");
+            return;
+        }
+    };
+
+    let bgra_1080 = vec![0x77u8; 1920 * 1080 * 4];
+    let bgra_720 = vec![0x44u8; 1280 * 720 * 4];
+    let stop = AtomicBool::new(false);
+    let mut out = Vec::new();
+    let mut retired_weaks = Vec::new();
+
+    for gen in 1u64..=16 {
+        let is_1080 = gen % 2 == 1;
+        let (w, h, pixels) = if is_1080 {
+            (1920u32, 1080u32, &bgra_1080[..])
+        } else {
+            (1280u32, 720u32, &bgra_720[..])
+        };
+        let aborted = Arc::new(AtomicBool::new(false));
+        let timeouts = Arc::new(AtomicU32::new(0));
+        let mut imgs = Vec::with_capacity(3);
+        for _ in 0..3 {
+            let img = Arc::new(
+                CudaImportedImage::from_host_pixels_for_test(
+                    Arc::clone(&gpu),
+                    w,
+                    h,
+                    CudaImageFormat::Rgba8,
+                    pixels,
+                )
+                .expect("create swapchain CUarray"),
+            );
+            imgs.push(img);
+        }
+
+        // Encode 6 frames (2 full swapchain rotations) per generation, exercising
+        // `maintain_array_cache_for_handle` just like `server.rs`.
+        for f in 0..6 {
+            let img = Arc::clone(&imgs[f % 3]);
+            let handle = GpuFrameHandle::new_cuda(
+                img,
+                None,
+                (42, gen),
+                w,
+                h,
+                37,
+                0,
+                0,
+                0,
+                Arc::clone(&aborted),
+                Arc::clone(&timeouts),
+            );
+            if enc.needs_array_cache_maintenance(&handle) {
+                handle.release_gpu_timeline();
+                enc.maintain_array_cache_for_handle(&handle);
+            }
+            let meta = enc
+                .encode_gpu_frame_into(&handle, f == 0, false, &stop, &mut out)
+                .expect("encode swapchain frame");
+            assert!(!out.is_empty());
+            assert!(meta.using_nvenc);
+        }
+
+        // Keepalive encode on the last frame (safe for both 1:1 and PTX paths).
+        {
+            let handle = GpuFrameHandle::new_cuda(
+                Arc::clone(&imgs[0]),
+                None,
+                (42, gen),
+                w,
+                h,
+                37,
+                0,
+                0,
+                0,
+                Arc::clone(&aborted),
+                Arc::clone(&timeouts),
+            );
+            enc.encode_gpu_frame_into(&handle, false, true, &stop, &mut out)
+                .expect("keepalive encode");
+        }
+
+        // Simulate `UnregisterSurface`: flip `aborted` and drop all registry references.
+        // For 1080p direct-array surfaces, `enc.array_cache` MUST still hold a strong ref until
+        // `prune_stale_array_cache` drains `io_stream` and calls `nvEncUnregisterResource`.
+        aborted.store(true, Ordering::Release);
+        for img in imgs.drain(..) {
+            retired_weaks.push(Arc::downgrade(&img));
+            drop(img);
+        }
+
+        // Aborted handles must never be registered into `array_cache`.
+        let dead_img = Arc::new(
+            CudaImportedImage::from_host_pixels_for_test(
+                Arc::clone(&gpu),
+                1920,
+                1080,
+                CudaImageFormat::Rgba8,
+                &bgra_1080,
+            )
+            .expect("create dead probe CUarray"),
+        );
+        let aborted_handle = GpuFrameHandle::new_cuda(
+            dead_img,
+            None,
+            (42, gen),
+            1920,
+            1080,
+            37,
+            0,
+            0,
+            0,
+            Arc::clone(&aborted),
+            Arc::clone(&timeouts),
+        );
+        assert!(
+            !enc.needs_array_registration(&aborted_handle),
+            "aborted surface must not request CUarray registration"
+        );
+        assert!(
+            !gpu.is_poisoned(),
+            "CUDA context poisoned at swapchain gen {gen}"
+        );
+    }
+
+    // Transition back to desktop: prune remaining cached arrays and wait briefly for reaper.
+    enc.prune_stale_array_cache(None);
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while retired_weaks.iter().any(|w| w.strong_count() > 0) && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert!(
+        retired_weaks.iter().all(|w| w.strong_count() == 0),
+        "all retired swapchain CudaImportedImages must be unregistered and freed cleanly"
+    );
+    assert!(!gpu.is_poisoned());
+
+    // Verify poisoned context guard invalidates `matches_config` and fast-fails encoding.
+    gpu.mark_poisoned(700, "synthetic_test");
+    assert!(enc.is_context_poisoned());
+    assert!(!enc.matches_config(gpu.device, 1920, 1080, 60, VideoCodec::H264));
+}

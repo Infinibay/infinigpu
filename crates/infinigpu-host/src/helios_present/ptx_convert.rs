@@ -340,6 +340,7 @@ impl PtxNv12Converter {
             std::ptr::null_mut(),
         );
         if rc != CUDA_SUCCESS {
+            gpu.check_fatal_rc(rc, "cuLaunchKernel(helios_rgbx_to_nv12_scale)");
             Err(format!(
                 "cuLaunchKernel(helios_rgbx_to_nv12_scale) failed: rc={rc}"
             ))

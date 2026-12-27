@@ -2051,9 +2051,9 @@ fn handle_viewer_session(
                         continue;
                     }
                     if let Some(ref mut direct) = gpu_direct_enc {
-                        if !is_static_keepalive && direct.needs_array_registration(&handle) {
+                        if !is_static_keepalive && direct.needs_array_cache_maintenance(&handle) {
                             handle.release_gpu_timeline();
-                            direct.prewarm_array_for_handle(&handle);
+                            direct.maintain_array_cache_for_handle(&handle);
                             continue;
                         }
                         if AbrController::should_reconfigure(last_gpu_direct_kbps, desired_kbps) {
@@ -2114,6 +2114,10 @@ fn handle_viewer_session(
                     if last_was_gpu_direct {
                         force_next_idr = true;
                         last_was_gpu_direct = false;
+                        #[cfg(unix)]
+                        if let Some(ref mut direct) = gpu_direct_enc {
+                            direct.prune_stale_array_cache(None);
+                        }
                     }
                     let is_static_keepalive =
                         gen == last_gen && frame_idx > 0 && !resized_this_tick;
@@ -2157,6 +2161,10 @@ fn handle_viewer_session(
                     if last_was_gpu_direct {
                         force_next_idr = true;
                         last_was_gpu_direct = false;
+                        #[cfg(unix)]
+                        if let Some(ref mut direct) = gpu_direct_enc {
+                            direct.prune_stale_array_cache(None);
+                        }
                     }
                     let bgra = generate_test_frame_bgra(cur_w, cur_h, frame_idx, gpu_index);
                     enc_ref.encode_frame_into_ex(

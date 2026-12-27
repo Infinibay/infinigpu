@@ -7,6 +7,27 @@ use std::sync::OnceLock;
 
 pub const CUDA_SUCCESS: c_int = 0;
 pub const CUDA_ERROR_NOT_READY: c_int = 600;
+pub const CUDA_ERROR_ILLEGAL_ADDRESS: c_int = 700;
+pub const CUDA_ERROR_LAUNCH_TIMEOUT: c_int = 702;
+pub const CUDA_ERROR_CONTEXT_IS_DESTROYED: c_int = 709;
+pub const CUDA_ERROR_ILLEGAL_INSTRUCTION: c_int = 715;
+pub const CUDA_ERROR_MISALIGNED_ADDRESS: c_int = 716;
+pub const CUDA_ERROR_LAUNCH_FAILED: c_int = 719;
+
+/// Returns `true` when `rc` indicates a sticky fatal CUDA context/MMU fault that permanently
+/// poisons the owning `CUcontext`.
+#[inline]
+pub const fn is_cuda_ctx_fatal_error(rc: CuResult) -> bool {
+    matches!(
+        rc,
+        CUDA_ERROR_ILLEGAL_ADDRESS
+            | CUDA_ERROR_LAUNCH_TIMEOUT
+            | CUDA_ERROR_CONTEXT_IS_DESTROYED
+            | CUDA_ERROR_ILLEGAL_INSTRUCTION
+            | CUDA_ERROR_MISALIGNED_ADDRESS
+            | CUDA_ERROR_LAUNCH_FAILED
+    )
+}
 pub const CU_CTX_SCHED_BLOCKING_SYNC: c_uint = 0x04;
 pub const CU_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD: c_uint = 1;
 pub const CU_EXTERNAL_SEMAPHORE_HANDLE_TYPE_TIMELINE_SEMAPHORE_FD: c_uint = 9;

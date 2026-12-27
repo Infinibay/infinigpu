@@ -47,7 +47,10 @@ pub(super) fn drain_cuda_event_bounded(
                 match query_fn(ev) {
                     CUDA_SUCCESS => Ok(true),
                     CUDA_ERROR_NOT_READY => Ok(false),
-                    rc => Err(format!("cuEventQuery failed: rc={rc}")),
+                    rc => {
+                        gpu.check_fatal_rc(rc, "cuEventQuery");
+                        Err(format!("cuEventQuery failed: rc={rc}"))
+                    }
                 }
             })
         },
@@ -284,9 +287,33 @@ impl GpuDirectEncoder {
         }
     }
 
+    pub fn needs_array_cache_maintenance(&self, handle: &GpuFrameHandle) -> bool {
+        match self {
+            Self::CudaNvenc(enc) => enc.needs_array_cache_maintenance(handle),
+        }
+    }
+
     pub fn prewarm_array_for_handle(&mut self, handle: &GpuFrameHandle) {
         match self {
             Self::CudaNvenc(enc) => enc.prewarm_array_for_handle(handle),
+        }
+    }
+
+    pub fn maintain_array_cache_for_handle(&mut self, handle: &GpuFrameHandle) {
+        match self {
+            Self::CudaNvenc(enc) => enc.maintain_array_cache_for_handle(handle),
+        }
+    }
+
+    pub fn prune_stale_array_cache(&mut self, active_surface: Option<(u64, u64)>) {
+        match self {
+            Self::CudaNvenc(enc) => enc.prune_stale_array_cache(active_surface),
+        }
+    }
+
+    pub fn is_context_poisoned(&self) -> bool {
+        match self {
+            Self::CudaNvenc(enc) => enc.is_context_poisoned(),
         }
     }
 

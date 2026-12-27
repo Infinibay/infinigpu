@@ -3,11 +3,38 @@
 
 use std::ffi::{c_int, CString};
 use std::os::fd::{IntoRawFd, OwnedFd, RawFd};
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::{mpsc, Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
+use log::{error, warn};
+
 pub use super::cuda_ffi::*;
+
+/// Offloads destruction of CUDA external-memory/semaphore resources off latency-sensitive threads
+/// (`helios-hprs-client` IPC thread and viewer encode loop) so teardown and slot replacement never
+/// stall packet handling.
+pub(crate) fn enqueue_deferred_drop<T: Send + 'static>(val: T) {
+    static REAPER: OnceLock<mpsc::Sender<Box<dyn Send + 'static>>> = OnceLock::new();
+    let tx = REAPER.get_or_init(|| {
+        let (tx, rx) = mpsc::channel::<Box<dyn Send + 'static>>();
+        let _ = std::thread::Builder::new()
+            .name("helios-hprs-reaper".into())
+            .spawn(move || {
+                while let Ok(item) = rx.recv() {
+                    drop(item);
+                }
+            });
+        tx
+    });
+    if tx.send(Box::new(val)).is_err() {
+        // Fallback only if reaper thread could not spawn (never expected).
+    }
+}
+
+/// Bounded timeout used when draining `gpu.stream` / `recovery_stream` before destroying an
+/// external CUDA semaphore that had async waits/signals queued on those streams.
+pub const STREAM_DRAIN_ON_DROP_TIMEOUT: Duration = Duration::from_millis(100);
 
 /// Maximum time `CudaDirectNvenc` waits for a single guest render timeline semaphore before
 /// treating the frame as stalled. Must be comfortably above real-world 3D game shader-compile /
@@ -80,6 +107,8 @@ pub struct CudaGpuContext {
     pub recovery_stream: Box<CuStream>,
     pub recovery_lock: Mutex<()>,
     pub ptx_converter: OnceLock<Result<super::ptx_convert::PtxNv12Converter, String>>,
+    /// Set to `true` if a sticky fatal CUDA context/MMU error (e.g. `rc=700`) is ever observed.
+    poisoned: AtomicBool,
 }
 
 unsafe impl Send for CudaGpuContext {}
@@ -216,6 +245,7 @@ impl CudaGpuContext {
                 recovery_stream: Box::new(raw_recovery_stream),
                 recovery_lock: Mutex::new(()),
                 ptx_converter: OnceLock::new(),
+                poisoned: AtomicBool::new(false),
             })
         }
     }
@@ -235,6 +265,28 @@ impl CudaGpuContext {
         self.owns_dedicated_ctx
     }
 
+    #[inline]
+    pub fn is_poisoned(&self) -> bool {
+        self.poisoned.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    pub fn mark_poisoned(&self, rc: CuResult, op: &str) {
+        if !self.poisoned.swap(true, Ordering::AcqRel) {
+            error!(
+                "Helios HPRS CUDA context on gpu_index={} (cuda_dev={}) poisoned by fatal error rc={} during {}",
+                self.gpu_index, self.device, rc, op
+            );
+        }
+    }
+
+    #[inline]
+    pub fn check_fatal_rc(&self, rc: CuResult, op: &str) {
+        if is_cuda_ctx_fatal_error(rc) {
+            self.mark_poisoned(rc, op);
+        }
+    }
+
     /// Queries the 16-byte CUDA/Vulkan device UUID for `self.device` (if driver supports it).
     pub fn device_uuid(&self) -> Option<[u8; 16]> {
         let get_uuid = self.lib.cu_device_get_uuid?;
@@ -251,11 +303,106 @@ impl CudaGpuContext {
     #[inline]
     pub fn with_ctx<T>(&self, f: impl FnOnce(&CudaExtLib) -> T) -> T {
         unsafe {
-            let _ = (self.lib.cu_ctx_push_current)(self.ctx);
+            let push_rc = (self.lib.cu_ctx_push_current)(self.ctx);
+            if push_rc != CUDA_SUCCESS {
+                self.check_fatal_rc(push_rc, "cuCtxPushCurrent");
+            }
             let out = f(self.lib);
-            let mut popped: CuContext = std::ptr::null_mut();
-            let _ = (self.lib.cu_ctx_pop_current)(&mut popped);
+            if push_rc == CUDA_SUCCESS {
+                let mut popped: CuContext = std::ptr::null_mut();
+                let _ = (self.lib.cu_ctx_pop_current)(&mut popped);
+            }
             out
+        }
+    }
+
+    /// Records a short-lived event on `stream` (optionally holding `stream_lock` strictly around
+    /// `cuEventRecord`, NEVER across the wait) and polls boundedly until `stream` reaches that
+    /// point or `timeout` elapses. Returns `true` iff the stream drained cleanly.
+    ///
+    /// # Safety
+    /// `stream` must be a valid `CUstream` belonging to `self.ctx` (or null).
+    pub unsafe fn drain_stream_bounded(
+        &self,
+        stream: CuStream,
+        lock: Option<&Mutex<()>>,
+        timeout: Duration,
+    ) -> bool {
+        if self.is_poisoned() || stream.is_null() {
+            return false;
+        }
+        let (Some(ev_create), Some(ev_record), Some(ev_query), Some(ev_destroy)) = (
+            self.lib.cu_event_create,
+            self.lib.cu_event_record,
+            self.lib.cu_event_query,
+            self.lib.cu_event_destroy,
+        ) else {
+            let rc = self.with_ctx(|lib| unsafe { (lib.cu_stream_synchronize)(stream) });
+            self.check_fatal_rc(rc, "cuStreamSynchronize(drain)");
+            return rc == CUDA_SUCCESS;
+        };
+
+        let ev = {
+            let _guard = lock.map(|m| m.lock().unwrap_or_else(|p| p.into_inner()));
+            self.with_ctx(|_| unsafe {
+                let mut ev: CuEvent = std::ptr::null_mut();
+                let rc = ev_create(&mut ev, CU_EVENT_BLOCKING_SYNC | CU_EVENT_DISABLE_TIMING);
+                if rc != CUDA_SUCCESS || ev.is_null() {
+                    self.check_fatal_rc(rc, "cuEventCreate(drain)");
+                    return std::ptr::null_mut();
+                }
+                let rec_rc = ev_record(ev, stream);
+                if rec_rc != CUDA_SUCCESS {
+                    self.check_fatal_rc(rec_rc, "cuEventRecord(drain)");
+                    let _ = ev_destroy(ev);
+                    return std::ptr::null_mut();
+                }
+                ev
+            })
+        };
+        if ev.is_null() {
+            return false;
+        }
+
+        let never = AtomicBool::new(false);
+        let outcome = poll_render_ready(
+            || {
+                self.with_ctx(|_| unsafe {
+                    match ev_query(ev) {
+                        CUDA_SUCCESS => Ok(true),
+                        CUDA_ERROR_NOT_READY => Ok(false),
+                        rc => {
+                            self.check_fatal_rc(rc, "cuEventQuery(drain)");
+                            Err(format!("cuEventQuery(drain) failed: rc={rc}"))
+                        }
+                    }
+                })
+            },
+            timeout,
+            &never,
+            &never,
+        );
+        self.with_ctx(|_| unsafe {
+            let _ = ev_destroy(ev);
+        });
+        outcome == RenderWaitOutcome::Ready
+    }
+
+    /// Bounded non-blocking drain of `self.stream` (`gpu.stream`).
+    pub fn drain_gpu_stream_bounded(&self, timeout: Duration) -> bool {
+        // SAFETY: `self.stream` belongs to `self.ctx` and outlives `&self`.
+        unsafe { self.drain_stream_bounded(*self.stream, Some(&self.stream_lock), timeout) }
+    }
+
+    /// Bounded non-blocking drain of `self.recovery_stream`.
+    pub fn drain_recovery_stream_bounded(&self, timeout: Duration) -> bool {
+        // SAFETY: `self.recovery_stream` belongs to `self.ctx` and outlives `&self`.
+        unsafe {
+            self.drain_stream_bounded(
+                *self.recovery_stream,
+                Some(&self.recovery_lock),
+                timeout,
+            )
         }
     }
 
@@ -410,6 +557,7 @@ impl CudaImportedImage {
                 rc = (lib.cu_import_external_memory)(&mut ext_mem, &desc);
             }
             if rc != CUDA_SUCCESS || ext_mem.is_null() {
+                gpu.check_fatal_rc(rc, "cuImportExternalMemory");
                 close_if_still_same_fd(raw_fd, orig_id);
                 return Err(format!("cuImportExternalMemory(OPAQUE_FD) failed: rc={rc}"));
             }
@@ -434,6 +582,7 @@ impl CudaImportedImage {
                 &mip_desc,
             );
             if rc != CUDA_SUCCESS || mip_array.is_null() {
+                gpu.check_fatal_rc(rc, "cuExternalMemoryGetMappedMipmappedArray");
                 let _ = (lib.cu_destroy_external_memory)(ext_mem);
                 return Err(format!(
                     "cuExternalMemoryGetMappedMipmappedArray failed: rc={rc}"
@@ -443,6 +592,7 @@ impl CudaImportedImage {
             let mut array: CuArray = std::ptr::null_mut();
             let rc = (lib.cu_mipmapped_array_get_level)(&mut array, mip_array, 0);
             if rc != CUDA_SUCCESS || array.is_null() {
+                gpu.check_fatal_rc(rc, "cuMipmappedArrayGetLevel");
                 let _ = (lib.cu_mipmapped_array_destroy)(mip_array);
                 let _ = (lib.cu_destroy_external_memory)(ext_mem);
                 return Err(format!("cuMipmappedArrayGetLevel(0) failed: rc={rc}"));
@@ -569,6 +719,9 @@ impl Drop for CudaImportedImage {
 pub struct CudaImportedTimelineSemaphore {
     pub gpu: Arc<CudaGpuContext>,
     pub ext_sem: CuExternalSemaphore,
+    max_used_value: AtomicU64,
+    used_on_gpu_stream: AtomicBool,
+    used_on_recovery_stream: AtomicBool,
 }
 
 unsafe impl Send for CudaImportedTimelineSemaphore {}
@@ -588,6 +741,7 @@ impl CudaImportedTimelineSemaphore {
             };
             let rc = (lib.cu_import_external_semaphore)(&mut ext_sem, &desc);
             if rc != CUDA_SUCCESS || ext_sem.is_null() {
+                gpu.check_fatal_rc(rc, "cuImportExternalSemaphore");
                 close_if_still_same_fd(raw_fd, orig_id);
                 return Err(format!(
                     "cuImportExternalSemaphore(TIMELINE_SEMAPHORE_FD) failed: rc={rc}"
@@ -596,7 +750,13 @@ impl CudaImportedTimelineSemaphore {
             Ok(ext_sem)
         });
         let ext_sem = res?;
-        Ok(Self { gpu, ext_sem })
+        Ok(Self {
+            gpu,
+            ext_sem,
+            max_used_value: AtomicU64::new(0),
+            used_on_gpu_stream: AtomicBool::new(false),
+            used_on_recovery_stream: AtomicBool::new(false),
+        })
     }
 
     /// Enqueues a non-blocking GPU wait on `wait_value` on `stream`.
@@ -613,6 +773,7 @@ impl CudaImportedTimelineSemaphore {
         if wait_value == 0 {
             return Ok(());
         }
+        self.max_used_value.fetch_max(wait_value, Ordering::AcqRel);
         let params = CudaExternalSemaphoreWaitParams {
             params: CudaExternalSemaphoreWaitParamsInner {
                 fence_value: wait_value,
@@ -627,6 +788,7 @@ impl CudaImportedTimelineSemaphore {
         };
         let rc = (lib.cu_wait_external_semaphores_async)(&self.ext_sem, &params, 1, stream);
         if rc != CUDA_SUCCESS {
+            self.gpu.check_fatal_rc(rc, "cuWaitExternalSemaphoresAsync");
             Err(format!("cuWaitExternalSemaphoresAsync failed: rc={rc}"))
         } else {
             Ok(())
@@ -647,6 +809,8 @@ impl CudaImportedTimelineSemaphore {
         if signal_value == 0 {
             return Ok(());
         }
+        self.max_used_value
+            .fetch_max(signal_value, Ordering::AcqRel);
         let params = CudaExternalSemaphoreSignalParams {
             params: CudaExternalSemaphoreSignalParamsInner {
                 fence_value: signal_value,
@@ -659,6 +823,8 @@ impl CudaImportedTimelineSemaphore {
         };
         let rc = (lib.cu_signal_external_semaphores_async)(&self.ext_sem, &params, 1, stream);
         if rc != CUDA_SUCCESS {
+            self.gpu
+                .check_fatal_rc(rc, "cuSignalExternalSemaphoresAsync");
             Err(format!("cuSignalExternalSemaphoresAsync failed: rc={rc}"))
         } else {
             Ok(())
@@ -668,6 +834,7 @@ impl CudaImportedTimelineSemaphore {
     /// Pure async GPU timeline pass-through (`wait -> signal`, ZERO `cuStreamSynchronize`!).
     /// Used when 0 viewers are connected or when a superseded/dropped frame releases its slot.
     pub fn passthrough_async(&self, wait_value: u64, signal_value: u64) -> Result<(), String> {
+        self.used_on_gpu_stream.store(true, Ordering::Release);
         let _guard = self
             .gpu
             .stream_lock
@@ -688,6 +855,7 @@ impl CudaImportedTimelineSemaphore {
         if signal_value == 0 {
             return Ok(());
         }
+        self.used_on_recovery_stream.store(true, Ordering::Release);
         let _guard = self
             .gpu
             .recovery_lock
@@ -701,10 +869,49 @@ impl CudaImportedTimelineSemaphore {
 
 impl Drop for CudaImportedTimelineSemaphore {
     fn drop(&mut self) {
-        self.gpu.with_ctx(|lib| unsafe {
-            if !self.ext_sem.is_null() {
-                let _ = (lib.cu_destroy_external_semaphore)(self.ext_sem);
+        if self.ext_sem.is_null() {
+            return;
+        }
+        // Ensure no async `cuWaitExternalSemaphoresAsync` / `cuSignalExternalSemaphoresAsync`
+        // remains in-flight on `recovery_stream` or `gpu.stream` before destroying `ext_sem`.
+        let mut safe_to_destroy = true;
+        if !self.gpu.is_poisoned() {
+            let used_gpu = self.used_on_gpu_stream.load(Ordering::Acquire);
+            let mut used_rec = self.used_on_recovery_stream.load(Ordering::Acquire);
+            if used_gpu {
+                // `Arc` strong count is already 0 (surface unregistered & all handles dropped), so
+                // force-signaling `max_used_value` on `recovery_stream` unblocks any abandoned wait
+                // on `gpu.stream` for this semaphore before we drain `gpu.stream`.
+                let max_val = self.max_used_value.load(Ordering::Acquire);
+                if max_val > 0 {
+                    let _ = self.force_signal_on_recovery_stream(max_val);
+                    used_rec = true;
+                }
             }
+            if used_rec
+                && !self
+                    .gpu
+                    .drain_recovery_stream_bounded(STREAM_DRAIN_ON_DROP_TIMEOUT)
+            {
+                safe_to_destroy = false;
+            }
+            if used_gpu
+                && !self
+                    .gpu
+                    .drain_gpu_stream_bounded(STREAM_DRAIN_ON_DROP_TIMEOUT)
+            {
+                safe_to_destroy = false;
+            }
+        }
+        if !safe_to_destroy && !self.gpu.is_poisoned() {
+            warn!(
+                "Skipping cuDestroyExternalSemaphore on gpu_index={} because CUDA stream did not drain within {:?}",
+                self.gpu.gpu_index, STREAM_DRAIN_ON_DROP_TIMEOUT
+            );
+            return;
+        }
+        self.gpu.with_ctx(|lib| unsafe {
+            let _ = (lib.cu_destroy_external_semaphore)(self.ext_sem);
         });
     }
 }
@@ -844,5 +1051,20 @@ impl GpuFrameHandle {
 impl Drop for GpuFrameHandle {
     fn drop(&mut self) {
         self.release_gpu_timeline();
+        // If this handle holds the final strong reference to a CUDA image or timeline semaphore
+        // (e.g. after `UnregisterSurface` removed the surface from `Registry`), offload CUDA
+        // resource teardown to `helios-hprs-reaper` so neither the HPRS IPC thread nor the viewer
+        // encode loop ever blocks on stream-drain / external-memory unmap.
+        #[allow(irrefutable_let_patterns)]
+        if let GpuFramePayload::Cuda { image, sem } = &mut self.payload {
+            if let Some(s) = sem.take() {
+                if Arc::strong_count(&s) == 1 {
+                    enqueue_deferred_drop(s);
+                }
+            }
+            if Arc::strong_count(image) == 1 {
+                enqueue_deferred_drop(Arc::clone(image));
+            }
+        }
     }
 }

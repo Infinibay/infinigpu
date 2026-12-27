@@ -15,8 +15,8 @@
 //!     swapchain slot is released before NVENC finishes encoding.
 
 use std::ffi::c_void;
-use std::sync::atomic::AtomicBool;
-use std::sync::{Arc, Weak};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use infinigpu_proto::VideoCodec;
@@ -44,23 +44,34 @@ use crate::abr::{MAX_BITRATE_KBPS, MIN_BITRATE_KBPS};
 use crate::nvenc_encoder::{EncodedFrameMeta, EncoderError, GlobalEncoderStats};
 
 use super::cuda_ext::{
-    CuDevice, CuDevicePtr, CuEvent, CuStream, CudaGpuContext, CudaImageFormat, CudaImportedImage,
-    GpuFrameHandle, GpuFramePayload, RenderWaitOutcome, CUDA_SUCCESS, CU_EVENT_BLOCKING_SYNC,
-    CU_EVENT_DISABLE_TIMING,
+    enqueue_deferred_drop, CuDevice, CuDevicePtr, CuEvent, CuStream, CudaGpuContext,
+    CudaImageFormat, CudaImportedImage, CudaImportedTimelineSemaphore, GpuFrameHandle,
+    GpuFramePayload, RenderWaitOutcome, CUDA_ERROR_NOT_READY, CUDA_SUCCESS,
+    CU_EVENT_BLOCKING_SYNC, CU_EVENT_DISABLE_TIMING,
 };
 use super::direct_encoder::{
     check_nvenc, codec_guid, drain_cuda_event_bounded, load_nvenc_api, profile_guid,
     wait_render_timeline_bounded, NvencApiLib,
 };
 
-/// Cached NVENC registration for an imported swapchain `CUarray`, guarded by `Weak` so destroyed
-/// swapchain images are unregistered promptly and stale pointers can never alias (no ABA/UAF).
+/// Cached NVENC registration for an imported swapchain `CUarray`.
+///
+/// Holds a strong [`Arc<CudaImportedImage>`] so `cuMipmappedArrayDestroy` /
+/// `cuDestroyExternalMemory` can **never** unmap the backing GPU VA while NVENC still holds a
+/// registered resource handle (`NV_ENC_REGISTERED_PTR`) referencing it. Stale entries from
+/// unregistered/aborted or superseded surfaces are drained on `io_stream`, unregistered via
+/// `nvEncUnregisterResource`, and only then dropped.
 struct CachedArrayRegistration {
-    weak: Weak<CudaImportedImage>,
+    image: Arc<CudaImportedImage>,
+    surface_aborted: Arc<AtomicBool>,
+    surface_key: (u64, u64),
     array_ptr: usize,
     buffer_fmt: NV_ENC_BUFFER_FORMAT,
     registered: NV_ENC_REGISTERED_PTR,
 }
+
+/// Bounded timeout used when draining `io_stream` before unregistering/releasing GPU resources.
+const IO_STREAM_DRAIN_TIMEOUT: Duration = Duration::from_millis(200);
 
 /// Persistent GPU-resident NV12 buffer (`CUdeviceptr`) + pre-registered NVENC handle for the
 /// cross-resolution / HDR PTX conversion path.
@@ -77,13 +88,26 @@ pub struct CudaDirectNvenc {
     /// Dedicated non-blocking CUDA stream owned by this encoder session; boxed so its address
     /// remains pinned for `nvEncSetIOCudaStreams`.
     io_stream: Box<CuStream>,
+    /// `true` iff `nvEncSetIOCudaStreams` succeeded (so NVENC implicitly waits on `io_stream`).
+    io_streams_bound: bool,
     /// Blocking-sync event used to wait for `render_done_val` before starting the NVENC encode
     /// timer so game render/loading stalls are never misreported as NVENC `encode_us`.
     render_done_ev: CuEvent,
+    /// Blocking-sync event recorded on `io_stream` right after PTX texture reads and timeline
+    /// semaphore signals so neither `CudaImportedImage` nor `CudaImportedTimelineSemaphore` can
+    /// ever be destroyed while `io_stream` still references them.
+    image_read_done_ev: CuEvent,
+    /// `true` once `image_read_done_ev` has been recorded at least once.
+    image_read_ev_pending: bool,
     encoder: *mut c_void,
     bitstream_buf: NV_ENC_OUTPUT_PTR,
     nv12_surface: Option<PersistentNv12Surface>,
+    /// `true` once `nv12_surface` holds a valid converted frame safe to re-encode on keepalive.
+    nv12_surface_populated: bool,
     array_cache: Vec<CachedArrayRegistration>,
+    /// Keeps the last timeline semaphore signaled on `io_stream` alive until `image_read_done_ev`
+    /// confirms `cuSignalExternalSemaphoresAsync` completed on the GPU.
+    last_signaled_sem: Option<(Arc<CudaImportedTimelineSemaphore>, Arc<AtomicBool>)>,
     /// Retained copy of the active `NV_ENC_CONFIG` + `NV_ENC_INITIALIZE_PARAMS` for in-place
     /// `nvEncReconfigureEncoder` bitrate updates.
     init_config: Box<NV_ENC_CONFIG>,
@@ -124,19 +148,25 @@ impl CudaDirectNvenc {
 
         // Create a dedicated non-blocking CUDA stream on this GPU context so NVENC encoding
         // does not contend with HPRS 0-viewer pass-through work on `gpu.stream`.
-        let (raw_stream, render_done_ev) = gpu.with_ctx(|lib| unsafe {
+        let (raw_stream, render_done_ev, image_read_done_ev) = gpu.with_ctx(|lib| unsafe {
             let mut s: CuStream = std::ptr::null_mut();
             let rc = (lib.cu_stream_create)(&mut s, 0x1);
             if rc != CUDA_SUCCESS || s.is_null() {
+                gpu.check_fatal_rc(rc, "cuStreamCreate(CudaDirectNvenc)");
                 return Err(EncoderError::Spawn(format!(
                     "cuStreamCreate for CudaDirectNvenc failed: rc={rc}"
                 )));
             }
             let mut ev: CuEvent = std::ptr::null_mut();
+            let mut read_ev: CuEvent = std::ptr::null_mut();
             if let Some(ev_create) = lib.cu_event_create {
                 let _ = ev_create(&mut ev, CU_EVENT_BLOCKING_SYNC | CU_EVENT_DISABLE_TIMING);
+                let _ = ev_create(
+                    &mut read_ev,
+                    CU_EVENT_BLOCKING_SYNC | CU_EVENT_DISABLE_TIMING,
+                );
             }
-            Ok((s, ev))
+            Ok((s, ev, read_ev))
         })?;
         let mut io_stream = Box::new(raw_stream);
 
@@ -176,6 +206,11 @@ impl CudaDirectNvenc {
                 if let (false, Some(ev_destroy)) = (render_done_ev.is_null(), lib.cu_event_destroy)
                 {
                     let _ = ev_destroy(render_done_ev);
+                }
+                if let (false, Some(ev_destroy)) =
+                    (image_read_done_ev.is_null(), lib.cu_event_destroy)
+                {
+                    let _ = ev_destroy(image_read_done_ev);
                 }
                 let _ = (lib.cu_stream_destroy)(*io_stream);
             });
@@ -269,12 +304,15 @@ impl CudaDirectNvenc {
 
             // Bind dedicated CUDA I/O stream so NVENC synchronizes on GPU with our external
             // timeline semaphore waits and PTX conversion launches (zero host spin).
+            let mut io_streams_bound = false;
             if let Some(set_streams) = fns.nvEncSetIOCudaStreams {
                 let stream_ptr = (&mut *io_stream as *mut CuStream).cast::<c_void>();
                 let st = set_streams(encoder, stream_ptr, stream_ptr);
-                if st != NV_ENC_SUCCESS {
+                if st == NV_ENC_SUCCESS {
+                    io_streams_bound = true;
+                } else {
                     warn!(
-                        "nvEncSetIOCudaStreams returned NVENCSTATUS={}; continuing on default stream",
+                        "nvEncSetIOCudaStreams returned NVENCSTATUS={}; will synchronize io_stream explicitly before NVENC",
                         st.0
                     );
                 }
@@ -291,10 +329,10 @@ impl CudaDirectNvenc {
                 )));
             }
 
-            Ok((cfg, params, bs_params.bitstreamBuffer))
+            Ok((cfg, params, bs_params.bitstreamBuffer, io_streams_bound))
         });
 
-        let (init_config, init_params, bitstream_buf) = match init_result {
+        let (init_config, init_params, bitstream_buf, io_streams_bound) = match init_result {
             Ok(v) => v,
             Err(e) => {
                 gpu.with_ctx(|lib| unsafe {
@@ -305,6 +343,11 @@ impl CudaDirectNvenc {
                         (render_done_ev.is_null(), lib.cu_event_destroy)
                     {
                         let _ = ev_destroy(render_done_ev);
+                    }
+                    if let (false, Some(ev_destroy)) =
+                        (image_read_done_ev.is_null(), lib.cu_event_destroy)
+                    {
+                        let _ = ev_destroy(image_read_done_ev);
                     }
                     let _ = (lib.cu_stream_destroy)(*io_stream);
                 });
@@ -323,11 +366,16 @@ impl CudaDirectNvenc {
             api,
             gpu,
             io_stream,
+            io_streams_bound,
             render_done_ev,
+            image_read_done_ev,
+            image_read_ev_pending: false,
             encoder,
             bitstream_buf,
             nv12_surface: None,
+            nv12_surface_populated: false,
             array_cache: Vec::with_capacity(8),
+            last_signaled_sem: None,
             init_config,
             init_params,
             width: w as u16,
@@ -353,11 +401,27 @@ impl CudaDirectNvenc {
         Ok(enc)
     }
 
+    #[inline]
+    pub fn is_context_poisoned(&self) -> bool {
+        self.gpu.is_poisoned()
+    }
+
+    #[inline]
+    fn has_stale_array_cache(&self, active_surface: Option<(u64, u64)>) -> bool {
+        self.array_cache.iter().any(|e| {
+            e.surface_aborted.load(Ordering::Acquire)
+                || active_surface.is_some_and(|k| e.surface_key != k)
+        }) || self
+            .last_signaled_sem
+            .as_ref()
+            .is_some_and(|(_, aborted)| aborted.load(Ordering::Acquire))
+    }
+
     /// Returns `true` when `handle` will use the 1:1 `CUarray` fast path and its `CUarray` is not
     /// yet registered with NVENC (so callers can release `handle`'s timeline before calling
     /// `nvEncRegisterResource`, avoiding a CUDA context-sync deadlock with `gpu.stream`).
     pub fn needs_array_registration(&self, handle: &GpuFrameHandle) -> bool {
-        if !self.direct_array_enabled {
+        if !self.direct_array_enabled || handle.is_aborted() || self.gpu.is_poisoned() {
             return false;
         }
         #[allow(irrefutable_let_patterns)]
@@ -376,13 +440,21 @@ impl CudaDirectNvenc {
         !self.array_cache.iter().any(|e| {
             e.array_ptr == array_ptr
                 && e.buffer_fmt == buffer_fmt
-                && e.weak.ptr_eq(&Arc::downgrade(image))
+                && Arc::ptr_eq(&e.image, image)
         })
+    }
+
+    /// Returns `true` when `array_cache` either has stale/aborted swapchain registrations to
+    /// unregister OR needs to register `handle`'s `CUarray` before encoding. Callers release
+    /// `handle`'s timeline FIRST so NVENC's internal context sync can never deadlock `gpu.stream`.
+    pub fn needs_array_cache_maintenance(&self, handle: &GpuFrameHandle) -> bool {
+        self.has_stale_array_cache(Some(handle.surface_key))
+            || self.needs_array_registration(handle)
     }
 
     /// Pre-registers `handle`'s `CUarray` with NVENC while no unsignaled timeline is held.
     pub fn prewarm_array_for_handle(&mut self, handle: &GpuFrameHandle) {
-        if !self.direct_array_enabled {
+        if !self.direct_array_enabled || handle.is_aborted() || self.gpu.is_poisoned() {
             return;
         }
         #[allow(irrefutable_let_patterns)]
@@ -394,12 +466,26 @@ impl CudaDirectNvenc {
             CudaImageFormat::Rgba8 => NV_ENC_BUFFER_FORMAT_ABGR,
             _ => return,
         };
-        if let Err(st) = self.get_or_register_cuda_array(image, buffer_fmt) {
+        if let Err(st) = self.get_or_register_cuda_array(
+            image,
+            &handle.surface_aborted,
+            handle.surface_key,
+            buffer_fmt,
+        ) {
             warn!(
                 "CudaDirectNvenc CUarray prewarm failed (NVENCSTATUS={}); disabling direct array path",
                 st.0
             );
             self.direct_array_enabled = false;
+        }
+    }
+
+    /// Drains `io_stream`, unregisters any stale/aborted swapchain `CUarray` registrations BEFORE
+    /// releasing their `Arc<CudaImportedImage>`, and prewarms `handle`'s `CUarray` if 1:1.
+    pub fn maintain_array_cache_for_handle(&mut self, handle: &GpuFrameHandle) {
+        self.prune_stale_array_cache(Some(handle.surface_key));
+        if self.needs_array_registration(handle) {
+            self.prewarm_array_for_handle(handle);
         }
     }
 
@@ -486,17 +572,182 @@ impl CudaDirectNvenc {
         Ok(self.nv12_surface.as_ref().unwrap())
     }
 
-    fn prune_dead_array_cache(&mut self) {
-        let Some(unreg_fn) = self.api.fns.nvEncUnregisterResource else {
-            return;
+    /// Non-blocking poll checking whether the last recorded `image_read_done_ev` has completed.
+    fn poll_image_read_done_ready(&mut self) -> bool {
+        if !self.image_read_ev_pending {
+            return true;
+        }
+        if self.image_read_done_ev.is_null() {
+            self.image_read_ev_pending = false;
+            return true;
+        }
+        let Some(query_fn) = self.gpu.lib.cu_event_query else {
+            return false;
         };
+        let rc = self.gpu.with_ctx(|_| unsafe { query_fn(self.image_read_done_ev) });
+        if rc == CUDA_SUCCESS {
+            self.image_read_ev_pending = false;
+            true
+        } else {
+            if rc != CUDA_ERROR_NOT_READY {
+                self.gpu.check_fatal_rc(rc, "cuEventQuery(image_read_done)");
+                self.image_read_ev_pending = false;
+            }
+            false
+        }
+    }
+
+    /// Records `ev` on `stream`. Caller must hold `gpu.ctx` current.
+    unsafe fn record_ev_locked(
+        gpu: &CudaGpuContext,
+        lib: &super::cuda_ext::CudaExtLib,
+        ev: CuEvent,
+        stream: CuStream,
+    ) -> bool {
+        if let (false, Some(rec)) = (ev.is_null(), lib.cu_event_record) {
+            let rc = rec(ev, stream);
+            if rc == CUDA_SUCCESS {
+                return true;
+            }
+            gpu.check_fatal_rc(rc, "cuEventRecord(image_read_done)");
+        }
+        false
+    }
+
+    /// Waits boundedly until the last recorded `image_read_done_ev` on `io_stream` completes.
+    /// Fast-paths in `< 1 µs` when already completed (e.g. after `nvEncLockBitstream`).
+    fn wait_image_read_done_ev(&mut self, timeout: Duration) -> bool {
+        if self.gpu.is_poisoned() || self.stream_poisoned {
+            return false;
+        }
+        if !self.image_read_ev_pending {
+            return true;
+        }
+        if !self.image_read_done_ev.is_null() && self.gpu.lib.cu_event_query.is_some() {
+            let never = AtomicBool::new(false);
+            let ready = drain_cuda_event_bounded(
+                &self.gpu,
+                self.image_read_done_ev,
+                timeout,
+                &never,
+                &never,
+            ) == RenderWaitOutcome::Ready;
+            if ready {
+                self.image_read_ev_pending = false;
+            }
+            return ready;
+        }
+        let rc = self
+            .gpu
+            .with_ctx(|lib| unsafe { (lib.cu_stream_synchronize)(*self.io_stream) });
+        self.gpu
+            .check_fatal_rc(rc, "cuStreamSynchronize(io_stream)");
+        if rc == CUDA_SUCCESS {
+            self.image_read_ev_pending = false;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Records a fresh fence on `io_stream` and waits boundedly until all prior work completes.
+    fn drain_io_stream_bounded(&mut self, timeout: Duration) -> bool {
+        if self.gpu.is_poisoned() || self.stream_poisoned {
+            return false;
+        }
+        if !self.image_read_done_ev.is_null() && self.gpu.lib.cu_event_record.is_some() {
+            let rec_ok = self.gpu.with_ctx(|lib| unsafe {
+                let rc = (lib.cu_event_record.unwrap())(self.image_read_done_ev, *self.io_stream);
+                if rc != CUDA_SUCCESS {
+                    self.gpu.check_fatal_rc(rc, "cuEventRecord(drain_io)");
+                }
+                rc == CUDA_SUCCESS
+            });
+            if rec_ok {
+                self.image_read_ev_pending = true;
+                return self.wait_image_read_done_ev(timeout);
+            }
+        }
+        let rc = self
+            .gpu
+            .with_ctx(|lib| unsafe { (lib.cu_stream_synchronize)(*self.io_stream) });
+        self.gpu
+            .check_fatal_rc(rc, "cuStreamSynchronize(drain_io)");
+        if rc == CUDA_SUCCESS {
+            self.image_read_ev_pending = false;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn release_completed_signaled_sem(&mut self) {
+        if self.last_signaled_sem.is_some() && self.poll_image_read_done_ready() {
+            if let Some((sem, _)) = self.last_signaled_sem.take() {
+                enqueue_deferred_drop(sem);
+            }
+        }
+    }
+
+    /// Unregisters and releases any cached `CUarray` registrations whose surface has been
+    /// unregistered/aborted (or superseded by `active_surface`).
+    ///
+    /// Strict safety order: (1) drain `io_stream` -> (2) `nvEncUnregisterResource` ->
+    /// (3) offload `Arc<CudaImportedImage>` drop to `helios-hprs-reaper`.
+    pub fn prune_stale_array_cache(&mut self, active_surface: Option<(u64, u64)>) {
+        let need_sem_drain = self
+            .last_signaled_sem
+            .as_ref()
+            .is_some_and(|(_, aborted)| aborted.load(Ordering::Acquire) || active_surface.is_none());
+        let need_array_prune = self.array_cache.iter().any(|e| {
+            e.surface_aborted.load(Ordering::Acquire)
+                || active_surface.is_some_and(|k| e.surface_key != k)
+        });
+        if !need_sem_drain && !need_array_prune {
+            self.release_completed_signaled_sem();
+            return;
+        }
+
+        // 1. Drain `io_stream` BEFORE unregistering any NVENC resource or releasing any sem/image.
+        let drained = self.drain_io_stream_bounded(IO_STREAM_DRAIN_TIMEOUT);
+        if drained || self.gpu.is_poisoned() {
+            if let Some((sem, _)) = self.last_signaled_sem.take() {
+                enqueue_deferred_drop(sem);
+            }
+        }
+
+        if !need_array_prune {
+            if active_surface.is_none() {
+                self.nv12_surface_populated = false;
+            }
+            return;
+        }
+        if active_surface.is_none() {
+            self.nv12_surface_populated = false;
+        }
+        if !drained && !self.gpu.is_poisoned() {
+            warn!(
+                "CudaDirectNvenc io_stream did not drain within {:?} during array_cache prune; deferring unregister",
+                IO_STREAM_DRAIN_TIMEOUT
+            );
+            return;
+        }
+
+        // 2. Unregister from NVENC BEFORE dropping the strong `Arc<CudaImportedImage>`.
+        let unreg_fn = self.api.fns.nvEncUnregisterResource;
         let mut i = 0;
         while i < self.array_cache.len() {
-            if self.array_cache[i].weak.strong_count() == 0 {
+            let stale = self.array_cache[i].surface_aborted.load(Ordering::Acquire)
+                || active_surface.is_some_and(|k| self.array_cache[i].surface_key != k);
+            if stale {
                 let entry = self.array_cache.swap_remove(i);
-                self.gpu.with_ctx(|_| unsafe {
-                    let _ = unreg_fn(self.encoder, entry.registered);
-                });
+                if let Some(unreg) = unreg_fn {
+                    self.gpu.with_ctx(|_| unsafe {
+                        let _ = unreg(self.encoder, entry.registered);
+                    });
+                }
+                // 3. Drop `Arc<CudaImportedImage>` strictly AFTER `nvEncUnregisterResource`.
+                enqueue_deferred_drop(entry.image);
             } else {
                 i += 1;
             }
@@ -506,26 +757,30 @@ impl CudaDirectNvenc {
     fn get_or_register_cuda_array(
         &mut self,
         image: &Arc<CudaImportedImage>,
+        surface_aborted: &Arc<AtomicBool>,
+        surface_key: (u64, u64),
         buffer_fmt: NV_ENC_BUFFER_FORMAT,
     ) -> Result<NV_ENC_REGISTERED_PTR, NVENCSTATUS> {
-        self.prune_dead_array_cache();
+        self.prune_stale_array_cache(Some(surface_key));
         let array_ptr = image.array as usize;
         if let Some(entry) = self.array_cache.iter().find(|e| {
             e.array_ptr == array_ptr
                 && e.buffer_fmt == buffer_fmt
-                && e.weak.ptr_eq(&Arc::downgrade(image))
+                && Arc::ptr_eq(&e.image, image)
         }) {
             return Ok(entry.registered);
         }
 
         // Bound cache size to avoid unbounded registrations across rapid swapchain recreations.
         if self.array_cache.len() >= 16 {
+            let _ = self.drain_io_stream_bounded(IO_STREAM_DRAIN_TIMEOUT);
             let evicted = self.array_cache.remove(0);
             if let Some(unreg_fn) = self.api.fns.nvEncUnregisterResource {
                 self.gpu.with_ctx(|_| unsafe {
                     let _ = unreg_fn(self.encoder, evicted.registered);
                 });
             }
+            enqueue_deferred_drop(evicted.image);
         }
 
         let reg_fn = self
@@ -551,7 +806,9 @@ impl CudaDirectNvenc {
             }
         })?;
         self.array_cache.push(CachedArrayRegistration {
-            weak: Arc::downgrade(image),
+            image: Arc::clone(image),
+            surface_aborted: Arc::clone(surface_aborted),
+            surface_key,
             array_ptr,
             buffer_fmt,
             registered,
@@ -664,11 +921,17 @@ impl CudaDirectNvenc {
         stop: &AtomicBool,
         out: &mut Vec<u8>,
     ) -> Result<EncodedFrameMeta, EncoderError> {
+        if self.gpu.is_poisoned() {
+            return Err(EncoderError::Write(
+                "HPRS CUDA context is poisoned; recreating encoder".into(),
+            ));
+        }
         if handle.is_aborted() || stop.load(std::sync::atomic::Ordering::Acquire) {
             return Err(EncoderError::Write(
                 "HPRS surface aborted or viewer stopped".into(),
             ));
         }
+        self.release_completed_signaled_sem();
         #[allow(irrefutable_let_patterns)]
         let GpuFramePayload::Cuda { image, sem } = &handle.payload
         else {
@@ -694,6 +957,11 @@ impl CudaDirectNvenc {
                 }
             }
         }
+        if handle.is_aborted() || stop.load(Ordering::Acquire) {
+            return Err(EncoderError::Write(
+                "HPRS surface aborted after render wait".into(),
+            ));
+        }
         let t0 = Instant::now();
 
         // Decide between 1:1 direct CUDAARRAY vs PTX -> persistent NV12 CUDADEVICEPTR.
@@ -708,7 +976,12 @@ impl CudaDirectNvenc {
                 CudaImageFormat::Rgba8 => NV_ENC_BUFFER_FORMAT_ABGR,
                 _ => NV_ENC_BUFFER_FORMAT_UNDEFINED,
             };
-            match self.get_or_register_cuda_array(image, nvenc_fmt) {
+            match self.get_or_register_cuda_array(
+                image,
+                &handle.surface_aborted,
+                handle.surface_key,
+                nvenc_fmt,
+            ) {
                 Ok(reg) => Some(reg),
                 Err(st) => {
                     debug!(
@@ -724,19 +997,52 @@ impl CudaDirectNvenc {
         };
 
         let is_keyframe = if let Some(registered) = direct_reg {
-            let kf = self.submit_and_lock(registered, 0, force_keyframe, out)?;
-            if !is_keepalive {
-                if let Some(s) = sem {
-                    let _ = self.gpu.with_ctx(|lib| unsafe {
-                        s.enqueue_signal_on_stream(lib, stream, handle.signal_timeline_value)
-                    });
-                    handle.mark_signaled();
+            let encode_res = self.submit_and_lock(registered, 0, force_keyframe, out);
+            match encode_res {
+                Ok(kf) => {
+                    if !is_keepalive {
+                        if let Some(s) = sem {
+                            let read_ev = self.image_read_done_ev;
+                            let (signaled_ok, ev_recorded) = self.gpu.with_ctx(|lib| unsafe {
+                                let res = s.enqueue_signal_on_stream(
+                                    lib,
+                                    stream,
+                                    handle.signal_timeline_value,
+                                );
+                                let rec = Self::record_ev_locked(&self.gpu, lib, read_ev, stream);
+                                (res.is_ok(), rec)
+                            });
+                            if ev_recorded {
+                                self.image_read_ev_pending = true;
+                            }
+                            handle.mark_signaled();
+                            if signaled_ok {
+                                // Keep `sem` alive until `image_read_done_ev` confirms the async
+                                // signal on `io_stream` completed.
+                                if let Some((prev_sem, _)) = self.last_signaled_sem.replace((
+                                    Arc::clone(s),
+                                    Arc::clone(&handle.surface_aborted),
+                                )) {
+                                    enqueue_deferred_drop(prev_sem);
+                                }
+                            }
+                        }
+                    }
+                    self.nv12_surface_populated = false;
+                    kf
+                }
+                Err(e) => {
+                    // Ensure `io_stream` is idle before returning so caller teardown cannot
+                    // destroy resources still referenced by NVENC/CUDA.
+                    if !self.drain_io_stream_bounded(IO_STREAM_DRAIN_TIMEOUT) {
+                        self.stream_poisoned = true;
+                    }
+                    return Err(e);
                 }
             }
-            kf
         } else {
             // Keepalive re-encode on cached VRAM NV12 surface when already populated.
-            if is_keepalive {
+            if is_keepalive && self.nv12_surface_populated {
                 if let Some(surf) = self.nv12_surface.as_ref() {
                     let kf = self.submit_and_lock(
                         surf.registered,
@@ -772,36 +1078,77 @@ impl CudaDirectNvenc {
             };
             let conv = self.gpu.ptx_converter().map_err(EncoderError::Write)?;
 
-            self.gpu
-                .with_ctx(|lib| unsafe {
-                    conv.launch_on_stream(
-                        &self.gpu,
-                        stream,
-                        image.tex_obj,
-                        image.width,
-                        image.height,
-                        nv12_ptr,
-                        self.width as u32,
-                        self.height as u32,
-                        nv12_pitch as u32,
-                        image.format,
-                    )?;
-                    // Release guest swapchain immediately after PTX reads `image.tex_obj`.
-                    if !is_keepalive {
-                        if let Some(s) = sem {
-                            let _ = s.enqueue_signal_on_stream(
-                                lib,
-                                stream,
-                                handle.signal_timeline_value,
-                            );
-                            handle.mark_signaled();
-                        }
+            let read_ev = self.image_read_done_ev;
+            let mut signaled_sem_on_io = false;
+            let mut ev_recorded = false;
+            let launch_res: Result<(), String> = self.gpu.with_ctx(|lib| unsafe {
+                conv.launch_on_stream(
+                    &self.gpu,
+                    stream,
+                    image.tex_obj,
+                    image.width,
+                    image.height,
+                    nv12_ptr,
+                    self.width as u32,
+                    self.height as u32,
+                    nv12_pitch as u32,
+                    image.format,
+                )?;
+                // Release guest swapchain immediately after PTX reads `image.tex_obj`.
+                if !is_keepalive {
+                    if let Some(s) = sem {
+                        let sig_res = s.enqueue_signal_on_stream(
+                            lib,
+                            stream,
+                            handle.signal_timeline_value,
+                        );
+                        handle.mark_signaled();
+                        signaled_sem_on_io = sig_res.is_ok();
                     }
-                    Ok(())
-                })
-                .map_err(EncoderError::Write)?;
+                }
+                ev_recorded = Self::record_ev_locked(&self.gpu, lib, read_ev, stream);
+                Ok(())
+            });
+            if ev_recorded {
+                self.image_read_ev_pending = true;
+            }
+            launch_res.map_err(EncoderError::Write)?;
+            if signaled_sem_on_io {
+                if let Some(s) = sem {
+                    if let Some((prev_sem, _)) = self
+                        .last_signaled_sem
+                        .replace((Arc::clone(s), Arc::clone(&handle.surface_aborted)))
+                    {
+                        enqueue_deferred_drop(prev_sem);
+                    }
+                }
+            }
 
-            self.submit_and_lock(nv12_reg, nv12_pitch as u32, force_keyframe, out)?
+            // If `nvEncSetIOCudaStreams` failed/unavailable, `io_stream` (`CU_STREAM_NON_BLOCKING`)
+            // does NOT implicitly synchronize with NVENC's default stream; wait explicitly now so
+            // NVENC reads finished NV12 pixels and PTX finishes reading `image.tex_obj`.
+            if !self.io_streams_bound && !self.wait_image_read_done_ev(IO_STREAM_DRAIN_TIMEOUT) {
+                self.stream_poisoned = true;
+                return Err(EncoderError::Write(
+                    "PTX->NV12 io_stream did not complete before NVENC".into(),
+                ));
+            }
+
+            let encode_res =
+                self.submit_and_lock(nv12_reg, nv12_pitch as u32, force_keyframe, out);
+
+            // Guarantee the PTX kernel reading `image.tex_obj` (and any queued semaphore signal)
+            // has completed on `io_stream` BEFORE returning (on BOTH Ok and Err!) so dropping
+            // `handle` can never unmap `CUtexObject`/`CUmipmappedArray`/`CUexternalMemory` out
+            // from under `GPCCLIENT_T1_0` (Xid 31 `FAULT_PDE`). On the normal `Ok` path,
+            // `nvEncLockBitstream` already waited for NVENC/PTX, so this returns in `< 1 µs`.
+            if !self.wait_image_read_done_ev(IO_STREAM_DRAIN_TIMEOUT) {
+                self.stream_poisoned = true;
+            }
+
+            let kf = encode_res?;
+            self.nv12_surface_populated = true;
+            kf
         };
 
         let encode_us = t0.elapsed().as_micros().min(u32::MAX as u128) as u32;
@@ -829,7 +1176,8 @@ impl CudaDirectNvenc {
         fps: u16,
         codec: VideoCodec,
     ) -> bool {
-        self.gpu.device == cuda_device
+        !self.gpu.is_poisoned()
+            && self.gpu.device == cuda_device
             && self.width == (width.max(16) & !1)
             && self.height == (height.max(16) & !1)
             && self.fps == fps.max(1)
@@ -840,43 +1188,34 @@ impl CudaDirectNvenc {
 impl Drop for CudaDirectNvenc {
     fn drop(&mut self) {
         let fns = &self.api.fns;
-        if !self.stream_poisoned {
-            let rec_ok = self.gpu.with_ctx(|lib| unsafe {
-                if let (false, Some(rec)) = (self.render_done_ev.is_null(), lib.cu_event_record) {
-                    rec(self.render_done_ev, *self.io_stream) == CUDA_SUCCESS
-                } else {
-                    false
-                }
-            });
-            if rec_ok {
-                let never = AtomicBool::new(false);
-                if drain_cuda_event_bounded(
-                    &self.gpu,
-                    self.render_done_ev,
-                    Duration::from_millis(50),
-                    &never,
-                    &never,
-                ) != RenderWaitOutcome::Ready
-                {
-                    self.stream_poisoned = true;
-                }
-            } else {
-                self.gpu.with_ctx(|lib| unsafe {
-                    let _ = (lib.cu_stream_synchronize)(*self.io_stream);
-                });
-            }
+        if !self.stream_poisoned
+            && !self.gpu.is_poisoned()
+            && !self.drain_io_stream_bounded(IO_STREAM_DRAIN_TIMEOUT)
+        {
+            self.stream_poisoned = true;
         }
+        // Unregister ALL cached NVENC `CUarray` registrations BEFORE releasing their strong
+        // `Arc<CudaImportedImage>` references so `cuMipmappedArrayDestroy` /
+        // `cuDestroyExternalMemory` never runs while NVENC still holds a handle to the array.
+        let mut deferred_images: Vec<Arc<CudaImportedImage>> =
+            Vec::with_capacity(self.array_cache.len());
         self.gpu.with_ctx(|lib| unsafe {
             if let Some(unreg_fn) = fns.nvEncUnregisterResource {
                 for entry in self.array_cache.drain(..) {
                     let _ = unreg_fn(self.encoder, entry.registered);
+                    deferred_images.push(entry.image);
                 }
                 if let Some(surf) = self.nv12_surface.take() {
                     let _ = unreg_fn(self.encoder, surf.registered);
                     let _ = (lib.cu_mem_free)(surf.dev_ptr);
                 }
-            } else if let Some(surf) = self.nv12_surface.take() {
-                let _ = (lib.cu_mem_free)(surf.dev_ptr);
+            } else {
+                for entry in self.array_cache.drain(..) {
+                    deferred_images.push(entry.image);
+                }
+                if let Some(surf) = self.nv12_surface.take() {
+                    let _ = (lib.cu_mem_free)(surf.dev_ptr);
+                }
             }
             if let Some(destroy_bs) = fns.nvEncDestroyBitstreamBuffer {
                 if !self.bitstream_buf.is_null() {
@@ -888,6 +1227,11 @@ impl Drop for CudaDirectNvenc {
                     let _ = destroy_enc(self.encoder);
                 }
             }
+            if let (false, Some(ev_destroy)) =
+                (self.image_read_done_ev.is_null(), lib.cu_event_destroy)
+            {
+                let _ = ev_destroy(self.image_read_done_ev);
+            }
             if let (false, Some(ev_destroy)) = (self.render_done_ev.is_null(), lib.cu_event_destroy)
             {
                 let _ = ev_destroy(self.render_done_ev);
@@ -896,6 +1240,14 @@ impl Drop for CudaDirectNvenc {
                 let _ = (lib.cu_stream_destroy)(*self.io_stream);
             }
         });
+        // Release images and last signaled semaphore strictly AFTER `io_stream` drained and
+        // NVENC unregistered all resources.
+        if !deferred_images.is_empty() {
+            enqueue_deferred_drop(deferred_images);
+        }
+        if let Some((sem, _)) = self.last_signaled_sem.take() {
+            enqueue_deferred_drop(sem);
+        }
         if let Some(ref s) = self.stats {
             s.unregister_encoder(true);
         }
