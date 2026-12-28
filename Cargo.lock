@@ -3115,7 +3115,7 @@ dependencies = [
 
 [[package]]
 name = "infinigpu-client"
-version = "0.1.2"
+version = "0.1.4"
 dependencies = [
  "arboard",
  "clap",
@@ -3146,7 +3146,7 @@ dependencies = [
 
 [[package]]
 name = "infinigpu-cuda-proxy"
-version = "0.1.2"
+version = "0.1.4"
 dependencies = [
  "infinigpu-proto",
  "libc",
@@ -3155,7 +3155,7 @@ dependencies = [
 
 [[package]]
 name = "infinigpu-host"
-version = "0.1.2"
+version = "0.1.4"
 dependencies = [
  "ash",
  "async-trait",
@@ -3181,7 +3181,7 @@ dependencies = [
 
 [[package]]
 name = "infinigpu-proto"
-version = "0.1.2"
+version = "0.1.4"
 dependencies = [
  "hex",
  "hmac 0.12.1",
@@ -3194,7 +3194,7 @@ dependencies = [
 
 [[package]]
 name = "infinigpu-vk-icd"
-version = "0.1.2"
+version = "0.1.4"
 dependencies = [
  "ash",
  "infinigpu-proto",
