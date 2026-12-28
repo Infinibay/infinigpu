@@ -2392,27 +2392,36 @@ mod tests {
 
     #[test]
     fn elastic_8_vm_contention_reclaim_and_12th_rejection() {
-        // Configure host_vram_reserve_mb so GPU 0 has exactly 22 GiB (22528 MiB) usable VRAM.
+        // Scale the per-VM unit so this test verifies identical 11-unit contention,
+        // reclaim, and 12th-VM rejection invariants on 24 GiB, 16 GiB, 12 GiB, and 8 GiB GPUs.
         let probe = VulkanEngine::new(DEFAULT_HOST_VRAM_RESERVE_MB).expect("probe");
         let gpu0_total = probe.get_gpu_info(0).expect("gpu0").vram_total_mb;
-        let target_usable_mb: u64 = 22 * 1024; // 22528 MiB
-        assert!(
-            gpu0_total >= target_usable_mb,
-            "GPU 0 total VRAM ({gpu0_total} MiB) must be >= 22528 MiB for this test"
-        );
+        let unit_mb: u64 = if gpu0_total >= 11 * 2048 {
+            2048
+        } else if gpu0_total >= 11 * 1024 {
+            1024
+        } else if gpu0_total >= 11 * 512 {
+            512
+        } else if gpu0_total >= 11 * 256 {
+            256
+        } else {
+            return;
+        };
+        let target_usable_mb: u64 = 11 * unit_mb;
+        let max_mb: u64 = 4 * unit_mb;
         let reserve_mb = gpu0_total - target_usable_mb;
         drop(probe);
 
         let engine = VulkanEngine::new(reserve_mb).expect("VulkanEngine::new");
         assert_eq!(engine.usable_vram_mb(0), target_usable_mb);
 
-        // 1. Admit 8 VMs at 2 GB min / 8 GB max (16 GB min <= 22 GB usable).
+        // 1. Admit 8 VMs at 1 unit min / 4 units max (8 units min <= 11 units usable).
         let mut ctx_ids = Vec::new();
         for i in 0..8 {
             let (cid, _, cur) = engine
-                .create_context(0, None, Some(2048), Some(8192))
+                .create_context(0, None, Some(unit_mb), Some(max_mb))
                 .unwrap_or_else(|e| panic!("VM {} should be admitted: {e}", i + 1));
-            assert_eq!(cur, 2048);
+            assert_eq!(cur, unit_mb);
             ctx_ids.push(cid);
         }
 
@@ -2420,29 +2429,29 @@ mod tests {
         let g0 = &telem[0];
         assert_eq!(g0.active_vms, 8);
         assert_eq!(g0.vram_usable_mb, target_usable_mb);
-        assert_eq!(g0.vram_reserved_min_mb, 8 * 2048);
-        assert_eq!(g0.vram_allocated_current_mb, 8 * 2048);
-        assert_eq!(g0.vram_burst_free_mb, 6 * 1024);
+        assert_eq!(g0.vram_reserved_min_mb, 8 * unit_mb);
+        assert_eq!(g0.vram_allocated_current_mb, 8 * unit_mb);
+        assert_eq!(g0.vram_burst_free_mb, 3 * unit_mb);
 
-        // 2. VM 1 bursts from 2 GB -> 8 GB using the 6 GB free burst pool.
-        let burst1 = engine.request_vram(ctx_ids[0], 8192).expect("VM 1 burst");
-        assert_eq!(burst1.current_mb, 8192);
-        assert_eq!(burst1.granted_mb, 6144);
+        // 2. VM 1 bursts from 1 unit -> 4 units using the 3-unit free burst pool.
+        let burst1 = engine.request_vram(ctx_ids[0], max_mb).expect("VM 1 burst");
+        assert_eq!(burst1.current_mb, max_mb);
+        assert_eq!(burst1.granted_mb, 3 * unit_mb);
         assert_eq!(burst1.reclaimed_from_peers_mb, 0);
 
         let g0 = &engine.telemetry()[0];
         assert_eq!(g0.vram_allocated_current_mb, target_usable_mb);
         assert_eq!(g0.vram_burst_free_mb, 0);
 
-        // 3. VM 2 requests 6 GB -> triggers reclaim from VM 1 (4 GB reclaimed).
-        let burst2 = engine.request_vram(ctx_ids[1], 6144).expect("VM 2 burst");
-        assert_eq!(burst2.current_mb, 6144);
-        assert_eq!(burst2.granted_mb, 4096);
-        assert_eq!(burst2.reclaimed_from_peers_mb, 4096);
+        // 3. VM 2 requests 3 units -> triggers reclaim from VM 1 (2 units reclaimed).
+        let burst2 = engine.request_vram(ctx_ids[1], 3 * unit_mb).expect("VM 2 burst");
+        assert_eq!(burst2.current_mb, 3 * unit_mb);
+        assert_eq!(burst2.granted_mb, 2 * unit_mb);
+        assert_eq!(burst2.reclaimed_from_peers_mb, 2 * unit_mb);
 
-        // Verify VM 1 was reclaimed to 4 GB and NO VM dropped below 2 GB min_mb.
+        // Verify VM 1 was reclaimed to 2 units and NO VM dropped below min_mb.
         let (vm1_min, vm1_max, vm1_cur) = engine.get_context_vram(ctx_ids[0]).unwrap();
-        assert_eq!((vm1_min, vm1_max, vm1_cur), (2048, 8192, 4096));
+        assert_eq!((vm1_min, vm1_max, vm1_cur), (unit_mb, max_mb, 2 * unit_mb));
         for &cid in &ctx_ids {
             let (mn, _mx, cur) = engine.get_context_vram(cid).unwrap();
             assert!(
@@ -2452,25 +2461,25 @@ mod tests {
         }
 
         // 4. Test explicit release_vram back toward min_mb.
-        let rel = engine.release_vram(ctx_ids[1], 2048).expect("VM 2 release");
-        assert_eq!(rel.current_mb, 2048);
+        let rel = engine.release_vram(ctx_ids[1], unit_mb).expect("VM 2 release");
+        assert_eq!(rel.current_mb, unit_mb);
 
-        // 5. Admit VMs 9, 10, 11 (total 11 * 2 GB = 22 GB <= 22 GB usable).
+        // 5. Admit VMs 9, 10, 11 (total 11 * unit_mb <= target_usable_mb).
         for i in 8..11 {
             let (cid, _, cur) = engine
-                .create_context(0, None, Some(2048), Some(8192))
+                .create_context(0, None, Some(unit_mb), Some(max_mb))
                 .unwrap_or_else(|e| panic!("VM {} should be admitted: {e}", i + 1));
-            assert_eq!(cur, 2048);
+            assert_eq!(cur, unit_mb);
             ctx_ids.push(cid);
         }
-        // Everyone must still be >= 2048 MiB and total allocated <= 22528 MiB.
+        // Everyone must still be >= unit_mb and total allocated <= target_usable_mb.
         for &cid in &ctx_ids {
             let (mn, _, cur) = engine.get_context_vram(cid).unwrap();
             assert_eq!(cur, mn);
         }
 
-        // 6. 12th VM (24 GB min > 22 GB usable) MUST be cleanly rejected!
-        let err12 = engine.create_context(0, None, Some(2048), Some(8192));
+        // 6. 12th VM (12 units min > 11 units usable) MUST be cleanly rejected!
+        let err12 = engine.create_context(0, None, Some(unit_mb), Some(max_mb));
         assert!(
             matches!(err12, Err(EngineError::InsufficientVram { .. })),
             "expected InsufficientVram for 12th VM, got {:?}",
