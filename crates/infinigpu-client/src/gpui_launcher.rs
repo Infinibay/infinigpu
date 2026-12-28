@@ -2577,7 +2577,24 @@ pub fn run_gpui_launcher(base_cfg: ClientConfig) -> Result<(), String> {
     let open_err: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
     let open_err_cb = Arc::clone(&open_err);
 
-    application().run(move |cx: &mut App| {
+    let app = application();
+    // Handle macOS Apple Events for `infinibay://` / `infinigpu://` URLs and `.infinibay` files.
+    app.on_open_urls(|urls| {
+        for url in urls {
+            let trimmed = url.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if let Ok(exe) = std::env::current_exe() {
+                let target = trimmed.strip_prefix("file://").unwrap_or(trimmed);
+                if let Err(e) = std::process::Command::new(&exe).arg(target).spawn() {
+                    log::warn!("Failed to spawn viewer for opened URL/file '{trimmed}': {e}");
+                }
+            }
+        }
+    });
+
+    app.run(move |cx: &mut App| {
         cx.on_window_closed(|cx, _window_id| {
             if cx.windows().is_empty() {
                 cx.quit();

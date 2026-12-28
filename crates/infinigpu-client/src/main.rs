@@ -199,7 +199,14 @@ pub fn run_headless(cfg: &ClientConfig) -> SessionReport {
 }
 
 fn main() -> ExitCode {
-    let args = CliArgs::parse();
+    // macOS LaunchServices / Finder may inject a `-psn_0_...` Process Serial Number argument
+    // when launching a `.app` bundle. Filter it out so `clap` never rejects Finder launches.
+    let filtered_args: Vec<std::ffi::OsString> = std::env::args_os()
+        .enumerate()
+        .filter(|(idx, arg)| *idx == 0 || !arg.to_string_lossy().starts_with("-psn_"))
+        .map(|(_, arg)| arg)
+        .collect();
+    let args = CliArgs::parse_from(filtered_args);
     let default_log = if args.json { "warn" } else { "info" };
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or(default_log))
         .format_timestamp_millis()

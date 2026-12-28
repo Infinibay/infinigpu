@@ -242,16 +242,54 @@ build_dmg() {
 
   sed "s/__VERSION__/${VERSION}/g" "${PKG_DIR}/macos/Info.plist.in" > "${app_dir}/Contents/Info.plist"
 
-  # Embed libusb dylib if dynamically linked (e.g. from Homebrew)
+  # Embed any non-system dylibs if dynamically linked (e.g. from Homebrew)
   local libusb_path
   libusb_path="$(otool -L "$bin_dst" | awk '/libusb-1\.0.*\.dylib/ {print $1; exit}')"
   if [[ -n "$libusb_path" && -f "$libusb_path" ]]; then
     local base
     base="$(basename "$libusb_path")"
     cp "$libusb_path" "${app_dir}/Contents/Frameworks/${base}"
+    chmod 0755 "${app_dir}/Contents/Frameworks/${base}"
     install_name_tool -id "@executable_path/../Frameworks/${base}" "${app_dir}/Contents/Frameworks/${base}"
     install_name_tool -change "$libusb_path" "@executable_path/../Frameworks/${base}" "$bin_dst"
   fi
+
+  echo "==> Checking macOS dynamic library dependencies..."
+  if [[ "$UNIVERSAL_MAC" == "true" ]]; then
+    for slice in arm64 x86_64; do
+      echo "  [otool -arch ${slice} -L]"
+      otool -arch "$slice" -L "$bin_dst"
+      if otool -arch "$slice" -L "$bin_dst" | grep -qE '/opt/homebrew|/usr/local'; then
+        echo "ERROR: Unbundled Homebrew/local dylib found in ${slice} slice!" >&2
+        return 1
+      fi
+    done
+  else
+    otool -L "$bin_dst"
+    if otool -L "$bin_dst" | grep -qE '/opt/homebrew|/usr/local'; then
+      echo "ERROR: Unbundled Homebrew/local dylib found in binary!" >&2
+      return 1
+    fi
+  fi
+
+  # Strip extended attributes and code-sign the entire .app bundle.
+  # CRITICAL on Apple Silicon (arm64): lipo / install_name_tool invalidate Mach-O
+  # signatures, and macOS immediately SIGKILLs binaries with invalid signatures.
+  xattr -cr "$app_dir" 2>/dev/null || true
+  local sign_id="${APPLE_SIGNING_IDENTITY:--}"
+  echo "==> Code-signing ${app_dir} (identity: ${sign_id})..."
+  if compgen -G "${app_dir}/Contents/Frameworks/*.dylib" >/dev/null 2>&1; then
+    for dylib in "${app_dir}/Contents/Frameworks/"*.dylib; do
+      codesign --force --sign "$sign_id" "$dylib"
+    done
+  fi
+  codesign --force --deep --sign "$sign_id" "$app_dir"
+  codesign --verify --deep --strict --verbose=2 "$app_dir"
+
+  # Smoke-test the signed binary directly on the build runner
+  echo "==> Smoke-testing signed macOS bundle binary..."
+  "$bin_dst" --version
+  "$bin_dst" -psn_0_123456 --version
 
   out_dmg="${DIST_DIR}/Infinibay-Client-${VERSION}.dmg"
   rm -f "$out_dmg"

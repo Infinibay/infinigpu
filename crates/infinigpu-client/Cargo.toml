@@ -44,6 +44,7 @@ gpui_platform = "0.3"
 winit = { version = "0.30", default-features = false, features = ["rwh_06"] }
 softbuffer = "0.4"
 gpui_platform = "0.3"
+rusb = { version = "0.9", features = ["vendored"] }
 
 [package.metadata.deb]
 name = "infinibay-client"
