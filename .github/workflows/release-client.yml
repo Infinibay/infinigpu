@@ -1,0 +1,240 @@
+name: Build & Publish Infinibay Client
+
+on:
+  push:
+    tags:
+      - 'v*.*.*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag to publish (defaults to current tag or v0.1.0)'
+        required: false
+        default: ''
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    name: Build (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    permissions:
+      contents: read
+      id-token: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            platform: linux
+          - os: windows-latest
+            platform: windows
+          - os: macos-latest
+            platform: macos
+
+    steps:
+      - name: Checkout infinigpu
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.platform == 'macos' && 'aarch64-apple-darwin,x86_64-apple-darwin' || '' }}
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      # --- Linux (ubuntu-24.04): .deb + .AppImage ---
+      - name: Install Linux dependencies
+        if: matrix.platform == 'linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config cmake nasm file curl \
+            libasound2-dev libusb-1.0-0-dev libusbredirhost-dev \
+            libwayland-dev libx11-dev libxkbcommon-dev libxkbcommon-x11-dev \
+            libxcb1-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev \
+            libfontconfig1-dev libvulkan-dev
+
+      - name: Install appimagetool
+        if: matrix.platform == 'linux'
+        run: |
+          curl -fsSL -o /tmp/appimagetool \
+            https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-x86_64.AppImage
+          chmod +x /tmp/appimagetool
+          sudo mv /tmp/appimagetool /usr/local/bin/appimagetool
+
+      - name: Build Linux .deb and .AppImage
+        if: matrix.platform == 'linux'
+        env:
+          APPIMAGE_EXTRACT_AND_RUN: '1'
+        run: |
+          set -euo pipefail
+          rm -f "$HOME/.cargo/bin/cargo-deb"
+          cargo build --release -p infinigpu-client
+          ./scripts/build-packages.sh --skip-build deb appimage
+          test -s target/release/infinigpu-client
+          ls -lh dist/*.deb dist/*.AppImage
+          APPIMAGE_BYTES="$(stat -c%s dist/*.AppImage)"
+          if [ "$APPIMAGE_BYTES" -lt 5000000 ]; then
+            echo "ERROR: AppImage too small (${APPIMAGE_BYTES} bytes)" >&2
+            exit 1
+          fi
+
+      # --- Windows (windows-latest): .exe Inno Setup + portable .zip ---
+      - name: Ensure Windows build tools (Inno Setup, NASM)
+        if: matrix.platform == 'windows'
+        shell: pwsh
+        run: |
+          if (-not (Test-Path "C:\Program Files (x86)\Inno Setup 6\ISCC.exe")) {
+            choco install innosetup -y --no-progress
+          }
+          if (-not (Get-Command nasm -ErrorAction SilentlyContinue)) {
+            choco install nasm -y --no-progress
+            if (Test-Path "C:\Program Files\NASM") {
+              echo "C:\Program Files\NASM" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+            }
+          }
+
+      - name: Build Windows binary and packages
+        if: matrix.platform == 'windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          cargo build --release -p infinigpu-client
+          $versionLine = Select-String -Path "Cargo.toml" -Pattern '^version\s*=\s*"([^"]+)"' | Select-Object -First 1
+          $version = $versionLine.Matches.Groups[1].Value
+          $distDir = Join-Path $PWD "dist"
+          $binPath = Join-Path $PWD "target\release\infinigpu-client.exe"
+          $issPath = Join-Path $PWD "packaging\windows\infinigpu-client.iss"
+          New-Item -ItemType Directory -Force -Path $distDir | Out-Null
+
+          $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+          if (-not (Test-Path $iscc)) { $iscc = (Get-Command ISCC.exe).Source }
+          & $iscc "/DAppVersion=$version" "/DBinPath=$binPath" "/DOutputDir=$distDir" $issPath
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          Compress-Archive -Path $binPath -DestinationPath (Join-Path $distDir "Infinibay-Client-$version-win-x64-portable.zip") -Force
+          Get-ChildItem $distDir
+
+      # --- macOS (macos-latest): universal (aarch64 + x86_64) .dmg ---
+      - name: Install macOS build dependencies
+        if: matrix.platform == 'macos'
+        run: brew install nasm
+
+      - name: Build macOS universal .dmg
+        if: matrix.platform == 'macos'
+        run: ./scripts/build-packages.sh --universal dmg
+
+      - name: Upload built packages
+        uses: actions/upload-artifact@v4
+        with:
+          name: infinibay-client-${{ matrix.platform }}
+          path: |
+            dist/*
+            !dist/SHA256SUMS
+          if-no-files-found: error
+
+  publish:
+    name: Publish to GitHub Release & Railway Bucket
+    needs: build
+    runs-on: ubuntu-24.04
+    if: startsWith(github.ref, 'refs/tags/v') || inputs.tag != ''
+    permissions:
+      contents: write
+
+    steps:
+      - name: Download all platform artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: dist
+          pattern: infinibay-client-*
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS
+        run: |
+          set -euo pipefail
+          cd dist
+          rm -f infinibay-client-SHA256SUMS.txt
+          sha256sum * > infinibay-client-SHA256SUMS.txt
+          ls -lh
+          cat infinibay-client-SHA256SUMS.txt
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TARGET_TAG: ${{ inputs.tag != '' && inputs.tag || github.ref_name }}
+        run: |
+          set -euo pipefail
+          if gh release view "$TARGET_TAG" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
+            gh release upload "$TARGET_TAG" dist/* --clobber --repo "${GITHUB_REPOSITORY}"
+          else
+            gh release create "$TARGET_TAG" dist/* \
+              --title "Infinibay Client ${TARGET_TAG}" \
+              --generate-notes \
+              --repo "${GITHUB_REPOSITORY}"
+          fi
+
+      - name: Upload client packages to Railway S3 Bucket (infinibay-media)
+        env:
+          AWS_ENDPOINT_URL: ${{ secrets.MEDIA_S3_ENDPOINT }}
+          AWS_ACCESS_KEY_ID: ${{ secrets.MEDIA_S3_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.MEDIA_S3_SECRET_ACCESS_KEY }}
+          AWS_DEFAULT_REGION: ${{ secrets.MEDIA_S3_REGION }}
+          MEDIA_S3_BUCKET: ${{ secrets.MEDIA_S3_BUCKET }}
+          TARGET_TAG: ${{ inputs.tag != '' && inputs.tag || github.ref_name }}
+        run: |
+          set -euo pipefail
+          if [[ -z "${MEDIA_S3_BUCKET:-}" || -z "${AWS_ENDPOINT_URL:-}" ]]; then
+            echo "MEDIA_S3_* secrets not configured; skipping Railway bucket upload."
+            exit 0
+          fi
+          pip install --quiet boto3
+          python3 - <<'PY'
+          import glob, json, os, boto3
+          from botocore.config import Config
+
+          bucket = os.environ["MEDIA_S3_BUCKET"]
+          tag = os.environ["TARGET_TAG"]
+          s3 = boto3.client(
+              "s3",
+              endpoint_url=os.environ["AWS_ENDPOINT_URL"],
+              region_name=os.environ.get("AWS_DEFAULT_REGION", "auto"),
+              config=Config(s3={"addressing_style": "virtual"}),
+          )
+
+          dist = "dist"
+          latest_map = {
+              "*-win-x64.exe": ("Infinibay-Client-win-x64.exe", "application/vnd.microsoft.portable-executable"),
+              "*-win-x64-portable.zip": ("Infinibay-Client-win-x64-portable.zip", "application/zip"),
+              "*.dmg": ("Infinibay-Client-macos-universal.dmg", "application/x-apple-diskimage"),
+              "*.AppImage": ("Infinibay-Client-linux-x86_64.AppImage", "application/octet-stream"),
+              "*_amd64.deb": ("infinibay-client-linux-amd64.deb", "application/vnd.debian.binary-package"),
+              "infinibay-client-SHA256SUMS.txt": ("SHA256SUMS.txt", "text/plain; charset=utf-8"),
+          }
+
+          manifest = {"tag": tag, "files": {}}
+          for pattern, (canonical, ctype) in latest_map.items():
+              matches = sorted(glob.glob(os.path.join(dist, pattern)))
+              if not matches:
+                  print(f"WARN: no match for {pattern}")
+                  continue
+              src = matches[0]
+              fname = os.path.basename(src)
+              for key in [f"downloads/client/{tag}/{fname}", f"downloads/client/latest/{canonical}"]:
+                  s3.upload_file(src, bucket, key, ExtraArgs={"ContentType": ctype, "CacheControl": "public, max-age=3600"})
+                  print(f"Uploaded s3://{bucket}/{key} ({os.path.getsize(src)} bytes)")
+              manifest["files"][canonical] = {"original": fname, "size": os.path.getsize(src)}
+
+          s3.put_object(
+              Bucket=bucket,
+              Key="downloads/client/latest.json",
+              Body=json.dumps(manifest, indent=2).encode("utf-8"),
+              ContentType="application/json; charset=utf-8",
+              CacheControl="public, max-age=60",
+          )
+          print("Updated downloads/client/latest.json:", json.dumps(manifest))
+          PY
