@@ -1,4 +1,5 @@
 use crate::cli::ClientConfig;
+use crate::config::{load_saved_config, update_saved_config, SavedDisplayResolution};
 use crate::dialogs::{pick_file, pick_usb_action, UsbPickerChoice};
 use crate::files::upload_path;
 use crate::grab::{KeyboardGrabber, GRAB_RELEASE_HINT};
@@ -48,6 +49,22 @@ enum ResolutionMode {
     Fixed900p,
     Fixed1080p,
     Fixed1440p,
+    FixedCustom(u16, u16),
+}
+
+impl ResolutionMode {
+    fn from_saved(res: SavedDisplayResolution) -> Self {
+        match res.sanitized() {
+            SavedDisplayResolution::Auto => Self::Auto,
+            SavedDisplayResolution::Fixed { width, height } => match (width, height) {
+                (1280, 720) => Self::Fixed720p,
+                (1600, 900) => Self::Fixed900p,
+                (1920, 1080) => Self::Fixed1080p,
+                (2560, 1440) => Self::Fixed1440p,
+                (w, h) => Self::FixedCustom(w, h),
+            },
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -86,12 +103,14 @@ pub struct ViewerController {
     modifiers: ModifiersState,
     grabber: KeyboardGrabber,
     base_title: String,
+    vm_id: String,
     from_launcher: bool,
     bar_visible: bool,
     bar_pinned: bool,
     cursor_pos: (f64, f64),
     resolution_mode: ResolutionMode,
     pending_auto_resize: Option<(Instant, u16, u16)>,
+    last_windowed_size: Option<(u16, u16)>,
     is_fullscreen: bool,
     remote_cursor: Option<CustomCursor>,
     remote_cursor_visible: bool,
@@ -104,16 +123,31 @@ pub struct ViewerController {
 
 impl ViewerController {
     pub fn start(
-        cfg: ClientConfig,
+        mut cfg: ClientConfig,
         from_launcher: bool,
         signal_fn: Arc<dyn Fn(ViewerSignal) + Send + Sync>,
     ) -> Result<Self, String> {
+        let saved_cfg = load_saved_config();
+        let explicit_cli_size = cfg.width.zip(cfg.height);
+        let saved_res = if explicit_cli_size.is_some() {
+            SavedDisplayResolution::Auto
+        } else {
+            saved_cfg.resolved_display_resolution(&cfg.vm_id)
+        };
+        let resolution_mode = ResolutionMode::from_saved(saved_res);
+        let (init_w, init_h) = explicit_cli_size
+            .or_else(|| saved_res.fixed_dimensions())
+            .or_else(|| saved_cfg.saved_window_size())
+            .unwrap_or((1280, 720));
+        if cfg.width.is_none() || cfg.height.is_none() {
+            cfg.width = Some(init_w);
+            cfg.height = Some(init_h);
+        }
+
+        let vm_id = cfg.vm_id.clone();
         let mic_enabled = cfg.mic_enabled;
         let stop_flag = Arc::new(AtomicBool::new(false));
-        let shared = Arc::new(SharedGuiState::new(
-            cfg.width.unwrap_or(1280),
-            cfg.height.unwrap_or(720),
-        ));
+        let shared = Arc::new(SharedGuiState::new(init_w, init_h));
 
         let base_title = format!("Infinibay Client - Connecting to {}...", cfg.endpoint());
         log::info!(
@@ -154,12 +188,16 @@ impl ViewerController {
             modifiers: ModifiersState::empty(),
             grabber: KeyboardGrabber::new(),
             base_title,
+            vm_id,
             from_launcher,
             bar_visible: false,
-            bar_pinned: false,
+            bar_pinned: saved_cfg.toolbar_pinned,
             cursor_pos: (0.0, 100.0),
-            resolution_mode: ResolutionMode::Auto,
-            pending_auto_resize: None,
+            resolution_mode,
+            pending_auto_resize: saved_res
+                .fixed_dimensions()
+                .map(|(w, h)| (Instant::now(), w, h)),
+            last_windowed_size: saved_cfg.saved_window_size(),
             is_fullscreen: false,
             remote_cursor: None,
             remote_cursor_visible: true,
@@ -407,14 +445,40 @@ impl ViewerController {
     }
 
     fn set_fixed_resolution(&mut self, mode: ResolutionMode, width: u16, height: u16) {
+        let (w, h) = clamp_even_dimensions(width as u32, height as u32);
         self.resolution_mode = mode;
         self.pending_auto_resize = None;
-        self.send_input(InputEvent::Resize { width, height });
+        self.send_input(InputEvent::Resize {
+            width: w,
+            height: h,
+        });
+        let vm_id = self.vm_id.clone();
+        let _ = thread::Builder::new()
+            .name("infinigpu-save-cfg".into())
+            .spawn(move || {
+                update_saved_config(|saved| {
+                    saved.set_display_resolution(
+                        &vm_id,
+                        SavedDisplayResolution::Fixed {
+                            width: w,
+                            height: h,
+                        },
+                    );
+                });
+            });
     }
 
     fn enable_auto_resolution(&mut self, window: &Window) {
         self.resolution_mode = ResolutionMode::Auto;
         self.pending_auto_resize = None;
+        let vm_id = self.vm_id.clone();
+        let _ = thread::Builder::new()
+            .name("infinigpu-save-cfg".into())
+            .spawn(move || {
+                update_saved_config(|saved| {
+                    saved.set_display_resolution(&vm_id, SavedDisplayResolution::Auto);
+                });
+            });
         let logical = window.inner_size().to_logical::<u32>(window.scale_factor());
         if logical.width > 0 && logical.height > 0 {
             let (w, h) = clamp_even_dimensions(logical.width, logical.height);
@@ -608,15 +672,21 @@ impl ViewerController {
     pub fn handle_window_event(&mut self, event: &WindowEvent, window: &Window) -> ViewerAction {
         match event {
             WindowEvent::CloseRequested => {
+                if let Some((w, h)) = self.last_windowed_size {
+                    update_saved_config(|saved| saved.set_window_size(w, h));
+                }
                 self.release_grab(Some(window));
                 self.stop_flag.store(true, Ordering::Relaxed);
                 ViewerAction::ExitClosed
             }
             WindowEvent::Resized(new_size) => {
                 if new_size.width > 0 && new_size.height > 0 {
+                    let logical = new_size.to_logical::<u32>(window.scale_factor());
+                    let (w, h) = clamp_even_dimensions(logical.width, logical.height);
+                    if !self.is_fullscreen && w >= 640 && h >= 360 {
+                        self.last_windowed_size = Some((w, h));
+                    }
                     if self.resolution_mode == ResolutionMode::Auto {
-                        let logical = new_size.to_logical::<u32>(window.scale_factor());
-                        let (w, h) = clamp_even_dimensions(logical.width, logical.height);
                         self.pending_auto_resize =
                             Some((Instant::now() + AUTO_RESIZE_DEBOUNCE, w, h));
                     }
@@ -1422,8 +1492,17 @@ pub fn run_gui(cfg: ClientConfig) -> Result<SessionReport, String> {
         let _ = proxy.send_event(sig);
     });
 
-    let init_w = cfg.width.unwrap_or(1280) as u32;
-    let init_h = cfg.height.unwrap_or(720) as u32;
+    let saved_cfg = load_saved_config();
+    let explicit_cli_size = cfg.width.zip(cfg.height);
+    let saved_res = if explicit_cli_size.is_some() {
+        SavedDisplayResolution::Auto
+    } else {
+        saved_cfg.resolved_display_resolution(&cfg.vm_id)
+    };
+    let (init_w, init_h) = explicit_cli_size
+        .or_else(|| saved_cfg.saved_window_size())
+        .or_else(|| saved_res.fixed_dimensions())
+        .unwrap_or((1280, 720));
     let viewer = ViewerController::start(cfg, false, signal_fn)?;
 
     let mut app = StandaloneGuiApp {
@@ -1431,8 +1510,8 @@ pub fn run_gui(cfg: ClientConfig) -> Result<SessionReport, String> {
         surface: None,
         last_surface_size: (0, 0),
         viewer,
-        initial_width: init_w,
-        initial_height: init_h,
+        initial_width: init_w as u32,
+        initial_height: init_h as u32,
     };
 
     event_loop

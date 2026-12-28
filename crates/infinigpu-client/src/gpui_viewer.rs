@@ -1,6 +1,6 @@
 use crate::audio::{list_input_devices, list_output_devices};
 use crate::cli::ClientConfig;
-use crate::config::{load_saved_config, save_client_config};
+use crate::config::{load_saved_config, update_saved_config, SavedDisplayResolution};
 use crate::decoder::DecodedFrame;
 use crate::files::{
     upload_path_with_progress, DirShareEvent, DirShareWatcher, UploadProgress, FOLDER_TOO_LARGE_MSG,
@@ -457,6 +457,8 @@ struct GpuiViewer {
     host_display_aspect: f64,
     last_viewport_size: Option<(f32, f32)>,
     last_aspect_snap: Option<(f32, f32, Instant)>,
+    last_windowed_size: Arc<Mutex<Option<(u16, u16)>>>,
+    last_persisted_window_size: Option<(u16, u16)>,
     session_finished: bool,
 }
 
@@ -535,10 +537,84 @@ fn detect_display_geometry(window: &Window, cx: &App) -> (f64, Option<(f32, f32)
     (16.0 / 9.0, None)
 }
 
+/// Computes initial floating window dimensions (logical pixels) respecting explicit CLI
+/// dimensions, saved window size, saved locked resolution, and host display bounds.
+fn compute_initial_window_size(
+    cli_size: Option<(u16, u16)>,
+    saved_window_size: Option<(u16, u16)>,
+    locked_resolution: Option<(u16, u16)>,
+    primary_display_bounds: Option<(f64, f64)>,
+) -> (f32, f32) {
+    if let Some((w, h)) = cli_size {
+        return (w as f32, h as f32);
+    }
+
+    let host_aspect = primary_display_bounds
+        .filter(|&(dw, dh)| dw > 1.0 && dh > 1.0)
+        .map(|(dw, dh)| dw / dh)
+        .unwrap_or(16.0 / 9.0);
+    let (max_w, max_h) = primary_display_bounds
+        .filter(|&(dw, dh)| dw > 1.0 && dh > 1.0)
+        .map(|(dw, dh)| ((dw - 16.0).max(640.0), (dh - 48.0).max(360.0)))
+        .unwrap_or((3840.0, 2160.0));
+
+    let clamp_to_display = |target_w: f64, target_h: f64| -> (f32, f32) {
+        let aspect = (target_w / target_h.max(1.0)).clamp(0.5, 4.0);
+        let mut w = target_w.max(640.0);
+        let mut h = target_h.max(360.0);
+        if w > max_w {
+            w = max_w;
+            h = (w / aspect).round();
+        }
+        if h > max_h {
+            h = max_h;
+            w = (h * aspect).round();
+        }
+        (w.max(640.0) as f32, h.max(360.0) as f32)
+    };
+
+    if let Some((sw, sh)) = saved_window_size {
+        if let Some((lw, lh)) = locked_resolution {
+            // Preserve the locked resolution's aspect ratio while keeping the user's saved window width.
+            let locked_aspect = (lw as f64) / (lh.max(1) as f64);
+            let target_w = sw as f64;
+            let target_h = (target_w / locked_aspect).round();
+            return clamp_to_display(target_w, target_h);
+        }
+        return clamp_to_display(sw as f64, sh as f64);
+    }
+
+    if let Some((lw, lh)) = locked_resolution {
+        return clamp_to_display(lw as f64, lh as f64);
+    }
+
+    let w = 1280.0_f64.min(max_w);
+    let h = (w / host_aspect).round().max(480.0).min(max_h);
+    (w as f32, h as f32)
+}
+
+fn persist_display_resolution_async(vm_id: String, res: SavedDisplayResolution) {
+    let _ = thread::Builder::new()
+        .name("infinigpu-save-cfg".into())
+        .spawn(move || {
+            update_saved_config(|saved| saved.set_display_resolution(&vm_id, res));
+        });
+}
+
+fn persist_window_size_async(width: u16, height: u16) {
+    let _ = thread::Builder::new()
+        .name("infinigpu-save-cfg".into())
+        .spawn(move || {
+            update_saved_config(|saved| saved.set_window_size(width, height));
+        });
+}
+
 impl GpuiViewer {
     #[allow(clippy::too_many_arguments)]
     fn new(
         cfg: &ClientConfig,
+        initial_locked_resolution: Option<(u16, u16)>,
+        last_windowed_size: Arc<Mutex<Option<(u16, u16)>>>,
         shared: Arc<SharedGuiState>,
         stop_flag: Arc<AtomicBool>,
         input_tx: mpsc::Sender<InputEvent>,
@@ -629,6 +705,21 @@ impl GpuiViewer {
                                         width: w,
                                         height: h,
                                     });
+                                }
+                                // Persist debounced floating window size in Auto mode so
+                                // unexpected termination still remembers the last window size.
+                                if viewer.locked_resolution.is_none() {
+                                    let win_sz = viewer
+                                        .last_windowed_size
+                                        .lock()
+                                        .ok()
+                                        .and_then(|g| *g);
+                                    if let Some((ww, wh)) = win_sz {
+                                        if viewer.last_persisted_window_size != Some((ww, wh)) {
+                                            viewer.last_persisted_window_size = Some((ww, wh));
+                                            persist_window_size_async(ww, wh);
+                                        }
+                                    }
                                 }
                             } else {
                                 // Writer not connected yet; retry periodically (and on UpdateTitle).
@@ -744,11 +835,13 @@ impl GpuiViewer {
             scroll_accum_y: 0.0,
             pending_resize: None,
             last_sent_resize: None,
-            locked_resolution: None,
+            locked_resolution: initial_locked_resolution,
             last_observed_canvas: None,
             host_display_aspect: init_aspect,
             last_viewport_size: Some(init_vp_pair),
             last_aspect_snap: None,
+            last_windowed_size,
+            last_persisted_window_size: saved_cfg.saved_window_size(),
             session_finished: false,
         };
 
@@ -778,8 +871,12 @@ impl GpuiViewer {
             viewer.input_tx.clone(),
             Some(stylus_mapper),
         );
-        // Sync initial viewport size once connected (important on Wayland/Niri when opened tiled).
-        viewer.schedule_resize_from_window(window);
+        // Apply remembered locked resolution or sync initial viewport size once connected.
+        if let Some((lw, lh)) = viewer.locked_resolution {
+            viewer.send_resize_now(lw, lh);
+        } else {
+            viewer.schedule_resize_from_window(window);
+        }
         viewer
     }
 
@@ -823,10 +920,18 @@ impl GpuiViewer {
                     dirty = true;
                 }
                 ViewerSignal::UpdateTitle(title) => {
+                    let was_connected = self.connected;
                     if title.contains("Reconnecting") || title.contains("Connection failed") {
                         self.connected = false;
+                        self.last_sent_resize = None;
                     } else if !title.contains("Connecting") {
                         self.connected = true;
+                        // Re-apply locked resolution after initial connect or reconnect.
+                        if !was_connected {
+                            if let Some((lw, lh)) = self.locked_resolution {
+                                self.send_resize_now(lw, lh);
+                            }
+                        }
                         // Resync mute and mic flags after a fresh reconnect creates new audio handles.
                         if let Ok(guard) = self.shared.audio.lock() {
                             if let Some(audio) = guard.as_ref() {
@@ -1062,6 +1167,12 @@ impl GpuiViewer {
             self.last_viewport_size = Some((cur_w, cur_h));
             return;
         }
+        let (win_w, win_h) = clamp_even_dimensions(cur_w.round() as u32, cur_h.round() as u32);
+        if win_w >= 640 && win_h >= 360 {
+            if let Ok(mut g) = self.last_windowed_size.lock() {
+                *g = Some((win_w, win_h));
+            }
+        }
 
         let expected_h = (cur_w as f64 / aspect) as f32;
         if (cur_h - expected_h).abs() <= 2.0 {
@@ -1162,6 +1273,7 @@ impl GpuiViewer {
 
     fn enable_fit_window(&mut self, window: &mut Window, cx: &App) {
         self.locked_resolution = None;
+        persist_display_resolution_async(self.vm_id.clone(), SavedDisplayResolution::Auto);
         self.enforce_window_aspect_ratio(window, cx);
         if let Some((w, h)) = self.window_canvas_dimensions(window) {
             self.last_observed_canvas = Some((w, h));
@@ -1176,6 +1288,13 @@ impl GpuiViewer {
     fn set_locked_resolution(&mut self, width: u16, height: u16, window: &mut Window, cx: &App) {
         let (w, h) = clamp_even_dimensions(width as u32, height as u32);
         self.locked_resolution = Some((w, h));
+        persist_display_resolution_async(
+            self.vm_id.clone(),
+            SavedDisplayResolution::Fixed {
+                width: w,
+                height: h,
+            },
+        );
         self.enforce_window_aspect_ratio(window, cx);
         self.send_resize_now(w, h);
         self.show_toast(format!("Resolution set to {w}×{h}"));
@@ -1547,9 +1666,7 @@ impl GpuiViewer {
         let _ = thread::Builder::new()
             .name("infinigpu-save-cfg".into())
             .spawn(move || {
-                let mut saved = load_saved_config();
-                saved.toolbar_pinned = pinned;
-                save_client_config(&saved);
+                update_saved_config(|saved| saved.toolbar_pinned = pinned);
             });
         self.show_toast(if self.bar_pinned {
             "Toolbar pinned"
@@ -4409,11 +4526,23 @@ impl Render for GpuiViewer {
 
 /// Launches the GPUI GPU-accelerated viewer window and returns the full `SessionReport` on exit.
 pub fn run_gpui_viewer_with_report(cfg: ClientConfig) -> Result<SessionReport, String> {
+    let saved_cfg = load_saved_config();
+    let explicit_cli_size = cfg.width.zip(cfg.height);
+    let saved_window_size = saved_cfg.saved_window_size();
+    let initial_locked_resolution = if explicit_cli_size.is_some() {
+        None
+    } else {
+        saved_cfg
+            .resolved_display_resolution(&cfg.vm_id)
+            .fixed_dimensions()
+    };
+    let (stream_init_w, stream_init_h) = explicit_cli_size
+        .or(initial_locked_resolution)
+        .or(saved_window_size)
+        .unwrap_or((1280, 720));
+
     let stop_flag = Arc::new(AtomicBool::new(false));
-    let shared = Arc::new(SharedGuiState::new(
-        cfg.width.unwrap_or(1280),
-        cfg.height.unwrap_or(720),
-    ));
+    let shared = Arc::new(SharedGuiState::new(stream_init_w, stream_init_h));
 
     let (input_tx, input_rx) = mpsc::channel::<InputEvent>();
     let (usb_cmd_tx, usb_cmd_rx) = mpsc::channel::<UsbCommand>();
@@ -4429,7 +4558,11 @@ pub fn run_gpui_viewer_with_report(cfg: ClientConfig) -> Result<SessionReport, S
 
     let worker_shared = Arc::clone(&shared);
     let worker_stop = Arc::clone(&stop_flag);
-    let worker_cfg = cfg.clone();
+    let mut worker_cfg = cfg.clone();
+    if worker_cfg.width.is_none() || worker_cfg.height.is_none() {
+        worker_cfg.width = Some(stream_init_w);
+        worker_cfg.height = Some(stream_init_h);
+    }
     let signal_wakeup = Arc::clone(&wakeup);
     let signal_fn: Arc<dyn Fn(ViewerSignal) + Send + Sync> = Arc::new(move |sig| {
         let _ = signal_tx.send(sig);
@@ -4457,6 +4590,8 @@ pub fn run_gpui_viewer_with_report(cfg: ClientConfig) -> Result<SessionReport, S
     let shared_for_app = Arc::clone(&shared);
     let stop_on_close = Arc::clone(&stop_flag);
     let cfg_for_app = cfg.clone();
+    let last_windowed_size = Arc::new(Mutex::new(saved_window_size));
+    let last_windowed_size_for_app = Arc::clone(&last_windowed_size);
 
     application().run(move |cx: &mut App| {
         cx.on_window_closed(move |cx, _window_id| {
@@ -4467,27 +4602,16 @@ pub fn run_gpui_viewer_with_report(cfg: ClientConfig) -> Result<SessionReport, S
         })
         .detach();
 
-        let (init_w, init_h) = match (cfg_for_app.width, cfg_for_app.height) {
-            (Some(w), Some(h)) => (w as f32, h as f32),
-            _ => {
-                let aspect = cx
-                    .primary_display()
-                    .map(|d| {
-                        let b = d.bounds();
-                        let dw = f32::from(b.size.width) as f64;
-                        let dh = f32::from(b.size.height) as f64;
-                        if dw > 1.0 && dh > 1.0 {
-                            dw / dh
-                        } else {
-                            16.0 / 9.0
-                        }
-                    })
-                    .unwrap_or(16.0 / 9.0);
-                let w = 1280.0_f64;
-                let h = (w / aspect).round().max(480.0);
-                (w as f32, h as f32)
-            }
-        };
+        let primary_bounds = cx.primary_display().map(|d| {
+            let b = d.bounds();
+            (f32::from(b.size.width) as f64, f32::from(b.size.height) as f64)
+        });
+        let (init_w, init_h) = compute_initial_window_size(
+            explicit_cli_size,
+            saved_window_size,
+            initial_locked_resolution,
+            primary_bounds,
+        );
         let bounds = Bounds::centered(None, size(px(init_w), px(init_h)), cx);
         let options = WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
@@ -4510,12 +4634,15 @@ pub fn run_gpui_viewer_with_report(cfg: ClientConfig) -> Result<SessionReport, S
             .and_then(|mut g| g.take());
         let cfg_c = cfg_for_app.clone();
         let wakeup_c = Arc::clone(&wakeup_for_app);
+        let last_win_c = Arc::clone(&last_windowed_size_for_app);
 
         cx.open_window(options, move |window, cx| {
             cx.new(|cx| {
                 let rx = rx_opt.unwrap_or_else(|| mpsc::channel().1);
                 GpuiViewer::new(
                     &cfg_c,
+                    initial_locked_resolution,
+                    last_win_c,
                     shared_c,
                     stop_c,
                     input_tx_c,
@@ -4531,6 +4658,10 @@ pub fn run_gpui_viewer_with_report(cfg: ClientConfig) -> Result<SessionReport, S
 
         cx.activate(true);
     });
+
+    if let Some((w, h)) = last_windowed_size.lock().ok().and_then(|g| *g) {
+        update_saved_config(|saved| saved.set_window_size(w, h));
+    }
 
     let report = runtime_on_close
         .lock()
@@ -4624,5 +4755,41 @@ mod tests {
         assert_eq!(gpui_key_to_xt_scancode("numpadenter"), Some(0x9C));
         assert_eq!(gpui_key_to_xt_scancode("numpaddivide"), Some(0xB5));
         assert_eq!(gpui_key_to_xt_scancode("printscreen"), Some(0xB7));
+    }
+
+    #[test]
+    fn compute_initial_window_size_restores_saved_and_clamps_to_display() {
+        // Explicit CLI dimensions always take priority.
+        assert_eq!(
+            compute_initial_window_size(
+                Some((1600, 900)),
+                Some((1920, 1080)),
+                Some((2560, 1440)),
+                Some((1920.0, 1080.0)),
+            ),
+            (1600.0, 900.0)
+        );
+
+        // Saved floating window size is restored when within display bounds.
+        assert_eq!(
+            compute_initial_window_size(None, Some((1600, 900)), None, Some((2560.0, 1440.0))),
+            (1600.0, 900.0)
+        );
+
+        // Saved locked 4K resolution scales proportionally to fit inside a 1920x1080 display.
+        let (w, h) = compute_initial_window_size(
+            None,
+            None,
+            Some((3840, 2160)),
+            Some((1920.0, 1080.0)),
+        );
+        assert!(w <= 1904.0 && h <= 1032.0);
+        assert!(((w as f64 / h as f64) - (16.0 / 9.0)).abs() < 0.02);
+
+        // Fallback default when nothing is saved is 1280x720 on 16:9.
+        assert_eq!(
+            compute_initial_window_size(None, None, None, Some((1920.0, 1080.0))),
+            (1280.0, 720.0)
+        );
     }
 }
