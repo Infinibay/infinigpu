@@ -1520,3 +1520,115 @@ pub fn run_gui(cfg: ClientConfig) -> Result<SessionReport, String> {
 
     Ok(app.viewer.stop_and_join())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use winit::keyboard::NativeKeyCode;
+
+    #[test]
+    fn resolution_mode_from_saved_maps_presets_and_custom() {
+        assert_eq!(
+            ResolutionMode::from_saved(SavedDisplayResolution::Auto),
+            ResolutionMode::Auto
+        );
+        assert_eq!(
+            ResolutionMode::from_saved(SavedDisplayResolution::Fixed {
+                width: 1280,
+                height: 720
+            }),
+            ResolutionMode::Fixed720p
+        );
+        assert_eq!(
+            ResolutionMode::from_saved(SavedDisplayResolution::Fixed {
+                width: 1600,
+                height: 900
+            }),
+            ResolutionMode::Fixed900p
+        );
+        assert_eq!(
+            ResolutionMode::from_saved(SavedDisplayResolution::Fixed {
+                width: 1920,
+                height: 1080
+            }),
+            ResolutionMode::Fixed1080p
+        );
+        assert_eq!(
+            ResolutionMode::from_saved(SavedDisplayResolution::Fixed {
+                width: 2560,
+                height: 1440
+            }),
+            ResolutionMode::Fixed1440p
+        );
+        assert_eq!(
+            ResolutionMode::from_saved(SavedDisplayResolution::Fixed {
+                width: 1366,
+                height: 768
+            }),
+            ResolutionMode::FixedCustom(1366, 768)
+        );
+    }
+
+    #[test]
+    fn physical_key_to_xt_scancode_maps_standard_extended_and_native_keys() {
+        assert_eq!(
+            physical_key_to_xt_scancode(PhysicalKey::Code(KeyCode::Escape)),
+            Some(0x01)
+        );
+        assert_eq!(
+            physical_key_to_xt_scancode(PhysicalKey::Code(KeyCode::KeyA)),
+            Some(0x1E)
+        );
+        assert_eq!(
+            physical_key_to_xt_scancode(PhysicalKey::Code(KeyCode::Enter)),
+            Some(0x1C)
+        );
+        assert_eq!(
+            physical_key_to_xt_scancode(PhysicalKey::Code(KeyCode::Space)),
+            Some(0x39)
+        );
+        assert_eq!(
+            physical_key_to_xt_scancode(PhysicalKey::Code(KeyCode::F12)),
+            Some(0x58)
+        );
+        // Extended 0xE0 keys have bit 7 (0x80) set
+        assert_eq!(
+            physical_key_to_xt_scancode(PhysicalKey::Code(KeyCode::ControlRight)),
+            Some(0x9D)
+        );
+        assert_eq!(
+            physical_key_to_xt_scancode(PhysicalKey::Code(KeyCode::AltRight)),
+            Some(0xB8)
+        );
+        assert_eq!(
+            physical_key_to_xt_scancode(PhysicalKey::Code(KeyCode::ArrowUp)),
+            Some(0xC8)
+        );
+        assert_eq!(
+            physical_key_to_xt_scancode(PhysicalKey::Code(KeyCode::ArrowDown)),
+            Some(0xD0)
+        );
+        assert_eq!(
+            physical_key_to_xt_scancode(PhysicalKey::Code(KeyCode::Delete)),
+            Some(0xD3)
+        );
+        assert_eq!(
+            physical_key_to_xt_scancode(PhysicalKey::Code(KeyCode::NumpadEnter)),
+            Some(0x9C)
+        );
+
+        // Native fallbacks
+        assert_eq!(
+            physical_key_to_xt_scancode(PhysicalKey::Unidentified(NativeKeyCode::Unidentified)),
+            None
+        );
+        assert_eq!(
+            physical_key_to_xt_scancode(PhysicalKey::Unidentified(NativeKeyCode::Windows(0x42))),
+            Some(0x42)
+        );
+        assert_eq!(
+            physical_key_to_xt_scancode(PhysicalKey::Unidentified(NativeKeyCode::Xkb(0x21))),
+            Some(0x21)
+        );
+    }
+}

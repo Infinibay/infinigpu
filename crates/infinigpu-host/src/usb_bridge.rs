@@ -585,4 +585,61 @@ mod tests {
         qemu_thread.join().unwrap();
         let _ = std::fs::remove_dir_all(&tmp_dir);
     }
+
+    #[test]
+    fn usb_bridge_rejects_invalid_slots_and_missing_sockets() {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "infinigpu-usb-err-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+
+        let tcp_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = tcp_listener.local_addr().unwrap();
+        let _client_tcp = TcpStream::connect(addr).unwrap();
+        let (server_tcp, _) = tcp_listener.accept().unwrap();
+
+        let writer = Arc::new(Mutex::new(StreamWriter::Plain(server_tcp)));
+        let seq = Arc::new(AtomicU32::new(1));
+        let mut session = UsbRedirSession::with_dbus_dir(
+            "vm-missing".into(),
+            tmp_dir.clone(),
+            writer,
+            seq,
+        );
+
+        // Slot >= MAX_USB_SLOTS returns Error
+        let bad_slot = session.handle_control(UsbRedirControl {
+            slot: 9,
+            action: UsbRedirAction::Attach,
+            vendor_id: None,
+            product_id: None,
+            label: None,
+        });
+        assert_eq!(bad_slot.action, UsbRedirAction::Error);
+
+        // Missing QEMU Unix socket returns Error
+        let missing = session.handle_control(UsbRedirControl {
+            slot: 0,
+            action: UsbRedirAction::Attach,
+            vendor_id: Some(0x1111),
+            product_id: Some(0x2222),
+            label: None,
+        });
+        assert_eq!(missing.action, UsbRedirAction::Error);
+
+        // Sending data or detaching an unattached slot is a safe no-op / Ack
+        session.handle_data(0, b"orphan");
+        let det = session.handle_control(UsbRedirControl {
+            slot: 0,
+            action: UsbRedirAction::Detach,
+            vendor_id: None,
+            product_id: None,
+            label: None,
+        });
+        assert_eq!(det.action, UsbRedirAction::Ack);
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
 }

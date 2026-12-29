@@ -349,21 +349,7 @@ impl LauncherApp {
     }
 
     fn toggle_usb(&mut self, vid: u16, pid: u16) {
-        if let Some(pos) = self
-            .selected_usb
-            .iter()
-            .position(|&(v, p)| v == vid && p == pid)
-        {
-            self.selected_usb.remove(pos);
-            self.info_message = None;
-        } else if self.selected_usb.len() < MAX_USB_SLOTS {
-            self.selected_usb.push((vid, pid));
-            self.info_message = None;
-        } else {
-            self.info_message = Some(format!(
-                "Maximum {MAX_USB_SLOTS} USB devices can be redirected at once."
-            ));
-        }
+        self.info_message = toggle_usb_selection(&mut self.selected_usb, vid, pid);
         self.request_redraw();
     }
 
@@ -1709,7 +1695,6 @@ fn read_clipboard_text() -> Option<String> {
 pub(crate) fn spawn_gpui_viewer_process(
     cfg: &ClientConfig,
 ) -> Result<(std::process::Child, PathBuf), String> {
-    use infinigpu_proto::ConnectionFile;
     use std::io::Write;
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::time::{SystemTime, UNIX_EPOCH};
@@ -1733,20 +1718,7 @@ pub(crate) fn spawn_gpui_viewer_process(
         seq
     ));
 
-    let conn_file = ConnectionFile {
-        version: ConnectionFile::CURRENT_VERSION,
-        file_type: ConnectionFile::TYPE_CONNECT.to_string(),
-        host: cfg.host.clone(),
-        port: cfg.port,
-        vm_id: cfg.vm_id.clone(),
-        vm_name: cfg.vm_name.clone(),
-        tls: !cfg.allow_plaintext,
-        ticket: cfg.ticket.clone(),
-        expires_at: None,
-        delete_after_open: true,
-        server_url: cfg.initial_server_url.clone(),
-        auth_token: cfg.api_auth_token.clone(),
-    };
+    let conn_file = build_viewer_connection_file(cfg);
     let payload =
         serde_json::to_vec(&conn_file).map_err(|e| format!("serialize connection file: {e}"))?;
 
@@ -1817,4 +1789,107 @@ pub fn run_launcher(base_cfg: ClientConfig) -> Result<(), String> {
         let _ = viewer.stop_and_join();
     }
     Ok(())
+}
+
+fn toggle_usb_selection(selected: &mut Vec<(u16, u16)>, vid: u16, pid: u16) -> Option<String> {
+    if let Some(pos) = selected.iter().position(|&(v, p)| v == vid && p == pid) {
+        selected.remove(pos);
+        None
+    } else if selected.len() < MAX_USB_SLOTS {
+        selected.push((vid, pid));
+        None
+    } else {
+        Some(format!(
+            "Maximum {MAX_USB_SLOTS} USB devices can be redirected at once."
+        ))
+    }
+}
+
+fn build_viewer_connection_file(cfg: &ClientConfig) -> infinigpu_proto::ConnectionFile {
+    use infinigpu_proto::ConnectionFile;
+    ConnectionFile {
+        version: ConnectionFile::CURRENT_VERSION,
+        file_type: ConnectionFile::TYPE_CONNECT.to_string(),
+        host: cfg.host.clone(),
+        port: cfg.port,
+        vm_id: cfg.vm_id.clone(),
+        vm_name: cfg.vm_name.clone(),
+        tls: !cfg.allow_plaintext,
+        ticket: cfg.ticket.clone(),
+        expires_at: None,
+        delete_after_open: true,
+        server_url: cfg.initial_server_url.clone(),
+        auth_token: cfg.api_auth_token.clone(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn toggle_usb_selection_enforces_max_slots_and_deselects() {
+        let mut selected = Vec::new();
+        for i in 0..MAX_USB_SLOTS {
+            assert_eq!(toggle_usb_selection(&mut selected, 0x1000, i as u16), None);
+        }
+        assert_eq!(selected.len(), MAX_USB_SLOTS);
+
+        // Adding beyond MAX_USB_SLOTS returns an info warning and does not grow list
+        let warn = toggle_usb_selection(&mut selected, 0x2000, 0x0001);
+        assert!(warn.is_some());
+        assert_eq!(selected.len(), MAX_USB_SLOTS);
+
+        // Deselecting an existing device succeeds and frees a slot
+        assert_eq!(toggle_usb_selection(&mut selected, 0x1000, 0), None);
+        assert_eq!(selected.len(), MAX_USB_SLOTS - 1);
+        assert_eq!(toggle_usb_selection(&mut selected, 0x2000, 0x0001), None);
+        assert_eq!(selected.len(), MAX_USB_SLOTS);
+    }
+
+    #[test]
+    fn build_viewer_connection_file_sets_tls_and_validates() {
+        let mut cfg = ClientConfig {
+            host: "gpu.example.com".into(),
+            port: 9443,
+            ticket: "abc.def".into(),
+            vm_id: "vm-prod-01".into(),
+            vm_name: Some("Studio VM".into()),
+            allow_plaintext: false,
+            initial_server_url: Some("https://app.example.com".into()),
+            api_auth_token: Some("jwt-token".into()),
+            reconnect_token: None,
+            preferred_gpu: None,
+            preferred_codec: None,
+            width: None,
+            height: None,
+            fps: None,
+            vram_min_mb: None,
+            vram_max_mb: None,
+            headless: false,
+            target_frames: None,
+            verify_compute: false,
+            json_output: false,
+            auto_reconnect: true,
+            ping_interval_ms: 1000,
+            timeout_secs: 10,
+            launch_picker: false,
+            usb_devices: Vec::new(),
+            upload_paths: Vec::new(),
+            share_dir: None,
+            mic_enabled: false,
+        };
+
+        let cf = build_viewer_connection_file(&cfg);
+        assert!(cf.validate().is_ok());
+        assert!(cf.tls);
+        assert!(cf.delete_after_open);
+        assert_eq!(cf.host, "gpu.example.com");
+        assert_eq!(cf.vm_id, "vm-prod-01");
+        assert_eq!(cf.auth_token.as_deref(), Some("jwt-token"));
+
+        cfg.allow_plaintext = true;
+        let cf_plain = build_viewer_connection_file(&cfg);
+        assert!(!cf_plain.tls);
+    }
 }

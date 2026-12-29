@@ -181,6 +181,9 @@ impl CudaGpuContext {
             // Prefer a dedicated non-primary context with CU_CTX_SCHED_BLOCKING_SYNC so HPRS
             // external-semaphore waits are completely isolated from desktop NvencEncoder's primary
             // CUDA context and never busy-spin at 100% CPU.
+            let _lifecycle = crate::nvenc_encoder::nvenc_lifecycle_lock()
+                .write()
+                .unwrap_or_else(|p| p.into_inner());
             let mut ctx: CuContext = std::ptr::null_mut();
             let mut owns_dedicated_ctx = false;
             if let (Some(ctx_create), Some(_)) = (lib.cu_ctx_create, lib.cu_ctx_destroy) {
@@ -416,6 +419,9 @@ impl CudaGpuContext {
 
 impl Drop for CudaGpuContext {
     fn drop(&mut self) {
+        let _lifecycle = crate::nvenc_encoder::nvenc_lifecycle_lock()
+            .write()
+            .unwrap_or_else(|p| p.into_inner());
         if let Some(Ok(mut conv)) = self.ptx_converter.take() {
             conv.unload(self);
         }
@@ -1066,5 +1072,130 @@ impl Drop for GpuFrameHandle {
                 enqueue_deferred_drop(Arc::clone(image));
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::AtomicUsize;
+
+    #[test]
+    fn poll_render_ready_outcomes_and_cancellation() {
+        let stop = AtomicBool::new(false);
+        let aborted = AtomicBool::new(false);
+
+        // Immediate ready
+        assert_eq!(
+            poll_render_ready(|| Ok(true), Duration::from_millis(50), &stop, &aborted),
+            RenderWaitOutcome::Ready
+        );
+
+        // Ready after several polls
+        let mut calls = 0usize;
+        assert_eq!(
+            poll_render_ready(
+                || {
+                    calls += 1;
+                    Ok(calls >= 20)
+                },
+                Duration::from_millis(100),
+                &stop,
+                &aborted,
+            ),
+            RenderWaitOutcome::Ready
+        );
+
+        // Query error returns Aborted
+        assert_eq!(
+            poll_render_ready(
+                || Err("gpu fault".into()),
+                Duration::from_millis(50),
+                &stop,
+                &aborted,
+            ),
+            RenderWaitOutcome::Aborted
+        );
+
+        // Timeout returns TimedOut
+        assert_eq!(
+            poll_render_ready(|| Ok(false), Duration::from_millis(2), &stop, &aborted),
+            RenderWaitOutcome::TimedOut
+        );
+
+        // Cancellation via stop or surface_aborted returns Aborted immediately
+        stop.store(true, Ordering::Release);
+        assert_eq!(
+            poll_render_ready(|| Ok(false), Duration::from_secs(5), &stop, &aborted),
+            RenderWaitOutcome::Aborted
+        );
+        stop.store(false, Ordering::Release);
+        aborted.store(true, Ordering::Release);
+        assert_eq!(
+            poll_render_ready(|| Ok(false), Duration::from_secs(5), &stop, &aborted),
+            RenderWaitOutcome::Aborted
+        );
+    }
+
+    #[test]
+    fn gpu_frame_handle_release_is_idempotent_and_reaper_drops_items() {
+        let count = Arc::new(AtomicUsize::new(0));
+        let last_vals = Arc::new(Mutex::new((0u64, 0u64)));
+        {
+            let c = Arc::clone(&count);
+            let lv = Arc::clone(&last_vals);
+            let h = GpuFrameHandle::new_test_hook(
+                (1, 2),
+                1280,
+                720,
+                10,
+                11,
+                Arc::new(move |w, s| {
+                    c.fetch_add(1, Ordering::SeqCst);
+                    *lv.lock().unwrap() = (w, s);
+                }),
+            );
+            assert!(!h.is_aborted());
+            h.mark_aborted();
+            assert!(h.is_aborted());
+            h.release_gpu_timeline();
+            h.release_gpu_timeline(); // second call must be a no-op
+        }
+        // Drop after explicit release must NOT fire a second time
+        assert_eq!(count.load(Ordering::SeqCst), 1);
+        assert_eq!(*last_vals.lock().unwrap(), (10, 11));
+
+        // mark_signaled prevents Drop from firing release callback
+        let c2 = Arc::new(AtomicUsize::new(0));
+        {
+            let c2c = Arc::clone(&c2);
+            let h = GpuFrameHandle::new_test_hook(
+                (1, 3),
+                640,
+                480,
+                1,
+                2,
+                Arc::new(move |_, _| {
+                    c2c.fetch_add(1, Ordering::SeqCst);
+                }),
+            );
+            h.mark_signaled();
+        }
+        assert_eq!(c2.load(Ordering::SeqCst), 0);
+
+        // enqueue_deferred_drop runs Drop asynchronously on the reaper thread
+        struct DropSignal(Arc<AtomicBool>);
+        impl Drop for DropSignal {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::Release);
+            }
+        }
+        let dropped = Arc::new(AtomicBool::new(false));
+        enqueue_deferred_drop(DropSignal(Arc::clone(&dropped)));
+        let start = Instant::now();
+        while !dropped.load(Ordering::Acquire) && start.elapsed() < Duration::from_secs(2) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(dropped.load(Ordering::Acquire));
     }
 }

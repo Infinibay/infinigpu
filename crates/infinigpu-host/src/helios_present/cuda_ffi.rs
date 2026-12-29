@@ -466,3 +466,58 @@ pub fn load() -> Option<&'static CudaExtLib> {
     })
     .as_ref()
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fatal_cuda_error_classification() {
+        for fatal in [
+            CUDA_ERROR_ILLEGAL_ADDRESS,
+            CUDA_ERROR_LAUNCH_TIMEOUT,
+            CUDA_ERROR_CONTEXT_IS_DESTROYED,
+            CUDA_ERROR_ILLEGAL_INSTRUCTION,
+            CUDA_ERROR_MISALIGNED_ADDRESS,
+            CUDA_ERROR_LAUNCH_FAILED,
+        ] {
+            assert!(is_cuda_ctx_fatal_error(fatal));
+        }
+        for non_fatal in [CUDA_SUCCESS, CUDA_ERROR_NOT_READY, 1, 2, 100, 999] {
+            assert!(!is_cuda_ctx_fatal_error(non_fatal));
+        }
+    }
+
+    #[test]
+    fn cuda_image_format_mapping_and_specs() {
+        for fmt in 44..=50 {
+            assert_eq!(CudaImageFormat::from_vk_format(fmt), Some(CudaImageFormat::Bgra8));
+        }
+        for fmt in 37..=43 {
+            assert_eq!(CudaImageFormat::from_vk_format(fmt), Some(CudaImageFormat::Rgba8));
+        }
+        assert_eq!(CudaImageFormat::from_vk_format(64), Some(CudaImageFormat::Rgb10A2));
+        assert_eq!(CudaImageFormat::from_vk_format(97), Some(CudaImageFormat::Rgba16F));
+        assert_eq!(CudaImageFormat::from_vk_format(0), None);
+        assert_eq!(CudaImageFormat::from_vk_format(1234), None);
+
+        assert_eq!(CudaImageFormat::Bgra8.cuda_array_spec(), (CU_AD_FORMAT_UNSIGNED_INT8, 4));
+        assert_eq!(CudaImageFormat::Rgba8.cuda_array_spec(), (CU_AD_FORMAT_UNSIGNED_INT8, 4));
+        assert_eq!(CudaImageFormat::Rgb10A2.cuda_array_spec(), (CU_AD_FORMAT_UNSIGNED_INT32, 1));
+        assert_eq!(CudaImageFormat::Rgba16F.cuda_array_spec(), (CU_AD_FORMAT_HALF, 4));
+
+        assert!(CudaImageFormat::Bgra8.supports_direct_nvenc_cuda_array());
+        assert!(CudaImageFormat::Rgba8.supports_direct_nvenc_cuda_array());
+        assert!(!CudaImageFormat::Rgb10A2.supports_direct_nvenc_cuda_array());
+        assert!(!CudaImageFormat::Rgba16F.supports_direct_nvenc_cuda_array());
+
+        assert_eq!(CudaImageFormat::Bgra8.ptx_mode(), 0);
+        assert_eq!(CudaImageFormat::Rgba8.ptx_mode(), 1);
+        assert_eq!(CudaImageFormat::Rgba16F.ptx_mode(), 2);
+        assert_eq!(CudaImageFormat::Rgb10A2.ptx_mode(), 3);
+
+        assert_eq!(CudaImageFormat::Bgra8.bytes_per_pixel(), 4);
+        assert_eq!(CudaImageFormat::Rgb10A2.bytes_per_pixel(), 4);
+        assert_eq!(CudaImageFormat::Rgba16F.bytes_per_pixel(), 8);
+    }
+}

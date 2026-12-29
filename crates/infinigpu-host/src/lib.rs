@@ -15,3 +15,15 @@ pub mod vaapi_encoder;
 pub mod vk_dispatcher;
 pub mod vulkan_dmabuf;
 pub mod vulkan_engine;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn crate_modules_expose_expected_defaults() {
+        assert!(frame_arbiter::HPRS_OVERRIDE_LEASE.as_secs() >= 1);
+        assert_eq!(helios_present::HELIOS_PRESENT_MAGIC, *b"HPRS");
+        assert!(vulkan_engine::DEFAULT_HOST_VRAM_RESERVE_MB > 0);
+    }
+}

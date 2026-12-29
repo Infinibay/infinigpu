@@ -1053,4 +1053,160 @@ mod tests {
         let _ = closer.join();
         let _ = server_handle.join();
     }
+
+    #[test]
+    fn connect_rejects_auth_error_and_writer_sends_control_frames() {
+        // 1. Host rejects AuthHello -> ClientConnection::connect returns AuthRejected
+        let l1 = TcpListener::bind("127.0.0.1:0").unwrap();
+        let a1 = l1.local_addr().unwrap();
+        let s1 = thread::spawn(move || {
+            let (mut sock, _) = l1.accept().unwrap();
+            let _ = Frame::read_from(&mut sock).unwrap();
+            let ack = AuthAck {
+                ok: false,
+                session_id: String::new(),
+                gpu_index: 0,
+                gpu_name: String::new(),
+                render_node: String::new(),
+                vram_quota_mb: 0,
+                vram_min_mb: 0,
+                vram_max_mb: 0,
+                vram_current_mb: 0,
+                codec: VideoCodec::H264,
+                width: 0,
+                height: 0,
+                fps: 0,
+                error: Some("ticket expired".into()),
+                session_token: None,
+            };
+            Frame::json(MsgType::AuthAck, 1, &ack)
+                .unwrap()
+                .write_to(&mut sock)
+                .unwrap();
+        });
+        let mut cfg = ClientConfig {
+            host: "127.0.0.1".into(),
+            port: a1.port(),
+            ticket: "tkt".into(),
+            vm_id: "vm-ctrl".into(),
+            vm_name: None,
+            allow_plaintext: true,
+            initial_server_url: None,
+            api_auth_token: None,
+            reconnect_token: None,
+            preferred_gpu: None,
+            preferred_codec: Some(VideoCodec::H264),
+            width: Some(1280),
+            height: Some(720),
+            fps: Some(60),
+            vram_min_mb: None,
+            vram_max_mb: None,
+            headless: true,
+            target_frames: None,
+            verify_compute: false,
+            json_output: false,
+            auto_reconnect: false,
+            ping_interval_ms: 1000,
+            timeout_secs: 3,
+            launch_picker: false,
+            usb_devices: Vec::new(),
+            upload_paths: Vec::new(),
+            share_dir: None,
+            mic_enabled: false,
+        };
+        let err = match ClientConnection::connect(&cfg) {
+            Ok(_) => panic!("expected AuthRejected error"),
+            Err(e) => e,
+        };
+        assert!(matches!(err, ProtocolError::AuthRejected(m) if m.contains("ticket expired")));
+        s1.join().unwrap();
+
+        // 2. Roundtrip control frames (Ping, BitrateFeedback, ClipboardData, MonitorLayout, CursorShape)
+        let l2 = TcpListener::bind("127.0.0.1:0").unwrap();
+        let a2 = l2.local_addr().unwrap();
+        let s2 = thread::spawn(move || {
+            let (mut sock, _) = l2.accept().unwrap();
+            let _ = Frame::read_from(&mut sock).unwrap();
+            let ack = AuthAck {
+                ok: true,
+                session_id: "s-ctrl".into(),
+                gpu_index: 0,
+                gpu_name: "Mock GPU".into(),
+                render_node: "/dev/dri/renderD128".into(),
+                vram_quota_mb: 2048,
+                vram_min_mb: 1024,
+                vram_max_mb: 2048,
+                vram_current_mb: 1024,
+                codec: VideoCodec::H264,
+                width: 1280,
+                height: 720,
+                fps: 60,
+                error: None,
+                session_token: None,
+            };
+            Frame::json(MsgType::AuthAck, 1, &ack)
+                .unwrap()
+                .write_to(&mut sock)
+                .unwrap();
+
+            // Send MonitorLayout and CursorShape to client
+            let layout = MonitorLayoutMsg {
+                monitors: vec![infinigpu_proto::MonitorInfo {
+                    id: 0,
+                    name: "DP-1".into(),
+                    width: 1280,
+                    height: 720,
+                    x: 0,
+                    y: 0,
+                    primary: true,
+                }],
+            };
+            Frame::json(MsgType::MonitorLayout, 2, &layout)
+                .unwrap()
+                .write_to(&mut sock)
+                .unwrap();
+
+            let cursor = CursorShapePacket {
+                width: 1,
+                height: 1,
+                hotspot_x: 0,
+                hotspot_y: 0,
+                visible: true,
+                rgba: vec![255, 255, 255, 255],
+            };
+            Frame::new(MsgType::CursorShape, 3, cursor.encode())
+                .write_to(&mut sock)
+                .unwrap();
+
+            // Read 2 frames sent by client writer
+            let f1 = Frame::read_from(&mut sock).unwrap();
+            assert_eq!(f1.msg_type, MsgType::BitrateFeedback);
+            let f2 = Frame::read_from(&mut sock).unwrap();
+            assert_eq!(f2.msg_type, MsgType::ClipboardData);
+        });
+
+        cfg.port = a2.port();
+        let mut conn = ClientConnection::connect(&cfg).unwrap();
+        conn.writer
+            .send_bitrate_feedback(&BitrateFeedback {
+                target_kbps: 6000,
+                dropped_frames: 0,
+                rtt_us: 4000,
+            })
+            .unwrap();
+        conn.writer
+            .send_clipboard_data(&ClipboardPayload {
+                mime: "text/plain".into(),
+                data: b"abc".to_vec(),
+            })
+            .unwrap();
+
+        let ev1 = conn.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert!(matches!(ev1, ServerEvent::MonitorLayout(_)));
+        let ev2 = conn.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert!(matches!(ev2, ServerEvent::CursorShape(_)));
+
+        conn.close();
+        s2.join().unwrap();
+    }
 }

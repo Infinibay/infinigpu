@@ -729,3 +729,112 @@ fn now_ns() -> u64 {
         .as_nanos()
         .min(u64::MAX as u128) as u64
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::helios_present::wire::{
+        SetCursorHeader, CURSOR_FLAG_VISIBLE, HPRS_MSG_PRESENT_SLOT, HPRS_MSG_SET_CURSOR,
+        MAX_HPRS_CURSOR_DIM,
+    };
+
+    #[test]
+    fn registry_unknown_surface_demote_and_cursor_telemetry() {
+        let reg = HeliosPresentRegistry::new();
+        let t0 = reg.telemetry();
+        assert_eq!(t0.active_surfaces, 0);
+        assert_eq!(t0.zero_copy_surfaces, 0);
+        assert_eq!(t0.frames_presented, 0);
+        assert_eq!(t0.cursor_updates, 0);
+        assert!(now_ns() > 0);
+
+        // Presenting on an unregistered surface returns SURFACE_NOT_FOUND
+        let ps = PresentSlot {
+            magic: HELIOS_PRESENT_MAGIC,
+            msg_type: HPRS_MSG_PRESENT_SLOT,
+            flags: 0,
+            vm_id_hash: 0xDEAD,
+            surface_id: 42,
+            image_index: 0,
+            reserved: 0,
+            wait_timeline_value: 1,
+            signal_timeline_value: 2,
+            present_id: 7,
+            guest_submit_ns: 100,
+        };
+        let ack = reg.handle_present_slot(&ps, None, None);
+        assert_eq!(ack.magic, HELIOS_PRESENT_MAGIC);
+        assert_eq!(ack.msg_type, HPRS_MSG_PRESENT_ACK);
+        assert_eq!(ack.status, PRESENT_ACK_STATUS_SURFACE_NOT_FOUND);
+        assert_eq!(ack.surface_id, 42);
+        assert_eq!(ack.present_id, 7);
+
+        // Unregister on missing surface is a safe no-op
+        reg.unregister_surface_for_client(0xDEAD, 42, Some(1), None);
+
+        // SetCursor on unregistered surface is ignored
+        let cur_hdr = SetCursorHeader {
+            magic: HELIOS_PRESENT_MAGIC,
+            msg_type: HPRS_MSG_SET_CURSOR,
+            flags: CURSOR_FLAG_VISIBLE,
+            vm_id_hash: 0xDEAD,
+            surface_id: 42,
+            width: 2,
+            height: 2,
+            hotspot_x: 1,
+            hotspot_y: 1,
+        };
+        reg.handle_set_cursor(&cur_hdr, &[0xFF; 16], None);
+        assert_eq!(reg.telemetry().cursor_updates, 0);
+
+        // Register a mock surface entry so SetCursor updates telemetry
+        #[cfg(unix)]
+        {
+            reg.surfaces.lock().unwrap().insert(
+                (0xDEAD, 42),
+                RegisteredSurface {
+                    vm_id: "vm-cursor-test".into(),
+                    owner_client_id: 1,
+                    gpu_index: 0,
+                    slots: HashMap::new(),
+                    _timeline_sem_fd: None,
+                    cuda_sem: None,
+                    aborted: Arc::new(AtomicBool::new(false)),
+                    consecutive_timeouts: Arc::new(AtomicU32::new(0)),
+                    max_timeline_value: 0,
+                },
+            );
+            reg.handle_set_cursor(&cur_hdr, &[0xFF; 16], None);
+            let t1 = reg.telemetry();
+            assert_eq!(t1.cursor_updates, 1);
+            assert!(t1.cursor_visible);
+            assert_eq!((t1.cursor_width, t1.cursor_height), (2, 2));
+
+            // Mismatched RGBA payload length is rejected without incrementing cursor_updates
+            reg.handle_set_cursor(&cur_hdr, &[0xFF; 8], None);
+            assert_eq!(reg.telemetry().cursor_updates, 1);
+
+            // Oversized cursor (> MAX_HPRS_CURSOR_DIM) hides cursor cleanly
+            let mut bad_cur = cur_hdr;
+            bad_cur.width = MAX_HPRS_CURSOR_DIM + 1;
+            reg.handle_set_cursor(&bad_cur, &[], None);
+            let t2 = reg.telemetry();
+            assert_eq!(t2.cursor_updates, 2);
+            assert!(!t2.cursor_visible);
+
+            // Explicit hidden cursor updates telemetry
+            let mut hide_cur = cur_hdr;
+            hide_cur.flags = 0;
+            hide_cur.width = 0;
+            hide_cur.height = 0;
+            reg.handle_set_cursor(&hide_cur, &[], None);
+            let t3 = reg.telemetry();
+            assert_eq!(t3.cursor_updates, 3);
+            assert!(!t3.cursor_visible);
+
+            // Unregister removes the surface
+            assert!(reg.unregister_surface_for_client(0xDEAD, 42, Some(1), None));
+            assert_eq!(reg.telemetry().active_surfaces, 0);
+        }
+    }
+}

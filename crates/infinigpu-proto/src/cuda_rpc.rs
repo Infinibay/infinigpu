@@ -944,4 +944,69 @@ mod tests {
             Err(VkCodecError::VecTooLong(MAX_KERNEL_PARAMS + 1))
         );
     }
+
+    #[test]
+    fn cuda_kernel_params_and_resp_malformed_rejection() {
+        assert_eq!(CudaKernelParams::default(), CudaKernelParams::None);
+
+        // Invalid discriminant in CudaKernelParams
+        let mut r = BinReader::new(&[99u8]).unwrap();
+        assert_eq!(
+            CudaKernelParams::decode_from(&mut r),
+            Err(VkCodecError::InvalidDiscriminant {
+                kind: "CudaKernelParams",
+                value: 99,
+            })
+        );
+
+        // Decode count > MAX_KERNEL_PARAMS rejected
+        let mut buf = vec![2u8];
+        buf.extend_from_slice(&((MAX_KERNEL_PARAMS + 1) as u32).to_le_bytes());
+        let mut r = BinReader::new(&buf).unwrap();
+        assert_eq!(
+            CudaKernelParams::decode_from(&mut r),
+            Err(VkCodecError::VecTooLong(MAX_KERNEL_PARAMS + 1))
+        );
+
+        // Decode count <= MAX_KERNEL_PARAMS but larger than remaining bytes rejected without OOM
+        let mut short_params = vec![2u8];
+        short_params.extend_from_slice(&100u32.to_le_bytes());
+        let mut r = BinReader::new(&short_params).unwrap();
+        assert!(matches!(
+            CudaKernelParams::decode_from(&mut r),
+            Err(VkCodecError::UnexpectedEof { .. })
+        ));
+
+        // CudaRpcResp error paths: unsupported version, wrong frame type, truncation, trailing bytes
+        assert_eq!(
+            CudaRpcResp::decode(&[CUDA_RPC_VERSION + 1, 0x00, 0x00]),
+            Err(VkCodecError::UnsupportedVersion(CUDA_RPC_VERSION + 1))
+        );
+        let req_frame = CudaRpcReq::Init { flags: 0 }.encode_frame(1).unwrap();
+        assert_eq!(
+            CudaRpcResp::decode_frame(&req_frame),
+            Err(VkCodecError::UnexpectedMsgType(MsgType::CudaRpcReq))
+        );
+        let resp_frame = CudaRpcResp::Ok.encode_frame(1).unwrap();
+        assert_eq!(
+            CudaRpcReq::decode_frame(&resp_frame),
+            Err(VkCodecError::UnexpectedMsgType(MsgType::CudaRpcResp))
+        );
+
+        let encoded_resp = CudaRpcResp::Error {
+            cu_result: 700,
+            message: "illegal memory access".into(),
+        }
+        .encode()
+        .unwrap();
+        for cut in 0..encoded_resp.len() {
+            assert!(CudaRpcResp::decode(&encoded_resp[..cut]).is_err());
+        }
+        let mut with_trail = encoded_resp;
+        with_trail.push(0xAA);
+        assert_eq!(
+            CudaRpcResp::decode(&with_trail),
+            Err(VkCodecError::TrailingBytes(1))
+        );
+    }
 }

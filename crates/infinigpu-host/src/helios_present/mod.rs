@@ -50,3 +50,17 @@ pub use cuda_ext::{CudaGpuContext, CudaImageFormat, GpuFrameHandle, GpuFramePayl
 pub use cuda_nvenc::CudaDirectNvenc;
 #[cfg(unix)]
 pub use direct_encoder::GpuDirectEncoder;
+
+#[cfg(test)]
+mod mod_tests {
+    use super::*;
+
+    #[test]
+    fn reexports_and_protocol_constants_are_consistent() {
+        assert_eq!(HELIOS_PRESENT_MAGIC, *b"HPRS");
+        assert_eq!(PRESENT_ACK_FALLBACK_STAGING, PRESENT_ACK_STATUS_FALLBACK_STAGING);
+        assert!(!DEFAULT_HELIOS_PRESENT_SOCK.is_empty());
+        let reg = HeliosPresentRegistry::new();
+        assert_eq!(reg.telemetry().active_surfaces, 0);
+    }
+}

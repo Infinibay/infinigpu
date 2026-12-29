@@ -1210,16 +1210,42 @@ impl Nv12Staging {
     }
 }
 
+/// Process-wide lifecycle lock for NVIDIA CUDA context / NVENC session creation and teardown.
+///
+/// Linux `libnvidia-encode.so.1` / `libnvcuvid.so.1` can wedge `nvEncLockBitstream` indefinitely
+/// in `poll()` when another thread in the same process concurrently opens/destroys an NVENC
+/// session or creates/destroys a dedicated CUDA context. Steady-state frame encoding acquires a
+/// shared read lock so multiple VMs/viewers encode fully in parallel with zero contention, while
+/// rare session/context init and drop paths acquire the exclusive write lock.
+pub(crate) fn nvenc_lifecycle_lock() -> &'static std::sync::RwLock<()> {
+    static LOCK: std::sync::OnceLock<std::sync::RwLock<()>> = std::sync::OnceLock::new();
+    LOCK.get_or_init(|| std::sync::RwLock::new(()))
+}
+
 /// Pure-Rust in-process NVIDIA NVENC hardware encoder (`libnvidia-encode.so.1` + CUDA via `dlopen`).
 /// Eliminates the FFmpeg subprocess, OS pipes, and 32 KiB AVIO chunk splitting completely.
 struct NativeNvencWorker {
-    encoder: rusty_nvenc::Encoder,
-    nv12_buf: Nv12Staging,
+    encoder: std::mem::ManuallyDrop<rusty_nvenc::Encoder>,
+    nv12_buf: std::mem::ManuallyDrop<Nv12Staging>,
     has_nv12_frame: bool,
     width: u32,
     height: u32,
     fps: u32,
     pts: u64,
+}
+
+impl Drop for NativeNvencWorker {
+    fn drop(&mut self) {
+        let _guard = nvenc_lifecycle_lock()
+            .write()
+            .unwrap_or_else(|p| p.into_inner());
+        // SAFETY: Both fields are dropped exactly once in reverse construction order
+        // (pinned staging buffer before encoder/CUDA context teardown).
+        unsafe {
+            std::mem::ManuallyDrop::drop(&mut self.nv12_buf);
+            std::mem::ManuallyDrop::drop(&mut self.encoder);
+        }
+    }
 }
 
 impl NativeNvencWorker {
@@ -1272,6 +1298,9 @@ impl NativeNvencWorker {
         cfg.gop_length = Some(rusty_nvenc::Config::INFINITE_GOP);
         cfg.rate_control = Self::make_vbr(avg_bps, max_bps, fps_u32);
 
+        let _lifecycle = nvenc_lifecycle_lock()
+            .write()
+            .unwrap_or_else(|p| p.into_inner());
         let encoder =
             rusty_nvenc::Encoder::new(&cfg).map_err(|e| EncoderError::Spawn(e.to_string()))?;
         let nv12_buf = match encoder.alloc_pinned_frame::<u8>() {
@@ -1280,8 +1309,8 @@ impl NativeNvencWorker {
         };
 
         Ok(Self {
-            encoder,
-            nv12_buf,
+            encoder: std::mem::ManuallyDrop::new(encoder),
+            nv12_buf: std::mem::ManuallyDrop::new(nv12_buf),
             has_nv12_frame: false,
             width: w,
             height: h,
@@ -1294,6 +1323,9 @@ impl NativeNvencWorker {
         let avg_bps = kbps.saturating_mul(1_000);
         let max_bps = avg_bps.saturating_mul(3) / 2;
         let rc = Self::make_vbr(avg_bps, max_bps, self.fps);
+        let _lifecycle = nvenc_lifecycle_lock()
+            .read()
+            .unwrap_or_else(|p| p.into_inner());
         if let Err(e) = self.encoder.reconfigure(rc) {
             debug!("Native NVENC dynamic bitrate reconfigure to {kbps} kbps failed: {e}");
         }
@@ -1329,6 +1361,9 @@ impl NativeNvencWorker {
         }
         self.pts = self.pts.wrapping_add(1);
 
+        let _lifecycle = nvenc_lifecycle_lock()
+            .read()
+            .unwrap_or_else(|p| p.into_inner());
         self.encoder
             .send_frame(&frame)
             .map_err(|e| EncoderError::Write(e.to_string()))?;

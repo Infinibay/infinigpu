@@ -953,4 +953,26 @@ mod tests {
             other => panic!("expected StatusNotice toast, got {other:?}"),
         }
     }
+
+    #[test]
+    fn clamp_even_dimensions_format_notice_and_interruptible_sleep() {
+        assert_eq!(clamp_even_dimensions(320, 200), (640, 480));
+        assert_eq!(clamp_even_dimensions(1921, 1081), (1920, 1080));
+        assert_eq!(clamp_even_dimensions(9000, 5000), (3840, 2160));
+
+        assert_eq!(format_status_notice("Uploaded foo.txt".into()), "Uploaded foo.txt");
+        assert_eq!(
+            format_status_notice("USB failed: LIBUSB_ERROR_ACCESS".into()),
+            LIBUSB_ACCESS_FRIENDLY_MSG
+        );
+
+        let shared = SharedGuiState::new(1280, 720);
+        assert_eq!(*shared.stream_size.lock().unwrap(), (1280, 720));
+
+        // interruptible_sleep exits immediately when stop is already true
+        let stop = AtomicBool::new(true);
+        let t0 = Instant::now();
+        interruptible_sleep(5000, &stop);
+        assert!(t0.elapsed() < Duration::from_millis(200));
+    }
 }

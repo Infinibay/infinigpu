@@ -2489,4 +2489,285 @@ mod tests {
         assert!(!redacted.contains("secret_tkt"));
         assert!(!redacted.contains("secret_jwt"));
     }
+
+    #[test]
+    fn frame_error_cases_and_flags_preserved() {
+        // Invalid magic
+        let mut bad_magic = make_raw_header(MsgType::Ping, 0, 1);
+        bad_magic[0] = b'X';
+        assert!(matches!(
+            Frame::read_from(&mut Cursor::new(&bad_magic)),
+            Err(ProtoError::InvalidMagic)
+        ));
+
+        // Unsupported protocol version
+        let mut bad_ver = make_raw_header(MsgType::Ping, 0, 1);
+        bad_ver[4] = PROTOCOL_VERSION + 1;
+        assert!(matches!(
+            Frame::read_from(&mut Cursor::new(&bad_ver)),
+            Err(ProtoError::UnsupportedVersion(2))
+        ));
+
+        // Unknown message type
+        let mut bad_ty = make_raw_header(MsgType::Ping, 0, 1);
+        bad_ty[5] = 0xFE;
+        assert!(matches!(
+            Frame::read_from(&mut Cursor::new(&bad_ty)),
+            Err(ProtoError::UnknownMsgType(0xFE))
+        ));
+
+        // Flags and empty payload roundtrip
+        let mut f = Frame::new(MsgType::Pong, 123, Vec::new());
+        f.flags = 0xA55A;
+        let mut wire = Vec::new();
+        f.write_to(&mut wire).unwrap();
+        assert_eq!(wire.len(), HEADER_LEN);
+        let dec = Frame::read_from(&mut Cursor::new(&wire)).unwrap();
+        assert_eq!(dec.msg_type, MsgType::Pong);
+        assert_eq!(dec.flags, 0xA55A);
+        assert_eq!(dec.seq, 123);
+        assert!(dec.payload.is_empty());
+
+        // write_to rejects payload > MAX_PAYLOAD_LEN
+        let oversized = Frame::new(MsgType::VideoFrame, 1, vec![0u8; MAX_PAYLOAD_LEN + 1]);
+        assert!(matches!(
+            oversized.write_to(&mut Vec::new()),
+            Err(ProtoError::PayloadTooLarge(_))
+        ));
+    }
+
+    #[test]
+    fn video_frame_write_framed_to_and_partial_vectored_writer() {
+        struct ShortWriter {
+            out: Vec<u8>,
+            max_step: usize,
+            interrupted_once: bool,
+        }
+        impl Write for ShortWriter {
+            fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+                let n = buf.len().min(self.max_step);
+                self.out.extend_from_slice(&buf[..n]);
+                Ok(n)
+            }
+            fn write_vectored(&mut self, bufs: &[io::IoSlice<'_>]) -> io::Result<usize> {
+                if !self.interrupted_once {
+                    self.interrupted_once = true;
+                    return Err(io::Error::new(io::ErrorKind::Interrupted, "retry"));
+                }
+                let mut left = self.max_step;
+                let mut total = 0;
+                for b in bufs {
+                    if left == 0 {
+                        break;
+                    }
+                    let take = b.len().min(left);
+                    self.out.extend_from_slice(&b[..take]);
+                    left -= take;
+                    total += take;
+                }
+                Ok(total)
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let mut sw = ShortWriter {
+            out: Vec::new(),
+            max_step: 7,
+            interrupted_once: false,
+        };
+        VideoFramePacket::write_framed_to(
+            &mut sw,
+            55,
+            9001,
+            1_234_567,
+            420,
+            1920,
+            1080,
+            VideoCodec::Av1,
+            true,
+            b"av1-bitstream",
+        )
+        .unwrap();
+
+        let frame = Frame::read_from(&mut Cursor::new(&sw.out)).unwrap();
+        assert_eq!(frame.msg_type, MsgType::VideoFrame);
+        assert_eq!(frame.seq, 55);
+        let pkt = VideoFramePacket::decode_owned(frame.payload).unwrap();
+        assert_eq!(pkt.frame_id, 9001);
+        assert_eq!(pkt.timestamp_us, 1_234_567);
+        assert_eq!(pkt.encode_us, 420);
+        assert_eq!(pkt.width, 1920);
+        assert_eq!(pkt.height, 1080);
+        assert_eq!(pkt.codec, VideoCodec::Av1);
+        assert!(pkt.is_keyframe);
+        assert_eq!(pkt.data, b"av1-bitstream");
+
+        // Oversized video frame header rejected
+        assert!(matches!(
+            VideoFramePacket::encode_framed_header(
+                1,
+                1,
+                0,
+                0,
+                16,
+                16,
+                VideoCodec::H264,
+                false,
+                MAX_PAYLOAD_LEN
+            ),
+            Err(ProtoError::PayloadTooLarge(_))
+        ));
+    }
+
+    #[test]
+    fn cursor_shape_audio_and_clipboard_edge_cases() {
+        let cursor = CursorShapePacket {
+            width: 2,
+            height: 2,
+            hotspot_x: 1,
+            hotspot_y: 0,
+            visible: true,
+            rgba: vec![255; 16],
+        };
+        let enc = cursor.encode();
+        assert_eq!(CursorShapePacket::decode(&enc).unwrap(), cursor);
+        assert_eq!(CursorShapePacket::decode_owned(enc).unwrap(), cursor);
+
+        // Truncated cursor header
+        assert!(CursorShapePacket::decode(&[0u8; 5]).is_err());
+
+        // Cursor dimension > MAX_CURSOR_DIM rejected
+        let huge_cursor = CursorShapePacket {
+            width: MAX_CURSOR_DIM + 1,
+            height: 1,
+            hotspot_x: 0,
+            hotspot_y: 0,
+            visible: false,
+            rgba: vec![],
+        };
+        assert!(matches!(
+            CursorShapePacket::decode(&huge_cursor.encode()),
+            Err(ProtoError::PayloadTooLarge(_))
+        ));
+
+        // RGBA length mismatch rejected
+        let mut bad_rgba = cursor.encode();
+        bad_rgba.pop();
+        assert!(CursorShapePacket::decode(&bad_rgba).is_err());
+
+        // AudioPacket Opus + invalid codec + truncated
+        let opus = AudioPacket {
+            codec: AudioCodec::Opus,
+            channels: 1,
+            sample_rate: 48_000,
+            timestamp_us: 77,
+            data: vec![1, 2, 3],
+        };
+        assert_eq!(AudioPacket::decode(&opus.encode()).unwrap(), opus);
+        assert!(AudioPacket::decode(&[0u8; 4]).is_err());
+        let mut bad_audio = opus.encode();
+        bad_audio[0] = 99;
+        assert!(matches!(
+            AudioPacket::decode(&bad_audio),
+            Err(ProtoError::UnknownMsgType(99))
+        ));
+
+        // Clipboard invalid UTF-8 MIME rejected
+        let bad_clip = vec![2, 0, 0xFF, 0xFE, b'x'];
+        assert!(ClipboardPayload::decode(&bad_clip).is_err());
+    }
+
+    #[test]
+    fn connection_file_uri_and_ticket_edge_cases() {
+        let mut cf = ConnectionFile {
+            version: 1,
+            file_type: ConnectionFile::TYPE_CONNECT.into(),
+            host: "[::1]".into(),
+            port: 9443,
+            vm_id: "vm-01".into(),
+            vm_name: Some("Dev".into()),
+            tls: true,
+            ticket: "tok.123".into(),
+            expires_at: None,
+            delete_after_open: true,
+            server_url: None,
+            auth_token: None,
+        };
+        assert!(cf.validate().is_ok());
+
+        cf.version = 2;
+        assert!(cf.validate().is_err());
+        cf.version = 1;
+
+        cf.file_type = "other".into();
+        assert!(cf.validate().is_err());
+        cf.file_type = ConnectionFile::TYPE_CONNECT.into();
+
+        cf.port = 0;
+        assert!(cf.validate().is_err());
+        cf.port = 9443;
+
+        cf.host = "-bad-host".into();
+        assert!(cf.validate().is_err());
+        cf.host = "good.host".into();
+
+        cf.vm_id = "../escape".into();
+        assert!(cf.validate().is_err());
+        cf.vm_id = "vm-01".into();
+
+        cf.ticket = "bad ticket!".into();
+        assert!(cf.validate().is_err());
+
+        // Host & loopback validation + display name sanitization
+        assert!(is_loopback_host("localhost"));
+        assert!(is_loopback_host("127.0.0.1"));
+        assert!(is_loopback_host("[::1]"));
+        assert!(!is_loopback_host("10.0.0.1"));
+        assert!(is_valid_host("[2001:db8::1]"));
+        assert!(!is_valid_host("[not-an-ip]"));
+        assert!(!is_valid_host("a..b"));
+
+        let cleaned = sanitize_display_name(&format!("  \u{202E}VM\x07{}  ", "x".repeat(80)));
+        assert!(!cleaned.contains('\u{202E}'));
+        assert!(!cleaned.contains('\x07'));
+        assert!(cleaned.chars().count() <= MAX_DISPLAY_NAME_CHARS);
+
+        // IPv6 infinigpu:// URI and error cases
+        let ipv6 = parse_infinigpu_uri("infinigpu://tok@[::1]:9444/vm1").unwrap();
+        assert_eq!(ipv6.host, "[::1]");
+        assert_eq!(ipv6.port, 9444);
+        assert_eq!(ipv6.ticket, "tok");
+        assert!(parse_infinigpu_uri("http://example.com").is_err());
+        assert!(parse_infinigpu_uri("infinigpu://[::1").is_err());
+        assert!(parse_infinigpu_uri("infinigpu://:9443").is_err());
+
+        // ConnectionUri Debug redacts ticket & auth_token
+        let parsed = parse_connection_uri(
+            "infinibay://connect?host=gpu.example.com&port=9443&vm=vm-1&ticket=secretT&tls=0&token=secretA",
+        )
+        .unwrap();
+        assert_eq!(parsed.tls, Some(false));
+        let dbg = format!("{parsed:?}");
+        assert!(!dbg.contains("secretT"));
+        assert!(!dbg.contains("secretA"));
+        assert!(dbg.contains("[REDACTED]"));
+
+        // Ticket scopes & expired ticket rejection
+        assert_eq!(TicketScope::parse("guest_icd"), Some(TicketScope::GuestIcd));
+        assert_eq!(
+            TicketScope::parse("guest_agent"),
+            Some(TicketScope::GuestAgent)
+        );
+        assert_eq!(TicketScope::parse("unknown"), None);
+        assert!(TicketScope::GuestIcd.allows(ClientKind::GuestIcd));
+        assert!(!TicketScope::GuestIcd.allows(ClientKind::GuestAgent));
+        assert!(TicketScope::GuestAgent.allows(ClientKind::GuestAgent));
+        assert!(!TicketScope::GuestAgent.allows(ClientKind::GuestIcd));
+
+        let expired = sign_ticket_with_scope("sec", "vm-1", 1, TicketScope::GuestIcd);
+        assert!(verify_ticket_claims("sec", &expired).is_none());
+        assert!(now_us() > 0);
+    }
 }

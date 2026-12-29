@@ -332,3 +332,57 @@ impl GpuDirectEncoder {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn nvenc_status_and_guid_mappings() {
+        assert!(check_nvenc("ok_call", NV_ENC_SUCCESS).is_ok());
+        let err = check_nvenc("fail_call", NVENCSTATUS(8)).unwrap_err();
+        assert!(err.to_string().contains("fail_call"));
+        assert!(err.to_string().contains("8"));
+
+        assert_eq!(codec_guid(VideoCodec::H264).unwrap(), NV_ENC_CODEC_H264_GUID);
+        assert_eq!(codec_guid(VideoCodec::Hevc).unwrap(), NV_ENC_CODEC_HEVC_GUID);
+        assert_eq!(codec_guid(VideoCodec::Av1).unwrap(), NV_ENC_CODEC_AV1_GUID);
+        assert!(codec_guid(VideoCodec::RawBgra).is_err());
+
+        assert_eq!(
+            profile_guid(VideoCodec::H264).unwrap(),
+            NV_ENC_H264_PROFILE_HIGH_GUID
+        );
+        assert_eq!(
+            profile_guid(VideoCodec::Hevc).unwrap(),
+            NV_ENC_HEVC_PROFILE_MAIN_GUID
+        );
+        assert_eq!(
+            profile_guid(VideoCodec::Av1).unwrap(),
+            abi::NV_ENC_AV1_PROFILE_MAIN_GUID
+        );
+        assert!(profile_guid(VideoCodec::RawBgra).is_err());
+    }
+
+    #[test]
+    fn direct_encoder_rejects_test_hook_handle() {
+        let handle = GpuFrameHandle::new_test_hook(
+            (1, 1),
+            1280,
+            720,
+            1,
+            2,
+            Arc::new(|_, _| {}),
+        );
+        let res = GpuDirectEncoder::new_for_handle(
+            &handle,
+            1280,
+            720,
+            60,
+            VideoCodec::H264,
+            8000,
+            None,
+        );
+        assert!(res.is_err());
+    }
+}

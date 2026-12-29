@@ -23,16 +23,12 @@ fn main() {
         .filter(|s| !s.is_empty());
     let secret = env::var("INFINIGPU_SECRET").ok().filter(|s| !s.is_empty());
     // Never allow --dev-no-auth to bypass HMAC verification when INFINIGPU_SECRET is configured.
-    let dev_no_auth = if secret.is_some() {
-        if requested_dev_no_auth {
-            warn!(
-                "Ignoring --dev-no-auth because INFINIGPU_SECRET is set; enforcing HMAC-SHA256 ticket verification"
-            );
-        }
-        false
-    } else {
-        requested_dev_no_auth
-    };
+    let dev_no_auth = resolve_dev_no_auth(secret.is_some(), requested_dev_no_auth);
+    if secret.is_some() && requested_dev_no_auth {
+        warn!(
+            "Ignoring --dev-no-auth because INFINIGPU_SECRET is set; enforcing HMAC-SHA256 ticket verification"
+        );
+    }
     let host_vram_reserve_mb = env::var("INFINIGPU_HOST_VRAM_RESERVE_MB")
         .ok()
         .and_then(|v| v.parse::<u64>().ok())
@@ -84,5 +80,26 @@ fn main() {
     if let Err(e) = run_servers(config, state) {
         error!("Server error: {}", e);
         std::process::exit(1);
+    }
+}
+
+fn resolve_dev_no_auth(secret_present: bool, requested_dev_no_auth: bool) -> bool {
+    if secret_present {
+        false
+    } else {
+        requested_dev_no_auth
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::resolve_dev_no_auth;
+
+    #[test]
+    fn secret_always_overrides_dev_no_auth_flag() {
+        assert!(!resolve_dev_no_auth(true, true));
+        assert!(!resolve_dev_no_auth(true, false));
+        assert!(resolve_dev_no_auth(false, true));
+        assert!(!resolve_dev_no_auth(false, false));
     }
 }

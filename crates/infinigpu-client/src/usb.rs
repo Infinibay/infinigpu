@@ -1061,4 +1061,52 @@ mod tests {
         assert!(buf.is_overflowed());
         assert_eq!(buf.read_into(&mut [0u8; 16]), -1);
     }
+
+    #[test]
+    fn usb_device_info_formatting_and_class_names() {
+        let full = UsbDeviceInfo {
+            bus: 1,
+            address: 5,
+            vendor_id: 0x046d,
+            product_id: 0xc52b,
+            device_class: 0x03,
+            manufacturer: Some("Logitech".into()),
+            product: Some("Unifying Receiver".into()),
+        };
+        assert_eq!(full.vid_pid_string(), "046d:c52b");
+        assert_eq!(full.display_name(), "Logitech Unifying Receiver");
+        assert_eq!(full.class_name(), "HID");
+
+        let prod_only = UsbDeviceInfo {
+            manufacturer: None,
+            device_class: 0x08,
+            ..full.clone()
+        };
+        assert_eq!(prod_only.display_name(), "Unifying Receiver");
+        assert_eq!(prod_only.class_name(), "Mass Storage");
+
+        let mfg_only = UsbDeviceInfo {
+            product: None,
+            device_class: 0x01,
+            ..full.clone()
+        };
+        assert_eq!(mfg_only.display_name(), "Logitech");
+        assert_eq!(mfg_only.class_name(), "Audio");
+
+        let bare = UsbDeviceInfo {
+            manufacturer: None,
+            product: None,
+            device_class: 0xFF,
+            ..full
+        };
+        assert_eq!(bare.display_name(), "USB Device 046d:c52b");
+        assert_eq!(bare.class_name(), "Vendor-Specific");
+
+        // Manager handles inactive slots cleanly without touching hardware
+        let mut mgr = UsbRedirManager::new();
+        assert!(mgr.handle_host_data(0, &[1, 2, 3]));
+        mgr.detach(0);
+        mgr.detach(99);
+        mgr.detach_all();
+    }
 }

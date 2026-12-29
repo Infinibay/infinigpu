@@ -349,3 +349,88 @@ impl PtxNv12Converter {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ptx_source_is_nul_terminated_and_has_expected_entry_and_modes() {
+        assert_eq!(PTX_RGBX_TO_NV12_SCALE.last(), Some(&0u8));
+        let src = std::str::from_utf8(&PTX_RGBX_TO_NV12_SCALE[..PTX_RGBX_TO_NV12_SCALE.len() - 1])
+            .expect("PTX must be valid UTF-8");
+        assert!(src.contains(".version 7.0"));
+        assert!(src.contains(".target sm_50"));
+        assert!(src.contains(".visible .entry helios_rgbx_to_nv12_scale("));
+        for param in [
+            "p_tex",
+            "p_dst_y",
+            "p_dst_uv",
+            "p_src_w",
+            "p_src_h",
+            "p_dst_w",
+            "p_dst_h",
+            "p_dst_pitch",
+            "p_mode",
+        ] {
+            assert!(src.contains(param), "missing PTX param {param}");
+        }
+        assert!(src.contains("SAMPLE_RGB10A2:"));
+        assert!(src.contains("CHECK_HDR:"));
+        assert!(src.contains("COMPUTE_YUV:"));
+    }
+
+    #[test]
+    fn ptx_converter_rejects_invalid_launch_args_when_cuda_present() {
+        let Ok(gpu) = CudaGpuContext::retain(0, None, None) else {
+            return;
+        };
+        let mut conv = PtxNv12Converter::load(&gpu).expect("PTX module should compile on GPU");
+        unsafe {
+            assert!(conv
+                .launch_on_stream(
+                    &gpu,
+                    *gpu.stream,
+                    0,
+                    64,
+                    64,
+                    0x1000,
+                    64,
+                    64,
+                    64,
+                    CudaImageFormat::Bgra8
+                )
+                .is_err());
+            assert!(conv
+                .launch_on_stream(
+                    &gpu,
+                    *gpu.stream,
+                    1,
+                    64,
+                    64,
+                    0,
+                    64,
+                    64,
+                    64,
+                    CudaImageFormat::Rgba8
+                )
+                .is_err());
+            assert!(conv
+                .launch_on_stream(
+                    &gpu,
+                    *gpu.stream,
+                    1,
+                    64,
+                    64,
+                    0x1000,
+                    1,
+                    64,
+                    64,
+                    CudaImageFormat::Rgba16F
+                )
+                .is_err());
+        }
+        conv.unload(&gpu);
+        conv.unload(&gpu); // idempotent unload
+    }
+}

@@ -334,8 +334,13 @@ impl CudaSessionState {
                 freed = freed.saturating_add(size);
             }
         }
-        unsafe {
-            let _ = (lib.cu_ctx_destroy)(entry.ctx);
+        {
+            let _lifecycle = crate::nvenc_encoder::nvenc_lifecycle_lock()
+                .write()
+                .unwrap_or_else(|p| p.into_inner());
+            unsafe {
+                let _ = (lib.cu_ctx_destroy)(entry.ctx);
+            }
         }
         freed
     }
@@ -453,14 +458,22 @@ impl CudaSessionState {
                     Err(e) => return e,
                 };
                 let mut ctx: CuContext = std::ptr::null_mut();
-                let rc = unsafe { (lib.cu_ctx_create)(&mut ctx, flags, dev) };
+                let rc = {
+                    let _lifecycle = crate::nvenc_encoder::nvenc_lifecycle_lock()
+                        .write()
+                        .unwrap_or_else(|p| p.into_inner());
+                    let rc = unsafe { (lib.cu_ctx_create)(&mut ctx, flags, dev) };
+                    if rc == CUDA_SUCCESS {
+                        // Pop newly created context off the current thread so threads stay clean.
+                        let mut popped: CuContext = std::ptr::null_mut();
+                        unsafe {
+                            let _ = (lib.cu_ctx_pop_current)(&mut popped);
+                        }
+                    }
+                    rc
+                };
                 if rc != CUDA_SUCCESS {
                     return cu_err(rc, format!("cuCtxCreate_v2 failed: {rc}"));
-                }
-                // Pop newly created context off the current thread so threads stay clean.
-                let mut popped: CuContext = std::ptr::null_mut();
-                unsafe {
-                    let _ = (lib.cu_ctx_pop_current)(&mut popped);
                 }
                 let ctx_id = self.alloc_id();
                 self.contexts.insert(

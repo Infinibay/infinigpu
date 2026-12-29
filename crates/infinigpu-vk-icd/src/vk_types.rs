@@ -547,3 +547,222 @@ pub fn write_features13(
     dst.shader_integer_dot_product = bool32(f.shader_integer_dot_product);
     dst.maintenance4 = bool32(f.maintenance4);
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::ffi::CStr;
+
+    #[test]
+    fn write_c_string_truncates_and_null_terminates() {
+        let mut buf = [0x55 as c_char; 8];
+        write_c_string(&mut buf, "hello");
+        let s = unsafe { CStr::from_ptr(buf.as_ptr()) }.to_str().unwrap();
+        assert_eq!(s, "hello");
+        assert_eq!(buf[5], 0);
+        assert_eq!(buf[7], 0);
+
+        // Longer than N-1 truncates safely and guarantees trailing NUL.
+        write_c_string(&mut buf, "0123456789abcdef");
+        let s2 = unsafe { CStr::from_ptr(buf.as_ptr()) }.to_str().unwrap();
+        assert_eq!(s2, "0123456");
+        assert_eq!(buf[7], 0);
+
+        // Empty string leaves all zeros.
+        write_c_string(&mut buf, "");
+        assert!(buf.iter().all(|&b| b == 0));
+    }
+
+    #[test]
+    fn geometry_and_clear_value_conversions() {
+        assert_eq!(bool32(true), vk::TRUE);
+        assert_eq!(bool32(false), vk::FALSE);
+
+        let e3 = vk::Extent3D {
+            width: 1920,
+            height: 1080,
+            depth: 4,
+        };
+        let rpc_e3 = from_vk_extent3d(e3);
+        assert_eq!(to_vk_extent3d(rpc_e3), e3);
+
+        let rect = vk::Rect2D {
+            offset: vk::Offset2D { x: -4, y: 8 },
+            extent: vk::Extent2D {
+                width: 640,
+                height: 480,
+            },
+        };
+        let rpc_rect = from_vk_rect2d(rect);
+        assert_eq!(rpc_rect.offset.x, -4);
+        assert_eq!(rpc_rect.offset.y, 8);
+        assert_eq!(rpc_rect.extent.width, 640);
+        assert_eq!(rpc_rect.extent.height, 480);
+
+        let o3 = from_vk_offset3d(vk::Offset3D { x: 1, y: -2, z: 3 });
+        assert_eq!((o3.x, o3.y, o3.z), (1, -2, 3));
+
+        let vp = from_vk_viewport(vk::Viewport {
+            x: 1.0,
+            y: 2.0,
+            width: 100.0,
+            height: 200.0,
+            min_depth: 0.0,
+            max_depth: 1.0,
+        });
+        assert_eq!(vp.width, 100.0);
+        assert_eq!(vp.max_depth, 1.0);
+
+        let comp = from_vk_component_mapping(vk::ComponentMapping {
+            r: vk::ComponentSwizzle::B,
+            g: vk::ComponentSwizzle::G,
+            b: vk::ComponentSwizzle::R,
+            a: vk::ComponentSwizzle::ONE,
+        });
+        assert_eq!(comp.r, vk::ComponentSwizzle::B.as_raw());
+        assert_eq!(comp.a, vk::ComponentSwizzle::ONE.as_raw());
+
+        let range = from_vk_subresource_range(vk::ImageSubresourceRange {
+            aspect_mask: vk::ImageAspectFlags::COLOR,
+            base_mip_level: 1,
+            level_count: 3,
+            base_array_layer: 0,
+            layer_count: 6,
+        });
+        assert_eq!(range.base_mip_level, 1);
+        assert_eq!(range.layer_count, 6);
+
+        let layers = from_vk_subresource_layers(vk::ImageSubresourceLayers {
+            aspect_mask: vk::ImageAspectFlags::DEPTH,
+            mip_level: 2,
+            base_array_layer: 1,
+            layer_count: 4,
+        });
+        assert_eq!(layers.mip_level, 2);
+        assert_eq!(layers.layer_count, 4);
+
+        let cv_color = vk::ClearValue {
+            color: vk::ClearColorValue {
+                float32: [0.5, 0.25, 0.75, 1.0],
+            },
+        };
+        match from_vk_clear_value_color(cv_color) {
+            vk_rpc::VkClearValue::Color(c) => assert_eq!(c.as_f32(), [0.5, 0.25, 0.75, 1.0]),
+            _ => panic!("expected color clear value"),
+        }
+
+        let cv_ds = vk::ClearValue {
+            depth_stencil: vk::ClearDepthStencilValue {
+                depth: 0.9,
+                stencil: 7,
+            },
+        };
+        match from_vk_clear_value_depth_stencil(cv_ds) {
+            vk_rpc::VkClearValue::DepthStencil(ds) => {
+                assert_eq!(ds.depth, 0.9);
+                assert_eq!(ds.stencil, 7);
+            }
+            _ => panic!("expected depth_stencil clear value"),
+        }
+    }
+
+    #[test]
+    fn device_properties_memory_and_features_conversions() {
+        let mem_req = to_vk_memory_requirements(vk_rpc::VkMemoryRequirements {
+            size: 65536,
+            alignment: 256,
+            memory_type_bits: 0b11,
+        });
+        assert_eq!(mem_req.size, 65536);
+        assert_eq!(mem_req.alignment, 256);
+
+        let fmt = to_vk_format_properties(vk_rpc::VkFormatProperties {
+            linear_tiling_features: 1,
+            optimal_tiling_features: 2,
+            buffer_features: 4,
+        });
+        assert_eq!(fmt.linear_tiling_features.as_raw(), 1);
+        assert_eq!(fmt.optimal_tiling_features.as_raw(), 2);
+        assert_eq!(fmt.buffer_features.as_raw(), 4);
+
+        let qf = to_vk_queue_family_properties(vk_rpc::VkQueueFamilyProperties {
+            queue_flags: vk::QueueFlags::GRAPHICS.as_raw(),
+            queue_count: 4,
+            timestamp_valid_bits: 64,
+            min_image_transfer_granularity: vk_rpc::VkExtent3D {
+                width: 1,
+                height: 1,
+                depth: 1,
+            },
+        });
+        assert_eq!(qf.queue_count, 4);
+        assert!(qf.queue_flags.contains(vk::QueueFlags::GRAPHICS));
+
+        // Clamp excess memory types/heaps to Vulkan ABI limits.
+        let mem_props = vk_rpc::VkPhysicalDeviceMemoryProperties {
+            memory_types: vec![
+                vk_rpc::VkMemoryType {
+                    property_flags: vk::MemoryPropertyFlags::DEVICE_LOCAL.as_raw(),
+                    heap_index: 0,
+                };
+                vk::MAX_MEMORY_TYPES + 5
+            ],
+            memory_heaps: vec![
+                vk_rpc::VkMemoryHeap {
+                    size: 1024 * 1024,
+                    flags: vk::MemoryHeapFlags::DEVICE_LOCAL.as_raw(),
+                };
+                vk::MAX_MEMORY_HEAPS + 3
+            ],
+        };
+        let vk_mem = to_vk_memory_properties(&mem_props);
+        assert_eq!(vk_mem.memory_type_count as usize, vk::MAX_MEMORY_TYPES);
+        assert_eq!(vk_mem.memory_heap_count as usize, vk::MAX_MEMORY_HEAPS);
+
+        let mut rpc_props = vk_rpc::VkPhysicalDeviceProperties::default();
+        rpc_props.device_name = "InfiniGPU RTX A5000".into();
+        rpc_props.vendor_id = 0x10de;
+        rpc_props.limits.timestamp_compute_and_graphics = true;
+        rpc_props.sparse_properties.residency_aligned_mip_size = true;
+        let vk_props = to_vk_properties(&rpc_props);
+        assert_eq!(vk_props.vendor_id, 0x10de);
+        assert_eq!(vk_props.limits.timestamp_compute_and_graphics, vk::TRUE);
+        assert_eq!(vk_props.sparse_properties.residency_aligned_mip_size, vk::TRUE);
+        let name = unsafe { CStr::from_ptr(vk_props.device_name.as_ptr()) }
+            .to_str()
+            .unwrap();
+        assert_eq!(name, "InfiniGPU RTX A5000");
+
+        let mut f10 = vk_rpc::VkPhysicalDeviceFeatures::default();
+        f10.sampler_anisotropy = true;
+        f10.shader_int64 = true;
+        let vk_f10 = to_vk_features(&f10);
+        assert_eq!(vk_f10.sampler_anisotropy, vk::TRUE);
+        assert_eq!(vk_f10.shader_int64, vk::TRUE);
+        assert_eq!(vk_f10.geometry_shader, vk::FALSE);
+
+        let mut dst11 = vk::PhysicalDeviceVulkan11Features::default();
+        let mut src11 = vk_rpc::VkPhysicalDeviceVulkan11Features::default();
+        src11.multiview = true;
+        write_features11(&mut dst11, &src11);
+        assert_eq!(dst11.multiview, vk::TRUE);
+
+        // Buffer device address MUST always stay disabled in write_features12.
+        let mut dst12 = vk::PhysicalDeviceVulkan12Features::default();
+        let mut src12 = vk_rpc::VkPhysicalDeviceVulkan12Features::default();
+        src12.timeline_semaphore = true;
+        src12.buffer_device_address = true;
+        write_features12(&mut dst12, &src12);
+        assert_eq!(dst12.timeline_semaphore, vk::TRUE);
+        assert_eq!(dst12.buffer_device_address, vk::FALSE);
+        assert_eq!(dst12.buffer_device_address_capture_replay, vk::FALSE);
+
+        let mut dst13 = vk::PhysicalDeviceVulkan13Features::default();
+        let mut src13 = vk_rpc::VkPhysicalDeviceVulkan13Features::default();
+        src13.dynamic_rendering = true;
+        src13.synchronization2 = true;
+        write_features13(&mut dst13, &src13);
+        assert_eq!(dst13.dynamic_rendering, vk::TRUE);
+        assert_eq!(dst13.synchronization2, vk::TRUE);
+    }
+}

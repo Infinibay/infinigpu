@@ -1417,3 +1417,229 @@ async fn dispatch_dbus_input(
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pack_and_unpack_dims_roundtrip() {
+        assert_eq!(unpack_dims(pack_dims(1920, 1080)), (1920, 1080));
+        assert_eq!(unpack_dims(pack_dims(0, 0)), (0, 0));
+        assert_eq!(unpack_dims(pack_dims(7680, 4320)), (7680, 4320));
+    }
+
+    #[test]
+    fn map_abs_coords_handles_identity_scaling_and_clamping() {
+        let fb_size = AtomicU32::new(0);
+        let target_size = AtomicU32::new(0);
+        // Zero framebuffer -> None
+        assert_eq!(map_abs_coords(100, 100, &fb_size, &target_size, None), None);
+
+        // 1:1 without scaling + negative/overflow clamping
+        fb_size.store(pack_dims(1920, 1080), Ordering::Relaxed);
+        assert_eq!(
+            map_abs_coords(500, 300, &fb_size, &target_size, None),
+            Some((500, 300))
+        );
+        assert_eq!(
+            map_abs_coords(-50, 9999, &fb_size, &target_size, None),
+            Some((0, 1079))
+        );
+
+        // Scaled via target_size (960x540 -> 1920x1080 = 2x)
+        target_size.store(pack_dims(960, 540), Ordering::Relaxed);
+        assert_eq!(
+            map_abs_coords(480, 270, &fb_size, &target_size, None),
+            Some((960, 540))
+        );
+
+        // Explicit src_size overrides target_size (3840x2160 -> 1920x1080 = 0.5x)
+        assert_eq!(
+            map_abs_coords(1920, 1080, &fb_size, &target_size, Some((3840, 2160))),
+            Some((960, 540))
+        );
+    }
+
+    #[test]
+    fn frame_publisher_slot_selection_and_idle_lifecycle() {
+        let slot = ExternalFrameSlot::default();
+        let target_size = Arc::new(AtomicU32::new(0));
+        let frames_captured = Arc::new(AtomicU64::new(0));
+        let pub_w = FramePublisher::spawn(slot, target_size, frames_captured);
+        assert!(pub_w.is_async());
+        assert_eq!(pub_w.acquire_slot(), 0);
+        // Simulate worker holding slot 0 -> acquire_slot must return slot 1
+        {
+            let (lock, _, _) = &*pub_w.shared;
+            let mut mb = lock.lock().unwrap();
+            mb.active_slot = Some(0);
+        }
+        assert_eq!(pub_w.acquire_slot(), 1);
+        {
+            let (lock, _, _) = &*pub_w.shared;
+            let mut mb = lock.lock().unwrap();
+            mb.active_slot = None;
+        }
+        pub_w.wait_idle();
+    }
+
+    #[test]
+    fn listener_2d_scanout_update_cursor_and_disconnect() {
+        let slot = ExternalFrameSlot::default();
+        let cursor_slot = Arc::new(CursorSlot::new());
+        let fb_size = Arc::new(AtomicU32::new(0));
+        let target_size = Arc::new(AtomicU32::new(0));
+        let frames_captured = Arc::new(AtomicU64::new(0));
+        let active_display = Arc::new(AtomicU8::new(0));
+        let console_fb_sizes = Arc::new(Mutex::new(HashMap::new()));
+        let listener_disconnected = Arc::new(AtomicBool::new(false));
+        let publisher = FramePublisher::spawn(
+            slot.clone(),
+            Arc::clone(&target_size),
+            Arc::clone(&frames_captured),
+        );
+
+        let mut listener = ListenerImpl {
+            display_id: 0,
+            active_display,
+            console_fb_sizes,
+            listener_disconnected: Arc::clone(&listener_disconnected),
+            slot: slot.clone(),
+            cursor_slot: Arc::clone(&cursor_slot),
+            fb_size: Arc::clone(&fb_size),
+            target_size,
+            frames_captured: Arc::clone(&frames_captured),
+            publisher,
+            importer: None,
+            local_fb: Vec::new(),
+            sw_pool: FrameBufPool::new(2),
+            fb_w: 0,
+            fb_h: 0,
+            dmabuf_active: false,
+            has_seen_update_dmabuf: false,
+            logged_no_active_scanout: false,
+        };
+
+        futures_lite::future::block_on(async {
+            // 2x2 BGRA scanout with padded stride (12 bytes/row instead of 8)
+            let mut scanout_bytes = vec![0u8; 24];
+            scanout_bytes[0..8].copy_from_slice(&[1, 2, 3, 255, 4, 5, 6, 255]);
+            scanout_bytes[12..20].copy_from_slice(&[7, 8, 9, 255, 10, 11, 12, 255]);
+            listener
+                .scanout(Scanout {
+                    width: 2,
+                    height: 2,
+                    stride: 12,
+                    format: 0,
+                    data: scanout_bytes,
+                })
+                .await;
+            assert_eq!(unpack_dims(fb_size.load(Ordering::Relaxed)), (2, 2));
+            assert_eq!(frames_captured.load(Ordering::Relaxed), 1);
+
+            // Partial 1x1 update at (1, 1)
+            listener
+                .update(Update {
+                    x: 1,
+                    y: 1,
+                    w: 1,
+                    h: 1,
+                    stride: 4,
+                    format: 0,
+                    data: vec![0xAA, 0xBB, 0xCC, 0xFF],
+                })
+                .await;
+            assert_eq!(frames_captured.load(Ordering::Relaxed), 2);
+            let latest = slot.latest().unwrap();
+            assert_eq!((latest.0, latest.1), (2, 2));
+            assert_eq!(&latest.2[12..16], &[0xAA, 0xBB, 0xCC, 0xFF]);
+
+            // Cursor define (BGRA -> RGBA swizzle) and hidden cursor (0x0)
+            listener
+                .cursor_define(Cursor {
+                    width: 1,
+                    height: 1,
+                    hot_x: 0,
+                    hot_y: 0,
+                    data: vec![0x10, 0x20, 0x30, 0xFF],
+                })
+                .await;
+            let (gen1, cur) = cursor_slot.snapshot_if_newer(0).unwrap();
+            assert!(cur.visible);
+            assert_eq!(cur.rgba, vec![0x30, 0x20, 0x10, 0xFF]);
+
+            listener
+                .cursor_define(Cursor {
+                    width: 0,
+                    height: 0,
+                    hot_x: 0,
+                    hot_y: 0,
+                    data: vec![],
+                })
+                .await;
+            let (_, cur2) = cursor_slot.snapshot_if_newer(gen1).unwrap();
+            assert!(!cur2.visible);
+        });
+
+        listener.disconnected();
+        assert!(listener_disconnected.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn dbus_audio_out_and_in_handlers() {
+        let captured = Arc::new(Mutex::new(Vec::<AudioPacket>::new()));
+        let cap_clone = Arc::clone(&captured);
+        let mut out_h = DbusAudioHandler {
+            publish: Arc::new(move |pkt| cap_clone.lock().unwrap().push(pkt)),
+            sample_rate: 44_100,
+            channels: 1,
+        };
+        futures_lite::future::block_on(async {
+            out_h
+                .init(
+                    1,
+                    PCMInfo {
+                        bits: 16,
+                        is_signed: true,
+                        is_float: false,
+                        freq: 48_000,
+                        nchannels: 2,
+                        bytes_per_frame: 4,
+                        bytes_per_second: 192_000,
+                        be: false,
+                    },
+                )
+                .await;
+            out_h.write(1, vec![]).await; // empty ignored
+            out_h.write(1, vec![1, 2, 3, 4]).await;
+        });
+        let pkts = captured.lock().unwrap();
+        assert_eq!(pkts.len(), 1);
+        assert_eq!(pkts[0].sample_rate, 48_000);
+        assert_eq!(pkts[0].channels, 2);
+        assert_eq!(pkts[0].data, vec![1, 2, 3, 4]);
+
+        let in_buf = Arc::new(Mutex::new(VecDeque::from(vec![99u8, 98])));
+        let mut in_h = DbusAudioInHandler {
+            buf: Arc::clone(&in_buf),
+            enabled: false,
+        };
+        futures_lite::future::block_on(async {
+            // Disabled returns silence and clears stale buffered audio
+            assert_eq!(in_h.read(1, 4).await, vec![0, 0, 0, 0]);
+            assert!(in_buf.lock().unwrap().is_empty());
+
+            // Enabling flushes stale bytes; bytes pushed while enabled are returned and zero-padded
+            in_buf.lock().unwrap().extend([1u8, 2]);
+            in_h.set_enabled(1, true).await;
+            assert!(in_buf.lock().unwrap().is_empty());
+            in_buf.lock().unwrap().extend([10u8, 20, 30, 40]);
+            let got = in_h.read(1, 6).await;
+            assert_eq!(got, vec![10, 20, 30, 40, 0, 0]);
+            assert_eq!(in_h.read(1, 0).await, Vec::<u8>::new());
+            in_h.fini(1).await;
+            assert!(!in_h.enabled);
+        });
+    }
+}

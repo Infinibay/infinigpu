@@ -522,3 +522,35 @@ pub fn spawn_helios_present_server(
     let registry = Arc::clone(&state.helios_present);
     HeliosPresentServer::spawn(sock_path, registry, Some(state))
 }
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn present_server_spawn_binds_socket_and_stop_cleans_up() {
+        let sock_path = std::env::temp_dir().join(format!(
+            "infinigpu-hprs-srv-unit-{}-{}.sock",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let registry = Arc::new(HeliosPresentRegistry::new());
+        let mut srv = HeliosPresentServer::spawn(sock_path.clone(), registry, None)
+            .expect("spawn HPRS seqpacket server");
+        assert_eq!(srv.sock_path(), sock_path.as_path());
+        assert!(sock_path.exists());
+
+        // Second stop is idempotent and removes the socket file
+        srv.stop();
+        assert!(!sock_path.exists());
+        srv.stop();
+
+        // present_sock_path_from_env returns None when disabled or Some(non-empty path)
+        if let Some(p) = present_sock_path_from_env() {
+            assert!(!p.as_os_str().is_empty());
+        }
+    }
+}

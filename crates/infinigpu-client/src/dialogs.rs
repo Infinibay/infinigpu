@@ -247,4 +247,21 @@ mod tests {
         assert_eq!(rows[1].key, "attach:0781:5567");
         assert!(rows[1].label.contains("Attach: SanDisk Cruzer Blade"));
     }
+
+    #[test]
+    fn picker_rows_include_detach_all_for_multiple_active_and_empty_returns_none() {
+        assert_eq!(pick_usb_action(&[], &[]).unwrap(), None);
+        assert_eq!(parse_usb_picker_choice("detach:abc"), None);
+        assert_eq!(parse_usb_picker_choice("attach:not-hex"), None);
+
+        let active = vec![
+            (0u8, 0x045e, 0x02ea, "Dev A".to_string()),
+            (1u8, 0x0781, 0x5567, "Dev B".to_string()),
+        ];
+        let rows = build_usb_picker_rows(&[], &active);
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows[0].key, "detach:0");
+        assert_eq!(rows[1].key, "detach:1");
+        assert_eq!(rows[2].key, "detach:all");
+    }
 }

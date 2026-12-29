@@ -2029,3 +2029,36 @@ mod windows_impl {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn keyboard_grabber_initial_state_flags_and_idempotent_release() {
+        assert!(!GRAB_RELEASE_HINT.is_empty());
+        let mut g = KeyboardGrabber::new();
+        assert!(!g.is_active());
+        assert!(!g.is_mouse_active());
+        assert!(!g.is_relative_mouse());
+        assert!(!g.is_cursor_hidden());
+
+        g.set_mouse_active(true);
+        assert!(g.is_mouse_active());
+        g.set_relative_mouse(true);
+        assert!(g.is_relative_mouse());
+
+        let (tx, _rx) = std::sync::mpsc::channel();
+        g.set_input_tx(tx);
+
+        // Releasing mouse handles resets mouse_active cleanly without touching any display
+        g.release_mouse_handles();
+        assert!(!g.is_mouse_active());
+        g.release_mouse_handles(); // idempotent
+
+        // Releasing grabber with None window is safe and idempotent
+        g.release(None);
+        assert!(!g.is_active());
+        assert!(!g.is_cursor_hidden());
+    }
+}

@@ -146,6 +146,10 @@ impl CudaDirectNvenc {
         let max_bps = avg_bps.saturating_mul(3) / 2;
         let vbv_bits = (avg_bps / fps_u32.max(1)).saturating_mul(2).max(64 * 1024);
 
+        let _lifecycle = crate::nvenc_encoder::nvenc_lifecycle_lock()
+            .write()
+            .unwrap_or_else(|p| p.into_inner());
+
         // Create a dedicated non-blocking CUDA stream on this GPU context so NVENC encoding
         // does not contend with HPRS 0-viewer pass-through work on `gpu.stream`.
         let (raw_stream, render_done_ev, image_read_done_ev) = gpu.with_ctx(|lib| unsafe {
@@ -388,6 +392,9 @@ impl CudaDirectNvenc {
             stream_poisoned: false,
             stats,
         };
+        // Release the exclusive lifecycle lock before pre-allocating NV12 / PTX (which take the
+        // shared read lock) so there is never a write->read self-deadlock.
+        drop(_lifecycle);
         // Pre-allocate the persistent NV12 PTX surface AND pre-load the PTX converter module
         // during init (when no unsignaled GpuFrameHandle timeline is held) so
         // `cuMemAllocPitch`/`cuModuleLoadData`/`nvEncRegisterResource` never trigger a CUDA
@@ -509,12 +516,17 @@ impl CudaDirectNvenc {
         self.init_config.rcParams.vbvInitialDelay = vbv_bits;
         self.init_params.encodeConfig = &mut *self.init_config as *mut NV_ENC_CONFIG;
 
-        let st = self.gpu.with_ctx(|_| unsafe {
-            let mut rp = NV_ENC_RECONFIGURE_PARAMS::ZERO;
-            rp.version = NV_ENC_RECONFIGURE_PARAMS_VER;
-            rp.reInitEncodeParams = *self.init_params;
-            reconfig_fn(self.encoder, &mut rp)
-        });
+        let st = {
+            let _lifecycle = crate::nvenc_encoder::nvenc_lifecycle_lock()
+                .read()
+                .unwrap_or_else(|p| p.into_inner());
+            self.gpu.with_ctx(|_| unsafe {
+                let mut rp = NV_ENC_RECONFIGURE_PARAMS::ZERO;
+                rp.version = NV_ENC_RECONFIGURE_PARAMS_VER;
+                rp.reInitEncodeParams = *self.init_params;
+                reconfig_fn(self.encoder, &mut rp)
+            })
+        };
         if st == NV_ENC_SUCCESS {
             self.active_bitrate_kbps = clamped;
         } else {
@@ -535,34 +547,39 @@ impl CudaDirectNvenc {
                 .fns
                 .nvEncRegisterResource
                 .ok_or_else(|| EncoderError::Write("missing nvEncRegisterResource".into()))?;
-            let (dev_ptr, pitch, registered) = self.gpu.with_ctx(|lib| unsafe {
-                let mut dev_ptr: CuDevicePtr = 0;
-                let mut pitch: usize = 0;
-                let rc = (lib.cu_mem_alloc_pitch)(&mut dev_ptr, &mut pitch, w, nv12_rows, 16);
-                if rc != CUDA_SUCCESS || dev_ptr == 0 {
-                    return Err(EncoderError::Write(format!(
-                        "cuMemAllocPitch_v2({w}x{nv12_rows}) failed: rc={rc}"
-                    )));
-                }
-                let mut reg = NV_ENC_REGISTER_RESOURCE::ZERO;
-                reg.version = NV_ENC_REGISTER_RESOURCE_VER;
-                reg.resourceType = NV_ENC_INPUT_RESOURCE_TYPE_CUDADEVICEPTR;
-                reg.width = self.width as u32;
-                reg.height = self.height as u32;
-                reg.pitch = pitch as u32;
-                reg.resourceToRegister = dev_ptr as usize as *mut c_void;
-                reg.bufferFormat = NV_ENC_BUFFER_FORMAT_NV12;
-                reg.bufferUsage = NV_ENC_INPUT_IMAGE;
-                let st = reg_fn(self.encoder, &mut reg);
-                if st != NV_ENC_SUCCESS || reg.registeredResource.is_null() {
-                    let _ = (lib.cu_mem_free)(dev_ptr);
-                    return Err(EncoderError::Write(format!(
-                        "nvEncRegisterResource(NV12 CUDADEVICEPTR) failed: NVENCSTATUS={}",
-                        st.0
-                    )));
-                }
-                Ok((dev_ptr, pitch, reg.registeredResource))
-            })?;
+            let (dev_ptr, pitch, registered) = {
+                let _lifecycle = crate::nvenc_encoder::nvenc_lifecycle_lock()
+                    .read()
+                    .unwrap_or_else(|p| p.into_inner());
+                self.gpu.with_ctx(|lib| unsafe {
+                    let mut dev_ptr: CuDevicePtr = 0;
+                    let mut pitch: usize = 0;
+                    let rc = (lib.cu_mem_alloc_pitch)(&mut dev_ptr, &mut pitch, w, nv12_rows, 16);
+                    if rc != CUDA_SUCCESS || dev_ptr == 0 {
+                        return Err(EncoderError::Write(format!(
+                            "cuMemAllocPitch_v2({w}x{nv12_rows}) failed: rc={rc}"
+                        )));
+                    }
+                    let mut reg = NV_ENC_REGISTER_RESOURCE::ZERO;
+                    reg.version = NV_ENC_REGISTER_RESOURCE_VER;
+                    reg.resourceType = NV_ENC_INPUT_RESOURCE_TYPE_CUDADEVICEPTR;
+                    reg.width = self.width as u32;
+                    reg.height = self.height as u32;
+                    reg.pitch = pitch as u32;
+                    reg.resourceToRegister = dev_ptr as usize as *mut c_void;
+                    reg.bufferFormat = NV_ENC_BUFFER_FORMAT_NV12;
+                    reg.bufferUsage = NV_ENC_INPUT_IMAGE;
+                    let st = reg_fn(self.encoder, &mut reg);
+                    if st != NV_ENC_SUCCESS || reg.registeredResource.is_null() {
+                        let _ = (lib.cu_mem_free)(dev_ptr);
+                        return Err(EncoderError::Write(format!(
+                            "nvEncRegisterResource(NV12 CUDADEVICEPTR) failed: NVENCSTATUS={}",
+                            st.0
+                        )));
+                    }
+                    Ok((dev_ptr, pitch, reg.registeredResource))
+                })?
+            };
             self.nv12_surface = Some(PersistentNv12Surface {
                 dev_ptr,
                 pitch,
@@ -742,6 +759,9 @@ impl CudaDirectNvenc {
             if stale {
                 let entry = self.array_cache.swap_remove(i);
                 if let Some(unreg) = unreg_fn {
+                    let _lifecycle = crate::nvenc_encoder::nvenc_lifecycle_lock()
+                        .read()
+                        .unwrap_or_else(|p| p.into_inner());
                     self.gpu.with_ctx(|_| unsafe {
                         let _ = unreg(self.encoder, entry.registered);
                     });
@@ -776,6 +796,9 @@ impl CudaDirectNvenc {
             let _ = self.drain_io_stream_bounded(IO_STREAM_DRAIN_TIMEOUT);
             let evicted = self.array_cache.remove(0);
             if let Some(unreg_fn) = self.api.fns.nvEncUnregisterResource {
+                let _lifecycle = crate::nvenc_encoder::nvenc_lifecycle_lock()
+                    .read()
+                    .unwrap_or_else(|p| p.into_inner());
                 self.gpu.with_ctx(|_| unsafe {
                     let _ = unreg_fn(self.encoder, evicted.registered);
                 });
@@ -788,23 +811,28 @@ impl CudaDirectNvenc {
             .fns
             .nvEncRegisterResource
             .ok_or(abi::NV_ENC_ERR_UNIMPLEMENTED)?;
-        let registered = self.gpu.with_ctx(|_| unsafe {
-            let mut reg = NV_ENC_REGISTER_RESOURCE::ZERO;
-            reg.version = NV_ENC_REGISTER_RESOURCE_VER;
-            reg.resourceType = NV_ENC_INPUT_RESOURCE_TYPE_CUDAARRAY;
-            reg.width = image.width;
-            reg.height = image.height;
-            reg.pitch = 0;
-            reg.resourceToRegister = image.array;
-            reg.bufferFormat = buffer_fmt;
-            reg.bufferUsage = NV_ENC_INPUT_IMAGE;
-            let st = reg_fn(self.encoder, &mut reg);
-            if st != NV_ENC_SUCCESS || reg.registeredResource.is_null() {
-                Err(st)
-            } else {
-                Ok(reg.registeredResource)
-            }
-        })?;
+        let registered = {
+            let _lifecycle = crate::nvenc_encoder::nvenc_lifecycle_lock()
+                .read()
+                .unwrap_or_else(|p| p.into_inner());
+            self.gpu.with_ctx(|_| unsafe {
+                let mut reg = NV_ENC_REGISTER_RESOURCE::ZERO;
+                reg.version = NV_ENC_REGISTER_RESOURCE_VER;
+                reg.resourceType = NV_ENC_INPUT_RESOURCE_TYPE_CUDAARRAY;
+                reg.width = image.width;
+                reg.height = image.height;
+                reg.pitch = 0;
+                reg.resourceToRegister = image.array;
+                reg.bufferFormat = buffer_fmt;
+                reg.bufferUsage = NV_ENC_INPUT_IMAGE;
+                let st = reg_fn(self.encoder, &mut reg);
+                if st != NV_ENC_SUCCESS || reg.registeredResource.is_null() {
+                    Err(st)
+                } else {
+                    Ok(reg.registeredResource)
+                }
+            })?
+        };
         self.array_cache.push(CachedArrayRegistration {
             image: Arc::clone(image),
             surface_aborted: Arc::clone(surface_aborted),
@@ -851,6 +879,9 @@ impl CudaDirectNvenc {
             .nvEncUnlockBitstream
             .ok_or_else(|| EncoderError::Write("missing nvEncUnlockBitstream".into()))?;
 
+        let _lifecycle = crate::nvenc_encoder::nvenc_lifecycle_lock()
+            .read()
+            .unwrap_or_else(|p| p.into_inner());
         self.gpu.with_ctx(|_| unsafe {
             let mut map_params = NV_ENC_MAP_INPUT_RESOURCE::ZERO;
             map_params.version = NV_ENC_MAP_INPUT_RESOURCE_VER;
@@ -1199,47 +1230,53 @@ impl Drop for CudaDirectNvenc {
         // `cuDestroyExternalMemory` never runs while NVENC still holds a handle to the array.
         let mut deferred_images: Vec<Arc<CudaImportedImage>> =
             Vec::with_capacity(self.array_cache.len());
-        self.gpu.with_ctx(|lib| unsafe {
-            if let Some(unreg_fn) = fns.nvEncUnregisterResource {
-                for entry in self.array_cache.drain(..) {
-                    let _ = unreg_fn(self.encoder, entry.registered);
-                    deferred_images.push(entry.image);
+        {
+            let _lifecycle = crate::nvenc_encoder::nvenc_lifecycle_lock()
+                .write()
+                .unwrap_or_else(|p| p.into_inner());
+            self.gpu.with_ctx(|lib| unsafe {
+                if let Some(unreg_fn) = fns.nvEncUnregisterResource {
+                    for entry in self.array_cache.drain(..) {
+                        let _ = unreg_fn(self.encoder, entry.registered);
+                        deferred_images.push(entry.image);
+                    }
+                    if let Some(surf) = self.nv12_surface.take() {
+                        let _ = unreg_fn(self.encoder, surf.registered);
+                        let _ = (lib.cu_mem_free)(surf.dev_ptr);
+                    }
+                } else {
+                    for entry in self.array_cache.drain(..) {
+                        deferred_images.push(entry.image);
+                    }
+                    if let Some(surf) = self.nv12_surface.take() {
+                        let _ = (lib.cu_mem_free)(surf.dev_ptr);
+                    }
                 }
-                if let Some(surf) = self.nv12_surface.take() {
-                    let _ = unreg_fn(self.encoder, surf.registered);
-                    let _ = (lib.cu_mem_free)(surf.dev_ptr);
+                if let Some(destroy_bs) = fns.nvEncDestroyBitstreamBuffer {
+                    if !self.bitstream_buf.is_null() {
+                        let _ = destroy_bs(self.encoder, self.bitstream_buf);
+                    }
                 }
-            } else {
-                for entry in self.array_cache.drain(..) {
-                    deferred_images.push(entry.image);
+                if let Some(destroy_enc) = fns.nvEncDestroyEncoder {
+                    if !self.encoder.is_null() {
+                        let _ = destroy_enc(self.encoder);
+                    }
                 }
-                if let Some(surf) = self.nv12_surface.take() {
-                    let _ = (lib.cu_mem_free)(surf.dev_ptr);
+                if let (false, Some(ev_destroy)) =
+                    (self.image_read_done_ev.is_null(), lib.cu_event_destroy)
+                {
+                    let _ = ev_destroy(self.image_read_done_ev);
                 }
-            }
-            if let Some(destroy_bs) = fns.nvEncDestroyBitstreamBuffer {
-                if !self.bitstream_buf.is_null() {
-                    let _ = destroy_bs(self.encoder, self.bitstream_buf);
+                if let (false, Some(ev_destroy)) =
+                    (self.render_done_ev.is_null(), lib.cu_event_destroy)
+                {
+                    let _ = ev_destroy(self.render_done_ev);
                 }
-            }
-            if let Some(destroy_enc) = fns.nvEncDestroyEncoder {
-                if !self.encoder.is_null() {
-                    let _ = destroy_enc(self.encoder);
+                if !self.io_stream.is_null() {
+                    let _ = (lib.cu_stream_destroy)(*self.io_stream);
                 }
-            }
-            if let (false, Some(ev_destroy)) =
-                (self.image_read_done_ev.is_null(), lib.cu_event_destroy)
-            {
-                let _ = ev_destroy(self.image_read_done_ev);
-            }
-            if let (false, Some(ev_destroy)) = (self.render_done_ev.is_null(), lib.cu_event_destroy)
-            {
-                let _ = ev_destroy(self.render_done_ev);
-            }
-            if !self.io_stream.is_null() {
-                let _ = (lib.cu_stream_destroy)(*self.io_stream);
-            }
-        });
+            });
+        }
         // Release images and last signaled semaphore strictly AFTER `io_stream` drained and
         // NVENC unregistered all resources.
         if !deferred_images.is_empty() {
@@ -1250,6 +1287,51 @@ impl Drop for CudaDirectNvenc {
         }
         if let Some(ref s) = self.stats {
             s.unregister_encoder(true);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cuda_direct_nvenc_rejects_raw_bgra_and_matches_config_when_gpu_available() {
+        let Ok(gpu) = CudaGpuContext::retain(0, None, None) else {
+            return;
+        };
+        let gpu = Arc::new(gpu);
+        // RawBgra is never accepted by NVENC
+        assert!(CudaDirectNvenc::new(
+            Arc::clone(&gpu),
+            1280,
+            720,
+            60,
+            VideoCodec::RawBgra,
+            8000,
+            None,
+        )
+        .is_err());
+
+        // If hardware NVENC is available on this host, verify init, config matching, bitrate update & drop.
+        if let Ok(mut enc) = CudaDirectNvenc::new(
+            Arc::clone(&gpu),
+            1281, // odd width rounded down to even 1280
+            721,  // odd height rounded down to even 720
+            60,
+            VideoCodec::H264,
+            8000,
+            None,
+        ) {
+            assert!(!enc.is_context_poisoned());
+            assert!(enc.matches_config(gpu.device, 1280, 720, 60, VideoCodec::H264));
+            assert!(enc.matches_config(gpu.device, 1281, 721, 60, VideoCodec::H264));
+            assert!(!enc.matches_config(gpu.device, 1920, 1080, 60, VideoCodec::H264));
+            assert!(!enc.matches_config(gpu.device, 1280, 720, 30, VideoCodec::H264));
+            assert!(!enc.matches_config(gpu.device, 1280, 720, 60, VideoCodec::Hevc));
+            assert!(!enc.matches_config(gpu.device + 1, 1280, 720, 60, VideoCodec::H264));
+            enc.set_target_bitrate_kbps(12_000);
+            enc.prune_stale_array_cache(None);
         }
     }
 }

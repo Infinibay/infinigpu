@@ -835,4 +835,37 @@ mod tests {
 
         server.join().unwrap();
     }
+
+    #[test]
+    fn extract_set_cookies_chunked_extensions_and_api_url_validation() {
+        let headers = vec![
+            ("content-type".into(), "application/json".into()),
+            (
+                "set-cookie".into(),
+                "accessToken=abc123; Path=/; HttpOnly".into(),
+            ),
+            ("set-cookie".into(), "refresh=xyz; SameSite=Lax".into()),
+            ("set-cookie".into(), "=ignored".into()),
+        ];
+        assert_eq!(
+            extract_set_cookies(&headers),
+            vec![
+                ("accessToken".into(), "abc123".into()),
+                ("refresh".into(), "xyz".into()),
+            ]
+        );
+
+        // Chunked body with chunk extension and uppercase hex
+        let raw = b"A;ext=1\r\n0123456789\r\n0\r\n\r\n";
+        assert_eq!(decode_chunked(raw).unwrap(), b"0123456789");
+        assert!(decode_chunked(b"ZZZZ\r\nabc\r\n").is_err());
+
+        // URL validation & TLS detection
+        assert!(InfinibayApi::new("ftp://invalid.example.com").is_err());
+        assert!(InfinibayApi::new("http://").is_err());
+        let http_api = InfinibayApi::new("http://127.0.0.1:4000").unwrap();
+        assert!(!http_api.is_tls());
+        let https_api = InfinibayApi::new("https://app.example.com").unwrap();
+        assert!(https_api.is_tls());
+    }
 }

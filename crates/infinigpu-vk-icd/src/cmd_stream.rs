@@ -1566,3 +1566,149 @@ pub(crate) fn get_device_proc_addr(name: &str) -> PfnVkVoidFunction {
         _ => ptr::null_mut(),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn command_pool_lifecycle_and_recording_state_machine() {
+        let mgr = CommandPoolManager::new();
+        let pool_id = mgr.create_pool();
+        assert!(pool_id >= 1);
+
+        // Allocate 2 buffers (primary + secondary) and verify loader magic
+        let prims = mgr
+            .allocate(pool_id, vk::CommandBufferLevel::PRIMARY, 1)
+            .unwrap();
+        let secs = mgr
+            .allocate(pool_id, vk::CommandBufferLevel::SECONDARY, 1)
+            .unwrap();
+        let prim = prims[0];
+        let sec = secs[0];
+
+        // Invalid pool id returns error
+        assert_eq!(
+            mgr.allocate(999_999, vk::CommandBufferLevel::PRIMARY, 1),
+            Err(vk::Result::ERROR_OUT_OF_HOST_MEMORY)
+        );
+
+        unsafe {
+            assert_eq!(cmd_buf_ref(prim).unwrap().loader_magic, ICD_LOADER_MAGIC);
+            assert!(cmd_buf_ref(vk::CommandBuffer::null()).is_none());
+
+            // Null handles return ERROR_INITIALIZATION_FAILED
+            assert_eq!(
+                vkBeginCommandBuffer(vk::CommandBuffer::null(), ptr::null()),
+                vk::Result::ERROR_INITIALIZATION_FAILED
+            );
+            assert_eq!(
+                vkEndCommandBuffer(vk::CommandBuffer::null()),
+                vk::Result::ERROR_INITIALIZATION_FAILED
+            );
+            assert_eq!(
+                vkResetCommandBuffer(vk::CommandBuffer::null(), vk::CommandBufferResetFlags::empty()),
+                vk::Result::ERROR_INITIALIZATION_FAILED
+            );
+
+            // Commands pushed while NOT recording are ignored
+            vkCmdDispatch(prim, 1, 1, 1);
+            assert!(cmd_buf_ref(prim).unwrap().clone_commands().is_empty());
+
+            // Record into secondary buffer
+            assert_eq!(vkBeginCommandBuffer(sec, ptr::null()), vk::Result::SUCCESS);
+            vkCmdBindPipeline(sec, vk::PipelineBindPoint::COMPUTE, vk::Pipeline::from_raw(42));
+            vkCmdDispatch(sec, 8, 4, 2);
+            vkCmdSetLineWidth(sec, 2.0);
+            vkCmdSetCullMode(sec, vk::CullModeFlags::BACK);
+            vkCmdSetFrontFace(sec, vk::FrontFace::CLOCKWISE);
+            vkCmdSetPrimitiveTopology(sec, vk::PrimitiveTopology::TRIANGLE_LIST);
+            vkCmdSetDepthTestEnable(sec, vk::TRUE);
+            vkCmdSetDepthWriteEnable(sec, vk::FALSE);
+            vkCmdSetDepthCompareOp(sec, vk::CompareOp::LESS);
+            assert_eq!(vkEndCommandBuffer(sec), vk::Result::SUCCESS);
+            assert_eq!(cmd_buf_ref(sec).unwrap().clone_commands().len(), 9);
+
+            // Record into primary buffer and execute secondary + self-reference guard
+            assert_eq!(vkBeginCommandBuffer(prim, ptr::null()), vk::Result::SUCCESS);
+            let push_data = [1u8, 2, 3, 4];
+            vkCmdPushConstants(
+                prim,
+                vk::PipelineLayout::from_raw(10),
+                vk::ShaderStageFlags::COMPUTE,
+                0,
+                4,
+                push_data.as_ptr().cast(),
+            );
+            let vp = [vk::Viewport {
+                x: 0.0,
+                y: 0.0,
+                width: 640.0,
+                height: 480.0,
+                min_depth: 0.0,
+                max_depth: 1.0,
+            }];
+            vkCmdSetViewport(prim, 0, 1, vp.as_ptr());
+            let sc = [vk::Rect2D {
+                offset: vk::Offset2D { x: 0, y: 0 },
+                extent: vk::Extent2D {
+                    width: 640,
+                    height: 480,
+                },
+            }];
+            vkCmdSetScissor(prim, 0, 1, sc.as_ptr());
+            vkCmdSetBlendConstants(prim, &[0.1, 0.2, 0.3, 0.4]);
+            vkCmdDraw(prim, 3, 1, 0, 0);
+            vkCmdDrawIndexed(prim, 6, 1, 0, 0, 0);
+            let exec_list = [sec, prim]; // self-reference (`prim`) must be skipped safely
+            vkCmdExecuteCommands(prim, exec_list.len() as u32, exec_list.as_ptr());
+            assert_eq!(vkEndCommandBuffer(prim), vk::Result::SUCCESS);
+
+            // 6 direct commands + 9 inlined from secondary = 15
+            assert_eq!(cmd_buf_ref(prim).unwrap().clone_commands().len(), 15);
+
+            // Reset single buffer
+            assert_eq!(
+                vkResetCommandBuffer(prim, vk::CommandBufferResetFlags::RELEASE_RESOURCES),
+                vk::Result::SUCCESS
+            );
+            assert!(cmd_buf_ref(prim).unwrap().clone_commands().is_empty());
+
+            // Reset entire pool clears secondary too
+            mgr.reset_pool(pool_id, false);
+            assert!(cmd_buf_ref(sec).unwrap().clone_commands().is_empty());
+        }
+
+        // Free one buffer and destroy pool (frees the other without leaking)
+        mgr.free(pool_id, &[sec, vk::CommandBuffer::null()]);
+        mgr.destroy_pool(pool_id);
+    }
+
+    #[test]
+    fn get_device_proc_addr_resolves_core_khr_ext_and_rejects_unknown() {
+        for name in [
+            "vkBeginCommandBuffer",
+            "vkEndCommandBuffer",
+            "vkResetCommandBuffer",
+            "vkCmdBindPipeline",
+            "vkCmdDispatch",
+            "vkCmdCopyBuffer2",
+            "vkCmdCopyBuffer2KHR",
+            "vkCmdPipelineBarrier2",
+            "vkCmdPipelineBarrier2KHR",
+            "vkCmdBeginRendering",
+            "vkCmdBeginRenderingKHR",
+            "vkCmdEndRendering",
+            "vkCmdBindVertexBuffers2EXT",
+            "vkCmdSetCullModeEXT",
+            "vkCmdWriteTimestamp2KHR",
+            "vkCmdExecuteCommands",
+        ] {
+            assert!(
+                !get_device_proc_addr(name).is_null(),
+                "expected non-null proc addr for {name}"
+            );
+        }
+        assert!(get_device_proc_addr("vkCmdDoesNotExist").is_null());
+    }
+}

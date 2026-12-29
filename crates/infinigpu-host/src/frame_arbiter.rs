@@ -301,3 +301,165 @@ impl FrameSourceArbiter {
         (desktop, hprs)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[cfg(unix)]
+    fn make_hook(surface: (u64, u64), releases: &Arc<AtomicUsize>) -> Arc<GpuFrameHandle> {
+        let ctr = Arc::clone(releases);
+        Arc::new(GpuFrameHandle::new_test_hook(
+            surface,
+            1920,
+            1080,
+            1,
+            2,
+            Arc::new(move |_, _| {
+                ctr.fetch_add(1, Ordering::SeqCst);
+            }),
+        ))
+    }
+
+    #[test]
+    fn desktop_only_push_and_take_lifecycle() {
+        let mut arb = FrameSourceArbiter::new();
+        let t0 = Instant::now();
+        assert!(!arb.is_hprs_override_active(t0));
+        assert!(!arb.should_skip_desktop_capture(t0));
+        assert!(arb.next_lease_expiry().is_none());
+        assert!(arb.active_payload(t0).is_none());
+
+        let d1 = Arc::new(vec![1u8; 16]);
+        let out1 = arb.push_desktop(2, 2, FramePixelFormat::Bgra, Arc::clone(&d1), t0);
+        assert!(out1.published_to_viewers);
+        assert!(out1.replaced_desktop.is_none());
+        assert!(!out1.request_idr);
+        assert!(matches!(
+            arb.active_payload(t0),
+            Some(FramePayload::CpuRgbx {
+                width: 2,
+                height: 2,
+                format: FramePixelFormat::Bgra,
+                ..
+            })
+        ));
+
+        let d2 = Arc::new(vec![2u8; 16]);
+        let out2 = arb.push_desktop(2, 2, FramePixelFormat::Rgba, d2, t0);
+        assert!(out2.published_to_viewers);
+        assert!(out2.replaced_desktop.is_some());
+        assert!(arb.cached_desktop().is_some());
+
+        let taken = arb.take_desktop();
+        assert!(taken.is_some());
+        assert!(arb.cached_desktop().is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn hprs_override_switch_release_expiry_and_clear() {
+        let mut arb = FrameSourceArbiter::new();
+        let t0 = Instant::now();
+        let releases = Arc::new(AtomicUsize::new(0));
+
+        // Seed desktop cache first
+        arb.push_desktop(
+            1280,
+            720,
+            FramePixelFormat::Bgra,
+            Arc::new(vec![0xAA; 16]),
+            t0,
+        );
+
+        // First HPRS push activates override and requests IDR
+        let h1 = make_hook((1, 100), &releases);
+        let p1 = arb.push_hprs_gpu(h1, t0);
+        assert!(p1.request_idr);
+        assert!(p1.replaced_hprs.is_none());
+        assert!(arb.is_hprs_override_active(t0));
+        assert!(arb.should_skip_desktop_capture(t0));
+        assert_eq!(arb.next_lease_expiry(), Some(t0 + HPRS_OVERRIDE_LEASE));
+        assert!(matches!(arb.active_payload(t0), Some(FramePayload::GpuDirect(_))));
+
+        // Desktop push while HPRS active updates cache but does NOT publish to viewers
+        let dp = arb.push_desktop(
+            1280,
+            720,
+            FramePixelFormat::Bgra,
+            Arc::new(vec![0xBB; 16]),
+            t0 + Duration::from_millis(50),
+        );
+        assert!(!dp.published_to_viewers);
+        assert!(!dp.request_idr);
+
+        // Second push on SAME surface renews lease without requesting IDR and returns replaced handle
+        let h2 = make_hook((1, 100), &releases);
+        let p2 = arb.push_hprs_gpu(h2, t0 + Duration::from_millis(100));
+        assert!(!p2.request_idr);
+        assert!(p2.replaced_hprs.is_some());
+        drop(p2.replaced_hprs);
+        assert_eq!(releases.load(Ordering::SeqCst), 1);
+
+        // Switching to a DIFFERENT surface requests IDR
+        let h3 = make_hook((1, 200), &releases);
+        let p3 = arb.push_hprs_gpu(h3, t0 + Duration::from_millis(200));
+        assert!(p3.request_idr);
+        drop(p3.replaced_hprs);
+        assert_eq!(releases.load(Ordering::SeqCst), 2);
+
+        // Releasing with non-matching surface key is a no-op
+        let no_match = arb.release_hprs_override(Some((1, 100)));
+        assert!(!no_match.released);
+        assert!(!no_match.restored_desktop);
+
+        // Releasing with matching surface key restores desktop immediately
+        let rel = arb.release_hprs_override(Some((1, 200)));
+        assert!(rel.released);
+        assert!(rel.restored_desktop);
+        drop(rel.dropped_hprs);
+        assert_eq!(releases.load(Ordering::SeqCst), 3);
+        assert!(!arb.is_hprs_override_active(t0 + Duration::from_millis(250)));
+        assert!(matches!(
+            arb.active_payload(t0 + Duration::from_millis(250)),
+            Some(FramePayload::CpuRgbx { .. })
+        ));
+
+        // Lease expiry via check_expiry
+        let h4 = make_hook((2, 300), &releases);
+        arb.push_hprs_gpu(h4, t0);
+        let not_yet = arb.check_expiry(t0 + HPRS_OVERRIDE_LEASE - Duration::from_millis(1));
+        assert!(!not_yet.released);
+        let expired = arb.check_expiry(t0 + HPRS_OVERRIDE_LEASE);
+        assert!(expired.released);
+        assert!(expired.restored_desktop);
+        drop(expired.dropped_hprs);
+        assert_eq!(releases.load(Ordering::SeqCst), 4);
+
+        // Lease expiry during push_desktop requests IDR and drops stale HPRS handle
+        let h5 = make_hook((2, 400), &releases);
+        arb.push_hprs_gpu(h5, t0);
+        let dp_exp = arb.push_desktop(
+            1920,
+            1080,
+            FramePixelFormat::Bgra,
+            Arc::new(vec![0xCC; 16]),
+            t0 + HPRS_OVERRIDE_LEASE + Duration::from_millis(1),
+        );
+        assert!(dp_exp.published_to_viewers);
+        assert!(dp_exp.request_idr);
+        assert!(dp_exp.dropped_hprs.is_some());
+        drop(dp_exp.dropped_hprs);
+        assert_eq!(releases.load(Ordering::SeqCst), 5);
+
+        // clear() drops both desktop and HPRS handles
+        let h6 = make_hook((3, 500), &releases);
+        arb.push_hprs_gpu(h6, t0);
+        let (desk, hprs) = arb.clear();
+        assert!(desk.is_some());
+        assert!(hprs.is_some());
+        drop(hprs);
+        assert_eq!(releases.load(Ordering::SeqCst), 6);
+    }
+}

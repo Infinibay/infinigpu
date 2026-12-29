@@ -313,4 +313,50 @@ mod tests {
             SavedDisplayResolution::Auto
         );
     }
+
+    #[test]
+    fn sanitization_clamps_bounds_and_ignores_tiny_window_sizes() {
+        assert_eq!(
+            SavedDisplayResolution::Fixed {
+                width: 100,
+                height: 100
+            }
+            .fixed_dimensions(),
+            Some((MIN_SAVED_WIDTH, MIN_SAVED_HEIGHT))
+        );
+        assert_eq!(
+            SavedDisplayResolution::Fixed {
+                width: 9999,
+                height: 9999
+            }
+            .fixed_dimensions(),
+            Some((MAX_SAVED_WIDTH, MAX_SAVED_HEIGHT))
+        );
+        assert_eq!(SavedDisplayResolution::Auto.fixed_dimensions(), None);
+
+        let mut cfg = SavedClientConfig::default();
+        // Tiny window sizes below MIN_WINDOW_* are ignored
+        cfg.set_window_size(320, 200);
+        assert_eq!(cfg.saved_window_size(), None);
+        cfg.window_width = Some(100);
+        cfg.window_height = Some(100);
+        assert_eq!(cfg.saved_window_size(), None);
+
+        // Empty vm_id updates global only without inserting "" key
+        cfg.set_display_resolution(
+            "",
+            SavedDisplayResolution::Fixed {
+                width: 1281,
+                height: 721,
+            },
+        );
+        assert!(cfg.vm_resolutions.is_empty());
+        assert_eq!(
+            cfg.display_resolution,
+            SavedDisplayResolution::Fixed {
+                width: 1280,
+                height: 720
+            }
+        );
+    }
 }

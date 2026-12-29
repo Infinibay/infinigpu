@@ -777,4 +777,167 @@ mod tests {
         assert_eq!(parse_vsock_addr("2:abc"), None);
         assert_eq!(parse_vsock_addr("2:9447:extra"), None);
     }
+
+    #[test]
+    fn rpc_config_parse_ipv6_uris_and_tls_defaults() {
+        let c_empty = RpcConfig::parse("", None, None);
+        assert_eq!(c_empty.addr, DEFAULT_HOST);
+        assert_eq!(c_empty.host, "127.0.0.1");
+        assert!(!c_empty.use_tls);
+
+        let c_ipv6 = RpcConfig::parse("[::1]", Some("tok"), Some("vm-ipv6"));
+        assert_eq!(c_ipv6.addr, "[::1]:9443");
+        assert_eq!(c_ipv6.host, "::1");
+        assert_eq!(c_ipv6.ticket, "tok");
+        assert_eq!(c_ipv6.vm_id, "vm-ipv6");
+        assert!(!c_ipv6.use_tls);
+
+        let c_ipv6_port = RpcConfig::parse("[2001:db8::1]:9500", None, None);
+        assert_eq!(c_ipv6_port.addr, "[2001:db8::1]:9500");
+        assert_eq!(c_ipv6_port.host, "2001:db8::1");
+
+        let c_plain_host = RpcConfig::parse("gpu.internal", None, None);
+        assert_eq!(c_plain_host.addr, "gpu.internal:9443");
+        assert_eq!(c_plain_host.host, "gpu.internal");
+        assert!(!c_plain_host.use_tls);
+
+        let c_remote_uri = RpcConfig::parse(
+            "infinibay://connect?host=gpu.example.com&port=9443&vm=vm-rem&ticket=t123",
+            None,
+            None,
+        );
+        assert!(c_remote_uri.use_tls);
+        assert_eq!(c_remote_uri.addr, "gpu.example.com:9443");
+        assert_eq!(c_remote_uri.ticket, "t123");
+        assert_eq!(c_remote_uri.vm_id, "vm-rem");
+
+        let c_loopback_uri = RpcConfig::parse(
+            "infinibay://connect?host=localhost&port=9443&vm=vm-loc&ticket=t123",
+            None,
+            None,
+        );
+        assert!(!c_loopback_uri.use_tls);
+
+        let c_legacy = RpcConfig::parse("infinigpu://tok@10.0.0.2:9444/vm-leg", None, None);
+        assert!(!c_legacy.use_tls);
+        assert_eq!(c_legacy.addr, "10.0.0.2:9444");
+        assert_eq!(c_legacy.ticket, "tok");
+        assert_eq!(c_legacy.vm_id, "vm-leg");
+    }
+
+    #[test]
+    fn rpc_client_reconnects_once_and_handles_vram_reclaim_and_auth_reject() {
+        use infinigpu_proto::VideoCodec;
+        use std::net::TcpListener;
+        use std::thread;
+
+        let make_ack = |ok: bool, err: Option<&str>| AuthAck {
+            ok,
+            session_id: "vk-s1".into(),
+            gpu_index: 0,
+            gpu_name: "Mock GPU".into(),
+            render_node: "/dev/dri/renderD128".into(),
+            vram_quota_mb: 8192,
+            vram_min_mb: 1024,
+            vram_max_mb: 8192,
+            vram_current_mb: 1024,
+            codec: VideoCodec::H264,
+            width: 1920,
+            height: 1080,
+            fps: 60,
+            error: err.map(str::to_string),
+            session_token: None,
+        };
+
+        // 1. Auth rejection
+        let l1 = TcpListener::bind("127.0.0.1:0").unwrap();
+        let a1 = l1.local_addr().unwrap();
+        let t1 = thread::spawn(move || {
+            let (mut s, _) = l1.accept().unwrap();
+            let h = Frame::read_from(&mut s).unwrap();
+            Frame::json(MsgType::AuthAck, h.seq, &make_ack(false, Some("denied")))
+                .unwrap()
+                .write_to(&mut s)
+                .unwrap();
+        });
+        let client = RpcClient::new(Some(RpcConfig::parse(&a1.to_string(), Some("bad"), Some("vm"))));
+        let err = client.call(&GpuRpcRequest::GetTelemetry).unwrap_err();
+        assert!(matches!(err, IcdError::AuthRejected(m) if m.contains("denied")));
+        t1.join().unwrap();
+
+        // 2. First connection drops on first request -> client automatically reconnects once,
+        // handles interleaved VramReclaimRequest & Pong, then returns response.
+        let l2 = TcpListener::bind("127.0.0.1:0").unwrap();
+        let a2 = l2.local_addr().unwrap();
+        let t2 = thread::spawn(move || {
+            // Attempt 1: accept auth, then drop socket before replying to request
+            let (mut s1, _) = l2.accept().unwrap();
+            let h1 = Frame::read_from(&mut s1).unwrap();
+            Frame::json(MsgType::AuthAck, h1.seq, &make_ack(true, None))
+                .unwrap()
+                .write_to(&mut s1)
+                .unwrap();
+            let _req1 = Frame::read_from(&mut s1).unwrap();
+            drop(s1);
+
+            // Attempt 2: accept auth, send VramReclaimRequest + Pong, then real VkRpcResp
+            let (mut s2, _) = l2.accept().unwrap();
+            let h2 = Frame::read_from(&mut s2).unwrap();
+            Frame::json(MsgType::AuthAck, h2.seq, &make_ack(true, None))
+                .unwrap()
+                .write_to(&mut s2)
+                .unwrap();
+            let req2 = Frame::read_from(&mut s2).unwrap();
+            assert_eq!(req2.msg_type, MsgType::GpuVkBinReq);
+
+            let reclaim = VramReclaimRequest {
+                context_id: 9,
+                current_mb: 4096,
+                target_mb: 2048,
+                reclaim_mb: 2048,
+                urgency: 2,
+            };
+            Frame::json(MsgType::VramReclaimRequest, 50, &reclaim)
+                .unwrap()
+                .write_to(&mut s2)
+                .unwrap();
+            let rack_f = Frame::read_from(&mut s2).unwrap();
+            assert_eq!(rack_f.msg_type, MsgType::VramReclaimAck);
+            let rack: VramReclaimAck = serde_json::from_slice(&rack_f.payload).unwrap();
+            assert_eq!(rack.released_mb, 2048);
+
+            Frame::new(MsgType::Pong, 51, vec![]).write_to(&mut s2).unwrap();
+            VkRpcResp::Ok
+                .encode_frame(req2.seq)
+                .unwrap()
+                .write_to(&mut s2)
+                .unwrap();
+
+            // Also handle request_vram and release_vram JSON RPCs
+            for _ in 0..2 {
+                let jf = Frame::read_from(&mut s2).unwrap();
+                assert_eq!(jf.msg_type, MsgType::GpuRpcRequest);
+                Frame::json(MsgType::GpuRpcResponse, jf.seq, &GpuRpcResponse::Ok { exec_us: 1 })
+                    .unwrap()
+                    .write_to(&mut s2)
+                    .unwrap();
+            }
+        });
+
+        client.reconfigure(RpcConfig::parse(&a2.to_string(), Some("ok"), Some("vm")));
+        let resp = client
+            .call_vk_bin(&VkRpcReq::DeviceWaitIdle { context_id: 1 })
+            .unwrap();
+        assert_eq!(resp, VkRpcResp::Ok);
+        assert!(matches!(
+            client.request_vram(1, 2048).unwrap(),
+            GpuRpcResponse::Ok { .. }
+        ));
+        assert!(matches!(
+            client.release_vram(1, 1024).unwrap(),
+            GpuRpcResponse::Ok { .. }
+        ));
+        client.reset_to_env();
+        t2.join().unwrap();
+    }
 }

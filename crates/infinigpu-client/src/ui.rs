@@ -324,3 +324,76 @@ fn glyph_5x7(ch: char) -> [u8; 7] {
         _ => [0x0E, 0x11, 0x01, 0x06, 0x04, 0x00, 0x04],
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rect_contains_and_blend_pixel_edges() {
+        let r = Rect::new(10, 20, 30, 40);
+        assert!(r.contains(10.0, 20.0));
+        assert!(r.contains(39.9, 59.9));
+        assert!(!r.contains(9.9, 20.0));
+        assert!(!r.contains(40.0, 20.0));
+        assert!(!r.contains(10.0, 60.0));
+
+        assert_eq!(blend_pixel(0x0011_2233, 0xFFAA_BBCC, 255), 0x00AA_BBCC);
+        assert_eq!(blend_pixel(0x0011_2233, 0x00AA_BBCC, 0), 0x0011_2233);
+        let mid = blend_pixel(0x0000_0000, 0x00FF_FF00, 128);
+        assert_eq!((mid >> 16) & 0xFF, 128);
+        assert_eq!((mid >> 8) & 0xFF, 128);
+        assert_eq!(mid & 0xFF, 0);
+    }
+
+    #[test]
+    fn fill_stroke_rounded_and_text_primitives_clip_safely() {
+        let (bw, bh) = (64, 32);
+        let mut buf = vec![0u32; bw * bh];
+
+        // Out-of-bounds / negative rects clip safely without panicking
+        fill_rect(&mut buf, bw, bh, Rect::new(-5, -5, 10, 10), 0x00FF_0000);
+        assert_eq!(buf[0], 0x00FF_0000);
+        assert_eq!(buf[4 * bw + 4], 0x00FF_0000);
+        assert_eq!(buf[5 * bw + 5], 0);
+
+        // Zero-sized rect is a no-op
+        fill_rect(&mut buf, bw, bh, Rect::new(0, 0, 0, 10), 0x0000_FF00);
+        assert_eq!(buf[0], 0x00FF_0000);
+
+        // Rounded rect leaves extreme corner pixel untouched while filling center
+        buf.fill(0);
+        fill_rounded_rect(&mut buf, bw, bh, Rect::new(10, 4, 20, 20), 6, 0x0012_3456);
+        assert_eq!(buf[4 * bw + 10], 0); // top-left rounded corner clipped
+        assert_eq!(buf[14 * bw + 20], 0x0012_3456); // center filled
+
+        // Stroke rect draws border only
+        buf.fill(0);
+        stroke_rect(&mut buf, bw, bh, Rect::new(2, 2, 6, 6), 0x00AA_BBCC);
+        assert_eq!(buf[2 * bw + 2], 0x00AA_BBCC);
+        assert_eq!(buf[7 * bw + 7], 0x00AA_BBCC);
+        assert_eq!(buf[4 * bw + 4], 0);
+
+        // Text measurement & drawing + clipping
+        assert_eq!(measure_text("", 1), (0, 7));
+        assert_eq!(measure_text("A", 2), (10, 14));
+        assert_eq!(measure_text("AB", 1), (11, 7));
+
+        buf.fill(0);
+        draw_text(&mut buf, bw, bh, 0, 0, "Hi!", 0x00FF_FFFF, 1);
+        assert!(buf.iter().any(|&px| px == 0x00FF_FFFF));
+
+        buf.fill(0);
+        draw_text_clipped(&mut buf, bw, bh, 0, 0, "VeryLongLabelText", 0x0000_FF00, 1, 24);
+        assert!(buf.iter().any(|&px| px == 0x0000_FF00));
+        // Tiny max_width (1 char) and zero max_width never panic
+        draw_text_clipped(&mut buf, bw, bh, 0, 0, "Hello", 0x0000_FF00, 1, 6);
+        draw_text_clipped(&mut buf, bw, bh, 0, 0, "Hello", 0x0000_FF00, 1, 0);
+
+        // Printable ASCII + non-ASCII fallback glyph
+        for ch in ' '..='~' {
+            let _ = glyph_5x7(ch);
+        }
+        assert_eq!(glyph_5x7('🚀'), glyph_5x7('\u{FFFD}'));
+    }
+}

@@ -539,3 +539,186 @@ impl RpcClient {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use infinigpu_proto::VideoCodec;
+    use std::net::TcpListener;
+    use std::thread;
+
+    fn sample_auth_ack(ok: bool, error: Option<&str>) -> AuthAck {
+        AuthAck {
+            ok,
+            session_id: "sess-cuda".into(),
+            gpu_index: 0,
+            gpu_name: "Mock GPU".into(),
+            render_node: "/dev/dri/renderD128".into(),
+            vram_quota_mb: 4096,
+            vram_min_mb: 512,
+            vram_max_mb: 4096,
+            vram_current_mb: 512,
+            codec: VideoCodec::H264,
+            width: 1920,
+            height: 1080,
+            fps: 60,
+            error: error.map(str::to_string),
+            session_token: None,
+        }
+    }
+
+    #[test]
+    fn parse_vsock_and_tcp_configs() {
+        assert_eq!(parse_vsock_addr("2:9447"), Some((2, 9447)));
+        assert_eq!(parse_vsock_addr(" 3 : 100 "), Some((3, 100)));
+        assert_eq!(parse_vsock_addr(""), None);
+        assert_eq!(parse_vsock_addr("2"), None);
+        assert_eq!(parse_vsock_addr("bad:10"), None);
+        assert_eq!(parse_vsock_addr("2:bad"), None);
+
+        let c1 = RpcConfig::parse_tcp("10.0.0.5", None, None);
+        assert_eq!(c1.endpoint, Endpoint::Tcp("10.0.0.5:9443".into()));
+        assert_eq!(c1.vm_id, DEFAULT_VM_ID);
+
+        let c2 = RpcConfig::parse_tcp("[::1]", Some("t1"), Some("vm1"));
+        assert_eq!(c2.endpoint, Endpoint::Tcp("[::1]:9443".into()));
+        assert_eq!(c2.ticket, "t1");
+        assert_eq!(c2.vm_id, "vm1");
+
+        let c3 = RpcConfig::parse_tcp("[::1]:9555", None, None);
+        assert_eq!(c3.endpoint, Endpoint::Tcp("[::1]:9555".into()));
+
+        let c4 = RpcConfig::parse_tcp("", None, None);
+        assert_eq!(c4.endpoint, Endpoint::Tcp(DEFAULT_ADDR.into()));
+
+        let c5 = RpcConfig::parse_tcp(
+            "infinibay://connect?host=gpu.local&port=9445&vm=vm-uri&ticket=uri-tok",
+            None,
+            None,
+        );
+        assert_eq!(c5.endpoint, Endpoint::Tcp("gpu.local:9445".into()));
+        assert_eq!(c5.ticket, "uri-tok");
+        assert_eq!(c5.vm_id, "vm-uri");
+
+        let c6 = RpcConfig::parse_tcp(
+            "infinigpu://uri-tok@10.0.0.9:9448/vm-uri",
+            Some("override-tok"),
+            Some("override-vm"),
+        );
+        assert_eq!(c6.endpoint, Endpoint::Tcp("10.0.0.9:9448".into()));
+        assert_eq!(c6.ticket, "override-tok");
+        assert_eq!(c6.vm_id, "override-vm");
+
+        let c7 = RpcConfig::parse_tcp("infinibay://bad-uri", None, None);
+        assert_eq!(c7.endpoint, Endpoint::Tcp(DEFAULT_ADDR.into()));
+    }
+
+    #[test]
+    fn rpc_error_display_and_conversions() {
+        let e_io = RpcError::from(io::Error::new(io::ErrorKind::BrokenPipe, "pipe"));
+        assert!(e_io.to_string().contains("I/O error"));
+        let e_proto = RpcError::from(ProtoError::InvalidMagic);
+        assert!(e_proto.to_string().contains("protocol error"));
+        let e_codec = RpcError::from(VkCodecError::UnknownOpcode(0x99));
+        assert!(e_codec.to_string().contains("CUDA codec error"));
+        let e_auth = RpcError::AuthRejected("bad ticket".into());
+        assert!(e_auth.to_string().contains("bad ticket"));
+        let e_unexp = RpcError::UnexpectedResponse("wrong frame".into());
+        assert!(e_unexp.to_string().contains("wrong frame"));
+    }
+
+    #[test]
+    fn rpc_client_handles_ping_vram_reclaim_auth_rejection_and_disconnect() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let reject_srv = thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            let hello = Frame::read_from(&mut s).unwrap();
+            assert_eq!(hello.msg_type, MsgType::AuthHello);
+            let ack = sample_auth_ack(false, Some("invalid scope"));
+            Frame::json(MsgType::AuthAck, hello.seq, &ack)
+                .unwrap()
+                .write_to(&mut s)
+                .unwrap();
+        });
+        let client = RpcClient::new(Some(RpcConfig {
+            endpoint: Endpoint::Tcp(addr.to_string()),
+            ticket: "bad".into(),
+            vm_id: "vm-1".into(),
+            vram_min_mb: Some(512),
+            vram_max_mb: Some(2048),
+        }));
+        let err = client.call(&CudaRpcReq::DriverGetVersion).unwrap_err();
+        assert!(matches!(err, RpcError::AuthRejected(msg) if msg.contains("invalid scope")));
+        reject_srv.join().unwrap();
+
+        let listener2 = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr2 = listener2.local_addr().unwrap();
+        let ctrl_srv = thread::spawn(move || {
+            let (mut s, _) = listener2.accept().unwrap();
+            let hello = Frame::read_from(&mut s).unwrap();
+            Frame::json(MsgType::AuthAck, hello.seq, &sample_auth_ack(true, None))
+                .unwrap()
+                .write_to(&mut s)
+                .unwrap();
+
+            let req_frame = Frame::read_from(&mut s).unwrap();
+            assert_eq!(
+                CudaRpcReq::decode_frame(&req_frame).unwrap(),
+                CudaRpcReq::DriverGetVersion
+            );
+
+            Frame::new(MsgType::Ping, 99, vec![]).write_to(&mut s).unwrap();
+            let pong = Frame::read_from(&mut s).unwrap();
+            assert_eq!(pong.msg_type, MsgType::Pong);
+            assert_eq!(pong.seq, 99);
+
+            let reclaim = VramReclaimRequest {
+                context_id: 5,
+                current_mb: 2048,
+                target_mb: 1024,
+                reclaim_mb: 1024,
+                urgency: 1,
+            };
+            Frame::json(MsgType::VramReclaimRequest, 100, &reclaim)
+                .unwrap()
+                .write_to(&mut s)
+                .unwrap();
+            let ack_frame = Frame::read_from(&mut s).unwrap();
+            assert_eq!(ack_frame.msg_type, MsgType::VramReclaimAck);
+            let rack: VramReclaimAck = serde_json::from_slice(&ack_frame.payload).unwrap();
+            assert_eq!(rack.context_id, 5);
+            assert_eq!(rack.released_mb, 1024);
+            assert_eq!(rack.new_current_mb, 1024);
+
+            Frame::new(MsgType::Pong, 101, vec![]).write_to(&mut s).unwrap();
+            CudaRpcResp::DriverVersion { version: 12040 }
+                .encode_frame(req_frame.seq)
+                .unwrap()
+                .write_to(&mut s)
+                .unwrap();
+
+            let req2 = Frame::read_from(&mut s).unwrap();
+            Frame::new(MsgType::CursorShape, req2.seq, vec![])
+                .write_to(&mut s)
+                .unwrap();
+        });
+
+        client.reconfigure(RpcConfig {
+            endpoint: Endpoint::Tcp(addr2.to_string()),
+            ticket: "ok".into(),
+            vm_id: "vm-1".into(),
+            vram_min_mb: None,
+            vram_max_mb: None,
+        });
+        assert_eq!(
+            client.call(&CudaRpcReq::DriverGetVersion).unwrap(),
+            CudaRpcResp::DriverVersion { version: 12040 }
+        );
+        let unexp = client.call(&CudaRpcReq::DeviceGetCount).unwrap_err();
+        assert!(matches!(unexp, RpcError::UnexpectedResponse(_)));
+        client.disconnect();
+        client.reset_to_env();
+        ctrl_srv.join().unwrap();
+    }
+}

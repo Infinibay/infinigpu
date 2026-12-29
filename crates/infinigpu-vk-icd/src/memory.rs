@@ -797,4 +797,77 @@ mod tests {
         assert!(ivshmem::IvshmemPool::open(&path).is_err());
         let _ = fs::remove_file(&path);
     }
+
+    #[test]
+    fn mapped_region_dirty_page_coalescing_and_hash_updates() {
+        let initial = vec![0u8; 4 * PAGE_SIZE + 512];
+        let page_hashes = compute_page_hashes(&initial);
+        assert_eq!(page_hashes.len(), 5);
+
+        let mut region = MappedRegion {
+            offset: 8192,
+            size: initial.len() as u64,
+            shadow: ShadowBacking::Heap(initial.into_boxed_slice()),
+            page_hashes,
+        };
+
+        // No writes yet -> no dirty ranges.
+        assert!(region.collect_dirty_ranges().is_empty());
+
+        // Mutate pages 0 and 1 (adjacent -> coalesced into one range) and page 4 (partial tail page).
+        region.shadow.as_mut_slice()[10] = 0xAB;
+        region.shadow.as_mut_slice()[PAGE_SIZE + 20] = 0xCD;
+        region.shadow.as_mut_slice()[4 * PAGE_SIZE + 100] = 0xEF;
+
+        let dirty = region.collect_dirty_ranges();
+        assert_eq!(dirty.len(), 2);
+        assert_eq!(dirty[0].0, 8192);
+        assert_eq!(dirty[0].1.len(), 2 * PAGE_SIZE);
+        assert_eq!(dirty[1].0, 8192 + (4 * PAGE_SIZE) as u64);
+        assert_eq!(dirty[1].1.len(), 512);
+
+        // Immediately re-collecting yields no dirty ranges (hashes updated).
+        assert!(region.collect_dirty_ranges().is_empty());
+
+        // Mutate page 2 then explicitly update its hash -> should NOT appear dirty.
+        region.shadow.as_mut_slice()[2 * PAGE_SIZE + 5] = 0x77;
+        region.update_hashes_for_range(2 * PAGE_SIZE, 3 * PAGE_SIZE);
+        assert!(region.collect_dirty_ranges().is_empty());
+    }
+
+    #[test]
+    fn memory_manager_validation_errors_without_rpc() {
+        let mgr = MemoryManager::new(
+            1,
+            vec![
+                vk::MemoryPropertyFlags::DEVICE_LOCAL,
+                vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
+            ],
+        );
+        mgr.register_allocation(10, 4096, 0); // not host-visible
+        mgr.register_allocation(20, 4096, 1); // host-visible
+
+        // Unknown allocation, non-host-visible, out-of-bounds offset, zero size, overflow
+        assert_eq!(mgr.map_memory(999, 0, 64), Err(vk::Result::ERROR_MEMORY_MAP_FAILED));
+        assert_eq!(mgr.map_memory(10, 0, 64), Err(vk::Result::ERROR_MEMORY_MAP_FAILED));
+        assert_eq!(mgr.map_memory(20, 8192, 64), Err(vk::Result::ERROR_MEMORY_MAP_FAILED));
+        assert_eq!(mgr.map_memory(20, 0, 0), Err(vk::Result::ERROR_MEMORY_MAP_FAILED));
+        assert_eq!(
+            mgr.map_memory(20, 4096, vk::WHOLE_SIZE),
+            Err(vk::Result::ERROR_MEMORY_MAP_FAILED)
+        );
+        assert_eq!(
+            mgr.map_memory(20, 2048, 4096),
+            Err(vk::Result::ERROR_MEMORY_MAP_FAILED)
+        );
+
+        // Unmapping / removing unmapped allocations and flushing empty ranges are safe no-ops.
+        mgr.unmap_memory(20);
+        mgr.unmap_memory(999);
+        assert_eq!(mgr.flush_ranges(&[]), vk::Result::SUCCESS);
+        assert_eq!(mgr.invalidate_ranges(&[]), vk::Result::SUCCESS);
+        assert!(mgr.flush_all_coherent().is_ok());
+        mgr.remove_allocation(10);
+        mgr.remove_allocation(20);
+    }
 }

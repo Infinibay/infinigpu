@@ -535,3 +535,131 @@ impl SetCursorHeader {
         b
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn register_swapchain_image_roundtrip_legacy_and_uuid() {
+        let mut vm_id = [0u8; 64];
+        vm_id[..5].copy_from_slice(b"vm-42");
+        let uuid = [1u8, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16];
+        let reg = RegisterSwapchainImage {
+            magic: HELIOS_PRESENT_MAGIC,
+            msg_type: HPRS_MSG_REGISTER_SWAPCHAIN_IMAGE,
+            flags: REG_FLAG_OPAQUE_FD | REG_FLAG_HAS_TIMELINE_SEM | REG_FLAG_HAS_DEVICE_UUID,
+            vm_id_hash: 0x1122_3344_5566_7788,
+            vm_id,
+            surface_id: 7,
+            image_index: 2,
+            width: 2560,
+            height: 1440,
+            vk_format: 44,
+            drm_fourcc: 0x3432_5258,
+            _pad_fourcc: 0,
+            drm_modifier: 0x0300_0000_0000_0001,
+            stride: 10240,
+            plane_count: 1,
+            _pad_stride: [0; 3],
+            offset: 4096,
+            allocation_size: 16 * 1024 * 1024,
+            memory_type_index: 0,
+            gpu_index: 1,
+            device_uuid: uuid,
+        };
+        let bytes = reg.to_le_bytes();
+        assert_eq!(bytes.len(), RegisterSwapchainImage::SIZE);
+        let dec = RegisterSwapchainImage::from_le_bytes(&bytes).unwrap();
+        assert_eq!(dec, reg);
+        assert_eq!(dec.vm_id_str(), "vm-42");
+        assert_eq!(dec.device_uuid_opt(), Some(uuid));
+        assert_eq!(dec.extra_planes_offset(), RegisterSwapchainImage::SIZE);
+
+        // Missing UUID bytes when REG_FLAG_HAS_DEVICE_UUID is set -> None
+        assert!(RegisterSwapchainImage::from_le_bytes(&bytes[..RegisterSwapchainImage::LEGACY_SIZE]).is_none());
+
+        // Legacy 152-byte packet without UUID flag decodes cleanly with zeroed UUID
+        let mut legacy = reg;
+        legacy.flags = REG_FLAG_OPAQUE_FD;
+        legacy.device_uuid = [0; 16];
+        let legacy_bytes = legacy.to_le_bytes();
+        let dec_legacy =
+            RegisterSwapchainImage::from_le_bytes(&legacy_bytes[..RegisterSwapchainImage::LEGACY_SIZE])
+                .unwrap();
+        assert_eq!(dec_legacy.device_uuid_opt(), None);
+        assert_eq!(dec_legacy.extra_planes_offset(), RegisterSwapchainImage::LEGACY_SIZE);
+
+        // Truncated below legacy size -> None
+        assert!(RegisterSwapchainImage::from_le_bytes(&legacy_bytes[..100]).is_none());
+    }
+
+    #[test]
+    fn wire_packets_roundtrip_and_truncation() {
+        let ep = ExtraPlaneLayout {
+            offset: 8192,
+            stride: 2048,
+            _pad: 0,
+        };
+        assert_eq!(ExtraPlaneLayout::from_le_bytes(&ep.to_le_bytes()), Some(ep));
+        assert!(ExtraPlaneLayout::from_le_bytes(&[0u8; 8]).is_none());
+
+        let ps = PresentSlot {
+            magic: HELIOS_PRESENT_MAGIC,
+            msg_type: HPRS_MSG_PRESENT_SLOT,
+            flags: PRESENT_FLAG_FORCE_IDR | PRESENT_FLAG_HDR10,
+            vm_id_hash: 99,
+            surface_id: 5,
+            image_index: 1,
+            reserved: 0,
+            wait_timeline_value: 10,
+            signal_timeline_value: 11,
+            present_id: 1234,
+            guest_submit_ns: 999_999,
+        };
+        assert_eq!(PresentSlot::from_le_bytes(&ps.to_le_bytes()), Some(ps));
+        assert!(PresentSlot::from_le_bytes(&[0u8; 32]).is_none());
+
+        let ack = PresentAck {
+            magic: HELIOS_PRESENT_MAGIC,
+            msg_type: HPRS_MSG_PRESENT_ACK,
+            status: PRESENT_ACK_STATUS_OK,
+            surface_id: 5,
+            image_index: 1,
+            encoder_queue_depth: 2,
+            present_id: 1234,
+            encode_complete_ns: 1_234_567,
+            target_refresh_mhz: 120_000,
+            reserved: PRESENT_ACK_RESERVED_CLIENT_VRR,
+        };
+        assert_eq!(PresentAck::from_le_bytes(&ack.to_le_bytes()), Some(ack));
+        assert!(PresentAck::from_le_bytes(&[0u8; 16]).is_none());
+
+        let unreg = UnregisterSurface {
+            magic: HELIOS_PRESENT_MAGIC,
+            msg_type: HPRS_MSG_UNREGISTER_SURFACE,
+            flags: 0,
+            vm_id_hash: 99,
+            surface_id: 5,
+        };
+        assert_eq!(
+            UnregisterSurface::from_le_bytes(&unreg.to_le_bytes()),
+            Some(unreg)
+        );
+        assert!(UnregisterSurface::from_le_bytes(&[0u8; 12]).is_none());
+
+        let cur = SetCursorHeader {
+            magic: HELIOS_PRESENT_MAGIC,
+            msg_type: HPRS_MSG_SET_CURSOR,
+            flags: CURSOR_FLAG_VISIBLE,
+            vm_id_hash: 99,
+            surface_id: 5,
+            width: 32,
+            height: 32,
+            hotspot_x: 4,
+            hotspot_y: 8,
+        };
+        assert_eq!(SetCursorHeader::from_le_bytes(&cur.to_le_bytes()), Some(cur));
+        assert!(SetCursorHeader::from_le_bytes(&[0u8; 16]).is_none());
+    }
+}

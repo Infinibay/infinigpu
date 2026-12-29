@@ -5242,4 +5242,71 @@ mod tests {
         let c = VkClearColorValue::from_f32([0.25, 0.5, 0.75, 1.0]);
         assert_eq!(c.as_f32(), [0.25, 0.5, 0.75, 1.0]);
     }
+
+    #[test]
+    fn vk_resp_errors_frame_mismatch_and_invalid_discriminants() {
+        // Unsupported response version
+        assert_eq!(
+            VkRpcResp::decode(&[VK_RPC_VERSION + 5, 0x00, 0x00]),
+            Err(VkCodecError::UnsupportedVersion(VK_RPC_VERSION + 5))
+        );
+
+        // Wrong frame MsgType rejected for both Req and Resp
+        let ping = Frame::new(MsgType::Ping, 1, vec![]);
+        assert_eq!(
+            VkRpcReq::decode_frame(&ping),
+            Err(VkCodecError::UnexpectedMsgType(MsgType::Ping))
+        );
+        assert_eq!(
+            VkRpcResp::decode_frame(&ping),
+            Err(VkCodecError::UnexpectedMsgType(MsgType::Ping))
+        );
+
+        // Every prefix truncation and trailing byte rejected for VkRpcResp
+        let resp_bytes = VkRpcResp::MemoryRequirements(VkMemoryRequirements {
+            size: 4096,
+            alignment: 256,
+            memory_type_bits: 0b101,
+        })
+        .encode()
+        .unwrap();
+        for cut in 0..resp_bytes.len() {
+            assert!(VkRpcResp::decode(&resp_bytes[..cut]).is_err());
+        }
+        let mut trail = resp_bytes;
+        trail.push(0x42);
+        assert_eq!(
+            VkRpcResp::decode(&trail),
+            Err(VkCodecError::TrailingBytes(1))
+        );
+
+        // Invalid discriminants for PresentMode and VkClearValue
+        let mut r = BinReader::new(&[7u8]).unwrap();
+        assert_eq!(
+            PresentMode::decode_from(&mut r),
+            Err(VkCodecError::InvalidDiscriminant {
+                kind: "PresentMode",
+                value: 7,
+            })
+        );
+        let mut r2 = BinReader::new(&[9u8]).unwrap();
+        assert_eq!(
+            VkClearValue::decode_from(&mut r2),
+            Err(VkCodecError::InvalidDiscriminant {
+                kind: "VkClearValue",
+                value: 9,
+            })
+        );
+
+        // Unknown VkCmd discriminant inside QueueSubmit
+        let bad_cmd = [0xEFu8];
+        let mut r3 = BinReader::new(&bad_cmd).unwrap();
+        assert_eq!(
+            VkCmd::decode_from(&mut r3),
+            Err(VkCodecError::InvalidDiscriminant {
+                kind: "VkCmd",
+                value: 0xEF,
+            })
+        );
+    }
 }

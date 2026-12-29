@@ -279,4 +279,58 @@ mod tests {
         assert!(encode_rgba_to_png(0, 10, &[]).is_none());
         assert!(encode_rgba_to_png(2, 2, &[0u8; 4]).is_none());
     }
+
+    #[test]
+    fn clipboard_sync_tracks_dedup_state_headlessly() {
+        let sync = ClipboardSync::new();
+        // Prevent touching live host OS clipboard in headless unit test
+        {
+            let mut st = sync.inner.lock().unwrap();
+            st.init_attempted = true;
+            st.board = None;
+        }
+
+        // Empty, oversized, and unsupported MIME payloads are safely ignored
+        sync.apply_payload_from_guest(ClipboardPayload {
+            mime: "text/plain".into(),
+            data: vec![],
+        });
+        sync.apply_payload_from_guest(ClipboardPayload {
+            mime: "application/octet-stream".into(),
+            data: vec![1, 2, 3],
+        });
+        assert!(sync.inner.lock().unwrap().last_text.is_none());
+
+        // Plain text payload updates last_text and clears last_image_hash
+        sync.apply_payload_from_guest(ClipboardPayload {
+            mime: "text/plain;charset=utf-8".into(),
+            data: b"hello guest".to_vec(),
+        });
+        assert_eq!(
+            sync.inner.lock().unwrap().last_text.as_deref(),
+            Some("hello guest")
+        );
+
+        // PNG payload updates last_image_hash and clears last_text
+        let rgba = vec![10, 20, 30, 255, 40, 50, 60, 255];
+        let png = encode_rgba_to_png(2, 1, &rgba).unwrap();
+        let expected_hash = hash_rgba_image(2, 1, &rgba);
+        assert_ne!(expected_hash, hash_rgba_image(1, 2, &rgba));
+        sync.apply_payload_from_guest(ClipboardPayload {
+            mime: "image/png".into(),
+            data: png,
+        });
+        {
+            let st = sync.inner.lock().unwrap();
+            assert_eq!(st.last_image_hash, Some(expected_hash));
+            assert!(st.last_text.is_none());
+        }
+
+        // Invalid PNG data does not clobber existing image hash
+        sync.apply_payload_from_guest(ClipboardPayload {
+            mime: "image/png".into(),
+            data: b"not-a-png".to_vec(),
+        });
+        assert_eq!(sync.inner.lock().unwrap().last_image_hash, Some(expected_hash));
+    }
 }
