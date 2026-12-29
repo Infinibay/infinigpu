@@ -487,15 +487,13 @@ fn record_window_open_error(
 }
 
 fn cursor_packet_to_render_image(pkt: &CursorShapePacket) -> Option<Arc<RenderImage>> {
-    if pkt.width == 0 || pkt.height == 0 {
-        return None;
-    }
-    let expected = (pkt.width as usize)
-        .checked_mul(pkt.height as usize)?
-        .checked_mul(4)?;
-    if pkt.rgba.len() != expected {
-        return None;
-    }
+    crate::dm_core::validate_cursor(
+        pkt.width,
+        pkt.height,
+        pkt.hotspot_x,
+        pkt.hotspot_y,
+        pkt.rgba.len(),
+    )?;
     // GPUI RenderImage expects BGRA8; swap R and B from wire RGBA8.
     let mut bgra = pkt.rgba.clone();
     for px in bgra.as_chunks_mut::<4>().0.iter_mut() {
@@ -1002,18 +1000,26 @@ impl GpuiViewer {
                 ViewerSignal::CursorShape(pkt) => {
                     self.remote_cursor_visible = pkt.visible;
                     if pkt.visible && pkt.width > 0 && pkt.height > 0 {
-                        if let Some(render_img) = cursor_packet_to_render_image(&pkt) {
-                            replace_cursor_image(
-                                &mut self.remote_cursor_image,
-                                &mut self.pending_dropped_cursor_images,
-                                Some((
-                                    render_img,
-                                    pkt.width,
-                                    pkt.height,
-                                    pkt.hotspot_x,
-                                    pkt.hotspot_y,
-                                )),
-                            );
+                        if let Some((hot_x, hot_y)) = crate::dm_core::validate_cursor(
+                            pkt.width,
+                            pkt.height,
+                            pkt.hotspot_x,
+                            pkt.hotspot_y,
+                            pkt.rgba.len(),
+                        ) {
+                            if let Some(render_img) = cursor_packet_to_render_image(&pkt) {
+                                replace_cursor_image(
+                                    &mut self.remote_cursor_image,
+                                    &mut self.pending_dropped_cursor_images,
+                                    Some((
+                                        render_img,
+                                        pkt.width,
+                                        pkt.height,
+                                        hot_x,
+                                        hot_y,
+                                    )),
+                                );
+                            }
                         }
                     } else if !pkt.visible {
                         replace_cursor_image(

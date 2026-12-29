@@ -11,10 +11,11 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime};
 
 const CHUNK_SIZE: usize = 64 * 1024;
-const PROGRESS_THROTTLE: Duration = Duration::from_millis(100);
 const POLL_INTERVAL: Duration = Duration::from_secs(2);
-pub const MAX_SHARE_FILES: usize = 500;
-pub const MAX_SHARE_TOTAL_BYTES: u64 = 512 * 1024 * 1024; // 512 MiB
+#[cfg_attr(not(test), allow(dead_code))]
+pub const MAX_SHARE_FILES: usize = crate::dm_core::MAX_SHARE_FILES as usize;
+#[allow(dead_code)]
+pub const MAX_SHARE_TOTAL_BYTES: u64 = crate::dm_core::MAX_SHARE_TOTAL_BYTES; // 512 MiB
 pub const FOLDER_TOO_LARGE_MSG: &str =
     "Folder too large (limit: 500 files / 512 MB). Pick a subfolder.";
 pub const TRANSFER_CANCELLED_MSG: &str = "Transfer cancelled";
@@ -57,6 +58,9 @@ where
 {
     if cancel.load(Ordering::Relaxed) {
         return Err(TRANSFER_CANCELLED_MSG.to_string());
+    }
+    if !crate::dm_core::file_rel_path_safe(rel_path) {
+        return Err(format!("unsafe relative upload path '{rel_path}'"));
     }
     let meta = fs::metadata(path)
         .map_err(|e| format!("failed to stat '{}': {e}", path.display()))?;
@@ -114,11 +118,15 @@ where
             .send_file_transfer_chunk(transfer_id, &buf[..n])
             .map_err(|e| format!("failed to send FileTransferChunk for '{rel_path}': {e}"))?;
         bytes_sent = bytes_sent.saturating_add(n as u64);
-        let pct = bytes_sent
-            .saturating_mul(100)
-            .checked_div(total_bytes)
-            .unwrap_or(100);
-        if last_emit.elapsed() >= PROGRESS_THROTTLE || pct > last_pct || bytes_sent >= total_bytes {
+        let pct = crate::dm_core::file_progress_pct(bytes_sent, total_bytes);
+        let elapsed_ms = last_emit.elapsed().as_millis().min(u64::MAX as u128) as u64;
+        if crate::dm_core::file_should_emit_progress(
+            elapsed_ms,
+            pct,
+            last_pct,
+            bytes_sent,
+            total_bytes,
+        ) {
             last_emit = Instant::now();
             last_pct = pct;
             on_progress(UploadProgress {
@@ -296,7 +304,7 @@ fn scan_dir_recursive(
         } else if meta.is_file() {
             let len = meta.len();
             let next_total = total_bytes.saturating_add(len);
-            if out.len() + 1 > MAX_SHARE_FILES || next_total > MAX_SHARE_TOTAL_BYTES {
+            if !crate::dm_core::file_share_budget_ok((out.len() + 1) as u64, next_total) {
                 return Err(FOLDER_TOO_LARGE_MSG.to_string());
             }
             let Ok(rel) = path.strip_prefix(root) else {

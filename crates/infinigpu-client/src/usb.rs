@@ -120,7 +120,12 @@ impl UsbHostRxBuffer {
         if st.closed || st.overflowed {
             return Err(UsbQueueOverflow);
         }
-        if st.buf.len().saturating_add(bytes.len()) > self.max_bytes {
+        let overflow = if self.max_bytes == MAX_USB_READ_QUEUE_BYTES {
+            !crate::dm_core::usb_rx_can_enqueue(st.buf.len() as u64, bytes.len() as u64)
+        } else {
+            st.buf.len().saturating_add(bytes.len()) > self.max_bytes
+        };
+        if overflow {
             st.overflowed = true;
             st.buf.clear();
             self.cvar.notify_all();

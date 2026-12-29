@@ -112,9 +112,10 @@ impl SharedGuiState {
 }
 
 pub(crate) fn clamp_even_dimensions(w: u32, h: u32) -> (u16, u16) {
-    let cw = (w.clamp(640, 3840) & !1) as u16;
-    let ch = (h.clamp(480, 2160) & !1) as u16;
-    (cw, ch)
+    (
+        crate::dm_core::clamp_even_width(w),
+        crate::dm_core::clamp_even_height(h),
+    )
 }
 
 fn send_input_now(shared: &SharedGuiState, ev: &InputEvent) {
@@ -169,19 +170,9 @@ pub(crate) fn input_sender_worker(
     let mut last_move_sent_at: Option<Instant> = None;
 
     let adaptive_interval = |x: i32, y: i32, absolute: bool, last: Option<(i32, i32)>| -> Duration {
-        let dist = if absolute {
-            match last {
-                Some((lx, ly)) => (x - lx).abs() + (y - ly).abs(),
-                None => i32::MAX,
-            }
-        } else {
-            x.abs() + y.abs()
-        };
-        if !absolute || dist >= 4 {
-            Duration::from_micros(1_000) // Gaming / relative / normal motion: up to 1000 Hz
-        } else {
-            Duration::from_micros(2_000) // Micro adjustment: up to 500 Hz
-        }
+        Duration::from_micros(crate::dm_core::adaptive_mouse_interval_us(
+            x, y, absolute, last,
+        ))
     };
 
     while !stop_flag.load(Ordering::Relaxed) {
@@ -427,7 +418,8 @@ pub(crate) fn network_worker(
     let mut last_ack: Option<AuthAck> = None;
     let mut compute_report: Option<ComputeVerifyReport> = None;
     let mut final_error: Option<String> = None;
-    let mut backoff_ms: u64 = 250;
+    let mut dm_telemetry = crate::dm_core::ClientTelemetryTracker::new();
+    let mut dm_pacer = crate::dm_core::VideoJitterPacer::new();
     let ping_interval = Duration::from_millis(cfg.ping_interval_ms);
     let mut initial_uploads_done = false;
     let mut dropped_offset: u64 = 0;
@@ -458,7 +450,8 @@ pub(crate) fn network_worker(
     'outer: while !stop_flag.load(Ordering::Relaxed) {
         let mut conn = match ClientConnection::connect(&cfg) {
             Ok(c) => {
-                backoff_ms = 250;
+                dm_telemetry.reset_backoff();
+                dm_pacer.reset();
                 decoder.reset();
                 if let Ok(mut err) = shared.last_error.lock() {
                     *err = None;
@@ -471,6 +464,7 @@ pub(crate) fn network_worker(
                     *err = Some(err_msg.clone());
                 }
                 if cfg.auto_reconnect && e.is_transient() && !stop_flag.load(Ordering::Relaxed) {
+                    let backoff_ms = dm_telemetry.take_and_advance_backoff_ms();
                     log::warn!("connect failed ({err_msg}); retrying in {backoff_ms} ms");
                     if let Ok(mut m) = shared.metrics.lock() {
                         m.reconnects += 1;
@@ -480,7 +474,6 @@ pub(crate) fn network_worker(
                         cfg.endpoint()
                     )));
                     interruptible_sleep(backoff_ms, &stop_flag);
-                    backoff_ms = (backoff_ms * 2).min(5000);
                     continue 'outer;
                 }
                 signal_fn(ViewerSignal::UpdateTitle(format!(
@@ -701,6 +694,14 @@ pub(crate) fn network_worker(
                 Ok(ServerEvent::VideoFrame(pkt)) => {
                     shared.encode_us.store(pkt.encode_us, Ordering::Relaxed);
                     shared.codec_id.store(pkt.codec as u8, Ordering::Relaxed);
+                    let _ = dm_telemetry.record_encode_us(pkt.encode_us);
+                    let pacer_action = dm_pacer.on_packet(
+                        pkt.width,
+                        pkt.height,
+                        pkt.timestamp_us,
+                        pkt.is_keyframe,
+                        0,
+                    );
                     let valid = validate_video_packet(&pkt).is_ok();
                     let frames_now = {
                         let mut m = shared.metrics.lock().unwrap_or_else(|p| p.into_inner());
@@ -710,7 +711,9 @@ pub(crate) fn network_worker(
                     if let Ok(mut sz) = shared.stream_size.lock() {
                         *sz = (pkt.width, pkt.height);
                     }
-                    let _ = decoder.decode(&pkt);
+                    if pacer_action == crate::dm_core::PacerAction::Decode {
+                        let _ = decoder.decode(&pkt);
+                    }
                     if let Some(limit) = cfg.target_frames {
                         if frames_now >= limit {
                             conn.close();
@@ -807,6 +810,7 @@ pub(crate) fn network_worker(
                 }
                 Ok(ServerEvent::Pong { pong, received_us }) => {
                     let rtt = received_us.saturating_sub(pong.client_ts_us);
+                    let _ = dm_telemetry.record_rtt_us(rtt);
                     shared.latest_rtt_us.store(rtt, Ordering::Relaxed);
                     if let Ok(mut m) = shared.metrics.lock() {
                         m.record_rtt(rtt);
@@ -828,6 +832,7 @@ pub(crate) fn network_worker(
                         *err = Some(format!("Disconnected: {reason}"));
                     }
                     if cfg.auto_reconnect {
+                        let backoff_ms = dm_telemetry.take_and_advance_backoff_ms();
                         log::warn!("disconnected ({reason}); reconnecting in {backoff_ms} ms");
                         if let Ok(mut m) = shared.metrics.lock() {
                             m.reconnects += 1;
@@ -837,7 +842,6 @@ pub(crate) fn network_worker(
                             cfg.endpoint()
                         )));
                         interruptible_sleep(backoff_ms, &stop_flag);
-                        backoff_ms = (backoff_ms * 2).min(5000);
                         continue 'outer;
                     }
                     final_error = Some(format!("disconnected: {reason}"));
@@ -859,6 +863,7 @@ pub(crate) fn network_worker(
                         *err = Some("Connection closed".to_string());
                     }
                     if cfg.auto_reconnect {
+                        let backoff_ms = dm_telemetry.take_and_advance_backoff_ms();
                         log::warn!("reader channel closed; reconnecting in {backoff_ms} ms");
                         if let Ok(mut m) = shared.metrics.lock() {
                             m.reconnects += 1;
@@ -868,7 +873,6 @@ pub(crate) fn network_worker(
                             cfg.endpoint()
                         )));
                         interruptible_sleep(backoff_ms, &stop_flag);
-                        backoff_ms = (backoff_ms * 2).min(5000);
                         continue 'outer;
                     }
                     final_error = Some("connection closed".to_string());

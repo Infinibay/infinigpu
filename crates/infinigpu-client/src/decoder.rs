@@ -25,12 +25,10 @@ pub struct DecodedFrame {
 
 pub type FrameCallback = Arc<dyn Fn(DecodedFrame) + Send + Sync>;
 
-const MAX_FRAME_WIDTH: u16 = 7680;
-const MAX_FRAME_HEIGHT: u16 = 4320;
 const MAX_CSC_THREADS: usize = 8;
 
 fn is_valid_dimensions(width: u16, height: u16) -> bool {
-    width > 0 && height > 0 && width <= MAX_FRAME_WIDTH && height <= MAX_FRAME_HEIGHT
+    crate::dm_core::is_valid_video_dims(width, height)
 }
 
 #[inline(always)]
@@ -1235,6 +1233,14 @@ impl FrameDecoder {
         }
     }
 
+    fn dm_hwdec_mode(&self) -> crate::dm_core::DmHwDecMode {
+        match self.hwdec_mode {
+            HwDecMode::Off => crate::dm_core::DmHwDecMode::Off,
+            HwDecMode::Auto => crate::dm_core::DmHwDecMode::Auto,
+            HwDecMode::Force => crate::dm_core::DmHwDecMode::Force,
+        }
+    }
+
     pub fn decode(&mut self, pkt: &VideoFramePacket) -> Option<DecodedFrame> {
         if !is_valid_dimensions(pkt.width, pkt.height) {
             log::warn!(
@@ -1244,9 +1250,16 @@ impl FrameDecoder {
             );
             return None;
         }
+        let dm_mode = self.dm_hwdec_mode();
         match pkt.codec {
             VideoCodec::RawBgra => {
-                let expected = (pkt.width as usize) * (pkt.height as usize) * 4;
+                let backend = crate::dm_core::select_decoder_backend(
+                    pkt.codec, dm_mode, false, false, false, false,
+                );
+                if backend != crate::dm_core::DmDecoderBackend::RawBgra {
+                    return None;
+                }
+                let expected = crate::dm_core::raw_bgra_bytes(pkt.width, pkt.height) as usize;
                 if pkt.data.len() != expected || expected == 0 {
                     return None;
                 }
@@ -1262,19 +1275,49 @@ impl FrameDecoder {
                 self.emit_frame(frame)
             }
             VideoCodec::H264 => {
-                if let Some(res) = self.decode_via_hw_h264(pkt) {
-                    return res;
-                }
-                if !self.ffmpeg_h264_hw_unavailable {
-                    if let Some(res) = self.decode_via_ffmpeg(pkt, false) {
-                        return res;
+                for _ in 0..3 {
+                    let backend = crate::dm_core::select_decoder_backend(
+                        VideoCodec::H264,
+                        dm_mode,
+                        !self.hw_h264_unavailable,
+                        !self.ffmpeg_h264_hw_unavailable,
+                        false,
+                        !self.openh264_unavailable,
+                    );
+                    match backend {
+                        crate::dm_core::DmDecoderBackend::NativeHw => {
+                            if let Some(res) = self.decode_via_hw_h264(pkt) {
+                                return res;
+                            }
+                        }
+                        crate::dm_core::DmDecoderBackend::FfmpegHw => {
+                            if let Some(res) = self.decode_via_ffmpeg(pkt, false) {
+                                return res;
+                            }
+                            self.ffmpeg_h264_hw_unavailable = true;
+                        }
+                        crate::dm_core::DmDecoderBackend::OpenH264 => {
+                            return self.decode_via_openh264(pkt);
+                        }
+                        _ => return None,
                     }
-                    self.ffmpeg_h264_hw_unavailable = true;
                 }
-                self.decode_via_openh264(pkt)
+                None
             }
             VideoCodec::Hevc => {
-                if !self.ffmpeg_hevc_unavailable {
+                let backend = crate::dm_core::select_decoder_backend(
+                    VideoCodec::Hevc,
+                    dm_mode,
+                    false,
+                    !self.ffmpeg_hevc_unavailable,
+                    !self.ffmpeg_hevc_unavailable,
+                    false,
+                );
+                if matches!(
+                    backend,
+                    crate::dm_core::DmDecoderBackend::FfmpegHw
+                        | crate::dm_core::DmDecoderBackend::FfmpegSw
+                ) {
                     if let Some(res) = self.decode_via_ffmpeg(pkt, true) {
                         return res;
                     }
@@ -1286,7 +1329,19 @@ impl FrameDecoder {
                 None
             }
             VideoCodec::Av1 => {
-                if !self.ffmpeg_av1_unavailable {
+                let backend = crate::dm_core::select_decoder_backend(
+                    VideoCodec::Av1,
+                    dm_mode,
+                    false,
+                    !self.ffmpeg_av1_unavailable,
+                    !self.ffmpeg_av1_unavailable,
+                    false,
+                );
+                if matches!(
+                    backend,
+                    crate::dm_core::DmDecoderBackend::FfmpegHw
+                        | crate::dm_core::DmDecoderBackend::FfmpegSw
+                ) {
                     if let Some(res) = self.decode_via_ffmpeg(pkt, true) {
                         return res;
                     }

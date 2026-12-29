@@ -5,6 +5,7 @@ mod clipboard;
 mod config;
 mod decoder;
 mod dialogs;
+mod dm_core;
 mod files;
 mod gpui_launcher;
 mod gpui_viewer;
@@ -211,6 +212,13 @@ fn main() -> ExitCode {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or(default_log))
         .format_timestamp_millis()
         .init();
+
+    if dm_core::is_active() {
+        log::debug!(
+            "Demantoid verified client core active (ABI=0x{:08x})",
+            dm_core::abi_version()
+        );
+    }
 
     if args.list_usb {
         let devices = usb::list_usb_devices();

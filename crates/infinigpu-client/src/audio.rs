@@ -99,7 +99,7 @@ impl SpscRing {
         let mut tail = self.tail.load(Ordering::Relaxed);
         let head = self.head.load(Ordering::Acquire);
         let avail = cap.saturating_sub(tail.wrapping_sub(head));
-        let to_write = (src.len().min(avail) / align) * align;
+        let to_write = crate::dm_core::audio_align_down(src.len().min(avail), align);
         for &s in &src[..to_write] {
             unsafe {
                 *self.buf[tail & self.mask].get() = s;
@@ -132,7 +132,8 @@ impl SpscRing {
         let len = tail.wrapping_sub(head);
         if len > max_samples {
             let align = frame_align.max(1);
-            let excess = ((len.saturating_sub(target_samples)) / align) * align;
+            let excess =
+                crate::dm_core::audio_align_down(len.saturating_sub(target_samples), align);
             if excess > 0 {
                 self.head.store(head.wrapping_add(excess), Ordering::Release);
             }
@@ -482,15 +483,22 @@ struct OutputCallbackState {
 
 impl OutputCallbackState {
     fn new(rate: u32, channels: u16) -> Self {
-        let r = (rate as usize).max(8000);
         let ch = (channels as usize).max(1);
         Self {
             primed: false,
             last_sample: 0.0,
             fade_remaining: 0,
-            prebuffer_samples: ((r * PREBUFFER_MS) / 1000).max(1) * ch,
-            max_samples: ((r * MAX_BUFFER_MS) / 1000).max(1) * ch,
-            target_samples: ((r * TARGET_BUFFER_MS) / 1000).max(1) * ch,
+            prebuffer_samples: crate::dm_core::audio_ms_to_samples(
+                rate,
+                channels,
+                PREBUFFER_MS as u64,
+            ),
+            max_samples: crate::dm_core::audio_ms_to_samples(rate, channels, MAX_BUFFER_MS as u64),
+            target_samples: crate::dm_core::audio_ms_to_samples(
+                rate,
+                channels,
+                TARGET_BUFFER_MS as u64,
+            ),
             channels: ch,
         }
     }

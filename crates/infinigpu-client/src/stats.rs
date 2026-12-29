@@ -12,9 +12,9 @@ pub const MAX_METRIC_SAMPLES: usize = 600;
 ///   followed by at least 1 NAL byte.
 /// - For `RawBgra`: verifies exact byte length `width * height * 4`.
 pub fn validate_video_packet(pkt: &VideoFramePacket) -> Result<(), String> {
-    if pkt.width == 0 || pkt.height == 0 {
+    if !crate::dm_core::is_valid_video_dims(pkt.width, pkt.height) {
         return Err(format!(
-            "frame {} has zero dimension ({}x{})",
+            "frame {} has invalid dimension ({}x{})",
             pkt.frame_id, pkt.width, pkt.height
         ));
     }
@@ -40,8 +40,8 @@ pub fn validate_video_packet(pkt: &VideoFramePacket) -> Result<(), String> {
             }
         }
         VideoCodec::RawBgra => {
-            let expected = (pkt.width as usize) * (pkt.height as usize) * 4;
-            if pkt.data.len() == expected {
+            let expected = crate::dm_core::raw_bgra_bytes(pkt.width, pkt.height) as usize;
+            if pkt.data.len() == expected && expected > 0 {
                 Ok(())
             } else {
                 Err(format!(
@@ -58,24 +58,7 @@ pub fn validate_video_packet(pkt: &VideoFramePacket) -> Result<(), String> {
 }
 
 pub fn has_valid_annex_b(data: &[u8]) -> bool {
-    if data.len() >= 5 && data[0..4] == [0x00, 0x00, 0x00, 0x01] {
-        return true;
-    }
-    if data.len() >= 4 && data[0..3] == [0x00, 0x00, 0x01] {
-        return true;
-    }
-    // Also tolerate leading padding bytes if an Annex-B start code with payload exists.
-    for i in 0..data.len().saturating_sub(4) {
-        if data[i..i + 4] == [0x00, 0x00, 0x00, 0x01] && i + 4 < data.len() {
-            return true;
-        }
-    }
-    for i in 0..data.len().saturating_sub(3) {
-        if data[i..i + 3] == [0x00, 0x00, 0x01] && i + 3 < data.len() {
-            return true;
-        }
-    }
-    false
+    crate::dm_core::has_valid_annex_b(data)
 }
 
 #[derive(Debug, Clone)]

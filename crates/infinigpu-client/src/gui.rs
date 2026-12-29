@@ -601,23 +601,34 @@ impl ViewerController {
                 ViewerAction::Continue
             }
             ViewerSignal::CursorShape(pkt) => {
-                if pkt.visible && pkt.width > 0 && pkt.height > 0 {
-                    match CustomCursor::from_rgba(
-                        pkt.rgba,
+                if pkt.visible {
+                    if let Some((hot_x, hot_y)) = crate::dm_core::validate_cursor(
                         pkt.width,
                         pkt.height,
                         pkt.hotspot_x,
                         pkt.hotspot_y,
+                        pkt.rgba.len(),
                     ) {
-                        Ok(src) => {
-                            self.remote_cursor = Some(event_loop.create_custom_cursor(src));
-                            self.remote_cursor_visible = true;
+                        match CustomCursor::from_rgba(
+                            pkt.rgba,
+                            pkt.width,
+                            pkt.height,
+                            hot_x,
+                            hot_y,
+                        ) {
+                            Ok(src) => {
+                                self.remote_cursor = Some(event_loop.create_custom_cursor(src));
+                                self.remote_cursor_visible = true;
+                            }
+                            Err(e) => {
+                                log::debug!("custom cursor rejected: {e}");
+                                self.remote_cursor = None;
+                                self.remote_cursor_visible = true;
+                            }
                         }
-                        Err(e) => {
-                            log::debug!("custom cursor rejected: {e}");
-                            self.remote_cursor = None;
-                            self.remote_cursor_visible = true;
-                        }
+                    } else {
+                        self.remote_cursor = None;
+                        self.remote_cursor_visible = true;
                     }
                 } else {
                     self.remote_cursor_visible = false;
