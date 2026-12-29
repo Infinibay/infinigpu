@@ -1,0 +1,16 @@
+[package]
+name = "infinigpu-host"
+version = "0.1.0"
+edition = "2026"
+description = "InfiniGPU streaming, GPU scheduling, and control-plane host daemon in pure verified Demantoid"
+authors = ["Infinibay Contributors"]
+license = "AGPL-3.0-or-later"
+
+[build]
+entry = "src/main.dm"
+
+[verify]
+verify_gate = true
+
+[dependencies]
+infinigpu_proto = { path = "../infinigpu-proto" }
