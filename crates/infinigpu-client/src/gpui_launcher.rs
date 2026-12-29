@@ -944,11 +944,12 @@ impl GpuiLauncher {
         cfg.initial_server_url = conn
             .api_url
             .or_else(|| self.api.as_ref().map(|a| a.server_url().to_string()));
-        cfg.session_token = conn.auth_token.or_else(|| {
+        cfg.api_auth_token = conn.auth_token.or_else(|| {
             self.api
                 .as_ref()
                 .and_then(|a| a.bearer_token().map(ToString::to_string))
         });
+        cfg.reconnect_token = None;
         cfg.headless = false;
         cfg.mic_enabled = self.mic_enabled;
         cfg.usb_devices = self.selected_usb.clone();
@@ -2571,6 +2572,18 @@ fn format_vm_specs(vm: &MachineInfo) -> String {
 // Public entrypoint
 // ---------------------------------------------------------------------------
 
+/// Prepares a macOS/OS opened URL or `file://` URI for passing as a CLI arg to a
+/// spawned child process. Never strips `file://` so `cli::decode_file_uri_path` can
+/// cleanly decode `%20` percent-escapes and `file://localhost/...` authorities.
+pub(crate) fn open_url_spawn_arg(raw: &str) -> Option<&str> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed)
+    }
+}
+
 /// Runs the GPUI 0.3 Login & Virtual Desktops launcher window.
 /// Returns `Err` if opening the window fails so `main.rs` can fall back to `launcher::run_launcher`.
 pub fn run_gpui_launcher(base_cfg: ClientConfig) -> Result<(), String> {
@@ -2581,14 +2594,12 @@ pub fn run_gpui_launcher(base_cfg: ClientConfig) -> Result<(), String> {
     // Handle macOS Apple Events for `infinibay://` / `infinigpu://` URLs and `.infinibay` files.
     app.on_open_urls(|urls| {
         for url in urls {
-            let trimmed = url.trim();
-            if trimmed.is_empty() {
+            let Some(target) = open_url_spawn_arg(&url) else {
                 continue;
-            }
+            };
             if let Ok(exe) = std::env::current_exe() {
-                let target = trimmed.strip_prefix("file://").unwrap_or(trimmed);
                 if let Err(e) = std::process::Command::new(&exe).arg(target).spawn() {
-                    log::warn!("Failed to spawn viewer for opened URL/file '{trimmed}': {e}");
+                    log::warn!("Failed to spawn viewer for opened URL/file '{target}': {e}");
                 }
             }
         }
@@ -2730,5 +2741,18 @@ mod tests {
             format_vm_specs(&vm),
             "Ubuntu 24.04 · 6 vCPU · 12 GB RAM · 60 GB · GPU"
         );
+    }
+
+    #[test]
+    fn open_url_spawn_arg_preserves_file_uri_for_percent_decoding() {
+        let uri = "  file://localhost/Users/Alice/My%20Desktop.infinibay \n";
+        let arg = open_url_spawn_arg(uri).expect("non-empty arg");
+        assert_eq!(arg, "file://localhost/Users/Alice/My%20Desktop.infinibay");
+        assert!(arg.starts_with("file://"));
+        assert_eq!(
+            crate::cli::decode_file_uri_path_for_os(arg, false),
+            Some(std::path::PathBuf::from("/Users/Alice/My Desktop.infinibay"))
+        );
+        assert_eq!(open_url_spawn_arg("   "), None);
     }
 }

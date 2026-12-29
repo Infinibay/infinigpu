@@ -168,7 +168,10 @@ pub struct ClientConfig {
     pub vm_name: Option<String>,
     pub allow_plaintext: bool,
     pub initial_server_url: Option<String>,
-    pub session_token: Option<String>,
+    /// GraphQL bearer token used only for Infinibay API power controls (never sent to `infinigpu-host`).
+    pub api_auth_token: Option<String>,
+    /// Opaque host reconnect token populated exclusively from `AuthAck.session_token`.
+    pub reconnect_token: Option<String>,
     pub preferred_gpu: Option<u32>,
     pub preferred_codec: Option<VideoCodec>,
     pub width: Option<u16>,
@@ -224,7 +227,7 @@ impl ClientConfig {
         let mut uri_vm_id: Option<String> = None;
         let mut vm_name: Option<String> = None;
         let mut initial_server_url: Option<String> = None;
-        let mut uri_session_token: Option<String> = None;
+        let mut api_auth_token: Option<String> = None;
         let mut file_wants_launcher = false;
         let mut file_allow_plaintext = false;
 
@@ -247,7 +250,7 @@ impl ClientConfig {
                     initial_server_url = cf.server_url;
                 }
                 if cf.auth_token.as_deref().is_some_and(|s| !s.is_empty()) {
-                    uri_session_token = cf.auth_token;
+                    api_auth_token = cf.auth_token;
                 }
                 if !cf.tls {
                     if !is_loopback_host(&cf.host) {
@@ -285,7 +288,7 @@ impl ClientConfig {
                 initial_server_url = parsed.api_url;
             }
             if parsed.auth_token.as_deref().is_some_and(|s| !s.is_empty()) {
-                uri_session_token = parsed.auth_token;
+                api_auth_token = parsed.auth_token;
             }
         }
 
@@ -351,7 +354,8 @@ impl ClientConfig {
             vm_name,
             allow_plaintext,
             initial_server_url,
-            session_token: uri_session_token,
+            api_auth_token,
+            reconnect_token: None,
             preferred_gpu: args.gpu,
             preferred_codec: args.codec.map(VideoCodec::from),
             width: args.width,
@@ -390,8 +394,12 @@ impl std::fmt::Debug for ClientConfig {
             .field("allow_plaintext", &self.allow_plaintext)
             .field("initial_server_url", &self.initial_server_url)
             .field(
-                "session_token",
-                &self.session_token.as_ref().map(|_| "[REDACTED]"),
+                "api_auth_token",
+                &self.api_auth_token.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field(
+                "reconnect_token",
+                &self.reconnect_token.as_ref().map(|_| "[REDACTED]"),
             )
             .field("headless", &self.headless)
             .field("launch_picker", &self.launch_picker)
@@ -419,9 +427,21 @@ fn load_connection_file(path: &Path) -> Result<ConnectionFile, CliError> {
 }
 
 fn decode_file_uri_path(raw: &str) -> Option<PathBuf> {
-    let rest = raw.strip_prefix("file://")?;
+    decode_file_uri_path_for_os(raw, cfg!(target_os = "windows"))
+}
+
+pub(crate) fn decode_file_uri_path_for_os(raw: &str, is_windows: bool) -> Option<PathBuf> {
+    let head = raw.get(..7)?;
+    if !head.eq_ignore_ascii_case("file://") {
+        return None;
+    }
+    let rest = &raw[7..];
     // Strip optional `localhost` authority (`file://localhost/path` -> `/path`).
-    let path_enc = rest.strip_prefix("localhost").unwrap_or(rest);
+    let path_enc = rest
+        .get(..9)
+        .filter(|h| h.eq_ignore_ascii_case("localhost"))
+        .map(|_| &rest[9..])
+        .unwrap_or(rest);
     if !path_enc.starts_with('/') {
         return None;
     }
@@ -442,7 +462,18 @@ fn decode_file_uri_path(raw: &str) -> Option<PathBuf> {
         out.push(bytes[i]);
         i += 1;
     }
-    String::from_utf8(out).ok().map(PathBuf::from)
+    let decoded = String::from_utf8(out).ok()?;
+    let final_path = if is_windows {
+        let b = decoded.as_bytes();
+        if b.len() >= 3 && b[0] == b'/' && b[1].is_ascii_alphabetic() && b[2] == b':' {
+            decoded[1..].to_string()
+        } else {
+            decoded
+        }
+    } else {
+        decoded
+    };
+    Some(PathBuf::from(final_path))
 }
 
 #[cfg(test)]
@@ -560,5 +591,36 @@ mod tests {
         );
         assert_eq!(cfg.share_dir, Some(PathBuf::from("/tmp/shared")));
         assert!(cfg.mic_enabled);
+    }
+
+    #[test]
+    fn decode_file_uri_handles_windows_drive_prefix_and_percent_encoding() {
+        assert_eq!(
+            decode_file_uri_path_for_os("file:///C:/Users/Alice/My%20VM.infinibay", true),
+            Some(PathBuf::from("C:/Users/Alice/My VM.infinibay"))
+        );
+        assert_eq!(
+            decode_file_uri_path_for_os("file://localhost/d:/VMs/dev%20box.infinibay", true),
+            Some(PathBuf::from("d:/VMs/dev box.infinibay"))
+        );
+        assert_eq!(
+            decode_file_uri_path_for_os("file://localhost/Users/Alice/My%20VM.infinibay", false),
+            Some(PathBuf::from("/Users/Alice/My VM.infinibay"))
+        );
+        assert_eq!(
+            decode_file_uri_path_for_os("infinibay://connect?host=1.2.3.4&vm=v1", false),
+            None
+        );
+    }
+
+    #[test]
+    fn uri_token_populates_api_auth_token_only_never_reconnect_token() {
+        let args = CliArgs::parse_from([
+            "infinigpu-client",
+            "infinibay://connect/?host=10.0.0.1&port=9443&vm=vm-1&ticket=tkt_1&token=gql_jwt_secret",
+        ]);
+        let cfg = ClientConfig::from_args(args).unwrap();
+        assert_eq!(cfg.api_auth_token.as_deref(), Some("gql_jwt_secret"));
+        assert_eq!(cfg.reconnect_token, None);
     }
 }

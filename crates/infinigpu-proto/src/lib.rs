@@ -1506,6 +1506,15 @@ impl std::fmt::Debug for ConnectionUri {
     }
 }
 
+fn strip_prefix_ascii_ci<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
+    let head = s.get(..prefix.len())?;
+    if head.eq_ignore_ascii_case(prefix) {
+        Some(&s[prefix.len()..])
+    } else {
+        None
+    }
+}
+
 /// Parses either:
 /// - Canonical: `infinibay://connect?host=<h>&port=<p>&vm=<id>&ticket=<t>[&name=<label>]`
 /// - Legacy: `infinigpu://[ticket@]host[:port][/vm-id]`
@@ -1523,9 +1532,9 @@ pub fn parse_connection_uri(raw: &str) -> Result<ConnectionUri, ProtoError> {
         ));
     }
 
-    if let Some(rest) = raw.strip_prefix("infinibay://") {
-        let query = rest
-            .strip_prefix("connect?")
+    if let Some(rest) = strip_prefix_ascii_ci(raw, "infinibay://") {
+        let query = strip_prefix_ascii_ci(rest, "connect?")
+            .or_else(|| strip_prefix_ascii_ci(rest, "connect/?"))
             .ok_or_else(|| ProtoError::InvalidUri("expected infinibay://connect?...".into()))?;
         let mut host: Option<String> = None;
         let mut port: u16 = 9443;
@@ -1679,7 +1688,7 @@ pub fn parse_connection_uri(raw: &str) -> Result<ConnectionUri, ProtoError> {
 
 /// Redacts ticket credentials from a connection URI before logging.
 pub fn redact_uri(raw: &str) -> String {
-    if let Some(rest) = raw.strip_prefix("infinibay://") {
+    if let Some(rest) = strip_prefix_ascii_ci(raw, "infinibay://") {
         if let Some((prefix, query)) = rest.split_once('?') {
             let redacted_params: Vec<String> = query
                 .split('&')
@@ -2451,5 +2460,33 @@ mod tests {
         assert!(decode_base64url_nopad("Zm8=AAAA").is_none());
         assert!(decode_base64url_nopad("Zm==").is_none());
         assert!(decode_base64url_nopad("Z===").is_none());
+    }
+
+    #[test]
+    fn parse_connection_uri_accepts_case_insensitive_scheme_and_connect_slash() {
+        let upper = parse_connection_uri(
+            "INFINIBAY://connect?host=gpu.infinibay.net&port=9443&vm=vm-42&ticket=tok_123",
+        )
+        .expect("uppercase scheme should parse");
+        assert_eq!(upper.host, "gpu.infinibay.net");
+        assert_eq!(upper.port, 9443);
+        assert_eq!(upper.vm_id.as_deref(), Some("vm-42"));
+        assert_eq!(upper.ticket, "tok_123");
+
+        let slash = parse_connection_uri(
+            "InFiNiBaY://CONNECT/?host=10.0.0.5&port=9444&vm=vm-win&ticket=t_abc&token=jwt_xyz",
+        )
+        .expect("browser/Windows normalized connect/? URI should parse");
+        assert_eq!(slash.host, "10.0.0.5");
+        assert_eq!(slash.port, 9444);
+        assert_eq!(slash.vm_id.as_deref(), Some("vm-win"));
+        assert_eq!(slash.ticket, "t_abc");
+        assert_eq!(slash.auth_token.as_deref(), Some("jwt_xyz"));
+
+        let redacted = redact_uri(
+            "INFINIBAY://connect/?host=10.0.0.5&vm=vm-win&ticket=secret_tkt&token=secret_jwt",
+        );
+        assert!(!redacted.contains("secret_tkt"));
+        assert!(!redacted.contains("secret_jwt"));
     }
 }

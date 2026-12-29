@@ -377,7 +377,12 @@ impl LauncherApp {
         let api_is_tls = self.api.as_ref().is_some_and(|a| a.is_tls());
         cfg.allow_plaintext = self.base_cfg.allow_plaintext
             || (infinigpu_proto::is_loopback_host(&cfg.host) && !api_is_tls);
-        cfg.session_token = None;
+        cfg.api_auth_token = conn.auth_token.or_else(|| {
+            self.api
+                .as_ref()
+                .and_then(|a| a.bearer_token().map(ToString::to_string))
+        });
+        cfg.reconnect_token = None;
         cfg.headless = false;
         cfg.mic_enabled = self.mic_enabled;
         cfg.usb_devices = self.selected_usb.clone();
@@ -1740,7 +1745,7 @@ pub(crate) fn spawn_gpui_viewer_process(
         expires_at: None,
         delete_after_open: true,
         server_url: cfg.initial_server_url.clone(),
-        auth_token: cfg.session_token.clone(),
+        auth_token: cfg.api_auth_token.clone(),
     };
     let payload =
         serde_json::to_vec(&conn_file).map_err(|e| format!("serialize connection file: {e}"))?;

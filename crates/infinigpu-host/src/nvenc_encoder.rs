@@ -1,6 +1,7 @@
 use crate::abr::{MAX_BITRATE_KBPS, MIN_BITRATE_KBPS};
 use crate::vaapi_encoder::{
-    detect_gpu_by_index, is_vaapi_codec_available, GpuVendor, VaapiEncoder,
+    detect_gpu_by_index, detect_gpu_vendor, is_vaapi_codec_available, GpuVendor,
+    SoftwareX264Encoder, VaapiEncoder,
 };
 use gpu_video::parameters::{
     ColorRange, EncoderOutputParameters, EncoderParametersH264, EncoderParametersH265,
@@ -1345,14 +1346,67 @@ impl NativeNvencWorker {
     }
 }
 
-/// Active hardware encoder backend.
+/// Active encoder backend.
 /// - `NativeNvenc`: NVIDIA NVENC via `libnvidia-encode.so.1` + CUDA pinned memory.
 /// - `VulkanVideo`: Multi-vendor Vulkan Video (AMD, Intel, NVIDIA) via `gpu-video`.
 /// - `Vaapi`: AMD VCN / Intel QuickSync via `ffmpeg` VAAPI subprocess.
+/// - `SoftwareX264`: Low-latency `ffmpeg -c:v libx264 -preset ultrafast -tune zerolatency`
+///   software H.264 fallback before dropping to uncompressed `RawBgra`.
 enum EncoderBackend {
     NativeNvenc(Box<NativeNvencWorker>),
     VulkanVideo(Box<VulkanVideoEncoderWorker>),
     Vaapi(Box<VaapiEncoder>),
+    SoftwareX264(Box<SoftwareX264Encoder>),
+}
+
+impl EncoderBackend {
+    fn is_native_nvenc(&self) -> bool {
+        matches!(self, Self::NativeNvenc(_))
+    }
+}
+
+/// Pre-resolved physical GPU metadata from `VulkanEngine::get_gpu_info` so hybrid GPU hosts
+/// never probe the wrong `/dev/dri/renderD*` index or misclassify vendor.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedGpuTarget {
+    pub render_node: String,
+    pub vendor_id: u32,
+    pub pci_bus: String,
+}
+
+fn resolve_gpu_target(
+    gpu_index: u32,
+    target: Option<ResolvedGpuTarget>,
+) -> (String, GpuVendor, String) {
+    match target {
+        Some(t) => {
+            let vendor = match GpuVendor::from_pci_vendor_id(t.vendor_id) {
+                GpuVendor::Unknown => detect_gpu_vendor(&t.render_node),
+                known => known,
+            };
+            (t.render_node, vendor, t.pci_bus)
+        }
+        None => {
+            let (render_node, vendor) = detect_gpu_by_index(gpu_index);
+            (render_node, vendor, String::new())
+        }
+    }
+}
+
+fn try_spawn_software_x264(w: u16, h: u16, fps: u16) -> Option<EncoderBackend> {
+    match SoftwareX264Encoder::new(w, h, fps) {
+        Ok(sw) => {
+            info!(
+                "Spawned software libx264 H.264 fallback encoder ({}x{}@{}fps)",
+                w, h, fps
+            );
+            Some(EncoderBackend::SoftwareX264(Box::new(sw)))
+        }
+        Err(e) => {
+            warn!("Software libx264 fallback init failed ({e})");
+            None
+        }
+    }
 }
 
 /// Returns the ordered codec preference list from `requested` down to H.264.
@@ -1453,6 +1507,7 @@ pub struct NvencEncoder {
     gpu_index: u32,
     render_node: String,
     vendor: GpuVendor,
+    pci_bus: String,
     width: u16,
     height: u16,
     fps: u16,
@@ -1473,11 +1528,25 @@ impl NvencEncoder {
         codec: VideoCodec,
         stats: Option<Arc<GlobalEncoderStats>>,
     ) -> Result<Self, EncoderError> {
+        Self::new_with_target(gpu_index, None, width, height, fps, codec, stats)
+    }
+
+    /// Initializes an encoder using pre-resolved `(render_node, vendor_id, pci_bus)` metadata
+    /// from `VulkanEngine`, avoiding DRM node index mismatch on hybrid GPU hosts.
+    pub fn new_with_target(
+        gpu_index: u32,
+        target: Option<ResolvedGpuTarget>,
+        width: u16,
+        height: u16,
+        fps: u16,
+        codec: VideoCodec,
+        stats: Option<Arc<GlobalEncoderStats>>,
+    ) -> Result<Self, EncoderError> {
         // Ensure even dimensions for YUV 4:2:0 encoders.
         let w = (width.max(64)) & !1;
         let h = (height.max(64)) & !1;
         let fps = fps.clamp(1, 240);
-        let (render_node, vendor) = detect_gpu_by_index(gpu_index);
+        let (render_node, vendor, pci_bus) = resolve_gpu_target(gpu_index, target);
 
         let mut actual_codec = codec;
         let mut worker = None;
@@ -1501,17 +1570,27 @@ impl NvencEncoder {
                         );
                     }
                     actual_codec = candidate;
+                    using_nvenc = backend.is_native_nvenc();
                     worker = Some(backend);
-                    using_nvenc = true;
                     break;
                 }
             }
             if worker.is_none() {
-                warn!(
-                    "All hardware encoders failed for {:?} on GPU {} ({:?}); falling back to RawBgra",
-                    codec, gpu_index, vendor
-                );
-                actual_codec = VideoCodec::RawBgra;
+                if let Some(sw) = try_spawn_software_x264(w, h, fps) {
+                    warn!(
+                        "All hardware encoders failed for {:?} on GPU {} ({:?}, {}); falling back to software libx264 (H.264)",
+                        codec, gpu_index, vendor, render_node
+                    );
+                    actual_codec = VideoCodec::H264;
+                    using_nvenc = sw.is_native_nvenc();
+                    worker = Some(sw);
+                } else {
+                    warn!(
+                        "All hardware encoders and libx264 failed for {:?} on GPU {} ({:?}); falling back to RawBgra",
+                        codec, gpu_index, vendor
+                    );
+                    actual_codec = VideoCodec::RawBgra;
+                }
             }
         }
 
@@ -1523,6 +1602,7 @@ impl NvencEncoder {
             gpu_index,
             render_node,
             vendor,
+            pci_bus,
             width: w,
             height: h,
             fps,
@@ -1559,12 +1639,20 @@ impl NvencEncoder {
         self.vendor
     }
 
+    pub fn render_node(&self) -> &str {
+        &self.render_node
+    }
+
+    pub fn pci_bus(&self) -> &str {
+        &self.pci_bus
+    }
+
     pub fn target_bitrate_kbps(&self) -> Option<u32> {
         self.target_bitrate_kbps
     }
 
     /// Updates the target streaming bitrate in kbps.
-    /// Applied dynamically on NVENC (via `reconfigure`), queued for VAAPI on the next
+    /// Applied dynamically on NVENC (via `reconfigure`), queued for VAAPI/libx264 on the next
     /// keyframe or large change, and stored for future reinitialization on Vulkan Video.
     pub fn set_target_bitrate_kbps(&mut self, kbps: u32) {
         let clamped = kbps.clamp(MIN_BITRATE_KBPS, MAX_BITRATE_KBPS);
@@ -1573,6 +1661,7 @@ impl NvencEncoder {
             Some(EncoderBackend::NativeNvenc(native)) => native.set_target_bitrate_kbps(clamped),
             Some(EncoderBackend::Vaapi(va)) => va.set_target_bitrate_kbps(clamped),
             Some(EncoderBackend::VulkanVideo(vk)) => vk.set_target_bitrate_kbps(clamped),
+            Some(EncoderBackend::SoftwareX264(sw)) => sw.set_target_bitrate_kbps(clamped),
             None => {}
         }
     }
@@ -1681,10 +1770,11 @@ impl NvencEncoder {
             }
             Err(err) if matches!(self.worker, Some(EncoderBackend::NativeNvenc(_))) => {
                 warn!(
-                    "Native NVENC encode failed on GPU {} ({}), falling back to Vulkan Video / VAAPI",
+                    "Native NVENC encode failed on GPU {} ({}), falling back to Vulkan Video / VAAPI / libx264",
                     self.gpu_index, err
                 );
                 self.worker = None;
+                let was_nvenc = self.using_nvenc;
                 if let Ok(fallback) = VulkanVideoEncoderWorker::new(
                     self.gpu_index,
                     self.width,
@@ -1705,8 +1795,19 @@ impl NvencEncoder {
                     self.codec,
                 ) {
                     self.worker = Some(va);
+                } else if let Some(sw) = try_spawn_software_x264(self.width, self.height, self.fps)
+                {
+                    self.codec = VideoCodec::H264;
+                    self.worker = Some(sw);
                 } else {
                     return Err(err);
+                }
+                self.using_nvenc = false;
+                if was_nvenc {
+                    if let Some(ref s) = self.stats {
+                        s.unregister_encoder(true);
+                        s.register_encoder(false);
+                    }
                 }
 
                 let t1 = Instant::now();
@@ -1747,6 +1848,7 @@ impl NvencEncoder {
                 vk.encode_into(pixels, format, force_keyframe, reuse_last_nv12, out)
             }
             EncoderBackend::Vaapi(va) => va.encode_into(pixels, format, force_keyframe, out),
+            EncoderBackend::SoftwareX264(sw) => sw.encode_into(pixels, format, force_keyframe, out),
         }
     }
 }
@@ -2135,5 +2237,76 @@ mod tests {
         );
         assert_eq!(codec_fallback_chain(VideoCodec::H264), &[VideoCodec::H264]);
         assert!(codec_fallback_chain(VideoCodec::RawBgra).is_empty());
+    }
+
+    #[test]
+    fn resolved_gpu_target_overrides_drm_index_and_vendor() {
+        let target = ResolvedGpuTarget {
+            render_node: "/dev/dri/renderD129".into(),
+            vendor_id: 0x1002,
+            pci_bus: "0000:03:00.0".into(),
+        };
+        let (node, vendor, pci) = resolve_gpu_target(0, Some(target.clone()));
+        assert_eq!(node, "/dev/dri/renderD129");
+        assert_eq!(vendor, GpuVendor::Amd);
+        assert_eq!(pci, "0000:03:00.0");
+
+        let enc = NvencEncoder::new_with_target(
+            0,
+            Some(target),
+            128,
+            128,
+            60,
+            VideoCodec::RawBgra,
+            None,
+        )
+        .expect("RawBgra with resolved target");
+        assert_eq!(enc.render_node(), "/dev/dri/renderD129");
+        assert_eq!(enc.gpu_vendor(), GpuVendor::Amd);
+        assert_eq!(enc.pci_bus(), "0000:03:00.0");
+        assert!(!enc.using_nvenc());
+    }
+
+    #[test]
+    fn software_x264_fallback_activates_before_raw_bgra_and_sets_using_nvenc_false() {
+        if !crate::vaapi_encoder::is_libx264_available() {
+            return;
+        }
+        // Pass a nonexistent render node with AMD vendor and an out-of-range GPU index;
+        // if Vulkan Video also happens to match adapter 0 on this host, still verify that
+        // `using_nvenc` is strictly false for non-NVENC backends and `SoftwareX264` backend
+        // directly reports `is_native_nvenc() == false`.
+        let sw_backend = try_spawn_software_x264(320, 240, 30)
+            .expect("libx264 software fallback must initialize");
+        assert!(
+            !sw_backend.is_native_nvenc(),
+            "using_nvenc telemetry must be false for software libx264"
+        );
+
+        let stats = Arc::new(GlobalEncoderStats::default());
+        let enc = NvencEncoder::new_with_target(
+            99,
+            Some(ResolvedGpuTarget {
+                render_node: "/dev/dri/renderD_nonexistent_test".into(),
+                vendor_id: 0x1002,
+                pci_bus: "0000:fe:00.0".into(),
+            }),
+            320,
+            240,
+            30,
+            VideoCodec::H264,
+            Some(stats.clone()),
+        )
+        .expect("fallback encoder must succeed");
+        assert_eq!(
+            enc.codec(),
+            VideoCodec::H264,
+            "fallback must select H.264 (Vulkan Video or libx264) before dropping to RawBgra"
+        );
+        assert!(
+            !enc.using_nvenc(),
+            "using_nvenc must be false when NativeNvenc is not active"
+        );
+        assert_eq!(stats.snapshot().nvenc_encoders, 0);
     }
 }

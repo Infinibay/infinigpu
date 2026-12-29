@@ -9,7 +9,7 @@ use infinigpu_proto::{
     AuthAck, AuthHello, BitrateFeedback, ClientKind, ClipboardPayload, CursorShapePacket,
     FileTransferAck, FileTransferCancel, FileTransferEnd, FileTransferStart, Frame, GpuRpcRequest,
     GpuRpcResponse, InputEvent, MonitorLayoutMsg, MsgType, PingPong, ProtoError, UsbRedirControl,
-    UsbRedirDataPacket, VideoFramePacket, VramReclaimAck, VramReclaimRequest,
+    UsbRedirDataPacket, VideoCodec, VideoFramePacket, VramReclaimAck, VramReclaimRequest,
 };
 use rustls::pki_types::ServerName;
 use rustls::RootCertStore;
@@ -269,10 +269,43 @@ impl ClientWriter {
     }
 }
 
+/// Dispatches an incoming `VideoFramePacket` onto the bounded event channel.
+/// When a non-keyframe packet is dropped because the channel is full, sets `*need_keyframe = true`
+/// so subsequent P-frames are skipped until the next keyframe arrives (preventing decoder corruption).
+/// Returns `false` if the receiver has disconnected.
+fn dispatch_video_packet(
+    tx: &mpsc::SyncSender<ServerEvent>,
+    pkt: VideoFramePacket,
+    need_keyframe: &mut bool,
+    dropped_frames: &AtomicU64,
+) -> bool {
+    if pkt.is_keyframe || pkt.codec == VideoCodec::RawBgra {
+        *need_keyframe = false;
+        tx.send(ServerEvent::VideoFrame(pkt)).is_ok()
+    } else if *need_keyframe {
+        dropped_frames.fetch_add(1, Ordering::Relaxed);
+        log::debug!("dropping non-keyframe video packet while waiting for next keyframe");
+        true
+    } else {
+        match tx.try_send(ServerEvent::VideoFrame(pkt)) {
+            Ok(()) => true,
+            Err(mpsc::TrySendError::Full(_)) => {
+                *need_keyframe = true;
+                dropped_frames.fetch_add(1, Ordering::Relaxed);
+                log::debug!(
+                    "dropping stale non-keyframe video packet (channel full); waiting for next keyframe"
+                );
+                true
+            }
+            Err(mpsc::TrySendError::Disconnected(_)) => false,
+        }
+    }
+}
+
 pub struct ClientConnection {
     pub ack: AuthAck,
     pub writer: ClientWriter,
-    pub rx: mpsc::Receiver<ServerEvent>,
+    pub rx: Option<mpsc::Receiver<ServerEvent>>,
     pub audio: Arc<AudioPlayer>,
     pub tls_active: bool,
     pub dropped_frames: Arc<AtomicU64>,
@@ -359,7 +392,7 @@ impl ClientConnection {
             fps: cfg.fps,
             vram_min_mb: cfg.vram_min_mb,
             vram_max_mb: cfg.vram_max_mb,
-            session_token: cfg.session_token.clone(),
+            session_token: cfg.reconnect_token.clone(),
         };
         let hello_frame = Frame::json(MsgType::AuthHello, 1, &hello)?;
         hello_frame.write_to(&mut write_stream)?;
@@ -398,6 +431,7 @@ impl ClientConnection {
             .name("infinigpu-reader".into())
             .spawn(move || {
                 let mut reader = BufReader::with_capacity(256 * 1024, read_stream);
+                let mut need_keyframe = false;
                 loop {
                     if stop_clone.load(Ordering::Relaxed) {
                         break;
@@ -406,21 +440,13 @@ impl ClientConnection {
                         Ok(frame) => match frame.msg_type {
                             MsgType::VideoFrame => match VideoFramePacket::decode_owned(frame.payload) {
                                 Ok(pkt) => {
-                                    if pkt.is_keyframe {
-                                        if tx.send(ServerEvent::VideoFrame(pkt)).is_err() {
-                                            break;
-                                        }
-                                    } else {
-                                        match tx.try_send(ServerEvent::VideoFrame(pkt)) {
-                                            Ok(()) => {}
-                                            Err(mpsc::TrySendError::Full(_)) => {
-                                                dropped_clone.fetch_add(1, Ordering::Relaxed);
-                                                log::debug!(
-                                                    "dropping stale non-keyframe video packet (channel full)"
-                                                );
-                                            }
-                                            Err(mpsc::TrySendError::Disconnected(_)) => break,
-                                        }
+                                    if !dispatch_video_packet(
+                                        &tx,
+                                        pkt,
+                                        &mut need_keyframe,
+                                        &dropped_clone,
+                                    ) {
+                                        break;
                                     }
                                 }
                                 Err(e) => {
@@ -578,7 +604,7 @@ impl ClientConnection {
         Ok(Self {
             ack,
             writer,
-            rx,
+            rx: Some(rx),
             audio,
             tls_active,
             dropped_frames,
@@ -587,10 +613,19 @@ impl ClientConnection {
         })
     }
 
+    pub fn recv_timeout(&self, timeout: Duration) -> Result<ServerEvent, mpsc::RecvTimeoutError> {
+        match &self.rx {
+            Some(rx) => rx.recv_timeout(timeout),
+            None => Err(mpsc::RecvTimeoutError::Disconnected),
+        }
+    }
+
     pub fn close(&mut self) {
         self.stop_flag.store(true, Ordering::Relaxed);
         self.writer.shutdown();
-        while self.rx.try_recv().is_ok() {}
+        // Drop the receiver BEFORE joining the reader thread so any blocked `tx.send(...)`
+        // on the bounded sync_channel immediately unblocks with Disconnected instead of deadlocking.
+        drop(self.rx.take());
         if let Some(handle) = self.reader_handle.take() {
             let _ = handle.join();
         }
@@ -658,7 +693,7 @@ fn wait_for_rpc_response(
         if remaining.is_zero() {
             return Err(ProtocolError::RpcTimeout(label.to_string()));
         }
-        match conn.rx.recv_timeout(remaining) {
+        match conn.recv_timeout(remaining) {
             Ok(ServerEvent::GpuRpcResponse(response)) => return Ok(response),
             Ok(ServerEvent::VideoFrame(pkt)) => {
                 let valid = validate_video_packet(&pkt).is_ok();
@@ -866,4 +901,156 @@ pub fn run_compute_verification(
     }
 
     report
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::TcpListener;
+
+    fn make_pkt(frame_id: u64, is_keyframe: bool) -> VideoFramePacket {
+        VideoFramePacket {
+            frame_id,
+            timestamp_us: 0,
+            encode_us: 100,
+            width: 640,
+            height: 360,
+            codec: VideoCodec::H264,
+            is_keyframe,
+            data: vec![0, 0, 0, 1, if is_keyframe { 0x65 } else { 0x41 }],
+        }
+    }
+
+    #[test]
+    fn video_drop_sets_need_keyframe_and_recovers_on_idr() {
+        let (tx, rx) = mpsc::sync_channel::<ServerEvent>(1);
+        let dropped = AtomicU64::new(0);
+        let mut need_kf = false;
+
+        // Fill channel with keyframe #1.
+        assert!(dispatch_video_packet(&tx, make_pkt(1, true), &mut need_kf, &dropped));
+        assert!(!need_kf);
+
+        // Channel is now full: non-keyframe #2 must drop and arm `need_keyframe`.
+        assert!(dispatch_video_packet(&tx, make_pkt(2, false), &mut need_kf, &dropped));
+        assert!(need_kf);
+        assert_eq!(dropped.load(Ordering::Relaxed), 1);
+
+        // Drain #1 so channel has room again.
+        let _ = rx.recv().unwrap();
+
+        // Even with room in the channel, non-keyframe #3 must still be dropped until a keyframe arrives.
+        assert!(dispatch_video_packet(&tx, make_pkt(3, false), &mut need_kf, &dropped));
+        assert!(need_kf);
+        assert_eq!(dropped.load(Ordering::Relaxed), 2);
+        assert!(rx.try_recv().is_err());
+
+        // Keyframe #4 clears `need_keyframe` and is delivered cleanly.
+        assert!(dispatch_video_packet(&tx, make_pkt(4, true), &mut need_kf, &dropped));
+        assert!(!need_kf);
+        match rx.try_recv().unwrap() {
+            ServerEvent::VideoFrame(p) => assert_eq!(p.frame_id, 4),
+            other => panic!("expected keyframe #4, got {other:?}"),
+        }
+
+        // Subsequent P-frame #5 flows normally.
+        assert!(dispatch_video_packet(&tx, make_pkt(5, false), &mut need_kf, &dropped));
+        match rx.try_recv().unwrap() {
+            ServerEvent::VideoFrame(p) => assert_eq!(p.frame_id, 5),
+            other => panic!("expected P-frame #5, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn close_drops_rx_before_join_preventing_deadlock_on_full_channel() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_handle = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let hello_frame = Frame::read_from(&mut stream).unwrap();
+            let hello: AuthHello = serde_json::from_slice(&hello_frame.payload).unwrap();
+            // Verify GraphQL api_auth_token was NOT sent as AuthHello.session_token!
+            assert_eq!(hello.session_token, None);
+
+            let ack = AuthAck {
+                ok: true,
+                session_id: "s-close".into(),
+                gpu_index: 0,
+                gpu_name: "Test GPU".into(),
+                render_node: "/dev/dri/renderD128".into(),
+                vram_quota_mb: 2048,
+                vram_min_mb: 2048,
+                vram_max_mb: 2048,
+                vram_current_mb: 2048,
+                codec: VideoCodec::H264,
+                width: 640,
+                height: 360,
+                fps: 60,
+                error: None,
+                session_token: Some("host_reconnect_tok".into()),
+            };
+            Frame::json(MsgType::AuthAck, 1, &ack)
+                .unwrap()
+                .write_to(&mut stream)
+                .unwrap();
+
+            // Blast 32 keyframes so the client reader thread blocks inside `tx.send(...)`
+            // on its capacity-8 sync_channel while nobody drains `rx`.
+            for i in 0..32u64 {
+                let pkt = make_pkt(i + 1, true);
+                let frame = Frame::new(MsgType::VideoFrame, (i + 10) as u32, pkt.encode());
+                if frame.write_to(&mut stream).is_err() {
+                    break;
+                }
+            }
+            // Keep socket open briefly so reader stays blocked on `tx.send(...)` rather than EOF.
+            thread::sleep(Duration::from_millis(400));
+        });
+
+        let cfg = ClientConfig {
+            host: "127.0.0.1".into(),
+            port: addr.port(),
+            ticket: "tkt".into(),
+            vm_id: "vm-close".into(),
+            vm_name: None,
+            allow_plaintext: true,
+            initial_server_url: Some("https://api.example.com".into()),
+            api_auth_token: Some("secret-graphql-jwt".into()),
+            reconnect_token: None,
+            preferred_gpu: None,
+            preferred_codec: Some(VideoCodec::H264),
+            width: Some(640),
+            height: Some(360),
+            fps: Some(60),
+            vram_min_mb: None,
+            vram_max_mb: None,
+            headless: true,
+            target_frames: None,
+            verify_compute: false,
+            json_output: false,
+            auto_reconnect: false,
+            ping_interval_ms: 1000,
+            timeout_secs: 5,
+            launch_picker: false,
+            usb_devices: Vec::new(),
+            upload_paths: Vec::new(),
+            share_dir: None,
+            mic_enabled: false,
+        };
+
+        let mut conn = ClientConnection::connect(&cfg).expect("connect");
+        // Give reader thread time to fill the channel and block on `tx.send(...)`.
+        thread::sleep(Duration::from_millis(50));
+
+        let (done_tx, done_rx) = mpsc::channel();
+        let closer = thread::spawn(move || {
+            conn.close();
+            let _ = done_tx.send(());
+        });
+        done_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("ClientConnection::close() deadlocked while reader was blocked on full sync_channel!");
+        let _ = closer.join();
+        let _ = server_handle.join();
+    }
 }

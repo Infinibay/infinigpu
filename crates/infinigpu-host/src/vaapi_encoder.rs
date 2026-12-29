@@ -33,6 +33,19 @@ pub enum GpuVendor {
     Unknown,
 }
 
+impl GpuVendor {
+    /// Converts a numeric PCI vendor ID (e.g. from Vulkan `VkPhysicalDeviceProperties.vendorID`)
+    /// into a `GpuVendor`.
+    pub fn from_pci_vendor_id(vendor_id: u32) -> Self {
+        match vendor_id {
+            0x10DE => Self::Nvidia,
+            0x1002 => Self::Amd,
+            0x8086 => Self::Intel,
+            _ => Self::Unknown,
+        }
+    }
+}
+
 /// Parses a sysfs PCI vendor string such as `"0x10de\n"`, `"0x1002"`, or `"8086"`.
 pub fn parse_pci_vendor_id(raw: &str) -> GpuVendor {
     let trimmed = raw.trim();
@@ -96,10 +109,19 @@ fn vaapi_probe_cache() -> &'static Mutex<HashMap<(String, u8), VaapiProbe>> {
     CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
+/// Minimum resolution used for VA-API encoder capability probes.
+/// AMD VCN HEVC/AV1 and Intel AV1 reject tiny 64x64 surfaces; 256x256 is universally accepted.
+pub(crate) const VAAPI_PROBE_RESOLUTION: &str = "256x256";
+
+fn vaapi_probe_lavfi_input() -> String {
+    format!("color=black:s={VAAPI_PROBE_RESOLUTION}:d=0.04")
+}
+
 fn run_vaapi_probe_once(render_node: &str, codec: VideoCodec, low_power: bool) -> Result<(), String> {
     let Some((encoder_name, mux_fmt)) = vaapi_codec_args(codec) else {
         return Err(format!("unsupported VAAPI codec {codec:?}"));
     };
+    let lavfi_input = vaapi_probe_lavfi_input();
     let mut cmd = Command::new("ffmpeg");
     cmd.args([
         "-hide_banner",
@@ -110,7 +132,7 @@ fn run_vaapi_probe_once(render_node: &str, codec: VideoCodec, low_power: bool) -
         "-f",
         "lavfi",
         "-i",
-        "color=black:s=64x64:d=0.04",
+        &lavfi_input,
         "-vf",
         "format=nv12,hwupload",
         "-c:v",
@@ -445,6 +467,199 @@ impl VaapiEncoder {
 }
 
 impl Drop for VaapiEncoder {
+    fn drop(&mut self) {
+        if let Some(proc) = self.proc.take() {
+            proc.shutdown();
+        }
+    }
+}
+
+/// Returns `true` if `ffmpeg` with `libx264` is available on this host for low-latency
+/// software H.264 fallback when no hardware encoder can initialize.
+pub fn is_libx264_available() -> bool {
+    static AVAILABLE: OnceLock<bool> = OnceLock::new();
+    *AVAILABLE.get_or_init(|| {
+        Command::new("ffmpeg")
+            .args([
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "color=black:s=256x256:d=0.04",
+                "-vf",
+                "format=yuv420p",
+                "-c:v",
+                "libx264",
+                "-preset",
+                "ultrafast",
+                "-tune",
+                "zerolatency",
+                "-bf",
+                "0",
+                "-frames:v",
+                "1",
+                "-f",
+                "nut",
+                "-",
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success())
+    })
+}
+
+/// Low-latency software H.264 fallback encoder (`ffmpeg -c:v libx264 -preset ultrafast -tune zerolatency`)
+/// using length-prefixed NUT framing over stdout so streaming stays smooth even when hardware
+/// encode is unavailable on any vendor.
+pub struct SoftwareX264Encoder {
+    width: u16,
+    height: u16,
+    fps: u16,
+    active_bitrate_kbps: u32,
+    pending_bitrate_kbps: u32,
+    frames_sent: u64,
+    proc: Option<FfmpegProcess>,
+    swap_buf: Vec<u8>,
+}
+
+impl SoftwareX264Encoder {
+    pub fn new(width: u16, height: u16, fps: u16) -> Result<Self, EncoderError> {
+        let initial_kbps = AbrController::initial_bitrate_kbps(width, height);
+        Self::with_bitrate(width, height, fps, initial_kbps)
+    }
+
+    pub fn with_bitrate(
+        width: u16,
+        height: u16,
+        fps: u16,
+        bitrate_kbps: u32,
+    ) -> Result<Self, EncoderError> {
+        let w = (width.max(64)) & !1;
+        let h = (height.max(64)) & !1;
+        let fps = fps.clamp(1, 240);
+        if !is_libx264_available() {
+            return Err(EncoderError::Spawn(
+                "ffmpeg libx264 software encoder unavailable".into(),
+            ));
+        }
+        let proc = spawn_ffmpeg_libx264(w, h, fps, bitrate_kbps)?;
+        Ok(Self {
+            width: w,
+            height: h,
+            fps,
+            active_bitrate_kbps: bitrate_kbps,
+            pending_bitrate_kbps: bitrate_kbps,
+            frames_sent: 0,
+            proc: Some(proc),
+            swap_buf: Vec::new(),
+        })
+    }
+
+    pub fn set_target_bitrate_kbps(&mut self, kbps: u32) {
+        self.pending_bitrate_kbps = kbps.clamp(
+            crate::abr::MIN_BITRATE_KBPS,
+            crate::abr::MAX_BITRATE_KBPS,
+        );
+    }
+
+    fn needs_bitrate_reinit(&self, force_keyframe: bool) -> bool {
+        if self.pending_bitrate_kbps == self.active_bitrate_kbps {
+            return false;
+        }
+        if force_keyframe {
+            return true;
+        }
+        let diff = self.pending_bitrate_kbps.abs_diff(self.active_bitrate_kbps);
+        diff.saturating_mul(100) >= self.active_bitrate_kbps.saturating_mul(15)
+    }
+
+    fn restart(&mut self) -> Result<(), EncoderError> {
+        if let Some(old) = self.proc.take() {
+            old.shutdown();
+        }
+        let next = spawn_ffmpeg_libx264(self.width, self.height, self.fps, self.pending_bitrate_kbps)?;
+        self.active_bitrate_kbps = self.pending_bitrate_kbps;
+        self.frames_sent = 0;
+        self.proc = Some(next);
+        Ok(())
+    }
+
+    pub fn encode_into(
+        &mut self,
+        pixels: &[u8],
+        format: FramePixelFormat,
+        force_keyframe: bool,
+        out: &mut Vec<u8>,
+    ) -> Result<(), EncoderError> {
+        let expected = (self.width as usize) * (self.height as usize) * 4;
+        if pixels.len() != expected {
+            return Err(EncoderError::InvalidFrameSize {
+                expected,
+                actual: pixels.len(),
+            });
+        }
+
+        let need_forced_idr_restart = force_keyframe && self.frames_sent > 0;
+        if self.proc.is_none() || need_forced_idr_restart || self.needs_bitrate_reinit(force_keyframe)
+        {
+            debug!(
+                "Reinitializing libx264 software encoder at {} kbps (force_idr={})",
+                self.pending_bitrate_kbps, force_keyframe
+            );
+            self.restart()?;
+        }
+
+        let input: &[u8] = match format {
+            FramePixelFormat::Bgra => pixels,
+            FramePixelFormat::Rgba => {
+                self.swap_buf.resize(expected, 0);
+                for (sp, dp) in pixels
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .zip(self.swap_buf.as_chunks_mut::<4>().0.iter_mut())
+                {
+                    dp[0] = sp[2];
+                    dp[1] = sp[1];
+                    dp[2] = sp[0];
+                    dp[3] = sp[3];
+                }
+                &self.swap_buf
+            }
+        };
+
+        let proc = self.proc.as_mut().ok_or(EncoderError::ProcessExited)?;
+        let stdin = proc.stdin.as_mut().ok_or(EncoderError::ProcessExited)?;
+        if let Err(e) = stdin.write_all(input).and_then(|_| stdin.flush()) {
+            warn!("libx264 ffmpeg stdin write failed: {e}");
+            if let Some(dead) = self.proc.take() {
+                dead.shutdown();
+            }
+            return Err(EncoderError::Write(e.to_string()));
+        }
+        self.frames_sent = self.frames_sent.saturating_add(1);
+
+        let pkt = match proc.rx.recv_timeout(Duration::from_millis(1000)) {
+            Ok(pkt) => pkt,
+            Err(mpsc::RecvTimeoutError::Timeout) => return Err(EncoderError::Timeout),
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                if let Some(dead) = self.proc.take() {
+                    dead.shutdown();
+                }
+                return Err(EncoderError::ProcessExited);
+            }
+        };
+        out.clear();
+        out.extend_from_slice(&pkt);
+        Ok(())
+    }
+}
+
+impl Drop for SoftwareX264Encoder {
     fn drop(&mut self) {
         if let Some(proc) = self.proc.take() {
             proc.shutdown();
@@ -808,8 +1023,6 @@ fn spawn_ffmpeg(
         "-hide_banner",
         "-loglevel",
         "error",
-        "-fflags",
-        "nobuffer",
         "-flags",
         "low_delay",
         "-vaapi_device",
@@ -925,6 +1138,115 @@ fn spawn_ffmpeg(
     })
 }
 
+fn spawn_ffmpeg_libx264(
+    width: u16,
+    height: u16,
+    fps: u16,
+    bitrate_kbps: u32,
+) -> Result<FfmpegProcess, EncoderError> {
+    let size = format!("{width}x{height}");
+    let fps_str = fps.to_string();
+    let gop = (fps as u32).saturating_mul(2).max(30).to_string();
+    let br = format!("{bitrate_kbps}k");
+    let maxrate = format!("{}k", bitrate_kbps.saturating_mul(3) / 2);
+    let bufsize = format!("{}k", (bitrate_kbps / (fps as u32).max(1)).max(256));
+
+    let mut cmd = Command::new("ffmpeg");
+    cmd.args([
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-flags",
+        "low_delay",
+        "-f",
+        "rawvideo",
+        "-pix_fmt",
+        "bgra",
+        "-s",
+        &size,
+        "-r",
+        &fps_str,
+        "-i",
+        "pipe:0",
+        "-vf",
+        "format=yuv420p",
+        "-c:v",
+        "libx264",
+        "-preset",
+        "ultrafast",
+        "-tune",
+        "zerolatency",
+        "-profile:v",
+        "baseline",
+        "-bf",
+        "0",
+        "-g",
+        &gop,
+        "-b:v",
+        &br,
+        "-maxrate",
+        &maxrate,
+        "-bufsize",
+        &bufsize,
+        "-x264-params",
+        "repeat-headers=1",
+        "-flush_packets",
+        "1",
+        "-f",
+        "nut",
+        "pipe:1",
+    ]);
+    cmd.stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| EncoderError::Spawn(format!("failed to spawn ffmpeg libx264: {e}")))?;
+    let stdin = child
+        .stdin
+        .take()
+        .ok_or_else(|| EncoderError::Spawn("missing ffmpeg libx264 stdin pipe".into()))?;
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| EncoderError::Spawn("missing ffmpeg libx264 stdout pipe".into()))?;
+    let stderr = child.stderr.take();
+
+    let stderr_reader = stderr.and_then(|mut err_pipe| {
+        thread::Builder::new()
+            .name("libx264-stderr".into())
+            .spawn(move || {
+                let mut msg = String::new();
+                let _ = err_pipe.read_to_string(&mut msg);
+                let trimmed = msg.trim();
+                if !trimmed.is_empty() {
+                    warn!("libx264 ffmpeg stderr: {trimmed}");
+                }
+            })
+            .ok()
+    });
+
+    let (tx, rx) = mpsc::channel::<Vec<u8>>();
+    let reader = thread::Builder::new()
+        .name("libx264-stdout".into())
+        .spawn(move || {
+            let mut r = BufReader::with_capacity(256 * 1024, stdout);
+            if let Err(e) = demux_nut_stream(&mut r, |pkt| tx.send(pkt).is_ok()) {
+                debug!("libx264 NUT demuxer ended: {e}");
+            }
+        })
+        .map_err(|e| EncoderError::Spawn(format!("failed to spawn libx264 reader thread: {e}")))?;
+
+    Ok(FfmpegProcess {
+        child,
+        stdin: Some(stdin),
+        rx,
+        reader: Some(reader),
+        stderr_reader,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -954,6 +1276,41 @@ mod tests {
         if Path::new("/dev/dri/renderD128").exists() {
             let vendor = detect_gpu_vendor("/dev/dri/renderD128");
             assert_ne!(vendor, GpuVendor::Unknown);
+        }
+    }
+
+    #[test]
+    fn vaapi_probe_uses_256x256_resolution() {
+        assert_eq!(VAAPI_PROBE_RESOLUTION, "256x256");
+        assert!(vaapi_probe_lavfi_input().contains("s=256x256"));
+    }
+
+    #[test]
+    fn vendor_from_numeric_pci_id() {
+        assert_eq!(GpuVendor::from_pci_vendor_id(0x10DE), GpuVendor::Nvidia);
+        assert_eq!(GpuVendor::from_pci_vendor_id(0x1002), GpuVendor::Amd);
+        assert_eq!(GpuVendor::from_pci_vendor_id(0x8086), GpuVendor::Intel);
+        assert_eq!(GpuVendor::from_pci_vendor_id(0x9999), GpuVendor::Unknown);
+    }
+
+    #[test]
+    fn software_libx264_encodes_live_h264_frames() {
+        if !is_libx264_available() {
+            return;
+        }
+        let mut enc = SoftwareX264Encoder::new(320, 240, 30).expect("libx264 encoder");
+        let mut out = Vec::new();
+        for idx in 0..3u64 {
+            let bgra = crate::nvenc_encoder::generate_test_frame_bgra(320, 240, idx, 0);
+            enc.encode_into(&bgra, FramePixelFormat::Bgra, idx == 0, &mut out)
+                .expect("libx264 encode_into");
+            assert!(!out.is_empty(), "frame {idx} must be non-empty");
+            if idx == 0 {
+                assert!(
+                    crate::nvenc_encoder::detect_keyframe(&out, VideoCodec::H264),
+                    "first libx264 frame must contain SPS/IDR keyframe"
+                );
+            }
         }
     }
 

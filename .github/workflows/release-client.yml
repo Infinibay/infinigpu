@@ -158,10 +158,32 @@ jobs:
         run: |
           set -euo pipefail
           cd dist
-          rm -f infinibay-client-SHA256SUMS.txt
+          rm -f infinibay-client-SHA256SUMS.txt infinibay-client-SHA256SUMS.txt.minisig
           sha256sum * > infinibay-client-SHA256SUMS.txt
           ls -lh
           cat infinibay-client-SHA256SUMS.txt
+
+      - name: Sign SHA256SUMS with Minisign (if configured)
+        env:
+          MINISIGN_KEY: ${{ secrets.MINISIGN_KEY }}
+          MINISIGN_PASSWORD: ${{ secrets.MINISIGN_PASSWORD }}
+        run: |
+          set -euo pipefail
+          if [[ -z "${MINISIGN_KEY:-}" ]]; then
+            echo "MINISIGN_KEY not configured; skipping minisign."
+            exit 0
+          fi
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends minisign
+          KEY_FILE="${RUNNER_TEMP}/minisign.key"
+          trap 'rm -f "$KEY_FILE"' EXIT
+          printf '%s\n' "$MINISIGN_KEY" > "$KEY_FILE"
+          chmod 600 "$KEY_FILE"
+          if [[ -n "${MINISIGN_PASSWORD:-}" ]]; then
+            printf '%s\n' "$MINISIGN_PASSWORD" | minisign -Sm dist/infinibay-client-SHA256SUMS.txt -s "$KEY_FILE"
+          else
+            minisign -Sm dist/infinibay-client-SHA256SUMS.txt -s "$KEY_FILE" -W
+          fi
 
       - name: Publish GitHub Release
         env:
@@ -185,6 +207,8 @@ jobs:
           AWS_SECRET_ACCESS_KEY: ${{ secrets.MEDIA_S3_SECRET_ACCESS_KEY }}
           AWS_DEFAULT_REGION: ${{ secrets.MEDIA_S3_REGION }}
           MEDIA_S3_BUCKET: ${{ secrets.MEDIA_S3_BUCKET }}
+          MINISIGN_KEY: ${{ secrets.MINISIGN_KEY }}
+          MINISIGN_PASSWORD: ${{ secrets.MINISIGN_PASSWORD }}
           TARGET_TAG: ${{ inputs.tag != '' && inputs.tag || github.ref_name }}
         run: |
           set -euo pipefail
@@ -192,9 +216,10 @@ jobs:
             echo "MEDIA_S3_* secrets not configured; skipping Railway bucket upload."
             exit 0
           fi
-          pip install --quiet boto3
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends python3-boto3
           python3 - <<'PY'
-          import glob, json, os, boto3
+          import glob, hashlib, json, os, subprocess, tempfile, boto3
           from botocore.config import Config
 
           bucket = os.environ["MEDIA_S3_BUCKET"]
@@ -207,27 +232,101 @@ jobs:
           )
 
           dist = "dist"
-          latest_map = {
+          binary_map = {
               "*-win-x64.exe": ("Infinibay-Client-win-x64.exe", "application/vnd.microsoft.portable-executable"),
               "*-win-x64-portable.zip": ("Infinibay-Client-win-x64-portable.zip", "application/zip"),
               "*.dmg": ("Infinibay-Client-macos-universal.dmg", "application/x-apple-diskimage"),
               "*.AppImage": ("Infinibay-Client-linux-x86_64.AppImage", "application/octet-stream"),
               "*_amd64.deb": ("infinibay-client-linux-amd64.deb", "application/vnd.debian.binary-package"),
-              "infinibay-client-SHA256SUMS.txt": ("SHA256SUMS.txt", "text/plain; charset=utf-8"),
           }
 
+          def sha256_file(path):
+              h = hashlib.sha256()
+              with open(path, "rb") as f:
+                  for chunk in iter(lambda: f.read(1024 * 1024), b""):
+                      h.update(chunk)
+              return h.hexdigest()
+
           manifest = {"tag": tag, "files": {}}
-          for pattern, (canonical, ctype) in latest_map.items():
+          latest_sums = []
+          for pattern, (canonical, ctype) in binary_map.items():
               matches = sorted(glob.glob(os.path.join(dist, pattern)))
               if not matches:
                   print(f"WARN: no match for {pattern}")
                   continue
               src = matches[0]
               fname = os.path.basename(src)
+              digest = sha256_file(src)
+              latest_sums.append((canonical, digest))
               for key in [f"downloads/client/{tag}/{fname}", f"downloads/client/latest/{canonical}"]:
                   s3.upload_file(src, bucket, key, ExtraArgs={"ContentType": ctype, "CacheControl": "public, max-age=3600"})
                   print(f"Uploaded s3://{bucket}/{key} ({os.path.getsize(src)} bytes)")
-              manifest["files"][canonical] = {"original": fname, "size": os.path.getsize(src)}
+              manifest["files"][canonical] = {"original": fname, "size": os.path.getsize(src), "sha256": digest}
+
+          versioned_sums = os.path.join(dist, "infinibay-client-SHA256SUMS.txt")
+          if os.path.isfile(versioned_sums):
+              key = f"downloads/client/{tag}/infinibay-client-SHA256SUMS.txt"
+              s3.upload_file(versioned_sums, bucket, key, ExtraArgs={"ContentType": "text/plain; charset=utf-8", "CacheControl": "public, max-age=3600"})
+              print(f"Uploaded s3://{bucket}/{key}")
+          versioned_sig = versioned_sums + ".minisig"
+          if os.path.isfile(versioned_sig):
+              key = f"downloads/client/{tag}/infinibay-client-SHA256SUMS.txt.minisig"
+              s3.upload_file(versioned_sig, bucket, key, ExtraArgs={"ContentType": "text/plain; charset=utf-8", "CacheControl": "public, max-age=3600"})
+              print(f"Uploaded s3://{bucket}/{key}")
+
+          latest_sums.sort(key=lambda pair: pair[0])
+          canonical_sums_path = os.path.join(dist, "latest-SHA256SUMS.txt")
+          with open(canonical_sums_path, "w", encoding="utf-8") as f:
+              for canonical, digest in latest_sums:
+                  f.write(f"{digest}  {canonical}\n")
+          s3.upload_file(
+              canonical_sums_path,
+              bucket,
+              "downloads/client/latest/SHA256SUMS.txt",
+              ExtraArgs={"ContentType": "text/plain; charset=utf-8", "CacheControl": "public, max-age=3600"},
+          )
+          manifest["files"]["SHA256SUMS.txt"] = {
+              "original": "infinibay-client-SHA256SUMS.txt",
+              "size": os.path.getsize(canonical_sums_path),
+          }
+          print("Uploaded s3://{}/downloads/client/latest/SHA256SUMS.txt".format(bucket))
+
+          minisign_key = os.environ.get("MINISIGN_KEY", "")
+          if minisign_key:
+              with tempfile.NamedTemporaryFile("w", delete=False, encoding="utf-8") as kf:
+                  kf.write(minisign_key + "\n")
+                  key_path = kf.name
+              os.chmod(key_path, 0o600)
+              try:
+                  minisign_pw = os.environ.get("MINISIGN_PASSWORD", "")
+                  if minisign_pw:
+                      subprocess.run(
+                          ["minisign", "-Sm", canonical_sums_path, "-s", key_path],
+                          input=minisign_pw + "\n",
+                          text=True,
+                          check=True,
+                      )
+                  else:
+                      subprocess.run(
+                          ["minisign", "-Sm", canonical_sums_path, "-s", key_path, "-W"],
+                          check=True,
+                      )
+                  canonical_sig_path = canonical_sums_path + ".minisig"
+                  if os.path.isfile(canonical_sig_path):
+                      s3.upload_file(
+                          canonical_sig_path,
+                          bucket,
+                          "downloads/client/latest/SHA256SUMS.txt.minisig",
+                          ExtraArgs={"ContentType": "text/plain; charset=utf-8", "CacheControl": "public, max-age=3600"},
+                      )
+                      manifest["files"]["SHA256SUMS.txt.minisig"] = {
+                          "original": "infinibay-client-SHA256SUMS.txt.minisig",
+                          "size": os.path.getsize(canonical_sig_path),
+                      }
+                      print("Uploaded s3://{}/downloads/client/latest/SHA256SUMS.txt.minisig".format(bucket))
+              finally:
+                  if os.path.exists(key_path):
+                      os.unlink(key_path)
 
           s3.put_object(
               Bucket=bucket,

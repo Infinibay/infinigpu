@@ -91,13 +91,15 @@ impl SpscRing {
         }
     }
 
-    /// Producer-side push. Drops oldest samples only if ring is completely full (rare).
-    fn push_slice(&self, src: &[f32]) -> usize {
+    /// Producer-side push. Aligns the write length to `frame_align` (channel count) so ring
+    /// overflow never writes a partial interleaved frame and swaps L/R stereo channels.
+    fn push_slice(&self, src: &[f32], frame_align: usize) -> usize {
+        let align = frame_align.max(1);
         let cap = self.capacity();
         let mut tail = self.tail.load(Ordering::Relaxed);
         let head = self.head.load(Ordering::Acquire);
         let avail = cap.saturating_sub(tail.wrapping_sub(head));
-        let to_write = src.len().min(avail);
+        let to_write = (src.len().min(avail) / align) * align;
         for &s in &src[..to_write] {
             unsafe {
                 *self.buf[tail & self.mask].get() = s;
@@ -396,7 +398,7 @@ impl AudioPlayer {
             for chunk in pkt.data.as_chunks::<2>().0.iter().take(in_frames * in_ch) {
                 converted.push(i16::from_le_bytes(*chunk) as f32 * INV_I16);
             }
-            self.ring.push_slice(&converted);
+            self.ring.push_slice(&converted, dev_ch);
             return;
         }
 
@@ -447,7 +449,7 @@ impl AudioPlayer {
         }
         drop(rs);
 
-        self.ring.push_slice(&converted);
+        self.ring.push_slice(&converted, dev_ch);
     }
 }
 
@@ -661,28 +663,73 @@ fn resolve_output_buffer_size(
     }
 }
 
-fn select_output_config(device: &cpal::Device) -> Result<SupportedStreamConfig, String> {
-    #[cfg(target_os = "linux")]
-    if let Ok(ranges) = device.supported_output_configs() {
-        if let Some(cfg) = pick_preferred_config(ranges) {
-            return Ok(cfg);
+fn is_supported_sample_format(fmt: SampleFormat) -> bool {
+    matches!(fmt, SampleFormat::F32 | SampleFormat::I16 | SampleFormat::U16)
+}
+
+fn resolve_stream_config<I>(
+    default_cfg: Result<SupportedStreamConfig, String>,
+    supported_ranges: Option<I>,
+    prefer_ranges_first: bool,
+) -> Result<SupportedStreamConfig, String>
+where
+    I: IntoIterator<Item = SupportedStreamConfigRange>,
+{
+    if prefer_ranges_first {
+        if let Some(ranges) = supported_ranges {
+            if let Some(cfg) = pick_preferred_config(ranges) {
+                return Ok(cfg);
+            }
+        }
+        return default_cfg;
+    }
+
+    match default_cfg {
+        Ok(cfg) if is_supported_sample_format(cfg.sample_format()) => Ok(cfg),
+        Ok(unsupported) => {
+            if let Some(ranges) = supported_ranges {
+                if let Some(cfg) = pick_preferred_config(ranges) {
+                    debug!(
+                        "InfiniGPU audio: default sample format {:?} unsupported; falling back to {:?} {}ch {}Hz",
+                        unsupported.sample_format(),
+                        cfg.sample_format(),
+                        cfg.channels(),
+                        cfg.sample_rate().0
+                    );
+                    return Ok(cfg);
+                }
+            }
+            Ok(unsupported)
+        }
+        Err(err) => {
+            if let Some(ranges) = supported_ranges {
+                if let Some(cfg) = pick_preferred_config(ranges) {
+                    return Ok(cfg);
+                }
+            }
+            Err(err)
         }
     }
-    device
-        .default_output_config()
-        .map_err(|e| format!("failed to query output config: {e}"))
+}
+
+fn select_output_config(device: &cpal::Device) -> Result<SupportedStreamConfig, String> {
+    resolve_stream_config(
+        device
+            .default_output_config()
+            .map_err(|e| format!("failed to query output config: {e}")),
+        device.supported_output_configs().ok(),
+        cfg!(target_os = "linux"),
+    )
 }
 
 fn select_input_config(device: &cpal::Device) -> Result<SupportedStreamConfig, String> {
-    #[cfg(target_os = "linux")]
-    if let Ok(ranges) = device.supported_input_configs() {
-        if let Some(cfg) = pick_preferred_config(ranges) {
-            return Ok(cfg);
-        }
-    }
-    device
-        .default_input_config()
-        .map_err(|e| format!("failed to query input config: {e}"))
+    resolve_stream_config(
+        device
+            .default_input_config()
+            .map_err(|e| format!("failed to query input config: {e}")),
+        device.supported_input_configs().ok(),
+        cfg!(target_os = "linux"),
+    )
 }
 
 fn find_output_device(host: &cpal::Host, desired: Option<&str>) -> Option<cpal::Device> {
@@ -1058,7 +1105,7 @@ fn run_capture_thread(
                 device.build_input_stream(
                     &config,
                     move |data: &[f32], _| {
-                        r.push_slice(data);
+                        r.push_slice(data, src_ch);
                     },
                     err_fn,
                     None,
@@ -1066,15 +1113,18 @@ fn run_capture_thread(
             }
             SampleFormat::I16 => {
                 let r = Arc::clone(&capture_ring);
+                let align = src_ch.max(1);
+                let chunk_cap = ((512 / align) * align).max(align);
                 device.build_input_stream(
                     &config,
                     move |data: &[i16], _| {
                         let mut tmp = [0.0f32; 512];
-                        for chunk in data.chunks(tmp.len()) {
+                        let step = chunk_cap.min(tmp.len());
+                        for chunk in data.chunks(step) {
                             for (dst, &s) in tmp.iter_mut().zip(chunk.iter()) {
                                 *dst = s as f32 * (1.0 / 32768.0);
                             }
-                            r.push_slice(&tmp[..chunk.len()]);
+                            r.push_slice(&tmp[..chunk.len()], align);
                         }
                     },
                     err_fn,
@@ -1083,15 +1133,18 @@ fn run_capture_thread(
             }
             SampleFormat::U16 => {
                 let r = Arc::clone(&capture_ring);
+                let align = src_ch.max(1);
+                let chunk_cap = ((512 / align) * align).max(align);
                 device.build_input_stream(
                     &config,
                     move |data: &[u16], _| {
                         let mut tmp = [0.0f32; 512];
-                        for chunk in data.chunks(tmp.len()) {
+                        let step = chunk_cap.min(tmp.len());
+                        for chunk in data.chunks(step) {
                             for (dst, &s) in tmp.iter_mut().zip(chunk.iter()) {
                                 *dst = (s as f32 / u16::MAX as f32) * 2.0 - 1.0;
                             }
-                            r.push_slice(&tmp[..chunk.len()]);
+                            r.push_slice(&tmp[..chunk.len()], align);
                         }
                     },
                     err_fn,
@@ -1278,7 +1331,7 @@ mod tests {
 
         // Prime with 24 ms (1152 stereo frames = 2304 f32 samples).
         let prime_samples = vec![0.5f32; 1152 * 2];
-        ring.push_slice(&prime_samples);
+        ring.push_slice(&prime_samples, 2);
 
         // First Linux PipeWire callback pulls 512 stereo frames (10.67 ms) -> stays primed
         // with ~13.3 ms (640 frames) headroom remaining!
@@ -1292,6 +1345,92 @@ mod tests {
         cb.fill_f32(&ring, &muted, out.len(), |i, s| out[i] = s);
         assert!(cb.primed, "24ms prebuffer must absorb 10ms callback jitter without underrun");
         assert!(out.iter().all(|&s| (s - 0.5).abs() < 1e-6));
+    }
+
+    #[test]
+    fn non_linux_config_falls_back_when_default_format_unsupported() {
+        let unsupported_default = SupportedStreamConfig::new(
+            2,
+            SampleRate(48_000),
+            SupportedBufferSize::Range {
+                min: 64,
+                max: 4096,
+            },
+            SampleFormat::I32,
+        );
+        let ranges = vec![
+            SupportedStreamConfigRange::new(
+                2,
+                SampleRate(44_100),
+                SampleRate(48_000),
+                SupportedBufferSize::Range {
+                    min: 64,
+                    max: 4096,
+                },
+                SampleFormat::I32,
+            ),
+            SupportedStreamConfigRange::new(
+                2,
+                SampleRate(44_100),
+                SampleRate(48_000),
+                SupportedBufferSize::Range {
+                    min: 64,
+                    max: 4096,
+                },
+                SampleFormat::F32,
+            ),
+        ];
+
+        // Windows/macOS path (`prefer_ranges_first = false`): unsupported I32 default falls back to F32.
+        let picked = resolve_stream_config(Ok(unsupported_default), Some(ranges.clone()), false)
+            .expect("must fall back to supported format");
+        assert_eq!(picked.sample_format(), SampleFormat::F32);
+        assert_eq!(picked.sample_rate(), SampleRate(48_000));
+
+        // Supported default (I16) on Windows/macOS is kept verbatim.
+        let supported_default = SupportedStreamConfig::new(
+            2,
+            SampleRate(44_100),
+            SupportedBufferSize::Range {
+                min: 64,
+                max: 4096,
+            },
+            SampleFormat::I16,
+        );
+        let kept = resolve_stream_config(Ok(supported_default), Some(ranges), false)
+            .expect("must keep supported default");
+        assert_eq!(kept.sample_format(), SampleFormat::I16);
+        assert_eq!(kept.sample_rate(), SampleRate(44_100));
+    }
+
+    #[test]
+    fn spsc_ring_push_slice_frame_aligns_on_overflow_preserving_stereo_order() {
+        let ring = SpscRing::new(64);
+        // Push 31 stereo frames (62 samples), then pop 1 sample to simulate an odd-slot free edge
+        // (avail = 3 samples) — stereo push of 4 samples must write only 2 (1 full frame), never 3!
+        let mut init = Vec::with_capacity(62);
+        for _ in 0..31 {
+            init.push(-1.0); // L
+            init.push(1.0); // R
+        }
+        assert_eq!(ring.push_slice(&init, 2), 62);
+        assert_eq!(ring.pop(), Some(-1.0));
+        // Ring now has 61 samples -> 3 free slots.
+        let stereo_pair = [-0.25f32, 0.25, -0.75, 0.75];
+        assert_eq!(
+            ring.push_slice(&stereo_pair, 2),
+            2,
+            "stereo push must align down to 2 samples instead of splitting a frame at 3"
+        );
+        // Drain the leftover R of frame 0 + remaining 30 full frames + the 1 newly pushed stereo frame.
+        assert_eq!(ring.pop(), Some(1.0));
+        for _ in 0..30 {
+            assert_eq!(ring.pop(), Some(-1.0));
+            assert_eq!(ring.pop(), Some(1.0));
+        }
+        assert_eq!(ring.pop(), Some(-0.25));
+        assert_eq!(ring.pop(), Some(0.25));
+        assert_eq!(ring.pop(), None);
     }
 
     #[test]

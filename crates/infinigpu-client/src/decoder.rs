@@ -5,7 +5,9 @@ use gpu_video::parameters::{
 use gpu_video::{BytesDecoderH264, DecoderEvent, EncodedInputChunk, VideoInstance};
 use infinigpu_proto::{VideoCodec, VideoFramePacket};
 use openh264::formats::YUVSource;
+use std::ffi::OsStr;
 use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Condvar, Mutex, OnceLock};
@@ -847,23 +849,64 @@ enum FfmpegHwBackend {
     Software,
 }
 
-fn ffmpeg_available() -> bool {
-    static AVAILABLE: OnceLock<bool> = OnceLock::new();
-    *AVAILABLE.get_or_init(|| {
-        Command::new("ffmpeg")
-            .args(["-hide_banner", "-loglevel", "error", "-version"])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .is_ok_and(|s| s.success())
+/// Windows process creation flag preventing a visible console window flash when spawning `ffmpeg`.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+const WINDOWS_CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+fn ffmpeg_candidate_paths(is_macos: bool) -> &'static [&'static str] {
+    if is_macos {
+        &["ffmpeg", "/opt/homebrew/bin/ffmpeg", "/usr/local/bin/ffmpeg"]
+    } else {
+        &["ffmpeg"]
+    }
+}
+
+fn new_ffmpeg_command<S: AsRef<OsStr>>(program: S) -> Command {
+    #[allow(unused_mut)]
+    let mut cmd = Command::new(program);
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(WINDOWS_CREATE_NO_WINDOW);
+    }
+    cmd
+}
+
+fn resolve_ffmpeg_binary() -> Option<&'static Path> {
+    static BIN: OnceLock<Option<PathBuf>> = OnceLock::new();
+    BIN.get_or_init(|| {
+        for &cand in ffmpeg_candidate_paths(cfg!(target_os = "macos")) {
+            let p = Path::new(cand);
+            if cand.starts_with('/') && !p.is_file() {
+                continue;
+            }
+            if new_ffmpeg_command(cand)
+                .args(["-hide_banner", "-loglevel", "error", "-version"])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .is_ok_and(|s| s.success())
+            {
+                return Some(p.to_path_buf());
+            }
+        }
+        None
     })
+    .as_deref()
+}
+
+fn ffmpeg_available() -> bool {
+    resolve_ffmpeg_binary().is_some()
 }
 
 fn ffmpeg_hwaccels_output() -> &'static str {
     static OUT: OnceLock<String> = OnceLock::new();
     OUT.get_or_init(|| {
-        Command::new("ffmpeg")
+        let Some(bin) = resolve_ffmpeg_binary() else {
+            return String::new();
+        };
+        new_ffmpeg_command(bin)
             .args(["-hide_banner", "-loglevel", "error", "-hwaccels"])
             .stdin(Stdio::null())
             .stderr(Stdio::null())
@@ -1010,7 +1053,9 @@ impl FfmpegSubprocessDecoder {
     ) -> Result<Self, String> {
         let args = build_ffmpeg_decoder_args(codec, backend)
             .ok_or_else(|| format!("unsupported ffmpeg codec {codec:?}"))?;
-        let mut child = Command::new("ffmpeg")
+        let bin = resolve_ffmpeg_binary()
+            .ok_or_else(|| "ffmpeg binary not found in PATH or standard locations".to_string())?;
+        let mut child = new_ffmpeg_command(bin)
             .args(&args)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -1598,5 +1643,16 @@ mod tests {
             data: vec![1, 2, 3, 0, 4, 5, 6, 0],
         };
         assert!(dec.decode(&pkt).is_some());
+    }
+
+    #[test]
+    fn macos_ffmpeg_search_includes_homebrew_paths_and_windows_flag_matches_create_no_window() {
+        let mac_candidates = ffmpeg_candidate_paths(true);
+        assert_eq!(
+            mac_candidates,
+            &["ffmpeg", "/opt/homebrew/bin/ffmpeg", "/usr/local/bin/ffmpeg"]
+        );
+        assert_eq!(ffmpeg_candidate_paths(false), &["ffmpeg"]);
+        assert_eq!(WINDOWS_CREATE_NO_WINDOW, 0x0800_0000);
     }
 }

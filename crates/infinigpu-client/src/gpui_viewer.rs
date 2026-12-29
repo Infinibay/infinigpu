@@ -446,6 +446,7 @@ struct GpuiViewer {
     last_modifiers: Modifiers,
     remote_cursor_visible: bool,
     remote_cursor_image: Option<(Arc<RenderImage>, u16, u16, u16, u16)>,
+    pending_dropped_cursor_images: Vec<Arc<RenderImage>>,
     last_cursor_pos: Option<(f32, f32)>,
     viewport_size_shared: Arc<Mutex<(f64, f64)>>,
     scroll_accum_x: f64,
@@ -460,6 +461,29 @@ struct GpuiViewer {
     last_windowed_size: Arc<Mutex<Option<(u16, u16)>>>,
     last_persisted_window_size: Option<(u16, u16)>,
     session_finished: bool,
+}
+
+/// Replaces `slot` with `next` and queues any displaced `RenderImage` so the next `render()`
+/// calls `window.drop_image(...)` and frees its GPU texture atlas entry.
+fn replace_cursor_image(
+    slot: &mut Option<(Arc<RenderImage>, u16, u16, u16, u16)>,
+    pending_drops: &mut Vec<Arc<RenderImage>>,
+    next: Option<(Arc<RenderImage>, u16, u16, u16, u16)>,
+) {
+    if let Some((old_img, ..)) = std::mem::replace(slot, next) {
+        pending_drops.push(old_img);
+    }
+}
+
+fn record_window_open_error(
+    err_holder: &Mutex<Option<String>>,
+    stop_flag: &AtomicBool,
+    msg: String,
+) {
+    if let Ok(mut g) = err_holder.lock() {
+        *g = Some(msg);
+    }
+    stop_flag.store(true, Ordering::SeqCst);
 }
 
 fn cursor_packet_to_render_image(pkt: &CursorShapePacket) -> Option<Arc<RenderImage>> {
@@ -821,7 +845,7 @@ impl GpuiViewer {
             toast: None,
             vm_id: cfg.vm_id.clone(),
             api_url: cfg.initial_server_url.clone(),
-            auth_token: cfg.session_token.clone(),
+            auth_token: cfg.api_auth_token.clone(),
             power_confirm: PowerConfirm::None,
             power_busy: false,
             pressed_scancodes: HashSet::new(),
@@ -829,6 +853,7 @@ impl GpuiViewer {
             last_modifiers: Modifiers::default(),
             remote_cursor_visible: true,
             remote_cursor_image: None,
+            pending_dropped_cursor_images: Vec::new(),
             last_cursor_pos: None,
             viewport_size_shared: Arc::clone(&viewport_size_shared),
             scroll_accum_x: 0.0,
@@ -978,16 +1003,24 @@ impl GpuiViewer {
                     self.remote_cursor_visible = pkt.visible;
                     if pkt.visible && pkt.width > 0 && pkt.height > 0 {
                         if let Some(render_img) = cursor_packet_to_render_image(&pkt) {
-                            self.remote_cursor_image = Some((
-                                render_img,
-                                pkt.width,
-                                pkt.height,
-                                pkt.hotspot_x,
-                                pkt.hotspot_y,
-                            ));
+                            replace_cursor_image(
+                                &mut self.remote_cursor_image,
+                                &mut self.pending_dropped_cursor_images,
+                                Some((
+                                    render_img,
+                                    pkt.width,
+                                    pkt.height,
+                                    pkt.hotspot_x,
+                                    pkt.hotspot_y,
+                                )),
+                            );
                         }
                     } else if !pkt.visible {
-                        self.remote_cursor_image = None;
+                        replace_cursor_image(
+                            &mut self.remote_cursor_image,
+                            &mut self.pending_dropped_cursor_images,
+                            None,
+                        );
                     }
                     dirty = true;
                 }
@@ -4271,6 +4304,9 @@ impl GpuiViewer {
 
 impl Render for GpuiViewer {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        for old_cursor in self.pending_dropped_cursor_images.drain(..) {
+            let _ = window.drop_image(old_cursor);
+        }
         self.refresh_render_image(window);
         if self.locked_resolution.is_none() {
             if let Some(canvas) = self.window_canvas_dimensions(window) {
@@ -4592,8 +4628,27 @@ pub fn run_gpui_viewer_with_report(cfg: ClientConfig) -> Result<SessionReport, S
     let cfg_for_app = cfg.clone();
     let last_windowed_size = Arc::new(Mutex::new(saved_window_size));
     let last_windowed_size_for_app = Arc::clone(&last_windowed_size);
+    let open_err: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+    let open_err_cb = Arc::clone(&open_err);
+    let stop_on_open_err = Arc::clone(&stop_flag);
 
-    application().run(move |cx: &mut App| {
+    let app = application();
+    // Handle macOS Apple Events for `infinibay://` / `infinigpu://` URLs and `.infinibay` files
+    // even while a viewer window is already open.
+    app.on_open_urls(|urls| {
+        for url in urls {
+            let Some(target) = crate::gpui_launcher::open_url_spawn_arg(&url) else {
+                continue;
+            };
+            if let Ok(exe) = std::env::current_exe() {
+                if let Err(e) = std::process::Command::new(&exe).arg(target).spawn() {
+                    log::warn!("Failed to spawn viewer for opened URL/file '{target}': {e}");
+                }
+            }
+        }
+    });
+
+    app.run(move |cx: &mut App| {
         cx.on_window_closed(move |cx, _window_id| {
             stop_on_close.store(true, Ordering::SeqCst);
             if cx.windows().is_empty() {
@@ -4635,32 +4690,45 @@ pub fn run_gpui_viewer_with_report(cfg: ClientConfig) -> Result<SessionReport, S
         let cfg_c = cfg_for_app.clone();
         let wakeup_c = Arc::clone(&wakeup_for_app);
         let last_win_c = Arc::clone(&last_windowed_size_for_app);
+        let err_holder = Arc::clone(&open_err_cb);
+        let stop_err = Arc::clone(&stop_on_open_err);
 
-        cx.open_window(options, move |window, cx| {
-            cx.new(|cx| {
-                let rx = rx_opt.unwrap_or_else(|| mpsc::channel().1);
-                GpuiViewer::new(
-                    &cfg_c,
-                    initial_locked_resolution,
-                    last_win_c,
-                    shared_c,
-                    stop_c,
-                    input_tx_c,
-                    usb_cmd_tx_c,
-                    rx,
-                    wakeup_c,
-                    window,
-                    cx,
-                )
-            })
+        cx.spawn(async move |cx| {
+            let res = cx
+                .open_window(options, move |window, cx| {
+                    cx.new(|cx| {
+                        let rx = rx_opt.unwrap_or_else(|| mpsc::channel().1);
+                        GpuiViewer::new(
+                            &cfg_c,
+                            initial_locked_resolution,
+                            last_win_c,
+                            shared_c,
+                            stop_c,
+                            input_tx_c,
+                            usb_cmd_tx_c,
+                            rx,
+                            wakeup_c,
+                            window,
+                            cx,
+                        )
+                    })
+                })
+                .await;
+            if let Err(e) = res {
+                record_window_open_error(&err_holder, &stop_err, format!("failed to open GPUI viewer window: {e}"));
+                cx.update(|cx| cx.quit());
+            } else {
+                cx.update(|cx| cx.activate(true));
+            }
         })
-        .detach_and_log_err(cx);
-
-        cx.activate(true);
+        .detach();
     });
 
-    if let Some((w, h)) = last_windowed_size.lock().ok().and_then(|g| *g) {
-        update_saved_config(|saved| saved.set_window_size(w, h));
+    let window_open_err = open_err.lock().ok().and_then(|mut g| g.take());
+    if window_open_err.is_none() {
+        if let Some((w, h)) = last_windowed_size.lock().ok().and_then(|g| *g) {
+            update_saved_config(|saved| saved.set_window_size(w, h));
+        }
     }
 
     let report = runtime_on_close
@@ -4683,6 +4751,10 @@ pub fn run_gpui_viewer_with_report(cfg: ClientConfig) -> Result<SessionReport, S
                 None,
             )
         });
+
+    if let Some(err) = window_open_err {
+        return Err(err);
+    }
 
     Ok(report)
 }
@@ -4790,6 +4862,61 @@ mod tests {
         assert_eq!(
             compute_initial_window_size(None, None, None, Some((1920.0, 1080.0))),
             (1280.0, 720.0)
+        );
+    }
+
+    #[test]
+    fn replacing_cursor_image_queues_old_handles_for_atlas_drop() {
+        let mut slot = None;
+        let mut pending_drops = Vec::new();
+
+        let make_cursor = |seed: u8| {
+            let pkt = CursorShapePacket {
+                visible: true,
+                width: 2,
+                height: 2,
+                hotspot_x: 0,
+                hotspot_y: 0,
+                rgba: vec![seed; 16],
+            };
+            let img = cursor_packet_to_render_image(&pkt).expect("cursor image");
+            (img, 2, 2, 0, 0)
+        };
+
+        let c1 = make_cursor(10);
+        let c1_arc = Arc::clone(&c1.0);
+        replace_cursor_image(&mut slot, &mut pending_drops, Some(c1));
+        assert!(pending_drops.is_empty());
+
+        let c2 = make_cursor(20);
+        let c2_arc = Arc::clone(&c2.0);
+        replace_cursor_image(&mut slot, &mut pending_drops, Some(c2));
+        assert_eq!(pending_drops.len(), 1);
+        assert!(Arc::ptr_eq(&pending_drops[0], &c1_arc));
+
+        // Hiding the cursor queues the active image as well so atlas memory is bounded.
+        replace_cursor_image(&mut slot, &mut pending_drops, None);
+        assert!(slot.is_none());
+        assert_eq!(pending_drops.len(), 2);
+        assert!(Arc::ptr_eq(&pending_drops[1], &c2_arc));
+
+        pending_drops.clear();
+        assert!(pending_drops.is_empty());
+    }
+
+    #[test]
+    fn record_window_open_error_captures_message_and_stops_runtime() {
+        let err_holder = Mutex::new(None);
+        let stop_flag = AtomicBool::new(false);
+        record_window_open_error(
+            &err_holder,
+            &stop_flag,
+            "failed to open GPUI viewer window: vulkan unavailable".into(),
+        );
+        assert!(stop_flag.load(Ordering::SeqCst));
+        assert_eq!(
+            err_holder.lock().unwrap().as_deref(),
+            Some("failed to open GPUI viewer window: vulkan unavailable")
         );
     }
 }

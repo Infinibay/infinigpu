@@ -393,6 +393,74 @@ pub struct VulkanDmabufImporter {
 unsafe impl Send for VulkanDmabufImporter {}
 unsafe impl Sync for VulkanDmabufImporter {}
 
+fn dmabuf_device_type_rank(dt: vk::PhysicalDeviceType) -> u8 {
+    match dt {
+        vk::PhysicalDeviceType::DISCRETE_GPU => 0,
+        vk::PhysicalDeviceType::INTEGRATED_GPU => 1,
+        vk::PhysicalDeviceType::VIRTUAL_GPU => 2,
+        vk::PhysicalDeviceType::OTHER => 3,
+        vk::PhysicalDeviceType::CPU => 4,
+        _ => 5,
+    }
+}
+
+fn is_cpu_or_software_renderer(device_type: vk::PhysicalDeviceType, name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    device_type == vk::PhysicalDeviceType::CPU
+        || lower.contains("llvmpipe")
+        || lower.contains("lavapipe")
+}
+
+#[derive(Debug, Clone)]
+struct DmabufCandidate<T> {
+    handle: T,
+    device_type: vk::PhysicalDeviceType,
+    pci_bus: Option<String>,
+    name: String,
+    is_cpu: bool,
+}
+
+fn filter_and_sort_dmabuf_candidates<T>(candidates: Vec<DmabufCandidate<T>>) -> Vec<DmabufCandidate<T>> {
+    let has_hw = candidates.iter().any(|c| !c.is_cpu);
+    let mut filtered: Vec<DmabufCandidate<T>> = if has_hw {
+        candidates.into_iter().filter(|c| !c.is_cpu).collect()
+    } else {
+        candidates
+    };
+    filtered.sort_by(|a, b| {
+        dmabuf_device_type_rank(a.device_type)
+            .cmp(&dmabuf_device_type_rank(b.device_type))
+            .then_with(|| {
+                a.pci_bus
+                    .as_deref()
+                    .unwrap_or("zzzz")
+                    .cmp(b.pci_bus.as_deref().unwrap_or("zzzz"))
+            })
+            .then_with(|| a.name.cmp(&b.name))
+    });
+    filtered
+}
+
+fn query_dmabuf_vk_pci_bus(instance: &ash::Instance, pdev: vk::PhysicalDevice) -> Option<String> {
+    let exts = unsafe { instance.enumerate_device_extension_properties(pdev).ok()? };
+    let has_pci = exts.iter().any(|e| {
+        let name = unsafe { CStr::from_ptr(e.extension_name.as_ptr()) };
+        name == ash::ext::pci_bus_info::NAME
+    });
+    if !has_pci {
+        return None;
+    }
+    let mut pci_props = vk::PhysicalDevicePCIBusInfoPropertiesEXT::default();
+    let mut props2 = vk::PhysicalDeviceProperties2::default().push_next(&mut pci_props);
+    unsafe {
+        instance.get_physical_device_properties2(pdev, &mut props2);
+    }
+    Some(format!(
+        "{:04x}:{:02x}:{:02x}.{:x}",
+        pci_props.pci_domain, pci_props.pci_bus, pci_props.pci_device, pci_props.pci_function
+    ))
+}
+
 impl VulkanDmabufImporter {
     pub fn new(gpu_index: u32) -> Result<Self, String> {
         let entry = unsafe { ash::Entry::load().map_err(|e| format!("Vulkan load: {e}"))? };
@@ -413,13 +481,33 @@ impl VulkanDmabufImporter {
                 return Err(format!("enumerate_physical_devices: {e}"));
             }
         };
-        let Some(&phys) = phys_devs
+        let raw_candidates: Vec<DmabufCandidate<vk::PhysicalDevice>> = phys_devs
+            .into_iter()
+            .map(|pdev| {
+                let props = unsafe { instance.get_physical_device_properties(pdev) };
+                let name = unsafe { CStr::from_ptr(props.device_name.as_ptr()) }
+                    .to_string_lossy()
+                    .into_owned();
+                let is_cpu = is_cpu_or_software_renderer(props.device_type, &name);
+                let pci_bus = query_dmabuf_vk_pci_bus(&instance, pdev);
+                DmabufCandidate {
+                    handle: pdev,
+                    device_type: props.device_type,
+                    pci_bus,
+                    name,
+                    is_cpu,
+                }
+            })
+            .collect();
+        let ordered = filter_and_sort_dmabuf_candidates(raw_candidates);
+        let Some(selected) = ordered
             .get(gpu_index as usize)
-            .or_else(|| phys_devs.first())
+            .or_else(|| ordered.first())
         else {
             unsafe { instance.destroy_instance(None) };
             return Err("no Vulkan physical devices found".to_string());
         };
+        let phys = selected.handle;
 
         let mem_props = unsafe { instance.get_physical_device_memory_properties(phys) };
         let qf_props = unsafe { instance.get_physical_device_queue_family_properties(phys) };
@@ -1245,5 +1333,81 @@ mod tests {
         for (sp, dp) in src.as_chunks::<4>().0.iter().zip(dst.as_chunks::<4>().0.iter()) {
             assert_eq!(*dp, [sp[2], sp[1], sp[0], sp[3]]);
         }
+    }
+
+    #[test]
+    fn filter_and_sort_dmabuf_candidates_drops_llvmpipe_and_orders_deterministically() {
+        let candidates = vec![
+            DmabufCandidate {
+                handle: "cpu-llvmpipe",
+                device_type: vk::PhysicalDeviceType::CPU,
+                pci_bus: None,
+                name: "llvmpipe (LLVM 19.1.7, 256 bits)".into(),
+                is_cpu: is_cpu_or_software_renderer(
+                    vk::PhysicalDeviceType::CPU,
+                    "llvmpipe (LLVM 19.1.7, 256 bits)",
+                ),
+            },
+            DmabufCandidate {
+                handle: "igpu-intel",
+                device_type: vk::PhysicalDeviceType::INTEGRATED_GPU,
+                pci_bus: Some("0000:00:02.0".into()),
+                name: "Intel UHD Graphics 770".into(),
+                is_cpu: is_cpu_or_software_renderer(
+                    vk::PhysicalDeviceType::INTEGRATED_GPU,
+                    "Intel UHD Graphics 770",
+                ),
+            },
+            DmabufCandidate {
+                handle: "sw-lavapipe",
+                device_type: vk::PhysicalDeviceType::OTHER,
+                pci_bus: None,
+                name: "Mesa lavapipe".into(),
+                is_cpu: is_cpu_or_software_renderer(
+                    vk::PhysicalDeviceType::OTHER,
+                    "Mesa lavapipe",
+                ),
+            },
+            DmabufCandidate {
+                handle: "dgpu-amd",
+                device_type: vk::PhysicalDeviceType::DISCRETE_GPU,
+                pci_bus: Some("0000:03:00.0".into()),
+                name: "AMD Radeon RX 7900 XTX".into(),
+                is_cpu: is_cpu_or_software_renderer(
+                    vk::PhysicalDeviceType::DISCRETE_GPU,
+                    "AMD Radeon RX 7900 XTX",
+                ),
+            },
+            DmabufCandidate {
+                handle: "dgpu-nvidia",
+                device_type: vk::PhysicalDeviceType::DISCRETE_GPU,
+                pci_bus: Some("0000:01:00.0".into()),
+                name: "NVIDIA RTX A5000".into(),
+                is_cpu: is_cpu_or_software_renderer(
+                    vk::PhysicalDeviceType::DISCRETE_GPU,
+                    "NVIDIA RTX A5000",
+                ),
+            },
+        ];
+
+        let ordered: Vec<&str> = filter_and_sort_dmabuf_candidates(candidates)
+            .into_iter()
+            .map(|c| c.handle)
+            .collect();
+        assert_eq!(ordered, vec!["dgpu-nvidia", "dgpu-amd", "igpu-intel"]);
+
+        // CPU-only environment still falls back cleanly instead of returning empty.
+        let cpu_only = vec![DmabufCandidate {
+            handle: "only-cpu",
+            device_type: vk::PhysicalDeviceType::CPU,
+            pci_bus: None,
+            name: "llvmpipe".into(),
+            is_cpu: true,
+        }];
+        let ordered_cpu: Vec<&str> = filter_and_sort_dmabuf_candidates(cpu_only)
+            .into_iter()
+            .map(|c| c.handle)
+            .collect();
+        assert_eq!(ordered_cpu, vec!["only-cpu"]);
     }
 }

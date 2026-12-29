@@ -21,8 +21,8 @@ RUN cargo build --release --locked -p infinigpu-host
 FROM debian:trixie-slim AS runtime
 
 # Multi-vendor GPU runtime:
-# - mesa-vulkan-drivers + mesa-va-drivers + ffmpeg enable AMD (VCN/RADV) and Intel (QSV/ANV)
-#   hardware video encoding out of the box.
+# - mesa-vulkan-drivers + mesa-va-drivers + intel-media-va-driver (amd64) + ffmpeg enable
+#   AMD (VCN/RADV) and Intel (QSV/VA-API/ANV) hardware video encoding out of the box.
 # - NVIDIA hosts mount /usr/local/lib/nvidia-egl + /usr/share/vulkan/icd.d/nvidia_icd.json
 #   and set VK_ICD_FILENAMES via the auto-generated docker-compose.gpu.local.yml overlay.
 RUN apt-get update && apt-get install -y --no-install-recommends \
@@ -36,6 +36,9 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     libxext6 \
     mesa-va-drivers \
     mesa-vulkan-drivers \
+    && if [ "$(dpkg --print-architecture)" = "amd64" ]; then \
+         apt-get install -y --no-install-recommends intel-media-va-driver; \
+       fi \
     && rm -rf /var/lib/apt/lists/*
 
 COPY --from=builder /src/target/release/infinigpu-host /usr/local/bin/infinigpu-host

@@ -12,7 +12,7 @@ use log::{info, warn};
 use std::collections::{HashMap, HashSet};
 use std::ffi::CStr;
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
@@ -141,12 +141,69 @@ struct NvidiaSmiRow {
     temperature_c: u32,
 }
 
+const PCI_VENDOR_NVIDIA: u32 = 0x10DE;
+const PCI_VENDOR_AMD: u32 = 0x1002;
+const PCI_VENDOR_INTEL: u32 = 0x8086;
+
+const SMALL_VRAM_GPU_THRESHOLD_MB: u64 = 4096;
+
+/// Caps `host_vram_reserve_mb` proportionally (`reserve.min(vram_total_mb / 4)`) on small-VRAM
+/// GPUs (<= 4 GiB iGPUs/APUs) so they retain usable capacity instead of being starved, while
+/// honoring explicit operator reserves on larger GPUs.
+fn effective_host_vram_reserve_mb(vram_total_mb: u64, configured_reserve_mb: u64) -> u64 {
+    if vram_total_mb <= SMALL_VRAM_GPU_THRESHOLD_MB {
+        configured_reserve_mb.min(vram_total_mb / 4)
+    } else {
+        configured_reserve_mb.min(vram_total_mb.saturating_sub(MIN_VRAM_FLOOR_MB))
+    }
+}
+
+/// Computes the effective guaranteed minimum VRAM for an admission request on a GPU with
+/// `usable_vram_mb`. Explicit requests (`Some(min)`) are honored verbatim; unrequested
+/// defaults (`None`) clamp `DEFAULT_VRAM_MIN_MB` to `usable_vram_mb` so small GPUs aren't rejected.
+fn effective_session_min_vram_mb(requested_min_mb: Option<u64>, usable_vram_mb: u64) -> u64 {
+    match requested_min_mb {
+        Some(explicit) => explicit,
+        None => DEFAULT_VRAM_MIN_MB.min(usable_vram_mb.max(MIN_VRAM_FLOOR_MB)),
+    }
+}
+
+/// Deterministic device-type priority matching `helios-host`:
+/// Discrete -> Integrated -> Virtual -> Other -> CPU.
+fn device_type_rank(dt: vk::PhysicalDeviceType) -> u8 {
+    match dt {
+        vk::PhysicalDeviceType::DISCRETE_GPU => 0,
+        vk::PhysicalDeviceType::INTEGRATED_GPU => 1,
+        vk::PhysicalDeviceType::VIRTUAL_GPU => 2,
+        vk::PhysicalDeviceType::OTHER => 3,
+        vk::PhysicalDeviceType::CPU => 4,
+        _ => 5,
+    }
+}
+
+/// Matches a Vulkan physical device against `nvidia-smi` telemetry rows.
+/// Strictly gated on `vendor_id == 0x10DE` and normalized PCI bus ID match so non-NVIDIA GPUs
+/// on hybrid systems never inherit NVIDIA VRAM/utilization/temperature telemetry.
+fn match_nvidia_smi_row<'a>(
+    vendor_id: u32,
+    pci_bus_norm: Option<&str>,
+    smi_rows: &'a [NvidiaSmiRow],
+) -> Option<&'a NvidiaSmiRow> {
+    if vendor_id != PCI_VENDOR_NVIDIA {
+        return None;
+    }
+    let bus = pci_bus_norm?;
+    let norm = normalize_pci_bus(bus);
+    smi_rows.iter().find(|r| r.pci_bus_norm == norm)
+}
+
 #[derive(Debug, Clone)]
 pub struct ManagedGpu {
     pub gpu_index: u32,
     pub physical_device: vk::PhysicalDevice,
     pub compute_queue_family: u32,
     pub memory_properties: vk::PhysicalDeviceMemoryProperties,
+    pub has_memory_budget: bool,
     pub info: PhysicalDeviceInfo,
 }
 
@@ -358,6 +415,7 @@ impl VulkanEngine {
             mem_props: vk::PhysicalDeviceMemoryProperties,
             compute_family: u32,
             pci_bus_norm: Option<String>,
+            has_memory_budget: bool,
             name: String,
             is_cpu: bool,
         }
@@ -383,7 +441,7 @@ impl VulkanEngine {
                 || name.to_ascii_lowercase().contains("llvmpipe")
                 || name.to_ascii_lowercase().contains("lavapipe");
 
-            let pci_bus_norm = query_vk_pci_bus(&instance, pdev);
+            let (pci_bus_norm, has_memory_budget) = query_vk_device_ext_info(&instance, pdev);
 
             candidates.push(Candidate {
                 pdev,
@@ -391,13 +449,14 @@ impl VulkanEngine {
                 mem_props,
                 compute_family,
                 pci_bus_norm,
+                has_memory_budget,
                 name,
                 is_cpu,
             });
         }
 
         let has_hardware_gpu = candidates.iter().any(|c| !c.is_cpu);
-        let filtered: Vec<Candidate> = if has_hardware_gpu {
+        let mut filtered: Vec<Candidate> = if has_hardware_gpu {
             candidates.into_iter().filter(|c| !c.is_cpu).collect()
         } else {
             candidates
@@ -407,24 +466,26 @@ impl VulkanEngine {
             return Err(EngineError::NoGpuFound);
         }
 
+        // Deterministic ordering matching helios-host: Discrete -> Integrated -> Other, ascending PCI bus.
+        filtered.sort_by(|a, b| {
+            device_type_rank(a.props.device_type)
+                .cmp(&device_type_rank(b.props.device_type))
+                .then_with(|| {
+                    a.pci_bus_norm
+                        .as_deref()
+                        .unwrap_or("zzzz")
+                        .cmp(b.pci_bus_norm.as_deref().unwrap_or("zzzz"))
+                })
+                .then_with(|| a.name.cmp(&b.name))
+        });
+
         let mut gpus = Vec::with_capacity(filtered.len());
         for (idx, cand) in filtered.into_iter().enumerate() {
             let gpu_index = idx as u32;
 
-            // Match nvidia-smi row by normalized PCI bus ID first, fallback to index.
-            let smi_match = cand
-                .pci_bus_norm
-                .as_ref()
-                .and_then(|bus| smi_rows.iter().find(|r| r.pci_bus_norm == *bus))
-                .or_else(|| smi_rows.get(idx));
-
-            let vk_vram_mb = compute_device_local_vram_mb(&cand.mem_props);
-            let vram_total_mb = smi_match
-                .map(|r| r.vram_total_mb)
-                .filter(|&m| m > 0)
-                .unwrap_or(vk_vram_mb);
-            let usable_vram_mb = vram_total_mb.saturating_sub(host_vram_reserve_mb);
-            let vram_quota_mb = DEFAULT_VRAM_MIN_MB.min(usable_vram_mb.max(MIN_VRAM_FLOOR_MB));
+            // Match nvidia-smi strictly on NVIDIA vendor_id (0x10DE) and normalized PCI bus ID.
+            let smi_match =
+                match_nvidia_smi_row(cand.props.vendor_id, cand.pci_bus_norm.as_deref(), &smi_rows);
 
             let pci_bus_norm = cand
                 .pci_bus_norm
@@ -440,6 +501,23 @@ impl VulkanEngine {
                 .get(&pci_bus_norm)
                 .cloned()
                 .unwrap_or_else(|| format!("/dev/dri/renderD{}", 128 + idx));
+
+            let vk_vram_mb = compute_device_local_vram_mb(&cand.mem_props);
+            let amd_vram_total_mb = if cand.props.vendor_id == PCI_VENDOR_AMD {
+                sysfs_gpu_device_dir(&render_node, &pci_bus_norm)
+                    .and_then(|d| read_amd_sysfs_telemetry(&d).vram_total_mb)
+                    .filter(|&m| m > 0)
+            } else {
+                None
+            };
+            let vram_total_mb = smi_match
+                .map(|r| r.vram_total_mb)
+                .filter(|&m| m > 0)
+                .or(amd_vram_total_mb)
+                .unwrap_or(vk_vram_mb);
+            let reserve_mb = effective_host_vram_reserve_mb(vram_total_mb, host_vram_reserve_mb);
+            let usable_vram_mb = vram_total_mb.saturating_sub(reserve_mb);
+            let vram_quota_mb = DEFAULT_VRAM_MIN_MB.min(usable_vram_mb.max(MIN_VRAM_FLOOR_MB));
 
             let info = PhysicalDeviceInfo {
                 gpu_index,
@@ -459,8 +537,15 @@ impl VulkanEngine {
             };
 
             info!(
-                "Enumerated GPU {}: {} (VRAM={} MiB, PCI={}, DRM={}, compute_qf={})",
-                gpu_index, cand.name, vram_total_mb, info.pci_bus, render_node, cand.compute_family
+                "Enumerated GPU {}: {} (vendor=0x{:04x}, VRAM={} MiB, reserve={} MiB, PCI={}, DRM={}, compute_qf={})",
+                gpu_index,
+                cand.name,
+                cand.props.vendor_id,
+                vram_total_mb,
+                reserve_mb,
+                info.pci_bus,
+                render_node,
+                cand.compute_family
             );
 
             gpus.push(ManagedGpu {
@@ -468,6 +553,7 @@ impl VulkanEngine {
                 physical_device: cand.pdev,
                 compute_queue_family: cand.compute_family,
                 memory_properties: cand.mem_props,
+                has_memory_budget: cand.has_memory_budget,
                 info,
             });
         }
@@ -500,9 +586,9 @@ impl VulkanEngine {
         self.gpus
             .get(gpu_index as usize)
             .map(|g| {
-                g.info
-                    .vram_total_mb
-                    .saturating_sub(self.host_vram_reserve_mb)
+                let reserve =
+                    effective_host_vram_reserve_mb(g.info.vram_total_mb, self.host_vram_reserve_mb);
+                g.info.vram_total_mb.saturating_sub(reserve)
             })
             .unwrap_or(0)
     }
@@ -764,7 +850,6 @@ impl VulkanEngine {
         vram_min_mb: Option<u64>,
         vram_max_mb: Option<u64>,
     ) -> Result<SessionGpuAllocation, EngineError> {
-        let req_min = vram_min_mb.unwrap_or(DEFAULT_VRAM_MIN_MB);
         let req_max = vram_max_mb.unwrap_or(DEFAULT_VRAM_MAX_MB);
 
         let chosen_idx = {
@@ -775,8 +860,9 @@ impl VulkanEngine {
 
             let fits_on = |gpu_idx: u32| -> Option<(u64, u64, u64)> {
                 let usable = self.usable_vram_mb(gpu_idx);
+                let eff_min = effective_session_min_vram_mb(vram_min_mb, usable);
                 let (reserved_min, alloc_cur, _) = st.gpu_vram_accounting(gpu_idx, None);
-                if reserved_min.saturating_add(req_min) <= usable {
+                if reserved_min.saturating_add(eff_min) <= usable {
                     let burst_free = usable.saturating_sub(alloc_cur);
                     Some((reserved_min, usable, burst_free))
                 } else {
@@ -788,12 +874,15 @@ impl VulkanEngine {
                 if self.gpus.get(pref as usize).is_some() && fits_on(pref).is_some() {
                     pref
                 } else {
-                    self.pick_least_loaded_gpu(&st, req_min, preferred_gpu)?
+                    self.pick_least_loaded_gpu(&st, vram_min_mb, preferred_gpu)?
                 }
             } else {
-                self.pick_least_loaded_gpu(&st, req_min, None)?
+                self.pick_least_loaded_gpu(&st, vram_min_mb, None)?
             }
         };
+
+        let chosen_usable = self.usable_vram_mb(chosen_idx);
+        let req_min = effective_session_min_vram_mb(vram_min_mb, chosen_usable);
 
         // If bursted peers currently occupy more than usable - req_min, reclaim excess first.
         let need_reclaim = {
@@ -850,12 +939,13 @@ impl VulkanEngine {
     fn pick_least_loaded_gpu(
         &self,
         st: &EngineState,
-        req_min_mb: u64,
+        vram_min_mb: Option<u64>,
         preferred_gpu: Option<u32>,
     ) -> Result<u32, EngineError> {
         let mut best: Option<(u32, u64, u64, u64)> = None; // (gpu_idx, reserved_min, usable, burst_free)
         for gpu in &self.gpus {
             let usable = self.usable_vram_mb(gpu.gpu_index);
+            let req_min_mb = effective_session_min_vram_mb(vram_min_mb, usable);
             let (reserved_min, alloc_cur, _) = st.gpu_vram_accounting(gpu.gpu_index, None);
             if reserved_min.saturating_add(req_min_mb) > usable {
                 continue;
@@ -885,6 +975,7 @@ impl VulkanEngine {
 
         let err_gpu = preferred_gpu.unwrap_or(0);
         let usable = self.usable_vram_mb(err_gpu);
+        let req_min_mb = effective_session_min_vram_mb(vram_min_mb, usable);
         let (reserved_min, _, _) = st.gpu_vram_accounting(err_gpu, None);
         Err(EngineError::InsufficientVram {
             gpu_index: err_gpu,
@@ -1718,28 +1809,80 @@ impl VulkanEngine {
     }
 
     pub fn telemetry(&self) -> Vec<GpuTelemetryEntry> {
-        let smi_rows = query_nvidia_smi();
+        let has_nvidia = self.gpus.iter().any(|g| g.info.vendor_id == PCI_VENDOR_NVIDIA);
+        let smi_rows = if has_nvidia {
+            query_nvidia_smi()
+        } else {
+            Vec::new()
+        };
         let st = self.state.lock().ok();
 
         self.gpus
             .iter()
             .map(|gpu| {
                 let norm_pci = normalize_pci_bus(&gpu.info.pci_bus);
-                let smi = smi_rows
-                    .iter()
-                    .find(|r| r.pci_bus_norm == norm_pci)
-                    .or_else(|| smi_rows.get(gpu.gpu_index as usize));
+                let smi = match_nvidia_smi_row(gpu.info.vendor_id, Some(&norm_pci), &smi_rows);
 
-                let vram_total_mb = smi
-                    .map(|r| r.vram_total_mb)
-                    .unwrap_or(gpu.info.vram_total_mb);
-                let vram_usable_mb = vram_total_mb.saturating_sub(self.host_vram_reserve_mb);
+                let (vram_total_mb, vram_used_mb, utilization_pct, temperature_c) =
+                    if let Some(r) = smi {
+                        (
+                            r.vram_total_mb,
+                            r.vram_used_mb,
+                            r.utilization_pct,
+                            r.temperature_c,
+                        )
+                    } else if gpu.info.vendor_id == PCI_VENDOR_AMD {
+                        let sysfs = sysfs_gpu_device_dir(&gpu.info.render_node, &norm_pci)
+                            .map(|d| read_amd_sysfs_telemetry(&d))
+                            .unwrap_or_default();
+                        let vk_used = if sysfs.vram_used_mb.is_none() && gpu.has_memory_budget {
+                            query_vk_memory_budget_used_mb(&self.instance, gpu.physical_device)
+                        } else {
+                            None
+                        };
+                        (
+                            sysfs
+                                .vram_total_mb
+                                .filter(|&m| m > 0)
+                                .unwrap_or(gpu.info.vram_total_mb),
+                            sysfs.vram_used_mb.or(vk_used).unwrap_or(0),
+                            sysfs.utilization_pct.unwrap_or(0),
+                            sysfs.temperature_c.unwrap_or(0),
+                        )
+                    } else if gpu.info.vendor_id == PCI_VENDOR_INTEL {
+                        let sysfs = sysfs_gpu_device_dir(&gpu.info.render_node, &norm_pci)
+                            .map(|d| read_intel_sysfs_telemetry(&d))
+                            .unwrap_or_default();
+                        let vk_used = if gpu.has_memory_budget {
+                            query_vk_memory_budget_used_mb(&self.instance, gpu.physical_device)
+                        } else {
+                            None
+                        };
+                        (
+                            gpu.info.vram_total_mb,
+                            vk_used.unwrap_or(0),
+                            sysfs.utilization_pct.unwrap_or(0),
+                            sysfs.temperature_c.unwrap_or(0),
+                        )
+                    } else {
+                        let vk_used = if gpu.has_memory_budget {
+                            query_vk_memory_budget_used_mb(&self.instance, gpu.physical_device)
+                        } else {
+                            None
+                        };
+                        (gpu.info.vram_total_mb, vk_used.unwrap_or(0), 0, 0)
+                    };
+
+                let reserve_mb =
+                    effective_host_vram_reserve_mb(vram_total_mb, self.host_vram_reserve_mb);
+                let vram_usable_mb = vram_total_mb.saturating_sub(reserve_mb);
                 let (vram_reserved_min_mb, vram_allocated_current_mb, active_vms) = st
                     .as_ref()
                     .map(|s| s.gpu_vram_accounting(gpu.gpu_index, None))
                     .unwrap_or((0, 0, 0));
                 let vram_burst_free_mb = vram_usable_mb.saturating_sub(vram_allocated_current_mb);
-                let max_vms = (vram_usable_mb / DEFAULT_VRAM_MIN_MB).max(1) as u32;
+                let min_unit = DEFAULT_VRAM_MIN_MB.min(vram_usable_mb.max(MIN_VRAM_FLOOR_MB));
+                let max_vms = (vram_usable_mb / min_unit.max(1)).max(1) as u32;
 
                 GpuTelemetryEntry {
                     gpu_index: gpu.gpu_index,
@@ -1747,13 +1890,13 @@ impl VulkanEngine {
                     pci_bus: gpu.info.pci_bus.clone(),
                     render_node: gpu.info.render_node.clone(),
                     vram_total_mb,
-                    vram_used_mb: smi.map(|r| r.vram_used_mb).unwrap_or(0),
+                    vram_used_mb,
                     vram_usable_mb,
                     vram_reserved_min_mb,
                     vram_allocated_current_mb,
                     vram_burst_free_mb,
-                    utilization_pct: smi.map(|r| r.utilization_pct).unwrap_or(0),
-                    temperature_c: smi.map(|r| r.temperature_c).unwrap_or(0),
+                    utilization_pct,
+                    temperature_c,
                     active_vms,
                     max_vms,
                 }
@@ -2196,25 +2339,138 @@ fn compute_device_local_vram_mb(mem_props: &vk::PhysicalDeviceMemoryProperties) 
     total_bytes / (1024 * 1024)
 }
 
-fn query_vk_pci_bus(instance: &ash::Instance, pdev: vk::PhysicalDevice) -> Option<String> {
-    let exts = unsafe { instance.enumerate_device_extension_properties(pdev).ok()? };
-    let has_pci = exts.iter().any(|e| {
+fn query_vk_device_ext_info(
+    instance: &ash::Instance,
+    pdev: vk::PhysicalDevice,
+) -> (Option<String>, bool) {
+    let Ok(exts) = (unsafe { instance.enumerate_device_extension_properties(pdev) }) else {
+        return (None, false);
+    };
+    let mut has_pci = false;
+    let mut has_memory_budget = false;
+    for e in &exts {
         let name = unsafe { CStr::from_ptr(e.extension_name.as_ptr()) };
-        name == ash::ext::pci_bus_info::NAME
-    });
-    if !has_pci {
-        return None;
+        if name == ash::ext::pci_bus_info::NAME {
+            has_pci = true;
+        } else if name == ash::ext::memory_budget::NAME {
+            has_memory_budget = true;
+        }
     }
+    let pci_bus = if has_pci {
+        let mut pci_props = vk::PhysicalDevicePCIBusInfoPropertiesEXT::default();
+        let mut props2 = vk::PhysicalDeviceProperties2::default().push_next(&mut pci_props);
+        unsafe {
+            instance.get_physical_device_properties2(pdev, &mut props2);
+        }
+        Some(format!(
+            "{:04x}:{:02x}:{:02x}.{:x}",
+            pci_props.pci_domain, pci_props.pci_bus, pci_props.pci_device, pci_props.pci_function
+        ))
+    } else {
+        None
+    };
+    (pci_bus, has_memory_budget)
+}
 
-    let mut pci_props = vk::PhysicalDevicePCIBusInfoPropertiesEXT::default();
-    let mut props2 = vk::PhysicalDeviceProperties2::default().push_next(&mut pci_props);
-    unsafe {
-        instance.get_physical_device_properties2(pdev, &mut props2);
+fn query_vk_memory_budget_used_mb(
+    instance: &ash::Instance,
+    pdev: vk::PhysicalDevice,
+) -> Option<u64> {
+    let mut budget_props = vk::PhysicalDeviceMemoryBudgetPropertiesEXT::default();
+    let mem_props = {
+        let mut mem_props2 =
+            vk::PhysicalDeviceMemoryProperties2::default().push_next(&mut budget_props);
+        unsafe {
+            instance.get_physical_device_memory_properties2(pdev, &mut mem_props2);
+        }
+        mem_props2.memory_properties
+    };
+    let heap_count = mem_props.memory_heap_count as usize;
+    let mut used_bytes: u64 = 0;
+    for i in 0..heap_count.min(budget_props.heap_usage.len()) {
+        if mem_props.memory_heaps[i]
+            .flags
+            .contains(vk::MemoryHeapFlags::DEVICE_LOCAL)
+        {
+            used_bytes = used_bytes.saturating_add(budget_props.heap_usage[i]);
+        }
     }
-    Some(format!(
-        "{:04x}:{:02x}:{:02x}.{:x}",
-        pci_props.pci_domain, pci_props.pci_bus, pci_props.pci_device, pci_props.pci_function
-    ))
+    Some(used_bytes / (1024 * 1024))
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+struct SysfsGpuTelemetry {
+    vram_total_mb: Option<u64>,
+    vram_used_mb: Option<u64>,
+    utilization_pct: Option<u32>,
+    temperature_c: Option<u32>,
+}
+
+fn read_sysfs_u64(path: &Path) -> Option<u64> {
+    fs::read_to_string(path).ok()?.trim().parse::<u64>().ok()
+}
+
+fn read_hwmon_temp_c(dev_dir: &Path) -> Option<u32> {
+    let hwmon_root = dev_dir.join("hwmon");
+    let entries = fs::read_dir(hwmon_root).ok()?;
+    let mut hwmon_dirs: Vec<PathBuf> = entries
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| {
+            p.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.starts_with("hwmon"))
+        })
+        .collect();
+    hwmon_dirs.sort();
+    for dir in hwmon_dirs {
+        if let Some(milli_c) = read_sysfs_u64(&dir.join("temp1_input")) {
+            if milli_c > 0 {
+                return Some((milli_c / 1000) as u32);
+            }
+        }
+    }
+    None
+}
+
+fn read_amd_sysfs_telemetry(dev_dir: &Path) -> SysfsGpuTelemetry {
+    let vram_total_mb = read_sysfs_u64(&dev_dir.join("mem_info_vram_total"))
+        .map(|bytes| bytes / (1024 * 1024));
+    let vram_used_mb =
+        read_sysfs_u64(&dev_dir.join("mem_info_vram_used")).map(|bytes| bytes / (1024 * 1024));
+    let utilization_pct =
+        read_sysfs_u64(&dev_dir.join("gpu_busy_percent")).map(|v| v.min(100) as u32);
+    let temperature_c = read_hwmon_temp_c(dev_dir);
+    SysfsGpuTelemetry {
+        vram_total_mb,
+        vram_used_mb,
+        utilization_pct,
+        temperature_c,
+    }
+}
+
+fn read_intel_sysfs_telemetry(dev_dir: &Path) -> SysfsGpuTelemetry {
+    let temperature_c = read_hwmon_temp_c(dev_dir);
+    SysfsGpuTelemetry {
+        vram_total_mb: None,
+        vram_used_mb: None,
+        utilization_pct: None,
+        temperature_c,
+    }
+}
+
+fn sysfs_gpu_device_dir(render_node: &str, norm_pci: &str) -> Option<PathBuf> {
+    if let Some(name) = Path::new(render_node).file_name().and_then(|s| s.to_str()) {
+        let drm_dev = PathBuf::from(format!("/sys/class/drm/{name}/device"));
+        if drm_dev.exists() {
+            return Some(drm_dev);
+        }
+    }
+    let pci_dev = PathBuf::from(format!("/sys/bus/pci/devices/{norm_pci}"));
+    if pci_dev.exists() {
+        return Some(pci_dev);
+    }
+    None
 }
 
 fn normalize_pci_bus(raw: &str) -> String {
@@ -2564,5 +2820,99 @@ mod tests {
         assert!(matches!(ok_destroy, GpuRpcResponse::Ok { .. }));
         engine.release_session_gpu(lease_a.lease_id);
         engine.release_session_gpu(lease_b.lease_id);
+    }
+
+    #[test]
+    fn nvidia_smi_matching_strictly_gated_on_vendor_and_pci_bus() {
+        let smi_rows = vec![NvidiaSmiRow {
+            pci_bus_norm: "0000:01:00.0".into(),
+            pci_bus_raw: "00000000:01:00.0".into(),
+            vram_total_mb: 24576,
+            vram_used_mb: 1200,
+            utilization_pct: 42,
+            temperature_c: 61,
+        }];
+
+        // Non-NVIDIA GPUs must NEVER match nvidia-smi rows even if they share index 0 or bus string.
+        assert!(match_nvidia_smi_row(PCI_VENDOR_AMD, Some("0000:01:00.0"), &smi_rows).is_none());
+        assert!(match_nvidia_smi_row(PCI_VENDOR_INTEL, Some("0000:00:02.0"), &smi_rows).is_none());
+        assert!(match_nvidia_smi_row(PCI_VENDOR_INTEL, None, &smi_rows).is_none());
+
+        // NVIDIA GPU with mismatched PCI bus must NOT match a different card's row.
+        assert!(match_nvidia_smi_row(PCI_VENDOR_NVIDIA, Some("0000:02:00.0"), &smi_rows).is_none());
+        assert!(match_nvidia_smi_row(PCI_VENDOR_NVIDIA, None, &smi_rows).is_none());
+
+        // NVIDIA GPU with matching PCI bus (with 8-digit domain normalized to 4) matches cleanly.
+        let matched = match_nvidia_smi_row(PCI_VENDOR_NVIDIA, Some("00000000:01:00.0"), &smi_rows)
+            .expect("matching NVIDIA PCI bus must resolve");
+        assert_eq!(matched.vram_total_mb, 24576);
+        assert_eq!(matched.temperature_c, 61);
+    }
+
+    #[test]
+    fn gpu_ordering_sorts_by_device_type_then_pci_bus() {
+        let mut items = vec![
+            (vk::PhysicalDeviceType::INTEGRATED_GPU, Some("0000:00:02.0"), "Intel iGPU"),
+            (vk::PhysicalDeviceType::DISCRETE_GPU, Some("0000:21:00.0"), "NVIDIA B"),
+            (vk::PhysicalDeviceType::OTHER, Some("0000:00:01.0"), "Other GPU"),
+            (vk::PhysicalDeviceType::DISCRETE_GPU, Some("0000:01:00.0"), "AMD A"),
+        ];
+        items.sort_by(|a, b| {
+            device_type_rank(a.0)
+                .cmp(&device_type_rank(b.0))
+                .then_with(|| a.1.unwrap_or("zzzz").cmp(b.1.unwrap_or("zzzz")))
+                .then_with(|| a.2.cmp(b.2))
+        });
+        let names: Vec<&str> = items.into_iter().map(|i| i.2).collect();
+        assert_eq!(names, vec!["AMD A", "NVIDIA B", "Intel iGPU", "Other GPU"]);
+    }
+
+    #[test]
+    fn amd_and_intel_sysfs_telemetry_parsing() {
+        let base = std::env::temp_dir().join(format!(
+            "infinigpu-sysfs-test-{}",
+            std::process::id()
+        ));
+        let amd_dir = base.join("amd");
+        let amd_hwmon = amd_dir.join("hwmon").join("hwmon2");
+        let intel_dir = base.join("intel");
+        let intel_hwmon = intel_dir.join("hwmon").join("hwmon0");
+        fs::create_dir_all(&amd_hwmon).unwrap();
+        fs::create_dir_all(&intel_hwmon).unwrap();
+
+        fs::write(amd_dir.join("mem_info_vram_total"), format!("{}\n", 16u64 * 1024 * 1024 * 1024)).unwrap();
+        fs::write(amd_dir.join("mem_info_vram_used"), format!("{}\n", 2048u64 * 1024 * 1024)).unwrap();
+        fs::write(amd_dir.join("gpu_busy_percent"), "67\n").unwrap();
+        fs::write(amd_hwmon.join("temp1_input"), "58000\n").unwrap();
+
+        fs::write(intel_hwmon.join("temp1_input"), "49500\n").unwrap();
+
+        let amd = read_amd_sysfs_telemetry(&amd_dir);
+        assert_eq!(amd.vram_total_mb, Some(16384));
+        assert_eq!(amd.vram_used_mb, Some(2048));
+        assert_eq!(amd.utilization_pct, Some(67));
+        assert_eq!(amd.temperature_c, Some(58));
+
+        let intel = read_intel_sysfs_telemetry(&intel_dir);
+        assert_eq!(intel.temperature_c, Some(49));
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn small_vram_reserve_cap_and_default_min_clamp() {
+        // 2 GiB iGPU/APU: reserve capped to 2048 / 4 = 512 MiB -> usable = 1536 MiB.
+        assert_eq!(effective_host_vram_reserve_mb(2048, DEFAULT_HOST_VRAM_RESERVE_MB), 512);
+        let usable_2g = 2048 - effective_host_vram_reserve_mb(2048, DEFAULT_HOST_VRAM_RESERVE_MB);
+        assert_eq!(usable_2g, 1536);
+
+        // Unrequested default min clamps to usable_vram_mb (1536) instead of rejecting at 2048.
+        assert_eq!(effective_session_min_vram_mb(None, usable_2g), 1536);
+        // Explicit request above usable is preserved so admission rejects accurately.
+        assert_eq!(effective_session_min_vram_mb(Some(2048), usable_2g), 2048);
+
+        // Large discrete GPUs keep the full configured 1024 MiB reserve and 2048 MiB default min.
+        assert_eq!(effective_host_vram_reserve_mb(24576, DEFAULT_HOST_VRAM_RESERVE_MB), 1024);
+        assert_eq!(effective_session_min_vram_mb(None, 23552), DEFAULT_VRAM_MIN_MB);
     }
 }

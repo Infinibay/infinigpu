@@ -142,7 +142,7 @@ Priority: optional
 Architecture: ${arch}
 Installed-Size: ${installed_kb}
 Maintainer: Infinibay Engineering <support@infinibay.net>
-Depends: libusb-1.0-0, libusbredirhost1, libwayland-client0 | libx11-6
+Depends: libusb-1.0-0, libusbredirhost1t64 | libusbredirhost1, libasound2t64 | libasound2, libxkbcommon0, libxkbcommon-x11-0, libxcb1, libxcb-xkb1, libwayland-client0 | libx11-6
 Description: Infinibay Client (powered by InfiniGPU) - low-latency GPU desktop viewer
  Native Infinibay Client (powered by InfiniGPU) with 1-click connect
  (infinibay:// and .infinibay files, plus legacy infinigpu://), floating
@@ -177,6 +177,37 @@ build_appimage() {
   install -Dm0644 "${PKG_DIR}/linux/infinibay-client.svg" "${appdir}/usr/share/icons/hicolor/scalable/apps/infinibay-client.svg"
   sed 's|Exec=/usr/bin/infinigpu-client|Exec=infinigpu-client|' \
     "${PKG_DIR}/linux/infinibay-client.desktop" > "${appdir}/infinibay-client.desktop"
+
+  # Bundle non-base DT_NEEDED shared libraries so the AppImage runs on minimal Linux distros.
+  mkdir -p "${appdir}/usr/lib"
+  local bundled_libs=(
+    "libusbredirhost.so.1"
+    "libusbredirparser.so.1"
+    "libusb-1.0.so.0"
+    "libxkbcommon-x11.so.0"
+    "libxkbcommon.so.0"
+    "libxcb-xkb.so.1"
+  )
+  local ldd_out
+  ldd_out="$(ldd "${appdir}/usr/bin/infinigpu-client" 2>/dev/null || true)"
+  for soname in "${bundled_libs[@]}"; do
+    local resolved
+    resolved="$(printf '%s\n' "$ldd_out" | awk -v name="$soname" '$1 == name && $3 ~ /^\// {print $3; exit}')"
+    if [[ -z "$resolved" ]]; then
+      for lib_dir in /usr/lib/x86_64-linux-gnu /usr/lib/aarch64-linux-gnu /usr/lib /usr/lib64; do
+        if [[ -e "${lib_dir}/${soname}" ]]; then
+          resolved="${lib_dir}/${soname}"
+          break
+        fi
+      done
+    fi
+    if [[ -n "$resolved" && -e "$resolved" ]]; then
+      cp -L "$resolved" "${appdir}/usr/lib/${soname}"
+      chmod 0644 "${appdir}/usr/lib/${soname}"
+    else
+      echo "WARN: Could not locate ${soname} to bundle into AppImage" >&2
+    fi
+  done
 
   cat > "${appdir}/AppRun" <<'EOF'
 #!/bin/sh
@@ -277,13 +308,19 @@ build_dmg() {
   # signatures, and macOS immediately SIGKILLs binaries with invalid signatures.
   xattr -cr "$app_dir" 2>/dev/null || true
   local sign_id="${APPLE_SIGNING_IDENTITY:--}"
+  local entitlements="${PKG_DIR}/macos/entitlements.plist"
+  local ent_args=()
+  if [[ -f "$entitlements" ]]; then
+    ent_args=(--entitlements "$entitlements")
+  fi
   echo "==> Code-signing ${app_dir} (identity: ${sign_id})..."
   if compgen -G "${app_dir}/Contents/Frameworks/*.dylib" >/dev/null 2>&1; then
     for dylib in "${app_dir}/Contents/Frameworks/"*.dylib; do
       codesign --force --sign "$sign_id" "$dylib"
     done
   fi
-  codesign --force --deep --sign "$sign_id" "$app_dir"
+  codesign --force --sign "$sign_id" "${ent_args[@]}" "$bin_dst"
+  codesign --force --deep --sign "$sign_id" "${ent_args[@]}" "$app_dir"
   codesign --verify --deep --strict --verbose=2 "$app_dir"
 
   # Smoke-test the signed binary directly on the build runner

@@ -5,8 +5,11 @@
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
-OUT_DIR="$ROOT_DIR/infinigpu/runtime/nvidia-egl"
+OUT_DIR="${INFINIGPU_NVIDIA_STAGE_DIR:-$ROOT_DIR/infinigpu/runtime/nvidia-egl}"
 mkdir -p "$OUT_DIR/gbm"
+
+# Clean stale versioned .so* files from previous driver releases before staging.
+rm -f "$OUT_DIR"/*.so "$OUT_DIR"/*.so.* "$OUT_DIR/gbm"/*.so "$OUT_DIR/gbm"/*.so.*
 
 # Locate host library directory (Arch/CachyOS vs Debian/Ubuntu/Fedora)
 LIB_DIRS=("/usr/lib" "/usr/lib/x86_64-linux-gnu" "/usr/lib64")
@@ -55,6 +58,56 @@ for dir in "${LIB_DIRS[@]}"; do
     break
   fi
 done
+
+# Record host NVIDIA kernel driver version for drift detection across upgrades.
+NVIDIA_VERSION_FILE="${INFINIGPU_NVIDIA_VERSION_FILE:-/sys/module/nvidia/version}"
+if [ -r "$NVIDIA_VERSION_FILE" ]; then
+  tr -d '[:space:]' < "$NVIDIA_VERSION_FILE" > "$OUT_DIR/.driver_version"
+  printf '\n' >> "$OUT_DIR/.driver_version"
+elif command -v nvidia-smi >/dev/null 2>&1; then
+  nvidia-smi --query-gpu=driver_version --format=csv,noheader | head -n1 | tr -d '[:space:]' > "$OUT_DIR/.driver_version"
+  printf '\n' >> "$OUT_DIR/.driver_version"
+fi
+
+# Emit container-side Vulkan ICD, GLVND EGL vendor, and GBM external platform JSONs
+# pointing directly at /usr/local/lib/nvidia-egl/... so containers never rely on
+# distro-specific host library paths.
+VK_API_VERSION="1.3.280"
+HOST_VK_ICD="${INFINIGPU_HOST_VK_ICD:-/usr/share/vulkan/icd.d/nvidia_icd.json}"
+if [ -r "$HOST_VK_ICD" ]; then
+  PARSED_API="$(sed -nE 's/.*"api_version"[[:space:]]*:[[:space:]]*"([^"]+)".*/\1/p' "$HOST_VK_ICD" | head -n1)"
+  if [ -n "$PARSED_API" ]; then
+    VK_API_VERSION="$PARSED_API"
+  fi
+fi
+
+cat > "$OUT_DIR/nvidia_icd.json" <<EOF
+{
+    "file_format_version": "1.0.1",
+    "ICD": {
+        "library_path": "/usr/local/lib/nvidia-egl/libGLX_nvidia.so.0",
+        "api_version": "${VK_API_VERSION}"
+    }
+}
+EOF
+
+cat > "$OUT_DIR/10_nvidia.json" <<'EOF'
+{
+    "file_format_version": "1.0.0",
+    "ICD": {
+        "library_path": "/usr/local/lib/nvidia-egl/libEGL_nvidia.so.0"
+    }
+}
+EOF
+
+cat > "$OUT_DIR/15_nvidia_gbm.json" <<'EOF'
+{
+    "file_format_version": "1.0.0",
+    "ICD": {
+        "library_path": "/usr/local/lib/nvidia-egl/libnvidia-egl-gbm.so.1"
+    }
+}
+EOF
 
 echo "Staged NVIDIA EGL/GBM libraries in $OUT_DIR:"
 ls -lh "$OUT_DIR" "$OUT_DIR/gbm"

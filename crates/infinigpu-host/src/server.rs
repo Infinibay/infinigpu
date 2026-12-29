@@ -9,7 +9,7 @@ use crate::helios_present::{
 };
 use crate::nvenc_encoder::{
     generate_test_frame_bgra, EncoderStatsSnapshot, ExternalFrameSlot, FramePixelFormat,
-    GlobalEncoderStats, NvencEncoder,
+    GlobalEncoderStats, NvencEncoder, ResolvedGpuTarget,
 };
 use crate::rfb_bridge::{
     probe_rfb_reachable, scale_bgra_nearest_into, BridgeStatus, DisplayBridge, VmBridgeRegistry,
@@ -1748,6 +1748,14 @@ fn handle_viewer_session(
     )));
     let stream_abr = abr.clone();
     let stream_target_bitrate = target_bitrate_kbps.clone();
+    let force_idr_requested = Arc::new(AtomicBool::new(false));
+    let stream_force_idr = force_idr_requested.clone();
+    let resolved_gpu_target = state.engine.get_gpu_info(gpu_index).map(|info| ResolvedGpuTarget {
+        render_node: info.render_node,
+        vendor_id: info.vendor_id,
+        pci_bus: info.pci_bus,
+    });
+    let stream_gpu_target = resolved_gpu_target.clone();
 
     let audio_rx = state.audio_bridges.subscribe(&vm_id);
     let audio_writer = writer.clone();
@@ -1857,8 +1865,9 @@ fn handle_viewer_session(
         let _done_guard = ThreadDoneGuard(video_done_worker);
         let mut cur_w = init_width;
         let mut cur_h = init_height;
-        let mut encoder: Option<NvencEncoder> = match NvencEncoder::new(
+        let mut encoder: Option<NvencEncoder> = match NvencEncoder::new_with_target(
             gpu_index,
+            stream_gpu_target.clone(),
             cur_w,
             cur_h,
             fps,
@@ -1922,6 +1931,9 @@ fn handle_viewer_session(
                 last_force_idr_epoch = idr_epoch;
                 force_next_idr = true;
             }
+            if stream_force_idr.swap(false, Ordering::AcqRel) {
+                force_next_idr = true;
+            }
 
             // Check if client requested a resize; drop old encoders BEFORE allocating the new one.
             let mut resized_this_tick = false;
@@ -1945,8 +1957,9 @@ fn handle_viewer_session(
                             drop(gpu_direct_enc.take());
                             last_gpu_direct_kbps = 0;
                         }
-                        match NvencEncoder::new(
+                        match NvencEncoder::new_with_target(
                             gpu_index,
+                            stream_gpu_target.clone(),
                             nw,
                             nh,
                             fps,
@@ -1974,8 +1987,9 @@ fn handle_viewer_session(
                                 warn!(
                                     "Resize encoder init ({nw}x{nh}) failed: {e}; restoring {cur_w}x{cur_h}"
                                 );
-                                match NvencEncoder::new(
+                                match NvencEncoder::new_with_target(
                                     gpu_index,
+                                    stream_gpu_target.clone(),
                                     cur_w,
                                     cur_h,
                                     fps,
@@ -2458,6 +2472,9 @@ fn handle_viewer_session(
                 }
                 MsgType::BitrateFeedback => {
                     if let Ok(fb) = serde_json::from_slice::<BitrateFeedback>(&frame.payload) {
+                        if fb.dropped_frames > 0 {
+                            force_idr_requested.store(true, Ordering::Release);
+                        }
                         let unsent = writer
                             .lock()
                             .ok()
@@ -2627,8 +2644,16 @@ fn handle_guest_session<R: Read, W: Write + Send + 'static>(
                                 .unwrap_or(true);
                             if need_new {
                                 drop(present_encoder.take());
-                                present_encoder = NvencEncoder::new(
+                                let target = state.engine.get_gpu_info(gpu_index).map(|info| {
+                                    ResolvedGpuTarget {
+                                        render_node: info.render_node,
+                                        vendor_id: info.vendor_id,
+                                        pci_bus: info.pci_bus,
+                                    }
+                                });
+                                present_encoder = NvencEncoder::new_with_target(
                                     gpu_index,
+                                    target,
                                     w,
                                     h,
                                     fps,

@@ -377,6 +377,19 @@ fn sync_active_usb(
     }
 }
 
+fn report_preselected_usb_attach_error(
+    vid: u16,
+    pid: u16,
+    slot_idx: usize,
+    err: &str,
+    signal_fn: &(dyn Fn(ViewerSignal) + Send + Sync),
+) {
+    log::warn!("Failed to redirect USB {vid:04x}:{pid:04x} on slot {slot_idx}: {err}");
+    signal_fn(ViewerSignal::StatusNotice(format!(
+        "USB attach failed ({vid:04x}:{pid:04x}): {err}"
+    )));
+}
+
 pub(crate) fn network_worker(
     mut cfg: ClientConfig,
     shared: Arc<SharedGuiState>,
@@ -482,7 +495,7 @@ pub(crate) fn network_worker(
         // Store opaque session_token so transient TCP drops can reconnect after the single-use ticket is consumed.
         if let Some(ref tok) = ack.session_token {
             if !tok.is_empty() {
-                cfg.session_token = Some(tok.clone());
+                cfg.reconnect_token = Some(tok.clone());
             }
         }
         shared.tls_active.store(conn.tls_active, Ordering::Relaxed);
@@ -522,7 +535,7 @@ pub(crate) fn network_worker(
                     active_usb_slots[idx] = Some((vid, pid, label));
                 }
                 Err(e) => {
-                    log::warn!("Failed to redirect USB {vid:04x}:{pid:04x} on slot {idx}: {e}");
+                    report_preselected_usb_attach_error(vid, pid, idx, &e, &*signal_fn);
                 }
             }
         }
@@ -684,7 +697,7 @@ pub(crate) fn network_worker(
                 last_bitrate_feedback = Instant::now();
             }
 
-            match conn.rx.recv_timeout(Duration::from_millis(50)) {
+            match conn.recv_timeout(Duration::from_millis(50)) {
                 Ok(ServerEvent::VideoFrame(pkt)) => {
                     shared.encode_us.store(pkt.encode_us, Ordering::Relaxed);
                     shared.codec_id.store(pkt.codec as u8, Ordering::Relaxed);
@@ -782,7 +795,15 @@ pub(crate) fn network_worker(
                     }
                 }
                 Ok(ServerEvent::UsbRedirData { slot, data }) => {
-                    usb_mgr.handle_host_data(slot, &data);
+                    if !usb_mgr.handle_host_data(slot, &data)
+                        && (slot as usize) < MAX_USB_SLOTS
+                        && active_usb_slots[slot as usize].take().is_some()
+                    {
+                        sync_active_usb(&shared, &active_usb_slots);
+                        signal_fn(ViewerSignal::StatusNotice(format!(
+                            "USB slot {slot} detached (device queue overflow)"
+                        )));
+                    }
                 }
                 Ok(ServerEvent::Pong { pong, received_us }) => {
                     let rtt = received_us.saturating_sub(pong.client_ts_us);
@@ -911,5 +932,25 @@ mod tests {
         // Subsequent absolute moves overwrite cleanly.
         assert_eq!(merge_deferred_move(&mut deferred, 640, 360, true), None);
         assert_eq!(deferred, Some((640, 360, true)));
+    }
+
+    #[test]
+    fn preselected_usb_attach_error_emits_toast_status_notice() {
+        let captured = Arc::new(Mutex::new(Vec::<ViewerSignal>::new()));
+        let cap_c = Arc::clone(&captured);
+        let sig = move |s: ViewerSignal| {
+            cap_c.lock().unwrap().push(s);
+        };
+        report_preselected_usb_attach_error(0x045e, 0x02ea, 0, "LIBUSB_ERROR_ACCESS", &sig);
+
+        let events = captured.lock().unwrap();
+        assert_eq!(events.len(), 1);
+        match &events[0] {
+            ViewerSignal::StatusNotice(msg) => {
+                assert!(msg.contains("045e:02ea"));
+                assert_eq!(format_status_notice(msg.clone()), LIBUSB_ACCESS_FRIENDLY_MSG);
+            }
+            other => panic!("expected StatusNotice toast, got {other:?}"),
+        }
     }
 }

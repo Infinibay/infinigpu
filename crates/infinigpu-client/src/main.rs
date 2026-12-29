@@ -119,7 +119,7 @@ pub fn run_headless(cfg: &ClientConfig) -> SessionReport {
         }
 
         let wait = Duration::from_millis(100);
-        match conn.rx.recv_timeout(wait) {
+        match conn.recv_timeout(wait) {
             Ok(ServerEvent::VideoFrame(pkt)) => match validate_video_packet(&pkt) {
                 Ok(()) => metrics.record_frame(&pkt, true),
                 Err(msg) => {
@@ -165,7 +165,7 @@ pub fn run_headless(cfg: &ClientConfig) -> SessionReport {
     if metrics.pongs_received == 0 && error.is_none() {
         let drain_until = Instant::now() + Duration::from_millis(150);
         while Instant::now() < drain_until && metrics.pongs_received == 0 {
-            match conn.rx.recv_timeout(Duration::from_millis(25)) {
+            match conn.recv_timeout(Duration::from_millis(25)) {
                 Ok(ServerEvent::Pong { pong, received_us }) => {
                     metrics.record_rtt(received_us.saturating_sub(pong.client_ts_us));
                 }
@@ -445,7 +445,8 @@ mod tests {
             vm_name: None,
             allow_plaintext: true,
             initial_server_url: None,
-            session_token: None,
+            api_auth_token: None,
+            reconnect_token: None,
             preferred_gpu: Some(0),
             preferred_codec: Some(VideoCodec::H264),
             width: Some(1280),

@@ -75,16 +75,114 @@ pub fn parse_vid_pid(raw: &str) -> Result<(u16, u16), String> {
     Ok((vid, pid))
 }
 
+/// Hard safety cap on queued incoming `usbredir` bytes per USB slot (8 MiB).
+/// We never drop mid-stream `usbredir` bytes (which would corrupt `usbredirparser` framing);
+/// if a stalled device ever exceeds this cap, the slot is cleanly detached instead.
+pub(crate) const MAX_USB_READ_QUEUE_BYTES: usize = 8 * 1024 * 1024;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct UsbQueueOverflow;
+
+#[derive(Default)]
+struct UsbRxQueueState {
+    buf: std::collections::VecDeque<u8>,
+    closed: bool,
+    overflowed: bool,
+}
+
+/// Lossless bounded byte buffer feeding `usbredirhost`'s `cb_read_guest_data`.
+/// Preserves exact byte stream framing and signals overflow cleanly so the caller
+/// can detach the slot rather than corrupting parser framing with dropped chunks.
+pub(crate) struct UsbHostRxBuffer {
+    max_bytes: usize,
+    state: std::sync::Mutex<UsbRxQueueState>,
+    cvar: std::sync::Condvar,
+}
+
+impl UsbHostRxBuffer {
+    pub(crate) fn new(max_bytes: usize) -> Self {
+        Self {
+            max_bytes,
+            state: std::sync::Mutex::new(UsbRxQueueState {
+                buf: std::collections::VecDeque::with_capacity(4096),
+                closed: false,
+                overflowed: false,
+            }),
+            cvar: std::sync::Condvar::new(),
+        }
+    }
+
+    pub(crate) fn push(&self, bytes: &[u8]) -> Result<(), UsbQueueOverflow> {
+        if bytes.is_empty() {
+            return Ok(());
+        }
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if st.closed || st.overflowed {
+            return Err(UsbQueueOverflow);
+        }
+        if st.buf.len().saturating_add(bytes.len()) > self.max_bytes {
+            st.overflowed = true;
+            st.buf.clear();
+            self.cvar.notify_all();
+            return Err(UsbQueueOverflow);
+        }
+        st.buf.extend(bytes);
+        self.cvar.notify_one();
+        Ok(())
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn read_into(&self, out: &mut [u8]) -> isize {
+        let Ok(mut st) = self.state.lock() else {
+            return -1;
+        };
+        if st.overflowed {
+            return -1;
+        }
+        if st.buf.is_empty() {
+            return 0;
+        }
+        let to_copy = out.len().min(st.buf.len());
+        for b in &mut out[..to_copy] {
+            *b = st.buf.pop_front().unwrap();
+        }
+        to_copy as isize
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn wait_for_data(&self) -> bool {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        while st.buf.is_empty() && !st.closed && !st.overflowed {
+            st = self.cvar.wait(st).unwrap_or_else(|e| e.into_inner());
+        }
+        !st.closed && !st.overflowed && !st.buf.is_empty()
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn close(&self) {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.closed = true;
+        self.cvar.notify_all();
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn is_overflowed(&self) -> bool {
+        self.state
+            .lock()
+            .map(|st| st.overflowed)
+            .unwrap_or(true)
+    }
+}
+
 #[cfg(target_os = "linux")]
 mod linux {
     use super::*;
     use infinigpu_proto::{UsbRedirAction, UsbRedirControl};
     use log::{debug, error, info, warn};
-    use std::collections::VecDeque;
     use std::ffi::{c_char, c_int, c_long, c_uchar, c_void, CStr, CString};
     use std::ptr;
     use std::sync::atomic::{AtomicBool, Ordering};
-    use std::sync::{mpsc, Arc, Condvar, Mutex};
+    use std::sync::{Arc, Condvar, Mutex};
     use std::thread::{self, JoinHandle};
 
     pub use infinigpu_proto::MAX_USB_SLOTS;
@@ -277,7 +375,7 @@ mod linux {
     struct SlotPriv {
         slot: u8,
         writer: ClientWriter,
-        read_queue: Mutex<VecDeque<u8>>,
+        rx_buf: Arc<UsbHostRxBuffer>,
         write_pending: AtomicBool,
     }
 
@@ -309,18 +407,8 @@ mod linux {
             return 0;
         }
         let state = &*(priv_ as *const SlotPriv);
-        let Ok(mut q) = state.read_queue.lock() else {
-            return -1;
-        };
-        if q.is_empty() {
-            return 0;
-        }
-        let to_copy = (count as usize).min(q.len());
-        let out = std::slice::from_raw_parts_mut(data, to_copy);
-        for b in out.iter_mut() {
-            *b = q.pop_front().unwrap();
-        }
-        to_copy as c_int
+        let out = std::slice::from_raw_parts_mut(data, count as usize);
+        state.rx_buf.read_into(out) as c_int
     }
 
     unsafe extern "C" fn cb_write_guest_data(
@@ -364,7 +452,7 @@ mod linux {
         priv_ptr: *mut SlotPriv,
         writer: ClientWriter,
         stop: Arc<AtomicBool>,
-        host_data_tx: Option<mpsc::SyncSender<Vec<u8>>>,
+        rx_buf: Arc<UsbHostRxBuffer>,
         host_data_thread: Option<JoinHandle<()>>,
         event_thread: Option<JoinHandle<()>>,
     }
@@ -423,26 +511,26 @@ mod linux {
             }
         }
 
-        /// Enqueues incoming host USB data onto the slot's bounded worker queue so USB I/O
-        /// and libusb locks never block the main video receive loop.
-        fn handle_host_data(&self, bytes: &[u8]) {
+        /// Buffers incoming host USB data directly into `rx_buf` without ever dropping
+        /// mid-stream bytes. Returns `false` if the hard safety cap was exceeded so the
+        /// manager can cleanly detach the slot instead of corrupting `usbredir` framing.
+        fn handle_host_data(&self, bytes: &[u8]) -> bool {
             if bytes.is_empty() {
-                return;
+                return true;
             }
-            if let Some(tx) = &self.host_data_tx {
-                if tx.try_send(bytes.to_vec()).is_err() {
-                    debug!(
-                        "usbredir[slot {}] host data queue full/closed; dropping {} bytes",
-                        self.slot,
-                        bytes.len()
-                    );
-                }
+            if self.rx_buf.push(bytes).is_err() {
+                warn!(
+                    "usbredir[slot {}] read_queue exceeded {} byte safety cap; detaching slot cleanly to avoid parser desync",
+                    self.slot, MAX_USB_READ_QUEUE_BYTES
+                );
+                return false;
             }
+            true
         }
 
         fn shutdown(&mut self) {
             self.stop.store(true, Ordering::SeqCst);
-            self.host_data_tx.take();
+            self.rx_buf.close();
             if let Some(handle) = self.host_data_thread.take() {
                 let _ = handle.join();
             }
@@ -601,10 +689,11 @@ mod linux {
                     return Err(format!("failed to send UsbRedirControl(Attach): {e}"));
                 }
 
+                let rx_buf = Arc::new(UsbHostRxBuffer::new(MAX_USB_READ_QUEUE_BYTES));
                 let priv_box = Box::new(SlotPriv {
                     slot,
                     writer: writer.clone(),
-                    read_queue: Mutex::new(VecDeque::with_capacity(4096)),
+                    rx_buf: Arc::clone(&rx_buf),
                     write_pending: AtomicBool::new(false),
                 });
                 let priv_ptr = Box::into_raw(priv_box);
@@ -669,22 +758,16 @@ mod linux {
                 let thread_ctx = SendPtr(ctx);
                 let thread_priv = SendPtr(priv_ptr);
 
-                let (host_data_tx, host_data_rx) = mpsc::sync_channel::<Vec<u8>>(64);
                 let rx_stop = Arc::clone(&stop);
                 let rx_host = Arc::clone(&host_arc);
-                let rx_priv = SendPtr(priv_ptr);
+                let rx_buf_thread = Arc::clone(&rx_buf);
 
                 let host_data_thread = thread::Builder::new()
                     .name(format!("infinigpu-usb-rx-{slot}"))
                     .spawn(move || {
-                        let priv_wrap = rx_priv;
-                        while let Ok(bytes) = host_data_rx.recv() {
+                        while !rx_stop.load(Ordering::Relaxed) && rx_buf_thread.wait_for_data() {
                             if rx_stop.load(Ordering::Relaxed) {
                                 break;
-                            }
-                            let state = &*priv_wrap.0;
-                            if let Ok(mut q) = state.read_queue.lock() {
-                                q.extend(&bytes);
                             }
                             if let Ok(guard) = rx_host.lock() {
                                 if !guard.0.is_null() {
@@ -731,7 +814,7 @@ mod linux {
                     Ok(h) => h,
                     Err(e) => {
                         stop.store(true, Ordering::SeqCst);
-                        drop(host_data_tx);
+                        rx_buf.close();
                         let _ = host_data_thread.join();
                         return Err(format!("failed to spawn USB event thread: {e}"));
                     }
@@ -754,7 +837,7 @@ mod linux {
                     priv_ptr,
                     writer,
                     stop,
-                    host_data_tx: Some(host_data_tx),
+                    rx_buf,
                     host_data_thread: Some(host_data_thread),
                     event_thread: Some(event_thread),
                 });
@@ -763,13 +846,17 @@ mod linux {
             }
         }
 
-        pub fn handle_host_data(&self, slot: u8, bytes: &[u8]) {
+        pub fn handle_host_data(&mut self, slot: u8, bytes: &[u8]) -> bool {
             let idx = slot as usize;
             if idx < MAX_USB_SLOTS {
                 if let Some(active) = &self.slots[idx] {
-                    active.handle_host_data(bytes);
+                    if !active.handle_host_data(bytes) {
+                        self.detach(slot);
+                        return false;
+                    }
                 }
             }
+            true
         }
 
         pub fn detach(&mut self, slot: u8) {
@@ -840,7 +927,9 @@ mod fallback {
             }
         }
 
-        pub fn handle_host_data(&self, _slot: u8, _bytes: &[u8]) {}
+        pub fn handle_host_data(&mut self, _slot: u8, _bytes: &[u8]) -> bool {
+            true
+        }
 
         pub fn detach(&mut self, _slot: u8) {}
 
@@ -948,5 +1037,28 @@ mod tests {
         assert_eq!(parse_vid_pid("0x046D:0xC52B").unwrap(), (0x046d, 0xc52b));
         assert!(parse_vid_pid("invalid").is_err());
         assert!(parse_vid_pid("zzzz:0001").is_err());
+    }
+
+    #[test]
+    fn usb_rx_buffer_never_drops_mid_stream_and_signals_overflow_cleanly() {
+        let buf = UsbHostRxBuffer::new(1024);
+        // Push >64 chunks (previously `sync_channel(64)` dropped chunk 65+ silently!).
+        let mut expected = Vec::new();
+        for i in 0..80u8 {
+            let chunk = [i, i.wrapping_add(1), i.wrapping_add(2), i.wrapping_add(3)];
+            buf.push(&chunk).expect("chunks within cap must never drop");
+            expected.extend_from_slice(&chunk);
+        }
+        let mut drained = vec![0u8; expected.len()];
+        assert_eq!(buf.read_into(&mut drained), expected.len() as isize);
+        assert_eq!(drained, expected);
+        assert!(!buf.is_overflowed());
+
+        // Exceeding the hard safety cap returns Err(UsbQueueOverflow) so the slot detaches cleanly.
+        let big = vec![0xABu8; 600];
+        assert!(buf.push(&big).is_ok());
+        assert_eq!(buf.push(&big), Err(UsbQueueOverflow));
+        assert!(buf.is_overflowed());
+        assert_eq!(buf.read_into(&mut [0u8; 16]), -1);
     }
 }
