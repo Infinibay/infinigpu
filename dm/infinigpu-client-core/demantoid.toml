@@ -1,0 +1,13 @@
+[package]
+name = "infinigpu-client-core"
+version = "0.1.0"
+edition = "2026"
+description = "Formally verified InfiniGPU client streaming, ABR telemetry, input, audio, file/USB & C-ABI hybrid core in Demantoid"
+
+[build]
+entry = "src/main.dm"
+verify_gate = true
+opt = 3
+
+[dependencies]
+infinigpu_proto = { path = "../infinigpu-proto" }
