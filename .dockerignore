@@ -4,3 +4,4 @@ runtime/
 drivers/
 scripts/
 *.log
+dm/*/.dm-cache/

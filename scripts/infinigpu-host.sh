@@ -1,13 +1,30 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Manage the InfiniGPU Host Daemon (manual start/stop/status — never autostarts on boot)
+# Manage the InfiniGPU Host Daemon (pure-Demantoid; manual start/stop/status — never autostarts on boot)
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
-HOST_BIN="$ROOT_DIR/target/release/infinigpu-host"
+HOST_BIN="${INFINIGPU_HOST_BIN:-$ROOT_DIR/dm/infinigpu-host/target/infinigpu-host}"
 PID_FILE="/tmp/infinigpu-host.pid"
 LOG_FILE="/tmp/infinigpu-host.log"
+
+find_dm_bin() {
+  if [[ -n "${DM_BIN:-}" && -x "${DM_BIN}" ]]; then
+    echo "$DM_BIN"; return 0
+  fi
+  if command -v dm >/dev/null 2>&1; then
+    command -v dm; return 0
+  fi
+  for cand in \
+    "${ROOT_DIR}/../../Demantoid/target/release/dm" \
+    "${ROOT_DIR}/../.build-tools/demantoid/target/release/dm"; do
+    if [[ -x "$cand" ]]; then
+      echo "$cand"; return 0
+    fi
+  done
+  return 1
+}
 
 case "${1:-status}" in
   start)
@@ -16,8 +33,15 @@ case "${1:-status}" in
       exit 0
     fi
     if [[ ! -x "$HOST_BIN" ]]; then
-      echo "Building infinigpu-host --release..."
-      (cd "$ROOT_DIR" && cargo build --release -p infinigpu-host)
+      DM_COMPILER="$(find_dm_bin)" || {
+        echo "ERROR: Demantoid compiler 'dm' not found. Run './scripts/build-from-source.sh' or set DM_BIN." >&2
+        exit 1
+      }
+      echo "Building verified pure-Demantoid infinigpu-host (-O3)..."
+      mkdir -p "$(dirname "$HOST_BIN")"
+      (cd "$ROOT_DIR/dm/infinigpu-host" \
+        && "$DM_COMPILER" verify --check-lock specs.lock src/main.dm \
+        && "$DM_COMPILER" build --verified -O3 -o "$HOST_BIN" src/main.dm)
     fi
     # Load TOKENKEY from parent .env if present
     if [[ -f "$ROOT_DIR/../.env" ]]; then
@@ -26,7 +50,6 @@ case "${1:-status}" in
         export INFINIGPU_SECRET="$TOKENKEY_VAL"
       fi
     fi
-    export RUST_LOG="${RUST_LOG:-info,infinigpu_host::dbus_bridge=debug,zbus=warn,tracing=warn}"
     rm -f "$LOG_FILE"
     nohup "$HOST_BIN" >"$LOG_FILE" 2>&1 &
     echo $! > "$PID_FILE"
