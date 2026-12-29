@@ -1,14 +1,46 @@
+<p align="center">
+  <a href="https://www.infinibay.net">
+    <img src="./docs/assets/banner.png" alt="InfiniGPU & Infinibay Client — 60 FPS Hardware GPU Streaming" width="100%" />
+  </a>
+</p>
+
+<p align="center">
+  <a href="https://github.com/Infinibay/infinigpu/releases/tag/v0.1.7"><img src="https://img.shields.io/badge/Release-v0.1.7-0284c7?style=flat-square" alt="Release v0.1.7" /></a>
+  <img src="https://img.shields.io/badge/Language-Rust-ea580c?style=flat-square" alt="Rust" />
+  <img src="https://img.shields.io/badge/Platforms-Windows%20%C2%B7%20macOS%20%C2%B7%20Linux-06b6d4?style=flat-square" alt="Windows macOS Linux" />
+  <img src="https://img.shields.io/badge/Tests-259%2F259%20PASS-10b981?style=flat-square" alt="259 Tests Passing" />
+  <a href="https://github.com/Infinibay/Infinibay"><img src="https://img.shields.io/badge/Part%20of-Infinibay%20v0.1.8-6366f1?style=flat-square" alt="Part of Infinibay" /></a>
+  <img src="https://img.shields.io/badge/License-AGPL--3.0--or--later-334155?style=flat-square" alt="License AGPL-3.0" />
+</p>
+
 # InfiniGPU & Infinibay Client
 
-Hardware GPU streaming engine (`infinigpu-host`) and native multiplatform desktop viewer (**Infinibay Client**, *powered by InfiniGPU*) for [Infinibay](https://github.com/infinibay/infinibay).
+Hardware GPU streaming engine (`infinigpu-host`) and native multiplatform 60 FPS desktop viewer (**Infinibay Client**, *powered by InfiniGPU*) for [Infinibay](https://github.com/Infinibay/Infinibay).
+
+Supports hardware-accelerated encoding across **NVIDIA NVENC**, **AMD & Intel VA-API**, and automatic low-latency **`libx264`** software fallback, with bidirectional audio/mic, USB 3.0 redirection (`usbredir`), clipboard sync, drag-and-drop uploads, 9p shared folders, and 1-click `infinibay://connect` links.
+
+## Download Infinibay Client (`v0.1.7`)
+
+| Platform | Package | Direct Download |
+| :--- | :--- | :--- |
+| **Windows (x64)** | Inno Setup Installer (registers `infinibay://`) | [Infinibay-Client-win-x64.exe](https://www.infinibay.net/downloads/client/latest/Infinibay-Client-win-x64.exe) · [Portable .zip](https://www.infinibay.net/downloads/client/latest/Infinibay-Client-win-x64-portable.zip) |
+| **macOS (Apple Silicon + Intel)** | Universal `.dmg` (`arm64` + `x86_64`) | [Infinibay-Client-macos-universal.dmg](https://www.infinibay.net/downloads/client/latest/Infinibay-Client-macos-universal.dmg) |
+| **Linux (x86_64)** | Portable `.AppImage` & Debian/Ubuntu `.deb` | [Infinibay-Client-linux-x86_64.AppImage](https://www.infinibay.net/downloads/client/latest/Infinibay-Client-linux-x86_64.AppImage) · [Ubuntu/Debian .deb](https://www.infinibay.net/downloads/client/latest/infinibay-client-linux-amd64.deb) |
+| **Verification** | SHA-256 Checksums | [SHA256SUMS.txt](https://www.infinibay.net/downloads/client/latest/SHA256SUMS.txt) · [GitHub Releases](https://github.com/Infinibay/infinigpu/releases) |
+
+<p align="center">
+  <img src="./docs/assets/employee-workspace.jpg" alt="1-Click InfiniGPU Launch from Infinibay /workspace" width="92%" />
+  <br />
+  <sub><em>1-click desktop launch via <code>infinibay://connect</code> links from the Infinibay <code>/workspace</code> portal directly into the native Rust viewer.</em></sub>
+</p>
 
 ## Components
 
 | Crate | Binary / Artifact | Role |
-|---|---|---|
-| `crates/infinigpu-host` | `infinigpu-host` | Host-side DMA-BUF capture, NVENC/VA-API hardware encoding, audio/mic, USB redirection, and Vulkan/CUDA RPC server |
-| `crates/infinigpu-client` | `infinigpu-client` (symlinked as `infinibay-client` on Linux) | **Infinibay Client** — native low-latency desktop viewer & launcher (GPUI + winit fallback) |
-| `crates/infinigpu-proto` | Library | Wire protocol, TLS, and URI parser (`infinibay://connect?...` + legacy `infinigpu://...`) |
+| :--- | :--- | :--- |
+| `crates/infinigpu-host` | `infinigpu-host` | Host-side DMA-BUF / HFB0 / Helios capture, NVENC / VA-API / `libx264` encoding, audio/mic, USB redirection, and Vulkan/CUDA RPC server |
+| `crates/infinigpu-client` | `infinigpu-client` (`infinibay-client` on Linux) | **Infinibay Client** — native low-latency desktop viewer & launcher (GPUI + winit fallback) |
+| `crates/infinigpu-proto` | Library | Wire protocol, TLS (`rustls`), HMAC ticket auth, and URI parser (`infinibay://connect?...` + legacy `infinigpu://...`) |
 | `crates/infinigpu-vk-icd` | Vulkan ICD | Guest Vulkan pass-through ICD |
 | `crates/infinigpu-cuda-proxy` | CUDA proxy | Guest CUDA forwarding library |
 
@@ -22,6 +54,9 @@ Infinibay Client registers:
 ## Local Development (Linux)
 
 ```bash
+# Run full workspace test suite (259 tests across all 5 crates)
+cargo test --locked --workspace -- --test-threads=2
+
 # Build and register Infinibay Client (symlinks ~/.local/bin/infinibay-client -> infinigpu-client)
 ./scripts/install-dev-client.sh
 
@@ -31,10 +66,10 @@ Infinibay Client registers:
 
 ## Release Artifacts
 
-Tagged releases (`client-v*.*.*`) publish:
-- Windows: `Infinibay-Client-<ver>-win-x64.exe`
+Tagged releases (`v*.*.*` / `client-v*.*.*`) publish:
+- Windows: `Infinibay-Client-<ver>-win-x64.exe` & `Infinibay-Client-<ver>-win-x64-portable.zip`
 - Debian/Ubuntu: `infinibay-client_<ver>_amd64.deb`
 - Linux portable: `Infinibay-Client-<ver>.AppImage`
 - macOS universal: `Infinibay-Client-<ver>.dmg`
 
-See [packaging/windows/README.md](./packaging/windows/README.md) for Windows signing, UsbDk bundling, and macOS notarization details, and the main repository at <https://github.com/infinibay/infinibay> for full deployment docs.
+See [packaging/windows/README.md](./packaging/windows/README.md) for Windows signing, UsbDk bundling, and macOS notarization details, and the main repository at <https://github.com/Infinibay/Infinibay> for full deployment docs.
