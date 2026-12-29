@@ -183,18 +183,21 @@ pub verified total def fixed16_all_zero_prefix?(hdr: FixedArray[UInt8, 16], pref
   true
 end
 
-# Pure zero-alloc SIMD-accelerated Annex-B start-code validator (`stats.rs::has_valid_annex_b`).
+# Pure zero-alloc freestanding SIMD-accelerated Annex-B start-code validator (`stats.rs::has_valid_annex_b`).
 # Matches `00 00 01 <nal>` or `00 00 00 01 <nal>` with at least 1 payload byte after the start code.
-# Fast-paths offset 0 (99.9% of NVENC/VA-API frames) and scans 16 bytes/iter via `u8x16` (`pcmpeqb`).
+# Fast-paths offset 0 (99.9% of NVENC/VA-API frames) and scans 16 bytes/iter via `u8x16` (`pcmpeqb`)
+# with zero runtime abort symbols (`nm -u` has 0 `dm_rt_*` refs in `--freestanding` mode).
 pub def has_valid_annex_b_bytes?(data: Bytes) -> Bool
   n = data.size
   return false if n < 4_u64
-  b0 = data.byte_at(0_u64)
-  b1 = data.byte_at(1_u64)
-  b2 = data.byte_at(2_u64)
+  ptr = data.as_ptr
+  return false if Ffi.null?(ptr)
+  b0 = Mem.volatile_read_u8(Ffi.ptr_add(ptr, 0))
+  b1 = Mem.volatile_read_u8(Ffi.ptr_add(ptr, 1))
+  b2 = Mem.volatile_read_u8(Ffi.ptr_add(ptr, 2))
   if b0 == 0_u8 && b1 == 0_u8
     return true if b2 == 1_u8
-    return true if n >= 5_u64 && b2 == 0_u8 && data.byte_at(3_u64) == 1_u8
+    return true if n >= 5_u64 && b2 == 0_u8 && Mem.volatile_read_u8(Ffi.ptr_add(ptr, 3)) == 1_u8
   end
 
   # Any valid start code ending with `0x01` at index `pos` requires `pos >= 2`, `pos + 1 < n`,
@@ -203,14 +206,15 @@ pub def has_valid_annex_b_bytes?(data: Bytes) -> Bool
   v_one = u8x16.splat(1_u8)
   mut pos: UInt64 = 2_u64
   while pos + 16_u64 <= limit
-    vec = u8x16.load(data.as_ptr, pos.to_i64)
+    vec = u8x16.load(ptr, pos.to_i64)
     mut mask = (vec == v_one).bitmask
     if mask != 0_u64
       mut bit: UInt64 = 0_u64
-      while mask != 0_u64
+      while mask != 0_u64 && bit < 16_u64
         if (mask & 1_u64) != 0_u64
           hit = pos + bit
-          if data.byte_at(hit - 2_u64) == 0_u8 && data.byte_at(hit - 1_u64) == 0_u8
+          if Mem.volatile_read_u8(Ffi.ptr_add(ptr, (hit - 2_u64).to_i64)) == 0_u8 &&
+             Mem.volatile_read_u8(Ffi.ptr_add(ptr, (hit - 1_u64).to_i64)) == 0_u8
             return true
           end
         end
@@ -221,7 +225,9 @@ pub def has_valid_annex_b_bytes?(data: Bytes) -> Bool
     pos += 16_u64
   end
   while pos < limit
-    if data.byte_at(pos) == 1_u8 && data.byte_at(pos - 2_u64) == 0_u8 && data.byte_at(pos - 1_u64) == 0_u8
+    if Mem.volatile_read_u8(Ffi.ptr_add(ptr, pos.to_i64)) == 1_u8 &&
+       Mem.volatile_read_u8(Ffi.ptr_add(ptr, (pos - 2_u64).to_i64)) == 0_u8 &&
+       Mem.volatile_read_u8(Ffi.ptr_add(ptr, (pos - 1_u64).to_i64)) == 0_u8
       return true
     end
     pos += 1_u64
