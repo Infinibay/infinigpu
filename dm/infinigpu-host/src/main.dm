@@ -587,10 +587,10 @@ def main
     when Some(hprs_srv)
       scope.spawn(take hprs_srv) do |mut srv|
         while srv.active?
+          _ = srv.wait_events!(20_i32)
           shared_state.lock! do |mut st|
             _ = srv.poll_once!(mut st)
           end
-          time.sleep_ms(4)
         end
       end
     when None

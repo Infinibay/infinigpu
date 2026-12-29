@@ -319,6 +319,29 @@ pub struct ConsumedJti
   expires_s: UInt64
 end
 
+# Latest Helios HPRS zero-copy GPU-to-GPU present slot published for a VM.
+# `dmabuf_fd` is non-owning (owned by `HprsServer`, dup'd by `NvencSession.import_hprs_surface!`).
+pub struct HprsLatestPresent
+  vm_id: String
+  surface_id: UInt64
+  image_index: UInt32
+  present_id: UInt64
+  width: UInt32
+  height: UInt32
+  stride: UInt32
+  vk_format: Int32
+  offset: UInt64
+  allocation_size: UInt64
+  dmabuf_fd: Int32
+  force_idr: Bool
+  present_seq: UInt64
+end
+
+struct VmWakeTarget
+  vm_id: String
+  wake_fd: Int32
+end
+
 # ============================================================================
 # Central HostState
 # ============================================================================
@@ -330,6 +353,9 @@ pub struct HostState
   vram_policies: Array[VmVramPolicy]
   session_tokens: Array[TrackedToken]
   consumed_jtis: Array[ConsumedJti]
+  hprs_presents: Array[HprsLatestPresent]
+  hprs_wake_targets: Array[VmWakeTarget]
+  hprs_present_seq: UInt64
   encoder_stats: hw.EncoderStatsSnapshot
   helios_present: HeliosPresentTelemetry
   host_vram_reserve_mb: UInt64
@@ -380,6 +406,9 @@ impl HostState
       vram_policies: Array[VmVramPolicy].new,
       session_tokens: Array[TrackedToken].new,
       consumed_jtis: Array[ConsumedJti].new,
+      hprs_presents: Array[HprsLatestPresent].new,
+      hprs_wake_targets: Array[VmWakeTarget].new,
+      hprs_present_seq: 0_u64,
       encoder_stats: hw.EncoderStatsSnapshot.empty,
       helios_present: HeliosPresentTelemetry.empty,
       host_vram_reserve_mb: host_vram_reserve_mb,
@@ -594,6 +623,132 @@ impl HostState
     if using_nvenc && @encoder_stats.nvenc_encoders > 0_u32
       @encoder_stats.nvenc_encoders -= 1_u32
     end
+  end
+
+  pub def register_vm_wake_fd!(vm_id: StrView, wake_fd: Int32)
+    return if wake_fd < 0_i32
+    @hprs_wake_targets.push!(VmWakeTarget.new(vm_id: vm_id.to_string, wake_fd: wake_fd))
+  end
+
+  pub def unregister_vm_wake_fd!(wake_fd: Int32)
+    mut kept = Array[VmWakeTarget].new
+    for i in 0...@hprs_wake_targets.size.to_i64
+      t = @hprs_wake_targets[i]
+      if t.wake_fd != wake_fd
+        kept.push!(VmWakeTarget.new(vm_id: t.vm_id.clone, wake_fd: t.wake_fd))
+      end
+    end
+    @hprs_wake_targets = kept
+  end
+
+  pub def wake_fds_for_vm(vm_id: StrView) -> Array[Int32]
+    mut out = Array[Int32].new
+    for i in 0...@hprs_wake_targets.size.to_i64
+      if @hprs_wake_targets[i].vm_id == vm_id
+        out.push!(@hprs_wake_targets[i].wake_fd)
+      end
+    end
+    out
+  end
+
+  pub def publish_hprs_present!(
+    vm_id: StrView,
+    surface_id: UInt64,
+    image_index: UInt32,
+    present_id: UInt64,
+    width: UInt32,
+    height: UInt32,
+    stride: UInt32,
+    vk_format: Int32,
+    offset: UInt64,
+    allocation_size: UInt64,
+    dmabuf_fd: Int32,
+    force_idr: Bool
+  ) -> UInt64
+    @hprs_present_seq += 1_u64
+    seq = @hprs_present_seq
+    for i in 0...@hprs_presents.size.to_i64
+      if @hprs_presents[i].vm_id == vm_id
+        @hprs_presents[i].surface_id = surface_id
+        @hprs_presents[i].image_index = image_index
+        @hprs_presents[i].present_id = present_id
+        @hprs_presents[i].width = width
+        @hprs_presents[i].height = height
+        @hprs_presents[i].stride = stride
+        @hprs_presents[i].vk_format = vk_format
+        @hprs_presents[i].offset = offset
+        @hprs_presents[i].allocation_size = allocation_size
+        @hprs_presents[i].dmabuf_fd = dmabuf_fd
+        @hprs_presents[i].force_idr = force_idr
+        @hprs_presents[i].present_seq = seq
+        return seq
+      end
+    end
+    @hprs_presents.push!(HprsLatestPresent.new(
+      vm_id: vm_id.to_string,
+      surface_id: surface_id,
+      image_index: image_index,
+      present_id: present_id,
+      width: width,
+      height: height,
+      stride: stride,
+      vk_format: vk_format,
+      offset: offset,
+      allocation_size: allocation_size,
+      dmabuf_fd: dmabuf_fd,
+      force_idr: force_idr,
+      present_seq: seq
+    ))
+    seq
+  end
+
+  pub def clear_hprs_surface!(surface_id: UInt64)
+    mut kept = Array[HprsLatestPresent].new
+    for i in 0...@hprs_presents.size.to_i64
+      p = @hprs_presents[i]
+      if p.surface_id != surface_id
+        kept.push!(HprsLatestPresent.new(
+          vm_id: p.vm_id.clone,
+          surface_id: p.surface_id,
+          image_index: p.image_index,
+          present_id: p.present_id,
+          width: p.width,
+          height: p.height,
+          stride: p.stride,
+          vk_format: p.vk_format,
+          offset: p.offset,
+          allocation_size: p.allocation_size,
+          dmabuf_fd: p.dmabuf_fd,
+          force_idr: p.force_idr,
+          present_seq: p.present_seq
+        ))
+      end
+    end
+    @hprs_presents = kept
+  end
+
+  pub def latest_hprs_present(vm_id: StrView, after_seq: UInt64) -> Option[HprsLatestPresent]
+    for i in 0...@hprs_presents.size.to_i64
+      p = @hprs_presents[i]
+      if p.vm_id == vm_id && p.present_seq > after_seq && p.dmabuf_fd >= 0_i32 && p.allocation_size > 0_u64
+        return Some(HprsLatestPresent.new(
+          vm_id: p.vm_id.clone,
+          surface_id: p.surface_id,
+          image_index: p.image_index,
+          present_id: p.present_id,
+          width: p.width,
+          height: p.height,
+          stride: p.stride,
+          vk_format: p.vk_format,
+          offset: p.offset,
+          allocation_size: p.allocation_size,
+          dmabuf_fd: p.dmabuf_fd,
+          force_idr: p.force_idr,
+          present_seq: p.present_seq
+        ))
+      end
+    end
+    None
   end
 
   pub def resolve_gpu_for_render_node(render_node: Option[String], fallback_index: Option[UInt32]) -> UInt32

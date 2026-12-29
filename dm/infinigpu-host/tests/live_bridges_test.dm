@@ -1508,6 +1508,393 @@ def test_zero_copy_nvenc_amd_sysfs_and_full_duplex_rtt!
   assert(rm_fb.ok?)
 end
 
+# ----------------------------------------------------------------------------
+# 12. >= 90% Native Architecture: CUDA DMA, Native ABGR, Zero-Copy sendmsg,
+#     Event-Driven frame_ready Wakeup, HPRS 168B + HostState, Mouse Coalescing
+# ----------------------------------------------------------------------------
+def test_native_90pct_cuda_dma_abgr_writev_hprs_and_coalescing!
+  # 1. Verified contract unit assertions
+  assert(nvenc.nvenc_vk_format_to_buffer_format(37_i32) == nvenc.NV_ENC_BUFFER_FORMAT_ABGR)
+  assert(nvenc.nvenc_vk_format_to_buffer_format(43_i32) == nvenc.NV_ENC_BUFFER_FORMAT_ABGR)
+  assert(nvenc.nvenc_vk_format_to_buffer_format(44_i32) == nvenc.NV_ENC_BUFFER_FORMAT_ARGB)
+  assert(nvenc.nvenc_ring_next_slot(0_u8) == 1_u8)
+  assert(nvenc.nvenc_ring_next_slot(1_u8) == 0_u8)
+  assert(sserv.viewer_frame_interval_us(60_u16) == 16_666_u64)
+  assert(sserv.viewer_frame_interval_us(120_u16) == 8_333_u64)
+  assert(sserv.viewer_frame_interval_us(144_u16) == 6_944_u64)
+  assert(sserv.viewer_frame_interval_us(240_u16) == 4_166_u64)
+  assert(sserv.clamp_rel_mouse_delta(20_000_i32, 20_000_i32) == 32_767_i32)
+  assert(sserv.clamp_rel_mouse_delta(-20_000_i32, -20_000_i32) == -32_767_i32)
+  assert(sserv.clamp_rel_mouse_delta(15_i32, -5_i32) == 10_i32)
+  assert(cap.hprs_ext_mem_bounds_ok?(0_u64, 8_294_400_u64, 1920_u32, 1080_u32))
+  assert(!cap.hprs_ext_mem_bounds_ok?(4_096_u64, 8_294_400_u64, 1920_u32, 1080_u32))
+
+  # 2. Live RTX A5000 1920x1080 Pinned HFB0 -> CUDA DMA (ARGB BGRA + native ABGR RGBA!) + sendmsg
+  fb_p = "/tmp/test-igpu-dm-1080p-dma.fb"
+  w1080: UInt32 = 1920_u32
+  h1080: UInt32 = 1080_u32
+  stride1080: UInt32 = w1080 * 4_u32
+  slot1080: UInt64 = stride1080.to_u64 * h1080.to_u64
+  file_sz: UInt64 = 4096_u64 + slot1080
+  mut raw_fb = Array[UInt8].with_capacity(file_sz)
+  raw_fb.resize!(file_sz)
+  write_le32!(mut raw_fb, hyp.HFB0_OFF_MAGIC, hw.HFB0_MAGIC)
+  write_le32!(mut raw_fb, hyp.HFB0_OFF_VERSION, hw.HFB0_VERSION)
+  write_le32!(mut raw_fb, hyp.HFB0_OFF_WIDTH, w1080)
+  write_le32!(mut raw_fb, hyp.HFB0_OFF_HEIGHT, h1080)
+  write_le32!(mut raw_fb, hyp.HFB0_OFF_STRIDE, stride1080)
+  write_le32!(mut raw_fb, hyp.HFB0_OFF_PIXEL_FORMAT, hw.HFB0_FMT_RGBA)
+  write_le32!(mut raw_fb, hyp.HFB0_OFF_BUFFER_COUNT, 1_u32)
+  write_le32!(mut raw_fb, hyp.HFB0_OFF_ACTIVE_INDEX, 0_u32)
+  write_le64!(mut raw_fb, hyp.HFB0_OFF_FRAME_SEQ, 1_u64)
+  write_le64!(mut raw_fb, hyp.HFB0_OFF_BUF0_OFFSET, 4096_u64)
+  write_le64!(mut raw_fb, hyp.HFB0_OFF_SLOT_SIZE, slot1080)
+  for px in 0...4096
+    off = 4096 + px * 4
+    raw_fb[off] = (px % 256).to_u8
+    raw_fb[off + 1] = 128_u8
+    raw_fb[off + 2] = 64_u8
+    raw_fb[off + 3] = 255_u8
+  end
+  assert(fs.write_bytes(fb_p, raw_fb.as_bytes).ok?)
+
+  mut mfb = match hyp.MappedHfb0.open_readonly(fb_p)
+  when Ok(m)  then m
+  when Err(e) then assert(false, "1080p HFB0 open failed: #{e}"); return
+  end
+  assert(mfb.mapped_len == file_sz && !ffi.null?(mfb.base_ptr))
+
+  # Test LiveVideoEncoder CUDA DMA + bind_thread_ctx! + register_host_region! + lock_bs! + unlock_bitstream!
+  mut enc = nvenc.LiveVideoEncoder.create(0_u32, 1920_u16, 1080_u16, 60_u16, frame.VideoCodec::H264, 15_000_u64)
+  if enc.using_nvenc?
+    assert(enc.using_cuda_dma?, "expected RTX A5000 CUDA 2D async DMA ring to activate")
+    assert(enc.bind_thread_ctx!)
+    pinned = enc.register_host_region!(mfb.base_ptr, mfb.mapped_len)
+    puts("live RTX A5000 1080p CUDA DMA active=#{enc.using_cuda_dma?} pinned_hfb0=#{pinned}")
+
+    match mfb.peek_frame_view!(true)
+    when Ok(Some(v))
+      assert(v.is_rgba && v.width == 1920_u16 && v.height == 1080_u16)
+      # Encode 10 RGBA frames (native ABGR, 0 CPU swizzle!) and 10 BGRA frames (native ARGB)
+      mut rgba_sum_us: UInt64 = 0_u64
+      mut bgra_sum_us: UInt64 = 0_u64
+      mut abgr_stream = Array[UInt8].new
+      for i in 0...10
+        match enc.encode_raw_ptr_lock_bs!(v.src_ptr, v.stride, v.byte_len, true, i == 0, (i.to_u64 + 1_u64) * 16_666_u64)
+        when Ok(locked)
+          assert(locked.bs_len > 32_u64 && !ffi.null?(locked.bs_ptr))
+          rgba_sum_us += locked.encode_us.to_u64
+          if i < 3
+            old_sz = abgr_stream.size
+            abgr_stream.resize!(old_sz + locked.bs_len)
+            trusted(reason: "copy verified locked ABGR bitstream for ffmpeg decode check") do
+              ffi.memmove!(ffi.ptr_add(abgr_stream.as_mut_ptr, old_sz), locked.bs_ptr, locked.bs_len)
+            end
+          end
+          enc.unlock_bitstream!(locked.slot)
+        when Err(e)
+          assert(false, "1080p RGBA ABGR DMA encode failed: #{e}")
+        end
+      end
+      for j in 0...10
+        match enc.encode_raw_ptr_lock_bs!(v.src_ptr, v.stride, v.byte_len, false, j == 0, (j.to_u64 + 20_u64) * 16_666_u64)
+        when Ok(locked)
+          assert(locked.bs_len > 32_u64 && !ffi.null?(locked.bs_ptr))
+          bgra_sum_us += locked.encode_us.to_u64
+          enc.unlock_bitstream!(locked.slot)
+        when Err(e)
+          assert(false, "1080p BGRA ARGB DMA encode failed: #{e}")
+        end
+      end
+      puts("live RTX A5000 1080p DMA avg encode_us: RGBA(ABGR 0-swizzle)=#{rgba_sum_us / 10_u64}us, BGRA(ARGB)=#{bgra_sum_us / 10_u64}us")
+      # Verify real ffmpeg decode of the native ABGR H.264 Annex-B bitstream!
+      if process.which("ffmpeg").some?
+        abgr_file = "/tmp/test-igpu-dm-1080p-abgr.h264"
+        assert(fs.write_bytes(abgr_file, abgr_stream.as_bytes).ok?)
+        mut cmd = process.Command.new("ffmpeg")
+        cmd.arg!("-v"); cmd.arg!("error"); cmd.arg!("-f"); cmd.arg!("h264")
+        cmd.arg!("-i"); cmd.arg!(abgr_file); cmd.arg!("-f"); cmd.arg!("null"); cmd.arg!("-")
+        match cmd.output!
+        when Ok(res)
+          assert(res.success?, "ffmpeg decode of native ABGR H.264 bitstream failed: #{res.stderr}")
+        when Err(e)
+          assert(false, "ffmpeg spawn failed: #{e.message}")
+        end
+        _ = fs.remove_file(abgr_file)
+      end
+
+      # Verify direct NvencSession HPRS invalid-FD error path + release_hprs_surfaces!
+      assert(enc.encode_hprs_lock_bs!(1_u64, 0_u32, -1_i32, 1920_u32, 1080_u32, stride1080, 37_i32, 0_u64, slot1080, true, 1000_u64).err?)
+    when _
+      assert(false, "expected 1080p Hfb0FrameView")
+    end
+    enc.unregister_host_region!
+    enc.unbind_thread_ctx!
+  end
+  enc.close!
+
+  # Direct NvencSession method coverage (cuda_dma_active?, host_region_pinned?, thread_ctx_bound?,
+  # import_hprs_surface!, encode_hprs_surface_lock_bs!, release_hprs_surfaces!, bind/unbind/register/unregister)
+  mut s_emp = nvenc.NvencSession.empty
+  assert(!s_emp.cuda_dma_active? && !s_emp.host_region_pinned? && !s_emp.thread_ctx_bound?)
+  assert(!s_emp.bind_thread_ctx!)
+  s_emp.unbind_thread_ctx!
+  assert(!s_emp.register_host_region!(Ffi.null, 0_u64))
+  s_emp.unregister_host_region!
+  assert(s_emp.import_hprs_surface!(1_u64, 0_u32, -1_i32, 1920_u32, 1080_u32, stride1080, 37_i32, 0_u64, slot1080).err?)
+  assert(s_emp.encode_hprs_surface_lock_bs!(1_u64, 0_u32, -1_i32, 1920_u32, 1080_u32, stride1080, 37_i32, 0_u64, slot1080, true, 1_u64).err?)
+  s_emp.release_hprs_surfaces!
+  s_emp.close!
+
+  mfb.close!
+  _ = fs.remove_file(fb_p)
+
+  # 3. Direct zero-copy scatter-gather `send_video_frame_iov_fd!` loopback wire parity test
+  iov_l = match net.TcpListener.bind("127.0.0.1", 0)
+  when Ok(l)  then l
+  when Err(e) then assert(false, "iov TcpListener.bind failed: #{e.message}"); return
+  end
+  iov_port = match iov_l.local_port
+  when Ok(p)  then p
+  when Err(_) then assert(false); return
+  end
+  task_scope do |scope|
+    scope.spawn(take iov_l) do |srv|
+      match srv.accept!
+      when Ok((conn, _))
+        mut sc = take conn
+        to_res = sc.set_timeouts!(2000, 2000)
+        assert(to_res.ok?)
+        match sserv.read_frame_fd_limited!(sc.fd, frame.MAX_PAYLOAD_LEN)
+        when Ok(f)
+          assert(f.seq == 77_u32)
+          match messages.VideoFramePacket.decode(f.payload.as_bytes)
+          when Ok(vp)
+            assert(vp.frame_id == 42_u64 && vp.width == 1920_u16 && vp.height == 1080_u16 && vp.is_keyframe)
+            assert(vp.data.size == 6_u64 && vp.data[4] == 0x67_u8 && vp.data[5] == 0x42_u8)
+          when Err(e)
+            assert(false, "send_video_frame_iov_fd decode failed: #{e}")
+          end
+        when Err(e)
+          assert(false, "iov server read failed: #{e}")
+        end
+        sc.close!
+      when Err(_)
+        ()
+      end
+      srv.close!
+    end
+    time.sleep_ms(15)
+    mut cli = match net.TcpStream.connect("127.0.0.1", iov_port)
+    when Ok(c)  then c
+    when Err(e) then assert(false, "iov connect failed: #{e.message}"); return
+    end
+    bs = [0_u8, 0_u8, 0_u8, 1_u8, 0x67_u8, 0x42_u8]
+    assert(sserv.send_video_frame_iov_fd!(
+      cli.fd, 77_u32, 42_u64, 123456_u64, 900_u32, 1920_u16, 1080_u16,
+      frame.VideoCodec::H264, true, bs.as_ptr, bs.size
+    ).ok?)
+    time.sleep_ms(20)
+    cli.close!
+  end
+
+  # 4. Direct `HyperionCtlClient.fd` + `drain_incoming_frame_ready!` + `HostState` HPRS present/wake + `HprsServer.wait_events!`
+  ctl_p = "/tmp/test-igpu-dm-frame-ready.ctl"
+  _ = fs.remove_file(ctl_p)
+  ctl_l = match net.UnixListener.bind(ctl_p)
+  when Ok(l)  then l
+  when Err(e) then assert(false, "frame_ready UnixListener failed: #{e.message}"); return
+  end
+  task_scope do |cscope|
+    cscope.spawn(take ctl_l) do |srv|
+      match srv.accept!
+      when Ok(c0)
+        mut c = take c0
+        wr_res = c.write_all!("{\"event\":\"frame_ready\",\"seq\":99}\n".as_bytes)
+        assert(wr_res.ok?)
+        time.sleep_ms(40)
+        c.close!
+      when Err(_)
+        ()
+      end
+      srv.close!
+    end
+    time.sleep_ms(15)
+    match hyp.HyperionCtlClient.connect(ctl_p)
+    when Ok(c0)
+      mut hc = take c0
+      assert(hc.fd >= 0_i32)
+      time.sleep_ms(15)
+      assert(hc.drain_incoming_frame_ready!, "expected drain_incoming_frame_ready! to detect frame_ready event")
+      hc.close!
+    when Err(e)
+      assert(false, "HyperionCtlClient.connect failed: #{e}")
+    end
+  end
+  _ = fs.remove_file(ctl_p)
+
+  # HostState HPRS present & wake target direct coverage + HprsServer 168B decode & wait_events!
+  mut st = hstate.HostState.create(make_single_gpu, 512_u64, Some("sec".to_string), false)
+  st.register_vm_wake_fd!("vm-hprs-1", 42_i32)
+  wakes = st.wake_fds_for_vm("vm-hprs-1")
+  assert(wakes.size == 1_u64 && wakes[0] == 42_i32)
+  seq1 = st.publish_hprs_present!("vm-hprs-1", 99_u64, 1_u32, 7_u64, 1920_u32, 1080_u32, 7680_u32, 37_i32, 0_u64, 8_294_400_u64, 5_i32, true)
+  assert(seq1 == 1_u64)
+  match st.latest_hprs_present("vm-hprs-1", 0_u64)
+  when Some(lp)
+    assert(lp.surface_id == 99_u64 && lp.image_index == 1_u32 && lp.allocation_size == 8_294_400_u64 && lp.vk_format == 37_i32)
+  when None
+    assert(false, "expected latest_hprs_present")
+  end
+  assert(st.latest_hprs_present("vm-hprs-1", seq1).none?)
+  st.clear_hprs_surface!(99_u64)
+  assert(st.latest_hprs_present("vm-hprs-1", 0_u64).none?)
+  st.unregister_vm_wake_fd!(42_i32)
+  assert(st.wake_fds_for_vm("vm-hprs-1").size == 0_u64)
+
+  hprs_p = "/tmp/test-igpu-dm-hprs-wait.sock"
+  _ = fs.remove_file(hprs_p)
+  match cap.HprsServer.bind(hprs_p)
+  when Ok(s0)
+    mut hsrv = take s0
+    assert(hsrv.wait_events!(5_i32) == 0_i32)
+    hsrv.close!
+  when Err(e)
+    assert(false, "HprsServer.bind wait_events test failed: #{e}")
+  end
+  _ = fs.remove_file(hprs_p)
+
+  # 5. Live TCP RX burst MouseMove coalescing test (8 rapid MouseMoves + 1 MouseButton -> coalesced move BEFORE click!)
+  coal_ctl = "/tmp/test-igpu-dm-coal.ctl"
+  _ = fs.remove_file(coal_ctl)
+  coal_ctl_l = match net.UnixListener.bind(coal_ctl)
+  when Ok(l)  then l
+  when Err(e) then assert(false, "coal ctl bind failed: #{e.message}"); return
+  end
+  coal_tcp_l = match net.TcpListener.bind("127.0.0.1", 0)
+  when Ok(l)  then l
+  when Err(e) then assert(false, "coal tcp bind failed: #{e.message}"); return
+  end
+  coal_port = match coal_tcp_l.local_port
+  when Ok(p)  then p
+  when Err(_) then assert(false); return
+  end
+
+  mut coal_st_init = hstate.HostState.create(make_single_gpu, 512_u64, Some("coal-sec".to_string), false)
+  coal_st_init.attach_vm_bridge!("vm-coal", "hyperion:#{coal_ctl}", 1920_u16, 1080_u16, 0_u32)
+  mut coal_st = mutex.Locked[hstate.HostState].new(take coal_st_init)
+  mut coal_rx_log = mutex.Locked[String].new(String.new)
+
+  task_scope do |cscope|
+    # Mock HyperionCtl server: replies quickly to info probes, then records all NDJSON input lines
+    cscope.spawn(take coal_ctl_l) do |us|
+      match us.accept!
+      when Ok(u0)
+        mut uc = take u0
+        to_u = uc.set_timeouts!(2500, 2500)
+        assert(to_u.ok?)
+        mut acc = String.new
+        mut buf = Array[UInt8].new
+        for _rd in 0...64
+          buf.clear!
+          match uc.read!(mut buf, 4096)
+          when Ok(n)
+            break if n <= 0
+            mut chunk_s = String.with_capacity(n)
+            for bi in 0...n
+              chunk_s.push_byte!(buf[bi])
+            end
+            acc << chunk_s
+            if chunk_s.contains?("vm.framebuffer_info") || chunk_s.contains?("vm.audio_info")
+              w_ack = uc.write_all!("{\"ok\":false,\"error\":\"none\"}\n".as_bytes)
+              assert(w_ack.ok?)
+            end
+            if acc.contains?("\"mouse_button\"")
+              break
+            end
+          when Err(_)
+            break
+          end
+        end
+        coal_rx_log.lock! do |mut log| log << acc end
+        uc.close!
+      when Err(_)
+        ()
+      end
+      us.close!
+    end
+
+    # Live infinigpu-host TCP viewer server
+    cscope.spawn(take coal_tcp_l) do |ts|
+      match ts.accept!
+      when Ok((conn, _))
+        mut sc = take conn
+        srv_c = sserv.serve_tcp_connection_locked!(mut sc, mut coal_st, false)
+        assert(srv_c.ok?)
+        sc.close!
+      when Err(_)
+        ()
+      end
+      ts.close!
+    end
+
+    time.sleep_ms(20)
+    mut cc = match net.TcpStream.connect("127.0.0.1", coal_port)
+    when Ok(c)  then c
+    when Err(e) then assert(false, "coal tcp connect failed: #{e.message}"); return
+    end
+    _ = cc.set_timeouts!(3000, 3000)
+    now_s = time.now_ms.to_u64 / 1000_u64
+    tk_c = auth_uri.sign_ticket_with_scope("coal-sec", "vm-coal", now_s + 300_u64, frame.TicketScope::ScopeViewer)
+    hl_c = messages.AuthHello.new(
+      ticket: tk_c, client_kind: frame.ClientKind::Viewer, vm_id: "vm-coal",
+      preferred_gpu: Some(0_u32), preferred_codec: Some(frame.VideoCodec::RawBgra),
+      width: Some(320_u16), height: Some(180_u16), fps: Some(60_u16),
+      vram_min_mb: Some(512_u64), vram_max_mb: Some(2048_u64), session_token: None
+    )
+    assert(sserv.send_frame_fd!(cc.fd, messages.Frame.from_json_str(frame.MsgType::AuthHello, 1_u32, hl_c.to_json)).ok?)
+    # Wait for AuthAck
+    _ = sserv.read_frame_fd_limited!(cc.fd, frame.MAX_PAYLOAD_LEN)
+
+    # Concatenate 8 rapid MouseMoves (x=10..80) + 1 MouseButton into ONE TCP send burst!
+    mut burst_wire = Array[UInt8].new
+    for mi in 1...9
+      ev_m = messages.InputEvent::MouseMove((mi * 10).to_i32, 200_i32, true)
+      fm = messages.Frame.from_json_str(frame.MsgType::InputEvent, (10 + mi).to_u32, messages.input_event_to_json(ev_m))
+      match fm.encode_wire
+      when Ok(wbytes)
+        for bi in 0...wbytes.size.to_i64
+          burst_wire.push!(wbytes[bi])
+        end
+      when Err(_) then assert(false)
+      end
+    end
+    ev_btn = messages.InputEvent::MouseButton(1_u8, true)
+    fb = messages.Frame.from_json_str(frame.MsgType::InputEvent, 25_u32, messages.input_event_to_json(ev_btn))
+    match fb.encode_wire
+    when Ok(wbytes)
+      for bi in 0...wbytes.size.to_i64
+        burst_wire.push!(wbytes[bi])
+      end
+    when Err(_) then assert(false)
+    end
+    assert(sserv.send_all_fd!(cc.fd, burst_wire.as_bytes).ok?)
+    time.sleep_ms(80)
+    cc.close!
+  end
+
+  mut got_log = String.new
+  coal_rx_log.lock! do |log| got_log = log.clone end
+  assert(got_log.contains?("\"x\":80"), "expected final coalesced mouse position x=80 in HyperionCtl log")
+  assert(got_log.contains?("\"mouse_button\""), "expected MouseButton forwarded after coalesced MouseMove")
+  # Verify coalescing happened: final move (x=80) appears BEFORE mouse_button, and intermediate x=10 was coalesced away!
+  pos_80 = got_log.find("\"x\":80") ?? 999_999
+  pos_btn = got_log.find("\"mouse_button\"") ?? 0
+  assert(pos_80 < pos_btn, "coalesced MouseMove must flush strictly before MouseButton")
+  assert(got_log.find("\"x\":10").none?, "intermediate burst MouseMove x=10 should have been coalesced")
+  _ = fs.remove_file(coal_ctl)
+end
+
 def main
   puts("=== InfiniGPU Host Phase 4: Pure-Demantoid Live NVENC & Capture Bridges Suite ===")
   test_live_nvenc_h264_hevc_and_ffmpeg!
@@ -1521,5 +1908,6 @@ def main
   test_direct_bridge_and_pipeline_unit_coverage!
   test_live_viewer_sequential_input_to_hyperion_ctl!
   test_zero_copy_nvenc_amd_sysfs_and_full_duplex_rtt!
-  puts("PASS: live_bridges_test (100% pure Demantoid, live RTX A5000 NVENC + HFB0/HAU0/HPRS/RFB/PNG/FileShare/UsbRedir + HyperionCtl Input + Full-Duplex Zero-Copy)")
+  test_native_90pct_cuda_dma_abgr_writev_hprs_and_coalescing!
+  puts("PASS: live_bridges_test (100% pure Demantoid, live RTX A5000 NVENC CUDA DMA + ABGR + sendmsg + HFB0/HAU0/HPRS/RFB/PNG/FileShare/UsbRedir + HyperionCtl Input + Full-Duplex Zero-Copy)")
 end

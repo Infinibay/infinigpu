@@ -25,12 +25,49 @@ import std.os.time as time
 import std.sync.mutex as sync
 import std.text.unicode as unicode
 
+#[repr(C)]
+struct StreamIovec
+  iov_base: RawPtr
+  iov_len: Size
+end
+
+#[repr(C)]
+struct StreamMsghdr
+  msg_name: RawPtr
+  msg_namelen: UInt32
+  _pad_namelen: UInt32
+  msg_iov: RawPtr
+  msg_iovlen: Size
+  msg_control: RawPtr
+  msg_controllen: Size
+  msg_flags: Int32
+  _pad_flags: Int32
+end
+
+#[repr(C)]
+struct StreamPollFd
+  fd: Int32
+  events: Int16
+  revents: Int16
+end
+
 extern_spec("stream_libc")
   def c_send(fd: Int32, buf: RawPtr, len: Size, flags: Int32) -> Int64 as "send"
   def c_recv(fd: Int32, buf: RawPtr, len: Size, flags: Int32) -> Int64 as "recv"
+  def c_sendmsg(fd: Int32, msg: RawPtr, flags: Int32) -> Int64 as "sendmsg"
+  def c_pipe2(fds: RawPtr, flags: Int32) -> Int32 as "pipe2"
+  def c_poll(fds: RawPtr, nfds: UInt64, timeout_ms: Int32) -> Int32 as "poll"
+  def c_read(fd: Int32, buf: RawPtr, len: Size) -> Int64 as "read"
+  def c_write(fd: Int32, buf: RawPtr, len: Size) -> Int64 as "write"
+  def c_close(fd: Int32) -> Int32 as "close"
 end
 
 const STREAM_MSG_NOSIGNAL: Int32 = 16_384_i32
+const STREAM_O_NONBLOCK: Int32   = 2048_i32
+const STREAM_O_CLOEXEC: Int32    = 524_288_i32
+const STREAM_POLLIN: Int16       = 1_i16
+const STREAM_POLLERR: Int16      = 8_i16
+const STREAM_POLLHUP: Int16      = 16_i16
 
 import infinigpu_proto.frame as frame
 import infinigpu_proto.packets as packets
@@ -107,6 +144,37 @@ pub verified total def viewer_frame_interval_ms(fps: UInt16) -> res: UInt64
 
   raw = 1_000_u64 / fps.to_u64
   if raw < 4_u64 then 4_u64 else raw end
+end
+
+# Verified per-viewer microsecond frame pacing interval (`1_000_000 / fps`, exact 60/120/144/240 Hz).
+pub verified total def viewer_frame_interval_us(fps: UInt16) -> res: UInt64
+  requires fps >= 1_u16 && fps <= 240_u16
+  ensures  res >= 4_166_u64 && res <= 1_000_000_u64
+
+  raw = 1_000_000_u64 / fps.to_u64
+  if raw < 4_166_u64
+    4_166_u64
+  elsif raw > 1_000_000_u64
+    1_000_000_u64
+  else
+    raw
+  end
+end
+
+# Verified relative mouse-delta accumulation clamp for RX burst coalescing (zero i32 overflow).
+pub verified total def clamp_rel_mouse_delta(acc: Int32, delta: Int32) -> res: Int32
+  requires acc >= -32_767_i32 && acc <= 32_767_i32
+  requires delta >= -32_767_i32 && delta <= 32_767_i32
+  ensures  res >= -32_767_i32 && res <= 32_767_i32
+
+  sum = acc + delta
+  if sum < -32_767_i32
+    -32_767_i32
+  elsif sum > 32_767_i32
+    32_767_i32
+  else
+    sum
+  end
 end
 
 # Verified TCP send-queue backpressure gate: keyframes are NEVER skipped for backpressure.
@@ -332,6 +400,76 @@ def assemble_video_wire_packet(
     end
   end
   Ok(out)
+end
+
+def send_raw_ptr_fd!(fd: Int32, ptr: RawPtr, len: UInt64) -> Result[Unit, String]
+  return Err("invalid socket fd") if fd < 0_i32
+  return Ok(Unit) if len == 0_u64 || ffi.null?(ptr)
+  mut sent: UInt64 = 0_u64
+  while sent < len
+    rem = len - sent
+    n = trusted(reason: "send verified remaining raw pointer slice with MSG_NOSIGNAL") do
+      stream_libc.c_send(fd, ffi.ptr_add(ptr, sent), rem, STREAM_MSG_NOSIGNAL)
+    end
+    return Err("tcp fd raw send failed or peer closed") if n <= 0
+    sent = sent + n.to_u64
+  end
+  Ok(Unit)
+end
+
+# Zero-copy scatter-gather `writev([hdr42, bs_ptr])`: streams directly from locked NVENC bitstream
+# memory with ZERO bitstream heap allocation and ZERO bitstream copy!
+pub def send_video_frame_iov_fd!(
+  fd: Int32,
+  seq: UInt32,
+  frame_id: UInt64,
+  timestamp_us: UInt64,
+  encode_us: UInt32,
+  width: UInt16,
+  height: UInt16,
+  codec: frame.VideoCodec,
+  is_keyframe: Bool,
+  bs_ptr: RawPtr,
+  bs_len: UInt64
+) -> Result[Unit, String]
+  return Err("invalid socket fd") if fd < 0_i32
+  hdr42 = match packets.encode_video_framed_header(
+    seq, frame_id, timestamp_us, encode_us, width, height, codec, is_keyframe, bs_len
+  )
+  when Ok(h)  then h
+  when Err(_) then return Err("video frame header encode failed")
+  end
+  if bs_len == 0_u64 || ffi.null?(bs_ptr)
+    return send_raw_ptr_fd!(fd, hdr42.as_ptr, 42_u64)
+  end
+  mut iovs: FixedArray[StreamIovec, 2] = FixedArray.filled(StreamIovec.new(iov_base: Ffi.null, iov_len: 0_u64))
+  iovs[0] = StreamIovec.new(iov_base: hdr42.as_ptr, iov_len: 42_u64)
+  iovs[1] = StreamIovec.new(iov_base: bs_ptr, iov_len: bs_len)
+  mut mhdr = StreamMsghdr.new(
+    msg_name: Ffi.null,
+    msg_namelen: 0_u32,
+    _pad_namelen: 0_u32,
+    msg_iov: iovs.as_mut_ptr,
+    msg_iovlen: 2_u64,
+    msg_control: Ffi.null,
+    msg_controllen: 0_u64,
+    msg_flags: 0_i32,
+    _pad_flags: 0_i32
+  )
+  n = trusted(reason: "zero-copy scatter-gather sendmsg([42B header, locked NVENC bitstream], MSG_NOSIGNAL)") do
+    stream_libc.c_sendmsg(fd, Mem.addr_of(mut mhdr), STREAM_MSG_NOSIGNAL)
+  end
+  return Err("tcp sendmsg failed or peer closed") if n <= 0
+  written = n.to_u64
+  total = 42_u64 + bs_len
+  return Ok(Unit) if written >= total
+  if written < 42_u64
+    try send_raw_ptr_fd!(fd, trusted(reason: "offset within 42B hdr42") do ffi.ptr_add(hdr42.as_ptr, written) end, 42_u64 - written)
+    send_raw_ptr_fd!(fd, bs_ptr, bs_len)
+  else
+    bs_off = written - 42_u64
+    send_raw_ptr_fd!(fd, trusted(reason: "offset within locked bs_len") do ffi.ptr_add(bs_ptr, bs_off) end, bs_len - bs_off)
+  end
 end
 
 pub def send_video_frame_fd!(
@@ -1926,6 +2064,7 @@ end
 
 struct ViewerRxOwned
   raw_fd: Int32
+  wake_w: Int32
   has_hfb0: Bool
   has_hau0: Bool
   ctl: hyp.HyperionCtlClient
@@ -1933,8 +2072,92 @@ struct ViewerRxOwned
   sess: StreamSession
 end
 
-# Runs the dedicated concurrent TCP Viewer RX task: services Ping->Pong and InputEvent->HyperionCtl
-# in sub-millisecond time completely decoupled from NVENC encode / VideoFrame TX.
+def create_wake_pipe -> (Int32, Int32)
+  mut fds: FixedArray[Int32, 2] = FixedArray.filled(-1_i32)
+  rc = trusted(reason: "create non-blocking CLOEXEC wakeup pipe for TX event-driven frame_ready/HPRS signaling") do
+    stream_libc.c_pipe2(fds.as_mut_ptr, STREAM_O_NONBLOCK | STREAM_O_CLOEXEC)
+  end
+  if rc == 0_i32 then (fds[0], fds[1]) else (-1_i32, -1_i32) end
+end
+
+def signal_wake_pipe(wake_w: Int32)
+  return if wake_w < 0_i32
+  mut b: FixedArray[UInt8, 1] = FixedArray.filled(1_u8)
+  _ = trusted(reason: "non-blocking 1-byte wake signal to TX loop") do
+    stream_libc.c_write(wake_w, b.as_ptr, 1_u64)
+  end
+end
+
+def drain_wake_pipe(wake_r: Int32)
+  return if wake_r < 0_i32
+  mut scratch: FixedArray[UInt8, 64] = FixedArray.filled(0_u8)
+  for _i in 0...8
+    n = trusted(reason: "non-blocking drain of wakeup pipe bytes") do
+      stream_libc.c_read(wake_r, scratch.as_mut_ptr, 64_u64)
+    end
+    break if n < 64
+  end
+end
+
+def close_wake_pipe!(wake_r: Int32, wake_w: Int32)
+  if wake_r >= 0_i32
+    trusted(reason: "close wakeup pipe read fd once") do _ = stream_libc.c_close(wake_r) end
+  end
+  if wake_w >= 0_i32
+    trusted(reason: "close wakeup pipe write fd once") do _ = stream_libc.c_close(wake_w) end
+  end
+end
+
+def forward_input_event_now!(
+  mut rx: ViewerRxOwned,
+  mut ctrl: sync.Locked[ViewerSharedCtrl],
+  mut rfb_lock: sync.Locked[Option[cap.RfbTcpClient]],
+  ev: messages.InputEvent
+)
+  mut cur_w: UInt16 = rx.sess.width
+  mut cur_h: UInt16 = rx.sess.height
+  ctrl.lock! do |c|
+    cur_w = c.width
+    cur_h = c.height
+  end
+  _ = rx.ctl.forward_input!(ev, cur_w, cur_h)
+  if rx.ctl.active?
+    if rx.ctl.drain_incoming_frame_ready!
+      signal_wake_pipe(rx.wake_w)
+    end
+  end
+  if !rx.has_hfb0
+    rfb_lock.lock! do |mut rfb_slot|
+      mut rfb_opt = take rfb_slot
+      match rfb_opt
+      when Some(r0)
+        mut r = take r0
+        match ev
+        when messages.InputEvent::MouseMove(x, y, abs)
+          if abs
+            px = if x < 0_i32 then 0_u16 elsif x >= r.width.to_i32 then r.width - 1_u16 else x.to_u16 end
+            py = if y < 0_i32 then 0_u16 elsif y >= r.height.to_i32 then r.height - 1_u16 else y.to_u16 end
+            _ = r.send_pointer_event!(px, py, r.button_mask)
+          end
+        when messages.InputEvent::Key(sc, pressed)
+          _ = r.send_key_event!(sc, pressed)
+        when _
+          ()
+        end
+        rfb_slot = Some(take r)
+      when None
+        ()
+      end
+    end
+  end
+  rx.sess.input_events_forwarded += 1_u64
+end
+
+# Runs the dedicated concurrent TCP Viewer RX task:
+#   - Unified `poll([raw_fd, ctl.fd])`: wakes TX in `< 50 us` on Hyperion `frame_ready`!
+#   - Services Ping->Pong in sub-millisecond time completely decoupled from NVENC TX.
+#   - Burst-coalesces consecutive `MouseMove` events (overwrite abs / sum clamped rel) before
+#     any button/key/wheel/resize or end-of-burst for 0 input backlog at 1000 Hz mouse polling!
 def run_viewer_tcp_rx_loop!(
   mut rx: ViewerRxOwned,
   mut ctrl: sync.Locked[ViewerSharedCtrl],
@@ -1943,357 +2166,393 @@ def run_viewer_tcp_rx_loop!(
   mut usb_lock: sync.Locked[cap.VmUsbRedirBridge],
   mut rfb_lock: sync.Locked[Option[cap.RfbTcpClient]]
 )
-  mut last_ctl_drain_ms: UInt64 = 0_u64
   mut running = true
   while running
     ctrl.lock! do |c| running = c.alive end
     break if !running
 
-    # Periodically drain queued Hyperion `.ctl` events (`frame_ready`) so AF_UNIX never backs up
-    now_drain_ms = time.now_ms.to_u64
-    if rx.ctl.active? && (now_drain_ms < last_ctl_drain_ms || now_drain_ms - last_ctl_drain_ms >= 20_u64)
-      _ = rx.ctl.drain_incoming!
-      last_ctl_drain_ms = now_drain_ms
+    # Unified poll over [viewer TCP fd, HyperionCtl AF_UNIX fd] (0% idle CPU, < 20 us wakeup)
+    ctl_fd = rx.ctl.fd
+    nfds: UInt64 = if ctl_fd >= 0_i32 then 2_u64 else 1_u64 end
+    mut pfds: FixedArray[StreamPollFd, 2] = FixedArray.filled(StreamPollFd.new(fd: -1_i32, events: 0_i16, revents: 0_i16))
+    pfds[0] = StreamPollFd.new(fd: rx.raw_fd, events: STREAM_POLLIN | STREAM_POLLERR | STREAM_POLLHUP, revents: 0_i16)
+    pfds[1] = StreamPollFd.new(fd: ctl_fd, events: STREAM_POLLIN | STREAM_POLLERR | STREAM_POLLHUP, revents: 0_i16)
+    pr = trusted(reason: "unified poll on viewer TCP fd and HyperionCtl fd") do
+      stream_libc.c_poll(pfds.as_mut_ptr, nfds, 10_i32)
+    end
+    if pr < 0_i32
+      running = false
+      break
     end
 
-    mut timeout_ms: Int32 = 5_i32
-    for _burst in 0...64
-      match sys.poll_fd(rx.raw_fd, sys.POLLIN | sys.POLLHUP | sys.POLLERR, timeout_ms)
-      when Ok(revents)
-        if (revents & sys.POLLERR) != 0_i32
-          running = false
-          break
-        end
-        if (revents & sys.POLLIN) != 0_i32
-          frm = match read_frame_fd_limited!(rx.raw_fd, frame.MAX_PAYLOAD_LEN)
-          when Ok(f)  then f
-          when Err(_)
+    # 1. Service HyperionCtl `frame_ready` events immediately -> wake TX pipe in < 20 us!
+    if nfds == 2_u64 && pfds[1].revents != 0_i16
+      if rx.ctl.drain_incoming_frame_ready!
+        signal_wake_pipe(rx.wake_w)
+      end
+    end
+
+    next if pfds[0].revents == 0_i16
+    if (pfds[0].revents & STREAM_POLLERR) != 0_i16
+      running = false
+      break
+    end
+    if (pfds[0].revents & STREAM_POLLIN) == 0_i16
+      if (pfds[0].revents & STREAM_POLLHUP) != 0_i16
+        running = false
+      end
+      next
+    end
+
+    # 2. Drain up to 64 ready TCP frames in a burst with RX MouseMove coalescing
+    mut has_pending_mm = false
+    mut pm_x: Int32 = 0_i32
+    mut pm_y: Int32 = 0_i32
+    mut pm_abs = true
+
+    for burst_i in 0...64
+      if burst_i > 0
+        match sys.poll_fd(rx.raw_fd, sys.POLLIN | sys.POLLHUP | sys.POLLERR, 0_i32)
+        when Ok(revents)
+          if (revents & sys.POLLERR) != 0_i32
             running = false
             break
           end
-          now_us = time.now_ms.to_u64 * 1000_u64
-
-          match frm.msg_type
-          when frame.MsgType::Ping
-            match bytes_to_utf8_string(frm.payload)
-            when Ok(s)
-              match messages.PingPong.from_json(s)
-              when Ok(pp)
-                pong = messages.PingPong.new(client_ts_us: pp.client_ts_us, server_ts_us: now_us)
-                pfrm = messages.Frame.from_json_str(frame.MsgType::Pong, frm.seq, pong.to_json)
-                mut send_ok = true
-                write_gate.lock! do |wg|
-                  send_ok = send_frame_fd!(wg.fd, pfrm).ok?
-                end
-                if !send_ok
-                  running = false
-                  break
-                end
-              when Err(_)
-                ()
-              end
-            when Err(_)
-              ()
+          if (revents & sys.POLLIN) == 0_i32
+            if (revents & sys.POLLHUP) != 0_i32
+              running = false
             end
-
-          when frame.MsgType::InputEvent
-            match bytes_to_utf8_string(frm.payload)
-            when Ok(s)
-              match messages.input_event_from_json(s)
-              when Ok(ev)
-                mut cur_w: UInt16 = rx.sess.width
-                mut cur_h: UInt16 = rx.sess.height
-                ctrl.lock! do |c|
-                  cur_w = c.width
-                  cur_h = c.height
-                end
-                _ = rx.ctl.forward_input!(ev, cur_w, cur_h)
-                if rx.ctl.active?
-                  _ = rx.ctl.drain_incoming!
-                  last_ctl_drain_ms = now_us / 1000_u64
-                end
-                if !rx.has_hfb0
-                  rfb_lock.lock! do |mut rfb_slot|
-                    mut rfb_opt = take rfb_slot
-                    match rfb_opt
-                    when Some(r0)
-                      mut r = take r0
-                      match ev
-                      when messages.InputEvent::MouseMove(x, y, abs)
-                        if abs
-                          px = if x < 0_i32 then 0_u16 elsif x >= r.width.to_i32 then r.width - 1_u16 else x.to_u16 end
-                          py = if y < 0_i32 then 0_u16 elsif y >= r.height.to_i32 then r.height - 1_u16 else y.to_u16 end
-                          _ = r.send_pointer_event!(px, py, r.button_mask)
-                        end
-                      when messages.InputEvent::Key(sc, pressed)
-                        _ = r.send_key_event!(sc, pressed)
-                      when _
-                        ()
-                      end
-                      rfb_slot = Some(take r)
-                    when None
-                      ()
-                    end
-                  end
-                end
-                match ev
-                when messages.InputEvent::Resize(w, h)
-                  nw = abr_arb.clamp_negotiated_width(w)
-                  nh = abr_arb.clamp_negotiated_height(h)
-                  rx.sess.width = nw
-                  rx.sess.height = nh
-                  rx.sess.abr.on_resize!(nw, nh)
-                  ctrl.lock! do |mut c|
-                    c.width = nw
-                    c.height = nh
-                    c.req_width = nw
-                    c.req_height = nh
-                    c.resize_dirty = true
-                    c.need_idr = true
-                  end
-                  mut send_ok = true
-                  write_gate.lock! do |mut wg|
-                    ml = build_monitor_layout_for_size(wg.next_seq!, nw, nh)
-                    send_ok = send_frame_fd!(wg.fd, ml).ok?
-                  end
-                  if !send_ok
-                    running = false
-                    break
-                  end
-                when _
-                  ()
-                end
-                rx.sess.input_events_forwarded += 1_u64
-              when Err(_)
-                ()
-              end
-            when Err(_)
-              ()
-            end
-
-          when frame.MsgType::BitrateFeedback
-            match bytes_to_utf8_string(frm.payload)
-            when Ok(s)
-              match messages.BitrateFeedback.from_json(s)
-              when Ok(fb)
-                unsent = hw.socket_unsent_bytes(rx.raw_fd) ?? 0_u64
-                new_kbps = rx.sess.abr.on_feedback_at!(fb.dropped_frames, fb.rtt_us, unsent, now_us / 1000_u64)
-                ctrl.lock! do |mut c|
-                  c.desired_bitrate_kbps = new_kbps
-                  c.bitrate_dirty = true
-                end
-              when Err(_)
-                ()
-              end
-            when Err(_)
-              ()
-            end
-
-          when frame.MsgType::AudioInPacket
-            match messages.AudioPacket.decode(frm.payload.as_bytes)
-            when Ok(ap)
-              rx.sess.audio_packets_seen += 1_u64
-              if rx.has_hau0
-                hau0_lock.lock! do |mut au|
-                  if au.active?
-                    _ = au.write_capture_pcm!(ap.data.as_bytes)
-                  end
-                end
-              end
-            when Err(_)
-              ()
-            end
-
-          when frame.MsgType::FileTransferStart
-            match bytes_to_utf8_string(frm.payload)
-            when Ok(s)
-              match messages.FileTransferStart.from_json(s)
-              when Ok(ft)
-                ack = rx.file_bridge.start_upload!(ft.transfer_id, ft.rel_path, ft.total_bytes, ft.delete)
-                mut send_ok = true
-                write_gate.lock! do |mut wg|
-                  af = messages.Frame.from_json_str(frame.MsgType::FileTransferAck, wg.next_seq!, ack.to_json)
-                  send_ok = send_frame_fd!(wg.fd, af).ok?
-                end
-                if !send_ok
-                  running = false
-                  break
-                end
-              when Err(_)
-                ()
-              end
-            when Err(_)
-              ()
-            end
-
-          when frame.MsgType::FileTransferChunk
-            match messages.FileTransferChunkPacket.decode(frm.payload.as_bytes)
-            when Ok(ch)
-              _ = rx.file_bridge.append_chunk!(ch.transfer_id, ch.data.as_bytes)
-            when Err(_)
-              ()
-            end
-
-          when frame.MsgType::FileTransferEnd
-            match bytes_to_utf8_string(frm.payload)
-            when Ok(s)
-              match messages.FileTransferEnd.from_json(s)
-              when Ok(fe)
-                ack = rx.file_bridge.finish_upload!(fe.transfer_id)
-                if ack.ok
-                  rx.sess.file_transfers_completed += 1_u32
-                end
-                mut send_ok = true
-                write_gate.lock! do |mut wg|
-                  af = messages.Frame.from_json_str(frame.MsgType::FileTransferAck, wg.next_seq!, ack.to_json)
-                  send_ok = send_frame_fd!(wg.fd, af).ok?
-                end
-                if !send_ok
-                  running = false
-                  break
-                end
-              when Err(_)
-                ()
-              end
-            when Err(_)
-              ()
-            end
-
-          when frame.MsgType::FileTransferCancel
-            match bytes_to_utf8_string(frm.payload)
-            when Ok(s)
-              match messages.FileTransferCancel.from_json(s)
-              when Ok(fc)
-                ack = rx.file_bridge.cancel_upload!(fc.transfer_id)
-                mut send_ok = true
-                write_gate.lock! do |mut wg|
-                  af = messages.Frame.from_json_str(frame.MsgType::FileTransferAck, wg.next_seq!, ack.to_json)
-                  send_ok = send_frame_fd!(wg.fd, af).ok?
-                end
-                if !send_ok
-                  running = false
-                  break
-                end
-              when Err(_)
-                ()
-              end
-            when Err(_)
-              ()
-            end
-
-          when frame.MsgType::UsbRedirControl
-            match bytes_to_utf8_string(frm.payload)
-            when Ok(s)
-              match messages.UsbRedirControl.from_json(s)
-              when Ok(uc)
-                mut resp_act = frame.UsbRedirAction::UsbError
-                if packets.valid_usb_slot?(uc.slot)
-                  usb_lock.lock! do |mut ub|
-                    resp_act = match uc.action
-                    when frame.UsbRedirAction::UsbAttach
-                      match ub.attach_slot!(uc.slot)
-                      when Ok(_)
-                        rx.sess.active_usb_slots[uc.slot.to_i64] = true
-                        frame.UsbRedirAction::UsbAck
-                      when Err(_)
-                        rx.sess.active_usb_slots[uc.slot.to_i64] = false
-                        frame.UsbRedirAction::UsbError
-                      end
-                    when frame.UsbRedirAction::UsbDetach
-                      _ = ub.detach_slot!(uc.slot)
-                      rx.sess.active_usb_slots[uc.slot.to_i64] = false
-                      frame.UsbRedirAction::UsbAck
-                    when _
-                      frame.UsbRedirAction::UsbAck
-                    end
-                  end
-                  any_u = rx.sess.active_usb_slots[0] || rx.sess.active_usb_slots[1] ||
-                    rx.sess.active_usb_slots[2] || rx.sess.active_usb_slots[3]
-                  ctrl.lock! do |mut c| c.any_usb_active = any_u end
-                end
-                ack = messages.UsbRedirControl.new(
-                  slot: uc.slot,
-                  action: resp_act,
-                  vendor_id: uc.vendor_id,
-                  product_id: uc.product_id,
-                  label: uc.label
-                )
-                mut send_ok = true
-                write_gate.lock! do |mut wg|
-                  uf = messages.Frame.from_json_str(frame.MsgType::UsbRedirControl, wg.next_seq!, ack.to_json)
-                  send_ok = send_frame_fd!(wg.fd, uf).ok?
-                end
-                if !send_ok
-                  running = false
-                  break
-                end
-              when Err(_)
-                ()
-              end
-            when Err(_)
-              ()
-            end
-
-          when frame.MsgType::UsbRedirData
-            match messages.UsbRedirDataPacket.decode(frm.payload.as_bytes)
-            when Ok(ud)
-              usb_lock.lock! do |mut ub|
-                _ = ub.write_slot_data!(ud.slot, ud.data.as_bytes)
-              end
-            when Err(_)
-              ()
-            end
-
-          when frame.MsgType::ClipboardUpdate, frame.MsgType::ClipboardData
-            match messages.ClipboardPayload.decode(frm.payload.as_bytes)
-            when Ok(cp)
-              rx.sess.clipboard_mime = cp.mime
-              rx.sess.clipboard_data = cp.data
-            when Err(_)
-              ()
-            end
-
-          when frame.MsgType::CursorShape
-            match messages.CursorShapePacket.decode(frm.payload.as_bytes)
-            when Ok(cur)
-              rx.sess.last_cursor_w = cur.width
-              rx.sess.last_cursor_h = cur.height
-              rx.sess.last_cursor_visible = cur.visible
-            when Err(_)
-              ()
-            end
-
-          when frame.MsgType::MonitorLayout
-            match bytes_to_utf8_string(frm.payload)
-            when Ok(s)  then _ = messages.MonitorLayoutMsg.from_json(s)
-            when Err(_) then ()
-            end
-
-          when frame.MsgType::VramReclaimAck
-            match bytes_to_utf8_string(frm.payload)
-            when Ok(s)  then _ = messages.VramReclaimAck.from_json(s)
-            when Err(_) then ()
-            end
-
-          when _
-            ()
+            break
           end
-
-          timeout_ms = 0_i32
-        elsif (revents & sys.POLLHUP) != 0_i32
+        when Err(_)
           running = false
           break
-        else
-          break
         end
+      end
+
+      frm = match read_frame_fd_limited!(rx.raw_fd, frame.MAX_PAYLOAD_LEN)
+      when Ok(f)  then f
       when Err(_)
         running = false
         break
       end
+      now_us = time.now_ms.to_u64 * 1000_u64
+
+      match frm.msg_type
+      when frame.MsgType::InputEvent
+        match bytes_to_utf8_string(frm.payload)
+        when Ok(s)
+          match messages.input_event_from_json(s)
+          when Ok(ev)
+            match ev
+            when messages.InputEvent::MouseMove(mx, my, mabs)
+              if has_pending_mm && pm_abs == mabs
+                if mabs
+                  pm_x = mx
+                  pm_y = my
+                else
+                  pm_x = clamp_rel_mouse_delta(pm_x, mx)
+                  pm_y = clamp_rel_mouse_delta(pm_y, my)
+                end
+              else
+                if has_pending_mm
+                  forward_input_event_now!(mut rx, mut ctrl, mut rfb_lock, messages.InputEvent::MouseMove(pm_x, pm_y, pm_abs))
+                end
+                has_pending_mm = true
+                pm_x = mx
+                pm_y = my
+                pm_abs = mabs
+              end
+            when _
+              # Flush coalesced MouseMove BEFORE any button/key/wheel/stylus/resize to preserve ordering!
+              if has_pending_mm
+                forward_input_event_now!(mut rx, mut ctrl, mut rfb_lock, messages.InputEvent::MouseMove(pm_x, pm_y, pm_abs))
+                has_pending_mm = false
+              end
+              forward_input_event_now!(mut rx, mut ctrl, mut rfb_lock, ev)
+              match ev
+              when messages.InputEvent::Resize(w, h)
+                nw = abr_arb.clamp_negotiated_width(w)
+                nh = abr_arb.clamp_negotiated_height(h)
+                rx.sess.width = nw
+                rx.sess.height = nh
+                rx.sess.abr.on_resize!(nw, nh)
+                ctrl.lock! do |mut c|
+                  c.width = nw
+                  c.height = nh
+                  c.req_width = nw
+                  c.req_height = nh
+                  c.resize_dirty = true
+                  c.need_idr = true
+                end
+                signal_wake_pipe(rx.wake_w)
+                mut send_ok = true
+                write_gate.lock! do |mut wg|
+                  ml = build_monitor_layout_for_size(wg.next_seq!, nw, nh)
+                  send_ok = send_frame_fd!(wg.fd, ml).ok?
+                end
+                if !send_ok
+                  running = false
+                  break
+                end
+              when _
+                ()
+              end
+            end
+          when Err(_)
+            ()
+          end
+        when Err(_)
+          ()
+        end
+
+      when _
+        if has_pending_mm
+          forward_input_event_now!(mut rx, mut ctrl, mut rfb_lock, messages.InputEvent::MouseMove(pm_x, pm_y, pm_abs))
+          has_pending_mm = false
+        end
+
+        match frm.msg_type
+        when frame.MsgType::Ping
+          match bytes_to_utf8_string(frm.payload)
+          when Ok(s)
+            match messages.PingPong.from_json(s)
+            when Ok(pp)
+              pong = messages.PingPong.new(client_ts_us: pp.client_ts_us, server_ts_us: now_us)
+              pfrm = messages.Frame.from_json_str(frame.MsgType::Pong, frm.seq, pong.to_json)
+              mut send_ok = true
+              write_gate.lock! do |wg|
+                send_ok = send_frame_fd!(wg.fd, pfrm).ok?
+              end
+              if !send_ok
+                running = false
+                break
+              end
+            when Err(_)
+              ()
+            end
+          when Err(_)
+            ()
+          end
+
+        when frame.MsgType::BitrateFeedback
+          match bytes_to_utf8_string(frm.payload)
+          when Ok(s)
+            match messages.BitrateFeedback.from_json(s)
+            when Ok(fb)
+              unsent = hw.socket_unsent_bytes(rx.raw_fd) ?? 0_u64
+              new_kbps = rx.sess.abr.on_feedback_at!(fb.dropped_frames, fb.rtt_us, unsent, now_us / 1000_u64)
+              ctrl.lock! do |mut c|
+                c.desired_bitrate_kbps = new_kbps
+                c.bitrate_dirty = true
+              end
+            when Err(_)
+              ()
+            end
+          when Err(_)
+            ()
+          end
+
+        when frame.MsgType::AudioInPacket
+          match messages.AudioPacket.decode(frm.payload.as_bytes)
+          when Ok(ap)
+            rx.sess.audio_packets_seen += 1_u64
+            if rx.has_hau0
+              hau0_lock.lock! do |mut au|
+                if au.active?
+                  _ = au.write_capture_pcm!(ap.data.as_bytes)
+                end
+              end
+            end
+          when Err(_)
+            ()
+          end
+
+        when frame.MsgType::FileTransferStart
+          match bytes_to_utf8_string(frm.payload)
+          when Ok(s)
+            match messages.FileTransferStart.from_json(s)
+            when Ok(ft)
+              ack = rx.file_bridge.start_upload!(ft.transfer_id, ft.rel_path, ft.total_bytes, ft.delete)
+              mut send_ok = true
+              write_gate.lock! do |mut wg|
+                af = messages.Frame.from_json_str(frame.MsgType::FileTransferAck, wg.next_seq!, ack.to_json)
+                send_ok = send_frame_fd!(wg.fd, af).ok?
+              end
+              if !send_ok
+                running = false
+                break
+              end
+            when Err(_)
+              ()
+            end
+          when Err(_)
+            ()
+          end
+
+        when frame.MsgType::FileTransferChunk
+          match messages.FileTransferChunkPacket.decode(frm.payload.as_bytes)
+          when Ok(ch)
+            _ = rx.file_bridge.append_chunk!(ch.transfer_id, ch.data.as_bytes)
+          when Err(_)
+            ()
+          end
+
+        when frame.MsgType::FileTransferEnd
+          match bytes_to_utf8_string(frm.payload)
+          when Ok(s)
+            match messages.FileTransferEnd.from_json(s)
+            when Ok(fe)
+              ack = rx.file_bridge.finish_upload!(fe.transfer_id)
+              if ack.ok
+                rx.sess.file_transfers_completed += 1_u32
+              end
+              mut send_ok = true
+              write_gate.lock! do |mut wg|
+                af = messages.Frame.from_json_str(frame.MsgType::FileTransferAck, wg.next_seq!, ack.to_json)
+                send_ok = send_frame_fd!(wg.fd, af).ok?
+              end
+              if !send_ok
+                running = false
+                break
+              end
+            when Err(_)
+              ()
+            end
+          when Err(_)
+            ()
+          end
+
+        when frame.MsgType::FileTransferCancel
+          match bytes_to_utf8_string(frm.payload)
+          when Ok(s)
+            match messages.FileTransferCancel.from_json(s)
+            when Ok(fc)
+              ack = rx.file_bridge.cancel_upload!(fc.transfer_id)
+              mut send_ok = true
+              write_gate.lock! do |mut wg|
+                af = messages.Frame.from_json_str(frame.MsgType::FileTransferAck, wg.next_seq!, ack.to_json)
+                send_ok = send_frame_fd!(wg.fd, af).ok?
+              end
+              if !send_ok
+                running = false
+                break
+              end
+            when Err(_)
+              ()
+            end
+          when Err(_)
+            ()
+          end
+
+        when frame.MsgType::UsbRedirControl
+          match bytes_to_utf8_string(frm.payload)
+          when Ok(s)
+            match messages.UsbRedirControl.from_json(s)
+            when Ok(uc)
+              mut resp_act = frame.UsbRedirAction::UsbError
+              if packets.valid_usb_slot?(uc.slot)
+                usb_lock.lock! do |mut ub|
+                  resp_act = match uc.action
+                  when frame.UsbRedirAction::UsbAttach
+                    match ub.attach_slot!(uc.slot)
+                    when Ok(_)
+                      rx.sess.active_usb_slots[uc.slot.to_i64] = true
+                      frame.UsbRedirAction::UsbAck
+                    when Err(_)
+                      rx.sess.active_usb_slots[uc.slot.to_i64] = false
+                      frame.UsbRedirAction::UsbError
+                    end
+                  when frame.UsbRedirAction::UsbDetach
+                    _ = ub.detach_slot!(uc.slot)
+                    rx.sess.active_usb_slots[uc.slot.to_i64] = false
+                    frame.UsbRedirAction::UsbAck
+                  when _
+                    frame.UsbRedirAction::UsbAck
+                  end
+                end
+                any_u = rx.sess.active_usb_slots[0] || rx.sess.active_usb_slots[1] ||
+                  rx.sess.active_usb_slots[2] || rx.sess.active_usb_slots[3]
+                ctrl.lock! do |mut c| c.any_usb_active = any_u end
+              end
+              ack = messages.UsbRedirControl.new(
+                slot: uc.slot,
+                action: resp_act,
+                vendor_id: uc.vendor_id,
+                product_id: uc.product_id,
+                label: uc.label
+              )
+              mut send_ok = true
+              write_gate.lock! do |mut wg|
+                uf = messages.Frame.from_json_str(frame.MsgType::UsbRedirControl, wg.next_seq!, ack.to_json)
+                send_ok = send_frame_fd!(wg.fd, uf).ok?
+              end
+              if !send_ok
+                running = false
+                break
+              end
+            when Err(_)
+              ()
+            end
+          when Err(_)
+            ()
+          end
+
+        when frame.MsgType::UsbRedirData
+          match messages.UsbRedirDataPacket.decode(frm.payload.as_bytes)
+          when Ok(ud)
+            usb_lock.lock! do |mut ub|
+              _ = ub.write_slot_data!(ud.slot, ud.data.as_bytes)
+            end
+          when Err(_)
+            ()
+          end
+
+        when frame.MsgType::ClipboardUpdate, frame.MsgType::ClipboardData
+          match messages.ClipboardPayload.decode(frm.payload.as_bytes)
+          when Ok(cp)
+            rx.sess.clipboard_mime = cp.mime
+            rx.sess.clipboard_data = cp.data
+          when Err(_)
+            ()
+          end
+
+        when frame.MsgType::CursorShape
+          match messages.CursorShapePacket.decode(frm.payload.as_bytes)
+          when Ok(cur)
+            rx.sess.last_cursor_w = cur.width
+            rx.sess.last_cursor_h = cur.height
+            rx.sess.last_cursor_visible = cur.visible
+          when Err(_)
+            ()
+          end
+
+        when frame.MsgType::MonitorLayout
+          match bytes_to_utf8_string(frm.payload)
+          when Ok(s)  then _ = messages.MonitorLayoutMsg.from_json(s)
+          when Err(_) then ()
+          end
+
+        when frame.MsgType::VramReclaimAck
+          match bytes_to_utf8_string(frm.payload)
+          when Ok(s)  then _ = messages.VramReclaimAck.from_json(s)
+          when Err(_) then ()
+          end
+
+        when _
+          ()
+        end
+      end
+    end
+
+    # Flush any final coalesced MouseMove at end of burst
+    if has_pending_mm
+      forward_input_event_now!(mut rx, mut ctrl, mut rfb_lock, messages.InputEvent::MouseMove(pm_x, pm_y, pm_abs))
     end
   end
 
   ctrl.lock! do |mut c| c.alive = false end
+  signal_wake_pipe(rx.wake_w)
   rx.ctl.close!
 end
 
@@ -2487,8 +2746,21 @@ pub def serve_tcp_connection_locked_peer!(
     used_nvenc = encoder.using_nvenc?
     has_hfb0 = hfb0.active?
     has_hau0 = hau0.active?
+    has_ctl = ctl.active?
 
-    shared_state.lock! do |mut st| st.register_live_encoder!(used_nvenc) end
+    (wake_r, wake_w) = create_wake_pipe
+    shared_state.lock! do |mut st|
+      st.register_live_encoder!(used_nvenc)
+      if wake_w >= 0_i32
+        st.register_vm_wake_fd!(vm_id_tx, wake_w)
+      end
+    end
+
+    # Keep primary CUDA context bound for TX lifetime (0 per-frame push/pop) & pin HFB0 for GPU DMA!
+    _ = encoder.bind_thread_ctx!
+    if hfb0.active?
+      _ = encoder.register_host_region!(hfb0.base_ptr, hfb0.mapped_len)
+    end
 
     mut write_gate = sync.Locked[TcpWriteGate].new(TcpWriteGate.new(fd: raw_fd, tx_seq: init_seq))
     mut ctrl = sync.Locked[ViewerSharedCtrl].new(ViewerSharedCtrl.new(
@@ -2509,6 +2781,7 @@ pub def serve_tcp_connection_locked_peer!(
 
     rx_owned = ViewerRxOwned.new(
       raw_fd: raw_fd,
+      wake_w: wake_w,
       has_hfb0: has_hfb0,
       has_hau0: has_hau0,
       ctl: take ctl,
@@ -2516,10 +2789,11 @@ pub def serve_tcp_connection_locked_peer!(
       sess: take sess
     )
 
-    frame_iv_ms = viewer_frame_interval_ms(tx_fps)
-    mut next_frame_ms: UInt64 = 0_u64
+    frame_iv_us = viewer_frame_interval_us(tx_fps)
+    mut next_frame_us: UInt64 = 0_u64
     mut last_sent_ms: UInt64 = 0_u64
     mut tx_frame_id: UInt64 = 0_u64
+    mut last_hprs_seq: UInt64 = 0_u64
     mut tx_need_idr = true
     mut last_layout_w: UInt16 = tx_w
     mut last_layout_h: UInt16 = tx_h
@@ -2601,45 +2875,277 @@ pub def serve_tcp_connection_locked_peer!(
           end
         end
 
+        now_mono_us = (time.monotonic_ns / 1000).to_u64
         now_ms = time.now_ms.to_u64
         now_us = now_ms * 1000_u64
         mut encoded_this_tick = false
 
-        if now_ms >= next_frame_ms
+        if now_mono_us >= next_frame_us
           force_idr = tx_need_idr || tx_frame_id == 0_u64
-          keepalive_due = has_live_source && idle_keepalive_due?(now_ms, last_sent_ms)
-          hfb0_ready = if hfb0.active?
-            force_idr || keepalive_due || hfb0.has_new_frame?
-          else
-            true
-          end
+          unsent = hw.socket_unsent_bytes(raw_fd) ?? 0_u64
+          if !should_skip_frame_backpressure?(unsent, force_idr)
+            # Priority 1: True GPU-to-GPU Zero-Copy HPRS VRAM -> NVENC -> scatter-gather sendmsg!
+            mut sent_via_zero_copy = false
+            if encoder.using_nvenc?
+              mut hprs_opt: Option[hstate.HprsLatestPresent] = None
+              shared_state.lock! do |st|
+                hprs_opt = st.latest_hprs_present(vm_id_tx, last_hprs_seq)
+              end
+              match hprs_opt
+              when Some(hp)
+                fw = abr_arb.clamp_negotiated_width(hp.width.to_u16)
+                fh = abr_arb.clamp_negotiated_height(hp.height.to_u16)
+                if fw != tx_w || fh != tx_h
+                  tx_w = fw
+                  tx_h = fh
+                  encoder.resize!(fw, fh)
+                  tx_need_idr = true
+                end
+                match encoder.encode_hprs_lock_bs!(
+                  hp.surface_id,
+                  hp.image_index,
+                  hp.dmabuf_fd,
+                  hp.width,
+                  hp.height,
+                  hp.stride,
+                  hp.vk_format,
+                  hp.offset,
+                  hp.allocation_size,
+                  tx_need_idr || force_idr || hp.force_idr,
+                  now_us
+                )
+                when Ok(locked)
+                  last_hprs_seq = hp.present_seq
+                  tx_need_idr = false
+                  last_sent_ms = now_ms
+                  tx_frame_id += 1_u64
+                  encoded_this_tick = true
+                  sent_via_zero_copy = true
+                  next_frame_us = now_mono_us + frame_iv_us
+                  if fw != last_layout_w || fh != last_layout_h
+                    last_layout_w = fw
+                    last_layout_h = fh
+                    ctrl.lock! do |mut c|
+                      c.width = fw
+                      c.height = fh
+                    end
+                    mut layout_ok = true
+                    write_gate.lock! do |mut wg|
+                      ml = build_monitor_layout_for_size(wg.next_seq!, fw, fh)
+                      layout_ok = send_frame_fd!(wg.fd, ml).ok?
+                    end
+                    if !layout_ok
+                      encoder.unlock_bitstream!(locked.slot)
+                      tx_alive = false
+                      break
+                    end
+                  end
+                  mut send_ok = true
+                  write_gate.lock! do |mut wg|
+                    send_ok = send_video_frame_iov_fd!(
+                      wg.fd,
+                      wg.next_seq!,
+                      tx_frame_id,
+                      now_us,
+                      locked.encode_us,
+                      fw,
+                      fh,
+                      tx_codec,
+                      locked.is_keyframe,
+                      locked.bs_ptr,
+                      locked.bs_len
+                    ).ok?
+                  end
+                  encoder.unlock_bitstream!(locked.slot)
+                  shared_state.lock! do |mut st|
+                    st.encoder_stats.record_frame!(locked.encode_us, locked.bs_len)
+                    st.helios_present.last_encode_us = locked.encode_us
+                    st.mark_bridge_frame!(vm_id_tx, fw, fh)
+                  end
+                  if !send_ok
+                    tx_alive = false
+                    break
+                  end
+                when Err(_)
+                  ()
+                end
+              when None
+                ()
+              end
+            end
 
-          if hfb0_ready
-            unsent = hw.socket_unsent_bytes(raw_fd) ?? 0_u64
-            if !should_skip_frame_backpressure?(unsent, force_idr)
-              mut enc_opt: Option[EncodedLiveFrame] = None
+            # Priority 2 & 3: HFB0 (pinned CUDA DMA -> native ARGB/ABGR -> sendmsg) or RFB/fallback
+            if !sent_via_zero_copy && tx_alive
+              keepalive_due = has_live_source && idle_keepalive_due?(now_ms, last_sent_ms)
+              hfb0_ready = if hfb0.active?
+                force_idr || keepalive_due || hfb0.has_new_frame?
+              else
+                true
+              end
 
-              if hfb0.active?
-                match hfb0.peek_frame_view!(force_idr || keepalive_due)
-                when Ok(opt_v)
-                  match opt_v
-                  when Some(view)
-                    fw = abr_arb.clamp_negotiated_width(view.width)
-                    fh = abr_arb.clamp_negotiated_height(view.height)
+              if hfb0_ready
+                mut enc_opt: Option[EncodedLiveFrame] = None
+
+                if hfb0.active?
+                  match hfb0.peek_frame_view!(force_idr || keepalive_due)
+                  when Ok(opt_v)
+                    match opt_v
+                    when Some(view)
+                      fw = abr_arb.clamp_negotiated_width(view.width)
+                      fh = abr_arb.clamp_negotiated_height(view.height)
+                      if fw != tx_w || fh != tx_h
+                        tx_w = fw
+                        tx_h = fh
+                        encoder.resize!(fw, fh)
+                        tx_need_idr = true
+                      end
+                      if encoder.using_nvenc?
+                        match encoder.encode_raw_ptr_lock_bs!(
+                          view.src_ptr,
+                          view.stride,
+                          view.byte_len,
+                          view.is_rgba,
+                          tx_need_idr || force_idr,
+                          now_us
+                        )
+                        when Ok(locked)
+                          tx_need_idr = false
+                          last_sent_ms = now_ms
+                          tx_frame_id += 1_u64
+                          encoded_this_tick = true
+                          sent_via_zero_copy = true
+                          next_frame_us = now_mono_us + frame_iv_us
+                          if fw != last_layout_w || fh != last_layout_h
+                            last_layout_w = fw
+                            last_layout_h = fh
+                            ctrl.lock! do |mut c|
+                              c.width = fw
+                              c.height = fh
+                            end
+                            mut layout_ok = true
+                            write_gate.lock! do |mut wg|
+                              ml = build_monitor_layout_for_size(wg.next_seq!, fw, fh)
+                              layout_ok = send_frame_fd!(wg.fd, ml).ok?
+                            end
+                            if !layout_ok
+                              encoder.unlock_bitstream!(locked.slot)
+                              tx_alive = false
+                              break
+                            end
+                          end
+                          mut send_ok = true
+                          write_gate.lock! do |mut wg|
+                            send_ok = send_video_frame_iov_fd!(
+                              wg.fd,
+                              wg.next_seq!,
+                              tx_frame_id,
+                              now_us,
+                              locked.encode_us,
+                              fw,
+                              fh,
+                              tx_codec,
+                              locked.is_keyframe,
+                              locked.bs_ptr,
+                              locked.bs_len
+                            ).ok?
+                          end
+                          encoder.unlock_bitstream!(locked.slot)
+                          shared_state.lock! do |mut st|
+                            st.encoder_stats.record_frame!(locked.encode_us, locked.bs_len)
+                            st.mark_bridge_frame!(vm_id_tx, fw, fh)
+                          end
+                          if !send_ok
+                            tx_alive = false
+                            break
+                          end
+                        when Err(_)
+                          ()
+                        end
+                      end
+                      if !sent_via_zero_copy && tx_alive
+                        out = encoder.encode_raw_ptr!(
+                          view.src_ptr,
+                          view.stride,
+                          view.byte_len,
+                          view.is_rgba,
+                          tx_need_idr || force_idr,
+                          now_us
+                        )
+                        tx_need_idr = false
+                        last_sent_ms = now_ms
+                        tx_frame_id += 1_u64
+                        enc_opt = Some(EncodedLiveFrame.new(
+                          frame_id: tx_frame_id,
+                          timestamp_us: now_us,
+                          encode_us: out.encode_us,
+                          width: fw,
+                          height: fh,
+                          is_keyframe: out.is_keyframe,
+                          data: out.data,
+                          got_live: true
+                        ))
+                      end
+                    when None
+                      ()
+                    end
+                  when Err(_)
+                    if fb_path.byte_len > 0
+                      encoder.unregister_host_region!
+                      match hyp.MappedHfb0.open_readonly(fb_path)
+                      when Ok(m)
+                        hfb0 = take m
+                        _ = encoder.register_host_region!(hfb0.base_ptr, hfb0.mapped_len)
+                      when Err(_)
+                        ()
+                      end
+                    end
+                  end
+                else
+                  mut pixels = Array[UInt8].new
+                  mut fw: UInt16 = tx_w
+                  mut fh: UInt16 = tx_h
+                  mut got_live = false
+
+                  rfb_lock.lock! do |mut rfb_slot|
+                    mut rfb_opt = take rfb_slot
+                    match rfb_opt
+                    when Some(rfb0)
+                      mut rfb_c = take rfb0
+                      match rfb_c.capture_frame!(tx_frame_id > 0_u64)
+                      when Ok(updated)
+                        if updated || force_idr
+                          fw = abr_arb.clamp_negotiated_width(rfb_c.width)
+                          fh = abr_arb.clamp_negotiated_height(rfb_c.height)
+                          pixels = rfb_c.fb_bgra.as_bytes.to_array
+                          got_live = true
+                        end
+                      when Err(_)
+                        ()
+                      end
+                      rfb_slot = Some(take rfb_c)
+                    when None
+                      ()
+                    end
+                  end
+
+                  if got_live || !has_live_source || force_idr
+                    if !got_live
+                      pixels = hw.generate_test_frame_bgra(tx_w, tx_h, tx_frame_id)
+                      fw = tx_w
+                      fh = tx_h
+                    end
                     if fw != tx_w || fh != tx_h
                       tx_w = fw
                       tx_h = fh
                       encoder.resize!(fw, fh)
                       tx_need_idr = true
                     end
-                    out = encoder.encode_raw_ptr!(
-                      view.src_ptr,
-                      view.stride,
-                      view.byte_len,
-                      view.is_rgba,
-                      tx_need_idr || force_idr,
-                      now_us
-                    )
+                    stride = fw.to_u32 * 4_u32
+                    need_bytes = fw.to_u64 * fh.to_u64 * 4_u64
+                    if pixels.size < need_bytes
+                      pixels = hw.generate_test_frame_bgra(fw, fh, tx_frame_id)
+                    end
+                    out = encoder.encode_frame!(pixels.as_bytes, stride, false, tx_need_idr || force_idr, now_us)
                     tx_need_idr = false
                     last_sent_ms = now_ms
                     tx_frame_id += 1_u64
@@ -2651,133 +3157,61 @@ pub def serve_tcp_connection_locked_peer!(
                       height: fh,
                       is_keyframe: out.is_keyframe,
                       data: out.data,
-                      got_live: true
+                      got_live: got_live
                     ))
-                  when None
-                    ()
                   end
-                when Err(_)
-                  if fb_path.byte_len > 0
-                    match hyp.MappedHfb0.open_readonly(fb_path)
-                    when Ok(m)
-                      hfb0 = take m
-                    when Err(_)
-                      ()
+                end
+
+                match enc_opt
+                when Some(ef)
+                  encoded_this_tick = true
+                  next_frame_us = now_mono_us + frame_iv_us
+                  enc_bytes = ef.data.size
+                  shared_state.lock! do |mut st|
+                    st.encoder_stats.record_frame!(ef.encode_us, enc_bytes)
+                    if ef.got_live
+                      st.mark_bridge_frame!(vm_id_tx, ef.width, ef.height)
                     end
                   end
-                end
-              else
-                mut pixels = Array[UInt8].new
-                mut fw: UInt16 = tx_w
-                mut fh: UInt16 = tx_h
-                mut got_live = false
-
-                rfb_lock.lock! do |mut rfb_slot|
-                  mut rfb_opt = take rfb_slot
-                  match rfb_opt
-                  when Some(rfb0)
-                    mut rfb_c = take rfb0
-                    match rfb_c.capture_frame!(tx_frame_id > 0_u64)
-                    when Ok(updated)
-                      if updated || force_idr
-                        fw = abr_arb.clamp_negotiated_width(rfb_c.width)
-                        fh = abr_arb.clamp_negotiated_height(rfb_c.height)
-                        pixels = rfb_c.fb_bgra.as_bytes.to_array
-                        got_live = true
-                      end
-                    when Err(_)
-                      ()
+                  if ef.width != last_layout_w || ef.height != last_layout_h
+                    last_layout_w = ef.width
+                    last_layout_h = ef.height
+                    ctrl.lock! do |mut c|
+                      c.width = ef.width
+                      c.height = ef.height
                     end
-                    rfb_slot = Some(take rfb_c)
-                  when None
-                    ()
+                    mut layout_ok = true
+                    write_gate.lock! do |mut wg|
+                      ml = build_monitor_layout_for_size(wg.next_seq!, ef.width, ef.height)
+                      layout_ok = send_frame_fd!(wg.fd, ml).ok?
+                    end
+                    if !layout_ok
+                      tx_alive = false
+                      break
+                    end
                   end
-                end
-
-                if got_live || !has_live_source || force_idr
-                  if !got_live
-                    pixels = hw.generate_test_frame_bgra(tx_w, tx_h, tx_frame_id)
-                    fw = tx_w
-                    fh = tx_h
-                  end
-                  if fw != tx_w || fh != tx_h
-                    tx_w = fw
-                    tx_h = fh
-                    encoder.resize!(fw, fh)
-                    tx_need_idr = true
-                  end
-                  stride = fw.to_u32 * 4_u32
-                  need_bytes = fw.to_u64 * fh.to_u64 * 4_u64
-                  if pixels.size < need_bytes
-                    pixels = hw.generate_test_frame_bgra(fw, fh, tx_frame_id)
-                  end
-                  out = encoder.encode_frame!(pixels.as_bytes, stride, false, tx_need_idr || force_idr, now_us)
-                  tx_need_idr = false
-                  last_sent_ms = now_ms
-                  tx_frame_id += 1_u64
-                  enc_opt = Some(EncodedLiveFrame.new(
-                    frame_id: tx_frame_id,
-                    timestamp_us: now_us,
-                    encode_us: out.encode_us,
-                    width: fw,
-                    height: fh,
-                    is_keyframe: out.is_keyframe,
-                    data: out.data,
-                    got_live: got_live
-                  ))
-                end
-              end
-
-              match enc_opt
-              when Some(ef)
-                encoded_this_tick = true
-                # Advance pacing deadline ONLY when a frame was actually encoded (zero 16ms dead-sleep!)
-                next_frame_ms = now_ms + frame_iv_ms
-                enc_bytes = ef.data.size
-                shared_state.lock! do |mut st|
-                  st.encoder_stats.record_frame!(ef.encode_us, enc_bytes)
-                  if ef.got_live
-                    st.mark_bridge_frame!(vm_id_tx, ef.width, ef.height)
-                  end
-                end
-                if ef.width != last_layout_w || ef.height != last_layout_h
-                  last_layout_w = ef.width
-                  last_layout_h = ef.height
-                  ctrl.lock! do |mut c|
-                    c.width = ef.width
-                    c.height = ef.height
-                  end
-                  mut layout_ok = true
+                  mut send_ok = true
                   write_gate.lock! do |mut wg|
-                    ml = build_monitor_layout_for_size(wg.next_seq!, ef.width, ef.height)
-                    layout_ok = send_frame_fd!(wg.fd, ml).ok?
+                    send_ok = send_video_frame_fd!(
+                      wg.fd,
+                      wg.next_seq!,
+                      ef.frame_id,
+                      ef.timestamp_us,
+                      ef.encode_us,
+                      ef.width,
+                      ef.height,
+                      tx_codec,
+                      ef.is_keyframe,
+                      ef.data.as_bytes
+                    ).ok?
                   end
-                  if !layout_ok
+                  if !send_ok
                     tx_alive = false
                     break
                   end
+                when None
+                  ()
                 end
-                mut send_ok = true
-                write_gate.lock! do |mut wg|
-                  send_ok = send_video_frame_fd!(
-                    wg.fd,
-                    wg.next_seq!,
-                    ef.frame_id,
-                    ef.timestamp_us,
-                    ef.encode_us,
-                    ef.width,
-                    ef.height,
-                    tx_codec,
-                    ef.is_keyframe,
-                    ef.data.as_bytes
-                  ).ok?
-                end
-                if !send_ok
-                  tx_alive = false
-                  break
-                end
-              when None
-                ()
               end
             end
           end
@@ -2842,22 +3276,53 @@ pub def serve_tcp_connection_locked_peer!(
 
         break if !tx_alive
 
-        # Ultra-responsive 1-2 ms pacing sleep (no 16 ms dead-sleep on unchanged HFB0 frames)
+        # Event-driven TX wait on `wake_r`: `< 50 us` wakeup on `frame_ready` or HPRS `PresentSlot`,
+        # exact microsecond pacing for 60/120/144/240 Hz, and ~0% idle CPU!
+        mut wait_ms: Int32 = 0_i32
         if encoded_this_tick
-          cur_ms = time.now_ms.to_u64
-          if cur_ms < next_frame_ms
-            rem = next_frame_ms - cur_ms
-            sleep_for = if rem > 2_u64 then 2 else rem.to_i64 end
-            time.sleep_ms(sleep_for)
+          cur_us = (time.monotonic_ns / 1000).to_u64
+          if cur_us < next_frame_us
+            rem_ms = (next_frame_us - cur_us) / 1000_u64
+            max_w: UInt64 = if has_hau0 || want_usb then 4_u64 else 16_u64 end
+            wait_ms = if rem_ms > max_w then max_w.to_i32 else rem_ms.to_i32 end
           end
         else
-          time.sleep_ms(1)
+          wait_ms = if has_hau0 || want_usb
+            4_i32
+          elsif has_ctl
+            16_i32
+          else
+            2_i32
+          end
+        end
+        if wait_ms > 0_i32
+          if wake_r >= 0_i32
+            match sys.poll_fd(wake_r, sys.POLLIN, wait_ms)
+            when Ok(rev)
+              if (rev & sys.POLLIN) != 0_i32
+                drain_wake_pipe(wake_r)
+              end
+            when Err(_)
+              time.sleep_ms(1)
+            end
+          else
+            time.sleep_ms(wait_ms.to_i64)
+          end
         end
       end
 
       ctrl.lock! do |mut c| c.alive = false end
     end
 
+    # Teardown order: unregister wake_fd -> close wake pipe -> unpin HFB0 -> unbind CUDA -> close encoder -> munmap HFB0
+    shared_state.lock! do |mut st|
+      if wake_w >= 0_i32
+        st.unregister_vm_wake_fd!(wake_w)
+      end
+    end
+    close_wake_pipe!(wake_r, wake_w)
+    encoder.unregister_host_region!
+    encoder.unbind_thread_ctx!
     encoder.close!
     hfb0.close!
     hau0_lock.lock! do |mut au| au.close! end

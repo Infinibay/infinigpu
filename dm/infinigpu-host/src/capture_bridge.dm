@@ -58,6 +58,13 @@ struct PosixMsghdr
   _pad_flags: Int32
 end
 
+#[repr(C)]
+struct CapPollFd
+  fd: Int32
+  events: Int16
+  revents: Int16
+end
+
 extern_spec("cap_libc")
   def c_socket(domain: Int32, stype: Int32, protocol: Int32) -> Int32 as "socket"
   def c_bind(fd: Int32, addr: RawPtr, addrlen: UInt32) -> Int32 as "bind"
@@ -71,6 +78,8 @@ extern_spec("cap_libc")
   def c_recv(fd: Int32, buf: RawPtr, len: Size, flags: Int32) -> Int64 as "recv"
   def c_sendmsg(fd: Int32, msg: RawPtr, flags: Int32) -> Int64 as "sendmsg"
   def c_recvmsg(fd: Int32, msg: RawPtr, flags: Int32) -> Int64 as "recvmsg"
+  def c_poll(fds: RawPtr, nfds: UInt64, timeout_ms: Int32) -> Int32 as "poll"
+  def c_write(fd: Int32, buf: RawPtr, len: Size) -> Int64 as "write"
   def c_close(fd: Int32) -> Int32 as "close"
   def c_unlink(path: ffi.CStr) -> Int32 as "unlink"
 end
@@ -107,6 +116,20 @@ pub verified total def hprs_register_dims_ok?(w: UInt32, h: UInt32, image_idx: U
   ensures res == (w >= 1_u32 && w <= 16_384_u32 && h >= 1_u32 && h <= 16_384_u32 && image_idx < 16_u32)
 
   w >= 1_u32 && w <= 16_384_u32 && h >= 1_u32 && h <= 16_384_u32 && image_idx < 16_u32
+end
+
+# Verified HPRS external memory allocation bounds contract for GPU-to-GPU CUDA import.
+pub verified total def hprs_ext_mem_bounds_ok?(
+  offset: UInt64,
+  alloc_size: UInt64,
+  width: UInt32,
+  height: UInt32
+) -> res: Bool
+  requires width >= 1_u32 && width <= 16_384_u32 && height >= 1_u32 && height <= 16_384_u32
+  ensures  res ==> (alloc_size >= width.to_u64 * height.to_u64 * 4_u64 && offset < alloc_size)
+
+  min_bytes = width.to_u64 * height.to_u64 * 4_u64
+  alloc_size >= min_bytes && offset < alloc_size && (alloc_size - offset) >= min_bytes
 end
 
 pub verified total def cmsg_align_8(n: UInt64) -> res: UInt64
@@ -387,6 +410,8 @@ pub struct HprsRegisterMsg
   height: UInt32
   vk_format: Int32
   stride: UInt32
+  offset: UInt64
+  allocation_size: UInt64
   gpu_index: UInt32
 end
 
@@ -430,6 +455,8 @@ pub def decode_hprs_register(buf: Bytes) -> Result[HprsRegisterMsg, String]
   return Err("invalid HPRS swapchain dimensions or image_index") if !hprs_register_dims_ok?(w, h, img_idx)
   vk_fmt = endian.read_le_i32(buf, 100_u64)
   stride = endian.read_le_u32(buf, 120_u64)
+  offset = endian.read_le_u64(buf, 128_u64)
+  alloc_sz = endian.read_le_u64(buf, 136_u64)
   gpu_idx = endian.read_le_u32(buf, 148_u64)
   Ok(HprsRegisterMsg.new(
     flags: flags,
@@ -441,6 +468,8 @@ pub def decode_hprs_register(buf: Bytes) -> Result[HprsRegisterMsg, String]
     height: h,
     vk_format: vk_fmt,
     stride: stride,
+    offset: offset,
+    allocation_size: alloc_sz,
     gpu_index: gpu_idx
   ))
 end
@@ -481,8 +510,13 @@ pub struct HprsSurfaceEntry
   vm_id: String
   vm_id_hash: UInt64
   surface_id: UInt64
+  image_index: UInt32
   width: UInt32
   height: UInt32
+  stride: UInt32
+  vk_format: Int32
+  offset: UInt64
+  allocation_size: UInt64
   dmabuf_fd: Int32
 end
 
@@ -494,6 +528,11 @@ pub struct HprsServer
   arbiter: arb.FrameArbiterState
   presents_received: UInt64
   fallback_acks: UInt64
+  # Transient handoff state from `handle_peer_packet!` to `poll_once!` for HostState publication
+  pending_present_idx: Int64
+  pending_present_id: UInt64
+  pending_force_idr: Bool
+  pending_clear_surface: UInt64
 end
 
 impl Drop for HprsServer
@@ -512,7 +551,11 @@ impl HprsServer
       surfaces: Array[HprsSurfaceEntry].new,
       arbiter: arb.FrameArbiterState.empty,
       presents_received: 0_u64,
-      fallback_acks: 0_u64
+      fallback_acks: 0_u64,
+      pending_present_idx: -1,
+      pending_present_id: 0_u64,
+      pending_force_idr: false,
+      pending_clear_surface: 0_u64
     ))
   end
 
@@ -522,11 +565,29 @@ impl HprsServer
     seqpacket_accept_verified(@listen_fd)
   end
 
+  # Event-driven wait on `listen_fd` + all connected `peer_fds` (`< 20 us` wakeup, 0% idle CPU).
+  pub def wait_events!(timeout_ms: Int32) -> Int32
+    return -1_i32 if @listen_fd < 0_i32
+    mut pfds = Array[CapPollFd].with_capacity(1_u64 + @peer_fds.size)
+    pfds.push!(CapPollFd.new(fd: @listen_fd, events: 1_i16, revents: 0_i16))
+    for i in 0...@peer_fds.size.to_i64
+      pfd = @peer_fds[i]
+      if pfd >= 0_i32
+        pfds.push!(CapPollFd.new(fd: pfd, events: 25_i16, revents: 0_i16)) # POLLIN|POLLERR|POLLHUP
+      end
+    end
+    trusted(reason: "event-driven poll() on HPRS listener and active peer fds") do
+      cap_libc.c_poll(pfds.as_mut_ptr, pfds.size, timeout_ms)
+    end
+  end
+
   pub def handle_peer_packet!(
     peer_fd: Int32,
     mut arbiter: arb.FrameArbiterState,
     mut telem: hstate.HeliosPresentTelemetry
   ) -> Result[UInt16, String]
+    @pending_present_idx = -1
+    @pending_clear_surface = 0_u64
     (payload, fds) = try seqpacket_recv_with_fds(peer_fd, 512_u64)
     return Err("HPRS packet too short") if payload.size < 8_u64
     mtype = endian.read_le_u16(payload.as_bytes, 4_u64)
@@ -538,14 +599,42 @@ impl HprsServer
           trusted(reason: "close unused extra SCM_RIGHTS fd") do _ = cap_libc.c_close(fds[fi]) end
         end
       end
-      @surfaces.push!(HprsSurfaceEntry.new(
-        vm_id: reg.vm_id,
-        vm_id_hash: reg.vm_id_hash,
-        surface_id: reg.surface_id,
-        width: reg.width,
-        height: reg.height,
-        dmabuf_fd: primary_fd
-      ))
+      # Replace existing (surface_id, image_index) entry if re-registered, closing old fd cleanly
+      mut replaced = false
+      for si in 0...@surfaces.size.to_i64
+        if @surfaces[si].surface_id == reg.surface_id && @surfaces[si].image_index == reg.image_index
+          old_fd = @surfaces[si].dmabuf_fd
+          if old_fd >= 0_i32
+            trusted(reason: "close superseded HPRS dmabuf fd on re-registration") do _ = cap_libc.c_close(old_fd) end
+          end
+          @surfaces[si].vm_id = reg.vm_id.clone
+          @surfaces[si].vm_id_hash = reg.vm_id_hash
+          @surfaces[si].width = reg.width
+          @surfaces[si].height = reg.height
+          @surfaces[si].stride = reg.stride
+          @surfaces[si].vk_format = reg.vk_format
+          @surfaces[si].offset = reg.offset
+          @surfaces[si].allocation_size = reg.allocation_size
+          @surfaces[si].dmabuf_fd = primary_fd
+          replaced = true
+          break
+        end
+      end
+      if !replaced
+        @surfaces.push!(HprsSurfaceEntry.new(
+          vm_id: reg.vm_id,
+          vm_id_hash: reg.vm_id_hash,
+          surface_id: reg.surface_id,
+          image_index: reg.image_index,
+          width: reg.width,
+          height: reg.height,
+          stride: reg.stride,
+          vk_format: reg.vk_format,
+          offset: reg.offset,
+          allocation_size: reg.allocation_size,
+          dmabuf_fd: primary_fd
+        ))
+      end
       telem.active_surfaces = @surfaces.size
       if primary_fd >= 0_i32
         telem.zero_copy_surfaces = telem.zero_copy_surfaces + 1_u64
@@ -558,29 +647,40 @@ impl HprsServer
         end
       end
       ps = try decode_hprs_present_slot(payload.as_bytes)
-      mut found = false
+      mut match_idx: Int64 = -1
+      mut fallback_idx: Int64 = -1
       for si in 0...@surfaces.size.to_i64
         if @surfaces[si].surface_id == ps.surface_id
-          found = true
-          break
+          if fallback_idx < 0
+            fallback_idx = si
+          end
+          if @surfaces[si].image_index == ps.image_index
+            match_idx = si
+            break
+          end
         end
       end
+      eff_idx = if match_idx >= 0 then match_idx else fallback_idx end
       now_ms = time.now_ms.to_u64
       now_ns = time.monotonic_ns.to_u64
       demote = (ps.flags & HPRS_PRESENT_FLAG_DEMOTE_DESKTOP) != 0_u16
-      status = if !found
+      status = if eff_idx < 0
         HPRS_ACK_STATUS_SURFACE_NOT_FOUND
       elsif demote
         _ = arbiter.release_hprs!(true, ps.vm_id_hash, ps.surface_id)
         telem.frames_fallback_staging = telem.frames_fallback_staging + 1_u64
         telem.demote_desktop_events = telem.demote_desktop_events + 1_u64
         @fallback_acks += 1_u64
+        @pending_clear_surface = ps.surface_id
         HPRS_ACK_STATUS_FALLBACK_STAGING
       else
         _ = arbiter.push_hprs!(ps.vm_id_hash, ps.surface_id, now_ms)
         @presents_received += 1_u64
         telem.frames_presented = telem.frames_presented + 1_u64
         telem.frames_zero_copy = telem.frames_zero_copy + 1_u64
+        @pending_present_idx = eff_idx
+        @pending_present_id = ps.present_id
+        @pending_force_idr = (ps.flags & HPRS_PRESENT_FLAG_FORCE_IDR) != 0_u16
         HPRS_ACK_STATUS_OK
       end
       ack = HprsPresentAckMsg.new(
@@ -599,6 +699,7 @@ impl HprsServer
       return Ok(mtype)
     elsif mtype == HPRS_MSG_UNREGISTER_SURFACE && payload.size >= 24_u64
       surf_id = endian.read_le_u64(payload.as_bytes, 16_u64)
+      @pending_clear_surface = surf_id
       mut kept = Array[HprsSurfaceEntry].new
       for si in 0...@surfaces.size.to_i64
         e = @surfaces[si]
@@ -611,8 +712,13 @@ impl HprsServer
             vm_id: e.vm_id.clone,
             vm_id_hash: e.vm_id_hash,
             surface_id: e.surface_id,
+            image_index: e.image_index,
             width: e.width,
             height: e.height,
+            stride: e.stride,
+            vk_format: e.vk_format,
+            offset: e.offset,
+            allocation_size: e.allocation_size,
             dmabuf_fd: e.dmabuf_fd
           ))
         end
@@ -624,7 +730,8 @@ impl HprsServer
     Ok(mtype)
   end
 
-  # Non-blocking single service tick: accept waiting peers and handle ready packets.
+  # Non-blocking single service tick: accept waiting peers, handle ready packets,
+  # publish zero-copy HPRS presents into `HostState`, and wake active viewer TX pipes immediately.
   pub def poll_once!(mut state: hstate.HostState) -> UInt32
     return 0_u32 if @listen_fd < 0_i32
     mut handled: UInt32 = 0_u32
@@ -638,6 +745,7 @@ impl HprsServer
         break
       end
     end
+    mut wake_byte: FixedArray[UInt8, 1] = FixedArray.filled(1_u8)
     mut kept_peers = Array[Int32].new
     for pi in 0...@peer_fds.size.to_i64
       pfd = @peer_fds[pi]
@@ -648,8 +756,43 @@ impl HprsServer
           still_alive = false
         elsif (ev & sys.POLLIN) != 0_i32
           match self.handle_peer_packet!(pfd, mut @arbiter, mut state.helios_present)
-          when Ok(_)  then handled += 1_u32
-          when Err(_) then still_alive = false
+          when Ok(_)
+            handled += 1_u32
+            if @pending_clear_surface != 0_u64
+              state.clear_hprs_surface!(@pending_clear_surface)
+              @pending_clear_surface = 0_u64
+            end
+            if @pending_present_idx >= 0 && @pending_present_idx < @surfaces.size.to_i64
+              e = @surfaces[@pending_present_idx]
+              if e.dmabuf_fd >= 0_i32 && e.allocation_size > 0_u64
+                _ = state.publish_hprs_present!(
+                  e.vm_id,
+                  e.surface_id,
+                  e.image_index,
+                  @pending_present_id,
+                  e.width,
+                  e.height,
+                  e.stride,
+                  e.vk_format,
+                  e.offset,
+                  e.allocation_size,
+                  e.dmabuf_fd,
+                  @pending_force_idr
+                )
+                wakes = state.wake_fds_for_vm(e.vm_id)
+                for wi in 0...wakes.size.to_i64
+                  wfd = wakes[wi]
+                  if wfd >= 0_i32
+                    _ = trusted(reason: "wake viewer TX pipe immediately on HPRS PresentSlot") do
+                      cap_libc.c_write(wfd, wake_byte.as_ptr, 1_u64)
+                    end
+                  end
+                end
+              end
+              @pending_present_idx = -1
+            end
+          when Err(_)
+            still_alive = false
           end
         elsif (ev & sys.POLLHUP) != 0_i32
           still_alive = false

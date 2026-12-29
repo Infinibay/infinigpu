@@ -13,7 +13,7 @@ COPY dm/infinigpu-host ./dm/infinigpu-host
 WORKDIR /src/dm/infinigpu-host
 RUN mkdir -p /out \
     && dm verify --check-lock specs.lock src/main.dm \
-    && dm build --verified --no-runtime-contracts -O3 --lto full -o /out/infinigpu-host src/main.dm \
+    && dm build --verified --no-runtime-contracts --cpu x86-64-v3 -O3 --lto full -o /out/infinigpu-host src/main.dm \
     && /out/infinigpu-host --self-test
 
 FROM debian:trixie-slim AS runtime

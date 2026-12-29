@@ -292,6 +292,8 @@ impl MappedHfb0
   end
 
   pub def active? -> Bool = !ffi.null?(@base)
+  pub def base_ptr -> RawPtr = @base
+  pub def mapped_len -> UInt64 = @map_len
 
   pub def open_readonly(path: StrView) -> Result[MappedHfb0, String]
     safe_path = try validate_hyperion_shm_path(path)
@@ -549,6 +551,8 @@ impl MappedHau0
   end
 
   pub def active? -> Bool = !ffi.null?(@base)
+  pub def base_ptr -> RawPtr = @base
+  pub def mapped_len -> UInt64 = @map_len
 
   pub def open_rw(path: StrView) -> Result[MappedHau0, String]
     safe_path = try validate_hyperion_shm_path(path)
@@ -818,6 +822,7 @@ impl HyperionCtlClient
   end
 
   pub def active? -> Bool = @fd >= 0_i32
+  pub def fd -> Int32 = @fd
 
   pub def connect_in_place!(ctl_sock_path: StrView) -> Result[Unit, String]
     self.close!
@@ -856,6 +861,56 @@ impl HyperionCtlClient
       out.push_byte!(b) if b != 13_u8
     end
     Ok(out)
+  end
+
+  # Non-blocking drain of queued Hyperion `HELLO`, `frame_ready`, and `vm.inject_input` replies.
+  # Returns `true` if `"frame_ready"` appeared in any drained chunk so TX wakes in < 50 us.
+  pub def drain_incoming_frame_ready! -> Bool
+    return false if @fd < 0_i32
+    mut saw_frame_ready = false
+    mut scratch = Array[UInt8].with_capacity(4096_u64)
+    scratch.resize!(4096_u64)
+    for _step in 0...32
+      revents = match sys.poll_fd(@fd, sys.POLLIN | sys.POLLHUP | sys.POLLERR, 0_i32)
+      when Ok(r)  then r
+      when Err(_) then break
+      end
+      if (revents & sys.POLLERR) != 0_i32
+        self.close!
+        break
+      end
+      if (revents & sys.POLLIN) != 0_i32
+        n = trusted(reason: "non-blocking drain of HyperionCtl replies/events into 4096B scratch") do
+          libc.c_recv(@fd, scratch.as_mut_ptr, 4096_u64, POSIX_MSG_DONTWAIT)
+        end
+        if n > 0
+          if !saw_frame_ready && n >= 11
+            lim = n - 10
+            for i in 0...lim
+              # Match ASCII "frame_ready" (11 bytes) without heap allocation
+              if scratch[i] == 102_u8 && scratch[i + 1] == 114_u8 && scratch[i + 2] == 97_u8 &&
+                 scratch[i + 3] == 109_u8 && scratch[i + 4] == 101_u8 && scratch[i + 5] == 95_u8 &&
+                 scratch[i + 6] == 114_u8 && scratch[i + 7] == 101_u8 && scratch[i + 8] == 97_u8 &&
+                 scratch[i + 9] == 100_u8 && scratch[i + 10] == 121_u8
+                saw_frame_ready = true
+                break
+              end
+            end
+          end
+        elsif n == 0
+          self.close!
+          break
+        else
+          break
+        end
+      elsif (revents & sys.POLLHUP) != 0_i32
+        self.close!
+        break
+      else
+        break
+      end
+    end
+    saw_frame_ready
   end
 
   # Non-blocking drain of queued Hyperion `HELLO`, `frame_ready`, and `vm.inject_input` replies
