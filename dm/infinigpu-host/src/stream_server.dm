@@ -421,6 +421,23 @@ def reject_auth(err_msg: StrView) -> AuthOutcome
   AuthOutcome.new(ack: ack, session: None)
 end
 
+pub def log_pre_auth_warn(peer_addr: StrView, reason: StrView)
+  p = if peer_addr.trim.byte_len > 0 then peer_addr.trim else "unknown" end
+  eputs "[WARN] infinigpu-host: pre-auth failed (peer=#{p}): #{reason}"
+end
+
+def send_auth_error_tcp!(mut stream: net.TcpStream, seq: UInt32, err_msg: StrView)
+  ack = reject_auth(err_msg).ack
+  ack_frame = messages.Frame.from_json_str(frame.MsgType::AuthAck, seq, ack.to_json)
+  _ = write_frame_tcp!(mut stream, ack_frame)
+end
+
+def send_auth_error_tls!(mut stream: tls.TlsStream, seq: UInt32, err_msg: StrView)
+  ack = reject_auth(err_msg).ack
+  ack_frame = messages.Frame.from_json_str(frame.MsgType::AuthAck, seq, ack.to_json)
+  _ = write_frame_tls!(mut stream, ack_frame)
+end
+
 def bytes_to_utf8_string(data: Array[UInt8]) -> Result[String, String]
   mut s = String.with_capacity(data.size.to_i64)
   for i in 0...data.size.to_i64
@@ -1036,6 +1053,7 @@ pub def serve_tcp_connection!(
   hello_frame = match read_frame_tcp_limited!(mut stream, frame.PRE_AUTH_MAX_PAYLOAD_LEN)
   when Ok(f)  then f
   when Err(e)
+    log_pre_auth_warn("tcp", "pre-auth frame read error: #{e}")
     state.release_connection!
     return Err(e)
   end
@@ -1044,22 +1062,31 @@ pub def serve_tcp_connection!(
   when frame.MsgType::AuthHello
     ()
   when _
+    msg = "expected AuthHello as first frame"
+    log_pre_auth_warn("tcp", msg)
+    send_auth_error_tcp!(mut stream, hello_frame.seq, msg)
     state.release_connection!
-    return Err("expected AuthHello as first frame")
+    return Err(msg)
   end
 
   hello_str = match bytes_to_utf8_string(hello_frame.payload)
   when Ok(s)  then s
   when Err(e)
+    msg = "invalid AuthHello UTF-8: #{e}"
+    log_pre_auth_warn("tcp", msg)
+    send_auth_error_tcp!(mut stream, hello_frame.seq, msg)
     state.release_connection!
-    return Err(e)
+    return Err(msg)
   end
 
   hello = match messages.AuthHello.from_json(hello_str)
   when Ok(h)  then h
   when Err(e)
+    msg = "invalid AuthHello JSON: #{e}"
+    log_pre_auth_warn("tcp", msg)
+    send_auth_error_tcp!(mut stream, hello_frame.seq, msg)
     state.release_connection!
-    return Err("invalid AuthHello JSON: #{e}")
+    return Err(msg)
   end
 
   now_s = time.now_ms.to_u64 / 1000_u64
@@ -1070,8 +1097,10 @@ pub def serve_tcp_connection!(
   mut sess = match outcome.session
   when Some(s) then s
   when None
+    reason = outcome.ack.error ?? "authentication rejected"
+    log_pre_auth_warn("tcp", reason)
     state.release_connection!
-    return Err(outcome.ack.error ?? "authentication rejected")
+    return Err(reason)
   end
 
   # Step 2: Push initial Viewer frames (MonitorLayout, CursorShape, keyframe VideoFrame)
@@ -1120,13 +1149,16 @@ pub struct ViewerLivePipeline
   encoder: nvenc.LiveVideoEncoder
   hfb0: hyp.MappedHfb0
   hau0: hyp.MappedHau0
-  ctl: Option[hyp.HyperionCtlClient]
+  ctl: hyp.HyperionCtlClient
   rfb: Option[cap.RfbTcpClient]
   file_bridge: cap.VmFileShareBridge
   usb_bridge: cap.VmUsbRedirBridge
+  fb_path: String
   need_idr: Bool
   has_live_source: Bool
   last_sent_ms: UInt64
+  last_layout_w: UInt16
+  last_layout_h: UInt16
 end
 
 impl ViewerLivePipeline
@@ -1143,42 +1175,42 @@ impl ViewerLivePipeline
     enc = nvenc.LiveVideoEncoder.create(gpu_index, width, height, fps, codec, bitrate_kbps)
     dbus_dir = os.env_or("INFINIGPU_HOST_DBUS_DIR", "/tmp/infinigpu-dbus")
     fb_dir = os.env_or("INFINIBAY_HYPERION_FB_DIR", "/dev/shm/hyperion")
+    run_dir = os.env_or("INFINIBAY_HYPERION_RUN_DIR", "/run/hyperion")
 
     mut hfb0 = hyp.MappedHfb0.empty
     mut hau0 = hyp.MappedHau0.empty
-    mut ctl_opt: Option[hyp.HyperionCtlClient] = None
+    mut ctl = hyp.HyperionCtlClient.empty
     mut rfb_opt: Option[cap.RfbTcpClient] = None
     mut live_src = false
+    mut resolved_fb_path = "#{fb_dir}/#{vm_id}.fb"
+    mut resolved_au_path = "#{fb_dir}/#{vm_id}.audio"
 
     match rfb_addr_opt
     when Some(addr)
       if addr.starts_with?("hyperion:")
         sock_p = addr.slice_bytes(9, addr.byte_len)
-        mut fb_path = "#{fb_dir}/#{vm_id}.fb"
-        mut au_path = "#{fb_dir}/#{vm_id}.audio"
-        match hyp.HyperionCtlClient.connect(sock_p)
-        when Ok(c0)
-          mut c = take c0
-          match c.query_framebuffer_shm_path!
-          when Ok(p)  then fb_path = p
+        match ctl.connect_in_place!(sock_p)
+        when Ok(_)
+          match ctl.query_framebuffer_shm_path!
+          when Ok(p)  then resolved_fb_path = p
           when Err(_) then ()
           end
-          match c.query_audio_shm_path!
-          when Ok(ap) then au_path = ap
+          match ctl.query_audio_shm_path!
+          when Ok(ap) then resolved_au_path = ap
           when Err(_) then ()
           end
-          ctl_opt = Some(take c)
+          _ = ctl.drain_incoming!
         when Err(_)
           ()
         end
-        match hyp.MappedHfb0.open_readonly(fb_path)
+        match hyp.MappedHfb0.open_readonly(resolved_fb_path)
         when Ok(m)
           hfb0 = take m
           live_src = true
         when Err(_)
           ()
         end
-        match hyp.MappedHau0.open_rw(au_path)
+        match hyp.MappedHau0.open_rw(resolved_au_path)
         when Ok(a)
           hau0 = take a
         when Err(_)
@@ -1194,12 +1226,33 @@ impl ViewerLivePipeline
         end
       end
     when None
-      # Also probe direct HFB0 SHM file if Hyperion created it for this vm_id
-      direct_fb = "#{fb_dir}/#{vm_id}.fb"
-      match hyp.MappedHfb0.open_readonly(direct_fb)
+      # Fallback discovery when VM was not explicitly attached via /vm/:id/attach:
+      # probe both `/run/hyperion/<vm_id>.ctl` and `/dev/shm/hyperion/<vm_id>.{fb,audio}`.
+      direct_ctl = "#{run_dir}/#{vm_id}.ctl"
+      match ctl.connect_in_place!(direct_ctl)
+      when Ok(_)
+        match ctl.query_framebuffer_shm_path!
+        when Ok(p)  then resolved_fb_path = p
+        when Err(_) then ()
+        end
+        match ctl.query_audio_shm_path!
+        when Ok(ap) then resolved_au_path = ap
+        when Err(_) then ()
+        end
+        _ = ctl.drain_incoming!
+      when Err(_)
+        ()
+      end
+      match hyp.MappedHfb0.open_readonly(resolved_fb_path)
       when Ok(m)
         hfb0 = take m
         live_src = true
+      when Err(_)
+        ()
+      end
+      match hyp.MappedHau0.open_rw(resolved_au_path)
+      when Ok(a)
+        hau0 = take a
       when Err(_)
         ()
       end
@@ -1209,17 +1262,22 @@ impl ViewerLivePipeline
       encoder: take enc,
       hfb0: take hfb0,
       hau0: take hau0,
-      ctl: take ctl_opt,
+      ctl: take ctl,
       rfb: take rfb_opt,
       file_bridge: cap.VmFileShareBridge.create(vm_id, dbus_dir, cap.DEFAULT_VM_SHARE_QUOTA_BYTES),
       usb_bridge: cap.VmUsbRedirBridge.create(vm_id, dbus_dir),
+      fb_path: resolved_fb_path,
       need_idr: true,
       has_live_source: live_src,
-      last_sent_ms: 0_u64
+      last_sent_ms: 0_u64,
+      last_layout_w: width,
+      last_layout_h: height
     )
   end
 
   pub def using_nvenc? -> Bool = @encoder.using_nvenc?
+
+  pub def ctl_active? -> Bool = @ctl.active?
 
   # Captures a live frame (HFB0 -> RFB -> test pattern) and encodes via hardware NVENC / fallback.
   # Emits a ~4 Hz keepalive frame when HFB0.frame_seq is static on an idle desktop.
@@ -1228,6 +1286,9 @@ impl ViewerLivePipeline
     now_us: UInt64,
     unsent_bytes: UInt64
   ) -> Option[(messages.Frame, UInt32, UInt64, UInt16, UInt16, Bool)]
+    # Always drain queued HyperionCtl events (`frame_ready`, replies) so the AF_UNIX buffer never stalls.
+    _ = @ctl.drain_incoming!
+
     force_idr = @need_idr || sess.frame_id == 0_u64
     return None if should_skip_frame_backpressure?(unsent_bytes, force_idr)
 
@@ -1254,7 +1315,15 @@ impl ViewerLivePipeline
           ()
         end
       when Err(_)
-        ()
+        # Reopen HFB0 mapping cleanly if the VM recreated its framebuffer across a reboot.
+        if @fb_path.byte_len > 0
+          match hyp.MappedHfb0.open_readonly(@fb_path)
+          when Ok(m)
+            @hfb0 = take m
+          when Err(_)
+            ()
+          end
+        end
       end
     end
 
@@ -1366,16 +1435,8 @@ impl ViewerLivePipeline
       when Ok(s)
         match messages.input_event_from_json(s)
         when Ok(ev)
-          # Forward live to Hyperion .ctl or RFB fallback
-          mut ctl_opt = take @ctl
-          match ctl_opt
-          when Some(c0)
-            mut c = take c0
-            _ = c.forward_input!(ev, sess.width, sess.height)
-            @ctl = Some(take c)
-          when None
-            ()
-          end
+          # Forward live directly on owned HyperionCtlClient (no Option take/match double-drop!)
+          _ = @ctl.forward_input!(ev, sess.width, sess.height)
           mut rfb_opt = take @rfb
           match rfb_opt
           when Some(r0)
@@ -1402,6 +1463,8 @@ impl ViewerLivePipeline
             nh = abr_arb.clamp_negotiated_height(h)
             sess.width = nw
             sess.height = nh
+            @last_layout_w = nw
+            @last_layout_h = nh
             sess.abr.on_resize!(nw, nh)
             @encoder.resize!(nw, nh)
             @need_idr = true
@@ -1566,14 +1629,14 @@ impl ViewerLivePipeline
     @encoder.close!
     @hfb0.close!
     @hau0.close!
-    @ctl = None
+    @ctl.close!
     @rfb = None
     @usb_bridge.close_all!
   end
 end
 
 # Non-blocking drain of queued viewer control frames (Ping/Pong, InputEvent, BitrateFeedback, etc.)
-# so Ping replies are never delayed behind an NVENC encode tick (sub-millisecond avg_rtt_us).
+# so Ping replies and mouse/keyboard bursts are never delayed behind an NVENC encode tick.
 def drain_viewer_incoming_tcp!(
   mut stream: net.TcpStream,
   mut pipe: ViewerLivePipeline,
@@ -1582,7 +1645,7 @@ def drain_viewer_incoming_tcp!(
   first_timeout_ms: Int32
 ) -> Bool
   mut timeout = first_timeout_ms
-  for _step in 0...16
+  for _step in 0...64
     match sys.poll_fd(stream.fd, sys.POLLIN | sys.POLLHUP | sys.POLLERR, timeout)
     when Ok(revents)
       return false if (revents & sys.POLLERR) != 0_i32
@@ -1620,7 +1683,7 @@ def drain_viewer_incoming_tls!(
   first_timeout_ms: Int32
 ) -> Bool
   mut timeout = first_timeout_ms
-  for _step in 0...16
+  for _step in 0...64
     match sys.poll_fd(stream.fd, sys.POLLIN | sys.POLLHUP | sys.POLLERR, timeout)
     when Ok(revents)
       return false if (revents & sys.POLLERR) != 0_i32
@@ -1657,11 +1720,23 @@ pub def serve_tcp_connection_locked!(
   mut shared_state: sync.Locked[hstate.HostState],
   dedicated_guest_listener: Bool
 ) -> Result[String, String]
+  serve_tcp_connection_locked_peer!(mut stream, "unknown", mut shared_state, dedicated_guest_listener)
+end
+
+pub def serve_tcp_connection_locked_peer!(
+  mut stream: net.TcpStream,
+  peer_addr: StrView,
+  mut shared_state: sync.Locked[hstate.HostState],
+  dedicated_guest_listener: Bool
+) -> Result[String, String]
   mut slot_ok = false
   shared_state.lock! do |mut st|
     slot_ok = st.try_acquire_connection!
   end
-  return Err("connection limit reached") if !slot_ok
+  if !slot_ok
+    log_pre_auth_warn(peer_addr, "connection limit reached")
+    return Err("connection limit reached")
+  end
 
   _ = hw.tune_viewer_socket!(stream.fd)
   _ = stream.set_timeouts!(10000, 10000)
@@ -1669,6 +1744,7 @@ pub def serve_tcp_connection_locked!(
   hello_frame = match read_frame_tcp_limited!(mut stream, frame.PRE_AUTH_MAX_PAYLOAD_LEN)
   when Ok(f)  then f
   when Err(e)
+    log_pre_auth_warn(peer_addr, "pre-auth frame read failed: #{e}")
     shared_state.lock! do |mut st| st.release_connection! end
     return Err(e)
   end
@@ -1677,22 +1753,31 @@ pub def serve_tcp_connection_locked!(
   when frame.MsgType::AuthHello
     ()
   when _
+    msg = "expected AuthHello as first frame"
+    log_pre_auth_warn(peer_addr, msg)
+    send_auth_error_tcp!(mut stream, hello_frame.seq, msg)
     shared_state.lock! do |mut st| st.release_connection! end
-    return Err("expected AuthHello as first frame")
+    return Err(msg)
   end
 
   hello_str = match bytes_to_utf8_string(hello_frame.payload)
   when Ok(s)  then s
   when Err(e)
+    msg = "invalid AuthHello UTF-8: #{e}"
+    log_pre_auth_warn(peer_addr, msg)
+    send_auth_error_tcp!(mut stream, hello_frame.seq, msg)
     shared_state.lock! do |mut st| st.release_connection! end
-    return Err(e)
+    return Err(msg)
   end
 
   hello = match messages.AuthHello.from_json(hello_str)
   when Ok(h)  then h
   when Err(e)
+    msg = "invalid AuthHello JSON: #{e}"
+    log_pre_auth_warn(peer_addr, msg)
+    send_auth_error_tcp!(mut stream, hello_frame.seq, msg)
     shared_state.lock! do |mut st| st.release_connection! end
-    return Err("invalid AuthHello JSON: #{e}")
+    return Err(msg)
   end
 
   now_s = time.now_ms.to_u64 / 1000_u64
@@ -1705,8 +1790,11 @@ pub def serve_tcp_connection_locked!(
   outcome = match outcome_opt
   when Some(o) then o
   when None
+    msg = "authentication internal error"
+    log_pre_auth_warn(peer_addr, msg)
+    send_auth_error_tcp!(mut stream, hello_frame.seq, msg)
     shared_state.lock! do |mut st| st.release_connection! end
-    return Err("authentication internal error")
+    return Err(msg)
   end
 
   ack_frame = messages.Frame.from_json_str(frame.MsgType::AuthAck, hello_frame.seq, outcome.ack.to_json)
@@ -1715,8 +1803,10 @@ pub def serve_tcp_connection_locked!(
   mut sess = match outcome.session
   when Some(s) then s
   when None
+    reason = outcome.ack.error ?? "authentication rejected"
+    log_pre_auth_warn(peer_addr, reason)
     shared_state.lock! do |mut st| st.release_connection! end
-    return Err(outcome.ack.error ?? "authentication rejected")
+    return Err(reason)
   end
 
   match sess.client_kind
@@ -1759,6 +1849,11 @@ pub def serve_tcp_connection_locked!(
             if got_live
               st.mark_bridge_frame!(sess.vm_id, fw, fh)
             end
+          end
+          if fw != pipe.last_layout_w || fh != pipe.last_layout_h
+            pipe.last_layout_w = fw
+            pipe.last_layout_h = fh
+            _ = write_frame_tcp!(mut stream, build_monitor_layout_frame!(mut sess))
           end
           match write_frame_tcp!(mut stream, vfrm)
           when Ok(_)  then ()
@@ -1850,11 +1945,23 @@ pub def serve_tls_connection_locked!(
   mut shared_state: sync.Locked[hstate.HostState],
   dedicated_guest_listener: Bool
 ) -> Result[String, String]
+  serve_tls_connection_locked_peer!(mut stream, "unknown", mut shared_state, dedicated_guest_listener)
+end
+
+pub def serve_tls_connection_locked_peer!(
+  mut stream: tls.TlsStream,
+  peer_addr: StrView,
+  mut shared_state: sync.Locked[hstate.HostState],
+  dedicated_guest_listener: Bool
+) -> Result[String, String]
   mut slot_ok = false
   shared_state.lock! do |mut st|
     slot_ok = st.try_acquire_connection!
   end
-  return Err("connection limit reached") if !slot_ok
+  if !slot_ok
+    log_pre_auth_warn(peer_addr, "TLS connection limit reached")
+    return Err("connection limit reached")
+  end
 
   _ = hw.tune_viewer_socket!(stream.fd)
   _ = stream.set_timeouts!(10000, 10000)
@@ -1862,6 +1969,7 @@ pub def serve_tls_connection_locked!(
   hello_frame = match read_frame_tls_limited!(mut stream, frame.PRE_AUTH_MAX_PAYLOAD_LEN)
   when Ok(f)  then f
   when Err(e)
+    log_pre_auth_warn(peer_addr, "pre-auth TLS frame read failed: #{e}")
     shared_state.lock! do |mut st| st.release_connection! end
     return Err(e)
   end
@@ -1870,22 +1978,31 @@ pub def serve_tls_connection_locked!(
   when frame.MsgType::AuthHello
     ()
   when _
+    msg = "expected AuthHello as first TLS frame"
+    log_pre_auth_warn(peer_addr, msg)
+    send_auth_error_tls!(mut stream, hello_frame.seq, msg)
     shared_state.lock! do |mut st| st.release_connection! end
-    return Err("expected AuthHello as first TLS frame")
+    return Err(msg)
   end
 
   hello_str = match bytes_to_utf8_string(hello_frame.payload)
   when Ok(s)  then s
   when Err(e)
+    msg = "invalid TLS AuthHello UTF-8: #{e}"
+    log_pre_auth_warn(peer_addr, msg)
+    send_auth_error_tls!(mut stream, hello_frame.seq, msg)
     shared_state.lock! do |mut st| st.release_connection! end
-    return Err(e)
+    return Err(msg)
   end
 
   hello = match messages.AuthHello.from_json(hello_str)
   when Ok(h)  then h
   when Err(e)
+    msg = "invalid AuthHello JSON: #{e}"
+    log_pre_auth_warn(peer_addr, msg)
+    send_auth_error_tls!(mut stream, hello_frame.seq, msg)
     shared_state.lock! do |mut st| st.release_connection! end
-    return Err("invalid AuthHello JSON: #{e}")
+    return Err(msg)
   end
 
   now_s = time.now_ms.to_u64 / 1000_u64
@@ -1898,8 +2015,11 @@ pub def serve_tls_connection_locked!(
   outcome = match outcome_opt
   when Some(o) then o
   when None
+    msg = "authentication internal error"
+    log_pre_auth_warn(peer_addr, msg)
+    send_auth_error_tls!(mut stream, hello_frame.seq, msg)
     shared_state.lock! do |mut st| st.release_connection! end
-    return Err("authentication internal error")
+    return Err(msg)
   end
 
   ack_frame = messages.Frame.from_json_str(frame.MsgType::AuthAck, hello_frame.seq, outcome.ack.to_json)
@@ -1908,8 +2028,10 @@ pub def serve_tls_connection_locked!(
   mut sess = match outcome.session
   when Some(s) then s
   when None
+    reason = outcome.ack.error ?? "authentication rejected"
+    log_pre_auth_warn(peer_addr, reason)
     shared_state.lock! do |mut st| st.release_connection! end
-    return Err(outcome.ack.error ?? "authentication rejected")
+    return Err(reason)
   end
 
   match sess.client_kind
@@ -1950,6 +2072,11 @@ pub def serve_tls_connection_locked!(
             if got_live
               st.mark_bridge_frame!(sess.vm_id, fw, fh)
             end
+          end
+          if fw != pipe.last_layout_w || fh != pipe.last_layout_h
+            pipe.last_layout_w = fw
+            pipe.last_layout_h = fh
+            _ = write_frame_tls!(mut stream, build_monitor_layout_frame!(mut sess))
           end
           match write_frame_tls!(mut stream, vfrm)
           when Ok(_)  then ()
@@ -2047,6 +2174,7 @@ pub def serve_tls_connection!(
   hello_frame = match read_frame_tls_limited!(mut stream, frame.PRE_AUTH_MAX_PAYLOAD_LEN)
   when Ok(f)  then f
   when Err(e)
+    log_pre_auth_warn("tls", "pre-auth TLS frame read failed: #{e}")
     state.release_connection!
     return Err(e)
   end
@@ -2055,22 +2183,31 @@ pub def serve_tls_connection!(
   when frame.MsgType::AuthHello
     ()
   when _
+    msg = "expected AuthHello as first TLS frame"
+    log_pre_auth_warn("tls", msg)
+    send_auth_error_tls!(mut stream, hello_frame.seq, msg)
     state.release_connection!
-    return Err("expected AuthHello as first TLS frame")
+    return Err(msg)
   end
 
   hello_str = match bytes_to_utf8_string(hello_frame.payload)
   when Ok(s)  then s
   when Err(e)
+    msg = "invalid TLS AuthHello UTF-8: #{e}"
+    log_pre_auth_warn("tls", msg)
+    send_auth_error_tls!(mut stream, hello_frame.seq, msg)
     state.release_connection!
-    return Err(e)
+    return Err(msg)
   end
 
   hello = match messages.AuthHello.from_json(hello_str)
   when Ok(h)  then h
   when Err(e)
+    msg = "invalid AuthHello JSON: #{e}"
+    log_pre_auth_warn("tls", msg)
+    send_auth_error_tls!(mut stream, hello_frame.seq, msg)
     state.release_connection!
-    return Err("invalid AuthHello JSON: #{e}")
+    return Err(msg)
   end
 
   now_s = time.now_ms.to_u64 / 1000_u64
@@ -2081,8 +2218,10 @@ pub def serve_tls_connection!(
   mut sess = match outcome.session
   when Some(s) then s
   when None
+    reason = outcome.ack.error ?? "authentication rejected"
+    log_pre_auth_warn("tls", reason)
     state.release_connection!
-    return Err(outcome.ack.error ?? "authentication rejected")
+    return Err(reason)
   end
 
   now_us = time.now_ms.to_u64 * 1000_u64

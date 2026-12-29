@@ -952,11 +952,23 @@ def test_direct_bridge_and_pipeline_unit_coverage!
   st.unregister_live_encoder!(true)
   assert(st.encoder_stats.active_encoders == 0_u32 && st.encoder_stats.nvenc_encoders == 0_u32)
 
-  # Hyperion NDJSON builder
+  # Hyperion NDJSON builder & scancode normalization
+  assert(hyp.normalize_hyperion_scancode(30_u32) == 30_u32)
+  assert(hyp.normalize_hyperion_scancode(0xC8_u32) == 0xC8_u32)
+  assert(hyp.normalize_hyperion_scancode(0xE048_u32) == 0xC8_u32)
+  assert(hyp.normalize_hyperion_scancode(0_u32) == 0_u32)
   assert(hyp.build_hyperion_input_ndjson(1_u64, messages.InputEvent::Key(30_u32, true), 1280_u16, 720_u16).some?)
-  assert(hyp.build_hyperion_input_ndjson(2_u64, messages.InputEvent::MouseButton(0_u8, true), 1280_u16, 720_u16).some?)
-  assert(hyp.build_hyperion_input_ndjson(3_u64, messages.InputEvent::MouseWheel(0_i16, 1_i16), 1280_u16, 720_u16).some?)
+  assert(hyp.build_hyperion_input_ndjson(2_u64, messages.InputEvent::MouseButton(1_u8, true), 1280_u16, 720_u16).some?)
+  assert(hyp.build_hyperion_input_ndjson(3_u64, messages.InputEvent::MouseWheel(0_i16, 120_i16), 1280_u16, 720_u16).some?)
   assert(hyp.build_hyperion_input_ndjson(4_u64, messages.InputEvent::Resize(1920_u16, 1080_u16), 1280_u16, 720_u16).some?)
+  assert(hyp.build_hyperion_input_ndjson(5_u64, messages.InputEvent::Stylus(640_i32, 360_i32, 0.5, 0.0, 0.0, 1_u32, true), 1280_u16, 720_u16).some?)
+
+  # Direct HyperionCtlClient empty/active?/connect_in_place!/drain_incoming! checks
+  mut empty_ctl = hyp.HyperionCtlClient.empty
+  assert(!empty_ctl.active?)
+  assert(empty_ctl.drain_incoming! == 0_u64)
+  assert(!empty_ctl.forward_input!(messages.InputEvent::Key(30_u32, true), 1280_u16, 720_u16))
+  empty_ctl.close!
 
   # ViewerLivePipeline direct capture_and_encode! / poll_audio_frame! / poll_usb_frames! / handle_viewer_frame!
   now_s = time.now_ms.to_u64 / 1000_u64
@@ -974,6 +986,7 @@ def test_direct_bridge_and_pipeline_unit_coverage!
   end
   mut pipe = sserv.ViewerLivePipeline.create("vm-pipe", 0_u32, 128_u16, 128_u16, 60_u16, frame.VideoCodec::RawBgra, 4_000_u64, None)
   assert(!pipe.using_nvenc?)
+  assert(!pipe.ctl_active?)
   assert(pipe.capture_and_encode!(mut sess, now_s * 1_000_000_u64, 0_u64).some?)
   assert(pipe.poll_audio_frame!(mut sess, now_s * 1_000_000_u64).none?)
   assert(pipe.poll_usb_frames!(mut sess).size == 0_u64)
@@ -1029,6 +1042,212 @@ def test_direct_bridge_and_pipeline_unit_coverage!
   assert(!hmain.host_loop_invariants_verified?(24_576_u64, 512_u64, 8_000_u64, 20_000_u64, 1100_u64, 1000_u64))
 end
 
+# ----------------------------------------------------------------------------
+# 10. End-to-End Live Viewer Sequential Input Forwarding -> HyperionCtl NDJSON
+#     (Verifies HELLO + frame_ready drain, nested result.shm_path, zero EBADF
+#      across 8 consecutive real infinigpu-client JSON InputEvents + reconnect)
+# ----------------------------------------------------------------------------
+struct CtlInputAudit
+  got_move_abs: Bool
+  got_move_rel: Bool
+  got_btn_down: Bool
+  got_btn_up: Bool
+  got_wheel: Bool
+  got_key_a: Bool
+  got_key_up_arrow: Bool
+  got_key_ext_norm: Bool
+  lines_received: Int64
+end
+
+def test_live_viewer_sequential_input_to_hyperion_ctl!
+  sock_p = "/tmp/test-igpu-dm-live-input.ctl"
+  fb_p = "/tmp/test-igpu-dm-live-input.fb"
+  rm1 = fs.remove_file(sock_p)
+  rm2 = fs.remove_file(fb_p)
+  _ = rm1.ok? || rm2.ok?
+
+  ctl_listener = match net.UnixListener.bind(sock_p)
+  when Ok(l)  then l
+  when Err(e) then assert(false, "UnixListener.bind failed: #{e.message}"); return
+  end
+
+  mut audit = mutex.Locked[CtlInputAudit].new(CtlInputAudit.new(
+    got_move_abs: false,
+    got_move_rel: false,
+    got_btn_down: false,
+    got_btn_up: false,
+    got_wheel: false,
+    got_key_a: false,
+    got_key_up_arrow: false,
+    got_key_ext_norm: false,
+    lines_received: 0
+  ))
+
+  task_scope do |scope|
+    # Mock real HyperionCtl server: sends HELLO banner + frame_ready flood + nested result.shm_path + inject_input ACKs
+    scope.spawn(take ctl_listener) do |srv|
+      match srv.accept!
+      when Ok(s0)
+        mut s = take s0
+        r_to = s.set_timeouts!(3000, 3000)
+        r_hi = s.write_all!("{\"protocol\":\"hyperionctl/1.0\",\"event\":\"HELLO\",\"data\":{\"version\":\"0.2.0\",\"vm_id\":\"vm-input-e2e\"}}\n".as_bytes)
+        if r_to.ok? && r_hi.ok?
+          for fi in 0...5
+            r_fr = s.write_all!("{\"protocol\":\"hyperionctl/1.0\",\"event\":\"frame_ready\",\"data\":{\"seq\":#{fi}}}\n".as_bytes)
+            break if !r_fr.ok?
+          end
+        end
+
+        mut acc = String.new
+        mut buf = Array[UInt8].new
+        mut seen: Int64 = 0
+        while seen < 10
+          buf.clear!
+          n = match s.read!(mut buf, 4096)
+          when Ok(k)  then k
+          when Err(_) then 0
+          end
+          break if n <= 0
+          for i in 0...n
+            acc.push_byte!(buf[i])
+          end
+          while true
+            nl = acc.find_char('\n')
+            nl_idx = match nl
+            when Some(idx) then idx
+            when None      then break
+            end
+            line = acc.slice_bytes(0, nl_idx).to_string
+            acc = if nl_idx + 1 < acc.byte_len
+              acc.slice_bytes(nl_idx + 1, acc.byte_len).to_string
+            else
+              ""
+            end
+            next if line.trim.byte_len == 0
+            if line.find("vm.framebuffer_info").some?
+              w1 = s.write_all!("{\"protocol\":\"hyperionctl/1.0\",\"id\":\"fb-1\",\"ok\":true,\"result\":{\"shm_path\":\"#{fb_p}\",\"width\":1920,\"height\":1080}}\n".as_bytes)
+              if w1.ok? then seen += 1 end
+            elsif line.find("vm.audio_info").some?
+              w2 = s.write_all!("{\"protocol\":\"hyperionctl/1.0\",\"id\":\"au-2\",\"ok\":true,\"result\":{\"enabled\":false,\"shm_path\":\"\"}}\n".as_bytes)
+              if w2.ok? then seen += 1 end
+            elsif line.find("vm.inject_input").some?
+              seen += 1
+              audit.lock! do |mut a|
+                a.lines_received += 1
+                a.got_move_abs = true if line.find("\"kind\":\"mouse_move\"").some? && line.find("\"absolute\":true").some? && line.find("\"abs_x\":16392").some?
+                a.got_move_rel = true if line.find("\"kind\":\"mouse_move\"").some? && line.find("\"absolute\":false").some? && line.find("\"x\":12").some?
+                a.got_btn_down = true if line.find("\"kind\":\"mouse_button\"").some? && line.find("\"button\":1").some? && line.find("\"pressed\":true").some?
+                a.got_btn_up = true if line.find("\"kind\":\"mouse_button\"").some? && line.find("\"button\":1").some? && line.find("\"pressed\":false").some?
+                a.got_wheel = true if line.find("\"kind\":\"mouse_wheel\"").some? && line.find("\"dy\":120").some?
+                a.got_key_a = true if line.find("\"kind\":\"key\"").some? && line.find("\"scancode\":30").some? && line.find("\"pressed\":true").some?
+                a.got_key_up_arrow = true if line.find("\"kind\":\"key\"").some? && line.find("\"scancode\":200").some? && line.find("\"pressed\":true").some?
+                a.got_key_ext_norm = true if line.find("\"kind\":\"key\"").some? && line.find("\"scancode\":200").some? && line.find("\"pressed\":false").some?
+              end
+              w3 = s.write_all!("{\"protocol\":\"hyperionctl/1.0\",\"id\":\"in-ok\",\"ok\":true,\"result\":{\"kind\":\"ok\",\"pending_events\":0}}\n".as_bytes)
+              w4 = s.write_all!("{\"protocol\":\"hyperionctl/1.0\",\"event\":\"frame_ready\",\"data\":{\"seq\":99}}\n".as_bytes)
+              break if !w3.ok? || !w4.ok?
+            end
+          end
+        end
+        s.close!
+      when Err(_)
+        ()
+      end
+    end
+
+    # Create a real ViewerLivePipeline attached via hyperion:<sock_p> and send 8 consecutive real client JSON InputEvents
+    mut st = hstate.HostState.create(make_single_gpu, 512_u64, Some("sec".to_string), false)
+    now_s = time.now_ms.to_u64 / 1000_u64
+    tk = auth_uri.sign_ticket_with_scope("sec", "vm-input-e2e", now_s + 300_u64, frame.TicketScope::ScopeViewer)
+    hello = messages.AuthHello.new(
+      ticket: tk, client_kind: frame.ClientKind::Viewer, vm_id: "vm-input-e2e",
+      preferred_gpu: Some(0_u32), preferred_codec: Some(frame.VideoCodec::RawBgra),
+      width: Some(1920_u16), height: Some(1080_u16), fps: Some(60_u16),
+      vram_min_mb: Some(512_u64), vram_max_mb: Some(4096_u64), session_token: None
+    )
+    outc = sserv.authenticate_hello!(mut st, hello, false, now_s)
+    mut sess = match outc.session
+    when Some(s) then s
+    when None    then assert(false, "auth failed"); return
+    end
+    mut pipe = sserv.ViewerLivePipeline.create(
+      "vm-input-e2e", 0_u32, 1920_u16, 1080_u16, 60_u16,
+      frame.VideoCodec::RawBgra, 8_000_u64, Some("hyperion:#{sock_p}".to_string)
+    )
+    assert(pipe.ctl_active?)
+    mut locked_st = mutex.Locked[hstate.HostState].new(take st)
+
+    # Exact serde JSON payloads emitted by Rust `infinigpu-client` (`infinigpu-proto/src/lib.rs`)
+    client_payloads = [
+      r#"{"type":"mouse_move","x":960,"y":540,"absolute":true}"#,
+      r#"{"type":"mouse_move","x":12,"y":-5,"absolute":false}"#,
+      r#"{"type":"mouse_button","button":1,"pressed":true}"#,
+      r#"{"type":"mouse_button","button":1,"pressed":false}"#,
+      r#"{"type":"mouse_wheel","dx":0,"dy":120}"#,
+      r#"{"type":"key","scancode":30,"pressed":true}"#,
+      r#"{"type":"key","scancode":200,"pressed":true}"#,
+      r#"{"type":"key","scancode":57416,"pressed":false}"#
+    ]
+    for ci in 0...client_payloads.size.to_i64
+      frm = messages.Frame.from_json_str(frame.MsgType::InputEvent, (ci + 1).to_u32, client_payloads[ci])
+      replies = pipe.handle_viewer_frame!(mut sess, mut locked_st, frm, now_s * 1_000_000_u64, -1_i32)
+      assert(replies.size == 0_u64)
+      assert(pipe.ctl_active?)
+    end
+    assert(sess.input_events_forwarded == 8_u64)
+    time.sleep_ms(30)
+    pipe.close!
+  end
+
+  audit.lock! do |a|
+    assert(a.got_move_abs)
+    assert(a.got_move_rel)
+    assert(a.got_btn_down)
+    assert(a.got_btn_up)
+    assert(a.got_wheel)
+    assert(a.got_key_a)
+    assert(a.got_key_up_arrow)
+    assert(a.got_key_ext_norm)
+    assert(a.lines_received == 8)
+  end
+
+  # Also exercise connect_in_place! directly on a fresh socket
+  rm3 = fs.remove_file(sock_p)
+  _ = rm3.ok?
+  ctl_l2 = match net.UnixListener.bind(sock_p)
+  when Ok(l)  then l
+  when Err(e) then assert(false, "UnixListener.bind 2 failed: #{e.message}"); return
+  end
+  task_scope do |scope2|
+    scope2.spawn(take ctl_l2) do |srv|
+      match srv.accept!
+      when Ok(s0)
+        mut s = take s0
+        w_hi = s.write_all!("{\"protocol\":\"hyperionctl/1.0\",\"event\":\"HELLO\"}\n".as_bytes)
+        if w_hi.ok?
+          time.sleep_ms(20)
+        end
+        s.close!
+      when Err(_)
+        ()
+      end
+    end
+    mut c2 = hyp.HyperionCtlClient.empty
+    match c2.connect_in_place!(sock_p)
+    when Ok(_)  then assert(c2.active?)
+    when Err(e) then assert(false, "connect_in_place! failed: #{e}")
+    end
+    time.sleep_ms(10)
+    drained2 = c2.drain_incoming!
+    assert(drained2 > 0_u64)
+    c2.close!
+    assert(!c2.active?)
+  end
+
+  _ = fs.remove_file(sock_p)
+  _ = fs.remove_file(fb_p)
+end
+
 def main
   puts("=== InfiniGPU Host Phase 4: Pure-Demantoid Live NVENC & Capture Bridges Suite ===")
   test_live_nvenc_h264_hevc_and_ffmpeg!
@@ -1040,5 +1259,6 @@ def main
   test_live_file_share_and_usb_redir!
   test_live_continuous_tcp_nvenc_stream!
   test_direct_bridge_and_pipeline_unit_coverage!
-  puts("PASS: live_bridges_test (100% pure Demantoid, live RTX A5000 NVENC + HFB0/HAU0/HPRS/RFB/PNG/FileShare/UsbRedir)")
+  test_live_viewer_sequential_input_to_hyperion_ctl!
+  puts("PASS: live_bridges_test (100% pure Demantoid, live RTX A5000 NVENC + HFB0/HAU0/HPRS/RFB/PNG/FileShare/UsbRedir + HyperionCtl Input)")
 end

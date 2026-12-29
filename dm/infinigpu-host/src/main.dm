@@ -621,15 +621,16 @@ def main
         when Some(acc)
           while true
             match stream_listener.accept!
-            when Ok((conn, _peer))
-              _ = stream_scope.spawn(take conn) do |take c|
+            when Ok((conn, peer))
+              peer_s = peer.to_s
+              _ = stream_scope.spawn(take conn, take peer_s) do |take c, p|
                 match acc.accept(take c)
                 when Ok(ts)
                   mut tstream = take ts
-                  _ = sserv.serve_tls_connection_locked!(mut tstream, mut shared_state, false)
+                  _ = sserv.serve_tls_connection_locked_peer!(mut tstream, p, mut shared_state, false)
                   tstream.close!
-                when Err(_)
-                  ()
+                when Err(e)
+                  sserv.log_pre_auth_warn(p, "TLS handshake failed: #{e.message}")
                 end
               end
             when Err(_)
@@ -639,9 +640,10 @@ def main
         when None
           while true
             match stream_listener.accept!
-            when Ok((conn, _peer))
-              _ = stream_scope.spawn(take conn) do |mut c|
-                _ = sserv.serve_tcp_connection_locked!(mut c, mut shared_state, false)
+            when Ok((conn, peer))
+              peer_s = peer.to_s
+              _ = stream_scope.spawn(take conn, take peer_s) do |mut c, p|
+                _ = sserv.serve_tcp_connection_locked_peer!(mut c, p, mut shared_state, false)
                 c.close!
               end
             when Err(_)
@@ -659,9 +661,10 @@ def main
         task_scope do |int_scope|
           while true
             match int_listener.accept!
-            when Ok((conn, _peer))
-              _ = int_scope.spawn(take conn) do |mut c|
-                _ = sserv.serve_tcp_connection_locked!(mut c, mut shared_state, true)
+            when Ok((conn, peer))
+              peer_s = peer.to_s
+              _ = int_scope.spawn(take conn, take peer_s) do |mut c, p|
+                _ = sserv.serve_tcp_connection_locked_peer!(mut c, p, mut shared_state, true)
                 c.close!
               end
             when Err(_)

@@ -725,6 +725,139 @@ def test_concurrent_viewers_http_and_internal_listener!
   assert(int_guest_ok)
 end
 
+def test_pre_auth_graceful_auth_ack_and_warn_logging!
+  secret = "pre-auth-hardening-secret"
+  sserv.log_pre_auth_warn("127.0.0.1:54321", "unit-test pre-auth warning check")
+
+  tcp_l = match net.TcpListener.bind("127.0.0.1", 0)
+  when Ok(l)  then l
+  when Err(_) then assert(false); return
+  end
+  tcp_port = match tcp_l.local_port
+  when Ok(p)  then p
+  when Err(_) then assert(false); return
+  end
+
+  tls_l = match net.TcpListener.bind("127.0.0.1", 0)
+  when Ok(l)  then l
+  when Err(_) then assert(false); return
+  end
+  tls_port = match tls_l.local_port
+  when Ok(p)  then p
+  when Err(_) then assert(false); return
+  end
+
+  mut bad_json_ack_ok = false
+  mut bad_json_err_has_json = false
+  mut wrong_first_ack_ok = false
+  mut tls_bad_json_ack_ok = false
+
+  task_scope do |scope|
+    scope.spawn do
+      init_st = hs.HostState.create(make_single_gpu, 512_u64, Some(secret.to_string), false)
+      mut shared_st = sync.Locked[hs.HostState].new(take init_st)
+
+      # 1. Malformed AuthHello JSON over TCP -> graceful AuthAck { ok: false }
+      match tcp_l.accept!
+      when Ok((c1, p1))
+        mut s1 = take c1
+        _ = sserv.serve_tcp_connection_locked_peer!(mut s1, p1.to_s, mut shared_st, false)
+        s1.close!
+      when Err(_) then ()
+      end
+
+      # 2. Non-AuthHello first frame over TCP -> graceful AuthAck { ok: false }
+      match tcp_l.accept!
+      when Ok((c2, p2))
+        mut s2 = take c2
+        _ = sserv.serve_tcp_connection_locked_peer!(mut s2, p2.to_s, mut shared_st, false)
+        s2.close!
+      when Err(_) then ()
+      end
+    end
+
+    scope.spawn do
+      init_st2 = hs.HostState.create(make_single_gpu, 512_u64, Some(secret.to_string), false)
+      mut shared_st2 = sync.Locked[hs.HostState].new(take init_st2)
+      acc = match tls.TlsAcceptor.from_pem_memory(TEST_TLS_CERT_PEM, TEST_TLS_KEY_PEM)
+      when Ok(a)  then a
+      when Err(_) then return
+      end
+      match tls_l.accept!
+      when Ok((c3, p3))
+        match acc.accept(take c3)
+        when Ok(ts3)
+          mut tstream3 = take ts3
+          _ = sserv.serve_tls_connection_locked_peer!(mut tstream3, p3.to_s, mut shared_st2, false)
+          tstream3.close!
+        when Err(_) then ()
+        end
+      when Err(_) then ()
+      end
+    end
+
+    # Client 1: valid IGPU AuthHello framing, malformed JSON body
+    mut cli1 = match net.TcpStream.connect("127.0.0.1", tcp_port)
+    when Ok(c)  then c
+    when Err(_) then assert(false); return
+    end
+    _ = sserv.write_frame_tcp!(mut cli1, messages.Frame.from_json_str(frame.MsgType::AuthHello, 7_u32, "{\"broken\":"))
+    match sserv.read_frame_tcp_limited!(mut cli1, frame.MAX_PAYLOAD_LEN)
+    when Ok(f)
+      match messages.AuthAck.from_json(bytes_to_str(f.payload))
+      when Ok(a)
+        bad_json_ack_ok = !a.ok && f.seq == 7_u32
+        match a.error
+        when Some(em) then bad_json_err_has_json = em.contains?("invalid AuthHello JSON")
+        when None     then ()
+        end
+      when Err(_) then ()
+      end
+    when Err(_) then ()
+    end
+    cli1.close!
+
+    # Client 2: valid IGPU framing, wrong first msg type (Ping instead of AuthHello)
+    mut cli2 = match net.TcpStream.connect("127.0.0.1", tcp_port)
+    when Ok(c)  then c
+    when Err(_) then assert(false); return
+    end
+    _ = sserv.write_frame_tcp!(mut cli2, messages.Frame.from_json_str(
+      frame.MsgType::Ping, 9_u32, messages.PingPong.new(client_ts_us: 1_u64, server_ts_us: 0_u64).to_json
+    ))
+    match sserv.read_frame_tcp_limited!(mut cli2, frame.MAX_PAYLOAD_LEN)
+    when Ok(f)
+      match messages.AuthAck.from_json(bytes_to_str(f.payload))
+      when Ok(a)  then wrong_first_ack_ok = !a.ok && f.seq == 9_u32
+      when Err(_) then ()
+      end
+    when Err(_) then ()
+    end
+    cli2.close!
+
+    # Client 3: valid TLS IGPU AuthHello framing, malformed JSON body
+    mut cli3 = match tls.TlsStream.connect("127.0.0.1", tls_port, tls.TlsConfig.insecure("localhost"))
+    when Ok(c)  then c
+    when Err(_) then assert(false); return
+    end
+    _ = sserv.write_frame_tls!(mut cli3, messages.Frame.from_json_str(frame.MsgType::AuthHello, 11_u32, "{bad"))
+    match sserv.read_frame_tls_limited!(mut cli3, frame.MAX_PAYLOAD_LEN)
+    when Ok(f)
+      match messages.AuthAck.from_json(bytes_to_str(f.payload))
+      when Ok(a)  then tls_bad_json_ack_ok = !a.ok && f.seq == 11_u32
+      when Err(_) then ()
+      end
+    when Err(_) then ()
+    end
+    cli3.close!
+  end
+
+  assert(bad_json_ack_ok)
+  assert(bad_json_err_has_json)
+  assert(wrong_first_ack_ok)
+  assert(tls_bad_json_ack_ok)
+end
+
 def main
   puts("=== InfiniGPU Host Stream Server (TCP + TLS 1.3) & Main Test Suite ===")
   test_stream_kernels_and_tls_env!
@@ -732,6 +865,7 @@ def main
   test_live_tcp_session!
   test_live_tls13_session!
   test_concurrent_viewers_http_and_internal_listener!
+  test_pre_auth_graceful_auth_ack_and_warn_logging!
   test_main_composition_and_cli!
   puts("PASS: stream_server_test")
 end

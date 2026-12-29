@@ -17,8 +17,8 @@ module InfiniGpuHostHyperionBridge
 
 import std.core.checksum as checksum
 import std.data.json as json
-import std.net as net
 import std.os.ffi as ffi
+import std.os.sys as sys
 import infinigpu_proto.messages as messages
 import hw_ffi as hw
 
@@ -28,7 +28,17 @@ extern_spec("libc")
   def c_lseek(fd: Int32, offset: Int64, whence: Int32) -> Int64 as "lseek"
   def c_mmap(addr: RawPtr, len: Size, prot: Int32, flags: Int32, fd: Int32, offset: Int64) -> RawPtr as "mmap"
   def c_munmap(addr: RawPtr, len: Size) -> Int32 as "munmap"
+  def c_socket(domain: Int32, ty: Int32, proto: Int32) -> Int32 as "socket"
+  def c_connect(fd: Int32, addr: RawPtr, addrlen: UInt32) -> Int32 as "connect"
+  def c_send(fd: Int32, buf: RawPtr, len: Size, flags: Int32) -> Int64 as "send"
+  def c_recv(fd: Int32, buf: RawPtr, len: Size, flags: Int32) -> Int64 as "recv"
 end
+
+const POSIX_AF_UNIX: Int32 = 1_i32
+const POSIX_SOCK_STREAM: Int32 = 1_i32
+const POSIX_SOCK_CLOEXEC: Int32 = 524_288_i32
+const POSIX_MSG_DONTWAIT: Int32 = 64_i32
+const POSIX_MSG_NOSIGNAL: Int32 = 16_384_i32
 
 const POSIX_O_RDONLY: Int32 = 0_i32
 const POSIX_O_RDWR: Int32 = 2_i32
@@ -601,6 +611,21 @@ end
 # Real HyperionCtl Unix Socket NDJSON Client (`/run/hyperion/<vm>.ctl`)
 # ============================================================================
 
+# Normalizes XT Set 1 scancodes into Hyperion's 8-bit extended range (`0x01..0xFF`),
+# converting `0xE0XX` two-byte extended codes into `(base | 0x80)` and rejecting 0/invalid.
+pub verified total def normalize_hyperion_scancode(sc: UInt32) -> res: UInt32
+  ensures res <= 255_u32
+  ensures (sc >= 1_u32 && sc <= 255_u32 ==> res == sc)
+
+  if sc >= 1_u32 && sc <= 255_u32
+    sc
+  elsif sc >= 0xE001_u32 && sc <= 0xE07F_u32
+    (sc & 0x7F_u32) | 0x80_u32
+  else
+    0_u32
+  end
+end
+
 pub def build_hyperion_input_ndjson(
   req_id: UInt64,
   ev: messages.InputEvent,
@@ -611,9 +636,10 @@ pub def build_hyperion_input_ndjson(
   h_u64 = if fb_h == 0_u16 then 720_u64 elsif fb_h > 4320_u16 then 4320_u64 else fb_h.to_u64 end
   match ev
   when messages.InputEvent::Key(sc, pressed)
-    return None if sc == 0_u32 || sc > 255_u32
+    norm_sc = normalize_hyperion_scancode(sc)
+    return None if norm_sc == 0_u32
     p = if pressed then "true" else "false" end
-    Some("{\"id\":\"in-#{req_id}\",\"op\":\"vm.inject_input\",\"kind\":\"key\",\"scancode\":#{sc},\"pressed\":#{p}}\n")
+    Some("{\"id\":\"in-#{req_id}\",\"op\":\"vm.inject_input\",\"kind\":\"key\",\"scancode\":#{norm_sc},\"pressed\":#{p}}\n")
   when messages.InputEvent::MouseMove(x, y, abs)
     if abs
       px = if x < 0_i32 then 0_i32 else x end
@@ -632,6 +658,16 @@ pub def build_hyperion_input_ndjson(
   when messages.InputEvent::MouseWheel(dx, dy)
     return None if dx == 0_i16 && dy == 0_i16
     Some("{\"id\":\"in-#{req_id}\",\"op\":\"vm.inject_input\",\"kind\":\"mouse_wheel\",\"dx\":#{dx},\"dy\":#{dy}}\n")
+  when messages.InputEvent::Stylus(x, y, pressure, _tx, _ty, _btns, in_range)
+    if in_range || pressure > 0.0
+      px = if x < 0_i32 then 0_i32 else x end
+      py = if y < 0_i32 then 0_i32 else y end
+      ax = hyperion_abs_coord(px.to_u64, w_u64)
+      ay = hyperion_abs_coord(py.to_u64, h_u64)
+      Some("{\"id\":\"in-#{req_id}\",\"op\":\"vm.inject_input\",\"kind\":\"mouse_move\",\"x\":#{px},\"y\":#{py},\"absolute\":true,\"abs_x\":#{ax},\"abs_y\":#{ay}}\n")
+    else
+      None
+    end
   when messages.InputEvent::Resize(rw, rh)
     cw = if rw < 640_u16 then 640_u16 elsif rw > 3840_u16 then 3840_u16 else rw - (rw % 2_u16) end
     ch = if rh < 480_u16 then 480_u16 elsif rh > 2160_u16 then 2160_u16 else rh - (rh % 2_u16) end
@@ -641,33 +677,118 @@ pub def build_hyperion_input_ndjson(
   end
 end
 
+def ctl_unix_connect_fd(ctl_sock_path: StrView) -> Result[Int32, String]
+  p = ctl_sock_path.trim
+  return Err("empty hyperion ctl socket path") if p.byte_len == 0 || p.byte_len >= 108
+  fd = trusted(reason: "create AF_UNIX SOCK_STREAM|SOCK_CLOEXEC socket for HyperionCtl") do
+    libc.c_socket(POSIX_AF_UNIX, POSIX_SOCK_STREAM | POSIX_SOCK_CLOEXEC, 0_i32)
+  end
+  return Err("hyperion ctl socket() failed") if fd < 0_i32
+
+  mut sa = Array[UInt8].with_capacity(110_u64)
+  sa.resize!(110_u64)
+  sa[0] = 1_u8
+  sa[1] = 0_u8
+  for i in 0...p.byte_len
+    sa[2 + i] = p[i]
+  end
+  sa[2 + p.byte_len] = 0_u8
+  addrlen = (2 + p.byte_len + 1).to_u32
+  rc = trusted(reason: "connect AF_UNIX HyperionCtl socket with validated sockaddr_un length <= 110") do
+    libc.c_connect(fd, sa.as_ptr, addrlen)
+  end
+  if rc < 0_i32
+    trusted(reason: "close fd after HyperionCtl connect failure") do _ = libc.c_close(fd) end
+    return Err("hyperion ctl connect failed for #{p}")
+  end
+  Ok(fd)
+end
+
+def ctl_send_all_fd(fd: Int32, data: Bytes) -> Bool
+  return false if fd < 0_i32
+  mut off: UInt64 = 0_u64
+  while off < data.size
+    rem = data.size - off
+    n = trusted(reason: "send validated slice to HyperionCtl AF_UNIX fd with MSG_NOSIGNAL") do
+      libc.c_send(fd, ffi.ptr_add(data.as_ptr, off), rem, POSIX_MSG_NOSIGNAL)
+    end
+    return false if n <= 0
+    off += n.to_u64
+  end
+  true
+end
+
+def extract_ctl_shm_path(line: StrView) -> Option[String]
+  match json.path_raw(line, "result")
+  when Some(res_raw)
+    match json.get_str(res_raw, "shm_path")
+    when Some(p) then return Some(p)
+    when None
+      match json.get_str(res_raw, "path")
+      when Some(p2) then return Some(p2)
+      when None     then ()
+      end
+    end
+  when None
+    ()
+  end
+  match json.get_str(line, "shm_path")
+  when Some(p) then Some(p)
+  when None    then json.get_str(line, "path")
+  end
+end
+
 pub struct HyperionCtlClient
-  stream: net.UnixStream
+  fd: Int32
+  sock_path: String
   req_seq: UInt64
 end
 
+impl Drop for HyperionCtlClient
+  def drop!
+    self.close!
+  end
+end
+
 impl HyperionCtlClient
-  pub def connect(ctl_sock_path: StrView) -> Result[HyperionCtlClient, String]
-    match net.UnixStream.connect(ctl_sock_path)
-    when Ok(s0)
-      mut s = take s0
-      _ = s.set_timeouts!(1500, 1500)
-      Ok(HyperionCtlClient.new(stream: take s, req_seq: 1_u64))
-    when Err(e)
-      Err("hyperion ctl connect failed: #{e.message}")
-    end
+  pub def empty -> HyperionCtlClient
+    HyperionCtlClient.new(fd: -1_i32, sock_path: "", req_seq: 1_u64)
   end
 
-  def read_ndjson_line! -> Result[String, String]
+  pub def active? -> Bool = @fd >= 0_i32
+
+  pub def connect_in_place!(ctl_sock_path: StrView) -> Result[Unit, String]
+    self.close!
+    @sock_path = ctl_sock_path.trim.to_string
+    new_fd = try ctl_unix_connect_fd(@sock_path)
+    @fd = new_fd
+    Ok(Unit)
+  end
+
+  pub def connect(ctl_sock_path: StrView) -> Result[HyperionCtlClient, String]
+    new_fd = try ctl_unix_connect_fd(ctl_sock_path)
+    Ok(HyperionCtlClient.new(fd: new_fd, sock_path: ctl_sock_path.trim.to_string, req_seq: 1_u64))
+  end
+
+  def read_ndjson_line_timeout!(timeout_ms: Int32) -> Result[String, String]
+    return Err("hyperion ctl closed") if @fd < 0_i32
     mut out = String.with_capacity(256)
-    mut ch = Array[UInt8].new
+    mut ch = Array[UInt8].with_capacity(1_u64)
+    ch.resize!(1_u64)
     while out.byte_len < 65_536
-      ch.clear!
-      got = match @stream.read!(mut ch, 1)
-      when Ok(k)  then k
-      when Err(e) then return Err("hyperion ctl read failed: #{e.message}")
+      revents = match sys.poll_fd(@fd, sys.POLLIN | sys.POLLHUP | sys.POLLERR, timeout_ms)
+      when Ok(r)  then r
+      when Err(e) then return Err("hyperion ctl poll failed: #{e.message}")
       end
-      break if got <= 0
+      return Err("hyperion ctl read timeout") if revents == 0_i32
+      return Err("hyperion ctl poll error") if (revents & sys.POLLERR) != 0_i32
+      if (revents & sys.POLLIN) == 0_i32
+        return Err("hyperion ctl peer closed")
+      end
+      got = trusted(reason: "read 1 byte from ready HyperionCtl AF_UNIX fd") do
+        libc.c_recv(@fd, ch.as_mut_ptr, 1_u64, POSIX_MSG_DONTWAIT)
+      end
+      return Err("hyperion ctl EOF") if got <= 0
       b = ch[0]
       break if b == 10_u8
       out.push_byte!(b) if b != 13_u8
@@ -675,60 +796,135 @@ impl HyperionCtlClient
     Ok(out)
   end
 
-  pub def query_framebuffer_shm_path! -> Result[String, String]
-    id = @req_seq
-    @req_seq += 1_u64
-    req = "{\"id\":\"fb-#{id}\",\"op\":\"vm.framebuffer_info\"}\n"
-    match @stream.write_all!(req.as_bytes)
-    when Ok(_)  then ()
-    when Err(e) then return Err("hyperion ctl write failed: #{e.message}")
-    end
-    line = try self.read_ndjson_line!
-    match json.get_str(line, "shm_path")
-    when Some(p) then Ok(p)
-    when None
-      match json.get_str(line, "path")
-      when Some(p2) then Ok(p2)
-      when None     then Err("vm.framebuffer_info response missing shm_path")
+  # Non-blocking drain of queued Hyperion `HELLO`, `frame_ready`, and `vm.inject_input` replies
+  # so Hyperion's AF_UNIX send buffer never fills up and closes our control connection.
+  pub def drain_incoming! -> UInt64
+    return 0_u64 if @fd < 0_i32
+    mut drained: UInt64 = 0_u64
+    mut scratch = Array[UInt8].with_capacity(4096_u64)
+    scratch.resize!(4096_u64)
+    for _step in 0...32
+      revents = match sys.poll_fd(@fd, sys.POLLIN | sys.POLLHUP | sys.POLLERR, 0_i32)
+      when Ok(r)  then r
+      when Err(_) then break
+      end
+      if (revents & sys.POLLERR) != 0_i32
+        self.close!
+        break
+      end
+      if (revents & sys.POLLIN) != 0_i32
+        n = trusted(reason: "non-blocking drain of HyperionCtl replies/events into 4096B scratch") do
+          libc.c_recv(@fd, scratch.as_mut_ptr, 4096_u64, POSIX_MSG_DONTWAIT)
+        end
+        if n > 0
+          drained += n.to_u64
+        elsif n == 0
+          self.close!
+          break
+        else
+          break
+        end
+      elsif (revents & sys.POLLHUP) != 0_i32
+        self.close!
+        break
+      else
+        break
       end
     end
+    drained
+  end
+
+  def query_shm_path_for_op!(prefix: StrView, op: StrView) -> Result[String, String]
+    return Err("hyperion ctl not connected") if @fd < 0_i32
+    _ = self.drain_incoming!
+    id = @req_seq
+    @req_seq += 1_u64
+    req_id = "#{prefix}-#{id}"
+    req = "{\"id\":\"#{req_id}\",\"op\":\"#{op}\"}\n"
+    if !ctl_send_all_fd(@fd, req.as_bytes)
+      self.close!
+      return Err("hyperion ctl write failed for #{op}")
+    end
+    # Skip asynchronous `HELLO` / `frame_ready` events until we see our matching request `id`
+    # (or a direct flat response without an `event` field from simple mock servers).
+    for _attempt in 0...32
+      line = try self.read_ndjson_line_timeout!(1500_i32)
+      next if line.trim.byte_len == 0
+      if json.get_str(line, "event").some? && json.get_str(line, "id").none?
+        next
+      end
+      match json.get_str(line, "id")
+      when Some(got_id)
+        next if got_id != req_id && !extract_ctl_shm_path(line).some?
+      when None
+        ()
+      end
+      match extract_ctl_shm_path(line)
+      when Some(p) then return Ok(p)
+      when None    then return Err("#{op} response missing shm_path")
+      end
+    end
+    Err("#{op} timed out waiting for matching response")
+  end
+
+  pub def query_framebuffer_shm_path! -> Result[String, String]
+    self.query_shm_path_for_op!("fb", "vm.framebuffer_info")
   end
 
   pub def query_audio_shm_path! -> Result[String, String]
-    id = @req_seq
-    @req_seq += 1_u64
-    req = "{\"id\":\"au-#{id}\",\"op\":\"vm.audio_info\"}\n"
-    match @stream.write_all!(req.as_bytes)
-    when Ok(_)  then ()
-    when Err(e) then return Err("hyperion ctl write failed: #{e.message}")
-    end
-    line = try self.read_ndjson_line!
-    match json.get_str(line, "shm_path")
-    when Some(p) then Ok(p)
-    when None
-      match json.get_str(line, "path")
-      when Some(p2) then Ok(p2)
-      when None     then Err("vm.audio_info response missing shm_path")
-      end
-    end
+    self.query_shm_path_for_op!("au", "vm.audio_info")
   end
 
   pub def forward_input!(ev: messages.InputEvent, fb_w: UInt16, fb_h: UInt16) -> Bool
     id = @req_seq
     @req_seq += 1_u64
-    match build_hyperion_input_ndjson(id, ev, fb_w, fb_h)
-    when Some(line)
-      match @stream.write_all!(line.as_bytes)
-      when Ok(_)  then true
-      when Err(_) then false
-      end
-    when None
-      false
+    line = match build_hyperion_input_ndjson(id, ev, fb_w, fb_h)
+    when Some(l) then l
+    when None    then return false
     end
+
+    _ = self.drain_incoming!
+    if @fd < 0_i32 && @sock_path.byte_len > 0
+      match ctl_unix_connect_fd(@sock_path)
+      when Ok(nfd) then @fd = nfd
+      when Err(_)  then return false
+      end
+      _ = self.drain_incoming!
+    end
+    return false if @fd < 0_i32
+
+    if ctl_send_all_fd(@fd, line.as_bytes)
+      _ = self.drain_incoming!
+      return true
+    end
+
+    # Single auto-reconnect & retry on stale/reset HyperionCtl socket
+    if @sock_path.byte_len > 0
+      self.close!
+      match ctl_unix_connect_fd(@sock_path)
+      when Ok(nfd)
+        @fd = nfd
+        _ = self.drain_incoming!
+        if ctl_send_all_fd(@fd, line.as_bytes)
+          _ = self.drain_incoming!
+          return true
+        end
+        self.close!
+      when Err(_)
+        ()
+      end
+    end
+    false
   end
 
   pub def close!
-    @stream.close!
+    if @fd >= 0_i32
+      f = @fd
+      @fd = -1_i32
+      trusted(reason: "close HyperionCtl AF_UNIX fd exactly once") do
+        _ = libc.c_close(f)
+      end
+    end
   end
 end
 
