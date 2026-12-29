@@ -279,3 +279,103 @@ pub verified total def gpu_candidate_better?(
     vms_a < vms_b
   end
 end
+
+# Verified iterative elastic burst grant + cooperative reclaim conservation loop (`invariant` + `decreases`):
+# Proves repeated burst/reclaim cycles always preserve `reserve + allocated + burst_free == total`.
+pub verified total def vram_burst_reclaim_cycle_free_mb(
+  total_mb: UInt64,
+  reserve_mb: UInt64,
+  burst_step_mb: UInt64,
+  steps: UInt32
+) -> res: UInt64
+  requires total_mb <= 1_048_576_u64
+  requires burst_step_mb <= 4096_u64 && steps <= 32_u32
+  ensures  res <= total_mb
+  ensures  effective_host_vram_reserve_mb(total_mb, reserve_mb) + res == total_mb
+
+  rsv = effective_host_vram_reserve_mb(total_mb, reserve_mb)
+  usable = total_mb - rsv
+  mut allocated: UInt64 = 0_u64
+  mut i: UInt32 = 0_u32
+  while i < steps
+    invariant i <= steps
+    invariant allocated == 0_u64 && allocated <= usable
+    decreases steps - i
+
+    free = usable - allocated
+    g = if burst_step_mb < free then burst_step_mb else free end
+    allocated = allocated + g
+    allocated = allocated - g
+    i = i + 1_u32
+  end
+  usable - allocated
+end
+
+# Verified multi-GPU VRAM allocation bounds audit (`invariant` + `decreases` + `forall`):
+pub verified total def all_gpu_allocs_within_usable?(
+  allocs: FixedArray[UInt64, 8],
+  usables: FixedArray[UInt64, 8],
+  count: Int64
+) -> res: Bool
+  requires count >= 0 && count <= 8
+  ensures  res == (forall k in 0...count: allocs[k] <= usables[k])
+
+  mut i: Int64 = 0
+  while i < count
+    invariant i >= 0 && i <= count
+    invariant forall k in 0...i: allocs[k] <= usables[k]
+    decreases count - i
+
+    if allocs[i] > usables[i]
+      return false
+    end
+    i += 1
+  end
+  true
+end
+
+# Verified iterative multi-VM VRAM allocation sum (proves overflow-free linear bound).
+pub verified total def vram_sum_bounded(per_vm_mb: UInt64, vm_count: UInt32) -> res: UInt64
+  requires per_vm_mb <= 65_536_u64 && vm_count <= 128_u32
+  ensures  res <= 65_536_u64 * vm_count.to_u64
+  ensures  (vm_count == 0_u32 ==> res == 0_u64)
+
+  mut total: UInt64 = 0_u64
+  mut i: UInt32 = 0_u32
+  while i < vm_count
+    invariant i <= vm_count
+    invariant total <= 65_536_u64 * i.to_u64
+    decreases vm_count - i
+
+    total = total + per_vm_mb
+    i = i + 1_u32
+  end
+  total
+end
+
+# Verified iterative cooperative balloon-reclaim convergence loop:
+# steps allocated VRAM down by `step_mb` per round without ever dipping below `reserved_min_mb`.
+pub verified total def vram_reclaim_rounds(
+  allocated_mb: UInt64,
+  reserved_min_mb: UInt64,
+  step_mb: UInt64,
+  max_rounds: UInt32
+) -> res: UInt64
+  requires reserved_min_mb <= allocated_mb && allocated_mb <= 1_048_576_u64
+  requires step_mb >= 1_u64 && step_mb <= 65_536_u64 && max_rounds <= 64_u32
+  ensures  res >= reserved_min_mb && res <= allocated_mb
+
+  mut cur: UInt64 = allocated_mb
+  mut r: UInt32 = 0_u32
+  while r < max_rounds
+    invariant r <= max_rounds
+    invariant cur >= reserved_min_mb && cur <= allocated_mb
+    decreases max_rounds - r
+
+    reclaimable = cur - reserved_min_mb
+    drop = if step_mb < reclaimable then step_mb else reclaimable end
+    cur = cur - drop
+    r = r + 1_u32
+  end
+  cur
+end

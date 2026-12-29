@@ -353,16 +353,15 @@ end
 pub def igpu_client_file_rel_path_safe(ptr: RawPtr, len: UInt64) -> UInt8
   return 0_u8 if Ffi.null?(ptr) || len == 0_u64 || len > 1024_u64
   return 0_u8 if Mem.volatile_read_u8(Ffi.ptr_add(ptr, 0)) == 47_u8
-  mut i: UInt64 = 0_u64
-  while i < len
-    b = Mem.volatile_read_u8(Ffi.ptr_add(ptr, i.to_i64))
+  for idx in 0...len.to_i64
+    i = idx.to_u64
+    b = Mem.volatile_read_u8(Ffi.ptr_add(ptr, idx))
     return 0_u8 if b == 0_u8 || b == 92_u8 || b == 58_u8 || b < 32_u8 || b == 127_u8
-    if b == 46_u8 && i + 1_u64 < len && Mem.volatile_read_u8(Ffi.ptr_add(ptr, (i + 1_u64).to_i64)) == 46_u8
-      prev_sep = i == 0_u64 || Mem.volatile_read_u8(Ffi.ptr_add(ptr, (i - 1_u64).to_i64)) == 47_u8
-      next_sep = (i + 2_u64 == len) || Mem.volatile_read_u8(Ffi.ptr_add(ptr, (i + 2_u64).to_i64)) == 47_u8
+    if b == 46_u8 && i + 1_u64 < len && Mem.volatile_read_u8(Ffi.ptr_add(ptr, idx + 1)) == 46_u8
+      prev_sep = i == 0_u64 || Mem.volatile_read_u8(Ffi.ptr_add(ptr, idx - 1)) == 47_u8
+      next_sep = (i + 2_u64 == len) || Mem.volatile_read_u8(Ffi.ptr_add(ptr, idx + 2)) == 47_u8
       return 0_u8 if prev_sep && next_sep
     end
-    i += 1_u64
   end
   1_u8
 end

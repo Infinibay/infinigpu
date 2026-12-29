@@ -153,6 +153,45 @@ pub verified total def client_media_and_abi_sound(
   (aligned % 2_u64) == 0_u64 && abi_ok && mdev.usb_rx_can_enqueue?(usb_queued, usb_incoming)
 end
 
+# 7. Verified jitter convergence & Annex-B zero-prefix `forall` + `invariant` + `decreases` theorems:
+pub verified total def client_jitter_window_bounded(
+  init_jitter_us: UInt64,
+  delta_us: UInt64,
+  steps: UInt32
+) -> res: UInt64
+  requires init_jitter_us <= 1_000_000_u64
+  requires steps <= 64_u32
+  ensures  res <= 1_000_000_u64
+
+  mut j: UInt64 = init_jitter_us
+  mut i: UInt32 = 0_u32
+  while i < steps
+    invariant i <= steps && j <= 1_000_000_u64
+    decreases steps - i
+
+    j = vdec.jitter_ewma_step(j, delta_us)
+    i += 1_u32
+  end
+  j
+end
+
+pub verified total def client_usb_slots_all_idle?(attached: FixedArray[UInt8, 4]) -> res: Bool
+  ensures res == (forall k in 0...4: attached[k] == 0_u8)
+
+  mut i: Int64 = 0
+  while i < 4
+    invariant i >= 0 && i <= 4
+    invariant forall k in 0...i: attached[k] == 0_u8
+    decreases 4 - i
+
+    if attached[i] != 0_u8
+      return false
+    end
+    i += 1
+  end
+  true
+end
+
 # ============================================================================
 # Deterministic End-to-End Self-Test (`--self-test`)
 # ============================================================================
@@ -196,9 +235,8 @@ end
 #[cfg(not(test))]
 def main
   argv = os.args
-  mut i: Size = 1_u64
-  while i < argv.size
-    a = argv[i.to_i64]
+  for i in 1...argv.size.to_i64
+    a = argv[i]
     if a == "--version" || a == "-V"
       puts "infinigpu-client-core #{CLIENT_CORE_VERSION}"
       return
@@ -212,7 +250,6 @@ def main
         os.exit!(1)
       end
     end
-    i += 1_u64
   end
   match run_self_test
   when Ok(summary)

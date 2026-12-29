@@ -275,6 +275,7 @@ def test_hot_packets_golden_and_simd!
   test.eq!(vspan.meta.width, 1920_u16)
   test.eq!(vspan.meta.height, 1080_u16)
   assert(vspan.meta.keyframe?)
+  assert(vspan.meta.video_codec.ok?)
   test.eq!(vspan.data_len, 2_u64)
   test.eq!(vspan.data_bytes(vf_payload.as_bytes).byte_at(1_u64), 0xBB_u8)
 
@@ -306,6 +307,7 @@ def test_hot_packets_golden_and_simd!
   test.eq!(aspan.meta.channels, 2_u8)
   test.eq!(aspan.meta.sample_rate, 48_000_u32)
   test.eq!(aspan.meta.timestamp_us, 123_456_789_u64)
+  assert(aspan.meta.audio_codec.ok?)
   test.eq!(aspan.data_bytes(aud_raw.as_bytes).size, 4_u64)
   assert(packets.decode_audio_meta([0_u8, 1_u8].as_bytes).err?)
   mut bad_aud = aud_raw.as_bytes.to_array

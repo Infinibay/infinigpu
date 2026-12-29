@@ -438,3 +438,82 @@ impl InputMouseCoalescer
     @coalesced_count = 0_u32
   end
 end
+
+# Verified multi-step AIMD trajectory (`invariant` + `decreases`):
+# Proves iterative feedback steps stay strictly in `[1000, max_kbps]` and never increase under drops.
+pub verified total def abr_trajectory_kbps(
+  init_kbps: UInt64,
+  max_kbps: UInt64,
+  dropped_frames: UInt32,
+  rtt_us: UInt64,
+  unsent_bytes: UInt64,
+  elapsed_ms: UInt64,
+  steps: UInt32
+) -> res: UInt64
+  requires max_kbps >= 1_000_u64 && max_kbps <= 50_000_u64
+  requires init_kbps >= 1_000_u64 && init_kbps <= max_kbps
+  requires steps <= 64_u32
+  ensures  res >= 1_000_u64 && res <= max_kbps
+  ensures  (dropped_frames > 0_u32 ==> res <= init_kbps)
+
+  mut cur: UInt64 = init_kbps
+  mut i: UInt32 = 0_u32
+  while i < steps
+    invariant i <= steps
+    invariant cur >= 1_000_u64 && cur <= max_kbps
+    invariant (dropped_frames > 0_u32 ==> cur <= init_kbps)
+    decreases steps - i
+
+    cur = abr_step_kbps(cur, max_kbps, dropped_frames, rtt_us, unsent_bytes, elapsed_ms)
+    i += 1_u32
+  end
+  cur
+end
+
+# Verified iterative AIMD additive-increase ramp (+250 kbps/sec clamped to [1000, max_kbps]).
+pub verified total def abr_simulate_healthy_ramp(
+  start_kbps: UInt64,
+  max_kbps: UInt64,
+  seconds: UInt32
+) -> res: UInt64
+  requires max_kbps >= 1_000_u64 && max_kbps <= 50_000_u64
+  requires start_kbps >= 1_000_u64 && start_kbps <= max_kbps
+  requires seconds <= 60_u32
+  ensures  res >= start_kbps && res <= max_kbps
+
+  mut cur: UInt64 = start_kbps
+  mut s: UInt32 = 0_u32
+  while s < seconds
+    invariant s <= seconds
+    invariant cur >= start_kbps && cur <= max_kbps
+    decreases seconds - s
+
+    cur = abr_step_kbps(cur, max_kbps, 0_u32, 10_000_u64, 0_u64, 1_000_u64)
+    s = s + 1_u32
+  end
+  cur
+end
+
+# Verified iterative AIMD congestion multiplicative backoff (*3/4 clamped to [1000, max_kbps]).
+pub verified total def abr_simulate_congestion_backoff(
+  start_kbps: UInt64,
+  max_kbps: UInt64,
+  events: UInt32
+) -> res: UInt64
+  requires max_kbps >= 1_000_u64 && max_kbps <= 50_000_u64
+  requires start_kbps >= 1_000_u64 && start_kbps <= max_kbps
+  requires events <= 32_u32
+  ensures  res >= 1_000_u64 && res <= start_kbps
+
+  mut cur: UInt64 = start_kbps
+  mut e: UInt32 = 0_u32
+  while e < events
+    invariant e <= events
+    invariant cur >= 1_000_u64 && cur <= start_kbps && cur <= max_kbps
+    decreases events - e
+
+    cur = abr_step_kbps(cur, max_kbps, 1_u32, 120_000_u64, 0_u64, 100_u64)
+    e = e + 1_u32
+  end
+  cur
+end

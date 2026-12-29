@@ -58,8 +58,7 @@ def parse_hex_u16_strict(s: StrView) -> Option[UInt16]
   end
   return None if body.byte_len == 0 || body.byte_len > 4
   mut acc: UInt32 = 0_u32
-  i = 0
-  while i < body.byte_len
+  for i in 0...body.byte_len
     b = body[i]
     d: UInt32 = if b >= 48_u8 && b <= 57_u8
       (b - 48_u8).to_u32
@@ -71,7 +70,6 @@ def parse_hex_u16_strict(s: StrView) -> Option[UInt16]
       return None
     end
     acc = (acc << 4_u32) | d
-    i += 1
   end
   Some(acc.to_u16)
 end
@@ -411,10 +409,8 @@ pub def client_read_frame_tcp!(mut stream: net.TcpStream) -> Result[messages.Fra
     when Err(e) then return Err("client tcp read failed: #{e.message}")
     end
     return Err("unexpected EOF reading frame header") if n <= 0
-    mut i = 0
-    while i < n
+    for i in 0...n
       hdr_buf.push!(chunk[i])
-      i += 1
     end
   end
   hdr = match frame.decode_frame_header_limited(hdr_buf.as_bytes, frame.MAX_PAYLOAD_LEN)
@@ -436,10 +432,8 @@ pub def client_read_frame_tcp!(mut stream: net.TcpStream) -> Result[messages.Fra
     when Err(e) then return Err("client tcp payload read failed: #{e.message}")
     end
     return Err("unexpected EOF reading frame payload") if n <= 0
-    mut i = 0
-    while i < n
+    for i in 0...n
       pl.push!(chunk[i])
-      i += 1
     end
   end
   Ok(messages.Frame.new(msg_type: mt, flags: hdr.flags, seq: hdr.seq, payload: pl))

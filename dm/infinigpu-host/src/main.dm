@@ -33,6 +33,9 @@ import vram_budget as vram
 import abr_arbiter as abr_arb
 import hw_ffi as hw
 import host_state as hstate
+import nvenc_ffi as nvenc
+import hyperion_bridge as hyp
+import capture_bridge as cap
 import control_http as chttp
 import stream_server as sserv
 
@@ -196,6 +199,119 @@ pub verified total def host_protocol_bounds_ok?(
     hstate.vram_policy_valid?(vram_min_mb, vram_max_mb)
 end
 
+# 7. Phase 4 Live NVENC + HFB0 SHM + Backpressure Frame Pacing Composition Theorem:
+pub verified total def host_nvenc_hfb0_pacing_ok?(
+  width: UInt16,
+  height: UInt16,
+  fps: UInt16,
+  bitrate_kbps: UInt64,
+  slot_off: UInt64,
+  file_len: UInt64
+) -> res: Bool
+  requires fps >= 1_u16 && fps <= 240_u16
+  requires file_len <= 268_435_456_u64
+  ensures  (res ==> slot_off >= 4096_u64 && slot_off <= file_len)
+
+  w = nvenc.nvenc_align_dim(width, 7680_u16)
+  h = nvenc.nvenc_align_dim(height, 4320_u16)
+  kbps = nvenc.nvenc_clamp_bitrate_kbps(bitrate_kbps)
+  vbv = nvenc.nvenc_vbv_bits(kbps, fps)
+  cap_b = nvenc.nvenc_bitstream_buf_cap(w, h)
+  iv = sserv.viewer_frame_interval_ms(fps)
+  w_u64 = w.to_u64
+  if w_u64 >= 64_u64 && w_u64 <= 7680_u64 && h >= 1_u16 && h <= 4320_u16
+    stride = w_u64 * 4_u64
+    vbv >= 65_536_u64 && cap_b >= 262_144_u64 && iv >= 4_u64 && !sserv.should_skip_frame_backpressure?(1_000_000_u64, true) && hyp.hfb0_slot_bounds_ok?(slot_off, stride, h, file_len)
+  else
+    false
+  end
+end
+
+# 8. Phase 4 Audio Ring, Thumbnail, HPRS & Peripheral Bounds Composition Theorem:
+pub verified total def host_media_bridges_bounds_ok?(
+  write_pos: UInt64,
+  read_pos: UInt64,
+  ring_size: UInt64,
+  thumb_w: UInt16,
+  usb_slot: UInt8
+) -> res: Bool
+  requires ring_size >= 4096_u64 && ring_size <= 16_777_216_u64
+  ensures  (res ==> hyp.hau0_ring_available(write_pos, read_pos, ring_size) <= ring_size && cap.usb_slot_in_range?(usb_slot))
+
+  avail = hyp.hau0_ring_available(write_pos, read_pos, ring_size)
+  free_b = hyp.hau0_ring_free(write_pos, read_pos, ring_size)
+  tw = hyp.thumb_dim_clamp(thumb_w, 640_u16)
+  avail + free_b == ring_size && tw >= 64_u16 && tw <= 1280_u16 && cap.usb_slot_in_range?(usb_slot)
+end
+
+# 9. Phase 4 Formal Loop-Invariant Composition Theorem (VRAM, ABR, NVENC, HAU0, HPRS, Keepalive):
+pub verified total def host_loop_invariants_verified?(
+  total_mb: UInt64,
+  reserve_mb: UInt64,
+  start_kbps: UInt64,
+  max_kbps: UInt64,
+  now_ms: UInt64,
+  last_sent_ms: UInt64
+) -> res: Bool
+  requires total_mb <= 1_048_576_u64
+  requires max_kbps >= 1_000_u64 && max_kbps <= 50_000_u64
+  requires start_kbps >= 1_000_u64 && start_kbps <= max_kbps
+  ensures  (res ==> (last_sent_ms == 0_u64 || (now_ms >= last_sent_ms && now_ms - last_sent_ms >= 250_u64)))
+
+  free_mb = vram.vram_burst_reclaim_cycle_free_mb(total_mb, reserve_mb, 512_u64, 4_u32)
+  ramped = abr_arb.abr_simulate_healthy_ramp(start_kbps, max_kbps, 4_u32)
+  backed = abr_arb.abr_simulate_congestion_backoff(start_kbps, max_kbps, 2_u32)
+  copy_b = nvenc.nvenc_row_copy_total_bytes(1280_u16, 720_u16)
+  drained = hyp.hau0_drain_total_bytes(8192_u64, 4096_u64, 4_u32)
+  cmsg_s = cap.hprs_cmsg_walk_steps(64_u64)
+  free_mb <= total_mb &&
+    ramped <= max_kbps &&
+    backed >= 1_000_u64 &&
+    copy_b >= 256_u64 &&
+    (drained % 4_u64) == 0_u64 &&
+    cmsg_s <= 8_u64 &&
+    sserv.idle_keepalive_due?(now_ms, last_sent_ms)
+end
+
+# 10. Verified Multi-GPU VRAM Bounds & Multi-Step ABR Trajectory Theorems (`invariant` + `decreases` + `forall`):
+pub verified total def host_multi_gpu_allocs_safe?(
+  allocs: FixedArray[UInt64, 8],
+  usables: FixedArray[UInt64, 8],
+  count: Int64
+) -> res: Bool
+  requires count >= 0 && count <= 8
+  ensures  res == (forall k in 0...count: allocs[k] <= usables[k])
+
+  mut i: Int64 = 0
+  while i < count
+    invariant i >= 0 && i <= count
+    invariant forall k in 0...i: allocs[k] <= usables[k]
+    decreases count - i
+
+    if allocs[i] > usables[i]
+      return false
+    end
+    i += 1
+  end
+  true
+end
+
+pub verified total def host_abr_backoff_and_keepalive_ok?(
+  start_kbps: UInt64,
+  max_kbps: UInt64,
+  events: UInt32,
+  now_ms: UInt64,
+  last_sent_ms: UInt64
+) -> res: Bool
+  requires max_kbps >= 1_000_u64 && max_kbps <= 50_000_u64
+  requires start_kbps >= 1_000_u64 && start_kbps <= max_kbps
+  requires events <= 32_u32
+  ensures  (res ==> (last_sent_ms == 0_u64 || (now_ms >= last_sent_ms && now_ms - last_sent_ms >= 250_u64)))
+
+  end_kbps = abr_arb.abr_simulate_congestion_backoff(start_kbps, max_kbps, events)
+  end_kbps >= 1_000_u64 && end_kbps <= start_kbps && sserv.idle_keepalive_due?(now_ms, last_sent_ms)
+end
+
 # ============================================================================
 # CLI & Environment Configuration
 # ============================================================================
@@ -223,12 +339,10 @@ pub def parse_bind_addr(addr: StrView) -> Result[(String, Int64), String]
   return Err("empty host in bind address") if raw_host.byte_len == 0
   return Err("empty port in bind address") if port_s.byte_len == 0 || port_s.byte_len > 5
   mut port_val: Int64 = 0
-  i = 0
-  while i < port_s.byte_len
+  for i in 0...port_s.byte_len
     b = port_s[i]
     return Err("non-numeric port in bind address") if b < 48_u8 || b > 57_u8
     port_val = port_val * 10 + (b - 48_u8).to_i64
-    i += 1
   end
   return Err("port out of range 1..=65535") if port_val < 1 || port_val > 65535
   host = if raw_host.byte_len >= 2 && raw_host[0] == 91_u8 && raw_host[raw_host.byte_len - 1] == 93_u8
@@ -244,9 +358,8 @@ impl HostConfig
     mut cli_dev_no_auth = false
     mut self_test = false
     mut show_version = false
-    mut i: Size = 1_u64
-    while i < args.size
-      a = args[i.to_i64]
+    for i in 1...args.size.to_i64
+      a = args[i]
       if a == "--dev-no-auth"
         cli_dev_no_auth = true
       elsif a == "--self-test"
@@ -254,7 +367,6 @@ impl HostConfig
       elsif a == "--version" || a == "-V"
         show_version = true
       end
-      i += 1_u64
     end
 
     bind_addr = os.env_or("INFINIGPU_BIND", "0.0.0.0:9443")
@@ -455,9 +567,36 @@ def main
 
   mut initial_state = hstate.HostState.create(gpus, cfg.host_vram_reserve_mb, cfg.secret, cfg.dev_no_auth)
   initial_state.dedicated_guest_listener = has_internal_listener
+
+  hprs_sock = os.env_or("HELIOS_PRESENT_SOCK", "/run/helios/present.sock")
+  mut hprs_srv_opt: Option[cap.HprsServer] = None
+  if hprs_sock.trim.byte_len > 0 && hprs_sock.trim != "none"
+    match cap.HprsServer.bind(hprs_sock.trim)
+    when Ok(srv)
+      hprs_srv_opt = Some(take srv)
+    when Err(_)
+      ()
+    end
+  end
+
   mut shared_state = sync.Locked[hstate.HostState].new(take initial_state)
 
   task_scope do |scope|
+    # Live Helios Present (`HPRS`) SOCK_SEQPACKET + SCM_RIGHTS receiver task
+    match hprs_srv_opt
+    when Some(hprs_srv)
+      scope.spawn(take hprs_srv) do |mut srv|
+        while srv.active?
+          shared_state.lock! do |mut st|
+            _ = srv.poll_once!(mut st)
+          end
+          time.sleep_ms(4)
+        end
+      end
+    when None
+      ()
+    end
+
     # HTTP control plane accept loop (spawns concurrent task per connection; lock never held across I/O)
     scope.spawn do
       task_scope do |http_scope|

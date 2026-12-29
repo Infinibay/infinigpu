@@ -146,6 +146,50 @@ pub verified total def is_rfc1918_172_second_octet?(oct2: Int64) -> res: Bool
   oct2 >= 16 && oct2 <= 31
 end
 
+# Verified staging memory-type tier scanner over up to 8 Vulkan memory types:
+# returns the first ideal cached tier (2), else first fallback coherent tier (1), else -1.
+pub verified total def select_staging_tier_best(tiers: FixedArray[Int64, 8], count: Int64) -> res: Int64
+  requires count >= 0 && count <= 8
+  ensures  res >= -1 && res < count
+
+  mut fallback: Int64 = -1
+  mut i: Int64 = 0
+  while i < count
+    invariant i >= 0 && i <= count
+    invariant fallback >= -1 && fallback < i
+    decreases count - i
+
+    if tiers[i] == 2
+      return i
+    elsif tiers[i] == 1 && fallback < 0
+      fallback = i
+    end
+    i += 1
+  end
+  fallback
+end
+
+# Verified row-by-row DMA-BUF readback total byte accumulation (zero overflow up to 8K BGRA).
+pub verified total def dmabuf_copy_bytes_verified(width: UInt16, height: UInt16) -> res: UInt64
+  requires width >= 1_u16 && width <= 7680_u16
+  requires height >= 1_u16 && height <= 4320_u16
+  ensures  res >= 4_u64 * height.to_u64 && res <= 30_720_u64 * height.to_u64
+
+  row_bytes = width.to_u64 * 4_u64
+  h_u64 = height.to_u64
+  mut total: UInt64 = 0_u64
+  mut row: UInt64 = 0_u64
+  while row < h_u64
+    invariant row <= h_u64
+    invariant total >= 4_u64 * row && total <= 30_720_u64 * row
+    decreases h_u64 - row
+
+    total = total + row_bytes
+    row = row + 1_u64
+  end
+  total
+end
+
 # ============================================================================
 # Safe RAII `dlopen` Wrapper & Multi-Vendor Hardware Stack Probe
 # ============================================================================
@@ -252,9 +296,8 @@ end
 
 pub def select_staging_memory_type(mem_flags: Array[UInt32], type_bits: UInt32) -> Option[StagingSelection]
   mut fallback_idx: Int64 = -1
-  n = mem_flags.size.to_i64
-  mut i = 0
-  while i < n && i < 32
+  limit = if mem_flags.size.to_i64 < 32 then mem_flags.size.to_i64 else 32 end
+  for i in 0...limit
     bit_ok = ((type_bits >> i.to_u32) & 1_u32) != 0_u32
     tier = memory_type_tier(mem_flags[i], bit_ok)
     if tier == 2
@@ -262,7 +305,6 @@ pub def select_staging_memory_type(mem_flags: Array[UInt32], type_bits: UInt32) 
     elsif tier == 1 && fallback_idx < 0
       fallback_idx = i
     end
-    i += 1
   end
   if fallback_idx >= 0
     Some(StagingSelection.new(mem_type_index: fallback_idx, is_cached: false))
@@ -319,9 +361,8 @@ impl DmabufStagingCache
       return Err("DMA-BUF source buffer smaller than width*height*4")
     end
     flip_y = dmabuf_flip_y?(y0_top)
-    mut row: UInt64 = 0_u64
     h_u64 = h.to_u64
-    while row < h_u64
+    for row in 0_u64...h_u64
       srow = dmabuf_src_row(row, h_u64, flip_y)
       src_base = srow * row_bytes
       dst_base = row * row_bytes
@@ -344,7 +385,6 @@ impl DmabufStagingCache
         end
         x += 4_u64
       end
-      row += 1_u64
     end
     Ok(total_bytes)
   end
@@ -413,17 +453,13 @@ pub def generate_test_frame_bgra(width: UInt16, height: UInt16, frame_idx: UInt6
   n = w.to_u64 * h.to_u64 * 4_u64
   mut out = Array[UInt8].with_capacity(n)
   phase = (frame_idx & 255_u64).to_u8
-  mut y: UInt64 = 0_u64
-  while y < h.to_u64
-    mut x: UInt64 = 0_u64
-    while x < w.to_u64
+  for y in 0_u64...h.to_u64
+    for x in 0_u64...w.to_u64
       out.push!(((x + phase.to_u64) & 255_u64).to_u8)
       out.push!(((y + phase.to_u64) & 255_u64).to_u8)
       out.push!((((x + y) >> 1_u64) & 255_u64).to_u8)
       out.push!(255_u8)
-      x += 1_u64
     end
-    y += 1_u64
   end
   out
 end
@@ -445,15 +481,11 @@ pub def encode_frame_payload(
       # Annex-B SPS (NAL type 7) + PPS (NAL type 8) + IDR slice (NAL type 5)
       sps = [0_u8, 0_u8, 0_u8, 1_u8, 0x67_u8, 0x42_u8, 0xC0_u8, 0x1F_u8, (width & 0xFF_u16).to_u8, (height & 0xFF_u16).to_u8]
       pps = [0_u8, 0_u8, 0_u8, 1_u8, 0x68_u8, 0xCE_u8, 0x3C_u8, 0x80_u8]
-      mut i: Size = 0_u64
-      while i < sps.size
+      for i in 0_u64...sps.size
         out.push!(sps[i.to_i64])
-        i += 1_u64
       end
-      mut j: Size = 0_u64
-      while j < pps.size
+      for j in 0_u64...pps.size
         out.push!(pps[j.to_i64])
-        j += 1_u64
       end
       out.push!(0_u8); out.push!(0_u8); out.push!(0_u8); out.push!(1_u8); out.push!(0x65_u8)
     else
@@ -619,12 +651,10 @@ def is_safe_filename_seg?(seg: StrView) -> Bool
   n = seg.byte_len
   return false if n == 0 || n > 128
   return false if seg[0] == 46_u8 || seg.find("..").some?
-  i = 0
-  while i < n
+  for i in 0...n
     b = seg[i]
     alnum = (b >= 48_u8 && b <= 57_u8) || (b >= 65_u8 && b <= 90_u8) || (b >= 97_u8 && b <= 122_u8)
     return false if !alnum && b != 46_u8 && b != 95_u8 && b != 45_u8
-    i += 1
   end
   true
 end
@@ -659,12 +689,10 @@ def is_rfc1918_ipv4_str?(ip_s: StrView) -> Bool
   end
   return false if dot2 == 0 || dot2 > 3
   mut oct2: Int64 = 0
-  mut i = 0
-  while i < dot2
+  for i in 0...dot2
     b = rest[i]
     return false if b < 48_u8 || b > 57_u8
     oct2 = oct2 * 10 + (b - 48_u8).to_i64
-    i += 1
   end
   is_rfc1918_172_second_octet?(oct2)
 end
@@ -715,12 +743,10 @@ pub def validate_rfb_addr(addr: StrView) -> Result[String, String]
   return Err("empty rfb host") if host_part.byte_len == 0
   return Err("invalid rfb port") if port_part.byte_len == 0 || port_part.byte_len > 5
   mut port_val: Int64 = 0
-  pi = 0
-  while pi < port_part.byte_len
+  for pi in 0...port_part.byte_len
     b = port_part[pi]
     return Err("invalid rfb port") if b < 48_u8 || b > 57_u8
     port_val = port_val * 10 + (b - 48_u8).to_i64
-    pi += 1
   end
   return Err("rfb port must be 1..=65535") if port_val < 1 || port_val > 65535
   inner_host = if host_part.byte_len >= 2 && host_part[0] == 91_u8 && host_part[host_part.byte_len - 1] == 93_u8
@@ -763,12 +789,10 @@ pub def resolve_gpu_index_by_render_node(
 ) -> UInt32
   match render_node
   when Some(rn)
-    mut i: Size = 0_u64
-    while i < gpus.size
+    for i in 0_u64...gpus.size
       if gpus[i.to_i64].render_node == rn
         return gpus[i.to_i64].gpu_index
       end
-      i += 1_u64
     end
   when None
     ()
@@ -780,8 +804,7 @@ def parse_hex_u32(s: StrView) -> UInt32
   t = s.trim
   start = if t.starts_with?("0x") || t.starts_with?("0X") then 2 else 0 end
   mut acc: UInt32 = 0_u32
-  i = start
-  while i < t.byte_len
+  for i in start...t.byte_len
     b = t[i]
     d: UInt32 = if b >= 48_u8 && b <= 57_u8
       (b - 48_u8).to_u32
@@ -793,7 +816,6 @@ def parse_hex_u32(s: StrView) -> UInt32
       break
     end
     acc = (acc << 4_u32) | d
-    i += 1
   end
   acc
 end
@@ -813,8 +835,7 @@ end
 pub def discover_host_gpus -> Array[DiscoveredGpu]
   mut out = Array[DiscoveredGpu].new
   mut idx: UInt32 = 0_u32
-  mut rnum = 128
-  while rnum < 136
+  for rnum in 128...136
     node = "/dev/dri/renderD#{rnum}"
     if fs.exists?(node)
       v_path = "/sys/class/drm/renderD#{rnum}/device/vendor"
@@ -848,7 +869,6 @@ pub def discover_host_gpus -> Array[DiscoveredGpu]
       ))
       idx += 1_u32
     end
-    rnum += 1
   end
   if out.size == 0_u64
     # Headless/CI deterministic fallback device

@@ -4,6 +4,10 @@ module InfiniGpuRpcTest
 
 import std.test as test
 import src.rpc as rpc
+import src.packets as packets
+import src.validation as validation
+import src.auth_uri as auth_uri
+import src.main as pmain
 
 def assert_bytes_eq!(actual: Array[UInt8], expected: Array[UInt8])
   test.eq!(actual.size, expected.size)
@@ -248,9 +252,62 @@ def test_cuda_rpc_golden_and_all_opcodes!
   puts("  [ok] CUDA RPC golden vectors, all 27 req + 15 resp opcodes & malformed rejections")
 end
 
+def test_verified_loop_invariants_and_forall!
+  # 1. packets.fixed16_all_printable_ascii?
+  mut good_blk: FixedArray[UInt8, 16] = FixedArray.filled(65_u8) # 'A'
+  assert(packets.fixed16_all_printable_ascii?(good_blk))
+  mut bad_blk: FixedArray[UInt8, 16] = FixedArray.filled(65_u8)
+  bad_blk[7] = 0x20_u8
+  assert(!packets.fixed16_all_printable_ascii?(bad_blk))
+  bad_blk[7] = 0x7F_u8
+  assert(!packets.fixed16_all_printable_ascii?(bad_blk))
+
+  # 2. validation.coalesce_deltas_array, adapt_bitrate_steps, all_monitors_valid_dims?
+  mut ds: FixedArray[Int32, 16] = FixedArray.filled(100_i32)
+  test.eq!(validation.coalesce_deltas_array(ds, 10), 1000_i32)
+  test.eq!(validation.coalesce_deltas_array(ds, 0), 0_i32)
+
+  b_loss = validation.adapt_bitrate_steps(20_000_u32, 3_u32, 10_000_u64, 4_u32)
+  assert(b_loss >= 500_u32 && b_loss <= 20_000_u32)
+  b_ok = validation.adapt_bitrate_steps(10_000_u32, 0_u32, 5_000_u64, 4_u32)
+  assert(b_ok >= 10_000_u32 && b_ok <= 250_000_u32)
+
+  mut ws: FixedArray[UInt16, 8] = FixedArray.filled(1920_u16)
+  mut hs: FixedArray[UInt16, 8] = FixedArray.filled(1080_u16)
+  assert(validation.all_monitors_valid_dims?(ws, hs, 4))
+  ws[2] = 0_u16
+  assert(!validation.all_monitors_valid_dims?(ws, hs, 4))
+
+  # 3. rpc.sum_cuda_param_wire_bytes
+  mut lens: FixedArray[UInt64, 16] = FixedArray.filled(8_u64)
+  test.eq!(rpc.sum_cuda_param_wire_bytes(lens, 4), 48_u64)
+  test.eq!(rpc.sum_cuda_param_wire_bytes(lens, 0), 0_u64)
+
+  # 4. auth_uri.fixed32_mac_eq_verified?
+  mut mac_a: FixedArray[UInt8, 32] = FixedArray.filled(0x5A_u8)
+  mut mac_b: FixedArray[UInt8, 32] = FixedArray.filled(0x5A_u8)
+  assert(auth_uri.fixed32_mac_eq_verified?(mac_a, mac_b))
+  mac_b[31] = 0x5B_u8
+  assert(!auth_uri.fixed32_mac_eq_verified?(mac_a, mac_b))
+
+  # 5. main.dm `forall` + `invariant` + `decreases` composition theorems
+  ws[2] = 2560_u16
+  hs[2] = 1440_u16
+  assert(pmain.proto_monitor_batch_valid?(ws, hs, 4))
+  ws[1] = 10_u16
+  assert(!pmain.proto_monitor_batch_valid?(ws, hs, 4))
+  test.eq!(pmain.proto_cuda_param_frame_safe(lens, 4), 64_u64)
+  assert(pmain.proto_bitrate_trajectory_safe(15_000_u32, 1_u32, 20_000_u64, 5_u32) >= 500_u32)
+  mac_b[31] = 0x5A_u8
+  assert(pmain.proto_fixed32_mac_and_ascii_verified?(mac_a, mac_b, good_blk))
+  assert(!pmain.proto_fixed32_mac_and_ascii_verified?(mac_a, mac_b, bad_blk))
+  puts("  [ok] Verified loop invariants (invariant + decreases + forall) & main composition theorems")
+end
+
 def main
   puts("=== InfiniGPU Binary RPC Test Suite ===")
   test_rpc_verified_bounds_and_bin_codec!
   test_cuda_rpc_golden_and_all_opcodes!
+  test_verified_loop_invariants_and_forall!
   puts("PASS: rpc_test")
 end

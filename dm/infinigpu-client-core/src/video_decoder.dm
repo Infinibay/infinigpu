@@ -141,6 +141,48 @@ pub verified total def jitter_ewma_step(prev_jitter_us: UInt64, delta_us: UInt64
   end
 end
 
+# Verified multi-step RFC 3550 EWMA jitter convergence loop (`invariant` + `decreases`):
+# Proves repeated jitter samples never overflow or escape `[0, 1_000_000]` us.
+pub verified total def jitter_ewma_window(
+  init_jitter_us: UInt64,
+  delta_us: UInt64,
+  steps: UInt32
+) -> res: UInt64
+  requires init_jitter_us <= 1_000_000_u64
+  requires steps <= 64_u32
+  ensures  res <= 1_000_000_u64
+
+  mut j: UInt64 = init_jitter_us
+  mut i: UInt32 = 0_u32
+  while i < steps
+    invariant i <= steps && j <= 1_000_000_u64
+    decreases steps - i
+
+    j = jitter_ewma_step(j, delta_us)
+    i += 1_u32
+  end
+  j
+end
+
+# Verified Annex-B leading zero-byte prefix checker (`invariant` + `decreases` + `forall`)
+pub verified total def fixed16_all_zero_prefix?(hdr: FixedArray[UInt8, 16], prefix_len: Int64) -> res: Bool
+  requires prefix_len >= 0 && prefix_len <= 16
+  ensures  res == (forall k in 0...prefix_len: hdr[k] == 0_u8)
+
+  mut i: Int64 = 0
+  while i < prefix_len
+    invariant i >= 0 && i <= prefix_len
+    invariant forall k in 0...i: hdr[k] == 0_u8
+    decreases prefix_len - i
+
+    if hdr[i] != 0_u8
+      return false
+    end
+    i += 1
+  end
+  true
+end
+
 # Pure zero-alloc single-pass BCE-clean Annex-B start-code validator (`stats.rs::has_valid_annex_b`).
 # Matches `00 00 01 <nal>` or `00 00 00 01 <nal>` with at least 1 payload byte after the start code.
 pub def has_valid_annex_b_bytes?(data: Bytes) -> Bool
@@ -148,9 +190,8 @@ pub def has_valid_annex_b_bytes?(data: Bytes) -> Bool
   return false if n < 4_u64
   mut zeros: UInt32 = 0_u32
   mut found_start_code = false
-  mut i: UInt64 = 0_u64
-  while i < n
-    b = data.byte_at(i)
+  for idx in 0...n.to_i64
+    b = data.byte_at(idx.to_u64)
     if found_start_code
       return true
     end
@@ -164,7 +205,6 @@ pub def has_valid_annex_b_bytes?(data: Bytes) -> Bool
     else
       zeros = 0_u32
     end
-    i += 1_u64
   end
   false
 end

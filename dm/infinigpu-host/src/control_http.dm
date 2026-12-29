@@ -13,9 +13,11 @@ module InfiniGpuHostControlHttp
 
 import std.data.json as json
 import std.net as net
+import std.os as os
 import std.sync.mutex as sync
 import hw_ffi as hw
 import host_state as hs
+import hyperion_bridge as hyp
 
 pub const MAX_HTTP_HEADERS: Int64 = 64
 pub const MAX_HEADER_LINE_LEN: Int64 = 8192
@@ -50,16 +52,56 @@ end
 pub struct ControlHttpResponse
   status_code: Int64
   status_line: String
+  content_type: String
   body: String
+  binary_body: Array[UInt8]
+  is_binary: Bool
+  extra_headers: String
 end
 
 impl ControlHttpResponse
   pub def json_resp(code: Int64, line: StrView, body: StrView) -> ControlHttpResponse
-    ControlHttpResponse.new(status_code: code, status_line: line.to_string, body: body.to_string)
+    ControlHttpResponse.new(
+      status_code: code,
+      status_line: line.to_string,
+      content_type: "application/json",
+      body: body.to_string,
+      binary_body: Array[UInt8].new,
+      is_binary: false,
+      extra_headers: ""
+    )
+  end
+
+  pub def png_resp(png: Array[UInt8], frame_seq: UInt64, privacy_applied: StrView) -> ControlHttpResponse
+    ControlHttpResponse.new(
+      status_code: 200,
+      status_line: "200 OK",
+      content_type: "image/png",
+      body: "",
+      binary_body: png,
+      is_binary: true,
+      extra_headers: "X-Infinibay-Frame-Seq: #{frame_seq}\r\nX-Infinibay-Privacy-Applied: #{privacy_applied}\r\nCache-Control: no-store\r\n"
+    )
   end
 
   pub def encode_wire -> String
-    "HTTP/1.1 #{@status_line}\r\nContent-Type: application/json\r\nContent-Length: #{@body.byte_len}\r\nConnection: close\r\n\r\n#{@body}"
+    "HTTP/1.1 #{@status_line}\r\nContent-Type: #{@content_type}\r\nContent-Length: #{@body.byte_len}\r\n#{@extra_headers}Connection: close\r\n\r\n#{@body}"
+  end
+
+  pub def encode_wire_bytes -> Array[UInt8]
+    if !@is_binary
+      return self.encode_wire.as_bytes.to_array
+    end
+    hdr = "HTTP/1.1 #{@status_line}\r\nContent-Type: #{@content_type}\r\nContent-Length: #{@binary_body.size}\r\n#{@extra_headers}Connection: close\r\n\r\n"
+    hb = hdr.as_bytes
+    mut out = Array[UInt8].with_capacity(hb.size + @binary_body.size)
+    for i in 0...hb.size.to_i64
+      out.push!(hb.byte_at(i.to_u64))
+    end
+    for j in 0...@binary_body.size.to_i64
+      out.push!(@binary_body[j])
+    end
+    out
   end
 end
 
@@ -96,6 +138,57 @@ pub def dispatch_http_request(
       end
       if req_body.byte_len > 0 && !json.valid?(req_body)
         return ControlHttpResponse.json_resp(400, "400 Bad Request", json_error_body("invalid JSON body"))
+      end
+      mut req_w: UInt16 = hyp.THUMB_DEFAULT_W
+      mut req_h: UInt16 = hyp.THUMB_DEFAULT_H
+      mut apply_blur = true
+      mut privacy_lbl = "full"
+      mut explicit_shm: Option[String] = None
+      if req_body.byte_len > 0
+        match json.get_i64(req_body, "width")
+        when Some(wi) then if wi > 0 && wi <= 4096 then req_w = wi.to_u16 end
+        when None     then ()
+        end
+        match json.get_i64(req_body, "height")
+        when Some(hi) then if hi > 0 && hi <= 4096 then req_h = hi.to_u16 end
+        when None     then ()
+        end
+        match json.get_str(req_body, "privacy_mode")
+        when Some(pm)
+          if pm == "none"
+            apply_blur = false
+            privacy_lbl = "none"
+          elsif pm == "windows"
+            apply_blur = true
+            privacy_lbl = "full_fallback"
+          end
+        when None
+          ()
+        end
+        explicit_shm = json.get_str(req_body, "shm_path")
+      end
+
+      fb_dir = os.env_or("INFINIBAY_HYPERION_FB_DIR", "/dev/shm/hyperion")
+      shm_candidate = match explicit_shm
+      when Some(p) then p
+      when None    then "#{fb_dir}/#{vm_id}.fb"
+      end
+      match hyp.MappedHfb0.open_readonly(shm_candidate)
+      when Ok(mapped0)
+        mut mapped = take mapped0
+        match mapped.poll_frame!(true, false)
+        when Ok(Some(f))
+          match hyp.render_thumbnail_png(f.bgra_or_rgba.as_bytes, f.width, f.height, f.is_rgba, req_w, req_h, apply_blur)
+          when Ok(png_bytes)
+            return ControlHttpResponse.png_resp(png_bytes, f.frame_seq, privacy_lbl)
+          when Err(_)
+            ()
+          end
+        when _
+          ()
+        end
+      when Err(_)
+        ()
       end
       return ControlHttpResponse.json_resp(404, "404 Not Found", json_error_body("no frame cached for vm #{vm_id}"))
     when None
@@ -200,12 +293,10 @@ end
 
 def ascii_eq_ci?(a: StrView, b: StrView) -> Bool
   return false if a.byte_len != b.byte_len
-  i = 0
-  while i < a.byte_len
+  for i in 0...a.byte_len
     ca = if a[i] >= 65_u8 && a[i] <= 90_u8 then a[i] + 32_u8 else a[i] end
     cb = if b[i] >= 65_u8 && b[i] <= 90_u8 then b[i] + 32_u8 else b[i] end
     return false if ca != cb
-    i += 1
   end
   true
 end
@@ -214,12 +305,10 @@ def parse_nonneg_i64(s: StrView) -> Option[Int64]
   t = s.trim
   return None if t.byte_len == 0 || t.byte_len > 10
   mut acc = 0
-  i = 0
-  while i < t.byte_len
+  for i in 0...t.byte_len
     b = t[i]
     return None if b < 48_u8 || b > 57_u8
     acc = acc * 10 + (b - 48_u8).to_i64
-    i += 1
   end
   Some(acc)
 end
@@ -330,10 +419,8 @@ def read_raw_http_from_stream!(mut stream: net.TcpStream) -> String
     when Err(_)  then break
     end
     break if n == 0
-    mut i = 0
-    while i < n
+    for i in 0...n
       raw.push_byte!(buf[i])
-      i += 1
     end
     total_read += n
     match raw.find("\r\n\r\n")
@@ -352,7 +439,7 @@ pub def serve_http_connection!(mut stream: net.TcpStream, peer: StrView, mut sta
   raw = read_raw_http_from_stream!(mut stream)
   return if raw.byte_len == 0
   resp = handle_raw_http_request(raw, Some(peer.to_string), mut state)
-  wire = resp.encode_wire
+  wire = resp.encode_wire_bytes
   _ = stream.write_all!(wire.as_bytes)
 end
 
@@ -360,10 +447,10 @@ end
 pub def serve_http_connection_locked!(mut stream: net.TcpStream, peer: StrView, mut shared_state: sync.Locked[hs.HostState])
   raw = read_raw_http_from_stream!(mut stream)
   return if raw.byte_len == 0
-  mut wire = String.new
+  mut wire = Array[UInt8].new
   shared_state.lock! do |mut st|
     resp = handle_raw_http_request(raw, Some(peer.to_string), mut st)
-    wire = resp.encode_wire
+    wire = resp.encode_wire_bytes
   end
   _ = stream.write_all!(wire.as_bytes)
 end

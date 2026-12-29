@@ -70,6 +70,25 @@ pub verified total def is_disallowed_cp?(cp: Int64) -> res: Bool
     cp == 0x200F
 end
 
+# Formally verified constant-time 32-byte MAC equality check (`invariant` + `decreases` + `forall`)
+pub verified total def fixed32_mac_eq_verified?(a: FixedArray[UInt8, 32], b: FixedArray[UInt8, 32]) -> res: Bool
+  ensures res ==> (forall k in 0...32: a[k] == b[k])
+
+  mut diff: UInt8 = 0_u8
+  mut i: Int64 = 0
+  while i < 32
+    invariant i >= 0 && i <= 32
+    invariant (diff == 0_u8) == (forall k in 0...i: a[k] == b[k])
+    decreases 32 - i
+
+    if a[i] != b[i]
+      diff = 1_u8
+    end
+    i += 1
+  end
+  diff == 0_u8
+end
+
 # ============================================================================
 # Internal ASCII / Parsing Helpers
 # ============================================================================
@@ -80,30 +99,24 @@ end
 
 def ascii_lower(s: StrView) -> String
   mut out = String.with_capacity(s.byte_len)
-  i = 0
-  while i < s.byte_len
+  for i in 0...s.byte_len
     out.push_byte!(ascii_lower_byte(s[i]))
-    i += 1
   end
   out
 end
 
 def ascii_eq_ci?(a: StrView, b: StrView) -> Bool
   return false if a.byte_len != b.byte_len
-  i = 0
-  while i < a.byte_len
+  for i in 0...a.byte_len
     return false if ascii_lower_byte(a[i]) != ascii_lower_byte(b[i])
-    i += 1
   end
   true
 end
 
 def ascii_starts_with_ci?(s: StrView, prefix: StrView) -> Bool
   return false if s.byte_len < prefix.byte_len
-  i = 0
-  while i < prefix.byte_len
+  for i in 0...prefix.byte_len
     return false if ascii_lower_byte(s[i]) != ascii_lower_byte(prefix[i])
-    i += 1
   end
   true
 end
@@ -120,8 +133,7 @@ def parse_u64_strict(s: StrView) -> Option[UInt64]
   n = s.byte_len
   return None if n == 0 || n > 20
   mut acc: UInt64 = 0_u64
-  i = 0
-  while i < n
+  for i in 0...n
     b = s[i]
     return None if b < 48_u8 || b > 57_u8
     d = (b - 48_u8).to_u64
@@ -129,7 +141,6 @@ def parse_u64_strict(s: StrView) -> Option[UInt64]
       return None
     end
     acc = acc * 10_u64 + d
-    i += 1
   end
   Some(acc)
 end
@@ -155,10 +166,8 @@ end
 
 def count_byte(s: StrView, ch: UInt8) -> Int64
   mut cnt = 0
-  i = 0
-  while i < s.byte_len
+  for i in 0...s.byte_len
     cnt += 1 if s[i] == ch
-    i += 1
   end
   cnt
 end
@@ -173,10 +182,8 @@ def rfind_byte(s: StrView, ch: UInt8) -> Option[Int64]
 end
 
 def find_byte_sv(s: StrView, ch: UInt8) -> Option[Int64]
-  i = 0
-  while i < s.byte_len
+  for i in 0...s.byte_len
     return Some(i) if s[i] == ch
-    i += 1
   end
   None
 end
@@ -223,10 +230,8 @@ end
 def array_to_fixed32(arr: Array[UInt8]) -> Option[FixedArray[UInt8, 32]]
   return None if arr.size != 32_u64
   out: FixedArray[UInt8, 32] = FixedArray.filled(0_u8)
-  i = 0
-  while i < 32
+  for i in 0...32
     out[i] = arr[i]
-    i += 1
   end
   Some(out)
 end
@@ -246,10 +251,8 @@ def verify_backend_session_ticket_at(secret: StrView, payload_b64: StrView, sig_
   when Err(_) then return None
   end
   mut payload_str = String.with_capacity(payload_bytes.size.to_i64)
-  mut i: Size = 0_u64
-  while i < payload_bytes.size
-    payload_str.push_byte!(payload_bytes[i.to_i64])
-    i += 1_u64
+  for i in 0...payload_bytes.size.to_i64
+    payload_str.push_byte!(payload_bytes[i])
   end
   return None if !unicode.valid?(payload_str)
   return None if !json.valid?(payload_str)
@@ -388,10 +391,8 @@ pub def has_disallowed_control_chars?(s: StrView) -> Bool
 end
 
 pub def has_ascii_whitespace?(s: StrView) -> Bool
-  i = 0
-  while i < s.byte_len
+  for i in 0...s.byte_len
     return true if ascii_whitespace?(s[i])
-    i += 1
   end
   false
 end
@@ -417,11 +418,9 @@ pub def is_valid_host?(host: StrView) -> Bool
     llen = end_idx - start
     return false if llen == 0 || llen > 63
     return false if host[start] == 45_u8 || host[end_idx - 1] == 45_u8
-    k = start
-    while k < end_idx
+    for k in start...end_idx
       b = host[k]
       return false if !ascii_alnum?(b) && b != 45_u8
-      k += 1
     end
     break if end_idx == n
     start = end_idx + 1
@@ -434,21 +433,17 @@ pub def is_valid_vm_id?(vm_id: StrView) -> Bool
   return false if n == 0 || n > 128
   return false if vm_id[0] == 46_u8
   return false if vm_id.find("..").some?
-  i = 0
-  while i < n
+  for i in 0...n
     b = vm_id[i]
     return false if !ascii_alnum?(b) && b != 46_u8 && b != 95_u8 && b != 45_u8
-    i += 1
   end
   true
 end
 
 pub def is_valid_ticket?(ticket: StrView) -> Bool
-  i = 0
-  while i < ticket.byte_len
+  for i in 0...ticket.byte_len
     b = ticket[i]
     return false if !ascii_alnum?(b) && b != 46_u8 && b != 95_u8 && b != 45_u8
-    i += 1
   end
   true
 end

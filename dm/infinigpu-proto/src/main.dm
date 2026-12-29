@@ -201,6 +201,106 @@ pub verified total def proto_ticket_active?(raw_exp: UInt64, now_s: UInt64) -> r
   !auth_uri.ticket_expired?(exp_s, now_s)
 end
 
+# 13. Verified `forall` + `invariant` + `decreases` composition theorems:
+pub verified total def proto_monitor_batch_valid?(
+  widths: FixedArray[UInt16, 8],
+  heights: FixedArray[UInt16, 8],
+  count: Int64
+) -> res: Bool
+  requires count >= 0 && count <= 8
+  ensures  res ==> (forall k in 0...count: validation.valid_resolution?(widths[k], heights[k]))
+
+  mut i: Int64 = 0
+  while i < count
+    invariant i >= 0 && i <= count
+    invariant forall k in 0...i: validation.valid_resolution?(widths[k], heights[k])
+    decreases count - i
+
+    if !validation.valid_resolution?(widths[i], heights[i])
+      return false
+    end
+    i += 1
+  end
+  true
+end
+
+pub verified total def proto_cuda_param_frame_safe(
+  lens: FixedArray[UInt64, 16],
+  count: Int64
+) -> res: UInt64
+  requires count >= 0 && count <= 16
+  requires forall k in 0...count: lens[k] <= 65_536_u64
+  ensures  res >= 16_u64 && res <= 1_048_656_u64
+
+  mut payload_bytes: UInt64 = 0_u64
+  mut i: Int64 = 0
+  while i < count
+    invariant i >= 0 && i <= count
+    invariant payload_bytes <= 1_048_640_u64
+    decreases count - i
+
+    if payload_bytes <= 1_048_640_u64 - 65_540_u64
+      payload_bytes += 4_u64 + lens[i]
+    end
+    i += 1
+  end
+  frame.frame_wire_len(payload_bytes)
+end
+
+pub verified total def proto_bitrate_trajectory_safe(
+  raw_kbps: UInt32,
+  dropped: UInt32,
+  rtt_us: UInt64,
+  steps: UInt32
+) -> res: UInt32
+  requires steps <= 64_u32
+  ensures  res >= 500_u32 && res <= 250_000_u32
+
+  mut cur: UInt32 = validation.clamp_bitrate_kbps(raw_kbps)
+  mut i: UInt32 = 0_u32
+  while i < steps
+    invariant i <= steps
+    invariant cur >= 500_u32 && cur <= 250_000_u32
+    decreases steps - i
+
+    cur = validation.adapt_bitrate_kbps(cur, dropped, rtt_us)
+    i += 1_u32
+  end
+  cur
+end
+
+pub verified total def proto_fixed32_mac_and_ascii_verified?(
+  mac_a: FixedArray[UInt8, 32],
+  mac_b: FixedArray[UInt8, 32],
+  blk: FixedArray[UInt8, 16]
+) -> res: Bool
+  ensures res ==> ((forall k in 0...32: mac_a[k] == mac_b[k]) && (forall k in 0...16: blk[k] > 0x20_u8 && blk[k] != 0x7F_u8))
+
+  mut i: Int64 = 0
+  while i < 32
+    invariant i >= 0 && i <= 32
+    invariant forall k in 0...i: mac_a[k] == mac_b[k]
+    decreases 32 - i
+
+    if mac_a[i] != mac_b[i]
+      return false
+    end
+    i += 1
+  end
+  mut j: Int64 = 0
+  while j < 16
+    invariant j >= 0 && j <= 16
+    invariant forall k in 0...j: blk[k] > 0x20_u8 && blk[k] != 0x7F_u8
+    decreases 16 - j
+
+    if blk[j] <= 0x20_u8 || blk[j] == 0x7F_u8
+      return false
+    end
+    j += 1
+  end
+  true
+end
+
 # ============================================================================
 # Executable Self-Check Entry Point (`dm build --verified -O3`)
 # ============================================================================

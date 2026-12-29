@@ -304,8 +304,8 @@ pub def file_rel_path_safe_bytes?(path: Bytes) -> Bool
   return false if n == 0_u64 || n > 1024_u64
   mut seg_len: UInt64 = 0_u64
   mut seg_dots: UInt64 = 0_u64
-  mut i: UInt64 = 0_u64
-  while i < n
+  for idx in 0...n.to_i64
+    i = idx.to_u64
     b = path.byte_at(i)
     return false if i == 0_u64 && b == 47_u8
     return false if b == 0_u8 || b == 92_u8 || b == 58_u8 || b < 32_u8 || b == 127_u8
@@ -319,7 +319,6 @@ pub def file_rel_path_safe_bytes?(path: Bytes) -> Bool
         seg_dots += 1_u64
       end
     end
-    i += 1_u64
   end
   !(seg_len == 2_u64 && seg_dots == 2_u64)
 end
@@ -425,10 +424,16 @@ impl UsbRedirSessionState
     )
   end
 
-  pub def active_count -> UInt8
+  pub verified total def active_count -> res: UInt8
+    ensures res <= 4_u8
+
     mut c: UInt8 = 0_u8
-    i = 0
+    mut i: Int64 = 0
     while i < 4
+      invariant i >= 0 && i <= 4
+      invariant c <= 4_u8 && c.to_i64 <= i
+      decreases 4 - i
+
       if @attached[i] == 1_u8
         c += 1_u8
       end
@@ -437,10 +442,27 @@ impl UsbRedirSessionState
     c
   end
 
-  pub def find_free_slot -> Int32
-    i = 0
+  pub verified total def find_free_slot -> res: Int32
+    ensures res >= -1_i32 && res < 4_i32
+    ensures (res == -1_i32 ==> forall k in 0...4: @attached[k] != 0_u8)
+
+    mut i: Int64 = 0
     while i < 4
-      return i.to_i32 if @attached[i] == 0_u8
+      invariant i >= 0 && i <= 4
+      invariant forall k in 0...i: @attached[k] != 0_u8
+      decreases 4 - i
+
+      if @attached[i] == 0_u8
+        if i == 0
+          return 0_i32
+        elsif i == 1
+          return 1_i32
+        elsif i == 2
+          return 2_i32
+        else
+          return 3_i32
+        end
+      end
       i += 1
     end
     -1_i32
@@ -468,9 +490,15 @@ impl UsbRedirSessionState
     USB_STATUS_OK
   end
 
-  pub def detach_all!
-    i = 0
+  pub verified total def detach_all!
+    ensures forall k in 0...4: @attached[k] == 0_u8 && @rx_queued[k] == 0_u64
+
+    mut i: Int64 = 0
     while i < 4
+      invariant i >= 0 && i <= 4
+      invariant forall k in 0...i: @attached[k] == 0_u8 && @rx_queued[k] == 0_u64
+      decreases 4 - i
+
       @attached[i] = 0_u8
       @vendor_ids[i] = 0_u16
       @product_ids[i] = 0_u16

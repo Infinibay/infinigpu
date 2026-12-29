@@ -325,13 +325,23 @@ def test_ffi_exports_and_main!
   test.eq!(ffi_exp.igpu_client_file_rel_path_safe(bad_path.as_ptr, 4_u64), 0_u8)
   test.eq!(ffi_exp.igpu_client_usb_rx_can_enqueue(8_388_608_u64, 1_u64), 0_u8)
 
-  # Direct test of all 7 `main.dm` pub defs
+  # Direct test of all 9 `main.dm` pub defs + new verified loop kernels
   test.eq!(cmain.client_decoder_and_surface_policy(1920_u16, 1080_u16, false), 8_294_400_u64)
   test.eq!(cmain.client_transport_security_and_backoff(false, false, true, true, 250_u64), 500_u64)
   test.eq!(cmain.client_input_pipeline_bounded(960_i32, 1920_u32, 1920_u16, true), 960_u64)
   test.eq!(cmain.client_file_chunk_transfer_completes(200_000_u64, 16_u64), 200_000_u64)
   test.eq!(cmain.client_backoff_converges(8_u32), 5_000_u64)
   assert(cmain.client_media_and_abi_sound(1025_u64, 0_u64, 4096_u64))
+  assert(vdec.jitter_ewma_window(0_u64, 20_000_u64, 8_u32) <= 1_000_000_u64)
+  assert(cmain.client_jitter_window_bounded(0_u64, 20_000_u64, 8_u32) <= 1_000_000_u64)
+  mut zhdr: FixedArray[UInt8, 16] = FixedArray.filled(0_u8)
+  zhdr[3] = 1_u8
+  assert(vdec.fixed16_all_zero_prefix?(zhdr, 3))
+  assert(!vdec.fixed16_all_zero_prefix?(zhdr, 4))
+  mut idle_usb: FixedArray[UInt8, 4] = FixedArray.filled(0_u8)
+  assert(cmain.client_usb_slots_all_idle?(idle_usb))
+  idle_usb[2] = 1_u8
+  assert(!cmain.client_usb_slots_all_idle?(idle_usb))
   match cmain.run_self_test
   when Ok(s)  then assert(s.contains?("self-test PASS"))
   when Err(_) then assert(false)

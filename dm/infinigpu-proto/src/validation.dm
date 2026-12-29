@@ -366,6 +366,76 @@ pub verified total def coalesce_batch_count(n_events: UInt32) -> res: UInt32
   processed
 end
 
+# Verified batch coalescer over a fixed 16-element delta array (`invariant` + `decreases` + `forall`)
+pub verified total def coalesce_deltas_array(deltas: FixedArray[Int32, 16], count: Int64) -> res: Int32
+  requires count >= 0 && count <= 16
+  requires forall k in 0...count: deltas[k] >= -4096_i32 && deltas[k] <= 4096_i32
+  ensures  res >= -32_767_i32 && res <= 32_767_i32
+
+  mut acc: Int32 = 0_i32
+  mut i: Int64 = 0
+  while i < count
+    invariant i >= 0 && i <= count
+    invariant acc >= -32_767_i32 && acc <= 32_767_i32
+    decreases count - i
+
+    acc = clamp_coalesced_delta(acc + deltas[i])
+    i += 1
+  end
+  acc
+end
+
+# Verified multi-step AIMD bitrate trajectory (`invariant` + `decreases`):
+# Proves repeated feedback ticks stay in [500, 250000] kbps and never rise under packet loss.
+pub verified total def adapt_bitrate_steps(
+  initial_kbps: UInt32,
+  dropped_frames: UInt32,
+  rtt_us: UInt64,
+  steps: UInt32
+) -> res: UInt32
+  requires initial_kbps >= 500_u32 && initial_kbps <= 250_000_u32
+  requires steps <= 64_u32
+  ensures  res >= 500_u32 && res <= 250_000_u32
+  ensures  (dropped_frames >= 1_u32 ==> res <= initial_kbps)
+
+  mut cur: UInt32 = initial_kbps
+  mut i: UInt32 = 0_u32
+  while i < steps
+    invariant i <= steps
+    invariant cur >= 500_u32 && cur <= 250_000_u32
+    invariant (dropped_frames >= 1_u32 ==> cur <= initial_kbps)
+    decreases steps - i
+
+    cur = adapt_bitrate_kbps(cur, dropped_frames, rtt_us)
+    i += 1_u32
+  end
+  cur
+end
+
+# Verified multi-monitor resolution validator (`invariant` + `decreases` + `forall`):
+# Proves `true` iff every monitor in `0...count` satisfies `valid_resolution?`.
+pub verified total def all_monitors_valid_dims?(
+  widths: FixedArray[UInt16, 8],
+  heights: FixedArray[UInt16, 8],
+  count: Int64
+) -> res: Bool
+  requires count >= 0 && count <= 8
+  ensures  res ==> (forall k in 0...count: valid_resolution?(widths[k], heights[k]))
+
+  mut i: Int64 = 0
+  while i < count
+    invariant i >= 0 && i <= count
+    invariant forall k in 0...i: valid_resolution?(widths[k], heights[k])
+    decreases count - i
+
+    if !valid_resolution?(widths[i], heights[i])
+      return false
+    end
+    i += 1
+  end
+  true
+end
+
 # ============================================================================
 # 5. Cooperative VRAM Balloon / Reclaim Arithmetic Safety
 # ============================================================================

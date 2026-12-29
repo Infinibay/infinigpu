@@ -151,11 +151,9 @@ impl VideoFrameMeta
     e_b = endian.write_le_u32(@encode_us)
     w_b = endian.write_le_u16(@width)
     h_b = endian.write_le_u16(@height)
-    i = 0
-    while i < 8
+    for i in 0...8
       out[i] = f_b[i]
       out[8 + i] = t_b[i]
-      i += 1
     end
     out[16] = e_b[0]
     out[17] = e_b[1]
@@ -194,15 +192,11 @@ pub def encode_video_framed_header(
   mbytes = meta.encode_meta
 
   out: FixedArray[UInt8, 42] = FixedArray.filled(0_u8)
-  i = 0
-  while i < 16
+  for i in 0...16
     out[i] = fhdr[i]
-    i += 1
   end
-  j = 0
-  while j < 26
+  for j in 0...26
     out[16 + j] = mbytes[j]
-    j += 1
   end
   Ok(out)
 end
@@ -289,10 +283,8 @@ impl AudioPacketMeta
     out[6] = sr[2]
     out[7] = sr[3]
     ts = endian.write_le_u64(@timestamp_us)
-    i = 0
-    while i < 8
+    for i in 0...8
       out[8 + i] = ts[i]
-      i += 1
     end
     out
   end
@@ -491,6 +483,24 @@ end
 # 5. SIMD-Accelerated Fast Byte Scanner (`std.core.simd` u8x16, 100% no_alloc)
 # ============================================================================
 
+# Formally verified 16-byte block ASCII printable scanner with explicit `invariant`, `decreases` & `forall`:
+# Proves returning `true` iff every byte in `blk[0..16)` is strictly > 0x20 and != 0x7F.
+pub verified total def fixed16_all_printable_ascii?(blk: FixedArray[UInt8, 16]) -> res: Bool
+  ensures res ==> (forall k in 0...16: blk[k] > 0x20_u8 && blk[k] != 0x7F_u8)
+
+  mut i: Int64 = 0
+  while i < 16
+    invariant i >= 0 && i <= 16
+    invariant forall k in 0...i: blk[k] > 0x20_u8 && blk[k] != 0x7F_u8
+    decreases 16 - i
+    if blk[i] <= 0x20_u8 || blk[i] == 0x7F_u8
+      return false
+    end
+    i += 1
+  end
+  true
+end
+
 # Fast zero-alloc check for ASCII control chars (< 0x20 or 0x7F) or whitespace (0x20)
 # over 16-byte chunks using native SIMD `u8x16` before scalar tail.
 pub def has_ascii_ctrl_or_space_simd?(data: Bytes) -> Bool
@@ -501,10 +511,8 @@ pub def has_ascii_ctrl_or_space_simd?(data: Bytes) -> Bool
   v_del = u8x16.splat(0x7F_u8)
   while i + 16_u64 <= n
     blk: FixedArray[UInt8, 16] = FixedArray.filled(0_u8)
-    k = 0
-    while k < 16
+    for k in 0...16
       blk[k] = data.byte_at(i + k.to_u64)
-      k += 1
     end
     vec = u8x16.from_array(blk)
     # Any byte <= 0x20 (control char 0x00..0x1F or space 0x20) or == 0x7F (DEL)
@@ -513,10 +521,9 @@ pub def has_ascii_ctrl_or_space_simd?(data: Bytes) -> Bool
     return true if (mask_le | mask_del) != 0_u64
     i += 16_u64
   end
-  while i < n
-    b = data.byte_at(i)
+  for tail_i in i.to_i64...n.to_i64
+    b = data.byte_at(tail_i.to_u64)
     return true if b <= 0x20_u8 || b == 0x7F_u8
-    i += 1_u64
   end
   false
 end

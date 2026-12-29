@@ -41,15 +41,11 @@ impl Frame
     hdr = try frame.encode_frame_header(@msg_type, @flags, plen, @seq)
     total = frame.frame_wire_len(plen)
     mut out = Array[UInt8].with_capacity(total)
-    i = 0
-    while i < 16
+    for i in 0...16
       out.push!(hdr[i])
-      i += 1
     end
-    mut j: Size = 0_u64
-    while j < plen
-      out.push!(@payload[j.to_i64])
-      j += 1_u64
+    for j in 0...plen.to_i64
+      out.push!(@payload[j])
     end
     Ok(out)
   end
@@ -87,15 +83,11 @@ impl VideoFramePacket
     mb = meta.encode_meta
     dlen = @data.size
     mut out = Array[UInt8].with_capacity(packets.VIDEO_META_LEN + dlen)
-    i = 0
-    while i < 26
+    for i in 0...26
       out.push!(mb[i])
-      i += 1
     end
-    mut j: Size = 0_u64
-    while j < dlen
-      out.push!(@data[j.to_i64])
-      j += 1_u64
+    for j in 0...dlen.to_i64
+      out.push!(@data[j])
     end
     out
   end
@@ -130,15 +122,11 @@ impl AudioPacket
     mb = meta.encode_meta
     dlen = @data.size
     mut out = Array[UInt8].with_capacity(packets.AUDIO_META_LEN + dlen)
-    i = 0
-    while i < 16
+    for i in 0...16
       out.push!(mb[i])
-      i += 1
     end
-    mut j: Size = 0_u64
-    while j < dlen
-      out.push!(@data[j.to_i64])
-      j += 1_u64
+    for j in 0...dlen.to_i64
+      out.push!(@data[j])
     end
     out
   end
@@ -171,15 +159,11 @@ impl CursorShapePacket
     mb = meta.encode_meta
     dlen = @rgba.size
     mut out = Array[UInt8].with_capacity(packets.CURSOR_META_LEN + dlen)
-    i = 0
-    while i < 12
+    for i in 0...12
       out.push!(mb[i])
-      i += 1
     end
-    mut j: Size = 0_u64
-    while j < dlen
-      out.push!(@rgba[j.to_i64])
-      j += 1_u64
+    for j in 0...dlen.to_i64
+      out.push!(@rgba[j])
     end
     out
   end
@@ -217,15 +201,11 @@ impl ClipboardPayload
     ml = endian.write_le_u16(mlen.to_u16)
     out.push!(ml[0])
     out.push!(ml[1])
-    i = 0
-    while i < @mime.byte_len
+    for i in 0...@mime.byte_len
       out.push!(@mime[i])
-      i += 1
     end
-    mut j: Size = 0_u64
-    while j < dlen
-      out.push!(@data[j.to_i64])
-      j += 1_u64
+    for j in 0...dlen.to_i64
+      out.push!(@data[j])
     end
     Ok(out)
   end
@@ -233,10 +213,8 @@ impl ClipboardPayload
   pub def decode(buf: Bytes) -> Result[ClipboardPayload, frame.WireError]
     view = try packets.decode_clipboard_view(buf)
     mut mime = String.with_capacity(view.mime.size.to_i64)
-    mut i: Size = 0_u64
-    while i < view.mime.size
-      mime.push_byte!(view.mime.byte_at(i))
-      i += 1_u64
+    for i in 0...view.mime.size.to_i64
+      mime.push_byte!(view.mime.byte_at(i.to_u64))
     end
     if !unicode.valid?(mime)
       return Err(frame.WireError::InvalidData(frame.ERR_CODE_INVALID_UTF8))
@@ -259,10 +237,8 @@ impl FileTransferChunkPacket
     out.push!(hdr[1])
     out.push!(hdr[2])
     out.push!(hdr[3])
-    mut j: Size = 0_u64
-    while j < dlen
-      out.push!(@data[j.to_i64])
-      j += 1_u64
+    for j in 0...dlen.to_i64
+      out.push!(@data[j])
     end
     out
   end
@@ -283,10 +259,8 @@ impl UsbRedirDataPacket
     dlen = @data.size
     mut out = Array[UInt8].with_capacity(1_u64 + dlen)
     out.push!(@slot)
-    mut j: Size = 0_u64
-    while j < dlen
-      out.push!(@data[j.to_i64])
-      j += 1_u64
+    for j in 0...dlen.to_i64
+      out.push!(@data[j])
     end
     out
   end
@@ -647,11 +621,9 @@ impl MonitorLayoutMsg
   pub def to_json -> String
     mut arr = String.with_capacity(128)
     arr << "["
-    mut i: Size = 0_u64
-    while i < @monitors.size
-      arr << "," if i > 0_u64
-      arr << @monitors[i.to_i64].to_json
-      i += 1_u64
+    for i in 0...@monitors.size.to_i64
+      arr << "," if i > 0
+      arr << @monitors[i].to_json
     end
     arr << "]"
     mut jb = json.JsonBuilder.object
@@ -668,15 +640,13 @@ impl MonitorLayoutMsg
     n = json.array_len(mons_raw)
     return Err("invalid monitors array") if n < 0
     mut out = Array[MonitorInfo].with_capacity(n.to_size)
-    mut i = 0
-    while i < n
+    for i in 0...n
       elem = match json.array_get(mons_raw, i)
       when Some(v) then v
       when None    then return Err("missing monitor element")
       end
       m = try MonitorInfo.from_json(elem)
       out.push!(m)
-      i += 1
     end
     Ok(MonitorLayoutMsg.new(monitors: out))
   end

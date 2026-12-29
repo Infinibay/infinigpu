@@ -56,10 +56,8 @@ def is_safe_route_vm_id?(inner: StrView) -> Bool
   return false if inner.byte_len == 0
   return false if inner[0] == 46_u8
   return false if inner.find("/").some? || inner.find("\\").some? || inner.find("..").some?
-  i = 0
-  while i < inner.byte_len
+  for i in 0...inner.byte_len
     return false if inner[i] == 0_u8
-    i += 1
   end
   true
 end
@@ -356,9 +354,8 @@ impl HostState
     end
     eff_dev_no_auth = vram.resolve_dev_no_auth(sec_present, requested_dev_no_auth)
     mut gpus = Array[ManagedGpuEntry].new
-    mut i: Size = 0_u64
-    while i < discovered.size
-      d = discovered[i.to_i64]
+    for i in 0...discovered.size.to_i64
+      d = discovered[i]
       capped_total = if d.vram_total_mb > vram.MAX_GPU_VRAM_MB then vram.MAX_GPU_VRAM_MB else d.vram_total_mb end
       ledger = vram.GpuVramLedger.create(capped_total, host_vram_reserve_mb, vram.DEFAULT_MAX_VMS_PER_GPU)
       gpus.push!(ManagedGpuEntry.new(
@@ -375,7 +372,6 @@ impl HostState
         utilization_pct: 0_u32,
         temperature_c: 40_u32
       ))
-      i += 1_u64
     end
     HostState.new(
       gpus: gpus,
@@ -429,16 +425,14 @@ impl HostState
     tok = enc.hex_encode(raw_bytes.as_bytes)
     # Prune expired entries
     mut kept = Array[TrackedToken].new
-    mut i: Size = 0_u64
-    while i < @session_tokens.size
-      if @session_tokens[i.to_i64].expires_s > now_s
+    for i in 0...@session_tokens.size.to_i64
+      if @session_tokens[i].expires_s > now_s
         kept.push!(TrackedToken.new(
-          token: @session_tokens[i.to_i64].token.clone,
-          vm_id: @session_tokens[i.to_i64].vm_id.clone,
-          expires_s: @session_tokens[i.to_i64].expires_s
+          token: @session_tokens[i].token.clone,
+          vm_id: @session_tokens[i].vm_id.clone,
+          expires_s: @session_tokens[i].expires_s
         ))
       end
-      i += 1_u64
     end
     @session_tokens = kept
     if token_cache_needs_eviction?(@session_tokens.size)
@@ -455,9 +449,8 @@ impl HostState
   pub def consume_session_token_at!(token: StrView, vm_id: StrView, now_s: UInt64) -> Bool
     mut found = false
     mut kept = Array[TrackedToken].new
-    mut i: Size = 0_u64
-    while i < @session_tokens.size
-      entry = @session_tokens[i.to_i64]
+    for i in 0...@session_tokens.size.to_i64
+      entry = @session_tokens[i]
       if entry.expires_s > now_s
         if !found && entry.vm_id == vm_id && crypto.ct_eq?(entry.token.as_bytes, token.as_bytes)
           found = true
@@ -465,7 +458,6 @@ impl HostState
           kept.push!(TrackedToken.new(token: entry.token.clone, vm_id: entry.vm_id.clone, expires_s: entry.expires_s))
         end
       end
-      i += 1_u64
     end
     @session_tokens = kept
     found
@@ -474,16 +466,14 @@ impl HostState
   pub def check_and_consume_jti_at!(jti: StrView, exp_s: UInt64, now_s: UInt64) -> Bool
     mut kept = Array[ConsumedJti].new
     mut dup = false
-    mut i: Size = 0_u64
-    while i < @consumed_jtis.size
-      entry = @consumed_jtis[i.to_i64]
+    for i in 0...@consumed_jtis.size.to_i64
+      entry = @consumed_jtis[i]
       if entry.expires_s > now_s
         if entry.jti == jti
           dup = true
         end
         kept.push!(ConsumedJti.new(jti: entry.jti.clone, expires_s: entry.expires_s))
       end
-      i += 1_u64
     end
     @consumed_jtis = kept
     return false if dup
@@ -496,12 +486,10 @@ impl HostState
   end
 
   pub def lookup_vm_vram_policy(vm_id: StrView) -> Option[(UInt64, UInt64)]
-    mut i: Size = 0_u64
-    while i < @vram_policies.size
-      if @vram_policies[i.to_i64].vm_id == vm_id
-        return Some((@vram_policies[i.to_i64].vram_min_mb, @vram_policies[i.to_i64].vram_max_mb))
+    for i in 0...@vram_policies.size.to_i64
+      if @vram_policies[i].vm_id == vm_id
+        return Some((@vram_policies[i].vram_min_mb, @vram_policies[i].vram_max_mb))
       end
-      i += 1_u64
     end
     None
   end
@@ -511,41 +499,35 @@ impl HostState
       return Err("invalid VRAM policy: vram_min_mb must be <= vram_max_mb <= 1048576")
     end
     mut updated_policy = false
-    mut i: Size = 0_u64
-    while i < @vram_policies.size
-      if @vram_policies[i.to_i64].vm_id == vm_id
-        @vram_policies[i.to_i64].vram_min_mb = min_mb
-        @vram_policies[i.to_i64].vram_max_mb = max_mb
+    for i in 0...@vram_policies.size.to_i64
+      if @vram_policies[i].vm_id == vm_id
+        @vram_policies[i].vram_min_mb = min_mb
+        @vram_policies[i].vram_max_mb = max_mb
         updated_policy = true
       end
-      i += 1_u64
     end
     if !updated_policy
       @vram_policies.push!(VmVramPolicy.new(vm_id: vm_id.to_string, vram_min_mb: min_mb, vram_max_mb: max_mb))
     end
     mut updated_leases: UInt64 = 0_u64
-    mut j: Size = 0_u64
-    while j < @sessions.size
-      if @sessions[j.to_i64].vm_id == vm_id
-        @sessions[j.to_i64].vram_max_mb = max_mb
+    for j in 0...@sessions.size.to_i64
+      if @sessions[j].vm_id == vm_id
+        @sessions[j].vram_max_mb = max_mb
         updated_leases += 1_u64
       end
-      j += 1_u64
     end
     Ok(updated_leases)
   end
 
   pub def attach_vm_bridge!(vm_id: StrView, rfb_addr: StrView, width: UInt16, height: UInt16, gpu_index: UInt32)
-    mut i: Size = 0_u64
-    while i < @bridges.size
-      if @bridges[i.to_i64].vm_id == vm_id
-        @bridges[i.to_i64].rfb_addr = rfb_addr.to_string
-        @bridges[i.to_i64].gpu_index = gpu_index
-        @bridges[i.to_i64].fb_width = width
-        @bridges[i.to_i64].fb_height = height
+    for i in 0...@bridges.size.to_i64
+      if @bridges[i].vm_id == vm_id
+        @bridges[i].rfb_addr = rfb_addr.to_string
+        @bridges[i].gpu_index = gpu_index
+        @bridges[i].fb_width = width
+        @bridges[i].fb_height = height
         return
       end
-      i += 1_u64
     end
     @bridges.push!(BridgeStatus.new(
       vm_id: vm_id.to_string,
@@ -561,9 +543,8 @@ impl HostState
   pub def detach_vm_bridge!(vm_id: StrView) -> Bool
     mut found = false
     mut kept = Array[BridgeStatus].new
-    mut i: Size = 0_u64
-    while i < @bridges.size
-      b = @bridges[i.to_i64]
+    for i in 0...@bridges.size.to_i64
+      b = @bridges[i]
       if b.vm_id == vm_id
         found = true
       else
@@ -573,23 +554,57 @@ impl HostState
           frames_captured: b.frames_captured
         ))
       end
-      i += 1_u64
     end
     @bridges = kept
     found
   end
 
+  pub def find_vm_rfb_addr(vm_id: StrView) -> Option[String]
+    for i in 0...@bridges.size.to_i64
+      if @bridges[i].vm_id == vm_id
+        return Some(@bridges[i].rfb_addr.clone)
+      end
+    end
+    None
+  end
+
+  pub def mark_bridge_frame!(vm_id: StrView, width: UInt16, height: UInt16)
+    for i in 0...@bridges.size.to_i64
+      if @bridges[i].vm_id == vm_id
+        @bridges[i].connected = true
+        @bridges[i].fb_width = width
+        @bridges[i].fb_height = height
+        @bridges[i].frames_captured += 1_u64
+        return
+      end
+    end
+  end
+
+  pub def register_live_encoder!(using_nvenc: Bool)
+    @encoder_stats.active_encoders += 1_u32
+    if using_nvenc
+      @encoder_stats.nvenc_encoders += 1_u32
+    end
+  end
+
+  pub def unregister_live_encoder!(using_nvenc: Bool)
+    if @encoder_stats.active_encoders > 0_u32
+      @encoder_stats.active_encoders -= 1_u32
+    end
+    if using_nvenc && @encoder_stats.nvenc_encoders > 0_u32
+      @encoder_stats.nvenc_encoders -= 1_u32
+    end
+  end
+
   pub def resolve_gpu_for_render_node(render_node: Option[String], fallback_index: Option[UInt32]) -> UInt32
     mut list = Array[hw.DiscoveredGpu].new
-    mut i: Size = 0_u64
-    while i < @gpus.size
-      d = @gpus[i.to_i64].info
+    for i in 0...@gpus.size.to_i64
+      d = @gpus[i].info
       list.push!(hw.DiscoveredGpu.new(
         gpu_index: d.gpu_index, name: d.name.clone, vendor_id: d.vendor_id,
         device_type: d.device_type, pci_bus: d.pci_bus.clone,
         render_node: d.render_node.clone, vram_total_mb: d.vram_total_mb
       ))
-      i += 1_u64
     end
     hw.resolve_gpu_index_by_render_node(list, render_node, fallback_index)
   end
@@ -612,28 +627,24 @@ impl HostState
     mut chosen_idx: Int64 = -1
     match preferred_gpu
     when Some(pref)
-      mut i: Size = 0_u64
-      while i < @gpus.size
-        if @gpus[i.to_i64].info.gpu_index == pref
-          chosen_idx = i.to_i64
+      for i in 0...@gpus.size.to_i64
+        if @gpus[i].info.gpu_index == pref
+          chosen_idx = i
           break
         end
-        i += 1_u64
       end
       return Err("invalid GPU index") if chosen_idx < 0
     when None
       chosen_idx = 0
-      mut i: Size = 1_u64
-      while i < @gpus.size
+      for i in 1...@gpus.size.to_i64
         cur_best = @gpus[chosen_idx]
-        cand = @gpus[i.to_i64]
+        cand = @gpus[i]
         if vram.gpu_candidate_better?(
           cand.ledger.burst_free_mb, cand.ledger.active_vms, vram.device_type_rank(cand.info.device_type),
           cur_best.ledger.burst_free_mb, cur_best.ledger.active_vms, vram.device_type_rank(cur_best.info.device_type)
         )
-          chosen_idx = i.to_i64
+          chosen_idx = i
         end
-        i += 1_u64
       end
     end
 
@@ -691,9 +702,8 @@ impl HostState
     mut rel_min: UInt64 = 0_u64
     mut rel_cur: UInt64 = 0_u64
     mut kept = Array[SessionRecord].new
-    mut i: Size = 0_u64
-    while i < @sessions.size
-      s = @sessions[i.to_i64]
+    for i in 0...@sessions.size.to_i64
+      s = @sessions[i]
       if !found && s.session_id == session_id
         found = true
         rel_gpu = s.gpu_index
@@ -707,32 +717,27 @@ impl HostState
           codec: s.codec, width: s.width, height: s.height, fps: s.fps, connected_at_us: s.connected_at_us
         ))
       end
-      i += 1_u64
     end
     @sessions = kept
     if found
-      mut g: Size = 0_u64
-      while g < @gpus.size
-        if @gpus[g.to_i64].info.gpu_index == rel_gpu
-          l = @gpus[g.to_i64].ledger
+      for g in 0...@gpus.size.to_i64
+        if @gpus[g].info.gpu_index == rel_gpu
+          l = @gpus[g].ledger
           if l.active_vms >= 1_u32 && rel_min <= rel_cur && rel_min <= l.reserved_min_mb && rel_cur <= l.allocated_current_mb && (l.reserved_min_mb - rel_min <= l.allocated_current_mb - rel_cur)
-            @gpus[g.to_i64].ledger.release_session!(rel_min, rel_cur)
+            @gpus[g].ledger.release_session!(rel_min, rel_cur)
           end
           break
         end
-        g += 1_u64
       end
     end
     found
   end
 
   pub def gpu_render_node(gpu_index: UInt32) -> String
-    mut i: Size = 0_u64
-    while i < @gpus.size
-      if @gpus[i.to_i64].info.gpu_index == gpu_index
-        return @gpus[i.to_i64].info.render_node.clone
+    for i in 0...@gpus.size.to_i64
+      if @gpus[i].info.gpu_index == gpu_index
+        return @gpus[i].info.render_node.clone
       end
-      i += 1_u64
     end
     "/dev/dri/renderD128"
   end
@@ -743,14 +748,12 @@ impl HostState
     mut total_min: UInt64 = 0_u64
     mut total_alloc: UInt64 = 0_u64
     mut total_burst: UInt64 = 0_u64
-    mut i: Size = 0_u64
-    while i < @gpus.size
-      l = @gpus[i.to_i64].ledger
+    for i in 0...@gpus.size.to_i64
+      l = @gpus[i].ledger
       total_usable += l.usable_mb
       total_min += l.reserved_min_mb
       total_alloc += l.allocated_current_mb
       total_burst += l.burst_free_mb
-      i += 1_u64
     end
     mut jb = json.JsonBuilder.object
     jb.kv_str!("status", "ok")
@@ -768,31 +771,25 @@ impl HostState
   pub def telemetry_json -> String
     mut g_arr = String.with_capacity(256)
     g_arr << "["
-    mut i: Size = 0_u64
-    while i < @gpus.size
-      g_arr << "," if i > 0_u64
-      g_arr << @gpus[i.to_i64].to_telemetry_entry.to_json
-      i += 1_u64
+    for i in 0...@gpus.size.to_i64
+      g_arr << "," if i > 0
+      g_arr << @gpus[i].to_telemetry_entry.to_json
     end
     g_arr << "]"
 
     mut s_arr = String.with_capacity(128)
     s_arr << "["
-    mut j: Size = 0_u64
-    while j < @sessions.size
-      s_arr << "," if j > 0_u64
-      s_arr << @sessions[j.to_i64].to_json
-      j += 1_u64
+    for j in 0...@sessions.size.to_i64
+      s_arr << "," if j > 0
+      s_arr << @sessions[j].to_json
     end
     s_arr << "]"
 
     mut b_arr = String.with_capacity(128)
     b_arr << "["
-    mut k: Size = 0_u64
-    while k < @bridges.size
-      b_arr << "," if k > 0_u64
-      b_arr << @bridges[k.to_i64].to_json
-      k += 1_u64
+    for k in 0...@bridges.size.to_i64
+      b_arr << "," if k > 0
+      b_arr << @bridges[k].to_json
     end
     b_arr << "]"
 

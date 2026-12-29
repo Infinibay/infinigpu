@@ -19,6 +19,7 @@ import std.data.json as json
 import std.net as net
 import std.net.tls as tls
 import std.os as os
+import std.os.sys as sys
 import std.os.time as time
 import std.sync.mutex as sync
 import std.text.unicode as unicode
@@ -34,6 +35,9 @@ import vram_budget as vram
 import abr_arbiter as abr_arb
 import hw_ffi as hw
 import host_state as hstate
+import nvenc_ffi as nvenc
+import hyperion_bridge as hyp
+import capture_bridge as cap
 
 # ============================================================================
 # Formally Verified Auth Scope, Negotiation & File Transfer Path Contracts
@@ -88,12 +92,37 @@ pub verified total def post_auth_frame_allowed?(payload_len: UInt64) -> res: Boo
   payload_len <= 67_108_864_u64
 end
 
+# Verified per-viewer frame pacing interval in ms (`1000 / fps`, strictly in `[4, 1000]`).
+pub verified total def viewer_frame_interval_ms(fps: UInt16) -> res: UInt64
+  requires fps >= 1_u16 && fps <= 240_u16
+  ensures  res >= 4_u64 && res <= 1_000_u64
+
+  raw = 1_000_u64 / fps.to_u64
+  if raw < 4_u64 then 4_u64 else raw end
+end
+
+# Verified TCP send-queue backpressure gate: keyframes are NEVER skipped for backpressure.
+pub verified total def should_skip_frame_backpressure?(unsent_bytes: UInt64, is_keyframe: Bool) -> res: Bool
+  ensures (is_keyframe ==> !res)
+  ensures (!is_keyframe ==> res == (unsent_bytes > 524_288_u64))
+
+  !is_keyframe && unsent_bytes > 524_288_u64
+end
+
+pub const IDLE_KEEPALIVE_INTERVAL_MS: UInt64 = 250_u64 # ~4 Hz static-desktop keepalive
+
+# Verified static-desktop keepalive trigger (ensures idle viewers still receive ~4 Hz frames).
+pub verified total def idle_keepalive_due?(now_ms: UInt64, last_sent_ms: UInt64) -> res: Bool
+  ensures res == (last_sent_ms == 0_u64 || (now_ms >= last_sent_ms && now_ms - last_sent_ms >= 250_u64))
+
+  last_sent_ms == 0_u64 || (now_ms >= last_sent_ms && now_ms - last_sent_ms >= 250_u64)
+end
+
 pub def safe_file_transfer_path?(rel_path: StrView) -> Bool
   return false if rel_path.byte_len == 0 || rel_path.byte_len > 1024
   return false if rel_path[0] == 47_u8 # leading '/'
   return false if !unicode.valid?(rel_path)
-  i = 0
-  while i < rel_path.byte_len
+  for i in 0...rel_path.byte_len
     b = rel_path[i]
     return false if !safe_rel_path_byte?(b)
     if b == 46_u8 && i + 1 < rel_path.byte_len && rel_path[i + 1] == 46_u8
@@ -101,7 +130,6 @@ pub def safe_file_transfer_path?(rel_path: StrView) -> Bool
       next_sep = (i + 2 == rel_path.byte_len) || rel_path[i + 2] == 47_u8
       return false if prev_sep && next_sep
     end
-    i += 1
   end
   true
 end
@@ -173,10 +201,8 @@ pub def read_exact_tcp!(mut stream: net.TcpStream, n: UInt64) -> Result[Array[UI
     when Err(e) then return Err("tcp read failed: #{e.message}")
     end
     return Err("unexpected EOF") if got <= 0
-    mut i = 0
-    while i < got
+    for i in 0...got
       out.push!(chunk[i])
-      i += 1
     end
   end
   Ok(out)
@@ -231,15 +257,11 @@ pub def write_video_frame_tcp!(
   when Err(_) then return Err("video frame header encode failed")
   end
   mut out = Array[UInt8].with_capacity(42_u64 + encoded_data.size)
-  i = 0
-  while i < 42
+  for i in 0...42
     out.push!(hdr42[i])
-    i += 1
   end
-  mut j: Size = 0_u64
-  while j < encoded_data.size
-    out.push!(encoded_data.byte_at(j))
-    j += 1_u64
+  for j in 0...encoded_data.size.to_i64
+    out.push!(encoded_data.byte_at(j.to_u64))
   end
   match stream.write_all!(out.as_bytes)
   when Ok(_)  then Ok(Unit)
@@ -259,10 +281,8 @@ pub def read_exact_tls!(mut stream: tls.TlsStream, n: UInt64) -> Result[Array[UI
     when Err(e) then return Err("tls read failed: #{e.message}")
     end
     return Err("unexpected TLS EOF") if got <= 0
-    mut i = 0
-    while i < got
+    for i in 0...got
       out.push!(chunk[i])
-      i += 1
     end
   end
   Ok(out)
@@ -317,15 +337,11 @@ pub def write_video_frame_tls!(
   when Err(_) then return Err("TLS video frame header encode failed")
   end
   mut out = Array[UInt8].with_capacity(42_u64 + encoded_data.size)
-  i = 0
-  while i < 42
+  for i in 0...42
     out.push!(hdr42[i])
-    i += 1
   end
-  mut j: Size = 0_u64
-  while j < encoded_data.size
-    out.push!(encoded_data.byte_at(j))
-    j += 1_u64
+  for j in 0...encoded_data.size.to_i64
+    out.push!(encoded_data.byte_at(j.to_u64))
   end
   match stream.write_all!(out.as_bytes)
   when Ok(_)  then Ok(Unit)
@@ -407,10 +423,8 @@ end
 
 def bytes_to_utf8_string(data: Array[UInt8]) -> Result[String, String]
   mut s = String.with_capacity(data.size.to_i64)
-  mut i: Size = 0_u64
-  while i < data.size
-    s.push_byte!(data[i.to_i64])
-    i += 1_u64
+  for i in 0...data.size.to_i64
+    s.push_byte!(data[i])
   end
   return Err("invalid UTF-8 payload") if !unicode.valid?(s)
   Ok(s)
@@ -590,10 +604,8 @@ def build_default_cursor_frame!(mut sess: StreamSession) -> messages.Frame
   w: UInt16 = 16_u16
   h: UInt16 = 16_u16
   mut rgba = Array[UInt8].with_capacity(1024_u64)
-  mut y = 0
-  while y < 16
-    mut x = 0
-    while x < 16
+  for y in 0...16
+    for x in 0...16
       # Simple white arrow diagonal with opaque alpha
       inside = x <= y && x < 12 && y < 12
       if inside
@@ -607,9 +619,7 @@ def build_default_cursor_frame!(mut sess: StreamSession) -> messages.Frame
         rgba.push!(0_u8)
         rgba.push!(0_u8)
       end
-      x += 1
     end
-    y += 1
   end
   cur = messages.CursorShapePacket.new(
     width: w,
@@ -1102,8 +1112,546 @@ pub def serve_tcp_connection!(
   Ok(sid)
 end
 
-# Concurrent-safe TCP connection driver: acquires `shared_state.lock!` ONLY around short
-# non-blocking state mutations and NEVER across blocking socket I/O.
+# ============================================================================
+# Per-Viewer Live 60 FPS Capture + Hardware NVENC + Peripheral Pipeline
+# ============================================================================
+
+pub struct ViewerLivePipeline
+  encoder: nvenc.LiveVideoEncoder
+  hfb0: hyp.MappedHfb0
+  hau0: hyp.MappedHau0
+  ctl: Option[hyp.HyperionCtlClient]
+  rfb: Option[cap.RfbTcpClient]
+  file_bridge: cap.VmFileShareBridge
+  usb_bridge: cap.VmUsbRedirBridge
+  need_idr: Bool
+  has_live_source: Bool
+  last_sent_ms: UInt64
+end
+
+impl ViewerLivePipeline
+  pub def create(
+    vm_id: StrView,
+    gpu_index: UInt32,
+    width: UInt16,
+    height: UInt16,
+    fps: UInt16,
+    codec: frame.VideoCodec,
+    bitrate_kbps: UInt64,
+    rfb_addr_opt: Option[String]
+  ) -> ViewerLivePipeline
+    enc = nvenc.LiveVideoEncoder.create(gpu_index, width, height, fps, codec, bitrate_kbps)
+    dbus_dir = os.env_or("INFINIGPU_HOST_DBUS_DIR", "/tmp/infinigpu-dbus")
+    fb_dir = os.env_or("INFINIBAY_HYPERION_FB_DIR", "/dev/shm/hyperion")
+
+    mut hfb0 = hyp.MappedHfb0.empty
+    mut hau0 = hyp.MappedHau0.empty
+    mut ctl_opt: Option[hyp.HyperionCtlClient] = None
+    mut rfb_opt: Option[cap.RfbTcpClient] = None
+    mut live_src = false
+
+    match rfb_addr_opt
+    when Some(addr)
+      if addr.starts_with?("hyperion:")
+        sock_p = addr.slice_bytes(9, addr.byte_len)
+        mut fb_path = "#{fb_dir}/#{vm_id}.fb"
+        mut au_path = "#{fb_dir}/#{vm_id}.audio"
+        match hyp.HyperionCtlClient.connect(sock_p)
+        when Ok(c0)
+          mut c = take c0
+          match c.query_framebuffer_shm_path!
+          when Ok(p)  then fb_path = p
+          when Err(_) then ()
+          end
+          match c.query_audio_shm_path!
+          when Ok(ap) then au_path = ap
+          when Err(_) then ()
+          end
+          ctl_opt = Some(take c)
+        when Err(_)
+          ()
+        end
+        match hyp.MappedHfb0.open_readonly(fb_path)
+        when Ok(m)
+          hfb0 = take m
+          live_src = true
+        when Err(_)
+          ()
+        end
+        match hyp.MappedHau0.open_rw(au_path)
+        when Ok(a)
+          hau0 = take a
+        when Err(_)
+          ()
+        end
+      elsif !addr.starts_with?("dbus:")
+        match cap.RfbTcpClient.connect(addr)
+        when Ok(r)
+          rfb_opt = Some(take r)
+          live_src = true
+        when Err(_)
+          ()
+        end
+      end
+    when None
+      # Also probe direct HFB0 SHM file if Hyperion created it for this vm_id
+      direct_fb = "#{fb_dir}/#{vm_id}.fb"
+      match hyp.MappedHfb0.open_readonly(direct_fb)
+      when Ok(m)
+        hfb0 = take m
+        live_src = true
+      when Err(_)
+        ()
+      end
+    end
+
+    ViewerLivePipeline.new(
+      encoder: take enc,
+      hfb0: take hfb0,
+      hau0: take hau0,
+      ctl: take ctl_opt,
+      rfb: take rfb_opt,
+      file_bridge: cap.VmFileShareBridge.create(vm_id, dbus_dir, cap.DEFAULT_VM_SHARE_QUOTA_BYTES),
+      usb_bridge: cap.VmUsbRedirBridge.create(vm_id, dbus_dir),
+      need_idr: true,
+      has_live_source: live_src,
+      last_sent_ms: 0_u64
+    )
+  end
+
+  pub def using_nvenc? -> Bool = @encoder.using_nvenc?
+
+  # Captures a live frame (HFB0 -> RFB -> test pattern) and encodes via hardware NVENC / fallback.
+  # Emits a ~4 Hz keepalive frame when HFB0.frame_seq is static on an idle desktop.
+  pub def capture_and_encode!(
+    mut sess: StreamSession,
+    now_us: UInt64,
+    unsent_bytes: UInt64
+  ) -> Option[(messages.Frame, UInt32, UInt64, UInt16, UInt16, Bool)]
+    force_idr = @need_idr || sess.frame_id == 0_u64
+    return None if should_skip_frame_backpressure?(unsent_bytes, force_idr)
+
+    now_ms = now_us / 1000_u64
+    keepalive_due = @has_live_source && idle_keepalive_due?(now_ms, @last_sent_ms)
+
+    mut pixels = Array[UInt8].new
+    mut fw = sess.width
+    mut fh = sess.height
+    mut is_rgba = false
+    mut got_live = false
+
+    if @hfb0.active?
+      match @hfb0.poll_frame!(force_idr || keepalive_due, false)
+      when Ok(opt_f)
+        match opt_f
+        when Some(f)
+          fw = abr_arb.clamp_negotiated_width(f.width)
+          fh = abr_arb.clamp_negotiated_height(f.height)
+          is_rgba = f.is_rgba
+          pixels = f.bgra_or_rgba
+          got_live = true
+        when None
+          ()
+        end
+      when Err(_)
+        ()
+      end
+    end
+
+    if !got_live
+      mut rfb_opt = take @rfb
+      match rfb_opt
+      when Some(rfb0)
+        mut rfb_c = take rfb0
+        match rfb_c.capture_frame!(sess.frame_id > 0_u64)
+        when Ok(updated)
+          if updated || force_idr
+            fw = abr_arb.clamp_negotiated_width(rfb_c.width)
+            fh = abr_arb.clamp_negotiated_height(rfb_c.height)
+            pixels = rfb_c.fb_bgra.as_bytes.to_array
+            got_live = true
+          end
+        when Err(_)
+          ()
+        end
+        @rfb = Some(take rfb_c)
+      when None
+        ()
+      end
+    end
+
+    if !got_live
+      if @has_live_source && !force_idr
+        return None
+      end
+      pixels = hw.generate_test_frame_bgra(sess.width, sess.height, sess.frame_id)
+      fw = sess.width
+      fh = sess.height
+    end
+
+    if fw != sess.width || fh != sess.height
+      sess.width = fw
+      sess.height = fh
+      @encoder.resize!(fw, fh)
+      @need_idr = true
+    end
+
+    stride = fw.to_u32 * 4_u32
+    need_bytes = fw.to_u64 * fh.to_u64 * 4_u64
+    if pixels.size < need_bytes
+      pixels = hw.generate_test_frame_bgra(fw, fh, sess.frame_id)
+      is_rgba = false
+    end
+
+    out = @encoder.encode_frame!(pixels.as_bytes, stride, is_rgba, @need_idr || force_idr, now_us)
+    @need_idr = false
+    @last_sent_ms = now_ms
+    sess.frame_id += 1_u64
+    enc_len = out.data.size
+    pkt = messages.VideoFramePacket.new(
+      frame_id: sess.frame_id,
+      timestamp_us: now_us,
+      encode_us: out.encode_us,
+      width: fw,
+      height: fh,
+      codec: sess.codec,
+      is_keyframe: out.is_keyframe,
+      data: out.data
+    )
+    frm = messages.Frame.create(frame.MsgType::VideoFrame, sess.next_seq!, pkt.encode)
+    Some((frm, out.encode_us, enc_len, fw, fh, got_live))
+  end
+
+  pub def poll_audio_frame!(mut sess: StreamSession, now_us: UInt64) -> Option[messages.Frame]
+    return None if !@hau0.active?
+    pcm = @hau0.read_playback_pcm!(8192_u64)
+    return None if pcm.size == 0_u64
+    pkt = messages.AudioPacket.new(
+      codec: frame.AudioCodec::PcmS16Le,
+      channels: @hau0.pb_channels,
+      sample_rate: @hau0.pb_sample_rate,
+      timestamp_us: now_us,
+      data: pcm
+    )
+    Some(messages.Frame.create(frame.MsgType::AudioPacket, sess.next_seq!, pkt.encode))
+  end
+
+  pub def poll_usb_frames!(mut sess: StreamSession) -> Array[messages.Frame]
+    mut out = Array[messages.Frame].new
+    for slot_i in 0...4
+      slot = slot_i.to_u8
+      match @usb_bridge.poll_slot_data!(slot)
+      when Some(bytes)
+        enc = messages.UsbRedirDataPacket.new(slot: slot, data: bytes).encode
+        out.push!(messages.Frame.create(frame.MsgType::UsbRedirData, sess.next_seq!, enc))
+      when None
+        ()
+      end
+    end
+    out
+  end
+
+  # Handles one incoming viewer frame using live peripheral/capture bridges without holding HostState lock across I/O.
+  pub def handle_viewer_frame!(
+    mut sess: StreamSession,
+    mut shared_state: sync.Locked[hstate.HostState],
+    frm: messages.Frame,
+    now_us: UInt64,
+    sock_fd: Int32
+  ) -> Array[messages.Frame]
+    mut replies = Array[messages.Frame].new
+    match frm.msg_type
+    when frame.MsgType::InputEvent
+      match bytes_to_utf8_string(frm.payload)
+      when Ok(s)
+        match messages.input_event_from_json(s)
+        when Ok(ev)
+          # Forward live to Hyperion .ctl or RFB fallback
+          mut ctl_opt = take @ctl
+          match ctl_opt
+          when Some(c0)
+            mut c = take c0
+            _ = c.forward_input!(ev, sess.width, sess.height)
+            @ctl = Some(take c)
+          when None
+            ()
+          end
+          mut rfb_opt = take @rfb
+          match rfb_opt
+          when Some(r0)
+            mut r = take r0
+            match ev
+            when messages.InputEvent::MouseMove(x, y, abs)
+              if abs
+                px = if x < 0_i32 then 0_u16 elsif x >= r.width.to_i32 then r.width - 1_u16 else x.to_u16 end
+                py = if y < 0_i32 then 0_u16 elsif y >= r.height.to_i32 then r.height - 1_u16 else y.to_u16 end
+                _ = r.send_pointer_event!(px, py, r.button_mask)
+              end
+            when messages.InputEvent::Key(sc, pressed)
+              _ = r.send_key_event!(sc, pressed)
+            when _
+              ()
+            end
+            @rfb = Some(take r)
+          when None
+            ()
+          end
+          match ev
+          when messages.InputEvent::Resize(w, h)
+            nw = abr_arb.clamp_negotiated_width(w)
+            nh = abr_arb.clamp_negotiated_height(h)
+            sess.width = nw
+            sess.height = nh
+            sess.abr.on_resize!(nw, nh)
+            @encoder.resize!(nw, nh)
+            @need_idr = true
+            replies.push!(build_monitor_layout_frame!(mut sess))
+          when _
+            ()
+          end
+          sess.input_events_forwarded += 1_u64
+        when Err(_)
+          ()
+        end
+      when Err(_)
+        ()
+      end
+      return replies
+
+    when frame.MsgType::BitrateFeedback
+      match bytes_to_utf8_string(frm.payload)
+      when Ok(s)
+        match messages.BitrateFeedback.from_json(s)
+        when Ok(fb)
+          unsent = hw.socket_unsent_bytes(sock_fd) ?? 0_u64
+          new_kbps = sess.abr.on_feedback_at!(fb.dropped_frames, fb.rtt_us, unsent, now_us / 1000_u64)
+          _ = @encoder.set_bitrate!(new_kbps, false)
+        when Err(_)
+          ()
+        end
+      when Err(_)
+        ()
+      end
+      return replies
+
+    when frame.MsgType::AudioInPacket
+      match messages.AudioPacket.decode(frm.payload.as_bytes)
+      when Ok(ap)
+        sess.audio_packets_seen += 1_u64
+        if @hau0.active?
+          _ = @hau0.write_capture_pcm!(ap.data.as_bytes)
+        end
+      when Err(_)
+        ()
+      end
+      return replies
+
+    when frame.MsgType::FileTransferStart
+      match bytes_to_utf8_string(frm.payload)
+      when Ok(s)
+        match messages.FileTransferStart.from_json(s)
+        when Ok(ft)
+          ack = @file_bridge.start_upload!(ft.transfer_id, ft.rel_path, ft.total_bytes, ft.delete)
+          replies.push!(messages.Frame.from_json_str(frame.MsgType::FileTransferAck, sess.next_seq!, ack.to_json))
+        when Err(_)
+          ()
+        end
+      when Err(_)
+        ()
+      end
+      return replies
+
+    when frame.MsgType::FileTransferChunk
+      match messages.FileTransferChunkPacket.decode(frm.payload.as_bytes)
+      when Ok(ch)
+        _ = @file_bridge.append_chunk!(ch.transfer_id, ch.data.as_bytes)
+      when Err(_)
+        ()
+      end
+      return replies
+
+    when frame.MsgType::FileTransferEnd
+      match bytes_to_utf8_string(frm.payload)
+      when Ok(s)
+        match messages.FileTransferEnd.from_json(s)
+        when Ok(fe)
+          ack = @file_bridge.finish_upload!(fe.transfer_id)
+          if ack.ok
+            sess.file_transfers_completed += 1_u32
+          end
+          replies.push!(messages.Frame.from_json_str(frame.MsgType::FileTransferAck, sess.next_seq!, ack.to_json))
+        when Err(_)
+          ()
+        end
+      when Err(_)
+        ()
+      end
+      return replies
+
+    when frame.MsgType::FileTransferCancel
+      match bytes_to_utf8_string(frm.payload)
+      when Ok(s)
+        match messages.FileTransferCancel.from_json(s)
+        when Ok(fc)
+          ack = @file_bridge.cancel_upload!(fc.transfer_id)
+          replies.push!(messages.Frame.from_json_str(frame.MsgType::FileTransferAck, sess.next_seq!, ack.to_json))
+        when Err(_)
+          ()
+        end
+      when Err(_)
+        ()
+      end
+      return replies
+
+    when frame.MsgType::UsbRedirControl
+      match bytes_to_utf8_string(frm.payload)
+      when Ok(s)
+        match messages.UsbRedirControl.from_json(s)
+        when Ok(uc)
+          resp_act = if !packets.valid_usb_slot?(uc.slot)
+            frame.UsbRedirAction::UsbError
+          else
+            match uc.action
+            when frame.UsbRedirAction::UsbAttach
+              match @usb_bridge.attach_slot!(uc.slot)
+              when Ok(_)
+                sess.active_usb_slots[uc.slot.to_i64] = true
+                frame.UsbRedirAction::UsbAck
+              when Err(_)
+                sess.active_usb_slots[uc.slot.to_i64] = false
+                frame.UsbRedirAction::UsbError
+              end
+            when frame.UsbRedirAction::UsbDetach
+              _ = @usb_bridge.detach_slot!(uc.slot)
+              sess.active_usb_slots[uc.slot.to_i64] = false
+              frame.UsbRedirAction::UsbAck
+            when _
+              frame.UsbRedirAction::UsbAck
+            end
+          end
+          ack = messages.UsbRedirControl.new(
+            slot: uc.slot,
+            action: resp_act,
+            vendor_id: uc.vendor_id,
+            product_id: uc.product_id,
+            label: uc.label
+          )
+          replies.push!(messages.Frame.from_json_str(frame.MsgType::UsbRedirControl, sess.next_seq!, ack.to_json))
+        when Err(_)
+          ()
+        end
+      when Err(_)
+        ()
+      end
+      return replies
+
+    when frame.MsgType::UsbRedirData
+      match messages.UsbRedirDataPacket.decode(frm.payload.as_bytes)
+      when Ok(ud)
+        _ = @usb_bridge.write_slot_data!(ud.slot, ud.data.as_bytes)
+      when Err(_)
+        ()
+      end
+      return replies
+
+    when _
+      shared_state.lock! do |mut st|
+        replies = handle_client_frame!(mut sess, mut st, frm, now_us)
+      end
+      return replies
+    end
+  end
+
+  pub def close!
+    @encoder.close!
+    @hfb0.close!
+    @hau0.close!
+    @ctl = None
+    @rfb = None
+    @usb_bridge.close_all!
+  end
+end
+
+# Non-blocking drain of queued viewer control frames (Ping/Pong, InputEvent, BitrateFeedback, etc.)
+# so Ping replies are never delayed behind an NVENC encode tick (sub-millisecond avg_rtt_us).
+def drain_viewer_incoming_tcp!(
+  mut stream: net.TcpStream,
+  mut pipe: ViewerLivePipeline,
+  mut sess: StreamSession,
+  mut shared_state: sync.Locked[hstate.HostState],
+  first_timeout_ms: Int32
+) -> Bool
+  mut timeout = first_timeout_ms
+  for _step in 0...16
+    match sys.poll_fd(stream.fd, sys.POLLIN | sys.POLLHUP | sys.POLLERR, timeout)
+    when Ok(revents)
+      return false if (revents & sys.POLLERR) != 0_i32
+      if (revents & sys.POLLIN) != 0_i32
+        frm = match read_frame_tcp_limited!(mut stream, frame.MAX_PAYLOAD_LEN)
+        when Ok(f)  then f
+        when Err(_) then return false
+        end
+        t_us = time.now_ms.to_u64 * 1000_u64
+        replies = pipe.handle_viewer_frame!(mut sess, mut shared_state, frm, t_us, stream.fd)
+        for ri in 0_u64...replies.size
+          match write_frame_tcp!(mut stream, replies[ri.to_i64])
+          when Ok(_)  then ()
+          when Err(_) then return false
+          end
+        end
+        timeout = 0_i32
+      elsif (revents & sys.POLLHUP) != 0_i32
+        return false
+      else
+        return true
+      end
+    when Err(_)
+      return false
+    end
+  end
+  true
+end
+
+def drain_viewer_incoming_tls!(
+  mut stream: tls.TlsStream,
+  mut pipe: ViewerLivePipeline,
+  mut sess: StreamSession,
+  mut shared_state: sync.Locked[hstate.HostState],
+  first_timeout_ms: Int32
+) -> Bool
+  mut timeout = first_timeout_ms
+  for _step in 0...16
+    match sys.poll_fd(stream.fd, sys.POLLIN | sys.POLLHUP | sys.POLLERR, timeout)
+    when Ok(revents)
+      return false if (revents & sys.POLLERR) != 0_i32
+      if (revents & sys.POLLIN) != 0_i32
+        frm = match read_frame_tls_limited!(mut stream, frame.MAX_PAYLOAD_LEN)
+        when Ok(f)  then f
+        when Err(_) then return false
+        end
+        t_us = time.now_ms.to_u64 * 1000_u64
+        replies = pipe.handle_viewer_frame!(mut sess, mut shared_state, frm, t_us, stream.fd)
+        for ri in 0_u64...replies.size
+          match write_frame_tls!(mut stream, replies[ri.to_i64])
+          when Ok(_)  then ()
+          when Err(_) then return false
+          end
+        end
+        timeout = 0_i32
+      elsif (revents & sys.POLLHUP) != 0_i32
+        return false
+      else
+        return true
+      end
+    when Err(_)
+      return false
+    end
+  end
+  true
+end
+
+# Concurrent-safe TCP connection driver: real continuous 60 FPS NVENC/HFB0/HAU0/RFB/File/USB
+# loop for Viewer sessions; acquires `shared_state.lock!` ONLY around short non-blocking mutations.
 pub def serve_tcp_connection_locked!(
   mut stream: net.TcpStream,
   mut shared_state: sync.Locked[hstate.HostState],
@@ -1149,8 +1697,10 @@ pub def serve_tcp_connection_locked!(
 
   now_s = time.now_ms.to_u64 / 1000_u64
   mut outcome_opt: Option[AuthOutcome] = None
+  mut rfb_addr_opt: Option[String] = None
   shared_state.lock! do |mut st|
     outcome_opt = Some(authenticate_hello!(mut st, hello, dedicated_guest_listener, now_s))
+    rfb_addr_opt = st.find_vm_rfb_addr(hello.vm_id)
   end
   outcome = match outcome_opt
   when Some(o) then o
@@ -1169,39 +1719,119 @@ pub def serve_tcp_connection_locked!(
     return Err(outcome.ack.error ?? "authentication rejected")
   end
 
-  now_us = time.now_ms.to_u64 * 1000_u64
   match sess.client_kind
   when frame.ClientKind::Viewer
-    mut init_frames = Array[messages.Frame].new
-    shared_state.lock! do |mut st|
-      init_frames = build_initial_viewer_frames!(mut sess, mut st, now_us)
-    end
-    mut ii: Size = 0_u64
-    while ii < init_frames.size
-      _ = write_frame_tcp!(mut stream, init_frames[ii.to_i64])
-      ii += 1_u64
-    end
-  when _
-    ()
-  end
+    # Send initial MonitorLayout + CursorShape
+    _ = write_frame_tcp!(mut stream, build_monitor_layout_frame!(mut sess))
+    _ = write_frame_tcp!(mut stream, build_default_cursor_frame!(mut sess))
 
-  while true
-    frm = match read_frame_tcp_limited!(mut stream, frame.MAX_PAYLOAD_LEN)
-    when Ok(f)  then f
-    when Err(_) then break
+    mut pipe = ViewerLivePipeline.create(
+      sess.vm_id,
+      sess.gpu_index,
+      sess.width,
+      sess.height,
+      sess.fps,
+      sess.codec,
+      sess.abr.current_kbps,
+      rfb_addr_opt
+    )
+    used_nvenc = pipe.using_nvenc?
+    shared_state.lock! do |mut st| st.register_live_encoder!(used_nvenc) end
+
+    frame_iv_ms = viewer_frame_interval_ms(sess.fps)
+    mut next_frame_ms: UInt64 = 0_u64
+    mut alive = true
+
+    while alive
+      # Drain queued Ping/Input/Feedback BEFORE encoding so Ping RTT stays sub-millisecond
+      alive = drain_viewer_incoming_tcp!(mut stream, mut pipe, mut sess, mut shared_state, 0_i32)
+      break if !alive
+
+      now_ms = time.now_ms.to_u64
+      now_us = now_ms * 1000_u64
+
+      if now_ms >= next_frame_ms
+        unsent = hw.socket_unsent_bytes(stream.fd) ?? 0_u64
+        match pipe.capture_and_encode!(mut sess, now_us, unsent)
+        when Some((vfrm, enc_us, enc_bytes, fw, fh, got_live))
+          shared_state.lock! do |mut st|
+            st.encoder_stats.record_frame!(enc_us, enc_bytes)
+            if got_live
+              st.mark_bridge_frame!(sess.vm_id, fw, fh)
+            end
+          end
+          match write_frame_tcp!(mut stream, vfrm)
+          when Ok(_)  then ()
+          when Err(_) then alive = false
+          end
+        when None
+          ()
+        end
+        next_frame_ms = now_ms + frame_iv_ms
+      end
+
+      if alive
+        # Immediately service any Ping that arrived during NVENC encode + socket write
+        alive = drain_viewer_incoming_tcp!(mut stream, mut pipe, mut sess, mut shared_state, 0_i32)
+      end
+
+      if alive
+        match pipe.poll_audio_frame!(mut sess, now_us)
+        when Some(afrm)
+          match write_frame_tcp!(mut stream, afrm)
+          when Ok(_)  then ()
+          when Err(_) then alive = false
+          end
+        when None
+          ()
+        end
+      end
+
+      if alive
+        usb_frames = pipe.poll_usb_frames!(mut sess)
+        for ui in 0_u64...usb_frames.size
+          break if !alive
+          match write_frame_tcp!(mut stream, usb_frames[ui.to_i64])
+          when Ok(_)  then ()
+          when Err(_) then alive = false
+          end
+        end
+      end
+
+      break if !alive
+
+      cur_ms = time.now_ms.to_u64
+      wait_ms = if cur_ms < next_frame_ms
+        diff = next_frame_ms - cur_ms
+        if diff > 16_u64 then 16_i32 else diff.to_i32 end
+      else
+        1_i32
+      end
+      alive = drain_viewer_incoming_tcp!(mut stream, mut pipe, mut sess, mut shared_state, wait_ms)
     end
-    t_us = time.now_ms.to_u64 * 1000_u64
-    mut replies = Array[messages.Frame].new
-    shared_state.lock! do |mut st|
-      replies = handle_client_frame!(mut sess, mut st, frm, t_us)
-    end
-    mut ri: Size = 0_u64
-    while ri < replies.size
-      match write_frame_tcp!(mut stream, replies[ri.to_i64])
-      when Ok(_)  then ()
+
+    pipe.close!
+    shared_state.lock! do |mut st| st.unregister_live_encoder!(used_nvenc) end
+
+  when _
+    while true
+      frm = match read_frame_tcp_limited!(mut stream, frame.MAX_PAYLOAD_LEN)
+      when Ok(f)  then f
       when Err(_) then break
       end
-      ri += 1_u64
+      t_us = time.now_ms.to_u64 * 1000_u64
+      mut replies = Array[messages.Frame].new
+      shared_state.lock! do |mut st|
+        replies = handle_client_frame!(mut sess, mut st, frm, t_us)
+      end
+      mut ri: Size = 0_u64
+      while ri < replies.size
+        match write_frame_tcp!(mut stream, replies[ri.to_i64])
+        when Ok(_)  then ()
+        when Err(_) then break
+        end
+        ri += 1_u64
+      end
     end
   end
 
@@ -1213,8 +1843,8 @@ pub def serve_tcp_connection_locked!(
   Ok(sid)
 end
 
-# Concurrent-safe TLS 1.3 connection driver: acquires `shared_state.lock!` ONLY around short
-# non-blocking state mutations and NEVER across blocking TLS I/O.
+# Concurrent-safe TLS 1.3 connection driver: continuous 60 FPS NVENC/HFB0/HAU0/RFB/File/USB loop
+# without ever holding `shared_state.lock!` across blocking TLS or encode I/O.
 pub def serve_tls_connection_locked!(
   mut stream: tls.TlsStream,
   mut shared_state: sync.Locked[hstate.HostState],
@@ -1260,8 +1890,10 @@ pub def serve_tls_connection_locked!(
 
   now_s = time.now_ms.to_u64 / 1000_u64
   mut outcome_opt: Option[AuthOutcome] = None
+  mut rfb_addr_opt: Option[String] = None
   shared_state.lock! do |mut st|
     outcome_opt = Some(authenticate_hello!(mut st, hello, dedicated_guest_listener, now_s))
+    rfb_addr_opt = st.find_vm_rfb_addr(hello.vm_id)
   end
   outcome = match outcome_opt
   when Some(o) then o
@@ -1280,39 +1912,116 @@ pub def serve_tls_connection_locked!(
     return Err(outcome.ack.error ?? "authentication rejected")
   end
 
-  now_us = time.now_ms.to_u64 * 1000_u64
   match sess.client_kind
   when frame.ClientKind::Viewer
-    mut init_frames = Array[messages.Frame].new
-    shared_state.lock! do |mut st|
-      init_frames = build_initial_viewer_frames!(mut sess, mut st, now_us)
-    end
-    mut ii: Size = 0_u64
-    while ii < init_frames.size
-      _ = write_frame_tls!(mut stream, init_frames[ii.to_i64])
-      ii += 1_u64
-    end
-  when _
-    ()
-  end
+    _ = write_frame_tls!(mut stream, build_monitor_layout_frame!(mut sess))
+    _ = write_frame_tls!(mut stream, build_default_cursor_frame!(mut sess))
 
-  while true
-    frm = match read_frame_tls_limited!(mut stream, frame.MAX_PAYLOAD_LEN)
-    when Ok(f)  then f
-    when Err(_) then break
+    mut pipe = ViewerLivePipeline.create(
+      sess.vm_id,
+      sess.gpu_index,
+      sess.width,
+      sess.height,
+      sess.fps,
+      sess.codec,
+      sess.abr.current_kbps,
+      rfb_addr_opt
+    )
+    used_nvenc = pipe.using_nvenc?
+    shared_state.lock! do |mut st| st.register_live_encoder!(used_nvenc) end
+
+    frame_iv_ms = viewer_frame_interval_ms(sess.fps)
+    mut next_frame_ms: UInt64 = 0_u64
+    mut alive = true
+
+    while alive
+      alive = drain_viewer_incoming_tls!(mut stream, mut pipe, mut sess, mut shared_state, 0_i32)
+      break if !alive
+
+      now_ms = time.now_ms.to_u64
+      now_us = now_ms * 1000_u64
+
+      if now_ms >= next_frame_ms
+        unsent = hw.socket_unsent_bytes(stream.fd) ?? 0_u64
+        match pipe.capture_and_encode!(mut sess, now_us, unsent)
+        when Some((vfrm, enc_us, enc_bytes, fw, fh, got_live))
+          shared_state.lock! do |mut st|
+            st.encoder_stats.record_frame!(enc_us, enc_bytes)
+            if got_live
+              st.mark_bridge_frame!(sess.vm_id, fw, fh)
+            end
+          end
+          match write_frame_tls!(mut stream, vfrm)
+          when Ok(_)  then ()
+          when Err(_) then alive = false
+          end
+        when None
+          ()
+        end
+        next_frame_ms = now_ms + frame_iv_ms
+      end
+
+      if alive
+        alive = drain_viewer_incoming_tls!(mut stream, mut pipe, mut sess, mut shared_state, 0_i32)
+      end
+
+      if alive
+        match pipe.poll_audio_frame!(mut sess, now_us)
+        when Some(afrm)
+          match write_frame_tls!(mut stream, afrm)
+          when Ok(_)  then ()
+          when Err(_) then alive = false
+          end
+        when None
+          ()
+        end
+      end
+
+      if alive
+        usb_frames = pipe.poll_usb_frames!(mut sess)
+        for ui in 0_u64...usb_frames.size
+          break if !alive
+          match write_frame_tls!(mut stream, usb_frames[ui.to_i64])
+          when Ok(_)  then ()
+          when Err(_) then alive = false
+          end
+        end
+      end
+
+      break if !alive
+
+      cur_ms = time.now_ms.to_u64
+      wait_ms = if cur_ms < next_frame_ms
+        diff = next_frame_ms - cur_ms
+        if diff > 16_u64 then 16_i32 else diff.to_i32 end
+      else
+        1_i32
+      end
+      alive = drain_viewer_incoming_tls!(mut stream, mut pipe, mut sess, mut shared_state, wait_ms)
     end
-    t_us = time.now_ms.to_u64 * 1000_u64
-    mut replies = Array[messages.Frame].new
-    shared_state.lock! do |mut st|
-      replies = handle_client_frame!(mut sess, mut st, frm, t_us)
-    end
-    mut ri: Size = 0_u64
-    while ri < replies.size
-      match write_frame_tls!(mut stream, replies[ri.to_i64])
-      when Ok(_)  then ()
+
+    pipe.close!
+    shared_state.lock! do |mut st| st.unregister_live_encoder!(used_nvenc) end
+
+  when _
+    while true
+      frm = match read_frame_tls_limited!(mut stream, frame.MAX_PAYLOAD_LEN)
+      when Ok(f)  then f
       when Err(_) then break
       end
-      ri += 1_u64
+      t_us = time.now_ms.to_u64 * 1000_u64
+      mut replies = Array[messages.Frame].new
+      shared_state.lock! do |mut st|
+        replies = handle_client_frame!(mut sess, mut st, frm, t_us)
+      end
+      mut ri: Size = 0_u64
+      while ri < replies.size
+        match write_frame_tls!(mut stream, replies[ri.to_i64])
+        when Ok(_)  then ()
+        when Err(_) then break
+        end
+        ri += 1_u64
+      end
     end
   end
 

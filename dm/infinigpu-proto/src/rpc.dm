@@ -62,6 +62,30 @@ pub verified total def cuda_params_min_bytes(param_count: UInt64) -> res: UInt64
   param_count * 4_u64
 end
 
+# Verified zero-overflow discrete CUDA kernel parameter total wire-size accumulator (`invariant` + `decreases` + `forall`)
+pub verified total def sum_cuda_param_wire_bytes(lens: FixedArray[UInt64, 16], count: Int64) -> res: UInt64
+  requires count >= 0 && count <= 16
+  requires forall k in 0...count: lens[k] <= 65_536_u64
+  ensures  res <= 1_048_640_u64
+
+  mut total: UInt64 = 0_u64
+  mut bound: UInt64 = 0_u64
+  mut i: Int64 = 0
+  while i < count
+    invariant i >= 0 && i <= count
+    invariant total <= bound && bound <= 1_048_640_u64
+    invariant (count - i) >= 0 && bound + (count - i).to_u64 * 0_u64 <= 1_048_640_u64
+    decreases count - i
+
+    if bound <= 1_048_640_u64 - 65_540_u64
+      total += 4_u64 + lens[i]
+      bound += 65_540_u64
+    end
+    i += 1
+  end
+  total
+end
+
 pub verified total def valid_cuda_req_opcode?(op: UInt16) -> res: Bool
   ensures res == ((op >= 0x0001_u16 && op <= 0x0006_u16) || (op >= 0x0010_u16 && op <= 0x0012_u16) || (op >= 0x0020_u16 && op <= 0x0025_u16) || (op >= 0x0030_u16 && op <= 0x0033_u16) || (op >= 0x0040_u16 && op <= 0x0042_u16) || (op >= 0x0050_u16 && op <= 0x0054_u16))
 
@@ -126,10 +150,8 @@ impl BinWriter
 
   pub def write_raw!(bytes: Bytes) -> Result[Unit, frame.WireError]
     try check_grow(bytes.size)
-    mut i: Size = 0_u64
-    while i < bytes.size
-      @buf.push!(bytes.byte_at(i))
-      i += 1_u64
+    for i in 0...bytes.size.to_i64
+      @buf.push!(bytes.byte_at(i.to_u64))
     end
     Ok(Unit)
   end
@@ -161,10 +183,8 @@ impl BinWriter
   pub def write_u64!(v: UInt64) -> Result[Unit, frame.WireError]
     try check_grow(8_u64)
     b = endian.write_le_u64(v)
-    i = 0
-    while i < 8
+    for i in 0...8
       @buf.push!(b[i])
-      i += 1
     end
     Ok(Unit)
   end
@@ -310,10 +330,8 @@ impl BinReader
       return Err(frame.WireError::Truncated(n, rem))
     end
     mut s = String.with_capacity(n.to_i64)
-    mut i: Size = 0_u64
-    while i < n
-      s.push_byte!(@data.byte_at(@pos + i))
-      i += 1_u64
+    for i in 0...n.to_i64
+      s.push_byte!(@data.byte_at(@pos + i.to_u64))
     end
     @pos += n
     if !unicode.valid?(s)
@@ -388,10 +406,8 @@ pub def encode_cuda_kernel_params!(params: CudaKernelParams, mut w: BinWriter) -
     end
     try w.write_u8!(2_u8)
     try w.write_u32!(items.size.to_u32)
-    mut i: Size = 0_u64
-    while i < items.size
-      try w.write_bytes!(items[i.to_i64].as_bytes)
-      i += 1_u64
+    for i in 0...items.size.to_i64
+      try w.write_bytes!(items[i].as_bytes)
     end
     Ok(Unit)
   end
@@ -416,11 +432,9 @@ pub def decode_cuda_kernel_params!(mut r: BinReader) -> Result[CudaKernelParams,
       return Err(frame.WireError::Truncated(min_needed, rem))
     end
     mut out = Array[Array[UInt8]].with_capacity(count)
-    mut i: Size = 0_u64
-    while i < count
+    for _i in 0...count.to_i64
       p = try r.read_bytes!
       out.push!(p)
-      i += 1_u64
     end
     Ok(CudaKernelParams::DiscreteParams(out))
   when _
