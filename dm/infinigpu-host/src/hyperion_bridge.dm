@@ -251,6 +251,17 @@ pub struct Hfb0Frame
   bgra_or_rgba: Array[UInt8]
 end
 
+# Zero-copy borrowed view directly into the `MAP_SHARED` HFB0 slot (0 heap allocations per frame).
+pub struct Hfb0FrameView
+  frame_seq: UInt64
+  width: UInt16
+  height: UInt16
+  stride: UInt32
+  is_rgba: Bool
+  src_ptr: RawPtr
+  byte_len: UInt64
+end
+
 pub struct Hfb0CursorSnapshot
   cursor_seq: UInt32
   visible: Bool
@@ -331,6 +342,57 @@ impl MappedHfb0
     return 0_u64 if ffi.null?(@base)
     addr = ffi.ptr_to_u64(@base) + HFB0_OFF_FRAME_SEQ
     Atomic.load_u64_acquire(addr)
+  end
+
+  pub def has_new_frame? -> Bool
+    return false if ffi.null?(@base)
+    seq = self.current_seq
+    seq > 0_u64 && seq != @last_seq
+  end
+
+  # Zero-copy frame view directly into the active HFB0 `MAP_SHARED` slot (zero heap allocs/copies).
+  # Caller encodes directly from `view.src_ptr` into NVENC's locked surface before next poll.
+  pub def peek_frame_view!(force: Bool) -> Result[Option[Hfb0FrameView], String]
+    return Err("HFB0 closed") if ffi.null?(@base)
+    return Err("HFB0 shutdown") if self.shutdown?
+    seq = self.current_seq
+    return Ok(None) if seq == 0_u64
+    return Ok(None) if !force && seq == @last_seq
+
+    w = trusted(reason: "read HFB0 width") do ffi.read_u32(@base, HFB0_OFF_WIDTH) end
+    h = trusted(reason: "read HFB0 height") do ffi.read_u32(@base, HFB0_OFF_HEIGHT) end
+    if w == 0_u32 || h == 0_u32 || w > 7680_u32 || h > 4320_u32
+      return Err("invalid HFB0 dimensions")
+    end
+    stride = trusted(reason: "read HFB0 stride") do ffi.read_u32(@base, HFB0_OFF_STRIDE) end
+    row_bytes = w.to_u64 * 4_u64
+    if stride.to_u64 < row_bytes || stride.to_u64 > 65_536_u64
+      return Err("invalid HFB0 stride")
+    end
+    fmt = trusted(reason: "read HFB0 pixel_format") do ffi.read_u32(@base, HFB0_OFF_PIXEL_FORMAT) end
+    active_idx = Atomic.load_i32_acquire(ffi.ptr_to_u64(@base) + HFB0_OFF_ACTIVE_INDEX).to_u32
+    slot_off = if (active_idx & 1_u32) == 1_u32
+      trusted(reason: "read HFB0 buf1_offset") do ffi.read_u64(@base, HFB0_OFF_BUF1_OFFSET) end
+    else
+      trusted(reason: "read HFB0 buf0_offset") do ffi.read_u64(@base, HFB0_OFF_BUF0_OFFSET) end
+    end
+    h_u16 = h.to_u16
+    if !hfb0_slot_bounds_ok?(slot_off, stride.to_u64, h_u16, @map_len)
+      return Err("HFB0 active slot exceeds mapped SHM length")
+    end
+    src_ptr = trusted(reason: "slot_off + stride*height verified within @map_len by hfb0_slot_bounds_ok?") do
+      ffi.ptr_add(@base, slot_off)
+    end
+    @last_seq = seq
+    Ok(Some(Hfb0FrameView.new(
+      frame_seq: seq,
+      width: w.to_u16,
+      height: h_u16,
+      stride: stride,
+      is_rgba: fmt == hw.HFB0_FMT_RGBA,
+      src_ptr: src_ptr,
+      byte_len: stride.to_u64 * h.to_u64
+    )))
   end
 
   # Polls for a new frame (or reads latest if `force` is true). Performs zero copy when unchanged.

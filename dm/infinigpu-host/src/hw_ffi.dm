@@ -36,6 +36,9 @@ end
 pub const RTLD_NOW_LOCAL: Int32 = 2_i32 # RTLD_NOW (0x2) | RTLD_LOCAL (0x0) on Linux
 pub const SOL_SOCKET: Int32 = 1_i32
 pub const SO_SNDBUF: Int32 = 7_i32
+pub const SO_RCVBUF: Int32 = 8_i32
+pub const IPPROTO_TCP: Int32 = 6_i32
+pub const TCP_NODELAY: Int32 = 1_i32
 pub const TIOCOUTQ: UInt64 = 0x5411_u64
 pub const VIEWER_TCP_SNDBUF_BYTES: Int32 = 1_048_576_i32
 
@@ -136,6 +139,39 @@ pub verified total def safe_avg_encode_us(total_encode_us: UInt64, frames_encode
     0_u64
   else
     total_encode_us / frames_encoded
+  end
+end
+
+# Verified sysfs VRAM byte-to-MiB parser (`0` when unreadable; otherwise clamped to `[256, 1_048_576]` MiB).
+pub verified total def parse_sysfs_vram_mb(vram_bytes: UInt64) -> res: UInt64
+  ensures (vram_bytes == 0_u64 ==> res == 0_u64)
+  ensures (vram_bytes > 0_u64 ==> res >= 256_u64 && res <= 1_048_576_u64)
+
+  if vram_bytes == 0_u64
+    0_u64
+  else
+    mb = vram_bytes / 1_048_576_u64
+    if mb < 256_u64
+      256_u64
+    elsif mb > 1_048_576_u64
+      1_048_576_u64
+    else
+      mb
+    end
+  end
+end
+
+# Verified discrete vs integrated GPU classification from real sysfs VRAM size
+# (prevents <= 2 GiB APUs/iGPUs from hijacking discrete GPUs on multi-GPU AMD/Intel hosts).
+pub verified total def classify_drm_device_type(vram_mb: UInt64) -> res: UInt32
+  ensures res == 1_u32 || res == 2_u32
+  ensures (vram_mb >= 2048_u64 ==> res == 2_u32)
+  ensures (vram_mb < 2048_u64 ==> res == 1_u32)
+
+  if vram_mb >= 2048_u64
+    2_u32 # VK_DEV_TYPE_DISCRETE
+  else
+    1_u32 # VK_DEV_TYPE_INTEGRATED
   end
 end
 
@@ -265,11 +301,18 @@ end
 
 pub def tune_viewer_socket!(fd: Int32) -> Bool
   return false if fd < 0_i32
-  val: FixedArray[Int32, 1] = FixedArray.filled(VIEWER_TCP_SNDBUF_BYTES)
-  rc = trusted(reason: "setsockopt(SO_SNDBUF) on valid socket fd with 4-byte stack Int32") do
-    host_libc.c_setsockopt(fd, SOL_SOCKET, SO_SNDBUF, val.as_ptr, 4_u32)
+  nodelay: FixedArray[Int32, 1] = FixedArray.filled(1_i32)
+  buf_sz: FixedArray[Int32, 1] = FixedArray.filled(VIEWER_TCP_SNDBUF_BYTES)
+  rc_nd = trusted(reason: "setsockopt(IPPROTO_TCP, TCP_NODELAY=1) disables Nagle 40ms stall on viewer TCP fd") do
+    host_libc.c_setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, nodelay.as_ptr, 4_u32)
   end
-  rc == 0_i32
+  rc_snd = trusted(reason: "setsockopt(SO_SNDBUF) on valid socket fd with 4-byte stack Int32") do
+    host_libc.c_setsockopt(fd, SOL_SOCKET, SO_SNDBUF, buf_sz.as_ptr, 4_u32)
+  end
+  _ = trusted(reason: "setsockopt(SO_RCVBUF) on valid socket fd with 4-byte stack Int32") do
+    host_libc.c_setsockopt(fd, SOL_SOCKET, SO_RCVBUF, buf_sz.as_ptr, 4_u32)
+  end
+  rc_snd == 0_i32 || rc_nd == 0_i32
 end
 
 pub def socket_unsent_bytes(fd: Int32) -> Option[UInt64]
@@ -362,28 +405,43 @@ impl DmabufStagingCache
     end
     flip_y = dmabuf_flip_y?(y0_top)
     h_u64 = h.to_u64
+    if !swap_rb && !flip_y
+      trusted(reason: "contiguous DMA-BUF BGRA readback bounded by src.size >= total_bytes and @buf.resize!(total_bytes)") do
+        ffi.memmove!(@buf.as_mut_ptr, src.as_ptr, total_bytes)
+      end
+      return Ok(total_bytes)
+    end
     for row in 0_u64...h_u64
       srow = dmabuf_src_row(row, h_u64, flip_y)
       src_base = srow * row_bytes
       dst_base = row * row_bytes
-      mut x: UInt64 = 0_u64
-      while x < row_bytes
-        b0 = src.byte_at(src_base + x)
-        b1 = src.byte_at(src_base + x + 1_u64)
-        b2 = src.byte_at(src_base + x + 2_u64)
-        b3 = src.byte_at(src_base + x + 3_u64)
-        if swap_rb
-          @buf[(dst_base + x).to_i64] = b2
-          @buf[(dst_base + x + 1_u64).to_i64] = b1
-          @buf[(dst_base + x + 2_u64).to_i64] = b0
-          @buf[(dst_base + x + 3_u64).to_i64] = b3
-        else
-          @buf[(dst_base + x).to_i64] = b0
-          @buf[(dst_base + x + 1_u64).to_i64] = b1
-          @buf[(dst_base + x + 2_u64).to_i64] = b2
-          @buf[(dst_base + x + 3_u64).to_i64] = b3
+      if !swap_rb
+        trusted(reason: "row DMA-BUF BGRA readback bounded by verified srow < h and row_bytes") do
+          ffi.memmove!(ffi.ptr_add(@buf.as_mut_ptr, dst_base), ffi.ptr_add(src.as_ptr, src_base), row_bytes)
         end
-        x += 4_u64
+      else
+        rb_mask = u8x16.from_array([
+          2_u8, 1_u8, 0_u8, 3_u8,
+          6_u8, 5_u8, 4_u8, 7_u8,
+          10_u8, 9_u8, 8_u8, 11_u8,
+          14_u8, 13_u8, 12_u8, 15_u8
+        ])
+        trusted(reason: "SIMD u8x16 PSHUFB RGBA->BGRA row swizzle within verified total_bytes") do
+          s_row = ffi.ptr_add(src.as_ptr, src_base)
+          d_row = ffi.ptr_add(@buf.as_mut_ptr, dst_base)
+          mut x: UInt64 = 0_u64
+          while x + 16_u64 <= row_bytes
+            v = u8x16.load(s_row, x.to_i64)
+            v.shuffle(rb_mask).store!(d_row, x.to_i64)
+            x += 16_u64
+          end
+          while x + 4_u64 <= row_bytes
+            px = ffi.read_u32(s_row, x)
+            bgra = (px & 0xFF00_FF00_u32) | ((px & 0x00FF_0000_u32) >> 16_u32) | ((px & 0x0000_00FF_u32) << 16_u32)
+            ffi.write_u32!(d_row, x, bgra)
+            x += 4_u64
+          end
+        end
       end
     end
     Ok(total_bytes)
@@ -832,9 +890,20 @@ def vendor_display_name(vendor_id: UInt32) -> String
   end
 end
 
+def parse_dec_u64(s: StrView) -> UInt64
+  t = s.trim
+  mut acc: UInt64 = 0_u64
+  for i in 0...t.byte_len
+    b = t[i]
+    break if b < 48_u8 || b > 57_u8
+    acc = acc * 10_u64 + (b - 48_u8).to_u64
+  end
+  acc
+end
+
 pub def discover_host_gpus -> Array[DiscoveredGpu]
-  mut out = Array[DiscoveredGpu].new
-  mut idx: UInt32 = 0_u32
+  mut discrete = Array[DiscoveredGpu].new
+  mut integrated = Array[DiscoveredGpu].new
   for rnum in 128...136
     node = "/dev/dri/renderD#{rnum}"
     if fs.exists?(node)
@@ -842,6 +911,18 @@ pub def discover_host_gpus -> Array[DiscoveredGpu]
       vid = match fs.read_string(v_path)
       when Ok(s) then parse_hex_u32(s)
       when Err(_) then 0_u32
+      end
+      # Read real VRAM bytes from sysfs (`mem_info_vram_total` on AMD amdgpu, fallback 16384 MiB on NVIDIA/unknown)
+      vram_path = "/sys/class/drm/renderD#{rnum}/device/mem_info_vram_total"
+      sysfs_mb = match fs.read_string(vram_path)
+      when Ok(vs) then parse_sysfs_vram_mb(parse_dec_u64(vs))
+      when Err(_) then 0_u64
+      end
+      real_vram_mb = if sysfs_mb > 0_u64 then sysfs_mb else 16_384_u64 end
+      dev_ty = if sysfs_mb > 0_u64
+        classify_drm_device_type(sysfs_mb)
+      else
+        vram.VK_DEV_TYPE_DISCRETE
       end
       # Read PCI bus from uevent if present
       mut pci = "0000:00:00.0"
@@ -858,17 +939,36 @@ pub def discover_host_gpus -> Array[DiscoveredGpu]
       when Err(_)
         ()
       end
-      out.push!(DiscoveredGpu.new(
-        gpu_index: idx,
+      entry = DiscoveredGpu.new(
+        gpu_index: 0_u32,
         name: vendor_display_name(vid),
         vendor_id: vid,
-        device_type: vram.VK_DEV_TYPE_DISCRETE,
+        device_type: dev_ty,
         pci_bus: pci,
         render_node: node,
-        vram_total_mb: 16_384_u64
-      ))
-      idx += 1_u32
+        vram_total_mb: real_vram_mb
+      )
+      if dev_ty == vram.VK_DEV_TYPE_DISCRETE
+        discrete.push!(entry)
+      else
+        integrated.push!(entry)
+      end
     end
+  end
+  # Prioritize discrete GPUs before integrated GPUs so APUs never hijack gpu_index 0
+  mut out = Array[DiscoveredGpu].new
+  mut idx: UInt32 = 0_u32
+  for i in 0_u64...discrete.size
+    mut g = discrete[i.to_i64]
+    g.gpu_index = idx
+    out.push!(g)
+    idx += 1_u32
+  end
+  for j in 0_u64...integrated.size
+    mut g = integrated[j.to_i64]
+    g.gpu_index = idx
+    out.push!(g)
+    idx += 1_u32
   end
   if out.size == 0_u64
     # Headless/CI deterministic fallback device

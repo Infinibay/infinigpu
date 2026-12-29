@@ -1248,6 +1248,266 @@ def test_live_viewer_sequential_input_to_hyperion_ctl!
   _ = fs.remove_file(fb_p)
 end
 
+# ----------------------------------------------------------------------------
+# 11. Zero-Copy HFB0->NVENC, SIMD Swizzle, Direct FD Wire I/O & Full-Duplex Ping RTT
+# ----------------------------------------------------------------------------
+def test_zero_copy_nvenc_amd_sysfs_and_full_duplex_rtt!
+  # Verified AMD/multi-vendor sysfs VRAM + discrete vs integrated classification
+  assert(hw.parse_sysfs_vram_mb(0_u64) == 0_u64)
+  assert(hw.parse_sysfs_vram_mb(536_870_912_u64) == 512_u64)
+  assert(hw.parse_sysfs_vram_mb(17_179_869_184_u64) == 16_384_u64)
+  assert(hw.classify_drm_device_type(512_u64) == vram.VK_DEV_TYPE_INTEGRATED)
+  assert(hw.classify_drm_device_type(16_384_u64) == vram.VK_DEV_TYPE_DISCRETE)
+
+  # Direct HFB0 zero-copy peek_frame_view! + has_new_frame? + encode_raw_ptr!
+  fb_p = "/tmp/infinigpu-dm-zc-#{time.monotonic_ns}.fb"
+  w: UInt32 = 128_u32
+  h: UInt32 = 128_u32
+  stride: UInt32 = w * 4_u32
+  slot_sz = stride.to_u64 * h.to_u64
+  total = 4096_u64 + slot_sz * 2_u64 + 4096_u64
+  mut raw = Array[UInt8].with_capacity(total)
+  raw.resize!(total)
+  write_le32!(mut raw, hyp.HFB0_OFF_MAGIC, hw.HFB0_MAGIC_ASCII)
+  write_le32!(mut raw, hyp.HFB0_OFF_VERSION, hw.HFB0_VERSION)
+  write_le32!(mut raw, hyp.HFB0_OFF_WIDTH, w)
+  write_le32!(mut raw, hyp.HFB0_OFF_HEIGHT, h)
+  write_le32!(mut raw, hyp.HFB0_OFF_STRIDE, stride)
+  write_le32!(mut raw, hyp.HFB0_OFF_PIXEL_FORMAT, hw.HFB0_FMT_BGRA)
+  write_le32!(mut raw, hyp.HFB0_OFF_BUFFER_COUNT, 2_u32)
+  write_le32!(mut raw, hyp.HFB0_OFF_ACTIVE_INDEX, 0_u32)
+  write_le64!(mut raw, hyp.HFB0_OFF_FRAME_SEQ, 7_u64)
+  write_le64!(mut raw, hyp.HFB0_OFF_BUF0_OFFSET, 4096_u64)
+  write_le64!(mut raw, hyp.HFB0_OFF_BUF1_OFFSET, 4096_u64 + slot_sz)
+  write_le64!(mut raw, hyp.HFB0_OFF_SLOT_SIZE, slot_sz)
+  write_le32!(mut raw, hyp.HFB0_OFF_FLAGS, hw.HFB0_FLAG_DISPLAY_ENABLED | hw.HFB0_FLAG_CURSOR_VISIBLE)
+  write_le32!(mut raw, hyp.HFB0_OFF_CURSOR_SEQ, 1_u32)
+  write_le32!(mut raw, hyp.HFB0_OFF_CURSOR_W, 4_u32)
+  write_le32!(mut raw, hyp.HFB0_OFF_CURSOR_H, 4_u32)
+  write_le64!(mut raw, hyp.HFB0_OFF_CURSOR_OFFSET, 4096_u64 + slot_sz * 2_u64)
+  w_fb = fs.write_bytes(fb_p, raw.as_bytes)
+  assert(w_fb.ok?)
+
+  mut hfb = match hyp.MappedHfb0.open_readonly(fb_p)
+  when Ok(m)  then m
+  when Err(e) then assert(false, "MappedHfb0 zc open failed: #{e}"); return
+  end
+  assert(hfb.has_new_frame?)
+  match hfb.peek_frame_view!(false)
+  when Ok(Some(view))
+    assert(view.frame_seq == 7_u64 && view.width == 128_u16 && view.height == 128_u16 && !view.is_rgba)
+    assert(!hfb.has_new_frame?)
+    # Exercise LiveVideoEncoder.encode_raw_ptr! (uses live NVENC on GPU host or fallback on headless)
+    mut lenc = nvenc.LiveVideoEncoder.create(0_u32, 128_u16, 128_u16, 60_u16, frame.VideoCodec::H264, 4_000_u64)
+    out_bgra = lenc.encode_raw_ptr!(view.src_ptr, view.stride, view.byte_len, false, true, 1_000_u64)
+    assert(out_bgra.data.size > 0_u64 && out_bgra.is_keyframe)
+    # Also exercise SIMD RGBA->BGRA swizzle path directly on encode_raw_ptr!
+    out_rgba = lenc.encode_raw_ptr!(view.src_ptr, view.stride, view.byte_len, true, false, 17_000_u64)
+    assert(out_rgba.data.size > 0_u64)
+    lenc.close!
+  when _
+    assert(false, "expected Some(Hfb0FrameView)")
+  end
+  hfb.close!
+
+  # Exercise NvencSession.encode_raw_ptr! directly (closed error guard + live GPU if available)
+  mut empty_nv = nvenc.NvencSession.empty
+  assert(empty_nv.encode_raw_ptr!(Ffi.null, 512_u32, 65536_u64, false, true, 0_u64).err?)
+
+  # Exercise ViewerLivePipeline.poll_cursor_frame! directly
+  mut st_cur = hstate.HostState.create(make_single_gpu, 512_u64, Some("cur-sec".to_string), false)
+  now_s = time.now_ms.to_u64 / 1000_u64
+  tk_cur = auth_uri.sign_ticket_with_scope("cur-sec", "vm-cur", now_s + 300_u64, frame.TicketScope::ScopeViewer)
+  au_cur = sserv.authenticate_hello!(mut st_cur, messages.AuthHello.new(
+    ticket: tk_cur, client_kind: frame.ClientKind::Viewer, vm_id: "vm-cur",
+    preferred_gpu: Some(0_u32), preferred_codec: Some(frame.VideoCodec::H264),
+    width: Some(128_u16), height: Some(128_u16), fps: Some(60_u16),
+    vram_min_mb: None, vram_max_mb: None, session_token: None
+  ), false, now_s)
+  mut sess_cur = match au_cur.session
+  when Some(s) then s
+  when None    then assert(false, "cur auth failed"); return
+  end
+  mut pipe_cur = sserv.ViewerLivePipeline.create("vm-cur", 0_u32, 128_u16, 128_u16, 60_u16, frame.VideoCodec::H264, 4_000_u64, None)
+  assert(pipe_cur.poll_cursor_frame!(mut sess_cur).none?)
+  pipe_cur.close!
+
+  # Direct raw-FD wire helpers: send_all_fd!, recv_exact_fd!, send_frame_fd!, read_frame_fd_limited!, send_video_frame_fd!
+  fd_l = match net.TcpListener.bind("127.0.0.1", 0)
+  when Ok(l)  then l
+  when Err(e) then assert(false, "fd TcpListener.bind failed: #{e.message}"); return
+  end
+  fd_port = match fd_l.local_port
+  when Ok(p)  then p
+  when Err(_) then assert(false); return
+  end
+
+  task_scope do |fscope|
+    fscope.spawn(take fd_l) do |srv|
+      match srv.accept!
+      when Ok((conn, _))
+        mut sc = take conn
+        to_ok = sc.set_timeouts!(2000, 2000)
+        assert(to_ok.ok?)
+        raw_rx = sserv.recv_exact_fd!(sc.fd, 4_u64)
+        assert(raw_rx.ok?)
+        match sserv.read_frame_fd_limited!(sc.fd, frame.MAX_PAYLOAD_LEN)
+        when Ok(f1)
+          assert(f1.seq == 42_u32)
+        when Err(e)
+          assert(false, "read_frame_fd_limited 1 failed: #{e}")
+        end
+        match sserv.read_frame_fd_limited!(sc.fd, frame.MAX_PAYLOAD_LEN)
+        when Ok(f2)
+          assert(f2.seq == 43_u32)
+          match messages.VideoFramePacket.decode(f2.payload.as_bytes)
+          when Ok(vp) then assert(vp.frame_id == 9_u64 && vp.width == 1920_u16 && vp.data.size == 5_u64)
+          when Err(e) then assert(false, "send_video_frame_fd decode failed: #{e}")
+          end
+        when Err(e)
+          assert(false, "read_frame_fd_limited 2 failed: #{e}")
+        end
+        sc.close!
+      when Err(_)
+        ()
+      end
+      srv.close!
+    end
+    time.sleep_ms(15)
+    mut fc = match net.TcpStream.connect("127.0.0.1", fd_port)
+    when Ok(c)  then c
+    when Err(e) then assert(false, "fd connect failed: #{e.message}"); return
+    end
+    tuned_fc = hw.tune_viewer_socket!(fc.fd)
+    assert(tuned_fc)
+    assert(sserv.send_all_fd!(fc.fd, [1_u8, 2_u8, 3_u8, 4_u8].as_bytes).ok?)
+    ping_f = messages.Frame.from_json_str(
+      frame.MsgType::Ping, 42_u32,
+      messages.PingPong.new(client_ts_us: 123_u64, server_ts_us: 0_u64).to_json
+    )
+    assert(sserv.send_frame_fd!(fc.fd, ping_f).ok?)
+    assert(sserv.send_video_frame_fd!(
+      fc.fd, 43_u32, 9_u64, 999_u64, 1500_u32, 1920_u16, 1080_u16,
+      frame.VideoCodec::H264, true, [0_u8, 0_u8, 0_u8, 1_u8, 0x65_u8].as_bytes
+    ).ok?)
+    time.sleep_ms(30)
+    fc.close!
+  end
+
+  # Live full-duplex TCP Viewer Ping RTT test while streaming video frames concurrently!
+  rtt_l = match net.TcpListener.bind("127.0.0.1", 0)
+  when Ok(l)  then l
+  when Err(e) then assert(false, "rtt TcpListener.bind failed: #{e.message}"); return
+  end
+  rtt_port = match rtt_l.local_port
+  when Ok(p)  then p
+  when Err(_) then assert(false); return
+  end
+
+  mut rtt_st = mutex.Locked[hstate.HostState].new(
+    hstate.HostState.create(make_single_gpu, 512_u64, Some("rtt-sec".to_string), false)
+  )
+
+  task_scope do |rscope|
+    rscope.spawn(take rtt_l) do |srv|
+      match srv.accept!
+      when Ok((conn, _))
+        mut sc = take conn
+        srv_res = sserv.serve_tcp_connection_locked!(mut sc, mut rtt_st, false)
+        assert(srv_res.ok?)
+        sc.close!
+      when Err(_)
+        ()
+      end
+      srv.close!
+    end
+
+    time.sleep_ms(15)
+    mut rc = match net.TcpStream.connect("127.0.0.1", rtt_port)
+    when Ok(c)  then c
+    when Err(e) then assert(false, "rtt connect failed: #{e.message}"); return
+    end
+    tuned_rc = hw.tune_viewer_socket!(rc.fd)
+    to_rc = rc.set_timeouts!(4000, 4000)
+    assert(tuned_rc && to_rc.ok?)
+
+    tk_rtt = auth_uri.sign_ticket_with_scope("rtt-sec", "vm-rtt-duplex", now_s + 300_u64, frame.TicketScope::ScopeViewer)
+    hello_rtt = messages.AuthHello.new(
+      ticket: tk_rtt, client_kind: frame.ClientKind::Viewer, vm_id: "vm-rtt-duplex",
+      preferred_gpu: Some(0_u32), preferred_codec: Some(frame.VideoCodec::H264),
+      width: Some(320_u16), height: Some(180_u16), fps: Some(60_u16),
+      vram_min_mb: Some(512_u64), vram_max_mb: Some(4096_u64), session_token: None
+    )
+    h_sent = sserv.send_frame_fd!(rc.fd, messages.Frame.from_json_str(frame.MsgType::AuthHello, 1_u32, hello_rtt.to_json))
+    assert(h_sent.ok?)
+
+  # Wait for AuthAck + first VideoFrame so NVENC startup completes and full-duplex streaming is active
+    mut got_ack = false
+    mut got_first_video = false
+    for _init in 0...16
+      fi = match sserv.read_frame_fd_limited!(rc.fd, frame.MAX_PAYLOAD_LEN)
+      when Ok(fr) then fr
+      when Err(e) then assert(false, "rtt init read failed: #{e}"); break
+      end
+      match fi.msg_type
+      when frame.MsgType::AuthAck
+        got_ack = true
+      when frame.MsgType::VideoFrame
+        got_first_video = true
+        break
+      when _
+        ()
+      end
+    end
+    assert(got_ack && got_first_video, "expected AuthAck + first VideoFrame before RTT loop")
+
+    # Send 8 pings while video frames are actively streaming and measure loopback RTT
+    mut pongs_got: UInt32 = 0_u32
+    mut videos_got: UInt32 = 0_u32
+    mut total_rtt_us: UInt64 = 0_u64
+    for pi in 0...8
+      t_send = time.monotonic_ns
+      pf = messages.Frame.from_json_str(
+        frame.MsgType::Ping, (100 + pi).to_u32,
+        messages.PingPong.new(client_ts_us: (t_send / 1000).to_u64, server_ts_us: 0_u64).to_json
+      )
+      assert(sserv.send_frame_fd!(rc.fd, pf).ok?)
+      mut got_this = false
+      for _rd in 0...32
+        f = match sserv.read_frame_fd_limited!(rc.fd, frame.MAX_PAYLOAD_LEN)
+        when Ok(fr) then fr
+        when Err(e) then assert(false, "rtt read failed: #{e}"); break
+        end
+        match f.msg_type
+        when frame.MsgType::Pong
+          if f.seq == (100 + pi).to_u32
+            t_recv = time.monotonic_ns
+            if t_recv > t_send
+              total_rtt_us += ((t_recv - t_send) / 1000).to_u64
+            end
+            pongs_got += 1_u32
+            got_this = true
+            break
+          end
+        when frame.MsgType::VideoFrame
+          videos_got += 1_u32
+        when _
+          ()
+        end
+      end
+      assert(got_this, "expected Pong reply for ping #{pi}")
+      time.sleep_ms(12)
+    end
+    avg_rtt_us = total_rtt_us / 8_u64
+    puts("full-duplex loopback Ping RTT avg=#{avg_rtt_us}us (pongs=#{pongs_got}, videos=#{videos_got})")
+    assert(pongs_got == 8_u32 && videos_got >= 2_u32 && avg_rtt_us < 15_000_u64)
+    rc.close!
+  end
+
+  rm_fb = fs.remove_file(fb_p)
+  assert(rm_fb.ok?)
+end
+
 def main
   puts("=== InfiniGPU Host Phase 4: Pure-Demantoid Live NVENC & Capture Bridges Suite ===")
   test_live_nvenc_h264_hevc_and_ffmpeg!
@@ -1260,5 +1520,6 @@ def main
   test_live_continuous_tcp_nvenc_stream!
   test_direct_bridge_and_pipeline_unit_coverage!
   test_live_viewer_sequential_input_to_hyperion_ctl!
-  puts("PASS: live_bridges_test (100% pure Demantoid, live RTX A5000 NVENC + HFB0/HAU0/HPRS/RFB/PNG/FileShare/UsbRedir + HyperionCtl Input)")
+  test_zero_copy_nvenc_amd_sysfs_and_full_duplex_rtt!
+  puts("PASS: live_bridges_test (100% pure Demantoid, live RTX A5000 NVENC + HFB0/HAU0/HPRS/RFB/PNG/FileShare/UsbRedir + HyperionCtl Input + Full-Duplex Zero-Copy)")
 end

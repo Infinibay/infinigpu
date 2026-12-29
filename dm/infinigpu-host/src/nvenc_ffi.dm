@@ -9,14 +9,20 @@
 module InfiniGpuHostNvencFfi
 
 import std.os.ffi as ffi
+import std.os.process as process
+import std.os.sys as sys
 import std.os.time as time
 import infinigpu_proto.frame as frame
 import hw_ffi as hw
+import vram_budget as vram
 
 extern_spec("nvenc_dl")
   def c_dlopen(filename: ffi.CStr, flags: Int32) -> RawPtr as "dlopen"
   def c_dlsym(handle: RawPtr, symbol: ffi.CStr) -> RawPtr as "dlsym"
   def c_dlclose(handle: RawPtr) -> Int32 as "dlclose"
+  def c_memset(dst: RawPtr, val: Int32, len: Size) -> RawPtr as "memset"
+  def c_write(fd: Int32, buf: RawPtr, len: Size) -> Int64 as "write"
+  def c_read(fd: Int32, buf: RawPtr, len: Size) -> Int64 as "read"
 end
 
 const RTLD_LAZY: Int32 = 1_i32
@@ -254,6 +260,10 @@ pub struct NvencSession
   # Retained NVENC init/config structs for live `nvEncReconfigureEncoder`
   enc_cfg: Array[UInt8]
   init_params: Array[UInt8]
+  # Pre-allocated per-frame NVENC parameter scratch buffers (0 heap allocs on hot encode path)
+  lock_in_buf: Array[UInt8]
+  pic_buf: Array[UInt8]
+  lock_bs_buf: Array[UInt8]
   gpu_index: UInt32
   width: UInt16
   height: UInt16
@@ -293,6 +303,9 @@ impl NvencSession
       fn_destroy_enc: Ffi.null,
       enc_cfg: Array[UInt8].new,
       init_params: Array[UInt8].new,
+      lock_in_buf: Array[UInt8].new,
+      pic_buf: Array[UInt8].new,
+      lock_bs_buf: Array[UInt8].new,
       gpu_index: 0_u32,
       width: 0_u16,
       height: 0_u16,
@@ -503,6 +516,9 @@ impl NvencSession
       fn_destroy_enc: fn_destroy,
       enc_cfg: zero_buf(3584_u64),
       init_params: zero_buf(1808_u64),
+      lock_in_buf: zero_buf(1544_u64),
+      pic_buf: zero_buf(3360_u64),
+      lock_bs_buf: zero_buf(1552_u64),
       gpu_index: gpu_index,
       width: w,
       height: h,
@@ -693,15 +709,19 @@ impl NvencSession
     end
   end
 
-  pub def encode_frame!(
-    src_pixels: Bytes,
+  # Zero-copy raw-pointer NVENC encode: copies directly from an HFB0 `MAP_SHARED` pointer
+  # into NVENC's locked surface using pre-allocated parameter buffers (0 per-frame scratch allocs).
+  pub def encode_raw_ptr!(
+    src_ptr: RawPtr,
     src_stride: UInt32,
+    src_byte_len: UInt64,
     is_rgba: Bool,
     force_idr: Bool,
     timestamp_us: UInt64
   ) -> Result[EncodedVideoOutput, String]
     return Err("NVENC session closed") if ffi.null?(@encoder) || ffi.null?(@input_buf) || ffi.null?(@bs_buf)
-    if !nvenc_frame_buffer_ok?(@width, @height, src_stride, src_pixels.size)
+    return Err("null source pixel pointer") if ffi.null?(src_ptr)
+    if !nvenc_frame_buffer_ok?(@width, @height, src_stride, src_byte_len)
       return Err("source pixel buffer smaller than stride*height")
     end
 
@@ -710,15 +730,18 @@ impl NvencSession
       Ffi.call[Int32](@fn_cu_ctx_push, @cu_ctx)
     end
 
-    # 1. Lock input buffer
-    mut lock_in = zero_buf(1544_u64)
-    trusted(reason: "populate NV_ENC_LOCK_INPUT_BUFFER") do
-      p = lock_in.as_mut_ptr
+    # 1. Lock input buffer using pre-allocated 1544B buffer
+    if @lock_in_buf.size < 1544_u64
+      @lock_in_buf = zero_buf(1544_u64)
+    end
+    trusted(reason: "zero and populate pre-allocated NV_ENC_LOCK_INPUT_BUFFER") do
+      p = @lock_in_buf.as_mut_ptr
+      _ = nvenc_dl.c_memset(p, 0_i32, 1544_u64)
       ffi.write_u32!(p, 0_u64, VER_LOCK_IN)
       ffi.write_u64!(p, 8_u64, ffi.ptr_to_u64(@input_buf))
     end
     st_li = trusted(reason: "indirect call nvEncLockInputBuffer") do
-      Ffi.call[UInt32](@fn_lock_input, @encoder, lock_in.as_mut_ptr)
+      Ffi.call[UInt32](@fn_lock_input, @encoder, @lock_in_buf.as_mut_ptr)
     end
     if st_li != 0_u32
       mut popped: FixedArray[UInt64, 1] = FixedArray.filled(0_u64)
@@ -727,10 +750,10 @@ impl NvencSession
     end
 
     dst_ptr = trusted(reason: "read locked NVENC bufferDataPtr") do
-      ffi.u64_to_ptr(ffi.read_u64(lock_in.as_ptr, 16_u64))
+      ffi.u64_to_ptr(ffi.read_u64(@lock_in_buf.as_ptr, 16_u64))
     end
     dst_pitch = trusted(reason: "read locked NVENC pitch") do
-      ffi.read_u32(lock_in.as_ptr, 24_u64)
+      ffi.read_u32(@lock_in_buf.as_ptr, 24_u64)
     end
 
     row_bytes = @width.to_u64 * 4_u64
@@ -743,35 +766,50 @@ impl NvencSession
       return Err("NVENC locked input pitch smaller than width*4")
     end
 
-    # 2. Copy BGRA (direct row memmove) or RGBA -> BGRA (swizzle R/B) into locked NVENC surface
+    # 2. Direct SHM/source -> NVENC locked surface copy (single bulk memmove when stride == pitch)
     h_u64 = @height.to_u64
     w_u64 = @width.to_u64
     s_stride = src_stride.to_u64
     d_pitch = dst_pitch.to_u64
     if !is_rgba
-      for y in 0_u64...h_u64
-        trusted(reason: "copy verified BGRA row into NVENC locked pitch buffer") do
-          ffi.memmove!(
-            ffi.ptr_add(dst_ptr, y * d_pitch),
-            ffi.ptr_add(src_pixels.as_ptr, y * s_stride),
-            row_bytes
-          )
+      if s_stride == d_pitch
+        trusted(reason: "single bulk BGRA copy verified by nvenc_frame_buffer_ok? and s_stride == d_pitch") do
+          ffi.memmove!(dst_ptr, src_ptr, d_pitch * h_u64)
+        end
+      else
+        for y in 0_u64...h_u64
+          trusted(reason: "copy verified BGRA row into NVENC locked pitch buffer") do
+            ffi.memmove!(
+              ffi.ptr_add(dst_ptr, y * d_pitch),
+              ffi.ptr_add(src_ptr, y * s_stride),
+              row_bytes
+            )
+          end
         end
       end
     else
+      rb_mask = u8x16.from_array([
+        2_u8, 1_u8, 0_u8, 3_u8,
+        6_u8, 5_u8, 4_u8, 7_u8,
+        10_u8, 9_u8, 8_u8, 11_u8,
+        14_u8, 13_u8, 12_u8, 15_u8
+      ])
       for y in 0_u64...h_u64
-        mut row_bgra = Array[UInt8].with_capacity(row_bytes)
-        src_row_off = y * s_stride
-        for x in 0_u64...w_u64
-          off = src_row_off + x * 4_u64
-          r = src_pixels.byte_at(off)
-          g = src_pixels.byte_at(off + 1_u64)
-          b = src_pixels.byte_at(off + 2_u64)
-          a = src_pixels.byte_at(off + 3_u64)
-          row_bgra.push!(b); row_bgra.push!(g); row_bgra.push!(r); row_bgra.push!(a)
-        end
-        trusted(reason: "copy swizzled BGRA row into NVENC locked pitch buffer") do
-          ffi.memmove!(ffi.ptr_add(dst_ptr, y * d_pitch), row_bgra.as_ptr, row_bytes)
+        trusted(reason: "SIMD u8x16 PSHUFB RGBA->BGRA swizzle directly into NVENC surface") do
+          src_row = ffi.ptr_add(src_ptr, y * s_stride)
+          dst_row = ffi.ptr_add(dst_ptr, y * d_pitch)
+          mut bx: UInt64 = 0_u64
+          while bx + 16_u64 <= row_bytes
+            v = u8x16.load(src_row, bx.to_i64)
+            v.shuffle(rb_mask).store!(dst_row, bx.to_i64)
+            bx += 16_u64
+          end
+          while bx + 4_u64 <= row_bytes
+            px = ffi.read_u32(src_row, bx)
+            bgra = (px & 0xFF00_FF00_u32) | ((px & 0x00FF_0000_u32) >> 16_u32) | ((px & 0x0000_00FF_u32) << 16_u32)
+            ffi.write_u32!(dst_row, bx, bgra)
+            bx += 4_u64
+          end
         end
       end
     end
@@ -785,13 +823,16 @@ impl NvencSession
       return Err("nvEncUnlockInputBuffer failed: status=#{st_ui}")
     end
 
-    # 3. nvEncEncodePicture (3360 B)
+    # 3. nvEncEncodePicture (3360 B) using pre-allocated buffer
     fidx = @frame_idx
     @frame_idx = @frame_idx + 1_u32
     pic_flags = if force_idr then NV_ENC_PIC_FLAG_FORCEIDR_SPSPPS else 0_u32 end
-    mut pic = zero_buf(3360_u64)
-    trusted(reason: "populate 3360B NV_ENC_PIC_PARAMS") do
-      p = pic.as_mut_ptr
+    if @pic_buf.size < 3360_u64
+      @pic_buf = zero_buf(3360_u64)
+    end
+    trusted(reason: "zero and populate pre-allocated 3360B NV_ENC_PIC_PARAMS") do
+      p = @pic_buf.as_mut_ptr
+      _ = nvenc_dl.c_memset(p, 0_i32, 3360_u64)
       ffi.write_u32!(p, 0_u64, VER_PIC_PARAMS)
       ffi.write_u32!(p, 4_u64, @width.to_u32)
       ffi.write_u32!(p, 8_u64, @height.to_u32)
@@ -805,7 +846,7 @@ impl NvencSession
       ffi.write_u32!(p, 68_u64, 1_u32) # NV_ENC_PIC_STRUCT_FRAME
     end
     st_enc = trusted(reason: "indirect call nvEncEncodePicture") do
-      Ffi.call[UInt32](@fn_encode_pic, @encoder, pic.as_mut_ptr)
+      Ffi.call[UInt32](@fn_encode_pic, @encoder, @pic_buf.as_mut_ptr)
     end
     if st_enc != 0_u32
       mut popped: FixedArray[UInt64, 1] = FixedArray.filled(0_u64)
@@ -814,14 +855,17 @@ impl NvencSession
     end
 
     # 4. nvEncLockBitstream (1552 B) -> copy Annex-B NAL units -> nvEncUnlockBitstream
-    mut lock_bs = zero_buf(1552_u64)
-    trusted(reason: "populate 1552B NV_ENC_LOCK_BITSTREAM") do
-      p = lock_bs.as_mut_ptr
+    if @lock_bs_buf.size < 1552_u64
+      @lock_bs_buf = zero_buf(1552_u64)
+    end
+    trusted(reason: "zero and populate pre-allocated 1552B NV_ENC_LOCK_BITSTREAM") do
+      p = @lock_bs_buf.as_mut_ptr
+      _ = nvenc_dl.c_memset(p, 0_i32, 1552_u64)
       ffi.write_u32!(p, 0_u64, VER_LOCK_BS)
       ffi.write_u64!(p, 8_u64, ffi.ptr_to_u64(@bs_buf))
     end
     st_lbs = trusted(reason: "indirect call nvEncLockBitstream") do
-      Ffi.call[UInt32](@fn_lock_bs, @encoder, lock_bs.as_mut_ptr)
+      Ffi.call[UInt32](@fn_lock_bs, @encoder, @lock_bs_buf.as_mut_ptr)
     end
     if st_lbs != 0_u32
       mut popped: FixedArray[UInt64, 1] = FixedArray.filled(0_u64)
@@ -829,9 +873,9 @@ impl NvencSession
       return Err("nvEncLockBitstream failed: status=#{st_lbs}")
     end
 
-    bs_len = trusted(reason: "read bitstreamSizeInBytes") do ffi.read_u32(lock_bs.as_ptr, 36_u64).to_u64 end
-    bs_ptr = trusted(reason: "read bitstreamBufferPtr") do ffi.u64_to_ptr(ffi.read_u64(lock_bs.as_ptr, 56_u64)) end
-    pic_type = trusted(reason: "read encoded pictureType") do ffi.read_u32(lock_bs.as_ptr, 64_u64) end
+    bs_len = trusted(reason: "read bitstreamSizeInBytes") do ffi.read_u32(@lock_bs_buf.as_ptr, 36_u64).to_u64 end
+    bs_ptr = trusted(reason: "read bitstreamBufferPtr") do ffi.u64_to_ptr(ffi.read_u64(@lock_bs_buf.as_ptr, 56_u64)) end
+    pic_type = trusted(reason: "read encoded pictureType") do ffi.read_u32(@lock_bs_buf.as_ptr, 64_u64) end
 
     max_cap = nvenc_bitstream_buf_cap(@width, @height)
     mut encoded = Array[UInt8].new
@@ -860,6 +904,16 @@ impl NvencSession
       encode_us: elapsed_us,
       used_nvenc: true
     ))
+  end
+
+  pub def encode_frame!(
+    src_pixels: Bytes,
+    src_stride: UInt32,
+    is_rgba: Bool,
+    force_idr: Bool,
+    timestamp_us: UInt64
+  ) -> Result[EncodedVideoOutput, String]
+    self.encode_raw_ptr!(src_pixels.as_ptr, src_stride, src_pixels.size, is_rgba, force_idr, timestamp_us)
   end
 
   pub def close!
@@ -913,11 +967,339 @@ impl NvencSession
 end
 
 # ============================================================================
-# Unified Multi-Vendor Live Video Encoder (Hardware NVENC -> Fallback)
+# Real Multi-Vendor VA-API / libx264 Subprocess Fallback (AMD VCN / Intel QSV / SW)
+# ============================================================================
+
+def write_all_pipe_fd(fd: Int32, ptr: RawPtr, len: UInt64) -> Bool
+  return false if fd < 0_i32 || ffi.null?(ptr)
+  mut sent: UInt64 = 0_u64
+  while sent < len
+    rem = len - sent
+    n = trusted(reason: "write verified raw frame bytes into ffmpeg stdin pipe") do
+      nvenc_dl.c_write(fd, ffi.ptr_add(ptr, sent), rem)
+    end
+    return false if n <= 0
+    sent = sent + n.to_u64
+  end
+  true
+end
+
+def read_annexb_au_pipe(fd: Int32, max_cap: UInt64) -> Array[UInt8]
+  mut out = Array[UInt8].new
+  return out if fd < 0_i32
+  mut chunk = Array[UInt8].with_capacity(65_536_u64)
+  chunk.resize!(65_536_u64)
+  mut first_wait: Int32 = 250_i32
+  for _iter in 0...128
+    match sys.poll_fd(fd, sys.POLLIN | sys.POLLHUP | sys.POLLERR, first_wait)
+    when Ok(revents)
+      break if (revents & sys.POLLERR) != 0_i32
+      if (revents & sys.POLLIN) != 0_i32
+        n = trusted(reason: "read Annex-B chunk from ffmpeg stdout pipe into pre-sized 64KiB buffer") do
+          nvenc_dl.c_read(fd, chunk.as_mut_ptr, 65_536_u64)
+        end
+        break if n <= 0
+        got = n.to_u64
+        old_sz = out.size
+        break if old_sz + got > max_cap
+        out.resize!(old_sz + got)
+        trusted(reason: "append ffmpeg Annex-B chunk via bulk memmove") do
+          ffi.memmove!(ffi.ptr_add(out.as_mut_ptr, old_sz), chunk.as_ptr, got)
+        end
+        first_wait = 2_i32
+      else
+        break
+      end
+    when Err(_)
+      break
+    end
+  end
+  out
+end
+
+def probe_vaapi_render_node(gpu_index: UInt32) -> Option[String]
+  gpus = hw.discover_host_gpus
+  for i in 0_u64...gpus.size
+    g = gpus[i.to_i64]
+    if g.gpu_index == gpu_index && vram.vendor_supports_vaapi?(g.vendor_id)
+      return Some(g.render_node.clone)
+    end
+  end
+  None
+end
+
+struct FfmpegFallbackEncoder
+  child: Option[process.Child]
+  use_vaapi: Bool
+  render_node: String
+  width: UInt16
+  height: UInt16
+  fps: UInt16
+  codec: frame.VideoCodec
+  bitrate_kbps: UInt64
+  frames_sent: UInt64
+  pack_buf: Array[UInt8]
+end
+
+impl FfmpegFallbackEncoder
+  def empty -> FfmpegFallbackEncoder
+    FfmpegFallbackEncoder.new(
+      child: None,
+      use_vaapi: false,
+      render_node: "",
+      width: 0_u16,
+      height: 0_u16,
+      fps: 60_u16,
+      codec: frame.VideoCodec::H264,
+      bitrate_kbps: 8_000_u64,
+      frames_sent: 0_u64,
+      pack_buf: Array[UInt8].new
+    )
+  end
+
+  def active? -> Bool = @child.some?
+
+  def spawn_proc(
+    use_vaapi: Bool,
+    render_node: StrView,
+    w: UInt16,
+    h: UInt16,
+    fps: UInt16,
+    codec: frame.VideoCodec,
+    kbps: UInt64
+  ) -> Option[process.Child]
+    return None if process.which("ffmpeg").none?
+    max_k = (kbps * 3_u64) / 2_u64
+    buf_k = kbps
+    is_hevc = match codec
+    when frame.VideoCodec::Hevc then true
+    when _                      then false
+    end
+    mux = if is_hevc then "hevc" else "h264" end
+    mut cmd = process.Command.new("ffmpeg")
+    cmd.arg!("-hide_banner")
+    cmd.arg!("-loglevel")
+    cmd.arg!("error")
+    if use_vaapi && render_node.byte_len > 0
+      cmd.arg!("-vaapi_device")
+      cmd.arg!(render_node)
+    end
+    cmd.arg!("-f")
+    cmd.arg!("rawvideo")
+    cmd.arg!("-pix_fmt")
+    cmd.arg!("bgra")
+    cmd.arg!("-s")
+    cmd.arg!("#{w}x#{h}")
+    cmd.arg!("-r")
+    cmd.arg!("#{fps}")
+    cmd.arg!("-i")
+    cmd.arg!("pipe:0")
+    if use_vaapi && render_node.byte_len > 0
+      cmd.arg!("-vf")
+      cmd.arg!("format=nv12,hwupload")
+      cmd.arg!("-c:v")
+      cmd.arg!(if is_hevc then "hevc_vaapi" else "h264_vaapi" end)
+      cmd.arg!("-bf")
+      cmd.arg!("0")
+    else
+      cmd.arg!("-vf")
+      cmd.arg!("format=yuv420p")
+      cmd.arg!("-c:v")
+      cmd.arg!(if is_hevc then "libx265" else "libx264" end)
+      cmd.arg!("-preset")
+      cmd.arg!("ultrafast")
+      cmd.arg!("-tune")
+      cmd.arg!("zerolatency")
+      cmd.arg!("-bf")
+      cmd.arg!("0")
+      if !is_hevc
+        cmd.arg!("-x264-params")
+        cmd.arg!("repeat-headers=1:annexb=1")
+      end
+    end
+    cmd.arg!("-g")
+    cmd.arg!("#{fps * 2_u16}")
+    cmd.arg!("-b:v")
+    cmd.arg!("#{kbps}k")
+    cmd.arg!("-maxrate")
+    cmd.arg!("#{max_k}k")
+    cmd.arg!("-bufsize")
+    cmd.arg!("#{buf_k}k")
+    cmd.arg!("-flush_packets")
+    cmd.arg!("1")
+    cmd.arg!("-f")
+    cmd.arg!(mux)
+    cmd.arg!("pipe:1")
+    cmd.pipe_stdio!(true, true, false)
+    match cmd.spawn!
+    when Ok(ch) then Some(take ch)
+    when Err(_) then None
+    end
+  end
+
+  def open(
+    gpu_index: UInt32,
+    w: UInt16,
+    h: UInt16,
+    fps: UInt16,
+    codec: frame.VideoCodec,
+    kbps: UInt64
+  ) -> FfmpegFallbackEncoder
+    # Only spawn live ffmpeg pipeline for real display resolutions (>= 256x256)
+    if w < 256_u16 || h < 256_u16
+      return FfmpegFallbackEncoder.empty
+    end
+    match codec
+    when frame.VideoCodec::H264, frame.VideoCodec::Hevc
+      ()
+    when _
+      return FfmpegFallbackEncoder.empty
+    end
+    match probe_vaapi_render_node(gpu_index)
+    when Some(rnode)
+      match FfmpegFallbackEncoder.spawn_proc(true, rnode, w, h, fps, codec, kbps)
+      when Some(ch)
+        return FfmpegFallbackEncoder.new(
+          child: Some(take ch),
+          use_vaapi: true,
+          render_node: rnode,
+          width: w,
+          height: h,
+          fps: fps,
+          codec: codec,
+          bitrate_kbps: kbps,
+          frames_sent: 0_u64,
+          pack_buf: Array[UInt8].new
+        )
+      when None
+        ()
+      end
+    when None
+      ()
+    end
+    match FfmpegFallbackEncoder.spawn_proc(false, "", w, h, fps, codec, kbps)
+    when Some(ch)
+      FfmpegFallbackEncoder.new(
+        child: Some(take ch),
+        use_vaapi: false,
+        render_node: "",
+        width: w,
+        height: h,
+        fps: fps,
+        codec: codec,
+        bitrate_kbps: kbps,
+        frames_sent: 0_u64,
+        pack_buf: Array[UInt8].new
+      )
+    when None
+      FfmpegFallbackEncoder.empty
+    end
+  end
+
+  def encode_raw_ptr!(
+    src_ptr: RawPtr,
+    stride: UInt32,
+    src_byte_len: UInt64,
+    is_rgba: Bool,
+    force_idr: Bool
+  ) -> Option[EncodedVideoOutput]
+    return None if @child.none? || ffi.null?(src_ptr)
+    return None if !nvenc_frame_buffer_ok?(@width, @height, stride, src_byte_len)
+    if force_idr && @frames_sent > 0_u64
+      self.close!
+      @child = FfmpegFallbackEncoder.spawn_proc(@use_vaapi, @render_node, @width, @height, @fps, @codec, @bitrate_kbps)
+      @frames_sent = 0_u64
+      return None if @child.none?
+    end
+
+    t0 = time.monotonic_ns
+    row_bytes = @width.to_u64 * 4_u64
+    h_u64 = @height.to_u64
+    total = row_bytes * h_u64
+    s_stride = stride.to_u64
+
+    mut send_ptr = src_ptr
+    if is_rgba || s_stride != row_bytes
+      if @pack_buf.size < total
+        @pack_buf = Array[UInt8].with_capacity(total)
+        @pack_buf.resize!(total)
+      end
+      rb_mask = u8x16.from_array([
+        2_u8, 1_u8, 0_u8, 3_u8,
+        6_u8, 5_u8, 4_u8, 7_u8,
+        10_u8, 9_u8, 8_u8, 11_u8,
+        14_u8, 13_u8, 12_u8, 15_u8
+      ])
+      for y in 0_u64...h_u64
+        trusted(reason: "pack/swizzle verified frame row for ffmpeg VAAPI/x264 pipe") do
+          sr = ffi.ptr_add(src_ptr, y * s_stride)
+          dr = ffi.ptr_add(@pack_buf.as_mut_ptr, y * row_bytes)
+          if !is_rgba
+            ffi.memmove!(dr, sr, row_bytes)
+          else
+            mut bx: UInt64 = 0_u64
+            while bx + 16_u64 <= row_bytes
+              u8x16.load(sr, bx.to_i64).shuffle(rb_mask).store!(dr, bx.to_i64)
+              bx += 16_u64
+            end
+            while bx + 4_u64 <= row_bytes
+              px = ffi.read_u32(sr, bx)
+              bgra = (px & 0xFF00_FF00_u32) | ((px & 0x00FF_0000_u32) >> 16_u32) | ((px & 0x0000_00FF_u32) << 16_u32)
+              ffi.write_u32!(dr, bx, bgra)
+              bx += 4_u64
+            end
+          end
+        end
+      end
+      send_ptr = @pack_buf.as_ptr
+    end
+
+    mut in_fd: Int32 = -1_i32
+    mut out_fd: Int32 = -1_i32
+    match @child
+    when Some(ch)
+      in_fd = ch.stdin_fd
+      out_fd = ch.stdout_fd
+    when None
+      return None
+    end
+
+    if !write_all_pipe_fd(in_fd, send_ptr, total)
+      self.close!
+      return None
+    end
+    @frames_sent += 1_u64
+
+    max_cap = nvenc_bitstream_buf_cap(@width, @height)
+    au = read_annexb_au_pipe(out_fd, max_cap)
+    if au.size == 0_u64
+      self.close!
+      return None
+    end
+
+    t1 = time.monotonic_ns
+    us = if t1 > t0 then ((t1 - t0) / 1000).to_u32 else 1_u32 end
+    Some(EncodedVideoOutput.new(
+      data: au,
+      is_keyframe: force_idr || @frames_sent == 1_u64,
+      encode_us: us,
+      used_nvenc: false
+    ))
+  end
+
+  def close!
+    @child = None
+    @frames_sent = 0_u64
+  end
+end
+
+# ============================================================================
+# Unified Multi-Vendor Live Video Encoder (Hardware NVENC -> VA-API/x264 -> Fallback)
 # ============================================================================
 
 pub struct LiveVideoEncoder
   nvenc: NvencSession
+  ffmpeg: FfmpegFallbackEncoder
   gpu_index: UInt32
   codec: frame.VideoCodec
   width: UInt16
@@ -946,6 +1328,7 @@ impl LiveVideoEncoder
       when Ok(sess)
         LiveVideoEncoder.new(
           nvenc: take sess,
+          ffmpeg: FfmpegFallbackEncoder.empty,
           gpu_index: gpu_index,
           codec: codec,
           width: w,
@@ -955,8 +1338,10 @@ impl LiveVideoEncoder
           using_nvenc: true
         )
       when Err(_)
+        ff = FfmpegFallbackEncoder.open(gpu_index, w, h, eff_fps, codec, eff_kbps)
         LiveVideoEncoder.new(
           nvenc: NvencSession.empty,
+          ffmpeg: take ff,
           gpu_index: gpu_index,
           codec: codec,
           width: w,
@@ -969,6 +1354,7 @@ impl LiveVideoEncoder
     when _
       LiveVideoEncoder.new(
         nvenc: NvencSession.empty,
+        ffmpeg: FfmpegFallbackEncoder.empty,
         gpu_index: gpu_index,
         codec: codec,
         width: w,
@@ -988,6 +1374,7 @@ impl LiveVideoEncoder
     if @using_nvenc
       @nvenc.reconfigure_bitrate!(eff, force_idr).ok?
     else
+      @ffmpeg.bitrate_kbps = eff
       false
     end
   end
@@ -999,6 +1386,7 @@ impl LiveVideoEncoder
     @width = w
     @height = h
     @nvenc.close!
+    @ffmpeg.close!
     @using_nvenc = false
     match @codec
     when frame.VideoCodec::H264, frame.VideoCodec::Hevc
@@ -1007,11 +1395,68 @@ impl LiveVideoEncoder
         @nvenc = take sess
         @using_nvenc = true
       when Err(_)
-        ()
+        @ffmpeg = FfmpegFallbackEncoder.open(@gpu_index, w, h, @fps, @codec, @bitrate_kbps)
       end
     when _
       ()
     end
+  end
+
+  # Zero-copy raw-pointer encode (direct HFB0 MAP_SHARED -> NVENC surface without 8.3MB heap alloc/copy).
+  pub def encode_raw_ptr!(
+    src_ptr: RawPtr,
+    stride: UInt32,
+    src_byte_len: UInt64,
+    is_rgba: Bool,
+    force_idr: Bool,
+    timestamp_us: UInt64
+  ) -> EncodedVideoOutput
+    if @using_nvenc
+      match @nvenc.encode_raw_ptr!(src_ptr, stride, src_byte_len, is_rgba, force_idr, timestamp_us)
+      when Ok(out) then return out
+      when Err(_)  then ()
+      end
+    end
+    if @ffmpeg.active?
+      match @ffmpeg.encode_raw_ptr!(src_ptr, stride, src_byte_len, is_rgba, force_idr)
+      when Some(out) then return out
+      when None      then ()
+      end
+    end
+    t0 = time.monotonic_ns
+    mut fallback_pixels = Array[UInt8].new
+    row_bytes = @width.to_u64 * 4_u64
+    h_u64 = @height.to_u64
+    if !ffi.null?(src_ptr) && nvenc_frame_buffer_ok?(@width, @height, stride, src_byte_len)
+      total = row_bytes * h_u64
+      fallback_pixels = Array[UInt8].with_capacity(total)
+      fallback_pixels.resize!(total)
+      s_stride = stride.to_u64
+      if s_stride == row_bytes
+        trusted(reason: "fallback single-copy from verified raw frame pointer") do
+          ffi.memmove!(fallback_pixels.as_mut_ptr, src_ptr, total)
+        end
+      else
+        for y in 0_u64...h_u64
+          trusted(reason: "fallback row copy from verified raw frame pointer") do
+            ffi.memmove!(
+              ffi.ptr_add(fallback_pixels.as_mut_ptr, y * row_bytes),
+              ffi.ptr_add(src_ptr, y * s_stride),
+              row_bytes
+            )
+          end
+        end
+      end
+    end
+    payload = hw.encode_frame_payload(@codec, @width, @height, force_idr, fallback_pixels.as_bytes)
+    t1 = time.monotonic_ns
+    us = if t1 > t0 then ((t1 - t0) / 1000).to_u32 else 1_u32 end
+    EncodedVideoOutput.new(
+      data: payload,
+      is_keyframe: force_idr,
+      encode_us: us,
+      used_nvenc: false
+    )
   end
 
   pub def encode_frame!(
@@ -1025,6 +1470,12 @@ impl LiveVideoEncoder
       match @nvenc.encode_frame!(pixels, stride, is_rgba, force_idr, timestamp_us)
       when Ok(out) then return out
       when Err(_)  then ()
+      end
+    end
+    if @ffmpeg.active?
+      match @ffmpeg.encode_raw_ptr!(pixels.as_ptr, stride, pixels.size, is_rgba, force_idr)
+      when Some(out) then return out
+      when None      then ()
       end
     end
     t0 = time.monotonic_ns
@@ -1041,6 +1492,7 @@ impl LiveVideoEncoder
 
   pub def close!
     @nvenc.close!
+    @ffmpeg.close!
     @using_nvenc = false
   end
 end
