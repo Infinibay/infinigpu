@@ -26,6 +26,51 @@ pub struct DecodedFrame {
 pub type FrameCallback = Arc<dyn Fn(DecodedFrame) + Send + Sync>;
 
 const MAX_CSC_THREADS: usize = 8;
+const MAX_POOLED_BGRA_BUFFERS: usize = 4;
+
+fn bgra_pool() -> &'static Mutex<Vec<Vec<u8>>> {
+    static POOL: OnceLock<Mutex<Vec<Vec<u8>>>> = OnceLock::new();
+    POOL.get_or_init(|| Mutex::new(Vec::with_capacity(MAX_POOLED_BGRA_BUFFERS)))
+}
+
+/// Acquires a recycled `Vec<u8>` of exact length `len` (zero `mmap`/`munmap` TLB shootdowns
+/// and zero redundant 8.3 MB `memset` when reusing a same-resolution frame buffer), or
+/// allocates a fresh buffer if the pool is empty.
+pub(crate) fn take_bgra_buffer(len: usize) -> Vec<u8> {
+    if len == 0 {
+        return Vec::new();
+    }
+    if let Ok(mut pool) = bgra_pool().lock() {
+        // Fast path: exact-length buffer already initialized — 0 memset, 0 page faults, 0 unsafe.
+        if let Some(pos) = pool.iter().position(|v| v.len() == len) {
+            return pool.swap_remove(pos);
+        }
+        if let Some(pos) = pool
+            .iter()
+            .position(|v| v.capacity() >= len && v.capacity() <= len.saturating_add(65536))
+        {
+            let mut buf = pool.swap_remove(pos);
+            buf.resize(len, 0);
+            return buf;
+        }
+    }
+    vec![0u8; len]
+}
+
+/// Returns a displaced `DecodedFrame` BGRA buffer to the small recycle pool for reuse.
+/// Retains `buf.len()` (already-initialized pixels) so same-resolution `take_bgra_buffer`
+/// avoids a redundant 8.3 MB zero-fill `memset` before the decoder overwrites every pixel.
+pub(crate) fn recycle_bgra_buffer(buf: Vec<u8>) {
+    // Only pool video-sized buffers (avoid holding tiny or huge > 64 MiB allocations).
+    if buf.capacity() < 64 * 1024 || buf.capacity() > 64 * 1024 * 1024 {
+        return;
+    }
+    if let Ok(mut pool) = bgra_pool().lock() {
+        if pool.len() < MAX_POOLED_BGRA_BUFFERS {
+            pool.push(buf);
+        }
+    }
+}
 
 fn is_valid_dimensions(width: u16, height: u16) -> bool {
     crate::dm_core::is_valid_video_dims(width, height)
@@ -120,10 +165,217 @@ fn convert_nv12_single_row(
     }
 }
 
+/// Bit-exact AVX2 SIMD converter for 2x2 NV12 blocks -> packed opaque BGRA8 (`[B, G, R, 0xFF]`).
+/// Processes 8 pixels (32 BGRA bytes) per row = 16 pixels per iteration across a row pair,
+/// falling back to the scalar tail for the final `< 8` pixels.
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[target_feature(enable = "avx2")]
+unsafe fn nv12_to_bgra_pairs_avx2(
+    y_rows: &[u8],
+    uv_rows: &[u8],
+    width: usize,
+    num_pairs: usize,
+    full_range: bool,
+    bt709: bool,
+    dst_rows: &mut [u8],
+) {
+    #[cfg(target_arch = "x86")]
+    use std::arch::x86::*;
+    #[cfg(target_arch = "x86_64")]
+    use std::arch::x86_64::*;
+
+    let row_bytes = width * 4;
+    let uv_stride = width & !1;
+    let simd_cols = uv_stride & !7; // multiple of 8 pixels (= 4 UV pairs)
+    let (cr_v, cg_u, cg_v, cb_u) = if full_range {
+        if bt709 {
+            (403, -48, -120, 475)
+        } else {
+            (359, -88, -183, 454)
+        }
+    } else if bt709 {
+        (459, -55, -136, 541)
+    } else {
+        (409, -100, -208, 516)
+    };
+
+    let v_128 = _mm256_set1_epi32(128);
+    let v_16 = _mm256_set1_epi32(16);
+    let v_298 = _mm256_set1_epi32(298);
+    let v_cr_v = _mm256_set1_epi32(cr_v);
+    let v_cg_u = _mm256_set1_epi32(cg_u);
+    let v_cg_v = _mm256_set1_epi32(cg_v);
+    let v_cb_u = _mm256_set1_epi32(cb_u);
+    let v_zero = _mm256_setzero_si256();
+    let v_255 = _mm256_set1_epi32(255);
+    let v_alpha = _mm256_set1_epi32(0xFF00_0000u32 as i32);
+
+    // Shuffle 8 interleaved [u0,v0, u1,v1, u2,v2, u3,v3] bytes into 8 duplicated U / V lanes.
+    let shuf_u = _mm256_setr_epi8(
+        0, -1, -1, -1, 0, -1, -1, -1, 2, -1, -1, -1, 2, -1, -1, -1,
+        4, -1, -1, -1, 4, -1, -1, -1, 6, -1, -1, -1, 6, -1, -1, -1,
+    );
+    let shuf_v = _mm256_setr_epi8(
+        1, -1, -1, -1, 1, -1, -1, -1, 3, -1, -1, -1, 3, -1, -1, -1,
+        5, -1, -1, -1, 5, -1, -1, -1, 7, -1, -1, -1, 7, -1, -1, -1,
+    );
+
+    #[inline(always)]
+    unsafe fn pack_bgra8(b: __m256i, g: __m256i, r: __m256i, v_zero: __m256i, v_255: __m256i, v_alpha: __m256i) -> __m256i {
+        let bc = _mm256_min_epi32(_mm256_max_epi32(b, v_zero), v_255);
+        let gc = _mm256_min_epi32(_mm256_max_epi32(g, v_zero), v_255);
+        let rc = _mm256_min_epi32(_mm256_max_epi32(r, v_zero), v_255);
+        let bg = _mm256_or_si256(bc, _mm256_slli_epi32(gc, 8));
+        let ra = _mm256_or_si256(_mm256_slli_epi32(rc, 16), v_alpha);
+        _mm256_or_si256(bg, ra)
+    }
+
+    for p in 0..num_pairs {
+        let y0 = &y_rows[(p * 2) * width..(p * 2 + 1) * width];
+        let y1 = &y_rows[(p * 2 + 1) * width..(p * 2 + 2) * width];
+        let uv = &uv_rows[p * width..p * width + uv_stride];
+        let (d0, d1) = dst_rows[p * 2 * row_bytes..(p * 2 + 2) * row_bytes].split_at_mut(row_bytes);
+
+        let mut x = 0usize;
+        while x < simd_cols {
+            // Load 8 UV bytes into low 64 bits of both 128-bit lanes so pshufb can index 0..7.
+            let uv_q = (uv.as_ptr().add(x) as *const i64).read_unaligned();
+            let uv_vec = _mm256_set1_epi64x(uv_q);
+            let u = _mm256_sub_epi32(_mm256_shuffle_epi8(uv_vec, shuf_u), v_128);
+            let v = _mm256_sub_epi32(_mm256_shuffle_epi8(uv_vec, shuf_v), v_128);
+
+            let y0_raw = _mm_loadl_epi64(y0.as_ptr().add(x) as *const __m128i);
+            let y1_raw = _mm_loadl_epi64(y1.as_ptr().add(x) as *const __m128i);
+            let y0_i32 = _mm256_cvtepu8_epi32(y0_raw);
+            let y1_i32 = _mm256_cvtepu8_epi32(y1_raw);
+
+            let (px0, px1) = if full_range {
+                let rv = _mm256_srai_epi32(_mm256_add_epi32(_mm256_mullo_epi32(v_cr_v, v), v_128), 8);
+                let guv = _mm256_srai_epi32(
+                    _mm256_add_epi32(
+                        _mm256_add_epi32(_mm256_mullo_epi32(v_cg_u, u), _mm256_mullo_epi32(v_cg_v, v)),
+                        v_128,
+                    ),
+                    8,
+                );
+                let bu = _mm256_srai_epi32(_mm256_add_epi32(_mm256_mullo_epi32(v_cb_u, u), v_128), 8);
+
+                let out0 = pack_bgra8(
+                    _mm256_add_epi32(y0_i32, bu),
+                    _mm256_add_epi32(y0_i32, guv),
+                    _mm256_add_epi32(y0_i32, rv),
+                    v_zero,
+                    v_255,
+                    v_alpha,
+                );
+                let out1 = pack_bgra8(
+                    _mm256_add_epi32(y1_i32, bu),
+                    _mm256_add_epi32(y1_i32, guv),
+                    _mm256_add_epi32(y1_i32, rv),
+                    v_zero,
+                    v_255,
+                    v_alpha,
+                );
+                (out0, out1)
+            } else {
+                let rv = _mm256_add_epi32(_mm256_mullo_epi32(v_cr_v, v), v_128);
+                let guv = _mm256_add_epi32(
+                    _mm256_add_epi32(_mm256_mullo_epi32(v_cg_u, u), _mm256_mullo_epi32(v_cg_v, v)),
+                    v_128,
+                );
+                let bu = _mm256_add_epi32(_mm256_mullo_epi32(v_cb_u, u), v_128);
+
+                let c0 = _mm256_mullo_epi32(_mm256_sub_epi32(y0_i32, v_16), v_298);
+                let c1 = _mm256_mullo_epi32(_mm256_sub_epi32(y1_i32, v_16), v_298);
+                let out0 = pack_bgra8(
+                    _mm256_srai_epi32(_mm256_add_epi32(c0, bu), 8),
+                    _mm256_srai_epi32(_mm256_add_epi32(c0, guv), 8),
+                    _mm256_srai_epi32(_mm256_add_epi32(c0, rv), 8),
+                    v_zero,
+                    v_255,
+                    v_alpha,
+                );
+                let out1 = pack_bgra8(
+                    _mm256_srai_epi32(_mm256_add_epi32(c1, bu), 8),
+                    _mm256_srai_epi32(_mm256_add_epi32(c1, guv), 8),
+                    _mm256_srai_epi32(_mm256_add_epi32(c1, rv), 8),
+                    v_zero,
+                    v_255,
+                    v_alpha,
+                );
+                (out0, out1)
+            };
+
+            _mm256_storeu_si256(d0.as_mut_ptr().add(x * 4) as *mut __m256i, px0);
+            _mm256_storeu_si256(d1.as_mut_ptr().add(x * 4) as *mut __m256i, px1);
+            x += 8;
+        }
+
+        // Scalar tail for remaining `< 8` pixels (exact match with `nv12_to_bgra_pairs_scalar`).
+        if x < uv_stride {
+            convert_nv12_single_row(
+                &y0[x..uv_stride],
+                &uv[x..uv_stride],
+                uv_stride - x,
+                full_range,
+                bt709,
+                &mut d0[x * 4..uv_stride * 4],
+            );
+            convert_nv12_single_row(
+                &y1[x..uv_stride],
+                &uv[x..uv_stride],
+                uv_stride - x,
+                full_range,
+                bt709,
+                &mut d1[x * 4..uv_stride * 4],
+            );
+        }
+        if (width & 1) != 0 && uv_stride >= 2 {
+            let u = uv[uv_stride - 2] as i32 - 128;
+            let v = uv[uv_stride - 1] as i32 - 128;
+            let off = (width - 1) * 4;
+            if full_range {
+                let rv = (cr_v * v + 128) >> 8;
+                let guv = (cg_u * u + cg_v * v + 128) >> 8;
+                let bu = (cb_u * u + 128) >> 8;
+                write_bgra_full(&mut d0[off..off + 4], y0[width - 1] as i32, rv, guv, bu);
+                write_bgra_full(&mut d1[off..off + 4], y1[width - 1] as i32, rv, guv, bu);
+            } else {
+                let rv = cr_v * v + 128;
+                let guv = cg_u * u + cg_v * v + 128;
+                let bu = cb_u * u + 128;
+                write_bgra_limited(&mut d0[off..off + 4], y0[width - 1] as i32, rv, guv, bu);
+                write_bgra_limited(&mut d1[off..off + 4], y1[width - 1] as i32, rv, guv, bu);
+            }
+        }
+    }
+}
+
 /// Converts `num_pairs` pairs of NV12 rows (i.e. `num_pairs * 2` output rows) directly into
-/// packed opaque BGRA8 (`[B, G, R, 0xFF]`). Processes 2x2 blocks so chroma is loaded and
-/// multiplied once per 4 pixels and `chunks_exact` eliminates bounds checks for vectorization.
+/// packed opaque BGRA8 (`[B, G, R, 0xFF]`). Uses runtime-dispatched AVX2 SIMD when available,
+/// with a bit-exact scalar fallback.
 fn nv12_to_bgra_pairs(
+    y_rows: &[u8],
+    uv_rows: &[u8],
+    width: usize,
+    num_pairs: usize,
+    full_range: bool,
+    bt709: bool,
+    dst_rows: &mut [u8],
+) {
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    {
+        if width >= 8 && std::arch::is_x86_feature_detected!("avx2") {
+            unsafe {
+                nv12_to_bgra_pairs_avx2(y_rows, uv_rows, width, num_pairs, full_range, bt709, dst_rows);
+            }
+            return;
+        }
+    }
+    nv12_to_bgra_pairs_scalar(y_rows, uv_rows, width, num_pairs, full_range, bt709, dst_rows);
+}
+
+fn nv12_to_bgra_pairs_scalar(
     y_rows: &[u8],
     uv_rows: &[u8],
     width: usize,
@@ -451,10 +703,19 @@ pub fn nv12_to_bgra(nv12: &[u8], width: u32, height: u32, full_range: bool) -> V
     let bt709 = h >= 720;
     let y_plane = &nv12[..y_len];
     let uv_plane = &nv12[y_len..];
-    let mut bgra = vec![0u8; y_len * 4];
+    let mut bgra = take_bgra_buffer(y_len * 4);
 
     if total_pairs > 0 {
-        if y_len < 640 * 480 || total_pairs < 32 {
+        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+        let fast_single_thread_limit = if std::arch::is_x86_feature_detected!("avx2") {
+            1920 * 1080
+        } else {
+            640 * 480
+        };
+        #[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
+        let fast_single_thread_limit = 640 * 480;
+
+        if y_len <= fast_single_thread_limit || total_pairs < 32 {
             nv12_to_bgra_pairs(
                 y_plane,
                 &uv_plane[..uv_len_min],
@@ -684,7 +945,7 @@ fn yuv420_to_bgra(yuv: &impl YUVSource) -> (u32, u32, Vec<u8>) {
     let u_plane = yuv.u();
     let v_plane = yuv.v();
 
-    let mut bgra = vec![0u8; w * h * 4];
+    let mut bgra = take_bgra_buffer(w * h * 4);
     let row_bytes = w * 4;
     let pairs = h / 2;
     let uv_w = w / 2;
@@ -993,20 +1254,24 @@ fn build_ffmpeg_decoder_args(codec: VideoCodec, backend: FfmpegHwBackend) -> Opt
         "low_delay".into(),
         "-fflags".into(),
         "nobuffer".into(),
+        // Force slice-level threading (never frame-level threading, which buffers 2–6 frames /
+        // 33–100 ms of reorder latency on HEVC/AV1/H.264 streams).
+        "-thread_type".into(),
+        "slice".into(),
     ];
 
     match backend {
         FfmpegHwBackend::Vaapi => {
-            args.extend(["-hwaccel".into(), "vaapi".into()]);
+            args.extend(["-threads".into(), "1".into(), "-hwaccel".into(), "vaapi".into()]);
         }
         FfmpegHwBackend::VideoToolbox => {
-            args.extend(["-hwaccel".into(), "videotoolbox".into()]);
+            args.extend(["-threads".into(), "1".into(), "-hwaccel".into(), "videotoolbox".into()]);
         }
         FfmpegHwBackend::D3d11va => {
-            args.extend(["-hwaccel".into(), "d3d11va".into()]);
+            args.extend(["-threads".into(), "1".into(), "-hwaccel".into(), "d3d11va".into()]);
         }
         FfmpegHwBackend::Cuvid => {
-            args.extend(["-hwaccel".into(), "cuda".into()]);
+            args.extend(["-threads".into(), "1".into(), "-hwaccel".into(), "cuda".into()]);
             args.extend(["-c:v".into(), cuvid_dec.into()]);
         }
         FfmpegHwBackend::Software => {
@@ -1094,9 +1359,12 @@ impl FfmpegSubprocessDecoder {
         let reader = thread::Builder::new()
             .name(format!("infinigpu-ffdec-{codec:?}"))
             .spawn(move || {
-                let mut buf = vec![0u8; frame_bytes];
-                while stdout.read_exact(&mut buf).is_ok() {
-                    let mut bgra = buf.clone();
+                loop {
+                    let mut bgra = take_bgra_buffer(frame_bytes);
+                    if stdout.read_exact(&mut bgra).is_err() {
+                        recycle_bgra_buffer(bgra);
+                        break;
+                    }
                     for px in bgra.as_chunks_mut::<4>().0.iter_mut() {
                         px[3] = 0xFF;
                     }
@@ -1263,7 +1531,8 @@ impl FrameDecoder {
                 if pkt.data.len() != expected || expected == 0 {
                     return None;
                 }
-                let mut bgra = pkt.data.clone();
+                let mut bgra = take_bgra_buffer(expected);
+                bgra.copy_from_slice(&pkt.data);
                 for px in bgra.as_chunks_mut::<4>().0.iter_mut() {
                     px[3] = 0xFF;
                 }
@@ -1632,12 +1901,17 @@ mod tests {
         assert!(vaapi_h264.windows(2).any(|w| w == ["-hwaccel", "vaapi"]));
         assert!(vaapi_h264.windows(2).any(|w| w == ["-flags", "low_delay"]));
         assert!(vaapi_h264.windows(2).any(|w| w == ["-fflags", "nobuffer"]));
+        assert!(vaapi_h264.windows(2).any(|w| w == ["-thread_type", "slice"]));
+        assert!(vaapi_h264.windows(2).any(|w| w == ["-threads", "1"]));
         assert!(vaapi_h264.windows(2).any(|w| w == ["-f", "h264"]));
 
         let cuvid_h264 = build_ffmpeg_decoder_args(VideoCodec::H264, FfmpegHwBackend::Cuvid).unwrap();
         assert!(cuvid_h264.windows(2).any(|w| w == ["-c:v", "h264_cuvid"]));
+        assert!(cuvid_h264.windows(2).any(|w| w == ["-thread_type", "slice"]));
+        assert!(cuvid_h264.windows(2).any(|w| w == ["-threads", "1"]));
 
         let av1_sw = build_ffmpeg_decoder_args(VideoCodec::Av1, FfmpegHwBackend::Software).unwrap();
+        assert!(av1_sw.windows(2).any(|w| w == ["-thread_type", "slice"]));
         assert!(av1_sw.windows(2).any(|w| w == ["-f", "obu"]));
         assert!(av1_sw.windows(2).any(|w| w == ["-pix_fmt", "bgra"]));
 
@@ -1709,5 +1983,89 @@ mod tests {
         );
         assert_eq!(ffmpeg_candidate_paths(false), &["ffmpeg"]);
         assert_eq!(WINDOWS_CREATE_NO_WINDOW, 0x0800_0000);
+    }
+
+    #[test]
+    fn avx2_nv12_to_bgra_matches_scalar_bit_exact_and_pools_buffers() {
+        // Test both even (640x36) and odd-width (643x36) frames across all 4 color matrices.
+        for &(w, h) in &[(640usize, 36usize), (643usize, 36usize)] {
+            let pairs = h / 2;
+            let y_len = w * h;
+            let uv_len = w * pairs;
+            let mut y = vec![0u8; y_len];
+            let mut uv = vec![0u8; uv_len];
+            for (i, px) in y.iter_mut().enumerate() {
+                *px = ((i * 37 + 13) & 0xFF) as u8;
+            }
+            for (i, px) in uv.iter_mut().enumerate() {
+                *px = ((i * 53 + 7) & 0xFF) as u8;
+            }
+            for full_range in [false, true] {
+                for bt709 in [false, true] {
+                    let mut dst_scalar = vec![0u8; y_len * 4];
+                    let mut dst_fast = vec![0u8; y_len * 4];
+                    nv12_to_bgra_pairs_scalar(&y, &uv, w, pairs, full_range, bt709, &mut dst_scalar);
+                    nv12_to_bgra_pairs(&y, &uv, w, pairs, full_range, bt709, &mut dst_fast);
+                    assert_eq!(
+                        dst_fast, dst_scalar,
+                        "AVX2 mismatch for {w}x{h} full_range={full_range} bt709={bt709}"
+                    );
+                }
+            }
+        }
+
+        // Verify buffer pool recycles exact-size video buffers cleanly.
+        let sz = 1280 * 720 * 4;
+        let b1 = take_bgra_buffer(sz);
+        assert_eq!(b1.len(), sz);
+        let ptr1 = b1.as_ptr();
+        recycle_bgra_buffer(b1);
+        let b2 = take_bgra_buffer(sz);
+        assert_eq!(b2.len(), sz);
+        assert_eq!(b2.as_ptr(), ptr1);
+        recycle_bgra_buffer(b2);
+    }
+
+    #[test]
+    #[ignore]
+    fn bench_1080p_nv12_to_bgra_scalar_vs_avx2() {
+        let w = 1920usize;
+        let h = 1080usize;
+        let pairs = h / 2;
+        let y_len = w * h;
+        let uv_len = w * pairs;
+        let mut nv12 = vec![0u8; y_len + uv_len];
+        for (i, px) in nv12.iter_mut().enumerate() {
+            *px = ((i * 31 + 17) & 0xFF) as u8;
+        }
+        let mut dst_s = vec![0u8; y_len * 4];
+        let mut dst_a = vec![0u8; y_len * 4];
+        let iters = 100usize;
+
+        let t0 = std::time::Instant::now();
+        for _ in 0..iters {
+            nv12_to_bgra_pairs_scalar(&nv12[..y_len], &nv12[y_len..], w, pairs, false, true, &mut dst_s);
+        }
+        let scalar_us = t0.elapsed().as_micros() as f64 / iters as f64;
+
+        let t1 = std::time::Instant::now();
+        for _ in 0..iters {
+            nv12_to_bgra_pairs(&nv12[..y_len], &nv12[y_len..], w, pairs, false, true, &mut dst_a);
+        }
+        let avx2_us = t1.elapsed().as_micros() as f64 / iters as f64;
+
+        let t2 = std::time::Instant::now();
+        for _ in 0..iters {
+            let out = nv12_to_bgra(&nv12, w as u32, h as u32, false);
+            recycle_bgra_buffer(out);
+        }
+        let pooled_mt_us = t2.elapsed().as_micros() as f64 / iters as f64;
+
+        assert_eq!(dst_s, dst_a);
+        println!(
+            "BENCH 1080p NV12->BGRA: scalar_1t={scalar_us:.1} us | avx2_1t={avx2_us:.1} us ({:.2}x) | avx2_pooled_mt={pooled_mt_us:.1} us ({:.2}x)",
+            scalar_us / avx2_us,
+            scalar_us / pooled_mt_us
+        );
     }
 }

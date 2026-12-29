@@ -68,7 +68,13 @@ fn main() {
     if is_win_gnu_x64 {
         dm_cmd.arg("--target").arg("x86_64-pc-windows-gnu");
     } else {
-        dm_cmd.arg("--features").arg("+sse,+sse2");
+        // Use portable x86-64-v3 (AVX2+BMI2+FMA+SSE4.2+POPCNT) for Linux x64 builds
+        // instead of downgrading to SSE2; allow overriding via INFINIGPU_DM_CPU.
+        let dm_cpu = env::var("INFINIGPU_DM_CPU")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| "x86-64-v3".to_string());
+        dm_cmd.arg("--cpu").arg(dm_cpu);
     }
 
     dm_cmd

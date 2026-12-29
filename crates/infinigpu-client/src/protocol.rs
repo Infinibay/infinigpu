@@ -13,10 +13,11 @@ use infinigpu_proto::{
 };
 use rustls::pki_types::ServerName;
 use rustls::RootCertStore;
+use std::collections::VecDeque;
 use std::io::{BufReader, Write};
 use std::net::{TcpStream, ToSocketAddrs};
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use std::sync::{mpsc, Arc, Mutex, OnceLock};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{mpsc, Arc, Condvar, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 use thiserror::Error;
@@ -98,41 +99,159 @@ pub enum ServerEvent {
     Disconnected(String),
 }
 
+const MAX_BULK_WRITE_QUEUE: usize = 8;
+const VIDEO_CHANNEL_CAPACITY: usize = 2;
+const DROP_FEEDBACK_MIN_INTERVAL: Duration = Duration::from_millis(150);
+
+#[inline]
+fn is_high_priority_msg(msg_type: MsgType) -> bool {
+    matches!(
+        msg_type,
+        MsgType::InputEvent
+            | MsgType::Ping
+            | MsgType::BitrateFeedback
+            | MsgType::VramReclaimAck
+            | MsgType::GpuRpcRequest
+            | MsgType::AuthHello
+    )
+}
+
+struct PriorityWriteState {
+    high: VecDeque<Vec<u8>>,
+    bulk: VecDeque<Vec<u8>>,
+    closed: bool,
+    last_error: Option<String>,
+}
+
+struct PriorityWriteQueue {
+    state: Mutex<PriorityWriteState>,
+    work_cvar: Condvar,
+    space_cvar: Condvar,
+}
+
+impl PriorityWriteQueue {
+    fn new() -> Self {
+        Self {
+            state: Mutex::new(PriorityWriteState {
+                high: VecDeque::with_capacity(16),
+                bulk: VecDeque::with_capacity(MAX_BULK_WRITE_QUEUE),
+                closed: false,
+                last_error: None,
+            }),
+            work_cvar: Condvar::new(),
+            space_cvar: Condvar::new(),
+        }
+    }
+
+    fn enqueue(&self, high_priority: bool, bytes: Vec<u8>) -> Result<(), ProtocolError> {
+        let mut guard = self
+            .state
+            .lock()
+            .map_err(|_| ProtocolError::Disconnected("writer queue poisoned".into()))?;
+        if !high_priority {
+            while !guard.closed && guard.bulk.len() >= MAX_BULK_WRITE_QUEUE {
+                guard = self
+                    .space_cvar
+                    .wait(guard)
+                    .map_err(|_| ProtocolError::Disconnected("writer queue poisoned".into()))?;
+            }
+        }
+        if guard.closed {
+            let reason = guard
+                .last_error
+                .clone()
+                .unwrap_or_else(|| "writer closed".into());
+            return Err(ProtocolError::Disconnected(reason));
+        }
+        if high_priority {
+            guard.high.push_back(bytes);
+        } else {
+            guard.bulk.push_back(bytes);
+        }
+        self.work_cvar.notify_one();
+        Ok(())
+    }
+
+    fn pop_next(&self) -> Option<Vec<u8>> {
+        let mut guard = self.state.lock().ok()?;
+        loop {
+            if let Some(buf) = guard.high.pop_front() {
+                return Some(buf);
+            }
+            if let Some(buf) = guard.bulk.pop_front() {
+                self.space_cvar.notify_one();
+                return Some(buf);
+            }
+            if guard.closed {
+                return None;
+            }
+            guard = self.work_cvar.wait(guard).ok()?;
+        }
+    }
+
+    fn close_with_error(&self, err: Option<String>) {
+        if let Ok(mut guard) = self.state.lock() {
+            guard.closed = true;
+            if guard.last_error.is_none() {
+                guard.last_error = err;
+            }
+            self.work_cvar.notify_all();
+            self.space_cvar.notify_all();
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct ClientWriter {
     stream: Arc<Mutex<StreamWriter>>,
+    queue: Arc<PriorityWriteQueue>,
     seq: Arc<AtomicU32>,
 }
 
 impl ClientWriter {
+    fn start(write_stream: StreamWriter, start_seq: u32) -> (Self, thread::JoinHandle<()>) {
+        let stream = Arc::new(Mutex::new(write_stream));
+        let queue = Arc::new(PriorityWriteQueue::new());
+        let w_stream = Arc::clone(&stream);
+        let w_queue = Arc::clone(&queue);
+        let handle = thread::Builder::new()
+            .name("infinigpu-writer".into())
+            .spawn(move || {
+                while let Some(buf) = w_queue.pop_next() {
+                    let write_res = match w_stream.lock() {
+                        Ok(mut guard) => guard.write_all(&buf),
+                        Err(_) => {
+                            w_queue.close_with_error(Some("writer mutex poisoned".into()));
+                            break;
+                        }
+                    };
+                    if let Err(e) = write_res {
+                        w_queue.close_with_error(Some(e.to_string()));
+                        break;
+                    }
+                }
+            })
+            .expect("failed to spawn infinigpu-writer thread");
+        let writer = Self {
+            stream,
+            queue,
+            seq: Arc::new(AtomicU32::new(start_seq)),
+        };
+        (writer, handle)
+    }
+
     fn next_seq(&self) -> u32 {
         self.seq.fetch_add(1, Ordering::Relaxed)
     }
 
     pub fn send_frame(&self, frame: &Frame) -> Result<(), ProtocolError> {
-        // Coalesce 16-byte header + payload into a single write_all syscall so TCP_NODELAY
-        // sends one packet instead of two (avoiding heap alloc for small input frames).
+        // Coalesce 16-byte header + payload into a single buffer so TCP_NODELAY sends one
+        // segment, and enqueue on the priority lane so Input/Ping/Feedback preempt bulk chunks.
         const HEADER_LEN: usize = 16;
         let total = HEADER_LEN + frame.payload.len();
-        let mut stack_buf = [0u8; 256];
-        if total <= stack_buf.len() {
-            let mut slice = &mut stack_buf[..total];
-            frame.write_to(&mut slice)?;
-            let mut guard = self
-                .stream
-                .lock()
-                .map_err(|_| ProtocolError::Disconnected("writer mutex poisoned".into()))?;
-            guard.write_all(&stack_buf[..total])?;
-        } else {
-            let mut buf = Vec::with_capacity(total);
-            frame.write_to(&mut buf)?;
-            let mut guard = self
-                .stream
-                .lock()
-                .map_err(|_| ProtocolError::Disconnected("writer mutex poisoned".into()))?;
-            guard.write_all(&buf)?;
-        }
-        Ok(())
+        let mut buf = Vec::with_capacity(total);
+        frame.write_to(&mut buf)?;
+        self.queue.enqueue(is_high_priority_msg(frame.msg_type), buf)
     }
 
     pub fn send_ping(&self) -> Result<u32, ProtocolError> {
@@ -263,41 +382,62 @@ impl ClientWriter {
     }
 
     pub fn shutdown(&self) {
+        self.queue.close_with_error(None);
         if let Ok(guard) = self.stream.lock() {
             guard.shutdown();
         }
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum VideoDispatchStatus {
+    Delivered,
+    DroppedNeedKeyframe,
+    SkippedWaitingKeyframe,
+    Disconnected,
+}
+
 /// Dispatches an incoming `VideoFramePacket` onto the bounded event channel.
 /// When a non-keyframe packet is dropped because the channel is full, sets `*need_keyframe = true`
-/// so subsequent P-frames are skipped until the next keyframe arrives (preventing decoder corruption).
-/// Returns `false` if the receiver has disconnected.
+/// so subsequent P-frames are skipped until the next keyframe arrives (preventing decoder corruption),
+/// and reports `DroppedNeedKeyframe` so the caller can immediately request an IDR from the host.
 fn dispatch_video_packet(
     tx: &mpsc::SyncSender<ServerEvent>,
     pkt: VideoFramePacket,
     need_keyframe: &mut bool,
     dropped_frames: &AtomicU64,
-) -> bool {
+    queued_video_frames: &AtomicUsize,
+) -> VideoDispatchStatus {
     if pkt.is_keyframe || pkt.codec == VideoCodec::RawBgra {
         *need_keyframe = false;
-        tx.send(ServerEvent::VideoFrame(pkt)).is_ok()
+        queued_video_frames.fetch_add(1, Ordering::AcqRel);
+        if tx.send(ServerEvent::VideoFrame(pkt)).is_ok() {
+            VideoDispatchStatus::Delivered
+        } else {
+            queued_video_frames.fetch_sub(1, Ordering::AcqRel);
+            VideoDispatchStatus::Disconnected
+        }
     } else if *need_keyframe {
         dropped_frames.fetch_add(1, Ordering::Relaxed);
         log::debug!("dropping non-keyframe video packet while waiting for next keyframe");
-        true
+        VideoDispatchStatus::SkippedWaitingKeyframe
     } else {
+        queued_video_frames.fetch_add(1, Ordering::AcqRel);
         match tx.try_send(ServerEvent::VideoFrame(pkt)) {
-            Ok(()) => true,
+            Ok(()) => VideoDispatchStatus::Delivered,
             Err(mpsc::TrySendError::Full(_)) => {
+                queued_video_frames.fetch_sub(1, Ordering::AcqRel);
                 *need_keyframe = true;
                 dropped_frames.fetch_add(1, Ordering::Relaxed);
                 log::debug!(
                     "dropping stale non-keyframe video packet (channel full); waiting for next keyframe"
                 );
-                true
+                VideoDispatchStatus::DroppedNeedKeyframe
             }
-            Err(mpsc::TrySendError::Disconnected(_)) => false,
+            Err(mpsc::TrySendError::Disconnected(_)) => {
+                queued_video_frames.fetch_sub(1, Ordering::AcqRel);
+                VideoDispatchStatus::Disconnected
+            }
         }
     }
 }
@@ -309,8 +449,10 @@ pub struct ClientConnection {
     pub audio: Arc<AudioPlayer>,
     pub tls_active: bool,
     pub dropped_frames: Arc<AtomicU64>,
+    pub queued_video_frames: Arc<AtomicUsize>,
     stop_flag: Arc<AtomicBool>,
     reader_handle: Option<thread::JoinHandle<()>>,
+    writer_handle: Option<thread::JoinHandle<()>>,
 }
 
 impl ClientConnection {
@@ -413,16 +555,15 @@ impl ClientConnection {
         read_stream.set_read_timeout(None)?;
         write_stream.set_write_timeout(Some(Duration::from_secs(5)))?;
 
-        let writer = ClientWriter {
-            stream: Arc::new(Mutex::new(write_stream)),
-            seq: Arc::new(AtomicU32::new(2)),
-        };
+        let (writer, writer_handle) = ClientWriter::start(write_stream, 2);
 
-        let (tx, rx) = mpsc::sync_channel::<ServerEvent>(8);
+        let (tx, rx) = mpsc::sync_channel::<ServerEvent>(VIDEO_CHANNEL_CAPACITY);
         let stop_flag = Arc::new(AtomicBool::new(false));
         let stop_clone = Arc::clone(&stop_flag);
         let dropped_frames = Arc::new(AtomicU64::new(0));
         let dropped_clone = Arc::clone(&dropped_frames);
+        let queued_video_frames = Arc::new(AtomicUsize::new(0));
+        let queued_clone = Arc::clone(&queued_video_frames);
         let reader_writer = writer.clone();
         let audio = AudioPlayer::start(!cfg.headless);
         let reader_audio = Arc::clone(&audio);
@@ -432,6 +573,7 @@ impl ClientConnection {
             .spawn(move || {
                 let mut reader = BufReader::with_capacity(256 * 1024, read_stream);
                 let mut need_keyframe = false;
+                let mut last_drop_feedback: Option<Instant> = None;
                 loop {
                     if stop_clone.load(Ordering::Relaxed) {
                         break;
@@ -440,13 +582,29 @@ impl ClientConnection {
                         Ok(frame) => match frame.msg_type {
                             MsgType::VideoFrame => match VideoFramePacket::decode_owned(frame.payload) {
                                 Ok(pkt) => {
-                                    if !dispatch_video_packet(
+                                    match dispatch_video_packet(
                                         &tx,
                                         pkt,
                                         &mut need_keyframe,
                                         &dropped_clone,
+                                        &queued_clone,
                                     ) {
-                                        break;
+                                        VideoDispatchStatus::Disconnected => break,
+                                        VideoDispatchStatus::DroppedNeedKeyframe => {
+                                            let should_notify = last_drop_feedback
+                                                .is_none_or(|t| t.elapsed() >= DROP_FEEDBACK_MIN_INTERVAL);
+                                            if should_notify {
+                                                last_drop_feedback = Some(Instant::now());
+                                                let fb = BitrateFeedback {
+                                                    target_kbps: 0,
+                                                    dropped_frames: 1,
+                                                    rtt_us: 0,
+                                                };
+                                                let _ = reader_writer.send_bitrate_feedback(&fb);
+                                            }
+                                        }
+                                        VideoDispatchStatus::Delivered
+                                        | VideoDispatchStatus::SkippedWaitingKeyframe => {}
                                     }
                                 }
                                 Err(e) => {
@@ -608,8 +766,10 @@ impl ClientConnection {
             audio,
             tls_active,
             dropped_frames,
+            queued_video_frames,
             stop_flag,
             reader_handle: Some(reader_handle),
+            writer_handle: Some(writer_handle),
         })
     }
 
@@ -627,6 +787,9 @@ impl ClientConnection {
         // on the bounded sync_channel immediately unblocks with Disconnected instead of deadlocking.
         drop(self.rx.take());
         if let Some(handle) = self.reader_handle.take() {
+            let _ = handle.join();
+        }
+        if let Some(handle) = self.writer_handle.take() {
             let _ = handle.join();
         }
     }
@@ -925,40 +1088,72 @@ mod tests {
     fn video_drop_sets_need_keyframe_and_recovers_on_idr() {
         let (tx, rx) = mpsc::sync_channel::<ServerEvent>(1);
         let dropped = AtomicU64::new(0);
+        let queued = AtomicUsize::new(0);
         let mut need_kf = false;
 
         // Fill channel with keyframe #1.
-        assert!(dispatch_video_packet(&tx, make_pkt(1, true), &mut need_kf, &dropped));
+        assert_eq!(
+            dispatch_video_packet(&tx, make_pkt(1, true), &mut need_kf, &dropped, &queued),
+            VideoDispatchStatus::Delivered
+        );
         assert!(!need_kf);
+        assert_eq!(queued.load(Ordering::Relaxed), 1);
 
         // Channel is now full: non-keyframe #2 must drop and arm `need_keyframe`.
-        assert!(dispatch_video_packet(&tx, make_pkt(2, false), &mut need_kf, &dropped));
+        assert_eq!(
+            dispatch_video_packet(&tx, make_pkt(2, false), &mut need_kf, &dropped, &queued),
+            VideoDispatchStatus::DroppedNeedKeyframe
+        );
         assert!(need_kf);
         assert_eq!(dropped.load(Ordering::Relaxed), 1);
+        assert_eq!(queued.load(Ordering::Relaxed), 1);
 
         // Drain #1 so channel has room again.
         let _ = rx.recv().unwrap();
+        queued.fetch_sub(1, Ordering::AcqRel);
 
         // Even with room in the channel, non-keyframe #3 must still be dropped until a keyframe arrives.
-        assert!(dispatch_video_packet(&tx, make_pkt(3, false), &mut need_kf, &dropped));
+        assert_eq!(
+            dispatch_video_packet(&tx, make_pkt(3, false), &mut need_kf, &dropped, &queued),
+            VideoDispatchStatus::SkippedWaitingKeyframe
+        );
         assert!(need_kf);
         assert_eq!(dropped.load(Ordering::Relaxed), 2);
         assert!(rx.try_recv().is_err());
 
         // Keyframe #4 clears `need_keyframe` and is delivered cleanly.
-        assert!(dispatch_video_packet(&tx, make_pkt(4, true), &mut need_kf, &dropped));
+        assert_eq!(
+            dispatch_video_packet(&tx, make_pkt(4, true), &mut need_kf, &dropped, &queued),
+            VideoDispatchStatus::Delivered
+        );
         assert!(!need_kf);
         match rx.try_recv().unwrap() {
             ServerEvent::VideoFrame(p) => assert_eq!(p.frame_id, 4),
             other => panic!("expected keyframe #4, got {other:?}"),
         }
+        queued.fetch_sub(1, Ordering::AcqRel);
 
         // Subsequent P-frame #5 flows normally.
-        assert!(dispatch_video_packet(&tx, make_pkt(5, false), &mut need_kf, &dropped));
+        assert_eq!(
+            dispatch_video_packet(&tx, make_pkt(5, false), &mut need_kf, &dropped, &queued),
+            VideoDispatchStatus::Delivered
+        );
         match rx.try_recv().unwrap() {
             ServerEvent::VideoFrame(p) => assert_eq!(p.frame_id, 5),
             other => panic!("expected P-frame #5, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn priority_writer_queue_preempts_bulk_chunks_for_input() {
+        let q = PriorityWriteQueue::new();
+        q.enqueue(false, vec![1; 10]).unwrap();
+        q.enqueue(false, vec![2; 10]).unwrap();
+        q.enqueue(true, vec![99]).unwrap();
+        // High-priority input must pop ahead of both queued bulk file chunks.
+        assert_eq!(q.pop_next(), Some(vec![99]));
+        assert_eq!(q.pop_next(), Some(vec![1; 10]));
+        assert_eq!(q.pop_next(), Some(vec![2; 10]));
     }
 
     #[test]

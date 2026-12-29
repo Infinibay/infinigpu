@@ -381,6 +381,8 @@ impl SessionRuntime {
     }
 }
 
+type PendingNativeCursorBitmap = (Vec<u8>, u16, u16, u16, u16);
+
 struct GpuiViewer {
     vm_label: String,
     shared: Arc<SharedGuiState>,
@@ -446,6 +448,7 @@ struct GpuiViewer {
     last_modifiers: Modifiers,
     remote_cursor_visible: bool,
     remote_cursor_image: Option<(Arc<RenderImage>, u16, u16, u16, u16)>,
+    pending_native_cursor: Option<Option<PendingNativeCursorBitmap>>,
     pending_dropped_cursor_images: Vec<Arc<RenderImage>>,
     last_cursor_pos: Option<(f32, f32)>,
     viewport_size_shared: Arc<Mutex<(f64, f64)>>,
@@ -851,6 +854,7 @@ impl GpuiViewer {
             last_modifiers: Modifiers::default(),
             remote_cursor_visible: true,
             remote_cursor_image: None,
+            pending_native_cursor: None,
             pending_dropped_cursor_images: Vec::new(),
             last_cursor_pos: None,
             viewport_size_shared: Arc::clone(&viewport_size_shared),
@@ -1007,6 +1011,13 @@ impl GpuiViewer {
                             pkt.hotspot_y,
                             pkt.rgba.len(),
                         ) {
+                            self.pending_native_cursor = Some(Some((
+                                pkt.rgba.clone(),
+                                pkt.width,
+                                pkt.height,
+                                hot_x,
+                                hot_y,
+                            )));
                             if let Some(render_img) = cursor_packet_to_render_image(&pkt) {
                                 replace_cursor_image(
                                     &mut self.remote_cursor_image,
@@ -1022,6 +1033,7 @@ impl GpuiViewer {
                             }
                         }
                     } else if !pkt.visible {
+                        self.pending_native_cursor = Some(None);
                         replace_cursor_image(
                             &mut self.remote_cursor_image,
                             &mut self.pending_dropped_cursor_images,
@@ -2031,13 +2043,22 @@ impl GpuiViewer {
             self.last_bar_activity = Instant::now();
         }
 
-        let want_hidden = !self.cursor_over_bar
-            && self.popover == ActivePopover::None
-            && ((self.connected && self.current_render_image.is_some())
-                || !self.remote_cursor_visible
-                || (self.grabber.is_mouse_active() && self.grabber.is_relative_mouse()));
+        let over_ui = self.cursor_over_bar || self.popover != ActivePopover::None;
+        let native_cursor = self.grabber.has_native_custom_cursor();
+        self.grabber.set_custom_cursor_enabled(!over_ui && self.remote_cursor_visible);
+        let want_hidden = !over_ui
+            && (!self.remote_cursor_visible
+                || (self.grabber.is_mouse_active() && self.grabber.is_relative_mouse())
+                || (!native_cursor && self.remote_cursor_image.is_some()));
         self.grabber.set_cursor_hidden(window, want_hidden);
-        if self.remote_cursor_visible && self.remote_cursor_image.is_some() && want_hidden {
+        // Zero-repaint hot path: only trigger a GPUI window redraw on mouse move when
+        // using the non-native DOM cursor fallback (NEVER when native OS cursor or default OS
+        // arrow is active!).
+        if !native_cursor
+            && self.remote_cursor_visible
+            && self.remote_cursor_image.is_some()
+            && want_hidden
+        {
             cx.notify();
         }
 
@@ -4313,6 +4334,16 @@ impl Render for GpuiViewer {
         for old_cursor in self.pending_dropped_cursor_images.drain(..) {
             let _ = window.drop_image(old_cursor);
         }
+        if let Some(cursor_update) = self.pending_native_cursor.take() {
+            match cursor_update {
+                Some((rgba, cw, ch, hx, hy)) => {
+                    let _ = self.grabber.set_custom_cursor(window, &rgba, cw, ch, hx, hy);
+                }
+                None => {
+                    self.grabber.clear_custom_cursor();
+                }
+            }
+        }
         self.refresh_render_image(window);
         if self.locked_resolution.is_none() {
             if let Some(canvas) = self.window_canvas_dimensions(window) {
@@ -4336,15 +4367,20 @@ impl Render for GpuiViewer {
             .and_then(|g| g.clone());
         let show_status_overlay =
             self.current_render_image.is_none() || !self.connected || self.session_finished;
-        let hide_local_cursor = !self.cursor_over_bar
-            && self.popover == ActivePopover::None
-            && ((self.connected && self.current_render_image.is_some())
-                || !self.remote_cursor_visible
-                || (self.grabber.is_mouse_active() && self.grabber.is_relative_mouse()));
-        let show_custom_cursor = self.remote_cursor_visible
+        let over_ui = self.cursor_over_bar || self.popover != ActivePopover::None;
+        let native_cursor = self.grabber.has_native_custom_cursor();
+        self.grabber
+            .set_custom_cursor_enabled(!over_ui && self.remote_cursor_visible);
+        let hide_local_cursor = !over_ui
+            && (!self.remote_cursor_visible
+                || (self.grabber.is_mouse_active() && self.grabber.is_relative_mouse())
+                || (!native_cursor && self.remote_cursor_image.is_some()));
+        let show_custom_cursor = !native_cursor
+            && self.remote_cursor_visible
             && self.remote_cursor_image.is_some()
             && hide_local_cursor
             && !(self.grabber.is_mouse_active() && self.grabber.is_relative_mouse());
+        let use_default_arrow = over_ui || (!hide_local_cursor && !native_cursor);
         let cursor_top_offset = self.canvas_top_offset();
         let cursor_scale = {
             let vp = window.viewport_size();
@@ -4369,7 +4405,7 @@ impl Render for GpuiViewer {
             .h_full()
             .overflow_hidden()
             .bg(rgb(BG_APP))
-            .when(!hide_local_cursor, |el| el.cursor(CursorStyle::Arrow))
+            .when(use_default_arrow, |el| el.cursor(CursorStyle::Arrow))
             .flex()
             .items_center()
             .justify_center()

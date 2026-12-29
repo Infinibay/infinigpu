@@ -108,6 +108,75 @@ impl KeyboardGrabber {
         }
     }
 
+    /// Uploads a guest RGBA8 cursor bitmap to the native OS hardware cursor plane (Wayland
+    /// `wl_shm` + `wl_surface` + `wl_pointer::set_cursor`) so cursor movement runs at 0 ms lag
+    /// and full monitor refresh rate with zero GPUI layout/repaint overhead.
+    /// Returns `true` if native hardware cursor rendering is active.
+    #[allow(dead_code)]
+    pub fn set_custom_cursor<W: HasWindowHandle + HasDisplayHandle>(
+        &mut self,
+        window: &W,
+        rgba: &[u8],
+        width: u16,
+        height: u16,
+        hot_x: u16,
+        hot_y: u16,
+    ) -> bool {
+        #[cfg(target_os = "linux")]
+        {
+            if self.wayland_cursor.is_none() {
+                if let Ok(Some(hider)) = wayland_impl::WaylandCursorHider::try_start(window) {
+                    self.wayland_cursor = Some(hider);
+                }
+            }
+            if let Some(ref hider) = self.wayland_cursor {
+                return hider.set_custom_cursor(rgba, width, height, hot_x, hot_y);
+            }
+            false
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = (window, rgba, width, height, hot_x, hot_y);
+            false
+        }
+    }
+
+    /// Clears any active native OS custom cursor bitmap (reverting to default OS cursor).
+    #[allow(dead_code)]
+    pub fn clear_custom_cursor(&mut self) {
+        #[cfg(target_os = "linux")]
+        if let Some(ref hider) = self.wayland_cursor {
+            hider.clear_custom_cursor();
+        }
+    }
+
+    /// Enables or suppresses the active native custom cursor (e.g. suppressed while hovering the
+    /// top toolbar or a popover so the normal OS arrow is shown cleanly).
+    #[allow(dead_code)]
+    pub fn set_custom_cursor_enabled(&self, enabled: bool) {
+        #[cfg(target_os = "linux")]
+        if let Some(ref hider) = self.wayland_cursor {
+            hider.set_custom_enabled(enabled);
+        }
+        #[cfg(not(target_os = "linux"))]
+        let _ = enabled;
+    }
+
+    /// Returns `true` if the OS compositor is natively rendering the remote cursor bitmap.
+    #[allow(dead_code)]
+    pub fn has_native_custom_cursor(&self) -> bool {
+        #[cfg(target_os = "linux")]
+        {
+            self.wayland_cursor
+                .as_ref()
+                .is_some_and(|h| h.has_custom_cursor())
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            false
+        }
+    }
+
     /// Hides or restores the local OS cursor over the viewer surface (used when the guest
     /// hides its hardware cursor via `CursorShapePacket { visible: false }`).
     #[allow(dead_code)]
@@ -469,16 +538,19 @@ impl Drop for KeyboardGrabber {
 mod wayland_impl {
     use infinigpu_proto::InputEvent;
     use raw_window_handle::{HasDisplayHandle, HasWindowHandle, RawDisplayHandle, RawWindowHandle};
-    use std::os::fd::AsRawFd;
+    use std::io::Write;
+    use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd};
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::mpsc::Sender;
-    use std::sync::Arc;
+    use std::sync::{Arc, Mutex};
     use std::thread::{self, JoinHandle};
     use std::time::Duration;
     use wayland_backend::client::ObjectId;
     use wayland_backend::sys::client::Backend;
     use wayland_client::protocol::{
-        wl_pointer::WlPointer, wl_registry, wl_seat::WlSeat, wl_surface::WlSurface,
+        wl_buffer::WlBuffer, wl_compositor::WlCompositor, wl_pointer::WlPointer, wl_registry,
+        wl_seat::WlSeat, wl_shm::{Format as ShmFormat, WlShm}, wl_shm_pool::WlShmPool,
+        wl_surface::WlSurface,
     };
     use wayland_client::{event_created_child, Connection, Dispatch, EventQueue, Proxy, QueueHandle, WEnum};
     use wayland_protocols::wp::keyboard_shortcuts_inhibit::zv1::client::{
@@ -510,9 +582,45 @@ mod wayland_impl {
     }
 
     const POLLIN: std::ffi::c_short = 0x0001;
+    const MFD_CLOEXEC: std::ffi::c_uint = 0x0001;
 
     extern "C" {
         fn poll(fds: *mut PollFd, nfds: std::ffi::c_ulong, timeout: std::ffi::c_int) -> std::ffi::c_int;
+        fn memfd_create(name: *const std::ffi::c_char, flags: std::ffi::c_uint) -> std::ffi::c_int;
+    }
+
+    fn create_shm_file(bytes: &[u8]) -> Option<std::fs::File> {
+        let fd = unsafe { memfd_create(c"infinigpu-cursor".as_ptr(), MFD_CLOEXEC) };
+        if fd < 0 {
+            return None;
+        }
+        let owned = unsafe { OwnedFd::from_raw_fd(fd) };
+        let mut file = std::fs::File::from(owned);
+        if file.write_all(bytes).is_err() {
+            return None;
+        }
+        Some(file)
+    }
+
+    /// Converts straight RGBA8 into premultiplied ARGB8888 (little-endian `[B, G, R, A]`) for `wl_shm`.
+    fn rgba_to_premul_argb8888(rgba: &[u8]) -> Vec<u8> {
+        let mut out = vec![0u8; rgba.len()];
+        for (src, dst) in rgba
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(out.as_chunks_mut::<4>().0.iter_mut())
+        {
+            let a = src[3] as u16;
+            let r = ((src[0] as u16 * a + 127) / 255) as u8;
+            let g = ((src[1] as u16 * a + 127) / 255) as u8;
+            let b = ((src[2] as u16 * a + 127) / 255) as u8;
+            dst[0] = b;
+            dst[1] = g;
+            dst[2] = r;
+            dst[3] = src[3];
+        }
+        out
     }
 
     fn poll_readable(fd: std::ffi::c_int, timeout_ms: i32) -> bool {
@@ -1354,11 +1462,110 @@ mod wayland_impl {
         }
     }
 
+    #[derive(Clone)]
+    struct CustomCursorSpec {
+        generation: u64,
+        width: i32,
+        height: i32,
+        hot_x: i32,
+        hot_y: i32,
+        argb: Vec<u8>,
+    }
+
+    struct ActiveCursorResources {
+        generation: u64,
+        hot_x: i32,
+        hot_y: i32,
+        surface: WlSurface,
+        _buffer: WlBuffer,
+        _pool: WlShmPool,
+        _file: std::fs::File,
+    }
+
     struct CursorHideState {
         seat: Option<WlSeat>,
+        compositor: Option<WlCompositor>,
+        shm: Option<WlShm>,
         hidden: Arc<AtomicBool>,
+        custom_enabled: Arc<AtomicBool>,
+        custom_spec: Arc<Mutex<Option<CustomCursorSpec>>>,
+        active_cursor: Option<ActiveCursorResources>,
         last_serial: u32,
         pointer_inside: bool,
+    }
+
+    impl CursorHideState {
+        fn sync_custom_surface(&mut self, qh: &QueueHandle<Self>) {
+            let spec = self.custom_spec.lock().ok().and_then(|g| g.clone());
+            match spec {
+                None => {
+                    if let Some(old) = self.active_cursor.take() {
+                        old._buffer.destroy();
+                        old._pool.destroy();
+                        old.surface.destroy();
+                    }
+                }
+                Some(spec) => {
+                    if self
+                        .active_cursor
+                        .as_ref()
+                        .is_some_and(|a| a.generation == spec.generation)
+                    {
+                        return;
+                    }
+                    let (Some(comp), Some(shm)) = (&self.compositor, &self.shm) else {
+                        return;
+                    };
+                    let Some(file) = create_shm_file(&spec.argb) else {
+                        return;
+                    };
+                    let stride = spec.width * 4;
+                    let byte_len = spec.argb.len() as i32;
+                    let pool = shm.create_pool(file.as_fd(), byte_len, qh, ());
+                    let buffer = pool.create_buffer(
+                        0,
+                        spec.width,
+                        spec.height,
+                        stride,
+                        ShmFormat::Argb8888,
+                        qh,
+                        (),
+                    );
+                    let surface = comp.create_surface(qh, ());
+                    surface.attach(Some(&buffer), 0, 0);
+                    surface.damage(0, 0, spec.width, spec.height);
+                    surface.commit();
+                    if let Some(old) = self.active_cursor.replace(ActiveCursorResources {
+                        generation: spec.generation,
+                        hot_x: spec.hot_x,
+                        hot_y: spec.hot_y,
+                        surface,
+                        _buffer: buffer,
+                        _pool: pool,
+                        _file: file,
+                    }) {
+                        old._buffer.destroy();
+                        old._pool.destroy();
+                        old.surface.destroy();
+                    }
+                }
+            }
+        }
+
+        fn apply_cursor(&mut self, pointer: &WlPointer, serial: u32, conn: &Connection, qh: &QueueHandle<Self>) {
+            if self.hidden.load(Ordering::Acquire) {
+                pointer.set_cursor(serial, None, 0, 0);
+                let _ = conn.flush();
+                return;
+            }
+            if self.custom_enabled.load(Ordering::Acquire) {
+                self.sync_custom_surface(qh);
+                if let Some(ref active) = self.active_cursor {
+                    pointer.set_cursor(serial, Some(&active.surface), active.hot_x, active.hot_y);
+                    let _ = conn.flush();
+                }
+            }
+        }
     }
 
     impl Dispatch<wl_registry::WlRegistry, ()> for CursorHideState {
@@ -1378,8 +1585,73 @@ mod wayland_impl {
             {
                 if interface == WlSeat::interface().name && state.seat.is_none() {
                     state.seat = Some(registry.bind::<WlSeat, _, _>(name, version.min(5), qh, ()));
+                } else if interface == WlCompositor::interface().name && state.compositor.is_none() {
+                    state.compositor =
+                        Some(registry.bind::<WlCompositor, _, _>(name, version.min(4), qh, ()));
+                } else if interface == WlShm::interface().name && state.shm.is_none() {
+                    state.shm = Some(registry.bind::<WlShm, _, _>(name, 1, qh, ()));
                 }
             }
+        }
+    }
+
+    impl Dispatch<WlCompositor, ()> for CursorHideState {
+        fn event(
+            _: &mut Self,
+            _: &WlCompositor,
+            _: wayland_client::protocol::wl_compositor::Event,
+            _: &(),
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
+        }
+    }
+
+    impl Dispatch<WlShm, ()> for CursorHideState {
+        fn event(
+            _: &mut Self,
+            _: &WlShm,
+            _: wayland_client::protocol::wl_shm::Event,
+            _: &(),
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
+        }
+    }
+
+    impl Dispatch<WlShmPool, ()> for CursorHideState {
+        fn event(
+            _: &mut Self,
+            _: &WlShmPool,
+            _: wayland_client::protocol::wl_shm_pool::Event,
+            _: &(),
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
+        }
+    }
+
+    impl Dispatch<WlBuffer, ()> for CursorHideState {
+        fn event(
+            _: &mut Self,
+            _: &WlBuffer,
+            _: wayland_client::protocol::wl_buffer::Event,
+            _: &(),
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
+        }
+    }
+
+    impl Dispatch<WlSurface, ()> for CursorHideState {
+        fn event(
+            _: &mut Self,
+            _: &WlSurface,
+            _: wayland_client::protocol::wl_surface::Event,
+            _: &(),
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
         }
     }
 
@@ -1402,25 +1674,19 @@ mod wayland_impl {
             event: wayland_client::protocol::wl_pointer::Event,
             _: &(),
             conn: &Connection,
-            _: &QueueHandle<Self>,
+            qh: &QueueHandle<Self>,
         ) {
             use wayland_client::protocol::wl_pointer::Event;
             match event {
                 Event::Enter { serial, .. } => {
                     state.last_serial = serial;
                     state.pointer_inside = true;
-                    if state.hidden.load(Ordering::Acquire) {
-                        pointer.set_cursor(serial, None, 0, 0);
-                        let _ = conn.flush();
-                    }
+                    state.apply_cursor(pointer, serial, conn, qh);
                 }
                 Event::Button { serial, .. } => {
                     state.last_serial = serial;
                     state.pointer_inside = true;
-                    if state.hidden.load(Ordering::Acquire) {
-                        pointer.set_cursor(serial, None, 0, 0);
-                        let _ = conn.flush();
-                    }
+                    state.apply_cursor(pointer, serial, conn, qh);
                 }
                 Event::Motion { .. } => {
                     if state.pointer_inside
@@ -1439,9 +1705,16 @@ mod wayland_impl {
         }
     }
 
-    /// Lightweight Wayland cursor hider using `wl_pointer::set_cursor(serial, None, 0, 0)`.
+    /// Lightweight Wayland hardware cursor controller supporting both cursor hiding
+    /// (`wl_pointer::set_cursor(serial, None, 0, 0)`) and zero-lag native OS custom cursor
+    /// bitmaps (`wl_shm` + `wl_surface` + `wl_pointer::set_cursor(serial, Some(&surface), hx, hy)`).
     pub struct WaylandCursorHider {
         hidden: Arc<AtomicBool>,
+        custom_enabled: Arc<AtomicBool>,
+        has_custom: Arc<AtomicBool>,
+        shm_capable: bool,
+        custom_spec: Arc<Mutex<Option<CustomCursorSpec>>>,
+        next_gen: std::sync::atomic::AtomicU64,
         stop: Arc<AtomicBool>,
         handle: Option<JoinHandle<()>>,
     }
@@ -1463,9 +1736,16 @@ mod wayland_impl {
             let qh = event_queue.handle();
             let _registry = conn.display().get_registry(&qh, ());
             let hidden = Arc::new(AtomicBool::new(false));
+            let custom_enabled = Arc::new(AtomicBool::new(true));
+            let custom_spec: Arc<Mutex<Option<CustomCursorSpec>>> = Arc::new(Mutex::new(None));
             let mut state = CursorHideState {
                 seat: None,
+                compositor: None,
+                shm: None,
                 hidden: Arc::clone(&hidden),
+                custom_enabled: Arc::clone(&custom_enabled),
+                custom_spec: Arc::clone(&custom_spec),
+                active_cursor: None,
                 last_serial: 0,
                 pointer_inside: false,
             };
@@ -1475,21 +1755,27 @@ mod wayland_impl {
             let Some(seat) = state.seat.take() else {
                 return Ok(None);
             };
+            let shm_capable = state.compositor.is_some() && state.shm.is_some();
             let pointer = seat.get_pointer(&qh, ());
             let _ = conn.flush();
 
             let stop = Arc::new(AtomicBool::new(false));
             let stop_c = Arc::clone(&stop);
             let hidden_c = Arc::clone(&hidden);
+            let custom_enabled_c = Arc::clone(&custom_enabled);
             let handle = thread::Builder::new()
                 .name("infinigpu-wl-cursor".into())
                 .spawn(move || {
                     let _keep_registry = _registry;
                     let _keep_seat = seat;
+                    let qh = event_queue.handle();
                     let mut applied_hidden = false;
+                    let mut applied_custom_gen: u64 = 0;
+                    let mut applied_custom_on = false;
                     let mut last_hide_apply = std::time::Instant::now() - Duration::from_secs(1);
                     while !stop_c.load(Ordering::Acquire) {
                         let want_hidden = hidden_c.load(Ordering::Acquire);
+                        let want_custom_on = custom_enabled_c.load(Ordering::Acquire);
                         if state.pointer_inside && state.last_serial != 0 {
                             if want_hidden
                                 && (!applied_hidden
@@ -1498,9 +1784,34 @@ mod wayland_impl {
                                 pointer.set_cursor(state.last_serial, None, 0, 0);
                                 let _ = conn.flush();
                                 applied_hidden = true;
+                                applied_custom_on = false;
                                 last_hide_apply = std::time::Instant::now();
-                            } else if !want_hidden && applied_hidden {
-                                applied_hidden = false;
+                            } else if !want_hidden {
+                                if applied_hidden {
+                                    applied_hidden = false;
+                                    applied_custom_gen = 0;
+                                }
+                                if want_custom_on {
+                                    state.sync_custom_surface(&qh);
+                                    if let Some(ref active) = state.active_cursor {
+                                        if !applied_custom_on || applied_custom_gen != active.generation {
+                                            pointer.set_cursor(
+                                                state.last_serial,
+                                                Some(&active.surface),
+                                                active.hot_x,
+                                                active.hot_y,
+                                            );
+                                            let _ = conn.flush();
+                                            applied_custom_gen = active.generation;
+                                            applied_custom_on = true;
+                                        }
+                                    } else {
+                                        applied_custom_on = false;
+                                        applied_custom_gen = 0;
+                                    }
+                                } else {
+                                    applied_custom_on = false;
+                                }
                             }
                         }
                         let _ = event_queue.dispatch_pending(&mut state);
@@ -1517,6 +1828,11 @@ mod wayland_impl {
                             thread::sleep(Duration::from_millis(2));
                         }
                     }
+                    if let Some(old) = state.active_cursor.take() {
+                        old._buffer.destroy();
+                        old._pool.destroy();
+                        old.surface.destroy();
+                    }
                     if pointer.version() >= 3 {
                         pointer.release();
                     }
@@ -1526,6 +1842,11 @@ mod wayland_impl {
 
             Ok(Some(Self {
                 hidden,
+                custom_enabled,
+                has_custom: Arc::new(AtomicBool::new(false)),
+                shm_capable,
+                custom_spec,
+                next_gen: std::sync::atomic::AtomicU64::new(1),
                 stop,
                 handle: Some(handle),
             }))
@@ -1533,6 +1854,53 @@ mod wayland_impl {
 
         pub fn set_hidden(&self, hidden: bool) {
             self.hidden.store(hidden, Ordering::Release);
+        }
+
+        pub fn set_custom_enabled(&self, enabled: bool) {
+            self.custom_enabled.store(enabled, Ordering::Release);
+        }
+
+        pub fn has_custom_cursor(&self) -> bool {
+            self.shm_capable && self.has_custom.load(Ordering::Acquire)
+        }
+
+        pub fn set_custom_cursor(
+            &self,
+            rgba: &[u8],
+            width: u16,
+            height: u16,
+            hot_x: u16,
+            hot_y: u16,
+        ) -> bool {
+            if !self.shm_capable || width == 0 || height == 0 {
+                return false;
+            }
+            let expected = (width as usize) * (height as usize) * 4;
+            if rgba.len() < expected {
+                return false;
+            }
+            let argb = rgba_to_premul_argb8888(&rgba[..expected]);
+            let generation = self.next_gen.fetch_add(1, Ordering::AcqRel);
+            if let Ok(mut guard) = self.custom_spec.lock() {
+                *guard = Some(CustomCursorSpec {
+                    generation,
+                    width: width as i32,
+                    height: height as i32,
+                    hot_x: hot_x as i32,
+                    hot_y: hot_y as i32,
+                    argb,
+                });
+                self.has_custom.store(true, Ordering::Release);
+                return true;
+            }
+            false
+        }
+
+        pub fn clear_custom_cursor(&self) {
+            self.has_custom.store(false, Ordering::Release);
+            if let Ok(mut guard) = self.custom_spec.lock() {
+                *guard = None;
+            }
         }
     }
 

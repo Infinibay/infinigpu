@@ -63,6 +63,9 @@ pub(crate) struct SharedGuiState {
     pub(crate) latest_rtt_us: AtomicU64,
     pub(crate) encode_us: AtomicU32,
     pub(crate) dropped_frames: AtomicU64,
+    pub(crate) input_events_sent: AtomicU64,
+    pub(crate) pings_sent: AtomicU64,
+    pub(crate) frames_received: AtomicU64,
     pub(crate) tls_active: AtomicBool,
     pub(crate) codec_id: AtomicU8,
     pub(crate) monitors: Mutex<Vec<MonitorInfo>>,
@@ -90,6 +93,9 @@ impl SharedGuiState {
             latest_rtt_us: AtomicU64::new(0),
             encode_us: AtomicU32::new(0),
             dropped_frames: AtomicU64::new(0),
+            input_events_sent: AtomicU64::new(0),
+            pings_sent: AtomicU64::new(0),
+            frames_received: AtomicU64::new(0),
             tls_active: AtomicBool::new(false),
             codec_id: AtomicU8::new(VideoCodec::H264 as u8),
             monitors: Mutex::new(Vec::new()),
@@ -122,9 +128,7 @@ fn send_input_now(shared: &SharedGuiState, ev: &InputEvent) {
     let writer = shared.writer.lock().ok().and_then(|g| g.clone());
     if let Some(w) = writer {
         if w.send_input(ev).is_ok() {
-            if let Ok(mut m) = shared.metrics.lock() {
-                m.input_events_sent += 1;
-            }
+            shared.input_events_sent.fetch_add(1, Ordering::Relaxed);
         }
     }
 }
@@ -396,10 +400,16 @@ pub(crate) fn network_worker(
     let cb_times = Arc::clone(&frame_times);
     decoder.set_frame_callback(Arc::new(move |decoded| {
         let frame = Arc::new(decoded);
-        *cb_shared
+        let displaced = cb_shared
             .latest_frame
             .lock()
-            .unwrap_or_else(|p| p.into_inner()) = Some(frame);
+            .unwrap_or_else(|p| p.into_inner())
+            .replace(frame);
+        if let Some(old_arc) = displaced {
+            if let Ok(old_frame) = Arc::try_unwrap(old_arc) {
+                crate::decoder::recycle_bgra_buffer(old_frame.bgra);
+            }
+        }
         if let Ok(mut times) = cb_times.lock() {
             let now = Instant::now();
             times.push_back(now);
@@ -579,9 +589,7 @@ pub(crate) fn network_worker(
         }
 
         if conn.writer.send_ping().is_ok() {
-            if let Ok(mut m) = shared.metrics.lock() {
-                m.pings_sent += 1;
-            }
+            shared.pings_sent.fetch_add(1, Ordering::Relaxed);
         }
         let mut last_ping = Instant::now();
         let mut last_bitrate_feedback = Instant::now();
@@ -664,9 +672,7 @@ pub(crate) fn network_worker(
 
             if last_ping.elapsed() >= ping_interval {
                 if conn.writer.send_ping().is_ok() {
-                    if let Ok(mut m) = shared.metrics.lock() {
-                        m.pings_sent += 1;
-                    }
+                    shared.pings_sent.fetch_add(1, Ordering::Relaxed);
                 }
                 last_ping = Instant::now();
             }
@@ -692,6 +698,8 @@ pub(crate) fn network_worker(
 
             match conn.recv_timeout(Duration::from_millis(50)) {
                 Ok(ServerEvent::VideoFrame(pkt)) => {
+                    let prev_q = conn.queued_video_frames.fetch_sub(1, Ordering::AcqRel);
+                    let remaining_q = prev_q.saturating_sub(1) as u32;
                     shared.encode_us.store(pkt.encode_us, Ordering::Relaxed);
                     shared.codec_id.store(pkt.codec as u8, Ordering::Relaxed);
                     let _ = dm_telemetry.record_encode_us(pkt.encode_us);
@@ -700,14 +708,14 @@ pub(crate) fn network_worker(
                         pkt.height,
                         pkt.timestamp_us,
                         pkt.is_keyframe,
-                        0,
+                        remaining_q,
                     );
                     let valid = validate_video_packet(&pkt).is_ok();
-                    let frames_now = {
+                    let frames_now = shared.frames_received.fetch_add(1, Ordering::Relaxed) + 1;
+                    {
                         let mut m = shared.metrics.lock().unwrap_or_else(|p| p.into_inner());
                         m.record_frame(&pkt, valid);
-                        m.frames_received
-                    };
+                    }
                     if let Ok(mut sz) = shared.stream_size.lock() {
                         *sz = (pkt.width, pkt.height);
                     }
@@ -896,11 +904,17 @@ pub(crate) fn network_worker(
     }
     signal_fn(ViewerSignal::SessionFinished);
 
-    let metrics = shared
+    let mut metrics = shared
         .metrics
         .lock()
         .unwrap_or_else(|p| p.into_inner())
         .clone();
+    metrics.input_events_sent = metrics
+        .input_events_sent
+        .saturating_add(shared.input_events_sent.load(Ordering::Relaxed));
+    metrics.pings_sent = metrics
+        .pings_sent
+        .saturating_add(shared.pings_sent.load(Ordering::Relaxed));
     SessionReport::from_session(
         cfg.endpoint(),
         "gui",
