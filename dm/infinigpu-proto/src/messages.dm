@@ -44,8 +44,8 @@ impl Frame
     for i in 0...16
       out.push!(hdr[i])
     end
-    for j in 0...plen.to_i64
-      out.push!(@payload[j])
+    if plen > 0_u64
+      out.extend_bytes!(@payload.as_bytes)
     end
     Ok(out)
   end
@@ -86,8 +86,8 @@ impl VideoFramePacket
     for i in 0...26
       out.push!(mb[i])
     end
-    for j in 0...dlen.to_i64
-      out.push!(@data[j])
+    if dlen > 0_u64
+      out.extend_bytes!(@data.as_bytes)
     end
     out
   end
@@ -125,8 +125,8 @@ impl AudioPacket
     for i in 0...16
       out.push!(mb[i])
     end
-    for j in 0...dlen.to_i64
-      out.push!(@data[j])
+    if dlen > 0_u64
+      out.extend_bytes!(@data.as_bytes)
     end
     out
   end
@@ -162,8 +162,8 @@ impl CursorShapePacket
     for i in 0...12
       out.push!(mb[i])
     end
-    for j in 0...dlen.to_i64
-      out.push!(@rgba[j])
+    if dlen > 0_u64
+      out.extend_bytes!(@rgba.as_bytes)
     end
     out
   end
@@ -201,11 +201,11 @@ impl ClipboardPayload
     ml = endian.write_le_u16(mlen.to_u16)
     out.push!(ml[0])
     out.push!(ml[1])
-    for i in 0...@mime.byte_len
-      out.push!(@mime[i])
+    if mlen > 0_u64
+      out.extend_bytes!(@mime.as_bytes)
     end
-    for j in 0...dlen.to_i64
-      out.push!(@data[j])
+    if dlen > 0_u64
+      out.extend_bytes!(@data.as_bytes)
     end
     Ok(out)
   end
@@ -237,8 +237,8 @@ impl FileTransferChunkPacket
     out.push!(hdr[1])
     out.push!(hdr[2])
     out.push!(hdr[3])
-    for j in 0...dlen.to_i64
-      out.push!(@data[j])
+    if dlen > 0_u64
+      out.extend_bytes!(@data.as_bytes)
     end
     out
   end
@@ -259,8 +259,8 @@ impl UsbRedirDataPacket
     dlen = @data.size
     mut out = Array[UInt8].with_capacity(1_u64 + dlen)
     out.push!(@slot)
-    for j in 0...dlen.to_i64
-      out.push!(@data[j])
+    if dlen > 0_u64
+      out.extend_bytes!(@data.as_bytes)
     end
     out
   end

@@ -502,19 +502,14 @@ pub verified total def fixed16_all_printable_ascii?(blk: FixedArray[UInt8, 16]) 
 end
 
 # Fast zero-alloc check for ASCII control chars (< 0x20 or 0x7F) or whitespace (0x20)
-# over 16-byte chunks using native SIMD `u8x16` before scalar tail.
+# over 16-byte chunks using direct SIMD `u8x16.load` before scalar tail.
 pub def has_ascii_ctrl_or_space_simd?(data: Bytes) -> Bool
   n = data.size
   mut i: Size = 0_u64
-  # Use SIMD 16-byte lane scan when at least 16 bytes remain
   v_space = u8x16.splat(0x20_u8)
   v_del = u8x16.splat(0x7F_u8)
   while i + 16_u64 <= n
-    blk: FixedArray[UInt8, 16] = FixedArray.filled(0_u8)
-    for k in 0...16
-      blk[k] = data.byte_at(i + k.to_u64)
-    end
-    vec = u8x16.from_array(blk)
+    vec = u8x16.load(data.as_ptr, i.to_i64)
     # Any byte <= 0x20 (control char 0x00..0x1F or space 0x20) or == 0x7F (DEL)
     mask_le = (vec <= v_space).bitmask
     mask_del = (vec == v_del).bitmask

@@ -150,8 +150,8 @@ impl BinWriter
 
   pub def write_raw!(bytes: Bytes) -> Result[Unit, frame.WireError]
     try check_grow(bytes.size)
-    for i in 0...bytes.size.to_i64
-      @buf.push!(bytes.byte_at(i.to_u64))
+    if bytes.size > 0_u64
+      @buf.extend_bytes!(bytes)
     end
     Ok(Unit)
   end
@@ -183,9 +183,14 @@ impl BinWriter
   pub def write_u64!(v: UInt64) -> Result[Unit, frame.WireError]
     try check_grow(8_u64)
     b = endian.write_le_u64(v)
-    for i in 0...8
-      @buf.push!(b[i])
-    end
+    @buf.push!(b[0])
+    @buf.push!(b[1])
+    @buf.push!(b[2])
+    @buf.push!(b[3])
+    @buf.push!(b[4])
+    @buf.push!(b[5])
+    @buf.push!(b[6])
+    @buf.push!(b[7])
     Ok(Unit)
   end
 

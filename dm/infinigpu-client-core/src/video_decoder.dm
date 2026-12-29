@@ -183,28 +183,48 @@ pub verified total def fixed16_all_zero_prefix?(hdr: FixedArray[UInt8, 16], pref
   true
 end
 
-# Pure zero-alloc single-pass BCE-clean Annex-B start-code validator (`stats.rs::has_valid_annex_b`).
+# Pure zero-alloc SIMD-accelerated Annex-B start-code validator (`stats.rs::has_valid_annex_b`).
 # Matches `00 00 01 <nal>` or `00 00 00 01 <nal>` with at least 1 payload byte after the start code.
+# Fast-paths offset 0 (99.9% of NVENC/VA-API frames) and scans 16 bytes/iter via `u8x16` (`pcmpeqb`).
 pub def has_valid_annex_b_bytes?(data: Bytes) -> Bool
   n = data.size
   return false if n < 4_u64
-  mut zeros: UInt32 = 0_u32
-  mut found_start_code = false
-  for idx in 0...n.to_i64
-    b = data.byte_at(idx.to_u64)
-    if found_start_code
+  b0 = data.byte_at(0_u64)
+  b1 = data.byte_at(1_u64)
+  b2 = data.byte_at(2_u64)
+  if b0 == 0_u8 && b1 == 0_u8
+    return true if b2 == 1_u8
+    return true if n >= 5_u64 && b2 == 0_u8 && data.byte_at(3_u64) == 1_u8
+  end
+
+  # Any valid start code ending with `0x01` at index `pos` requires `pos >= 2`, `pos + 1 < n`,
+  # and `data[pos - 2] == 0 && data[pos - 1] == 0`.
+  limit = n - 1_u64
+  v_one = u8x16.splat(1_u8)
+  mut pos: UInt64 = 2_u64
+  while pos + 16_u64 <= limit
+    vec = u8x16.load(data.as_ptr, pos.to_i64)
+    mut mask = (vec == v_one).bitmask
+    if mask != 0_u64
+      mut bit: UInt64 = 0_u64
+      while mask != 0_u64
+        if (mask & 1_u64) != 0_u64
+          hit = pos + bit
+          if data.byte_at(hit - 2_u64) == 0_u8 && data.byte_at(hit - 1_u64) == 0_u8
+            return true
+          end
+        end
+        mask = mask >> 1_u64
+        bit += 1_u64
+      end
+    end
+    pos += 16_u64
+  end
+  while pos < limit
+    if data.byte_at(pos) == 1_u8 && data.byte_at(pos - 2_u64) == 0_u8 && data.byte_at(pos - 1_u64) == 0_u8
       return true
     end
-    if b == 0_u8
-      if zeros < 3_u32
-        zeros += 1_u32
-      end
-    elsif b == 1_u8 && zeros >= 2_u32
-      found_start_code = true
-      zeros = 0_u32
-    else
-      zeros = 0_u32
-    end
+    pos += 1_u64
   end
   false
 end

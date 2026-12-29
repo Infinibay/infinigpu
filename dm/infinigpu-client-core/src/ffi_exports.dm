@@ -96,6 +96,7 @@ pub verified total def igpu_client_nv12_full_bt709_bgra(y: UInt8, u: UInt8, v: U
 end
 
 # Scans a raw C byte buffer `[ptr, ptr + len)` for a valid H.264/HEVC Annex-B start code + NAL byte.
+# Fast-paths offset 0 and scans 16 bytes/iter via SSE2 `u8x16` (`pcmpeqb` + `pmovmskb`).
 #[export("igpu_client_has_valid_annex_b")]
 #[extern_c(no_unwind)]
 pub def igpu_client_has_valid_annex_b(ptr: RawPtr, len: UInt64) -> UInt8
@@ -103,26 +104,41 @@ pub def igpu_client_has_valid_annex_b(ptr: RawPtr, len: UInt64) -> UInt8
   b0 = Mem.volatile_read_u8(Ffi.ptr_add(ptr, 0))
   b1 = Mem.volatile_read_u8(Ffi.ptr_add(ptr, 1))
   b2 = Mem.volatile_read_u8(Ffi.ptr_add(ptr, 2))
-  if len >= 5_u64 && b0 == 0_u8 && b1 == 0_u8 && b2 == 0_u8 && Mem.volatile_read_u8(Ffi.ptr_add(ptr, 3)) == 1_u8
-    return 1_u8
+  if b0 == 0_u8 && b1 == 0_u8
+    return 1_u8 if b2 == 1_u8
+    return 1_u8 if len >= 5_u64 && b2 == 0_u8 && Mem.volatile_read_u8(Ffi.ptr_add(ptr, 3)) == 1_u8
   end
-  if b0 == 0_u8 && b1 == 0_u8 && b2 == 1_u8
-    return 1_u8
-  end
-  # Bounded scan up to first 64 KiB for leading padding before Annex-B start code
+  # Bounded SIMD scan up to first 64 KiB for leading padding before Annex-B start code
   scan_max = if len > 65_536_u64 then 65_536_u64 else len end
-  mut i: UInt64 = 0_u64
-  while i + 4_u64 <= scan_max
-    c0 = Mem.volatile_read_u8(Ffi.ptr_add(ptr, i.to_i64))
-    c1 = Mem.volatile_read_u8(Ffi.ptr_add(ptr, (i + 1_u64).to_i64))
-    c2 = Mem.volatile_read_u8(Ffi.ptr_add(ptr, (i + 2_u64).to_i64))
-    if c0 == 0_u8 && c1 == 0_u8 && c2 == 1_u8
+  limit = scan_max - 1_u64
+  v_one = u8x16.splat(1_u8)
+  mut pos: UInt64 = 2_u64
+  while pos + 16_u64 <= limit
+    vec = u8x16.load(ptr, pos.to_i64)
+    mut mask = (vec == v_one).bitmask
+    if mask != 0_u64
+      mut bit: UInt64 = 0_u64
+      while mask != 0_u64
+        if (mask & 1_u64) != 0_u64
+          hit = pos + bit
+          if Mem.volatile_read_u8(Ffi.ptr_add(ptr, (hit - 2_u64).to_i64)) == 0_u8 &&
+             Mem.volatile_read_u8(Ffi.ptr_add(ptr, (hit - 1_u64).to_i64)) == 0_u8
+            return 1_u8
+          end
+        end
+        mask = mask >> 1_u64
+        bit += 1_u64
+      end
+    end
+    pos += 16_u64
+  end
+  while pos < limit
+    if Mem.volatile_read_u8(Ffi.ptr_add(ptr, pos.to_i64)) == 1_u8 &&
+       Mem.volatile_read_u8(Ffi.ptr_add(ptr, (pos - 2_u64).to_i64)) == 0_u8 &&
+       Mem.volatile_read_u8(Ffi.ptr_add(ptr, (pos - 1_u64).to_i64)) == 0_u8
       return 1_u8
     end
-    if i + 5_u64 <= scan_max && c0 == 0_u8 && c1 == 0_u8 && c2 == 0_u8 && Mem.volatile_read_u8(Ffi.ptr_add(ptr, (i + 3_u64).to_i64)) == 1_u8
-      return 1_u8
-    end
-    i += 1_u64
+    pos += 1_u64
   end
   0_u8
 end
