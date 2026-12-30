@@ -1,7 +1,8 @@
 ```text
 InfiniBay Architecture Working Group                            RFC 0001
 Category: Standards Track                                    Version: 1
-Status: Normative                                         December 2026
+Revision: 1.1 (Errata & Operational Diagnostics)          December 2026
+Status: Normative
 ```
 
 # RFC-0001: The InfiniGPU Low-Latency Interactive Streaming Protocol (v1)
@@ -37,6 +38,7 @@ This specification is language-agnostic. Any host or client implementation confo
 13. [Control Plane HTTP/1.1 Interface](#13-control-plane-http11-interface)
 14. [Security Considerations](#14-security-considerations)
 15. [Protocol Conformance and Interoperability Test Matrix](#15-protocol-conformance-and-interoperability-test-matrix)
+16. [Revision History and Errata](#16-revision-history-and-errata)
 
 ---
 
@@ -162,6 +164,12 @@ Endpoints **MUST** validate `payload_len` from the 16-byte header **BEFORE** all
 Standard wire-layer error categories:
 - `InvalidMagic`, `UnsupportedVersion`, `UnknownMsgType`, `PayloadTooLarge`, `Truncated`, `InvalidUtf8`, and `InvalidPayload` (covering cursor dimension/length mismatches, invalid USB slots, invalid codec/enum tags, and malformed framing).
 
+### 3.4 Wire Protocol Version Negotiation and Rejection
+
+- In `IGPU` v1, protocol version negotiation is **strict exact-match** on `FrameHeader.version` (offset `4`, `PROTOCOL_VERSION = 1`). Neither `AuthHello` (`0x01`) nor `AuthAck` (`0x02`) carries a separate JSON `protocol_version` field.
+- When a host receives an initial frame whose `FrameHeader.version != 1`, it **MUST** reject the frame with `UnsupportedVersion(peer_version)`, log the mismatched peer version and peer address unconditionally at **WARN or ERROR** severity, release the connection slot, and close the connection. (A multi-version server **MAY** alternatively emit a v1-framed `AuthAck { ok: false, error }` whose `error` string contains `"version"` or `"unsupported protocol"` before closing.)
+- When a client receives either a frame with `FrameHeader.version != 1` (`UnsupportedVersion(server_version)`) or an `AuthAck { ok: false }` reporting an unsupported protocol version, it **MUST** classify the failure as a **fatal, non-retryable `version_mismatch`** and **MUST NOT** enter an automatic reconnect loop (see Section 13.3 for `--headless-diag` exit code `3`).
+
 ---
 
 ## 4. Authentication, Ticket Formats, Scopes, and Connection URIs
@@ -185,7 +193,8 @@ Client                                                    Host
 ```
 
 - The first frame on any connection **MUST** be `AuthHello` (`0x01`).
-- If authentication or GPU/VRAM session admission fails for any valid `AuthHello` frame (bad signature, expired ticket, replayed `jti`, wrong `vm_id`, disallowed scope, or GPU/VRAM capacity exceeded), the host **MUST** transmit an `AuthAck` (`0x02`) frame with `ok = false` and a descriptive `error` string, log the rejection at warning or error severity (redacting secrets), release the connection slot, and close the connection. Connections exceeding the raw global TCP/TLS connection cap (`128`) **MAY** be closed immediately before reading `AuthHello`.
+- **Graceful `AuthAck` on Valid Framing**: Whenever the initial frame passes 16-byte `FrameHeader` validation (`payload_len <= 16_384`), if the frame is rejected for **any** reason — including unexpected non-`AuthHello` opcode, invalid UTF-8 payload, malformed `AuthHello` JSON, invalid `vm_id`, bad signature, expired ticket, replayed `jti`, wrong `vm_id`, disallowed scope, listener mismatch, or GPU/VRAM capacity exhaustion — the host **MUST** transmit an `AuthAck` (`0x02`, echoing the initial frame's `seq`) with `ok = false` and a descriptive `error` string before releasing the connection slot and closing the connection.
+- **Unconditional Pre-Auth Failure Observability**: Hosts **MUST** log **every** pre-auth failure — including TCP/TLS handshake errors, raw connection-cap (`128`) rejections, wire header/framing errors (`InvalidMagic`, `UnsupportedVersion`, `UnknownMsgType`, `PayloadTooLarge`, `Truncated`, EOF/timeout), non-`AuthHello`/malformed `AuthHello` frames, and authentication/admission rejections — unconditionally at **WARN or ERROR** severity (never suppressed behind `DEBUG` flags), recording the peer address and failure reason while redacting all tickets and tokens. Connections exceeding the raw global TCP/TLS connection cap (`128`) or failing TLS/wire framing **MAY** be closed immediately without transmitting `AuthAck`.
 - **Single-Use Reconnect `session_token`**: On successful `viewer` authentication, the host issues a single-use 32-byte (`64` lowercase hex characters) `session_token` bound to `vm_id` with a `900 s` TTL in `AuthAck.session_token`. On reconnect, a client **MAY** present `AuthHello.session_token` in place of a single-use `ticket`; the host verifies `(session_token, vm_id)` in constant time and atomically consumes the token, issuing a fresh `session_token` in the new `AuthAck`.
 - When a shared signing secret is configured on the host, any development unauthenticated bypass mode **MUST** be unconditionally disabled.
 
@@ -368,6 +377,7 @@ The 16-byte `FrameHeader` and 26-byte video metadata header form a contiguous 42
 
 - **`codec` values**: `0 = PcmS16Le` (signed 16-bit little-endian interleaved PCM), `1 = Opus`.
 - **`flags`**: Reserved in v1; senders **MUST** set `0`.
+- **Live `HAU0` Playback Chunk Cap**: When streaming live `PcmS16Le` playback from `HAU0`, hosts **MUST** align `data` to 4-byte stereo 16-bit frame boundaries (`len % 4 == 0`) and **SHOULD** cap each outbound `AudioPacket` (`0x11`) chunk to **`<= 16_384` bytes** (`16 KiB`, ~85.3 ms at 48 kHz stereo S16LE; fits within a single RFC 8446 16 KiB TLS 1.3 record while providing `> 5x` catch-up headroom per 60 Hz TX tick; see Section 9.2).
 
 ### 6.4 `CursorShape` (`0x12`) — 12-Byte Payload Header
 
@@ -717,7 +727,27 @@ Offset  Size   Field                   Notes
 | `0xE0` | 4B | `cap_format_gen` | Capture format generation counter |
 | `0x100` / `0x140` | 8B / 8B | `cap_write_pos` / `cap_read_pos` | Monotonic byte cursors (64B cache-line separated) |
 
-- Every SPSC read/write chunk **MUST** be aligned down to a 4-byte stereo 16-bit frame boundary (`len - (len % 4)`). The Host **MUST** cap each SPSC drain/write step to `<= 32_768` bytes.
+- **Normative `HAU0` Consumer Synchronization, Overrun Recovery, Format Refresh, and Mute Rules**:
+  1. **Initial Attach Cursor Sync**: Upon opening and validating a `HAU0` mapping (`O_RDWR | O_NOFOLLOW | O_CLOEXEC`, `pb_ring_size in [4_096, 16_777_216]`, `pb_ring_offset >= 4_096`, `pb_ring_offset + pb_ring_size <= file_len`), the Host **MUST** load `pb_format_gen` (`0x30`, Acquire) and `pb_write_pos` (`0x40`, Acquire), and immediately store `pb_read_pos` (`0x80`, Release) = `pb_write_pos - (pb_write_pos % 4)`. This guarantees newly attached or reconnecting viewers start at the live write frontier and never play stale pre-attach ring contents.
+  2. **Dynamic Format Refresh (`pb_format_gen`)**: Before each playback read, the Host **MUST** load `pb_format_gen` (`0x30`, Acquire). If it differs from the cached generation, the Host **MUST** reload `pb_sample_rate` (`0x10`, accepting `8_000..=192_000` Hz, fallback `48_000`) and `pb_channels` (`0x14`, accepting `1..=8`, fallback `2`) and update its cached generation.
+  3. **Cursor Inversion & Ring Overrun Recovery (`hau0_effective_read_pos`)**: On every playback drain, the Host **MUST** load `wpos = pb_write_pos` (Acquire) and `rpos = pb_read_pos` (Acquire) and compute the bounded effective read cursor:
+     ```text
+     keep = 7_680 if pb_ring_size >= 7_680 else 4_096   // 40 ms @ 48 kHz stereo S16LE
+
+     eff_raw = if rpos > wpos:
+                   wpos                                 // cursor inversion / VMM reset
+               else if (wpos - rpos) > pb_ring_size:
+                   wpos - keep                          // producer lapped consumer (overrun)
+               else:
+                   rpos
+
+     eff_rpos = eff_raw - (eff_raw % 4)
+     ```
+     If `eff_rpos != rpos`, the Host **MUST** immediately store `pb_read_pos = eff_rpos` (`Release`) before reading from `(eff_rpos % pb_ring_size)`.
+  4. **Muted Playback Silent Drain (`pb_muted`)**: After computing the clamped chunk length `n > 0`, the Host **MUST** load `pb_muted` (`0x34`, Acquire). When `pb_muted != 0`, the Host **MUST** advance `pb_read_pos = eff_rpos + n` (`Release`) to silently drain the ring (preventing backlog buildup and spurious overrun on unmute) and emit **no** `AudioPacket` (`0x11`).
+  5. **Frame Alignment & Chunk Caps**: Every SPSC read/write chunk **MUST** be aligned down to a 4-byte stereo 16-bit frame boundary (`len - (len % 4)`). The Host **MUST** cap each SPSC drain/write step to **`<= 32_768` bytes** (`HAU0_MAX_CHUNK_BYTES`), and live viewer TX loops **SHOULD** drain outbound playback `AudioPacket` (`0x11`) chunks with a per-tick cap of **`16_384` bytes** (`16 KiB`).
+
+> **Rationale / Failure Modes Prevented**: When a VM runs audio-producing software (e.g., 3D games) before a viewer attaches or across temporary stalls, `pb_write_pos` advances megabytes past `pb_read_pos` (`wpos - rpos >> 128 KiB`). Clamping `avail = min(wpos - rpos, ring_size)` without snapping `pb_read_pos` leaves the consumer permanently lapped behind the producer, reading overwritten wrap-around and concurrently mutated ring bytes — heard by the user as loud continuous static/noise. Snapping `pb_read_pos = wpos` on attach, snapping to `wpos - 7_680` (40 ms) on overrun, silently draining when muted, and using a `16 KiB` (~85.3 ms) outbound chunk cap eliminate lapped static permanently.
 
 ### 9.3 HyperionCtl AF_UNIX NDJSON Protocol (`/run/hyperion/<vm_id>.ctl`)
 
@@ -848,6 +878,23 @@ Offset  Size   Type        Field               Normative Rules
   - `[0..4]` `"HPRS"`, `[4..6]` `msg_type = 5`, `[6..8]` `flags` (`bit 0 = CURSOR_VISIBLE`), `[8..16]` `vm_id_hash`, `[16..24]` `surface_id`, `[24..26]` `width (u16 LE, <= 128)`, `[26..28]` `height (u16 LE, <= 128)`, `[28..30]` `hotspot_x (u16 LE)`, `[30..32]` `hotspot_y (u16 LE)`, `[32..]` `width * height * 4` RGBA8888 bytes (`<= 65_536 B`).
   - `SOCK_SEQPACKET` receivers **MUST** size their receive buffer to at least `65_568` bytes so maximum-sized `128x128` cursor packets are never silently truncated.
 
+### 11.5 Present Modes (`DirectZeroCopy` vs SHM Blit) and Arbiter Transitions
+
+GPU Execution Peers and Streaming Hosts coordinate across three presentation modes:
+
+| Present Mode | Capture Path | CPU Pixel Copies | Typical Use |
+|---|---|---:|---|
+| **`DirectZeroCopy`** | `HPRS` `RegisterSwapchainImage` (`SCM_RIGHTS` FD) + `PresentSlot` -> GPU encoder directly | **0** | Fullscreen/borderless 3D apps, headless Vulkan surfaces, Wayland compositor-on-Helios |
+| **`ReadbackShm`** (SHM blit) | Guest compositor / readback -> `HFB0` shared memory -> Host encoder | 1 (guest/SHM) | Windowed 3D apps composited into the desktop |
+| **`HybridPresent`** *(Default)* | Starts in `ReadbackShm`; auto-promotes to `DirectZeroCopy` on fullscreen and auto-demotes on Alt-Tab / un-fullscreen | 0 fullscreen / 1 windowed | Desktop VMs (Linux & Windows) |
+
+Normative transition and fallback rules:
+1. **Zero-Copy External Memory Import**: On NVIDIA (`0x10DE`), the Host imports the `RegisterSwapchainImage` FD via `cuImportExternalMemory` (`OPAQUE_FD`, falling back to `CUDA_EXT_MEM_DEDICATED`), maps linear (`cuExternalMemoryGetMappedBuffer`) or tiled (`cuExternalMemoryGetMappedMipmappedArray` -> `cuMipmappedArrayGetLevel(0)`) memory, and registers it directly with NVENC (`nvEncRegisterResource`). On AMD/Intel, the Host imports DMA-BUF FDs via VA-API.
+2. **Promotion (`ReadbackShm` -> `DirectZeroCopy`)**: On receiving a `PresentSlot` without `PRESENT_FLAG_DEMOTE_DESKTOP (0x0010)`, the Host acquires/renews the `10_000 ms` `HPRS` desktop arbiter lease for `vm_id`, suspends `HFB0` capture for that VM, and returns `PresentAck(status = 0 OK)`.
+3. **Demotion & Forced IDR (`DirectZeroCopy` -> `ReadbackShm`)**: On `PRESENT_FLAG_DEMOTE_DESKTOP (0x0010)`, `UnregisterSurface`, or `10_000 ms` lease expiry, the Host **MUST** immediately release the `HPRS` lease, resume `HFB0` desktop capture, and **force an IDR keyframe** (`need_idr = true`) on the first resumed desktop frame so viewers transition with zero visual glitch.
+4. **Incompatible Encoder / Import Fallback**: If the active viewer session is running a non-zero-copy encoder (e.g., software fallback) or external-memory import fails, the Host **MUST** fall back cleanly to `HFB0` capture / `PresentAck(status = 1 FALLBACK_STAGING)` rather than stalling the stream.
+5. **Thumbnail Privacy Interaction**: While an `HPRS` `DirectZeroCopy` lease is active for a `vm_id`, `/vm/:id/thumbnail` **MUST** treat guest window geometry as unavailable and return `X-Infinibay-Privacy-Applied: full_fallback` with crisp unblurred pixels (never full-screen blur; see Section 13.1).
+
 ---
 
 ## 12. Multi-Vendor GPU Discovery, Staging Tiers, and Elastic VRAM Budgeting
@@ -881,12 +928,58 @@ The Host exposes an HTTP/1.1 control plane (default TCP `127.0.0.1:9444`).
 |---|---|---|
 | `GET` | `/health` | `200 OK` JSON: `status`, `gpus` (count), `active_sessions` (count), `host_vram_reserve_mb`, `total_vram_usable_mb`, `total_vram_reserved_min_mb`, `total_vram_allocated_current_mb`, `total_vram_burst_free_mb` |
 | `GET` | `/telemetry` | `200 OK` JSON: `gpus` (array), `active_sessions` (array), `encoder_stats`, `attached_bridges` (array), `helios_present` |
-| `GET` / `POST` | `/vm/:id/thumbnail` | Optional JSON `{"width", "height", "privacy_mode": "windows"\|"full"\|"none", "shm_path", "windows": {"screen_width", "screen_height", "reliable", "rects": [{"x", "y", "width", "height", "kind": "app"\|"dock"\|"desktop"\|"unknown", "icon_id"?}], "icons": {"<icon_id>": "<base64 PNG>"}}}` (default `640x360` aspect-fitted within `160..=1280`; default `privacy_mode = "windows"`). Full-screen blur is never applied. In `"windows"` mode, `"app"`/`"unknown"` windows are replaced back-to-front with frosted blue window cards + centered app icons while keeping desktop and `"dock"` pixels crisp; when an active `HPRS` lease owns the VM display, `windows` is omitted, `reliable == false`, or screen dimensions are zero, pixels remain unblurred while returning `X-Infinibay-Privacy-Applied: full_fallback` so callers refresh quickly once geometry arrives (`"full"` and `"none"` return crisp unblurred frames with `X-Infinibay-Privacy-Applied: none`). Returns `200 OK` `image/png` with `X-Infinibay-Frame-Seq`, `X-Infinibay-Privacy-Applied` (`windows`\|`full_fallback`\|`none`), `Cache-Control: no-store` (`404` if no frame). |
+| `GET` | `/diag/gpu-caps` | Zero-PII `200 OK` JSON: `status`, `proto_ver`, `version`, `gpu_count`, `nvenc_available`, `vaapi_available`, `vulkan_available`, `tls_enabled`, `hprs_listening`, `active_sessions`, `attached_bridges`, `total_vram_usable_mb`, `total_vram_allocated_mb` |
+| `POST` | `/diag/active-probe` | Strictly non-destructive isolated invariant check on synthetic `__diag_ephemeral__` (verifies `0 MiB` VRAM reserve/release invariant, zero-reorder GOP/VBV math, `HAU0` 4-byte alignment, even-dimension clamping, and `HPRS` socket presence; **MUST NEVER** touch live VMs). Returns `200 OK` JSON: `ok`, `encoder_backend`, `zero_reorder_ok`, `hprs_socket_ok`, `audio_align_ok`, `input_clamp_ok`, `viewer_vram_zero_ok`, `duration_ms`. |
+| `GET` / `POST` | `/vm/:id/debug-trace` | Bounded Zero-PII per-VM trace ring (`256` entries max per VM, `64` VMs max, TTL clamped `60..=7_200 s`, default `1_800 s`; entries `{ts_ms, category, code, detail_code}` — **MUST NEVER** store tickets, tokens, UUIDs, or PII). `POST` `{"enabled"?: bool, "ttl_sec"?: u32}` -> `{vm_id_registered, enabled, ttl_sec, remaining_sec, entries_count}`. `GET` -> `{enabled, remaining_sec, entries}`. |
+| `GET` / `POST` | `/vm/:id/thumbnail` | Optional JSON `{"width", "height", "privacy_mode": "windows"\|"full"\|"none", "shm_path", "windows": {"screen_width", "screen_height", "reliable", "rects": [{"x", "y", "width", "height", "kind": "app"\|"dock"\|"desktop"\|"unknown", "icon_id"?}], "icons": {"<icon_id>": "<base64 PNG>"}}}` (default `640x360` aspect-fitted within `160..=1280`; default `privacy_mode = "windows"`). Returns `200 OK` `image/png` with `X-Infinibay-Frame-Seq`, `X-Infinibay-Privacy-Applied` (`windows`\|`full_fallback`\|`none`), `Cache-Control: no-store` (`404` if no frame). See Section 13.1 for full normative privacy rules. |
 | `POST` | `/vm/:id/attach` | JSON `{"rfb_addr": "hyperion:<path>" \| "dbus:<path>" \| "<host:port>", "width", "height", "render_node"?, "gpu_index"?}` -> `200 OK` `{"status":"attached", ...}`. SSRF allowlist: `hyperion:` under `/run/hyperion/`, `/tmp/`, or `/var/lib/infinibay/`; `dbus:` under `/tmp/infinigpu-dbus/` or `/run/infinigpu-dbus/`; TCP strictly loopback or RFC1918 (`10/8`, `172.16/12`, `192.168/16`). |
 | `DELETE` | `/vm/:id/attach` | `200 OK` `{"status":"detached", "vm_id", "was_attached"}` |
 | `POST` | `/vm/:id/vram-policy` | JSON `{"vram_min_mb", "vram_max_mb"}` -> `200 OK` `{"status":"updated", "updated_leases", ...}` |
 
-- **Sidecar Namespace Isolation**: In containerized deployments, the Streaming Host **SHOULD** share the orchestrator's isolated PID and network namespaces (never the host PID namespace) so local `SO_PEERCRED` Unix sockets and shared-memory volumes remain accessible without restarting running VMs during streaming host upgrades.
+### 13.1 Desktop Preview Thumbnail and Privacy Contract
+
+1. **Prohibition on Full-Screen Blur**: Hosts **MUST NOT** apply full-screen blur under any `privacy_mode` (`"windows"`, `"full"`, or `"none"`). Both `"full"` and `"none"` return crisp unblurred PNG frames with `X-Infinibay-Privacy-Applied: none`.
+2. **Harbor Blue Privacy Window Cards + Centered PNG Icons (`privacy_mode = "windows"`)**:
+   - When `hprs_active == false` and HyperBus `window_geometry` is present with `reliable == true`, `screen_width > 0`, and `screen_height > 0`, the Host **MUST** render occluded `"app"` and `"unknown"` rectangles back-to-front (capped at `MAX_PRIVACY_RECTS = 128`) as Harbor frosted blue rounded cards while preserving `"desktop"` and `"dock"` pixels crisp via a dock exclusion mask.
+   - Card fill color **MUST** be derived solely from the Harbor base RGB `(17, 27, 46)` (`86%`) blended with the single mean RGB (`14%`) of the occluded rectangle so mathematically **zero spatial pixel detail** leaks from masked windows.
+   - Matching base64-encoded PNG app icons (`MAX_PRIVACY_ICONS = 16`, `<= 16_384` base64 bytes, `<= 262_144` inflated IDAT bytes, `1..=128` px dimensions) are decoded and composited centered inside a rounded badge (`36..=56 px`, icon `20..=32 px`); cards without a matching icon render three subtle placeholder bars. Response header **MUST** be `X-Infinibay-Privacy-Applied: windows`.
+3. **Crisp Geometry-Unavailable Fallback**: Whenever an active `HPRS` `DirectZeroCopy` lease owns the VM display, `windows` is omitted, `reliable == false`, or screen dimensions are zero, pixels **MUST** remain crisp and unblurred while the Host returns `X-Infinibay-Privacy-Applied: full_fallback` so callers refresh quickly once reliable geometry arrives.
+
+### 13.2 Sidecar Namespace Lifecycle and `daemon-meta.json` Heartbeat
+
+- **Sidecar Namespace Isolation & Orphan Hazard**: In containerized deployments, the Streaming Host **SHOULD** share the orchestrator's isolated PID and network namespaces (e.g., `pid: "service:backend"`, `network_mode: "service:backend"`, never the host PID namespace) so local `SO_PEERCRED` Unix sockets and shared-memory volumes remain accessible without restarting running VMs during streaming host upgrades. However, recreating or restarting the parent container destroys its network and PID namespaces and orphans any surviving sidecar in the old dead namespace, causing new viewer connections to fail with opaque TCP resets (`ECONNRESET` / `os error 104`) or unreachable control endpoints. Orchestrators recreating the parent container **MUST** recreate dependent GPU sidecars (`infinigpu-host`, `helios-host`).
+- **Atomic `daemon-meta.json` Heartbeat**: Sidecar hosts **MUST** periodically (every `10_000 ms`) write a Zero-PII JSON heartbeat file to `/run/infinigpu-dbus/daemon-meta.json` (overridable via `INFINIGPU_DAEMON_META_PATH`) using atomic write-and-rename (`<path>.tmp` -> `rename`) containing:
+  ```json
+  {
+    "daemon": "infinigpu-host",
+    "proto_ver": 1,
+    "version": "<host-version>",
+    "netns_inode": 4026532200,
+    "pidns_inode": 4026532199,
+    "fd_count": 18,
+    "gpus": 1,
+    "nvenc": true,
+    "vaapi": false,
+    "tls_enabled": true,
+    "ts_unix": 1767123456
+  }
+  ```
+  where `netns_inode` and `pidns_inode` are parsed from `/proc/self/ns/net` and `/proc/self/ns/pid`, and `fd_count` counts entries in `/proc/self/fd`. Orchestrators and diagnostic collectors **SHOULD** compare `daemon-meta.json`'s `netns_inode` and `pidns_inode` against the parent container's namespace inodes to detect orphaned sidecars immediately.
+
+### 13.3 Client Headless Diagnostic Probe (`--headless-diag`) and Capability Snapshot (`--diag-snapshot`)
+
+Conforming viewer clients / client-core binaries **SHOULD** implement two Zero-PII diagnostic modes for automated troubleshooting and protocol verification:
+
+1. **`--headless-diag` Live Wire Probe**:
+   - **Parameters & Bounds**: `--host <addr>` (default `127.0.0.1`), `--port <1..=65535>` (default `9443`), `--vm <id>`, `--ticket <tok>`, `--frames <1..=120>` (default `10`), `--timeout-ms <500..=30000>` (default `5000`), `--tls`, `--insecure-plaintext`, `--tls-insecure-skip-verify`, `--probe-input`. Non-loopback hosts **MUST** enforce fail-closed TLS unless `--insecure-plaintext` is explicitly supplied.
+   - **Deterministic Exit Codes**:
+     - `0` (`"ok"`): `auth_ok == true` AND `frames_received >= 1` AND `idr_frames >= 1`.
+     - `1` (`"warn"`): `auth_ok == true` AND (`frames_received == 0` OR `idr_frames == 0`).
+     - `2` (`"fail"`): connect/TLS failure, unexpected reset/EOF, or non-version `AuthAck(ok=false)`.
+     - `3` (`"version_mismatch"`): server `FrameHeader.version != 1` (`UnsupportedVersion(server_ver)`) OR `AuthAck(ok=false)` error classified as `version_mismatch`.
+   - **Zero-PII Output Contract**: Emits a single JSON object to stdout containing `status`, `exit_code`, `client_version`, `protocol_version_client`, `protocol_version_server`, `tls_used`, `connect_ms`, `auth_ms`, `auth_ok`, `auth_error_code`, `gpu_name` (printable ASCII `<= 64 B`), `codec`, `width`, `height`, `negotiated_fps`, `ping_rtt_ms`, `frames_received`, `idr_frames`, `has_sps_pps`, `first_frame_ms`, `min_encode_us`, `max_encode_us`, `avg_encode_us`, `measured_fps`, `audio_packets`, `cursor_updates`, `input_probe_sent`, and `elapsed_ms`. `auth_error_code` **MUST** map to a closed vocabulary (`version_mismatch`, `expired_ticket`, `replay_detected`, `scope_denied`, `vm_mismatch`, `gpu_capacity`, `invalid_ticket`, `auth_rejected`, `connect_failed`, `auth_reset`) and **MUST NEVER** echo raw server error text, tickets, VM IDs, or hostnames.
+2. **`--diag-snapshot` Offline Capability Snapshot**:
+   - Emits a Zero-PII JSON object (`client_type`, `client_version`, `protocol_version`, `decoder_backend`, `hwdec_active`, `cuvid_pipe_enabled`, `pacer_wired`, `trapped_frames`, `p_frame_drops`, `audio_stereo_aligned`, `abi_version_hex`, `self_test_ok`) to stdout and exits `0` when `self_test_ok == true`, else `1`.
 
 ---
 
@@ -915,5 +1008,16 @@ Any conforming host, client, or VMM implementation **MUST** pass the following p
 | **T7** | Pacing & Zero P-Drop | Early-arriving guest frames within 25% of `frame_iv_us` encode immediately without phase drift; pending frames never sleep a flat `16 ms`; client never drops compressed P-frames on queue depth `< 64`. |
 | **T8** | SHM & Lock-Free VMM | `HFB0` double-buffer slots remain bit-exact under dirty-rect union; `frame_ready` wakes host in `< 1 ms`; guest disk `fdatasync`/`fsync` does not stall `HFB0` frame gaps (`> 100 ms` gaps = 0 during steady UI animation). |
 | **T9** | Pointer Visibility | Over a connected canvas without a native custom cursor bitmap (e.g., Windows framebuffer cursor), `hide_local_cursor == true` and `use_default_arrow == false`; over UI chrome or disconnected, `hide_local_cursor == false` and `use_default_arrow == true`. |
-| **T10** | HPRS Zero-Copy | `RegisterSwapchainImage` (168B + `SCM_RIGHTS` FD) -> `PresentSlot` (64B) -> `PresentAck` (48B, `status = 0`) completes with `SO_PEERCRED` enforcement and falls back cleanly on `DEMOTE_DESKTOP` or 10 s lease expiry. |
+| **T10** | HPRS Zero-Copy | `RegisterSwapchainImage` (168B + `SCM_RIGHTS` FD) -> `PresentSlot` (64B) -> `PresentAck` (48B, `status = 0`) completes with `SO_PEERCRED` enforcement, transitions cleanly between `DirectZeroCopy` and `ReadbackShm`, and forces an IDR keyframe on `DEMOTE_DESKTOP` or 10 s lease expiry. |
 | **T11** | Multi-GPU & Hygiene | Zero link-time GPU vendor dependencies; hybrid non-NVIDIA GPUs route to VA-API/SW (never NVENC); zero leaked `.ctl`/SHM/socket file descriptors and zero host GPU kernel faults (`Xid`). |
+| **T12** | HAU0 Audio Sync & Overrun | Attaching to an active `HAU0` ring snaps `pb_read_pos = pb_write_pos - (pb_write_pos % 4)`; cursor inversion snaps to `wpos`; overrun (`wpos - rpos > ring_size`) snaps to `wpos - 7_680` (40 ms @ 48 kHz stereo S16LE, or `4_096` if smaller) aligned mod 4; `pb_format_gen` reloads rate/channels; `pb_muted != 0` silently drains without emitting `AudioPacket`; outbound chunks stay `<= 16_384 B` and 4-byte aligned. |
+| **T13** | Diagnostics, Version & Privacy | All pre-auth rejections log unconditionally at WARN/ERROR and emit `AuthAck { ok: false }` whenever framing is valid; `--headless-diag` exits `3` on wire/AuthAck version mismatch and emits strictly Zero-PII JSON; `daemon-meta.json` publishes live `netns_inode`/`pidns_inode`; `/diag/active-probe` verifies `0 MiB` ephemeral VRAM; `/vm/:id/thumbnail` renders Harbor blue cards + PNG icons with zero full-screen blur. |
+
+---
+
+## 16. Revision History and Errata
+
+| Revision | Date | Summary of Normative Changes |
+|---|---|---|
+| **1.0** | Dec 2026 | Initial RFC-0001 normative specification covering `IGPU` v1 wire framing, 28 opcodes, zero-reorder VUI, TX pacing, `HFB0`/`HAU0`/HyperionCtl, pointer state machine, `HPRS` v1, multi-GPU staging, and HTTP control plane. |
+| **1.1** | Dec 30, 2026 | Closed four gaps/errata uncovered by live debugging and automated Zero-PII diagnostics: **(1)** Added normative `HAU0` attach sync (`rpos = wpos`), overrun recovery (`hau0_effective_read_pos` snap to `wpos - 7_680`), `pb_format_gen` reload, `pb_muted` silent drain, and `16 KiB` outbound `AudioPacket` chunk cap (§6.3, §9.2, T12). **(2)** Mandated unconditional WARN/ERROR pre-auth logging, graceful `AuthAck { ok: false }` on all validly-framed initial failures, sidecar `netns`/`pidns` orphan lifecycle rules + atomic `daemon-meta.json` heartbeat, and Zero-PII `/diag/gpu-caps`, `/diag/active-probe`, and `/vm/:id/debug-trace` endpoints (§4.1, §13, §13.2, T13). **(3)** Codified strict v1 wire version rejection semantics and the `--headless-diag` (exit code `3` on version mismatch) / `--diag-snapshot` Zero-PII diagnostic contract (§3.4, §13.3, T13). **(4)** Codified `HPRS` `DirectZeroCopy` vs `ReadbackShm`/`HybridPresent` arbiter transitions (forced IDR on demotion) and normative Harbor blue window-card privacy thumbnail rules with strict prohibition on full-screen blur (§11.5, §13.1, T10, T13). |
