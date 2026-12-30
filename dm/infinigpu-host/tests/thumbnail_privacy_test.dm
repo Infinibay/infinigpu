@@ -270,22 +270,27 @@ def test_harbor_privacy_cards_icons_dock_and_fail_closed!
   c_off = (92 * w + 160) * 3
   assert(rgb_ic[c_off + 1] > 200_u8 && rgb_ic[c_off] < 40_u8 && rgb_ic[c_off + 2] < 120_u8, "icon center mismatch")
 
-  # 3. Fail-closed full_fallback (missing windows, reliable=false, hprs_active=true) + 3-pass blur strength
+  # 3. Missing/unreliable/HPRS geometry returns `full_fallback` with ZERO full-screen blur (crisp frame, fast caller refresh)
   mut rgb_fb1 = make_checkerboard_rgb(240, 135)
+  pre_fb1 = region_luma_variance(rgb_fb1, 240, 5, 5, 50, 50)
   a1 = priv.apply_privacy_rgb!(mut rgb_fb1, 240_u64, 135_u64, priv.PrivacyMode::Windows, None, false)
   test.eq!(priv.privacy_applied_header(a1), "full_fallback")
   fb1_var = region_luma_variance(rgb_fb1, 240, 5, 5, 50, 50)
-  assert(fb1_var < 200.0, "fb1_var too high")
+  assert(fb1_var - pre_fb1 < 0.0001 && pre_fb1 - fb1_var < 0.0001, "expected zero blur on full_fallback")
 
   unrel_json = r#"{"screen_width":1920,"screen_height":1080,"reliable":false,"rects":[]}"#
   mut rgb_fb2 = make_checkerboard_rgb(240, 135)
   a2 = priv.apply_privacy_rgb!(mut rgb_fb2, 240_u64, 135_u64, priv.PrivacyMode::Windows, priv.parse_window_geometry_json(unrel_json), false)
   test.eq!(priv.privacy_applied_header(a2), "full_fallback")
+  fb2_var = region_luma_variance(rgb_fb2, 240, 5, 5, 50, 50)
+  assert(fb2_var - pre_fb1 < 0.0001 && pre_fb1 - fb2_var < 0.0001)
 
   rel_empty_json = r#"{"screen_width":1920,"screen_height":1080,"reliable":true,"rects":[]}"#
   mut rgb_fb3 = make_checkerboard_rgb(240, 135)
   a3 = priv.apply_privacy_rgb!(mut rgb_fb3, 240_u64, 135_u64, priv.PrivacyMode::Windows, priv.parse_window_geometry_json(rel_empty_json), true)
   test.eq!(priv.privacy_applied_header(a3), "full_fallback")
+  fb3_var = region_luma_variance(rgb_fb3, 240, 5, 5, 50, 50)
+  assert(fb3_var - pre_fb1 < 0.0001 && pre_fb1 - fb3_var < 0.0001)
 
   # Clean desktop (reliable=true, 0 app windows, hprs_active=false) -> windows mode, wallpaper untouched
   mut rgb_clean = make_checkerboard_rgb(240, 135)
@@ -310,17 +315,21 @@ def test_harbor_privacy_cards_icons_dock_and_fail_closed!
     assert(false, "hostile_json parse failed")
   end
 
-  # Direct box_blur_3pass_rgb! + Full & None modes
+  # Full & None modes both return crisp unblurred images (`none`) — zero full-screen blur anywhere!
   mut rgb_full = make_checkerboard_rgb(240, 135)
   a_full = priv.apply_privacy_rgb!(mut rgb_full, 240_u64, 135_u64, priv.PrivacyMode::Full, None, false)
-  test.eq!(priv.privacy_applied_header(a_full), "full")
-  full_var = region_luma_variance(rgb_full, 240, 10, 10, 60, 60)
-  assert(full_var < 200.0, "full_var too high")
+  test.eq!(priv.privacy_applied_header(a_full), "none")
+  full_var = region_luma_variance(rgb_full, 240, 5, 5, 50, 50)
+  assert(full_var - pre_clean < 0.0001 && pre_clean - full_var < 0.0001, "expected zero blur on Full mode")
   mut rgb_none = make_checkerboard_rgb(240, 135)
   a_none = priv.apply_privacy_rgb!(mut rgb_none, 240_u64, 135_u64, priv.PrivacyMode::None, None, false)
   test.eq!(priv.privacy_applied_header(a_none), "none")
   none_var = region_luma_variance(rgb_none, 240, 5, 5, 50, 50)
   assert(none_var - pre_clean < 0.0001 && pre_clean - none_var < 0.0001)
+  # Standalone box_blur_3pass_rgb! helper still directly verified
+  mut rgb_blur_u = make_checkerboard_rgb(240, 135)
+  priv.box_blur_3pass_rgb!(mut rgb_blur_u, 240_u64, 135_u64)
+  assert(region_luma_variance(rgb_blur_u, 240, 10, 10, 60, 60) < 200.0)
 end
 
 def test_http_thumbnail_privacy_end_to_end!
@@ -383,11 +392,11 @@ def test_http_thumbnail_privacy_end_to_end!
   test.eq!(r_hprs.status_code, 200)
   assert(r_hprs.extra_headers.contains?("X-Infinibay-Privacy-Applied: full_fallback\r\n"))
 
-  # D. Direct render_thumbnail_png_with_privacy + PNG round-trip decode check on 64x64
+  # D. Direct render_thumbnail_png_with_privacy + PNG round-trip check (zero full-screen blur!)
   match thumb.render_thumbnail_png_with_privacy(bgra.as_bytes, w.to_u16, h.to_u16, false, 160_u16, 160_u16, priv.PrivacyMode::Full, None, false)
   when Ok((png_b, app))
     assert(png_b.size > 100_u64 && png_b[0] == 137_u8 && png_b[1] == 80_u8)
-    test.eq!(priv.privacy_applied_header(app), "full")
+    test.eq!(priv.privacy_applied_header(app), "none")
   when Err(e)
     assert(false, "render_thumbnail_png_with_privacy failed: #{e}")
   end

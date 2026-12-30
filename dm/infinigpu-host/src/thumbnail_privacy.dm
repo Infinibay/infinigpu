@@ -1,8 +1,8 @@
-# InfiniGPU Host — Harbor Frosted Blue Privacy Window Cards & 3-Pass Separable Box Blur
-# Owns:    `WindowGeometry` JSON parser, fail-closed policy, Harbor frosted cards + icons, O(1) 3-pass blur.
+# InfiniGPU Host — Harbor Frosted Blue Privacy Window Cards & Centered App Icon Compositor
+# Owns:    `WindowGeometry` JSON parser, window-card privacy policy, Harbor blue cards + icons, dock mask.
 # Flow:    control_http -> thumbnail_png -> thumbnail_privacy.apply_privacy_rgb! -> PrivacyApplied header
-# Failure: Fails closed to 3-pass `FullFallback` whenever `hprs_active`, missing/unreliable geometry, or 0 dims.
-# Debug:   Inspect `X-Infinibay-Privacy-Applied` (`windows` | `full` | `full_fallback` | `none`) on `/vm/:id/thumbnail`.
+# Failure: Zero full-screen blur; signals `full_fallback` (crisp frame, fast caller retry) when geometry unavailable/HPRS active.
+# Debug:   Inspect `X-Infinibay-Privacy-Applied` (`windows` | `full_fallback` | `none`) on `/vm/:id/thumbnail`.
 
 module InfiniGpuHostThumbnailPrivacy
 
@@ -557,8 +557,8 @@ pub def apply_privacy_rgb!(
   when PrivacyMode::None
     return PrivacyApplied::None
   when PrivacyMode::Full
-    box_blur_3pass_rgb!(mut rgb, w, h)
-    return PrivacyApplied::Full
+    # Product policy: zero full-screen blur anywhere; return crisp frame.
+    return PrivacyApplied::None
   when PrivacyMode::Windows
     has_w = windows_opt.some?
     (rel, sw, sh) = match windows_opt
@@ -566,12 +566,12 @@ pub def apply_privacy_rgb!(
     when None    then (false, 0_u32, 0_u32)
     end
     if privacy_should_fail_closed?(hprs_active, has_w, rel, sw, sh)
-      box_blur_3pass_rgb!(mut rgb, w, h)
+      # Zero full-screen blur: keep pixels crisp while signaling `full_fallback` so callers refresh quickly.
       return PrivacyApplied::FullFallback
     end
     geo = match windows_opt
     when Some(g) then g
-    when None    then box_blur_3pass_rgb!(mut rgb, w, h); return PrivacyApplied::FullFallback
+    when None    then return PrivacyApplied::FullFallback
     end
     dw = w.to_i64; dh = h.to_i64
     (dock_mask, any_visible_app) = build_dock_and_app_presence(geo, dw, dh)

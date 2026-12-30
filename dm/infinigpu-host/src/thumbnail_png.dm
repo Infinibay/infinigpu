@@ -213,9 +213,9 @@ def encode_png_rgb24(rgb: Array[UInt8], dw: UInt16, dh: UInt16) -> Array[UInt8]
   png
 end
 
-# Encodes BGRA/RGBA source pixels into an aspect-fitted `image/png` thumbnail with full Harbor
-# frosted privacy window cards + app icons (`PrivacyMode::Windows`), 3-pass blur (`Full`/`FullFallback`),
-# or unblurred (`None`), returning `(png_bytes, privacy_applied)`.
+# Encodes BGRA/RGBA source pixels into an aspect-fitted `image/png` thumbnail with Harbor
+# frosted blue privacy window cards + app icons (`PrivacyMode::Windows`, zero full-screen blur),
+# returning `(png_bytes, privacy_applied)`.
 pub def render_thumbnail_png_with_privacy(
   src_pixels: Bytes,
   src_w: UInt16,
@@ -237,8 +237,7 @@ pub def render_thumbnail_png_with_privacy(
   Ok((encode_png_rgb24(rgb, dw, dh), applied))
 end
 
-# Encodes BGRA/RGBA source pixels into a downscaled `image/png` thumbnail (`160..=1280`),
-# optionally applying the 3-pass separable privacy box blur (`full_blur = true`).
+# Encodes BGRA/RGBA source pixels into a crisp downscaled `image/png` thumbnail (`160..=1280`, zero full-screen blur).
 pub def render_thumbnail_png(
   src_pixels: Bytes,
   src_w: UInt16,
@@ -246,7 +245,7 @@ pub def render_thumbnail_png(
   is_rgba: Bool,
   req_w: UInt16,
   req_h: UInt16,
-  full_blur: Bool
+  _full_blur: Bool
 ) -> Result[Array[UInt8], String]
   return Err("invalid source dimensions") if src_w == 0_u16 || src_h == 0_u16 || src_w > 7680_u16 || src_h > 4320_u16
   expected_src = src_w.to_u64 * src_h.to_u64 * 4_u64
@@ -254,9 +253,6 @@ pub def render_thumbnail_png(
 
   dw = thumb_dim_clamp(req_w, THUMB_DEFAULT_W)
   dh = thumb_dim_clamp(req_h, THUMB_DEFAULT_H)
-  mut rgb = downscale_to_rgb24(src_pixels, src_w, src_h, is_rgba, dw, dh)
-  if full_blur
-    priv.box_blur_3pass_rgb!(mut rgb, dw.to_u64, dh.to_u64)
-  end
+  rgb = downscale_to_rgb24(src_pixels, src_w, src_h, is_rgba, dw, dh)
   Ok(encode_png_rgb24(rgb, dw, dh))
 end
