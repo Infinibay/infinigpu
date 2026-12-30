@@ -273,7 +273,7 @@ impl ViewerLivePipeline
 
   pub def poll_audio_frame!(mut sess: sauth.StreamSession, now_us: UInt64) -> Option[messages.Frame]
     return None if !@hau0.active?
-    pcm = @hau0.read_playback_pcm!(8192_u64)
+    pcm = @hau0.read_playback_pcm!(16384_u64)
     return None if pcm.size == 0_u64
     pkt = messages.AudioPacket.new(
       codec: frame.AudioCodec::PcmS16Le, channels: @hau0.pb_channels,

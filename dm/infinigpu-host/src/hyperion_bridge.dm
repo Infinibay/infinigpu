@@ -55,6 +55,8 @@ pub const HAU0_OFF_PB_SAMPLE_RATE: UInt64 = 0x10_u64
 pub const HAU0_OFF_PB_CHANNELS: UInt64 = 0x14_u64
 pub const HAU0_OFF_PB_RING_OFFSET: UInt64 = 0x20_u64
 pub const HAU0_OFF_PB_RING_SIZE: UInt64 = 0x28_u64
+pub const HAU0_OFF_PB_FORMAT_GEN: UInt64 = 0x30_u64
+pub const HAU0_OFF_PB_MUTED: UInt64 = 0x34_u64
 pub const HAU0_OFF_PB_WRITE_POS: UInt64 = 0x40_u64
 pub const HAU0_OFF_PB_READ_POS: UInt64 = 0x80_u64
 pub const HAU0_OFF_CAP_SAMPLE_RATE: UInt64 = 0xC0_u64
@@ -81,6 +83,25 @@ pub verified total def hfb0_slot_bounds_ok?(
 
   needed = stride * height.to_u64
   slot_offset >= 4096_u64 && slot_offset <= file_len && needed <= file_len - slot_offset
+end
+
+pub verified total def hau0_effective_read_pos(
+  write_pos: UInt64,
+  read_pos: UInt64,
+  ring_size: UInt64
+) -> res: UInt64
+  requires ring_size >= 4096_u64 && ring_size <= 16_777_216_u64
+  ensures  res <= write_pos
+  ensures  write_pos - res <= ring_size
+
+  if read_pos > write_pos
+    write_pos
+  elsif write_pos - read_pos > ring_size
+    keep = if ring_size >= 7680_u64 then 7680_u64 else 4096_u64 end
+    write_pos - keep
+  else
+    read_pos
+  end
 end
 
 pub verified total def hau0_ring_available(write_pos: UInt64, read_pos: UInt64, ring_size: UInt64) -> res: UInt64
@@ -375,6 +396,7 @@ pub struct MappedHau0
   pb_ring_size: UInt64
   pb_sample_rate: UInt32
   pb_channels: UInt8
+  pb_format_gen: UInt32
   cap_ring_offset: UInt64
   cap_ring_size: UInt64
 end
@@ -390,7 +412,7 @@ impl MappedHau0
     MappedHau0.new(
       base: Ffi.null, map_len: 0_u64, fd: -1_i32, pb_ring_offset: 0_u64,
       pb_ring_size: 0_u64, pb_sample_rate: 48_000_u32, pb_channels: 2_u8,
-      cap_ring_offset: 0_u64, cap_ring_size: 0_u64
+      pb_format_gen: 0_u32, cap_ring_offset: 0_u64, cap_ring_size: 0_u64
     )
   end
 
@@ -434,25 +456,50 @@ impl MappedHau0
     eff_ch = if pb_ch >= 1_u32 && pb_ch <= 8_u32 then pb_ch.to_u8 else 2_u8 end
     eff_cap_off = if cap_sz >= 4096_u64 && cap_sz <= 16_777_216_u64 && cap_off >= 4096_u64 && cap_off <= len_u64 && cap_sz <= len_u64 - cap_off then cap_off else 0_u64 end
     eff_cap_sz = if eff_cap_off > 0_u64 then cap_sz else 0_u64 end
+    base_u64 = ffi.ptr_to_u64(base)
+    pb_fgen = Atomic.load_i32_acquire(base_u64 + HAU0_OFF_PB_FORMAT_GEN).to_u32
+    cur_wpos = Atomic.load_u64_acquire(base_u64 + HAU0_OFF_PB_WRITE_POS)
+    Atomic.store_u64_release(base_u64 + HAU0_OFF_PB_READ_POS, cur_wpos - (cur_wpos % 4_u64))
     Ok(MappedHau0.new(
       base: base, map_len: len_u64, fd: fd, pb_ring_offset: pb_off, pb_ring_size: pb_sz,
-      pb_sample_rate: eff_sr, pb_channels: eff_ch, cap_ring_offset: eff_cap_off, cap_ring_size: eff_cap_sz
+      pb_sample_rate: eff_sr, pb_channels: eff_ch, pb_format_gen: pb_fgen,
+      cap_ring_offset: eff_cap_off, cap_ring_size: eff_cap_sz
     ))
   end
 
   pub def read_playback_pcm!(max_bytes: UInt64) -> Array[UInt8]
     return Array[UInt8].new if ffi.null?(@base) || @pb_ring_size < 4096_u64 || @pb_ring_size > 16_777_216_u64
     base_u64 = ffi.ptr_to_u64(@base)
+    fgen = Atomic.load_i32_acquire(base_u64 + HAU0_OFF_PB_FORMAT_GEN).to_u32
+    if fgen != @pb_format_gen
+      sr = trusted(reason: "read refreshed HAU0 pb_sample_rate") do ffi.read_u32(@base, HAU0_OFF_PB_SAMPLE_RATE) end
+      ch = trusted(reason: "read refreshed HAU0 pb_channels") do ffi.read_u32(@base, HAU0_OFF_PB_CHANNELS) end
+      if sr >= 8000_u32 && sr <= 192_000_u32 then @pb_sample_rate = sr end
+      if ch >= 1_u32 && ch <= 8_u32 then @pb_channels = ch.to_u8 end
+      @pb_format_gen = fgen
+    end
     wpos = Atomic.load_u64_acquire(base_u64 + HAU0_OFF_PB_WRITE_POS)
     rpos = Atomic.load_u64_acquire(base_u64 + HAU0_OFF_PB_READ_POS)
-    avail = hau0_ring_available(wpos, rpos, @pb_ring_size)
+    eff_raw = hau0_effective_read_pos(wpos, rpos, @pb_ring_size)
+    eff_rpos = eff_raw - (eff_raw % 4_u64)
+    if eff_rpos != rpos
+      Atomic.store_u64_release(base_u64 + HAU0_OFF_PB_READ_POS, eff_rpos)
+    end
+    avail_raw = wpos - eff_rpos
+    avail = if avail_raw > @pb_ring_size then @pb_ring_size else avail_raw end
     lim = if max_bytes < 4_u64 then 4_u64 elsif max_bytes > HAU0_MAX_CHUNK_BYTES then HAU0_MAX_CHUNK_BYTES else max_bytes end
     n = hau0_chunk_clamp(avail, lim)
     return Array[UInt8].new if n == 0_u64
 
+    muted = Atomic.load_i32_acquire(base_u64 + HAU0_OFF_PB_MUTED).to_u32
+    if muted != 0_u32
+      Atomic.store_u64_release(base_u64 + HAU0_OFF_PB_READ_POS, eff_rpos + n)
+      return Array[UInt8].new
+    end
+
     mut pcm = Array[UInt8].with_capacity(n)
     pcm.resize!(n)
-    start_off = rpos % @pb_ring_size
+    start_off = eff_rpos % @pb_ring_size
     first = if start_off + n <= @pb_ring_size then n else @pb_ring_size - start_off end
     second = n - first
     trusted(reason: "bounded wrap-safe read from validated HAU0 playback ring") do
@@ -461,7 +508,7 @@ impl MappedHau0
         ffi.memmove!(ffi.ptr_add(pcm.as_mut_ptr, first), ffi.ptr_add(@base, @pb_ring_offset), second)
       end
     end
-    Atomic.store_u64_release(base_u64 + HAU0_OFF_PB_READ_POS, rpos + n)
+    Atomic.store_u64_release(base_u64 + HAU0_OFF_PB_READ_POS, eff_rpos + n)
     pcm
   end
 

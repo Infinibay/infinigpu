@@ -380,7 +380,7 @@ def tx_poll_audio_and_usb!(
     mut pb_sr: UInt32 = 48_000_u32
     hau0_lock.lock! do |mut au|
       if au.active?
-        pcm = au.read_playback_pcm!(8192_u64)
+        pcm = au.read_playback_pcm!(16384_u64)
         pb_ch = au.pb_channels; pb_sr = au.pb_sample_rate
       end
     end

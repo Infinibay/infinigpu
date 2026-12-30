@@ -521,13 +521,17 @@ def test_live_hau0_audio_spsc!
   assert(hyp.hau0_ring_available(5000_u64, 1000_u64, 4096_u64) == 4000_u64)
   assert(hyp.hau0_ring_free(5000_u64, 1000_u64, 4096_u64) == 96_u64)
   assert(hyp.hau0_chunk_clamp(1003_u64, 4096_u64) == 1000_u64)
+  assert(hyp.hau0_effective_read_pos(5000_u64, 1000_u64, 4096_u64) == 1000_u64)
+  assert(hyp.hau0_effective_read_pos(1_203_767_528_u64, 384_571_460_u64, 131_072_u64) == 1_203_767_528_u64 - 7680_u64)
+  assert(hyp.hau0_effective_read_pos(20_000_u64, 0_u64, 4096_u64) == 20_000_u64 - 4096_u64)
+  assert(hyp.hau0_effective_read_pos(1024_u64, 50_000_u64, 131_072_u64) == 1024_u64)
 
   au_path = "/tmp/test-igpu-dm-hau0.audio"
   pb_off: UInt64 = 4096_u64
-  pb_sz: UInt64 = 4096_u64
-  cap_off: UInt64 = 8192_u64
+  pb_sz: UInt64 = 131_072_u64
+  cap_off: UInt64 = pb_off + pb_sz
   cap_sz: UInt64 = 4096_u64
-  total: UInt64 = 12_288_u64
+  total: UInt64 = cap_off + cap_sz
 
   mut buf = Array[UInt8].with_capacity(total)
   buf.resize!(total)
@@ -537,23 +541,17 @@ def test_live_hau0_audio_spsc!
   write_le32!(mut buf, hyp.HAU0_OFF_PB_CHANNELS, 2_u32)
   write_le64!(mut buf, hyp.HAU0_OFF_PB_RING_OFFSET, pb_off)
   write_le64!(mut buf, hyp.HAU0_OFF_PB_RING_SIZE, pb_sz)
-  write_le64!(mut buf, hyp.HAU0_OFF_PB_WRITE_POS, 4100_u64)
-  write_le64!(mut buf, hyp.HAU0_OFF_PB_READ_POS, 4092_u64)
+  write_le32!(mut buf, hyp.HAU0_OFF_PB_FORMAT_GEN, 1_u32)
+  write_le32!(mut buf, hyp.HAU0_OFF_PB_MUTED, 0_u32)
+  # Start with stale rpos=0 while producer is already at wpos=1_000_000!
+  write_le64!(mut buf, hyp.HAU0_OFF_PB_WRITE_POS, 1_000_000_u64)
+  write_le64!(mut buf, hyp.HAU0_OFF_PB_READ_POS, 0_u64)
   write_le32!(mut buf, hyp.HAU0_OFF_CAP_SAMPLE_RATE, 48_000_u32)
   write_le32!(mut buf, hyp.HAU0_OFF_CAP_CHANNELS, 1_u32)
   write_le64!(mut buf, hyp.HAU0_OFF_CAP_RING_OFFSET, cap_off)
   write_le64!(mut buf, hyp.HAU0_OFF_CAP_RING_SIZE, cap_sz)
   write_le64!(mut buf, hyp.HAU0_OFF_CAP_WRITE_POS, 4092_u64)
   write_le64!(mut buf, hyp.HAU0_OFF_CAP_READ_POS, 4092_u64)
-
-  buf[(pb_off + 4092_u64).to_i64] = 0x11_u8
-  buf[(pb_off + 4093_u64).to_i64] = 0x22_u8
-  buf[(pb_off + 4094_u64).to_i64] = 0x33_u8
-  buf[(pb_off + 4095_u64).to_i64] = 0x44_u8
-  buf[(pb_off + 0_u64).to_i64] = 0x55_u8
-  buf[(pb_off + 1_u64).to_i64] = 0x66_u8
-  buf[(pb_off + 2_u64).to_i64] = 0x77_u8
-  buf[(pb_off + 3_u64).to_i64] = 0x88_u8
   _ = fs.write_bytes(au_path, buf.as_bytes)
 
   mut empty_au = hyp.MappedHau0.empty
@@ -566,9 +564,71 @@ def test_live_hau0_audio_spsc!
   end
   assert(au.active? && au.pb_sample_rate == 48_000_u32 && au.pb_channels == 2_u8)
 
+  # 1. open_rw MUST snap stale rpos=0 up to live wpos=1_000_000 immediately (0 stale bytes)
+  base_u64 = ffi.ptr_to_u64(au.base)
+  assert(Atomic.load_u64_acquire(base_u64 + hyp.HAU0_OFF_PB_READ_POS) == 1_000_000_u64)
+  assert(au.read_playback_pcm!(16384_u64).size == 0_u64)
+
+  # 2. Wrap-around contiguous read across the 131_072 ring boundary
+  wrap_rpos: UInt64 = pb_sz - 4_u64
+  wrap_wpos: UInt64 = pb_sz + 4_u64
+  trusted(reason: "write wrap-around test PCM into mapped HAU0 test ring") do
+    ffi.write_u8!(au.base, pb_off + pb_sz - 4_u64, 0x11_u8)
+    ffi.write_u8!(au.base, pb_off + pb_sz - 3_u64, 0x22_u8)
+    ffi.write_u8!(au.base, pb_off + pb_sz - 2_u64, 0x33_u8)
+    ffi.write_u8!(au.base, pb_off + pb_sz - 1_u64, 0x44_u8)
+    ffi.write_u8!(au.base, pb_off + 0_u64, 0x55_u8)
+    ffi.write_u8!(au.base, pb_off + 1_u64, 0x66_u8)
+    ffi.write_u8!(au.base, pb_off + 2_u64, 0x77_u8)
+    ffi.write_u8!(au.base, pb_off + 3_u64, 0x88_u8)
+  end
+  Atomic.store_u64_release(base_u64 + hyp.HAU0_OFF_PB_READ_POS, wrap_rpos)
+  Atomic.store_u64_release(base_u64 + hyp.HAU0_OFF_PB_WRITE_POS, wrap_wpos)
   pcm = au.read_playback_pcm!(1024_u64)
   assert(pcm.size == 8_u64 && pcm[0] == 0x11_u8 && pcm[4] == 0x55_u8 && pcm[7] == 0x88_u8)
+  assert(Atomic.load_u64_acquire(base_u64 + hyp.HAU0_OFF_PB_READ_POS) == wrap_wpos)
   assert(au.read_playback_pcm!(1024_u64).size == 0_u64)
+
+  # 3. Overrun recovery (exact Quasimorph bug: wpos=1_203_767_528, rpos=384_571_460, ring=131_072)
+  overrun_wpos: UInt64 = 1_203_767_528_u64
+  overrun_rpos: UInt64 = 384_571_460_u64
+  fresh_start: UInt64 = overrun_wpos - 7680_u64
+  stale_off: UInt64 = overrun_rpos % pb_sz
+  trusted(reason: "seed poison at stale rpos and distinct fresh PCM at live tail [wpos-7680..wpos)") do
+    for pi in 0_u64...64_u64
+      ffi.write_u8!(au.base, pb_off + ((stale_off + pi) % pb_sz), 0xEE_u8)
+    end
+    for fi in 0_u64...7680_u64
+      ffi.write_u8!(au.base, pb_off + ((fresh_start + fi) % pb_sz), ((fi % 251_u64) + 1_u64).to_u8)
+    end
+  end
+  Atomic.store_u64_release(base_u64 + hyp.HAU0_OFF_PB_READ_POS, overrun_rpos)
+  Atomic.store_u64_release(base_u64 + hyp.HAU0_OFF_PB_WRITE_POS, overrun_wpos)
+  overrun_pcm = au.read_playback_pcm!(16384_u64)
+  assert(overrun_pcm.size == 7680_u64)
+  assert(overrun_pcm[0] == 1_u8 && overrun_pcm[1] == 2_u8 && overrun_pcm[7679] == ((7679_u64 % 251_u64) + 1_u64).to_u8)
+  assert(Atomic.load_u64_acquire(base_u64 + hyp.HAU0_OFF_PB_READ_POS) == overrun_wpos)
+
+  # 4. Warm reboot ring reset (wpos < rpos) snaps cleanly to wpos with 0 bytes & no underflow
+  Atomic.store_u64_release(base_u64 + hyp.HAU0_OFF_PB_WRITE_POS, 2048_u64)
+  assert(au.read_playback_pcm!(16384_u64).size == 0_u64)
+  assert(Atomic.load_u64_acquire(base_u64 + hyp.HAU0_OFF_PB_READ_POS) == 2048_u64)
+
+  # 5. Guest muted (HAU0_OFF_PB_MUTED != 0) drains PB_READ_POS silently (0 noise bytes)
+  Atomic.store_i32_release(base_u64 + hyp.HAU0_OFF_PB_MUTED, 1_i32)
+  Atomic.store_u64_release(base_u64 + hyp.HAU0_OFF_PB_WRITE_POS, 2112_u64)
+  assert(au.read_playback_pcm!(16384_u64).size == 0_u64)
+  assert(Atomic.load_u64_acquire(base_u64 + hyp.HAU0_OFF_PB_READ_POS) == 2112_u64)
+  Atomic.store_i32_release(base_u64 + hyp.HAU0_OFF_PB_MUTED, 0_i32)
+
+  # 6. Dynamic PB_FORMAT_GEN refresh updates pb_sample_rate & pb_channels
+  trusted(reason: "update HAU0 sample rate & channels for format-gen refresh test") do
+    ffi.write_u32!(au.base, hyp.HAU0_OFF_PB_SAMPLE_RATE, 44_100_u32)
+    ffi.write_u32!(au.base, hyp.HAU0_OFF_PB_CHANNELS, 1_u32)
+  end
+  Atomic.store_i32_release(base_u64 + hyp.HAU0_OFF_PB_FORMAT_GEN, 2_i32)
+  _ = au.read_playback_pcm!(16384_u64)
+  assert(au.pb_sample_rate == 44_100_u32 && au.pb_channels == 1_u8)
 
   mic = [0xA1_u8, 0xA2_u8, 0xA3_u8, 0xA4_u8, 0xB1_u8, 0xB2_u8, 0xB3_u8, 0xB4_u8]
   assert(au.write_capture_pcm!(mic.as_bytes) == 8_u64)
