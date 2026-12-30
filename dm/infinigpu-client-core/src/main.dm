@@ -32,6 +32,7 @@ import input_state as inp
 import media_devices as mdev
 import session_controller as sctl
 import ffi_exports as ffi_exp
+import headless_diag as hdiag
 
 pub const CLIENT_CORE_VERSION: StrView = "0.1.0-dm"
 
@@ -241,7 +242,12 @@ def main
   argv = os.args
   for i in 1...argv.size.to_i64
     a = argv[i]
-    if a == "--version" || a == "-V"
+    if a == "--headless-diag"
+      opts = hdiag.parse_diag_args(argv)
+      rep = hdiag.run_headless_diag(opts, CLIENT_CORE_VERSION)
+      puts rep.to_zero_pii_json
+      os.exit!(rep.exit_code.to_i64)
+    elsif a == "--version" || a == "-V"
       puts "infinigpu-client-core #{CLIENT_CORE_VERSION}"
       return
     elsif a == "--self-test"
