@@ -1466,10 +1466,14 @@ def test_zero_copy_nvenc_amd_sysfs_and_full_duplex_rtt!
     h_sent = sauth.send_frame_fd!(rc.fd, messages.Frame.from_json_str(frame.MsgType::AuthHello, 1_u32, hello_rtt.to_json))
     assert(h_sent.ok?)
 
-  # Wait for AuthAck + first VideoFrame so NVENC startup completes and full-duplex streaming is active
+    # Send Ping #0 IMMEDIATELY after AuthAck (BEFORE NVENC startup completes!) to prove
+    # RX task spawns before NVENC init and answers in <25ms (eliminating 300ms cold-connect RTT spike).
     mut got_ack = false
+    mut got_cold_pong = false
     mut got_first_video = false
-    for _init in 0...16
+    mut cold_ping_sent_ns: Int64 = 0
+    mut cold_ping_rtt_us: UInt64 = 0_u64
+    for _init in 0...24
       fi = match sauth.read_frame_fd_limited!(rc.fd, frame.MAX_PAYLOAD_LEN)
       when Ok(fr) then fr
       when Err(e) then assert(false, "rtt init read failed: #{e}"); break
@@ -1477,14 +1481,29 @@ def test_zero_copy_nvenc_amd_sysfs_and_full_duplex_rtt!
       match fi.msg_type
       when frame.MsgType::AuthAck
         got_ack = true
+        cold_ping_sent_ns = time.monotonic_ns
+        pf0 = messages.Frame.from_json_str(
+          frame.MsgType::Ping, 99_u32,
+          messages.PingPong.new(client_ts_us: (cold_ping_sent_ns / 1000).to_u64, server_ts_us: 0_u64).to_json
+        )
+        assert(sauth.send_frame_fd!(rc.fd, pf0).ok?)
+      when frame.MsgType::Pong
+        if fi.seq == 99_u32
+          t_cold_recv = time.monotonic_ns
+          cold_ping_rtt_us = if t_cold_recv > cold_ping_sent_ns then ((t_cold_recv - cold_ping_sent_ns) / 1000).to_u64 else 0_u64 end
+          got_cold_pong = true
+          break if got_first_video
+        end
       when frame.MsgType::VideoFrame
         got_first_video = true
-        break
+        break if got_cold_pong
       when _
         ()
       end
     end
-    assert(got_ack && got_first_video, "expected AuthAck + first VideoFrame before RTT loop")
+    puts("cold-connect pre-NVENC Ping #0 RTT=#{cold_ping_rtt_us}us")
+    assert(got_ack && got_cold_pong && got_first_video, "expected AuthAck + pre-NVENC Pong + first VideoFrame")
+    assert(cold_ping_rtt_us < 25_000_u64, "cold-connect Ping #0 must not stall behind NVENC init (got #{cold_ping_rtt_us}us)")
 
     # Send 8 pings while video frames are actively streaming and measure loopback RTT
     mut pongs_got: UInt32 = 0_u32

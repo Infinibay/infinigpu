@@ -262,15 +262,23 @@ def connect_viewer_media_sources!(
   end
   match ctl_sock_opt
   when Some(sock_p)
+    # Try standard /dev/shm/hyperion/<vm>.{fb,audio} directly first (0.05ms, zero .ctl roundtrips);
+    # only query HyperionCtl for custom SHM paths if default HFB0 was not found.
+    match hyp.MappedHfb0.open_readonly(fb_path) when Ok(m) then hfb0 = take m; has_live_source = true when Err(_) then () end
+    match hyp.MappedHau0.open_rw(au_path) when Ok(a) then hau0 = take a when Err(_) then () end
     match ctl.connect_in_place!(sock_p)
     when Ok(_)
-      match ctl.query_framebuffer_shm_path! when Ok(p) then fb_path = p when Err(_) then () end
-      match ctl.query_audio_shm_path! when Ok(ap) then au_path = ap when Err(_) then () end
+      if !hfb0.active?
+        match ctl.query_framebuffer_shm_path! when Ok(p) then fb_path = p when Err(_) then () end
+        match ctl.query_audio_shm_path! when Ok(ap) then au_path = ap when Err(_) then () end
+        match hyp.MappedHfb0.open_readonly(fb_path) when Ok(m) then hfb0 = take m; has_live_source = true when Err(_) then () end
+        if !hau0.active?
+          match hyp.MappedHau0.open_rw(au_path) when Ok(a) then hau0 = take a when Err(_) then () end
+        end
+      end
       _ = ctl.drain_incoming!
     when Err(_) then ()
     end
-    match hyp.MappedHfb0.open_readonly(fb_path) when Ok(m) then hfb0 = take m; has_live_source = true when Err(_) then () end
-    match hyp.MappedHau0.open_rw(au_path) when Ok(a) then hau0 = take a when Err(_) then () end
   when None
     match tcp_rfb_opt
     when Some(addr)
@@ -304,6 +312,85 @@ def run_non_viewer_tcp_loop!(
   end
 end
 
+def run_tcp_viewer_session!(
+  mut stream: net.TcpStream,
+  mut sess: sauth.StreamSession,
+  rfb_addr_opt: Option[String],
+  mut shared_state: sync.Locked[hstate.HostState]
+)
+  _ = sauth.write_frame_tcp!(mut stream, sdisp.build_monitor_layout_frame!(mut sess))
+  _ = sauth.write_frame_tcp!(mut stream, sdisp.build_default_cursor_frame!(mut sess))
+  vm_id_tx = sess.vm_id.clone
+  gpu_idx = sess.gpu_index; gpu_vendor = sess.gpu_vendor_id; gpu_rnode = sess.render_node.clone
+  init_w = sess.width; init_h = sess.height
+  tx_fps = sess.fps; tx_codec = sess.codec; init_kbps = sess.abr.current_kbps
+  init_seq = sess.tx_seq; raw_fd = stream.fd
+  dbus_dir = os.env_or("INFINIGPU_HOST_DBUS_DIR", "/tmp/infinigpu-dbus")
+  fb_dir = os.env_or("INFINIBAY_HYPERION_FB_DIR", "/dev/shm/hyperion")
+  run_dir = os.env_or("INFINIBAY_HYPERION_RUN_DIR", "/run/hyperion")
+
+  mut hfb0 = hyp.MappedHfb0.empty; mut hau0 = hyp.MappedHau0.empty; mut ctl = hctl.HyperionCtlClient.empty
+  mut rfb_opt: Option[rfbc.RfbTcpClient] = None
+  mut fb_path = "#{fb_dir}/#{vm_id_tx}.fb"; mut au_path = "#{fb_dir}/#{vm_id_tx}.audio"
+  has_live_source = connect_viewer_media_sources!(vm_id_tx, rfb_addr_opt, run_dir, mut ctl, mut hfb0, mut hau0, mut rfb_opt, mut fb_path, mut au_path)
+  has_hfb0 = hfb0.active?; has_hau0 = hau0.active?; has_ctl = ctl.active?
+  (wake_r, wake_w) = srx.create_wake_pipe
+  shared_state.lock! do |mut st|
+    if wake_w >= 0_i32 then st.register_vm_wake_fd!(vm_id_tx, wake_w) end
+  end
+
+  mut write_gate = sync.Locked[srx.TcpWriteGate].new(srx.TcpWriteGate.new(fd: raw_fd, tx_seq: init_seq))
+  mut ctrl = sync.Locked[srx.ViewerSharedCtrl].new(srx.ViewerSharedCtrl.new(
+    alive: true, width: init_w, height: init_h, need_idr: true,
+    resize_dirty: false, req_width: init_w, req_height: init_h,
+    bitrate_dirty: false, desired_bitrate_kbps: init_kbps, any_usb_active: false
+  ))
+  mut hau0_lock = sync.Locked[hyp.MappedHau0].new(take hau0)
+  mut usb_lock = sync.Locked[periph.VmUsbRedirBridge].new(periph.VmUsbRedirBridge.create(vm_id_tx, dbus_dir))
+  mut rfb_lock = sync.Locked[Option[rfbc.RfbTcpClient]].new(take rfb_opt)
+  rx_owned = srx.ViewerRxOwned.new(
+    raw_fd: raw_fd, wake_w: wake_w, has_hfb0: has_hfb0, has_hau0: has_hau0,
+    ctl: take ctl, file_bridge: periph.VmFileShareBridge.create(vm_id_tx, dbus_dir, periph.DEFAULT_VM_SHARE_QUOTA_BYTES), sess: take sess
+  )
+  mut ts = stx.TxLoopState.new(
+    tx_w: init_w, tx_h: init_h, last_layout_w: init_w, last_layout_h: init_h,
+    frame_iv_us: sauth.viewer_frame_interval_us(tx_fps), next_frame_us: 0_u64, last_sent_ms: 0_u64,
+    tx_frame_id: 0_u64, last_hprs_seq: 0_u64, tx_need_idr: true, tx_alive: true,
+    encoded_this_tick: false, tx_codec: tx_codec, has_live_source: has_live_source
+  )
+
+  task_scope do |vscope|
+    rx_task = vscope.spawn(take rx_owned) do |mut rx|
+      srx.run_viewer_tcp_rx_loop!(mut rx, mut ctrl, mut write_gate, mut hau0_lock, mut usb_lock, mut rfb_lock)
+    end
+    _ = rx_task
+    # Initialize NVENC/CUDA concurrently AFTER spawning RX so Ping->Pong is <1ms from t=0!
+    mut encoder = nvenc.LiveVideoEncoder.create_for_gpu(gpu_idx, gpu_vendor, gpu_rnode, init_w, init_h, tx_fps, tx_codec, init_kbps)
+    used_nvenc = encoder.using_nvenc?
+    shared_state.lock! do |mut st| st.register_live_encoder!(used_nvenc) end
+    _ = encoder.bind_thread_ctx!
+    if hfb0.active? then _ = encoder.register_host_region!(hfb0.base_ptr, hfb0.mapped_len) end
+    while ts.tx_alive
+      stx.run_viewer_tx_tick!(
+        mut ts, mut ctrl, mut write_gate, mut encoder, mut hfb0,
+        mut hau0_lock, mut usb_lock, mut rfb_lock, mut shared_state,
+        vm_id_tx, fb_path, raw_fd, wake_r, has_hau0, has_ctl
+      )
+    end
+    ctrl.lock! do |mut c| c.alive = false end
+    encoder.unregister_host_region!; encoder.unbind_thread_ctx!; encoder.close!
+    shared_state.lock! do |mut st| st.unregister_live_encoder!(used_nvenc) end
+  end
+
+  # Teardown order: wake_fd -> close wake pipe -> munmap HFB0/HAU0 -> close peripherals
+  shared_state.lock! do |mut st| if wake_w >= 0_i32 then st.unregister_vm_wake_fd!(wake_w) end end
+  srx.close_wake_pipe!(wake_r, wake_w)
+  hfb0.close!
+  hau0_lock.lock! do |mut au| au.close! end
+  usb_lock.lock! do |mut ub| ub.close_all! end
+  rfb_lock.lock! do |mut r| r = None end
+end
+
 pub def serve_tcp_connection_locked_peer!(
   mut stream: net.TcpStream,
   peer_addr: StrView,
@@ -316,85 +403,12 @@ pub def serve_tcp_connection_locked_peer!(
   end
   mut sess = take sess0
   sid = sess.session_id.clone
-  is_viewer = match sess.client_kind
-  when frame.ClientKind::Viewer then true
-  when _                        then false
-  end
-
-  if is_viewer
-    _ = sauth.write_frame_tcp!(mut stream, sdisp.build_monitor_layout_frame!(mut sess))
-    _ = sauth.write_frame_tcp!(mut stream, sdisp.build_default_cursor_frame!(mut sess))
-    vm_id_tx = sess.vm_id.clone
-    gpu_idx = sess.gpu_index; gpu_vendor = sess.gpu_vendor_id; gpu_rnode = sess.render_node.clone
-    init_w = sess.width; init_h = sess.height
-    tx_fps = sess.fps; tx_codec = sess.codec; init_kbps = sess.abr.current_kbps
-    init_seq = sess.tx_seq; raw_fd = stream.fd
-    dbus_dir = os.env_or("INFINIGPU_HOST_DBUS_DIR", "/tmp/infinigpu-dbus")
-    fb_dir = os.env_or("INFINIBAY_HYPERION_FB_DIR", "/dev/shm/hyperion")
-    run_dir = os.env_or("INFINIBAY_HYPERION_RUN_DIR", "/run/hyperion")
-
-    mut hfb0 = hyp.MappedHfb0.empty; mut hau0 = hyp.MappedHau0.empty; mut ctl = hctl.HyperionCtlClient.empty
-    mut rfb_opt: Option[rfbc.RfbTcpClient] = None
-    mut fb_path = "#{fb_dir}/#{vm_id_tx}.fb"; mut au_path = "#{fb_dir}/#{vm_id_tx}.audio"
-    has_live_source = connect_viewer_media_sources!(vm_id_tx, rfb_addr_opt, run_dir, mut ctl, mut hfb0, mut hau0, mut rfb_opt, mut fb_path, mut au_path)
-
-    mut encoder = nvenc.LiveVideoEncoder.create_for_gpu(gpu_idx, gpu_vendor, gpu_rnode, init_w, init_h, tx_fps, tx_codec, init_kbps)
-    used_nvenc = encoder.using_nvenc?; has_hfb0 = hfb0.active?; has_hau0 = hau0.active?; has_ctl = ctl.active?
-    (wake_r, wake_w) = srx.create_wake_pipe
-    shared_state.lock! do |mut st|
-      st.register_live_encoder!(used_nvenc)
-      if wake_w >= 0_i32 then st.register_vm_wake_fd!(vm_id_tx, wake_w) end
-    end
-    _ = encoder.bind_thread_ctx!
-    if hfb0.active? then _ = encoder.register_host_region!(hfb0.base_ptr, hfb0.mapped_len) end
-
-    mut write_gate = sync.Locked[srx.TcpWriteGate].new(srx.TcpWriteGate.new(fd: raw_fd, tx_seq: init_seq))
-    mut ctrl = sync.Locked[srx.ViewerSharedCtrl].new(srx.ViewerSharedCtrl.new(
-      alive: true, width: init_w, height: init_h, need_idr: true,
-      resize_dirty: false, req_width: init_w, req_height: init_h,
-      bitrate_dirty: false, desired_bitrate_kbps: init_kbps, any_usb_active: false
-    ))
-    mut hau0_lock = sync.Locked[hyp.MappedHau0].new(take hau0)
-    mut usb_lock = sync.Locked[periph.VmUsbRedirBridge].new(periph.VmUsbRedirBridge.create(vm_id_tx, dbus_dir))
-    mut rfb_lock = sync.Locked[Option[rfbc.RfbTcpClient]].new(take rfb_opt)
-    rx_owned = srx.ViewerRxOwned.new(
-      raw_fd: raw_fd, wake_w: wake_w, has_hfb0: has_hfb0, has_hau0: has_hau0,
-      ctl: take ctl, file_bridge: periph.VmFileShareBridge.create(vm_id_tx, dbus_dir, periph.DEFAULT_VM_SHARE_QUOTA_BYTES), sess: take sess
-    )
-    mut ts = stx.TxLoopState.new(
-      tx_w: init_w, tx_h: init_h, last_layout_w: init_w, last_layout_h: init_h,
-      frame_iv_us: sauth.viewer_frame_interval_us(tx_fps), next_frame_us: 0_u64, last_sent_ms: 0_u64,
-      tx_frame_id: 0_u64, last_hprs_seq: 0_u64, tx_need_idr: true, tx_alive: true,
-      encoded_this_tick: false, tx_codec: tx_codec, has_live_source: has_live_source
-    )
-
-    task_scope do |vscope|
-      rx_task = vscope.spawn(take rx_owned) do |mut rx|
-        srx.run_viewer_tcp_rx_loop!(mut rx, mut ctrl, mut write_gate, mut hau0_lock, mut usb_lock, mut rfb_lock)
-      end
-      _ = rx_task
-      while ts.tx_alive
-        stx.run_viewer_tx_tick!(
-          mut ts, mut ctrl, mut write_gate, mut encoder, mut hfb0,
-          mut hau0_lock, mut usb_lock, mut rfb_lock, mut shared_state,
-          vm_id_tx, fb_path, raw_fd, wake_r, has_hau0, has_ctl
-        )
-      end
-      ctrl.lock! do |mut c| c.alive = false end
-    end
-
-    # Teardown order: wake_fd -> close wake pipe -> unpin HFB0 -> unbind CUDA -> close encoder -> munmap HFB0
-    shared_state.lock! do |mut st| if wake_w >= 0_i32 then st.unregister_vm_wake_fd!(wake_w) end end
-    srx.close_wake_pipe!(wake_r, wake_w)
-    encoder.unregister_host_region!; encoder.unbind_thread_ctx!; encoder.close!; hfb0.close!
-    hau0_lock.lock! do |mut au| au.close! end
-    usb_lock.lock! do |mut ub| ub.close_all! end
-    rfb_lock.lock! do |mut r| r = None end
-    shared_state.lock! do |mut st| st.unregister_live_encoder!(used_nvenc) end
-  else
+  match sess.client_kind
+  when frame.ClientKind::Viewer
+    run_tcp_viewer_session!(mut stream, mut sess, rfb_addr_opt, mut shared_state)
+  when _
     run_non_viewer_tcp_loop!(mut stream, mut sess, mut shared_state)
   end
-
   shared_state.lock! do |mut st|
     _ = st.release_session!(sid)
     st.release_connection!
