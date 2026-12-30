@@ -461,6 +461,14 @@ impl HostState
     seq
   end
 
+  pub def set_hprs_persistent!(vm_id: StrView, surface_id: UInt64, persistent: Bool)
+    for i in 0...@hprs_presents.size.to_i64
+      if @hprs_presents[i].vm_id == vm_id && @hprs_presents[i].surface_id == surface_id
+        @hprs_presents[i].expires_ms = if persistent then UInt64::MAX else time.now_ms.to_u64 + telem.HPRS_PRESENT_LEASE_MS end
+      end
+    end
+  end
+
   pub def clear_hprs_surface!(surface_id: UInt64)
     mut kept = Array[telem.HprsLatestPresent].new
     for i in 0...@hprs_presents.size.to_i64
@@ -480,7 +488,7 @@ impl HostState
   pub def hprs_present_lease_active?(vm_id: StrView, now_ms: UInt64) -> Bool
     for i in 0...@hprs_presents.size.to_i64
       p = @hprs_presents[i]
-      if p.vm_id == vm_id && p.dmabuf_fd >= 0_i32 && p.allocation_size > 0_u64 && now_ms < p.expires_ms
+      if p.vm_id == vm_id && p.dmabuf_fd >= 0_i32 && p.allocation_size > 0_u64 && (p.expires_ms == UInt64::MAX || now_ms < p.expires_ms)
         return true
       end
     end
@@ -491,7 +499,7 @@ impl HostState
     now_ms = time.now_ms.to_u64
     for i in 0...@hprs_presents.size.to_i64
       p = @hprs_presents[i]
-      if p.vm_id == vm_id && p.present_seq > after_seq && p.dmabuf_fd >= 0_i32 && p.allocation_size > 0_u64 && now_ms < p.expires_ms
+      if p.vm_id == vm_id && p.present_seq > after_seq && p.dmabuf_fd >= 0_i32 && p.allocation_size > 0_u64 && (p.expires_ms == UInt64::MAX || now_ms < p.expires_ms)
         return Some(telem.HprsLatestPresent.new(
           vm_id: p.vm_id.clone, surface_id: p.surface_id, image_index: p.image_index,
           present_id: p.present_id, width: p.width, height: p.height, stride: p.stride,

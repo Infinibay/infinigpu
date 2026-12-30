@@ -836,7 +836,38 @@ def test_live_hprs_seqpacket_server!
   _ = srv.poll_once!(mut state)
   assert(state.helios_present.active_surfaces == 0_u64)
 
+  # RFC-0003 HOST-09: Persistent WDDM Desktop surface (0xFFFF_0001 + HPRS_PRESENT_FLAG_PERSISTENT_DESKTOP = 32):
+  # 1) Holds active indefinitely across idle > 30 s (bypassing 10 s HPRS_OVERRIDE_LEASE_MS)
+  # 2) Demotes IMMEDIATELY on DEMOTE_DESKTOP, UNREGISTER_SURFACE, and helios-host socket EOF/disconnect!
+  # Pass srv.listen_fd (NOT cfd!) as the dummy SCM_RIGHTS dmabuf fd so closing cfd actually triggers EOF!
+  write_le64!(mut reg, 80_u64, cap.HPRS_PERSISTENT_DESKTOP_SURFACE_ID)
+  match cap.hprs_client_send_with_fd(cfd, reg.as_bytes, Some(srv.listen_fd))
+  when Ok(n)  then assert(n == 168)
+  when Err(e) then assert(false, "send persistent RegisterSwapchainImage failed: #{e}")
+  end
+  assert(srv.poll_once!(mut state) == 1_u32)
+  assert(state.helios_present.active_surfaces == 1_u64)
+
+  write_le16!(mut pres, 6_u64, cap.HPRS_PRESENT_FLAG_PERSISTENT_DESKTOP)
+  write_le64!(mut pres, 16_u64, cap.HPRS_PERSISTENT_DESKTOP_SURFACE_ID)
+  write_le64!(mut pres, 48_u64, 101_u64)
+  _ = cap.hprs_client_send_with_fd(cfd, pres.as_bytes, None)
+  assert(srv.poll_once!(mut state) == 1_u32)
+  match cap.hprs_client_recv_ack(cfd)
+  when Ok(ack3) then assert(ack3.status == cap.HPRS_ACK_STATUS_OK && ack3.surface_id == cap.HPRS_PERSISTENT_DESKTOP_SURFACE_ID && ack3.present_id == 101_u64)
+  when Err(e)   then assert(false, "recv persistent PresentAck failed: #{e}")
+  end
+  p_now = time.now_ms.to_u64
+  assert(state.hprs_present_lease_active?("vm-1", p_now + 35_000_u64))
+  assert(srv.arbiter.hprs_override_active?(p_now + 35_000_u64))
+
+  # Socket EOF/disconnect from helios-host MUST demote persistent desktop immediately back to HFB0!
   cap.hprs_close_fd!(cfd)
+  _ = srv.poll_once!(mut state)
+  assert(state.helios_present.active_surfaces == 0_u64)
+  assert(!state.hprs_present_lease_active?("vm-1", time.now_ms.to_u64))
+  assert(!srv.arbiter.hprs_override_active?(time.now_ms.to_u64))
+
   srv.close!
   _ = fs.remove_file(hprs_sock)
 end

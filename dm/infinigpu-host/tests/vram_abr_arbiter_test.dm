@@ -192,6 +192,28 @@ def test_arbiter_and_coalescer!
   assert(r_exp.released_hprs)
   assert(r_exp.request_idr)
 
+  # Persistent desktop HPRS (0xFFFF_0001 + HPRS_PRESENT_FLAG_PERSISTENT_DESKTOP = 32):
+  # holds indefinitely across > 30 s idle desktop ticks, demoting ONLY on explicit release!
+  assert(abr.hprs_is_persistent_desktop?(abr.HPRS_PERSISTENT_DESKTOP_SURFACE_ID, abr.HPRS_PRESENT_FLAG_PERSISTENT_DESKTOP))
+  assert(!abr.hprs_is_persistent_desktop?(42_u64, abr.HPRS_PRESENT_FLAG_PERSISTENT_DESKTOP))
+  assert(!abr.hprs_is_persistent_desktop?(abr.HPRS_PERSISTENT_DESKTOP_SURFACE_ID, 0_u16))
+  assert(abr.hprs_lease_valid?(true, true, 999_999_u64, 1_000_u64))
+  assert(!abr.hprs_lease_valid?(false, true, 0_u64, UInt64::MAX))
+  assert(abr.hprs_lease_expiry_ms(1_000_u64, true) == UInt64::MAX)
+  assert(abr.hprs_lease_expiry_ms(1_000_u64, false) == 11_000_u64)
+
+  r_p = fa.push_hprs_persistent!(3_u64, abr.HPRS_PERSISTENT_DESKTOP_SURFACE_ID, 1_000_u64, true)
+  assert(r_p.published_to_viewers && r_p.request_idr)
+  assert(fa.hprs_override_active?(1_000_u64 + 35_000_u64))
+  assert(fa.should_skip_desktop_capture?(1_000_u64 + 35_000_u64))
+  r_p_idle_exp = fa.check_expiry!(1_000_u64 + 60_000_u64)
+  assert(!r_p_idle_exp.released_hprs)
+  r_p_desk = fa.push_desktop!(1920_u16, 1080_u16, 1_000_u64 + 60_000_u64)
+  assert(!r_p_desk.published_to_viewers && !r_p_desk.released_hprs)
+  r_p_rel = fa.release_hprs!(true, 3_u64, abr.HPRS_PERSISTENT_DESKTOP_SURFACE_ID)
+  assert(r_p_rel.released_hprs && r_p_rel.request_idr && r_p_rel.published_to_viewers)
+  assert(!fa.hprs_override_active?(1_000_u64 + 60_001_u64))
+
   # Display & negotiated resolution clamping (even alignment)
   test.eq!(abr.clamp_display_selection(2_u8, 4_u8), 2_u8)
   test.eq!(abr.clamp_display_selection(9_u8, 4_u8), 0_u8)

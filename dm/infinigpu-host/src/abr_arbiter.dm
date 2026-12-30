@@ -20,6 +20,8 @@ pub const ABR_CONGESTION_UNSENT_BYTES: UInt64 = 262_144_u64 # 256 KiB
 pub const ABR_CONGESTION_RTT_US: UInt64 = 100_000_u64       # 100 ms
 pub const VIEWER_DROP_QUEUE_BYTES: UInt64 = 524_288_u64     # 512 KiB
 pub const HPRS_OVERRIDE_LEASE_MS: UInt64 = 10_000_u64       # 10 s crash-only watchdog
+pub const HPRS_PERSISTENT_DESKTOP_SURFACE_ID: UInt64 = 0xFFFF_0001_u64
+pub const HPRS_PRESENT_FLAG_PERSISTENT_DESKTOP: UInt16 = 32_u16
 pub const MAX_MONITORS: UInt8 = 8_u8
 
 # ============================================================================
@@ -226,12 +228,46 @@ pub total def pixel_format_from_vk(vk_format: Int32) -> FramePixelFormat
   if vk_format_is_rgba?(vk_format) then FramePixelFormat::Rgba else FramePixelFormat::Bgra end
 end
 
+# Verified HPRS persistent desktop predicates & saturating lease expiry (RFC-0003 HOST-05/HOST-09)
+pub verified total def hprs_is_persistent_desktop?(surface_id: UInt64, flags: UInt16) -> res: Bool
+  ensures res == (surface_id == 0xFFFF_0001_u64 && (flags & 32_u16) != 0_u16)
+
+  surface_id == 0xFFFF_0001_u64 && (flags & 32_u16) != 0_u16
+end
+
+pub verified total def hprs_lease_valid?(
+  hprs_active: Bool,
+  persistent: Bool,
+  now_ms: UInt64,
+  expires_ms: UInt64
+) -> res: Bool
+  ensures res == (hprs_active && (persistent || now_ms < expires_ms))
+  ensures (hprs_active && persistent ==> res)
+  ensures (!hprs_active ==> !res)
+
+  hprs_active && (persistent || now_ms < expires_ms)
+end
+
+pub verified total def hprs_lease_expiry_ms(now_ms: UInt64, persistent: Bool) -> res: UInt64
+  ensures persistent ==> res == UInt64::MAX
+  ensures !persistent ==> (res >= now_ms && res - now_ms <= 10_000_u64)
+
+  if persistent
+    UInt64::MAX
+  elsif now_ms <= UInt64::MAX - HPRS_OVERRIDE_LEASE_MS
+    now_ms + HPRS_OVERRIDE_LEASE_MS
+  else
+    UInt64::MAX
+  end
+end
+
 # Pure deterministic HPRS vs Desktop Frame Source Arbiter (monotonic ms clock)
 pub struct FrameArbiterState
   has_desktop: Bool
   desktop_width: UInt16
   desktop_height: UInt16
   hprs_active: Bool
+  hprs_persistent: Bool
   hprs_surface_hi: UInt64
   hprs_surface_lo: UInt64
   hprs_expires_ms: UInt64
@@ -248,13 +284,14 @@ end
 
 impl FrameArbiterState
   pub verified total def empty -> res: FrameArbiterState
-    ensures !res.has_desktop && !res.hprs_active && res.generation == 0_u64
+    ensures !res.has_desktop && !res.hprs_active && !res.hprs_persistent && res.generation == 0_u64
 
     FrameArbiterState.new(
       has_desktop: false,
       desktop_width: 0_u16,
       desktop_height: 0_u16,
       hprs_active: false,
+      hprs_persistent: false,
       hprs_surface_hi: 0_u64,
       hprs_surface_lo: 0_u64,
       hprs_expires_ms: 0_u64,
@@ -264,21 +301,21 @@ impl FrameArbiterState
   end
 
   pub verified total def hprs_override_active?(now_ms: UInt64) -> res: Bool
-    ensures res == (@hprs_active && now_ms < @hprs_expires_ms)
+    ensures res == (@hprs_active && (@hprs_persistent || now_ms < @hprs_expires_ms))
 
-    @hprs_active && now_ms < @hprs_expires_ms
+    hprs_lease_valid?(@hprs_active, @hprs_persistent, now_ms, @hprs_expires_ms)
   end
 
   pub verified total def should_skip_desktop_capture?(now_ms: UInt64) -> res: Bool
-    ensures res == (@has_desktop && @hprs_active && now_ms < @hprs_expires_ms)
+    ensures res == (@has_desktop && @hprs_active && (@hprs_persistent || now_ms < @hprs_expires_ms))
 
-    @has_desktop && @hprs_active && now_ms < @hprs_expires_ms
+    @has_desktop && hprs_lease_valid?(@hprs_active, @hprs_persistent, now_ms, @hprs_expires_ms)
   end
 
   pub def push_desktop!(width: UInt16, height: UInt16, now_ms: UInt64) -> ArbiterPushResult
     mut req_idr = false
     mut rel_hprs = false
-    if @hprs_active && now_ms >= @hprs_expires_ms
+    if @hprs_active && !@hprs_persistent && now_ms >= @hprs_expires_ms
       @hprs_active = false
       req_idr = true
       rel_hprs = true
@@ -294,21 +331,22 @@ impl FrameArbiterState
     ArbiterPushResult.new(published_to_viewers: pub_v, request_idr: req_idr, released_hprs: rel_hprs)
   end
 
-  pub def push_hprs!(surf_hi: UInt64, surf_lo: UInt64, now_ms: UInt64) -> ArbiterPushResult
-    switched = !@hprs_active || @hprs_surface_hi != surf_hi || @hprs_surface_lo != surf_lo || now_ms >= @hprs_expires_ms
+  pub def push_hprs_persistent!(surf_hi: UInt64, surf_lo: UInt64, now_ms: UInt64, persistent: Bool) -> ArbiterPushResult
+    switched = !@hprs_active || @hprs_surface_hi != surf_hi || @hprs_surface_lo != surf_lo || (!@hprs_persistent && now_ms >= @hprs_expires_ms)
     @hprs_active = true
+    @hprs_persistent = persistent
     @hprs_surface_hi = surf_hi
     @hprs_surface_lo = surf_lo
-    @hprs_expires_ms = if now_ms <= UInt64::MAX - HPRS_OVERRIDE_LEASE_MS
-      now_ms + HPRS_OVERRIDE_LEASE_MS
-    else
-      UInt64::MAX
-    end
+    @hprs_expires_ms = hprs_lease_expiry_ms(now_ms, persistent)
     @generation += 1_u64
     if switched
       @force_idr_epoch += 1_u64
     end
     ArbiterPushResult.new(published_to_viewers: true, request_idr: switched, released_hprs: false)
+  end
+
+  pub def push_hprs!(surf_hi: UInt64, surf_lo: UInt64, now_ms: UInt64) -> ArbiterPushResult
+    self.push_hprs_persistent!(surf_hi, surf_lo, now_ms, false)
   end
 
   pub def release_hprs!(match_surface: Bool, surf_hi: UInt64, surf_lo: UInt64) -> ArbiterPushResult
@@ -319,6 +357,7 @@ impl FrameArbiterState
       return ArbiterPushResult.new(published_to_viewers: false, request_idr: false, released_hprs: false)
     end
     @hprs_active = false
+    @hprs_persistent = false
     @force_idr_epoch += 1_u64
     if @has_desktop
       @generation += 1_u64
@@ -327,7 +366,7 @@ impl FrameArbiterState
   end
 
   pub def check_expiry!(now_ms: UInt64) -> ArbiterPushResult
-    if @hprs_active && now_ms >= @hprs_expires_ms
+    if @hprs_active && !@hprs_persistent && now_ms >= @hprs_expires_ms
       release_hprs!(false, 0_u64, 0_u64)
     else
       ArbiterPushResult.new(published_to_viewers: false, request_idr: false, released_hprs: false)
