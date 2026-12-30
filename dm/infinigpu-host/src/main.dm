@@ -28,6 +28,8 @@ import host_state as hstate
 import nvenc_abi as abi
 import nvenc_ffi as nvenc
 import hyperion_bridge as hyp
+import png_icon_decode as pngdec
+import thumbnail_privacy as tpriv
 import thumbnail_png as thumb
 import capture_bridge as cap
 import peripheral_bridges as periph
@@ -188,7 +190,7 @@ pub verified total def host_protocol_bounds_ok?(
   vram_min_mb: UInt64,
   vram_max_mb: UInt64
 ) -> res: Bool
-  ensures res == (header_count >= 0 && header_count <= 64 && body_len >= 0 && body_len <= 65_536 && pre_auth_len <= 16_384_u64 && post_auth_len <= 67_108_864_u64 && vram_min_mb <= vram_max_mb && vram_max_mb <= 1_048_576_u64)
+  ensures res == (header_count >= 0 && header_count <= 64 && body_len >= 0 && body_len <= 262_144 && pre_auth_len <= 16_384_u64 && post_auth_len <= 67_108_864_u64 && vram_min_mb <= vram_max_mb && vram_max_mb <= 1_048_576_u64)
 
   chttp.http_header_count_ok?(header_count) &&
     chttp.http_body_len_ok?(body_len) &&

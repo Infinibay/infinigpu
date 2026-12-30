@@ -1,7 +1,7 @@
 # InfiniGPU Host — HTTP/1.1 Control Plane Server (`/health`, `/telemetry`, `/vm/:id/*`)
 # Owns:    HTTP/1.1 framing validation, route dispatch, thumbnail/attach/vram-policy/detach handlers.
 # Flow:    TCP client -> serve_http_connection_locked! -> handle_raw_http_request -> HostState/thumbnail_png
-# Failure: Enforces 64 headers / 8 KiB line / 64 KiB body; returns structured JSON 400/403/404/413/431.
+# Failure: Enforces 64 headers / 8 KiB line / 256 KiB body; returns structured JSON 400/403/404/413/431.
 # Debug:   INFINIGPU_DEBUG=auth|net; test live endpoints with `curl http://127.0.0.1:9444/health`.
 
 module InfiniGpuHostControlHttp
@@ -9,15 +9,17 @@ module InfiniGpuHostControlHttp
 import std.data.json as json
 import std.net as net
 import std.os as os
+import std.os.time as time
 import std.sync.mutex as sync
 import rfb_validator as rfbv
 import host_state as hs
 import hyperion_bridge as hyp
+import thumbnail_privacy as priv
 import thumbnail_png as thumb
 
 pub const MAX_HTTP_HEADERS: Int64 = 64
 pub const MAX_HEADER_LINE_LEN: Int64 = 8192
-pub const MAX_HTTP_BODY_BYTES: Int64 = 65_536 # 64 KiB
+pub const MAX_HTTP_BODY_BYTES: Int64 = 262_144 # 256 KiB
 
 # ============================================================================
 # Formally Verified HTTP Framing Bounds Kernels
@@ -30,9 +32,9 @@ pub verified total def http_header_count_ok?(count: Int64) -> res: Bool
 end
 
 pub verified total def http_body_len_ok?(len: Int64) -> res: Bool
-  ensures res == (len >= 0 && len <= 65_536)
+  ensures res == (len >= 0 && len <= 262_144)
 
-  len >= 0 && len <= 65_536
+  len >= 0 && len <= 262_144
 end
 
 pub verified total def http_line_len_ok?(len: Int64) -> res: Bool
@@ -102,14 +104,14 @@ def forbidden_resp -> ControlHttpResponse
   ControlHttpResponse.json_resp(403, "403 Forbidden", r#"{"error":"control plane access denied"}"#)
 end
 
-def handle_vm_thumbnail_req(vm_id: StrView, req_body: StrView) -> ControlHttpResponse
+def handle_vm_thumbnail_req(vm_id: StrView, req_body: StrView, hprs_active: Bool) -> ControlHttpResponse
   if req_body.byte_len > 0 && !json.valid?(req_body)
     return ControlHttpResponse.json_resp(400, "400 Bad Request", json_error_body("invalid JSON body"))
   end
   mut req_w: UInt16 = thumb.THUMB_DEFAULT_W
   mut req_h: UInt16 = thumb.THUMB_DEFAULT_H
-  mut apply_blur = true
-  mut privacy_lbl = "full"
+  mut mode = priv.PrivacyMode::Windows
+  mut windows_opt: Option[priv.WindowGeometry] = None
   mut explicit_shm: Option[String] = None
   if req_body.byte_len > 0
     match json.get_i64(req_body, "width")
@@ -121,16 +123,12 @@ def handle_vm_thumbnail_req(vm_id: StrView, req_body: StrView) -> ControlHttpRes
     when None     then ()
     end
     match json.get_str(req_body, "privacy_mode")
-    when Some(pm)
-      if pm == "none"
-        apply_blur = false
-        privacy_lbl = "none"
-      elsif pm == "windows"
-        apply_blur = true
-        privacy_lbl = "full_fallback"
-      end
-    when None
-      ()
+    when Some(pm) then mode = priv.parse_privacy_mode(pm)
+    when None     then ()
+    end
+    match json.get_raw(req_body, "windows")
+    when Some(w_raw) then windows_opt = priv.parse_window_geometry_json(w_raw)
+    when None        then ()
     end
     explicit_shm = json.get_str(req_body, "shm_path")
   end
@@ -141,9 +139,11 @@ def handle_vm_thumbnail_req(vm_id: StrView, req_body: StrView) -> ControlHttpRes
     mut mapped = take mapped0
     match mapped.poll_frame!(true, false)
     when Ok(Some(f))
-      match thumb.render_thumbnail_png(f.bgra_or_rgba.as_bytes, f.width, f.height, f.is_rgba, req_w, req_h, apply_blur)
-      when Ok(png_bytes) then return ControlHttpResponse.png_resp(png_bytes, f.frame_seq, privacy_lbl)
-      when Err(_)        then ()
+      match thumb.render_thumbnail_png_with_privacy(f.bgra_or_rgba.as_bytes, f.width, f.height, f.is_rgba, req_w, req_h, mode, windows_opt, hprs_active)
+      when Ok((png_bytes, applied))
+        return ControlHttpResponse.png_resp(png_bytes, f.frame_seq, priv.privacy_applied_header(applied))
+      when Err(_)
+        ()
       end
     when _
       ()
@@ -226,7 +226,8 @@ pub def dispatch_http_request(
     match hs.parse_vm_thumbnail_route(path)
     when Some(vm_id)
       return forbidden_resp if !hs.is_control_plane_authorized?(peer_ip, provided_secret, state.secret)
-      return handle_vm_thumbnail_req(vm_id, req_body)
+      hprs_act = state.hprs_present_lease_active?(vm_id, time.now_ms.to_u64)
+      return handle_vm_thumbnail_req(vm_id, req_body, hprs_act)
     when None
       ()
     end
@@ -341,7 +342,7 @@ pub def handle_raw_http_request(
         when None    then return ControlHttpResponse.json_resp(400, "400 Bad Request", json_error_body("invalid Content-Length header"))
         end
         if !http_body_len_ok?(cl)
-          return ControlHttpResponse.json_resp(413, "413 Payload Too Large", r#"{"error":"request body exceeds 64 KiB limit"}"#)
+          return ControlHttpResponse.json_resp(413, "413 Payload Too Large", r#"{"error":"request body exceeds 256 KiB limit"}"#)
         end
         content_len = cl
       elsif ascii_eq_ci?(k, "x-infinigpu-secret")
@@ -382,7 +383,7 @@ def read_raw_http_from_stream!(mut stream: net.TcpStream) -> String
   mut raw = String.with_capacity(1024)
   mut buf = Array[UInt8].new
   mut total_read = 0
-  while total_read < 73_728
+  while total_read < 270_336
     n = match stream.read!(mut buf, 4096)
     when Ok(cnt) then cnt
     when Err(_)  then break

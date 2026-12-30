@@ -874,14 +874,14 @@ Conforming hosts **MUST NOT** assume a single GPU vendor:
 
 The Host exposes an HTTP/1.1 control plane (default TCP `127.0.0.1:9444`).
 
-- **Strict Framing Caps**: Maximum `64` headers (`431` on overflow), maximum `8192` bytes per request/header line (`431`), maximum `65_536`-byte request body (`413`).
+- **Strict Framing Caps**: Maximum `64` headers (`431` on overflow), maximum `8192` bytes per request/header line (`431`), maximum `262_144`-byte (256 KiB) request body (`413`).
 - **Authorization**: `GET /health` is public. All other endpoints **MUST** require either a loopback peer address (`127.0.0.0/8`, `::1`, or `::ffff:127.0.0.1`) OR a constant-time exact match on header `X-InfiniGPU-Secret` (returning `403 Forbidden` otherwise).
 
 | Method | Endpoint | Request / Response Contract |
 |---|---|---|
 | `GET` | `/health` | `200 OK` JSON: `status`, `gpus` (count), `active_sessions` (count), `host_vram_reserve_mb`, `total_vram_usable_mb`, `total_vram_reserved_min_mb`, `total_vram_allocated_current_mb`, `total_vram_burst_free_mb` |
 | `GET` | `/telemetry` | `200 OK` JSON: `gpus` (array), `active_sessions` (array), `encoder_stats`, `attached_bridges` (array), `helios_present` |
-| `GET` / `POST` | `/vm/:id/thumbnail` | Optional JSON `{"width", "height", "privacy_mode": "none"\|"full"\|"windows", "shm_path"}` (default `640x360`, clamped `160..=1280`; default `privacy_mode = "full"`; `"windows"` responds with `X-Infinibay-Privacy-Applied: full_fallback`) -> `200 OK` `image/png` with `X-Infinibay-Frame-Seq`, `X-Infinibay-Privacy-Applied`, `Cache-Control: no-store` (`404` if no frame) |
+| `GET` / `POST` | `/vm/:id/thumbnail` | Optional JSON `{"width", "height", "privacy_mode": "windows"\|"full"\|"none", "shm_path", "windows": {"screen_width", "screen_height", "reliable", "rects": [{"x", "y", "width", "height", "kind": "app"\|"dock"\|"desktop"\|"unknown", "icon_id"?}], "icons": {"<icon_id>": "<base64 PNG>"}}}` (default `640x360` aspect-fitted within `160..=1280`; default `privacy_mode = "windows"`). In `"windows"` mode, `"app"`/`"unknown"` windows are replaced back-to-front with frosted privacy cards + centered app icons while keeping desktop and `"dock"` pixels crisp; fails closed to 3-pass full-frame blur (`full_fallback`) whenever an active `HPRS` lease owns the VM display, `windows` is omitted, `reliable == false`, or screen dimensions are zero. Returns `200 OK` `image/png` with `X-Infinibay-Frame-Seq`, `X-Infinibay-Privacy-Applied` (`windows`\|`full`\|`full_fallback`\|`none`), `Cache-Control: no-store` (`404` if no frame). |
 | `POST` | `/vm/:id/attach` | JSON `{"rfb_addr": "hyperion:<path>" \| "dbus:<path>" \| "<host:port>", "width", "height", "render_node"?, "gpu_index"?}` -> `200 OK` `{"status":"attached", ...}`. SSRF allowlist: `hyperion:` under `/run/hyperion/`, `/tmp/`, or `/var/lib/infinibay/`; `dbus:` under `/tmp/infinigpu-dbus/` or `/run/infinigpu-dbus/`; TCP strictly loopback or RFC1918 (`10/8`, `172.16/12`, `192.168/16`). |
 | `DELETE` | `/vm/:id/attach` | `200 OK` `{"status":"detached", "vm_id", "was_attached"}` |
 | `POST` | `/vm/:id/vram-policy` | JSON `{"vram_min_mb", "vram_max_mb"}` -> `200 OK` `{"status":"updated", "updated_leases", ...}` |

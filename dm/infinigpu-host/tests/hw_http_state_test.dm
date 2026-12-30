@@ -334,7 +334,8 @@ def test_control_http_and_live_tcp!
   assert(chttp.http_header_count_ok?(10))
   assert(!(chttp.http_header_count_ok?(65)))
   assert(chttp.http_body_len_ok?(4096))
-  assert(!(chttp.http_body_len_ok?(70_000)))
+  assert(chttp.http_body_len_ok?(262_144))
+  assert(!(chttp.http_body_len_ok?(262_145)))
   assert(chttp.http_line_len_ok?(100))
   assert(!(chttp.http_line_len_ok?(9000)))
 
