@@ -37,6 +37,10 @@ pub const HPRS_MSG_PRESENT_ACK: UInt16 = 3_u16
 pub const HPRS_MSG_UNREGISTER_SURFACE: UInt16 = 4_u16
 pub const HPRS_MSG_SET_CURSOR: UInt16 = 5_u16
 
+pub const HPRS_REG_FLAG_HAS_DEVICE_UUID: UInt16 = 8_u16
+pub const HPRS_CURSOR_FLAG_VISIBLE: UInt16 = 1_u16
+pub const HPRS_MAX_CURSOR_DIM: UInt16 = 128_u16
+pub const HPRS_MAX_PACKET_BYTES: UInt64 = 65_568_u64
 pub const HPRS_PRESENT_FLAG_FORCE_IDR: UInt16 = 1_u16
 pub const HPRS_PRESENT_FLAG_DEMOTE_DESKTOP: UInt16 = 16_u16
 pub const HPRS_ACK_STATUS_OK: UInt16 = 0_u16
@@ -63,6 +67,11 @@ const HPRS_PS_OFF_IMAGE_IDX: UInt64 = 24_u64
 const HPRS_PS_OFF_PRESENT_ID: UInt64 = 48_u64
 const HPRS_PS_OFF_SUBMIT_NS: UInt64 = 56_u64
 const HPRS_UNREG_OFF_SURFACE_ID: UInt64 = 16_u64
+const HPRS_CUR_OFF_SURFACE_ID: UInt64 = 16_u64
+const HPRS_CUR_OFF_WIDTH: UInt64 = 24_u64
+const HPRS_CUR_OFF_HEIGHT: UInt64 = 26_u64
+const HPRS_CUR_OFF_HOTSPOT_X: UInt64 = 28_u64
+const HPRS_CUR_OFF_HOTSPOT_Y: UInt64 = 30_u64
 
 const HPRS_ACK_OFF_STATUS: UInt64 = 6_u64
 const HPRS_ACK_OFF_SURFACE_ID: UInt64 = 8_u64
@@ -189,12 +198,27 @@ pub struct HprsPresentAckMsg
   target_refresh_mhz: UInt32
 end
 
+pub struct HprsSetCursorMsg
+  visible: Bool
+  vm_id_hash: UInt64
+  surface_id: UInt64
+  width: UInt16
+  height: UInt16
+  hotspot_x: UInt16
+  hotspot_y: UInt16
+  rgba_len: UInt64
+end
+
 pub def decode_hprs_register(buf: Bytes) -> Result[HprsRegisterMsg, String]
   return Err("truncated RegisterSwapchainImage") if buf.size < 152_u64
   magic = endian.read_le_u32(buf, HPRS_OFF_MAGIC)
   return Err("bad HPRS magic") if !hprs_magic_ok?(magic)
   mtype = endian.read_le_u16(buf, HPRS_OFF_MSG_TYPE)
   return Err("unexpected HPRS msg_type") if mtype != HPRS_MSG_REGISTER_SWAPCHAIN_IMAGE
+  flags = endian.read_le_u16(buf, HPRS_OFF_FLAGS)
+  if (flags & HPRS_REG_FLAG_HAS_DEVICE_UUID) != 0_u16 && buf.size < 168_u64
+    return Err("truncated RegisterSwapchainImage device_uuid")
+  end
   mut vm_s = String.with_capacity(64)
   for i in 0...64
     b = buf.byte_at(HPRS_REG_OFF_VM_ID + i.to_u64)
@@ -205,8 +229,11 @@ pub def decode_hprs_register(buf: Bytes) -> Result[HprsRegisterMsg, String]
   h = endian.read_le_u32(buf, HPRS_REG_OFF_HEIGHT)
   img_idx = endian.read_le_u32(buf, HPRS_REG_OFF_IMAGE_IDX)
   return Err("invalid HPRS swapchain dimensions or image_index") if !hprs_register_dims_ok?(w, h, img_idx)
+  off = endian.read_le_u64(buf, HPRS_REG_OFF_OFFSET)
+  alloc_sz = endian.read_le_u64(buf, HPRS_REG_OFF_ALLOC_SIZE)
+  return Err("invalid HPRS external memory bounds") if !hprs_ext_mem_bounds_ok?(off, alloc_sz, w, h)
   Ok(HprsRegisterMsg.new(
-    flags: endian.read_le_u16(buf, HPRS_OFF_FLAGS),
+    flags: flags,
     vm_id_hash: endian.read_le_u64(buf, HPRS_OFF_VM_HASH),
     vm_id: vm_s,
     surface_id: endian.read_le_u64(buf, HPRS_REG_OFF_SURFACE_ID),
@@ -214,9 +241,28 @@ pub def decode_hprs_register(buf: Bytes) -> Result[HprsRegisterMsg, String]
     width: w, height: h,
     vk_format: endian.read_le_i32(buf, HPRS_REG_OFF_VK_FORMAT),
     stride: endian.read_le_u32(buf, HPRS_REG_OFF_STRIDE),
-    offset: endian.read_le_u64(buf, HPRS_REG_OFF_OFFSET),
-    allocation_size: endian.read_le_u64(buf, HPRS_REG_OFF_ALLOC_SIZE),
+    offset: off, allocation_size: alloc_sz,
     gpu_index: endian.read_le_u32(buf, HPRS_REG_OFF_GPU_INDEX)
+  ))
+end
+
+pub def decode_hprs_set_cursor(buf: Bytes) -> Result[HprsSetCursorMsg, String]
+  return Err("truncated SetCursor") if buf.size < 32_u64
+  return Err("bad HPRS magic") if !hprs_magic_ok?(endian.read_le_u32(buf, HPRS_OFF_MAGIC))
+  return Err("unexpected HPRS msg_type") if endian.read_le_u16(buf, HPRS_OFF_MSG_TYPE) != HPRS_MSG_SET_CURSOR
+  w = endian.read_le_u16(buf, HPRS_CUR_OFF_WIDTH)
+  h = endian.read_le_u16(buf, HPRS_CUR_OFF_HEIGHT)
+  return Err("SetCursor dimensions exceed 128x128") if w > HPRS_MAX_CURSOR_DIM || h > HPRS_MAX_CURSOR_DIM
+  rgba_len = w.to_u64 * h.to_u64 * 4_u64
+  return Err("SetCursor payload length mismatch") if buf.size != 32_u64 + rgba_len
+  Ok(HprsSetCursorMsg.new(
+    visible: (endian.read_le_u16(buf, HPRS_OFF_FLAGS) & HPRS_CURSOR_FLAG_VISIBLE) != 0_u16,
+    vm_id_hash: endian.read_le_u64(buf, HPRS_OFF_VM_HASH),
+    surface_id: endian.read_le_u64(buf, HPRS_CUR_OFF_SURFACE_ID),
+    width: w, height: h,
+    hotspot_x: endian.read_le_u16(buf, HPRS_CUR_OFF_HOTSPOT_X),
+    hotspot_y: endian.read_le_u16(buf, HPRS_CUR_OFF_HOTSPOT_Y),
+    rgba_len: rgba_len
   ))
 end
 
@@ -293,12 +339,10 @@ impl HprsServer
   pub def bind(sock_path: StrView) -> Result[HprsServer, String]
     fd = try seqp.seqpacket_bind_unix(sock_path)
     Ok(HprsServer.new(
-      listen_fd: fd, sock_path: sock_path.to_string,
-      debug_flags: dtrace.load_debug_flags_from_env,
+      listen_fd: fd, sock_path: sock_path.to_string, debug_flags: dtrace.load_debug_flags_from_env,
       peer_fds: Array[Int32].new, surfaces: Array[HprsSurfaceEntry].new,
       arbiter: arb.FrameArbiterState.empty, presents_received: 0_u64, fallback_acks: 0_u64,
-      pending_present_idx: -1, pending_present_id: 0_u64,
-      pending_force_idr: false, pending_clear_surface: 0_u64
+      pending_present_idx: -1, pending_present_id: 0_u64, pending_force_idr: false, pending_clear_surface: 0_u64
     ))
   end
 
@@ -321,13 +365,12 @@ impl HprsServer
   end
 
   def handle_register_msg!(payload: Bytes, fds: Array[Int32], mut tl: telem.HeliosPresentTelemetry) -> Result[UInt16, String]
-    reg = try decode_hprs_register(payload)
-    primary_fd = if fds.size > 0_u64 then fds[0] else -1_i32 end
-    for fi in 1...fds.size.to_i64
-      if fds[fi] >= 0_i32
-        trusted(reason: "close unused extra SCM_RIGHTS fd") do _ = cap_libc.c_close(fds[fi]) end
-      end
+    reg = match decode_hprs_register(payload)
+    when Ok(r)  then r
+    when Err(e) then self.close_extra_fds!(fds, 0); return Err(e)
     end
+    primary_fd = if fds.size > 0_u64 then fds[0] else -1_i32 end
+    self.close_extra_fds!(fds, 1)
     mut replaced = false
     for si in 0...@surfaces.size.to_i64
       if @surfaces[si].surface_id == reg.surface_id && @surfaces[si].image_index == reg.image_index
@@ -335,14 +378,10 @@ impl HprsServer
         if old_fd >= 0_i32
           trusted(reason: "close superseded HPRS dmabuf fd on re-registration") do _ = cap_libc.c_close(old_fd) end
         end
-        @surfaces[si].vm_id = reg.vm_id.clone
-        @surfaces[si].vm_id_hash = reg.vm_id_hash
-        @surfaces[si].width = reg.width
-        @surfaces[si].height = reg.height
-        @surfaces[si].stride = reg.stride
-        @surfaces[si].vk_format = reg.vk_format
-        @surfaces[si].offset = reg.offset
-        @surfaces[si].allocation_size = reg.allocation_size
+        @surfaces[si].vm_id = reg.vm_id.clone; @surfaces[si].vm_id_hash = reg.vm_id_hash
+        @surfaces[si].width = reg.width; @surfaces[si].height = reg.height
+        @surfaces[si].stride = reg.stride; @surfaces[si].vk_format = reg.vk_format
+        @surfaces[si].offset = reg.offset; @surfaces[si].allocation_size = reg.allocation_size
         @surfaces[si].dmabuf_fd = primary_fd
         replaced = true
         break
@@ -365,17 +404,10 @@ impl HprsServer
   end
 
   def handle_present_msg!(
-    peer_fd: Int32,
-    payload: Bytes,
-    fds: Array[Int32],
-    mut arbiter: arb.FrameArbiterState,
-    mut tl: telem.HeliosPresentTelemetry
+    peer_fd: Int32, payload: Bytes, fds: Array[Int32],
+    mut arbiter: arb.FrameArbiterState, mut tl: telem.HeliosPresentTelemetry
   ) -> Result[UInt16, String]
-    for fi in 0...fds.size.to_i64
-      if fds[fi] >= 0_i32
-        trusted(reason: "close HPRS PresentSlot sync_fd") do _ = cap_libc.c_close(fds[fi]) end
-      end
-    end
+    self.close_extra_fds!(fds, 0)
     ps = try decode_hprs_present_slot(payload)
     mut match_idx: Int64 = -1
     mut fallback_idx: Int64 = -1
@@ -446,6 +478,14 @@ impl HprsServer
     Ok(HPRS_MSG_UNREGISTER_SURFACE)
   end
 
+  def close_extra_fds!(fds: Array[Int32], start_idx: Int64)
+    for fi in start_idx...fds.size.to_i64
+      if fds[fi] >= 0_i32
+        trusted(reason: "close unused HPRS SCM_RIGHTS fd") do _ = cap_libc.c_close(fds[fi]) end
+      end
+    end
+  end
+
   pub def handle_peer_packet!(
     peer_fd: Int32,
     mut arbiter: arb.FrameArbiterState,
@@ -453,16 +493,32 @@ impl HprsServer
   ) -> Result[UInt16, String]
     @pending_present_idx = -1
     @pending_clear_surface = 0_u64
-    (payload, fds) = try seqp.seqpacket_recv_with_fds(peer_fd, 512_u64)
-    return Err("HPRS packet too short") if payload.size < 8_u64
+    (payload, fds) = try seqp.seqpacket_recv_with_fds(peer_fd, HPRS_MAX_PACKET_BYTES)
+    if payload.size < 8_u64
+      self.close_extra_fds!(fds, 0)
+      return Err("HPRS packet too short")
+    end
+    if !hprs_magic_ok?(endian.read_le_u32(payload.as_bytes, HPRS_OFF_MAGIC))
+      self.close_extra_fds!(fds, 0)
+      return Err("bad HPRS magic")
+    end
     mtype = endian.read_le_u16(payload.as_bytes, HPRS_OFF_MSG_TYPE)
     if mtype == HPRS_MSG_REGISTER_SWAPCHAIN_IMAGE
       self.handle_register_msg!(payload.as_bytes, fds, mut tl)
     elsif mtype == HPRS_MSG_PRESENT_SLOT
       self.handle_present_msg!(peer_fd, payload.as_bytes, fds, mut arbiter, mut tl)
-    elsif mtype == HPRS_MSG_UNREGISTER_SURFACE && payload.size >= 24_u64
+    elsif mtype == HPRS_MSG_UNREGISTER_SURFACE
+      self.close_extra_fds!(fds, 0)
+      return Err("truncated UnregisterSurface") if payload.size < 24_u64
       self.handle_unregister_msg!(payload.as_bytes, mut tl)
+    elsif mtype == HPRS_MSG_SET_CURSOR
+      self.close_extra_fds!(fds, 0)
+      cur = try decode_hprs_set_cursor(payload.as_bytes)
+      tl.cursor_updates += 1_u64; tl.cursor_visible = cur.visible
+      tl.cursor_width = cur.width; tl.cursor_height = cur.height
+      Ok(HPRS_MSG_SET_CURSOR)
     else
+      self.close_extra_fds!(fds, 0)
       Ok(mtype)
     end
   end

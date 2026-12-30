@@ -356,7 +356,7 @@ def run_tcp_viewer_session!(
     tx_w: init_w, tx_h: init_h, last_layout_w: init_w, last_layout_h: init_h,
     frame_iv_us: sauth.viewer_frame_interval_us(tx_fps), next_frame_us: 0_u64, last_sent_ms: 0_u64,
     tx_frame_id: 0_u64, last_hprs_seq: 0_u64, tx_need_idr: true, tx_alive: true,
-    encoded_this_tick: false, tx_codec: tx_codec, has_live_source: has_live_source
+    encoded_this_tick: false, tx_codec: tx_codec, has_live_source: has_live_source, hprs_was_active: false
   )
 
   task_scope do |vscope|
@@ -438,19 +438,24 @@ def run_tls_viewer_session!(
   used_nvenc = pipe.using_nvenc?
   shared_state.lock! do |mut st| st.register_live_encoder!(used_nvenc) end
 
-  frame_iv_ms = sauth.viewer_frame_interval_ms(sess.fps)
-  mut next_frame_ms: UInt64 = 0_u64
+  frame_iv_us = sauth.viewer_frame_interval_us(sess.fps)
+  mut next_frame_us: UInt64 = 0_u64
   mut alive = true
   while alive
     alive = vpipe.drain_viewer_incoming_tls!(mut stream, mut pipe, mut sess, mut shared_state, 0_i32)
     break if !alive
+    now_mono_us = (time.monotonic_ns / 1000).to_u64
     now_ms = time.now_ms.to_u64
     now_us = now_ms * 1000_u64
-    if now_ms >= next_frame_ms
+    mut encoded_this_tick = false
+    force_idr = pipe.needs_idr? || sess.frame_id == 0_u64
+    hfb0_new = pipe.has_new_hfb0_frame?
+    if force_idr || stx.tx_frame_due?(now_mono_us, next_frame_us, frame_iv_us, hfb0_new)
       unsent = hw.socket_unsent_bytes(stream.fd) ?? 0_u64
       match pipe.capture_and_encode_live!(mut sess, now_us, unsent)
       when Some(ef)
-        next_frame_ms = now_ms + frame_iv_ms
+        encoded_this_tick = true
+        next_frame_us = stx.advance_next_frame_us(next_frame_us, now_mono_us, frame_iv_us)
         shared_state.lock! do |mut st|
           st.encoder_stats.record_frame!(ef.encode_us, ef.data.size)
           if ef.got_live then st.mark_bridge_frame!(sess.vm_id, ef.width, ef.height) end
@@ -487,13 +492,11 @@ def run_tls_viewer_session!(
       end
     end
     break if !alive
-    cur_ms = time.now_ms.to_u64
-    wait_ms = if cur_ms < next_frame_ms
-      diff = next_frame_ms - cur_ms
-      if diff > 4_u64 then 4_i32 else diff.to_i32 end
-    else
-      1_i32
-    end
+    cur_us = (time.monotonic_ns / 1000).to_u64
+    want_usb = sess.active_usb_slots[0] || sess.active_usb_slots[1] || sess.active_usb_slots[2] || sess.active_usb_slots[3]
+    has_pending = pipe.needs_idr? || pipe.has_new_hfb0_frame?
+    raw_w = stx.tx_pacing_wait_ms(cur_us, next_frame_us, encoded_this_tick, pipe.has_hau0?, want_usb, pipe.ctl_active?, has_pending)
+    wait_ms = if raw_w > 4_u64 then 4_i32 else raw_w.to_i32 end
     alive = vpipe.drain_viewer_incoming_tls!(mut stream, mut pipe, mut sess, mut shared_state, wait_ms)
   end
   pipe.close!

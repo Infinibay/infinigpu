@@ -409,7 +409,13 @@ def dispatch_rx_non_input_frame!(
     when Err(_) then ()
     end
     true
-  when frame.MsgType::ClipboardUpdate, frame.MsgType::ClipboardData
+  when frame.MsgType::ClipboardUpdate
+    if frm.payload.size <= 1_048_576_u64 && sauth.bytes_to_utf8_string(frm.payload).ok?
+      rx.sess.clipboard_mime = "text/plain;charset=utf-8"
+      rx.sess.clipboard_data = frm.payload
+    end
+    true
+  when frame.MsgType::ClipboardData
     match messages.ClipboardPayload.decode(frm.payload.as_bytes)
     when Ok(cp) then rx.sess.clipboard_mime = cp.mime; rx.sess.clipboard_data = cp.data
     when Err(_) then ()

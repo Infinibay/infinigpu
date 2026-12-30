@@ -42,6 +42,7 @@ pub struct TxLoopState
   encoded_this_tick: Bool
   tx_codec: frame.VideoCodec
   has_live_source: Bool
+  hprs_was_active: Bool
 end
 
 # ============================================================================
@@ -493,14 +494,25 @@ pub def run_viewer_tx_tick!(
   now_us = now_ms * 1000_u64
   ts.encoded_this_tick = false
 
+  mut hprs_lease_active = false
+  if encoder.using_nvenc?
+    shared_state.lock! do |st| hprs_lease_active = st.hprs_present_lease_active?(vm_id, now_ms) end
+  end
+  if ts.hprs_was_active && !hprs_lease_active
+    ts.hprs_was_active = false
+    ts.tx_need_idr = true
+  end
+
   force_idr = ts.tx_need_idr || ts.tx_frame_id == 0_u64
-  hfb0_has_new = if hfb0.active? then hfb0.has_new_frame? else false end
-  frame_due = force_idr || tx_frame_due?(now_mono_us, ts.next_frame_us, ts.frame_iv_us, hfb0_has_new)
+  hfb0_has_new = if hfb0.active? && !hprs_lease_active then hfb0.has_new_frame? else false end
+  frame_due = force_idr || tx_frame_due?(now_mono_us, ts.next_frame_us, ts.frame_iv_us, hfb0_has_new || hprs_lease_active)
   if frame_due
     unsent = hw.socket_unsent_bytes(raw_fd) ?? 0_u64
     if !sauth.should_skip_frame_backpressure?(unsent, force_idr)
       sent_hprs = try_tx_hprs_frame!(mut ts, mut ctrl, mut write_gate, mut encoder, mut shared_state, vm_id, force_idr, now_mono_us, now_ms, now_us)
-      if !sent_hprs && ts.tx_alive
+      if sent_hprs || hprs_lease_active
+        ts.hprs_was_active = true
+      elsif ts.tx_alive
         keepalive_due = ts.has_live_source && sauth.idle_keepalive_due?(now_ms, ts.last_sent_ms)
         hfb0_ready = if hfb0.active? then force_idr || keepalive_due || hfb0_has_new else true end
         if hfb0_ready
@@ -522,7 +534,7 @@ pub def run_viewer_tx_tick!(
     ts.tx_alive = false
   end
   if ts.tx_alive
-    has_pending = ts.tx_need_idr || (if hfb0.active? then hfb0.has_new_frame? else false end)
+    has_pending = ts.tx_need_idr || (!hprs_lease_active && (if hfb0.active? then hfb0.has_new_frame? else false end))
     tx_wait_pacing!(wake_r, ts.encoded_this_tick, ts.next_frame_us, has_hau0, want_usb, has_ctl, has_pending)
   end
 end

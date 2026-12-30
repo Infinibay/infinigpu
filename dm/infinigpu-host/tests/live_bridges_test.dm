@@ -677,6 +677,7 @@ def test_live_hprs_seqpacket_server!
   write_le32!(mut reg, 96_u64, 1080_u32)
   write_le32!(mut reg, 100_u64, 44_u32)
   write_le32!(mut reg, 120_u64, 7680_u32)
+  write_le64!(mut reg, 136_u64, 1920_u64 * 1080_u64 * 4_u64)
 
   match cap.hprs_client_send_with_fd(cfd, reg.as_bytes, Some(cfd))
   when Ok(n)  then assert(n == 168)
@@ -707,11 +708,34 @@ def test_live_hprs_seqpacket_server!
     assert(false, "recv PresentAck failed: #{e}")
   end
 
+  # Verify HPRS SetCursor (>512 B: 16x16 = 1056 B) is received intact without truncation!
+  mut cur_pkt = Array[UInt8].with_capacity(1056_u64)
+  cur_pkt.resize!(1056_u64)
+  write_le32!(mut cur_pkt, 0_u64, cap.HPRS_MAGIC_LE)
+  write_le16!(mut cur_pkt, 4_u64, cap.HPRS_MSG_SET_CURSOR)
+  write_le16!(mut cur_pkt, 6_u64, cap.HPRS_CURSOR_FLAG_VISIBLE)
+  write_le64!(mut cur_pkt, 8_u64, 0xCAFE_BABE_u64)
+  write_le64!(mut cur_pkt, 16_u64, 42_u64)
+  write_le16!(mut cur_pkt, 24_u64, 16_u16)
+  write_le16!(mut cur_pkt, 26_u64, 16_u16)
+  write_le16!(mut cur_pkt, 28_u64, 2_u16)
+  write_le16!(mut cur_pkt, 30_u64, 3_u16)
+  _ = cap.hprs_client_send_with_fd(cfd, cur_pkt.as_bytes, None)
+  assert(srv.poll_once!(mut state) == 1_u32)
+  assert(state.helios_present.cursor_updates == 1_u64 && state.helios_present.cursor_visible)
+  assert(state.helios_present.cursor_width == 16_u16 && state.helios_present.cursor_height == 16_u16)
+
+  # Verify HPRS lease watchdog (active within 10_000 ms, expired after 10_000 ms, cleared on DEMOTE/Unregister)
+  now_ms_chk = time.now_ms.to_u64
+  assert(state.hprs_present_lease_active?("vm-1", now_ms_chk))
+  assert(!state.hprs_present_lease_active?("vm-1", now_ms_chk + 10_001_u64))
+
   write_le16!(mut pres, 6_u64, cap.HPRS_PRESENT_FLAG_DEMOTE_DESKTOP)
   write_le64!(mut pres, 48_u64, 100_u64)
   _ = cap.hprs_client_send_with_fd(cfd, pres.as_bytes, None)
   _ = srv.poll_once!(mut state)
   assert(state.helios_present.demote_desktop_events == 1_u64)
+  assert(!state.hprs_present_lease_active?("vm-1", time.now_ms.to_u64))
   match cap.hprs_client_recv_ack(cfd)
   when Ok(ack2) then assert(ack2.status == cap.HPRS_ACK_STATUS_FALLBACK_STAGING && ack2.present_id == 100_u64)
   when Err(e)   then assert(false, "recv Demote Ack failed: #{e}")
@@ -1035,10 +1059,36 @@ def test_direct_bridge_and_pipeline_unit_coverage!
   write_le32!(mut reg, 88_u64, 0_u32)
   write_le32!(mut reg, 92_u32.to_u64, 1280_u32)
   write_le32!(mut reg, 96_u64, 720_u32)
+  write_le64!(mut reg, 136_u64, 1280_u64 * 720_u64 * 4_u64)
   match cap.decode_hprs_register(reg.as_bytes)
   when Ok(r)  then assert(r.width == 1280_u32 && r.height == 720_u32 && r.surface_id == 7_u64)
   when Err(e) then assert(false, "decode_hprs_register failed: #{e}")
   end
+  # Negative HPRS register & SetCursor & NUL-path checks
+  mut bad_reg_sz = reg.as_bytes.to_array
+  write_le64!(mut bad_reg_sz, 136_u64, 1024_u64)
+  assert(cap.decode_hprs_register(bad_reg_sz.as_bytes).err?)
+  mut short_uuid = Array[UInt8].with_capacity(152_u64)
+  short_uuid.resize!(152_u64)
+  for bi in 0...152
+    short_uuid[bi] = reg[bi]
+  end
+  write_le16!(mut short_uuid, 6_u64, cap.HPRS_REG_FLAG_HAS_DEVICE_UUID)
+  assert(cap.decode_hprs_register(short_uuid.as_bytes).err?)
+  mut cur_ok = Array[UInt8].with_capacity(32_u64 + 64_u64)
+  cur_ok.resize!(96_u64)
+  write_le32!(mut cur_ok, 0_u64, cap.HPRS_MAGIC_LE)
+  write_le16!(mut cur_ok, 4_u64, cap.HPRS_MSG_SET_CURSOR)
+  write_le16!(mut cur_ok, 6_u64, cap.HPRS_CURSOR_FLAG_VISIBLE)
+  write_le16!(mut cur_ok, 24_u64, 4_u16)
+  write_le16!(mut cur_ok, 26_u64, 4_u16)
+  assert(cap.decode_hprs_set_cursor(cur_ok.as_bytes).ok?)
+  write_le16!(mut cur_ok, 24_u64, 129_u16)
+  assert(cap.decode_hprs_set_cursor(cur_ok.as_bytes).err?)
+  mut nul_path = "/dev/shm/hyperion/vm".to_string
+  nul_path.push_byte!(0_u8)
+  nul_path << ".fb"
+  assert(hyp.validate_hyperion_shm_path(nul_path).err?)
 
   mut ps = Array[UInt8].with_capacity(64_u64)
   ps.resize!(64_u64)

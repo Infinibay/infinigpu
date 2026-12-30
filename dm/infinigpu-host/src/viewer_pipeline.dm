@@ -112,25 +112,20 @@ impl ViewerLivePipeline
 
     match ctl_sock_opt
     when Some(sock_p)
+      # Direct SHM open first (0.05ms, zero .ctl roundtrips); query HyperionCtl only if default HFB0 missing.
+      match hyp.MappedHfb0.open_readonly(fb_p) when Ok(m) then hfb0 = take m; live_src = true when Err(_) then () end
+      match hyp.MappedHau0.open_rw(au_p) when Ok(a) then hau0 = take a when Err(_) then () end
       match ctl.connect_in_place!(sock_p)
       when Ok(_)
-        match ctl.query_framebuffer_shm_path!
-        when Ok(p)  then fb_p = p
-        when Err(_) then ()
-        end
-        match ctl.query_audio_shm_path!
-        when Ok(ap) then au_p = ap
-        when Err(_) then ()
+        if !hfb0.active?
+          match ctl.query_framebuffer_shm_path! when Ok(p) then fb_p = p when Err(_) then () end
+          match ctl.query_audio_shm_path! when Ok(ap) then au_p = ap when Err(_) then () end
+          match hyp.MappedHfb0.open_readonly(fb_p) when Ok(m) then hfb0 = take m; live_src = true when Err(_) then () end
+          if !hau0.active?
+            match hyp.MappedHau0.open_rw(au_p) when Ok(a) then hau0 = take a when Err(_) then () end
+          end
         end
         _ = ctl.drain_incoming!
-      when Err(_) then ()
-      end
-      match hyp.MappedHfb0.open_readonly(fb_p)
-      when Ok(m)  then hfb0 = take m; live_src = true
-      when Err(_) then ()
-      end
-      match hyp.MappedHau0.open_rw(au_p)
-      when Ok(a)  then hau0 = take a
       when Err(_) then ()
       end
     when None
@@ -155,6 +150,9 @@ impl ViewerLivePipeline
 
   pub def using_nvenc? -> Bool = @encoder.using_nvenc?
   pub def ctl_active? -> Bool = @ctl.active?
+  pub def needs_idr? -> Bool = @need_idr
+  pub def has_new_hfb0_frame? -> Bool = if @hfb0.active? then @hfb0.has_new_frame? else false end
+  pub def has_hau0? -> Bool = @hau0.active?
 
   def capture_hfb0_live!(mut sess: sauth.StreamSession, now_us: UInt64, now_ms: UInt64, force_idr: Bool, keepalive_due: Bool) -> Option[EncodedLiveFrame]
     match @hfb0.peek_frame_view!(force_idr || keepalive_due)
@@ -298,15 +296,7 @@ impl ViewerLivePipeline
     out
   end
 
-  def handle_viewer_input!(mut sess: sauth.StreamSession, payload: Array[UInt8], mut replies: Array[messages.Frame])
-    s = match sauth.bytes_to_utf8_string(payload)
-    when Ok(v)  then v
-    when Err(_) then return
-    end
-    ev = match messages.input_event_from_json(s)
-    when Ok(e)  then e
-    when Err(_) then return
-    end
+  pub def forward_viewer_input_event!(mut sess: sauth.StreamSession, ev: messages.InputEvent, mut replies: Array[messages.Frame])
     _ = @ctl.forward_input!(ev, sess.width, sess.height)
     mut rfb_opt = take @rfb
     match rfb_opt
@@ -338,6 +328,18 @@ impl ViewerLivePipeline
     when _ then ()
     end
     sess.input_events_forwarded += 1_u64
+  end
+
+  def handle_viewer_input!(mut sess: sauth.StreamSession, payload: Array[UInt8], mut replies: Array[messages.Frame])
+    s = match sauth.bytes_to_utf8_string(payload)
+    when Ok(v)  then v
+    when Err(_) then return
+    end
+    ev = match messages.input_event_from_json(s)
+    when Ok(e)  then e
+    when Err(_) then return
+    end
+    self.forward_viewer_input_event!(mut sess, ev, mut replies)
   end
 
   def handle_viewer_peripherals!(mut sess: sauth.StreamSession, frm: messages.Frame, mut replies: Array[messages.Frame])
@@ -484,6 +486,21 @@ impl ViewerLivePipeline
   end
 end
 
+def flush_pending_tls_mm!(
+  mut pipe: ViewerLivePipeline,
+  mut sess: sauth.StreamSession,
+  mut has_mm: Bool,
+  pm_x: Int32,
+  pm_y: Int32,
+  pm_abs: Bool
+)
+  if has_mm
+    mut dummy_replies = Array[messages.Frame].new
+    pipe.forward_viewer_input_event!(mut sess, messages.InputEvent::MouseMove(pm_x, pm_y, pm_abs), mut dummy_replies)
+    has_mm = false
+  end
+end
+
 pub def drain_viewer_incoming_tls!(
   mut stream: tls.TlsStream,
   mut pipe: ViewerLivePipeline,
@@ -492,29 +509,68 @@ pub def drain_viewer_incoming_tls!(
   first_timeout_ms: Int32
 ) -> Bool
   mut timeout = first_timeout_ms
+  mut has_mm = false
+  mut pm_x: Int32 = 0_i32
+  mut pm_y: Int32 = 0_i32
+  mut pm_abs = true
   for _step in 0...64
     match sys.poll_fd(stream.fd, sys.POLLIN | sys.POLLHUP | sys.POLLERR, timeout)
     when Ok(revents)
-      return false if (revents & sys.POLLERR) != 0_i32
+      if (revents & sys.POLLERR) != 0_i32
+        flush_pending_tls_mm!(mut pipe, mut sess, mut has_mm, pm_x, pm_y, pm_abs)
+        return false
+      end
       if (revents & sys.POLLIN) != 0_i32
         frm = match sauth.read_frame_tls_limited!(mut stream, frame.MAX_PAYLOAD_LEN)
         when Ok(f)  then f
-        when Err(_) then return false
+        when Err(_)
+          flush_pending_tls_mm!(mut pipe, mut sess, mut has_mm, pm_x, pm_y, pm_abs)
+          return false
         end
-        t_us = time.now_ms.to_u64 * 1000_u64
-        replies = pipe.handle_viewer_frame!(mut sess, mut shared_state, frm, t_us, stream.fd)
-        for ri in 0_u64...replies.size
-          return false if sauth.write_frame_tls!(mut stream, replies[ri.to_i64]).err?
+        mut coalesced = false
+        match frm.msg_type
+        when frame.MsgType::InputEvent
+          match sauth.bytes_to_utf8_string(frm.payload)
+          when Ok(s)
+            match messages.input_event_from_json(s)
+            when Ok(messages.InputEvent::MouseMove(x, y, abs))
+              if has_mm && (abs != pm_abs)
+                flush_pending_tls_mm!(mut pipe, mut sess, mut has_mm, pm_x, pm_y, pm_abs)
+              end
+              if !abs && has_mm
+                pm_x = sauth.clamp_rel_mouse_delta(pm_x, x)
+                pm_y = sauth.clamp_rel_mouse_delta(pm_y, y)
+              else
+                pm_x = x; pm_y = y; pm_abs = abs; has_mm = true
+              end
+              coalesced = true
+            when _ then ()
+            end
+          when Err(_) then ()
+          end
+        when _ then ()
+        end
+        if !coalesced
+          flush_pending_tls_mm!(mut pipe, mut sess, mut has_mm, pm_x, pm_y, pm_abs)
+          t_us = time.now_ms.to_u64 * 1000_u64
+          replies = pipe.handle_viewer_frame!(mut sess, mut shared_state, frm, t_us, stream.fd)
+          for ri in 0_u64...replies.size
+            return false if sauth.write_frame_tls!(mut stream, replies[ri.to_i64]).err?
+          end
         end
         timeout = 0_i32
       elsif (revents & sys.POLLHUP) != 0_i32
+        flush_pending_tls_mm!(mut pipe, mut sess, mut has_mm, pm_x, pm_y, pm_abs)
         return false
       else
+        flush_pending_tls_mm!(mut pipe, mut sess, mut has_mm, pm_x, pm_y, pm_abs)
         return true
       end
     when Err(_)
+      flush_pending_tls_mm!(mut pipe, mut sess, mut has_mm, pm_x, pm_y, pm_abs)
       return false
     end
   end
+  flush_pending_tls_mm!(mut pipe, mut sess, mut has_mm, pm_x, pm_y, pm_abs)
   true
 end

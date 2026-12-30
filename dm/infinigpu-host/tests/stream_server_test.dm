@@ -946,7 +946,8 @@ def test_stream_modular_helpers_and_rx_wake_pipe!
     tx_w: 64_u16, tx_h: 64_u16, last_layout_w: 64_u16, last_layout_h: 64_u16,
     frame_iv_us: 16_666_u64, next_frame_us: 0_u64, last_sent_ms: 0_u64,
     tx_frame_id: 0_u64, last_hprs_seq: 0_u64, tx_need_idr: false, tx_alive: true,
-    encoded_this_tick: false, tx_codec: frame.VideoCodec::RawBgra, has_live_source: false
+    encoded_this_tick: false, tx_codec: frame.VideoCodec::RawBgra, has_live_source: false,
+    hprs_was_active: false
   )
   stx.run_viewer_tx_tick!(mut tx_state, mut ctrl, mut wg, mut tx_enc, mut tx_hfb0, mut hau0_l, mut usb_l, mut rfb_l, mut tx_shared, "vm-mod", "", -1_i32, wr, false, false)
   assert(!tx_state.tx_alive)
@@ -1040,10 +1041,53 @@ def test_stream_modular_helpers_and_rx_wake_pipe!
   end
 end
 
+def test_rfc0001_clipboard_and_pipeline_conformance!
+  now_s = (time.now_ms / 1000).to_u64
+  mut cb_state = hs.HostState.create(make_single_gpu, 512_u64, Some("sec".to_string), false)
+  t_cb = auth_uri.sign_ticket_with_scope("sec", "vm-cb", now_s + 300_u64, frame.TicketScope::ScopeViewer)
+  h_cb = messages.AuthHello.new(
+    ticket: t_cb, client_kind: frame.ClientKind::Viewer, vm_id: "vm-cb",
+    preferred_gpu: Some(0_u32), preferred_codec: Some(frame.VideoCodec::H264),
+    width: Some(640_u16), height: Some(480_u16), fps: Some(60_u16),
+    vram_min_mb: Some(512_u64), vram_max_mb: Some(4096_u64), session_token: None
+  )
+  mut cb_sess = match sauth.authenticate_hello!(mut cb_state, h_cb, false, now_s).session
+  when Some(s0) then take s0
+  when None     then assert(false, "cb auth failed"); return
+  end
+  # ClipboardUpdate (0x13 legacy raw UTF-8 text without 2-byte mime_len prefix)
+  raw_cb = messages.Frame.create(frame.MsgType::ClipboardUpdate, 1_u32, "hello-utf8-clip".as_bytes.to_array)
+  _r1 = sdisp.handle_client_frame!(mut cb_sess, mut cb_state, raw_cb, 1000_u64)
+  assert(cb_sess.clipboard_mime == "text/plain;charset=utf-8")
+  test.eq!(cb_sess.clipboard_data.size, 15_u64)
+  # Invalid UTF-8 on ClipboardUpdate (0x13) is ignored (preserves previous clipboard)
+  bad_cb = messages.Frame.create(frame.MsgType::ClipboardUpdate, 2_u32, [0xFF_u8, 0xFE_u8])
+  _r2 = sdisp.handle_client_frame!(mut cb_sess, mut cb_state, bad_cb, 2000_u64)
+  test.eq!(cb_sess.clipboard_data.size, 15_u64)
+  # ClipboardData (0x14 MIME-framed payload)
+  mime_pl = match messages.ClipboardPayload.new(mime: "text/html".to_string, data: "<b>hi</b>".as_bytes.to_array).encode
+  when Ok(b)  then b
+  when Err(_) then assert(false); Array[UInt8].new
+  end
+  mime_cb = messages.Frame.create(frame.MsgType::ClipboardData, 3_u32, mime_pl)
+  _r3 = sdisp.handle_client_frame!(mut cb_sess, mut cb_state, mime_cb, 3000_u64)
+  assert(cb_sess.clipboard_mime == "text/html")
+  test.eq!(cb_sess.clipboard_data.size, 9_u64)
+  # ViewerLivePipeline pacing/input accessors coverage
+  mut vp_chk = vpipe.ViewerLivePipeline.create("vm-cb", 0_u32, 64_u16, 64_u16, 60_u16, frame.VideoCodec::RawBgra, 2000_u64, None)
+  assert(vp_chk.needs_idr?)
+  assert(!vp_chk.has_new_hfb0_frame?)
+  assert(!vp_chk.has_hau0?)
+  mut mm_rep = Array[messages.Frame].new
+  vp_chk.forward_viewer_input_event!(mut cb_sess, messages.InputEvent::MouseMove(10_i32, 20_i32, true), mut mm_rep)
+  vp_chk.close!
+end
+
 def main
   puts("=== InfiniGPU Host Stream Server (TCP + TLS 1.3) & Main Test Suite ===")
   test_stream_kernels_and_tls_env!
   test_stream_modular_helpers_and_rx_wake_pipe!
+  test_rfc0001_clipboard_and_pipeline_conformance!
   test_stream_opcode_dispatch!
   test_live_tcp_session!
   test_live_tls13_session!

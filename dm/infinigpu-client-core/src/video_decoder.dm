@@ -9,7 +9,8 @@
 #   - H.264 / HEVC / AV1 / RawBgra codec routing & dimension bounds (`1..=7680` x `1..=4320`)
 #   - Annex-B start-code scanner (`00 00 00 01` or `00 00 01` + >= 1 NAL byte)
 #   - Formally verified `VideoJitterPacer` proving:
-#       * Stale non-keyframe P-frames under backlog (`queue_depth >= 2`) are dropped
+#       * Compressed inter-frame (H.264/HEVC/AV1) P-frames are NEVER dropped on queue backlog
+#       * Uncompressed RawBgra non-keyframes under backlog (`queue_depth >= 2`) are dropped as stale
 #       * Keyframes (IDR) are NEVER dropped for queue backlog and ALWAYS clear `waiting_for_idr`
 #       * Dimension changes or `>= 15` consecutive decode errors enter `waiting_for_idr` recovery
 #       * RFC 3550-style integer EWMA jitter stays strictly in `[0, 1_000_000]` us (zero overflow)
@@ -362,7 +363,8 @@ impl VideoJitterPacer
   #   - Invalid dimensions ALWAYS return DROP_INVALID (3)
   #   - Keyframes with valid dimensions are NEVER dropped for queue backlog and ALWAYS clear `waiting_for_idr`
   #   - Non-keyframes while `waiting_for_idr == 1` (except RawBgra) ALWAYS return DROP_WAIT_IDR (2)
-  #   - Non-keyframes with `queue_depth >= 2` ALWAYS return DROP_STALE (1)
+  #   - Compressed inter-frame (H.264/HEVC/AV1) P-frames are NEVER dropped as stale (preserves reference chain)
+  #   - Uncompressed RawBgra non-keyframes with `queue_depth >= 2` return DROP_STALE (1)
   pub verified total def decide_packet!(
     frame_id: UInt64,
     pts_us: UInt64,
@@ -377,7 +379,8 @@ impl VideoJitterPacer
     ensures  action <= 3_u8
     ensures  (!is_valid_video_dims?(width, height) ==> action == 3_u8)
     ensures  (is_valid_video_dims?(width, height) && is_keyframe ==> action == 0_u8 && @waiting_for_idr == 0_u8)
-    ensures  (is_valid_video_dims?(width, height) && !is_keyframe && codec != 2_u8 && queue_depth >= 2_u32 ==> action == 1_u8 || action == 2_u8)
+    ensures  (is_valid_video_dims?(width, height) && !is_keyframe && codec != 2_u8 ==> action != 1_u8)
+    ensures  (is_valid_video_dims?(width, height) && !is_keyframe && codec == 2_u8 && queue_depth >= 2_u32 ==> action == 1_u8)
 
     if !is_valid_video_dims?(width, height)
       if @frames_dropped_invalid < UInt64::MAX
@@ -417,9 +420,8 @@ impl VideoJitterPacer
       return 2_u8
     end
 
-    # Drop stale non-keyframe when decode queue already has >= 2 queued packets
-    if !effective_kf && queue_depth >= 2_u32
-      @waiting_for_idr = 1_u8
+    # Only drop stale frames on backlog for self-contained RawBgra (never drop compressed P-frames!)
+    if codec == 2_u8 && !is_keyframe && queue_depth >= 2_u32
       if @frames_dropped_stale < UInt64::MAX
         @frames_dropped_stale += 1_u64
       end

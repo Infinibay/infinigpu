@@ -164,6 +164,8 @@ impl HeliosPresentTelemetry
   end
 end
 
+pub const HPRS_PRESENT_LEASE_MS: UInt64 = 10_000_u64
+
 # Latest Helios HPRS zero-copy GPU-to-GPU present slot published for a VM.
 # `dmabuf_fd` is non-owning (owned by `HprsServer`, dup'd by `NvencSession.import_hprs_surface!`).
 pub struct HprsLatestPresent
@@ -180,6 +182,7 @@ pub struct HprsLatestPresent
   dmabuf_fd: Int32
   force_idr: Bool
   present_seq: UInt64
+  expires_ms: UInt64
 end
 
 # Exact JSON schema for `GET /health`.

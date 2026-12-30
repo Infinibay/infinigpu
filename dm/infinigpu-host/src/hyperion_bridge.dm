@@ -143,6 +143,9 @@ end
 # ============================================================================
 
 pub def validate_hyperion_shm_path(path: StrView) -> Result[String, String]
+  for i in 0...path.byte_len
+    return Err("shm path must not contain NUL byte") if path.byte_at(i) == 0_u8
+  end
   t = path.trim
   return Err("empty shm path") if t.byte_len == 0 || t.byte_len > 256
   if !(t.starts_with?("/dev/shm/hyperion/") || t.starts_with?("/tmp/"))

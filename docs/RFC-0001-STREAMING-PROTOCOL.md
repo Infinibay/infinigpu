@@ -10,7 +10,7 @@ Status: Normative                                         December 2026
 
 This document specifies Version 1 of the InfiniGPU Interactive Streaming Protocol, an ultra-low-latency remote desktop, virtualized display, audio, input, peripheral redirection, and zero-copy GPU present protocol suite. It defines:
 
-1. The full-duplex TCP / TLS 1.3 client-server wire framing protocol (`IGPU` v1), authentication ticket formats, and all 28 message opcodes.
+1. The full-duplex TCP / TLS 1.2–1.3 client-server wire framing protocol (`IGPU` v1), authentication ticket formats, and all 28 message opcodes.
 2. Normative H.264 / HEVC / AV1 bitstream, zero-reorder Video Usability Information (VUI), Group of Pictures (GOP), Video Buffering Verifier (VBV), Adaptive Bitrate (ABR), transmission pacing, and client decoding contracts.
 3. The local hypervisor shared-memory capture protocols for video (`HFB0` v1) and bidirectional PCM audio (`HAU0` v1), and the Unix-domain hypervisor control NDJSON channel.
 4. The local zero-copy GPU swapchain present IPC protocol (`HPRS` v1) over `AF_UNIX SOCK_SEQPACKET` with file descriptor passing.
@@ -84,7 +84,7 @@ The protocol suite connects four logical roles over well-defined local and netwo
 |                                          BitrateFeedback -> sendmsg()   |
 +-----------------------------------+-------------------------------------+
                                     |
-                                    | IGPU v1 over TCP / TLS 1.3 (:9443)
+                                    | IGPU v1 over TCP / TLS 1.2-1.3 (:9443)
                                     | 16B FrameHeader + Binary/JSON payloads
                                     v
 +-------------------------------------------------------------------------+
@@ -109,7 +109,7 @@ The protocol suite connects four logical roles over well-defined local and netwo
 
 ### 3.1 Transport Binding
 
-- The streaming protocol runs over a reliable, ordered byte stream: **TCP** or **TLS 1.3 over TCP** (default port `9443`).
+- The streaming protocol runs over a reliable, ordered byte stream: **TCP** (loopback/development only with explicit client opt-in) or **TLS 1.2 / TLS 1.3 over TCP** (default port `9443`; **TLS 1.3 RECOMMENDED**). Conforming clients **MUST** fail closed on plaintext non-loopback endpoints unless plaintext is explicitly opted in.
 - Both endpoints **MUST** enable `TCP_NODELAY` (`IPPROTO_TCP`, option value `1`) immediately upon connection establishment.
 - Hosts **SHOULD** configure `SO_SNDBUF` and `SO_RCVBUF` to at least `1_048_576` bytes (1 MiB) on accepted viewer connections.
 - Hosts **MUST** suppress `SIGPIPE` on socket writes (e.g., passing `MSG_NOSIGNAL`) so abrupt peer disconnects never terminate the host process.
@@ -160,7 +160,7 @@ Endpoints **MUST** validate `payload_len` from the 16-byte header **BEFORE** all
 | `INCREMENTAL_READ_THRESHOLD` | `65_536` (64 KiB) | Recommended incremental chunk read threshold |
 
 Standard wire-layer error categories:
-- `InvalidMagic`, `UnsupportedVersion(u8)`, `UnknownMsgType(u8)`, `PayloadTooLarge(u64)`, `Truncated(expected, actual)`, `InvalidBool(u8)`, `TrailingBytes(u64)`, and `InvalidData(code)` with numeric error codes: `1 = CursorLenMismatch`, `2 = InvalidUtf8`, `3 = InvalidSlot`, `4 = InvalidSpirv`, `5 = UnexpectedMsgType`, `6 = UnknownOpcode`, `7 = InvalidDiscriminant`, `8 = VecTooLong`, `9 = StrTooLong`.
+- `InvalidMagic`, `UnsupportedVersion`, `UnknownMsgType`, `PayloadTooLarge`, `Truncated`, `InvalidUtf8`, and `InvalidPayload` (covering cursor dimension/length mismatches, invalid USB slots, invalid codec/enum tags, and malformed framing).
 
 ---
 
@@ -185,7 +185,8 @@ Client                                                    Host
 ```
 
 - The first frame on any connection **MUST** be `AuthHello` (`0x01`).
-- If authentication fails for any valid `AuthHello` frame (bad signature, expired ticket, replayed `jti`, wrong `vm_id`, disallowed scope, or capacity exceeded), the host **MUST** transmit an `AuthAck` (`0x02`) frame with `ok = false` and a descriptive `error` string, log the rejection at warning severity (redacting secrets), release the connection slot, and close the connection.
+- If authentication or GPU/VRAM session admission fails for any valid `AuthHello` frame (bad signature, expired ticket, replayed `jti`, wrong `vm_id`, disallowed scope, or GPU/VRAM capacity exceeded), the host **MUST** transmit an `AuthAck` (`0x02`) frame with `ok = false` and a descriptive `error` string, log the rejection at warning or error severity (redacting secrets), release the connection slot, and close the connection. Connections exceeding the raw global TCP/TLS connection cap (`128`) **MAY** be closed immediately before reading `AuthHello`.
+- **Single-Use Reconnect `session_token`**: On successful `viewer` authentication, the host issues a single-use 32-byte (`64` lowercase hex characters) `session_token` bound to `vm_id` with a `900 s` TTL in `AuthAck.session_token`. On reconnect, a client **MAY** present `AuthHello.session_token` in place of a single-use `ticket`; the host verifies `(session_token, vm_id)` in constant time and atomically consumes the token, issuing a fresh `session_token` in the new `AuthAck`.
 - When a shared signing secret is configured on the host, any development unauthenticated bypass mode **MUST** be unconditionally disabled.
 
 ### 4.2 HMAC-SHA256 Ticket Formats
@@ -196,16 +197,17 @@ Hosts **MUST** verify ticket MACs using a constant-time 32-byte equality compari
    ```text
    <base64url_nopad(utf8_json_claims)>.<base64url_nopad(HMAC-SHA256(secret, payload_b64))>
    ```
-   Claims JSON fields: `vm_id` (or `vm`), `exp` (epoch seconds if `<= 10_000_000_000`, else epoch milliseconds normalized as `exp / 1000`), optional `scope`, and optional `jti` (single-use nonce; if present, replay **MUST** be rejected).
+   Claims JSON fields: `"mid"` (non-empty target VM ID), `"exp"` (epoch seconds if `<= 10_000_000_000`, else epoch milliseconds normalized as `exp / 1000`), optional `"scope"` and/or alias `"kind"` (if both are non-empty they **MUST** agree; if both are omitted or empty, defaults to `"viewer"`), and optional `"jti"` (single-use nonce; if present, replay **MUST** be rejected).
 2. **Legacy Hex Ticket (3-part)**:
    ```text
-   <vm_id>:<exp_secs>:<hex_lower_hmac_sha256>
+   <vm_id>.<exp_secs>.<hex_lower_hmac_sha256>
    ```
-   Implicitly grants `viewer` scope (`0`).
+   MAC is computed over `<vm_id>.<exp_secs>`, where `exp_secs` is strictly Unix epoch seconds (no millisecond normalization). Implicitly grants `viewer` scope (`0`).
 3. **Scoped Hex Ticket (4-part)**:
    ```text
-   <vm_id>:<scope>:<exp_secs>:<hex_lower_hmac_sha256>
+   <vm_id>.<exp_secs>.<scope>.<hex_lower_hmac_sha256>
    ```
+   MAC is computed over `<vm_id>.<exp_secs>.<scope>`, where `exp_secs` precedes `scope` and is strictly Unix epoch seconds.
 
 A ticket is expired if and only if `normalized_exp_secs < current_epoch_secs`.
 
@@ -221,11 +223,12 @@ A `viewer` ticket (`scope = 0`) **MUST NEVER** authenticate a `guest_icd` or `gu
 
 ### 4.4 Connection URI and `.infinibay` Connection File Format
 
-- **URI Schemes**: `infinibay://connect?<query>`, `infinibay://connect/?<query>`, or legacy `infinigpu://connect?<query>`.
-- **Constraints**: Total URI length **MUST NOT** exceed `2048` bytes; TCP port **MUST** be in `1..=65535` (default `9443`); display names **MUST NOT** exceed `64` characters.
-- **Disallowed Codepoints**: All Unicode C0/C1 control characters (`U+0000..001F`, `U+007F..009F`) and bidirectional override characters (`U+200E`, `U+200F`, `U+202A..202E`, `U+2066..2069`) **MUST** be rejected in URIs, hosts, VM IDs, and display names.
-- **Log Redaction**: Implementations **MUST** redact the `ticket` and `session_token` query parameters before logging or displaying any connection URI.
-- **Connection File (`.infinibay`)**: UTF-8 JSON object with `"version": 1` and `"type": "infinigpu-connect"`.
+- **Canonical URI Scheme**: `infinibay://connect?<query>` or `infinibay://connect/?<query>` (scheme and `connect` host matched ASCII case-insensitively). Permitted query parameters: required `host`, required `vm`, optional `port` (`1..=65535`, default `9443`), `ticket`, `name`, `tls` (`0|1|true|false`), `api` (`http://` or `https://` URL, `<= 512` bytes), and `token` (`1..=1024` bytes). Unknown query parameters and any parameter value starting with `-` (argument-injection guard) **MUST** be rejected.
+- **Legacy URI Scheme**: `infinigpu://[ticket@]host[:port][/<path>/<vm_id>]` (lowercase scheme).
+- **Constraints**: Total URI length **MUST NOT** exceed `2048` bytes; TCP port **MUST** be in `1..=65535` (default `9443`); display names (`name`/`vm_name`) **MUST NOT** exceed `64` characters.
+- **Disallowed Codepoints**: All Unicode C0/C1 control characters (`U+0000..001F`, `U+007F..009F`) and bidirectional override characters (`U+200E`, `U+200F`, `U+202A..202E`, `U+2066..2069`) **MUST** be rejected in URIs, hosts, and VM IDs; URIs **MUST** additionally reject ASCII whitespace (`0x20`, `\t`, `\n`, `\x0C`, `\r`). In display names (`name`/`vm_name`), disallowed control and bidirectional override codepoints **MUST** be stripped before display.
+- **Log Redaction**: Implementations **MUST** redact the `ticket` and `token` query parameters in `infinibay://` URIs, `<ticket>@` userinfo in legacy `infinigpu://` URIs, and `session_token` values in diagnostic logs.
+- **Connection File (`.infinibay`)**: UTF-8 JSON object with fields `"version": 1`, `"type": "infinigpu-connect"`, `"host"`, `"port"` (default `9443`), `"vm_id"`, optional `"vm_name"`, `"tls"` (default `true`), `"ticket"`, optional `"expires_at"`, `"delete_after_open"` (default `true`), optional `"server_url"`, and optional `"auth_token"`. Launcher-shortcut files with an empty `"ticket"` and non-empty `"server_url"` skip `"host"`/`"port"`/`"vm_id"` validation so the client opens its workspace launcher.
 
 ---
 
@@ -247,7 +250,7 @@ A `viewer` ticket (`scope = 0`) **MUST NEVER** authenticate a `guest_icd` or `gu
        |  RX task IMMEDIATELY services:
        |    - Ping (0x40) -> Pong (0x41) in < 1 ms
        |    - InputEvent (0x20), BitrateFeedback (0x22)
-       |    - HyperionCtl frame_ready -> wake_pipe
+       |    - VMM control channel frame_ready -> TX wakeup signal
        |  Concurrently, TX task initializes hardware encoder (~250 ms)
        v
   [FULL_DUPLEX_STREAMING]
@@ -269,7 +272,7 @@ A `viewer` ticket (`scope = 0`) **MUST NEVER** authenticate a `guest_icd` or `gu
 
 1. **Immediate Post-`AuthAck` RX Activation**: Immediately after sending `AuthAck(ok=true)`, `MonitorLayout`, and initial `CursorShape`, the host **MUST** start the concurrent RX loop **BEFORE** initializing the hardware video encoder or performing GPU memory registration.
 2. **Fast Direct SHM Open**: When connecting to a local VMM display source, the host **SHOULD** attempt to open the canonical framebuffer and audio shared-memory paths directly first (`~0.05 ms`), querying the VMM control socket for alternate paths only if direct open fails.
-3. **Decoupled TX/RX Serialization**: The TX write lock on the streaming socket **MUST ONLY** be held around the actual socket write (`send`/`sendmsg`), **NEVER** across video encoding, pixel capture, or GPU synchronization.
+3. **Decoupled TX/RX Serialization**: On full-duplex TCP connections, the TX write lock on the streaming socket **MUST ONLY** be held around the actual socket write (`send`/`sendmsg`), **NEVER** across video encoding, pixel capture, or GPU synchronization. On single-stream TLS connections where the TLS record state is non-reentrant, the session loop **MUST** interleave non-blocking incoming polls/drains with microsecond phase-locked pacing and burst `MouseMove` coalescing so `Ping` and input stay responsive.
 
 > **Rationale / Failure Modes Prevented**: Clients transmit their first `Ping` (`0x40`) immediately upon receiving `AuthAck`. Initializing a hardware encoder (CUDA primary context + NVENC session + SHM host pinning) takes `250–300 ms`. Starting the RX loop after encoder initialization stalls all initial Pings for `~300 ms` (`p99 = 301.5 ms`, `avg = 55 ms` on loopback). Spawning the RX loop first keeps cold-connect and steady-state loopback RTT at `0.18–0.31 ms`.
 
@@ -312,6 +315,8 @@ Every valid `msg_type` byte belongs to one of 7 protocol families:
 | `0x60` | `UsbRedirControl` | USB | Bi | JSON | Attach/detach/ack/error for USB slot `0..=3` (Section 6.8) |
 | `0x61` | `UsbRedirData` | USB | Bi | Binary | 1-byte USB slot + raw `usbredir` stream bytes (Section 6.7) |
 
+*(Note: Payload formats for GPU RPC opcodes `0x30`/`0x31` and `0x34`..`0x37` are specified separately and are out of scope of RFC-0001.)*
+
 ### 6.2 `VideoFrame` (`0x10`) — Exact 42-Byte Combined Wire Layout
 
 The 16-byte `FrameHeader` and 26-byte video metadata header form a contiguous 42-byte prefix (`VIDEO_FRAMED_HDR_LEN = 42`), allowing zero-copy scatter-gather transmission (`sendmsg([hdr42, bitstream])`):
@@ -353,13 +358,16 @@ The 16-byte `FrameHeader` and 26-byte video metadata header form a contiguous 42
 +-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
 |                      sample_rate (u32 LE)                     |  4..7
 +-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
-|                       timestamp_us (u64 LE)                   |  8..15
+|                       timestamp_us (low)                      |  8..11
++-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
+|                       timestamp_us (high)                     | 12..15
 +-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
 |                      audio sample bytes ...                   | 16.. (max 67_108_848 B)
 +-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
 ```
 
 - **`codec` values**: `0 = PcmS16Le` (signed 16-bit little-endian interleaved PCM), `1 = Opus`.
+- **`flags`**: Reserved in v1; senders **MUST** set `0`.
 
 ### 6.4 `CursorShape` (`0x12`) — 12-Byte Payload Header
 
@@ -377,7 +385,7 @@ The 16-byte `FrameHeader` and 26-byte video metadata header form a contiguous 42
 +-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
 ```
 
-- Receivers **MUST** verify `width <= 256`, `height <= 256`, and `payload.len == 12 + width * height * 4` (returning error code `1 = CursorLenMismatch` on mismatch).
+- Receivers **MUST** verify `width <= 256`, `height <= 256`, and `payload.len == 12 + width * height * 4` (rejecting the packet on mismatch).
 
 ### 6.5 `ClipboardData` (`0x14`) and Legacy `ClipboardUpdate` (`0x13`)
 
@@ -408,6 +416,8 @@ The 16-byte `FrameHeader` and 26-byte video metadata header form a contiguous 42
 +-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
 ```
 
+- While wire framing permits chunks up to `67_108_860` bytes, conforming hosts enforce operational upload limits of **`16 MiB` (`16_777_216` bytes) per chunk**, **`2 GiB` per file**, and a **`10 GiB` default per-VM shared directory quota**.
+
 ### 6.7 `UsbRedirData` (`0x61`)
 
 ```text
@@ -418,7 +428,7 @@ The 16-byte `FrameHeader` and 26-byte video metadata header form a contiguous 42
 +-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
 ```
 
-- Receivers **MUST** reject any `slot >= 4` with error code `3 = InvalidSlot`.
+- Receivers **MUST** reject or ignore any `slot >= 4` (valid slots are `0..=3`).
 
 ### 6.8 Canonical JSON Payload Schemas
 
@@ -438,11 +448,12 @@ The 16-byte `FrameHeader` and 26-byte video metadata header form a contiguous 42
     "session_token": "<optional-reconnect-token>"
   }
   ```
+  *(`vm_id` MUST be `1..=128` ASCII bytes matching `[A-Za-z0-9._-]`, MUST NOT start with `.`, and MUST NOT contain `..`.)*
 - **`AuthAck` (`0x02`)**:
   ```json
   {
     "ok": true,
-    "session_id": "<uuid>",
+    "session_id": "<opaque-session-id>",
     "gpu_index": 0,
     "gpu_name": "<device-name>",
     "render_node": "/dev/dri/renderD128",
@@ -467,9 +478,9 @@ The 16-byte `FrameHeader` and 26-byte video metadata header form a contiguous 42
   - `{"type":"mouse_move","x":i32,"y":i32,"absolute":bool}`
   - `{"type":"mouse_button","button":u8,"pressed":bool}` (`button <= 5`)
   - `{"type":"mouse_wheel","dx":i16,"dy":i16}`
-  - `{"type":"key","scancode":u32,"pressed":bool}` (XT Set 1; extended `0xE0XX` normalized to `(base & 0x7F) | 0x80`)
+  - `{"type":"key","scancode":u32,"pressed":bool}` (valid XT Set 1 scancodes `0x01..=0xFF` and `0xE001..=0xE07F`; extended `0xE0XX` normalized to `(base & 0x7F) | 0x80`; other values dropped)
   - `{"type":"clipboard","text":"..."}`
-  - `{"type":"resize","width":u16,"height":u16}` (clamped to `[640..=3840] x [480..=2160]`, even-aligned)
+  - `{"type":"resize","width":u16,"height":u16}` (VMM display resize requests clamped to `[640..=3840] x [480..=2160]`, even-aligned; encoder session negotiation clamps to `[64..=3840] x [64..=2160]`, even-aligned)
   - `{"type":"select_display","display_id":u8}`
   - `{"type":"stylus","x":i32,"y":i32,"pressure":number,"tilt_x":number,"tilt_y":number,"buttons":u32,"in_range":bool}`
 - **`BitrateFeedback` (`0x22`)**:
@@ -522,7 +533,7 @@ Every compressed H.264 (`codec = 0`) and HEVC (`codec = 1`) stream **MUST** sati
 
 ### 7.2 Mandatory Periodic GOP & Instant IDR Recovery
 
-1. **Prohibition on Infinite GOP**: Hosts **MUST NOT** configure infinite GOP (`0xFFFF_FFFF`). Hosts **MUST** configure a periodic IDR safety net of **`gop_length = fps * 3`** (e.g., `180` frames / 3 seconds at 60 Hz; valid range `[3, 720]` for `fps in 1..=240`).
+1. **Prohibition on Infinite GOP**: Hosts **MUST NOT** configure infinite GOP (`0xFFFF_FFFF`). Hosts **MUST** configure a finite periodic IDR safety net of at most **`fps * 3`** frames (`fps * 3`, valid range `[3, 720]` for `fps in 1..=240`, on NVENC; `fps * 2` on VA-API and software fallback encoders).
 2. **Instant IDR on Client Drop Feedback**: Upon receiving `MsgType::BitrateFeedback` (`0x22`) with `dropped_frames > 0`:
    - The host **MUST** immediately set an internal `need_idr` flag **AND** immediately wake the TX task.
    - The TX task **MUST** bypass normal frame-interval pacing when `need_idr` is set, encoding and transmitting an IDR keyframe immediately (`< 10 ms`, typically `~3 ms`).
@@ -532,11 +543,11 @@ Every compressed H.264 (`codec = 0`) and HEVC (`codec = 1`) stream **MUST** sati
 
 ### 7.3 VBV Buffer Sizing, AIMD Adaptive Bitrate (ABR), and Hysteresis
 
-- **5-Frame VBV Buffer**:
+- **5-Frame VBV Buffer (NVENC)**:
   ```text
   vbv_bits(bitrate_kbps, fps) = max(65_536, floor((bitrate_kbps * 1000) / fps) * 5)
   ```
-  *(Range `[65_536, 250_000_000]` bits for `bitrate_kbps in 1_000..=50_000`, `fps in 1..=240`.)*
+  *(Range `[65_536, 250_000_000]` bits for `bitrate_kbps in 1_000..=50_000`, `fps in 1..=240`. VA-API and software fallback encoders use a 1-second `-bufsize`.)*
 
   > **Rationale / Failure Modes Prevented**: A 2-frame VBV (`~33 KB` at 8 Mbps / 60 Hz) starves full-screen fades (e.g. Start Menu blur) and IDR keyframes, triggering severe QP collapse and encoder stalls. A 5-frame VBV (`~83 KB` at 8 Mbps / 60 Hz) absorbs animation bursts cleanly without adding frame buffering latency.
 
@@ -620,17 +631,19 @@ Let `frame_iv_us = clamp(floor(1_000_000 / fps), 4_166, 1_000_000)` (e.g., `16_6
                                    [Dedicated Decoder Thread]
                                      1. Zero-reorder SPS check (and poc_type==2 defense-in-depth patch)
                                      2. Decode ALL compressed P-frames in strict arrival order
-                                     3. Parallel SIMD NV12/YUV420 -> BGRA (for > 640x480)
+                                     3. Parallel SIMD NV12/YUV420 -> BGRA (for W*H > 640*480 && H >= 64)
                                      4. Atomic overwrite of latest decoded BGRA frame slot
                                         (Frame dropping happens ONLY here!)
                                      5. Signal UI wakeup
 ```
 
-1. **Dedicated Decode Thread**: Clients **MUST** decode video frames on a dedicated thread decoupled from the network reader/writer loop, fed by a bounded queue of capacity **`>= 64` frames**.
+1. **Dedicated Decode Thread**: Clients **MUST** decode video frames on a dedicated thread decoupled from the network reader/writer loop, fed by bounded queue(s) of capacity **`>= 64` frames** (e.g., two chained `>= 64`-frame transport-to-router and router-to-decoder queues).
 2. **Prohibition on Dropping Compressed Inter-Frame Packets**: Clients **MUST NOT** drop compressed `H264`, `Hevc`, or `Av1` P-frames due to mild queue depth (e.g., `queue_depth >= 2`). Only intra-only `RawBgra` frames may be dropped pre-decode. Dropping a single compressed P-frame corrupts the decoder reference picture buffer (DPB).
-3. **Catastrophic Backlog / Error Recovery**: Only if the decode queue overflows (`>= 64` frames) or the decoder reports a fatal corruption error may the client discard packets until the next IDR; upon entering `waiting_for_idr`, the client **MUST** immediately transmit `MsgType::BitrateFeedback` (`0x22`) with `dropped_frames >= 1` (rate-limited to at most once every `150 ms`).
+3. **Catastrophic Backlog / Error Recovery**:
+   - **Queue Overflow**: Only if a decode queue overflows (`>= 64` frames) may the client enter `waiting_for_idr` and discard subsequent P-frames until the next IDR; upon entering `waiting_for_idr`, the client **MUST** immediately transmit `MsgType::BitrateFeedback` (`0x22`) with `dropped_frames >= 1` (rate-limited to at most once every `150 ms`; subsequent skips during recovery are reported on the normal `500 ms` periodic feedback interval).
+   - **Decode Errors**: On decoder error, the client **MUST** immediately transmit `BitrateFeedback(dropped_frames >= 1)` (subject to the same `150 ms` rate limit), and reset/fall back after the consecutive decode-error threshold (`10` for hardware decoders, `15` for software decoders).
 4. **Slice-Level Threading Only**: Any software or FFmpeg-backed fallback decoder **MUST** use slice-level threading (`-thread_type slice`), **NEVER** frame-level multi-threading (which introduces N frames of output delay).
-5. **Defense-in-Depth Zero-Reorder SPS Patch**: When a hardware decoder receives an H.264 SPS with `pic_order_cnt_type == 2` (which ITU-T H.264 §7.4.2.1.1 guarantees has zero B-frame reordering) that omits VUI `bitstream_restriction_flag = 1`, the client **SHOULD** patch the trailing VUI restriction bits to `max_num_reorder_frames = 0, max_dec_frame_buffering = max(1, max_num_ref_frames)` (with exact RBSP trailing stop bit and `0x00 0x00 0x03` emulation prevention) as a zero-allocation pass-through for compliant hosts.
+5. **Defense-in-Depth Zero-Reorder SPS Patch**: When a hardware decoder receives an H.264 SPS with `pic_order_cnt_type == 2` (which ITU-T H.264 §7.4.2.1.1 guarantees has zero B-frame reordering) where `max_num_reorder_frames != 0` (either VUI `bitstream_restriction_flag` is omitted or `max_num_reorder_frames > 0`), the client **SHOULD** patch the trailing VUI restriction bits to `max_num_reorder_frames = 0, max_dec_frame_buffering = max(existing, max_num_ref_frames, 1)` (with exact RBSP trailing stop bit and `0x00 0x00 0x03` emulation prevention) as a zero-allocation pass-through for compliant hosts.
 6. **Warm-Heap Frame Memory**: On Linux/glibc clients whose UI framework frees decoded 8–15 MiB RGBA/BGRA frame buffers on present, the client **SHOULD** configure `mallopt(M_MMAP_THRESHOLD, 16 MiB)` and `mallopt(M_TRIM_THRESHOLD, 32 MiB)` once at startup so 1080p/1440p frame buffers remain in warm `brk` heap memory (eliminating per-frame `mmap`/`munmap` TLB shootdowns and ~2,025 minor page faults per 1080p frame).
 
 ---
@@ -686,32 +699,46 @@ Offset  Size   Field                   Notes
 
 ### 9.2 `HAU0` Audio Shared Memory (`/dev/shm/hyperion/<vm_id>.audio`)
 
-`HAU0` v1 is a 4096-byte header (`max file 16 MiB`, format `1 = PCM_S16LE`) hosting two cache-line-isolated Single-Producer Single-Consumer (SPSC) byte rings:
+`HAU0` v1 is a POSIX `MAP_SHARED` file (mode `0660`, default size `0x41000` = `266_240` bytes, max file `16 MiB`, format `1 = PCM_S16LE`) with a 4096-byte header hosting two cache-line-isolated Single-Producer Single-Consumer (SPSC) byte rings (default playback ring at `0x1000` size `0x20000`, default capture ring at `0x21000` size `0x20000`):
 
 | Offset | Size | Field | Ring / Role |
 |---:|---:|---|---|
 | `0x00` | 4B | `magic` | `0x48415530` (or LE ASCII `0x30554148`) |
 | `0x04` | 4B | `version` | `1` |
-| `0x08` | 4B | `flags` | Audio stream flags |
-| `0x10` / `0x14` | 4B / 4B | `pb_sample_rate` / `pb_channels` | Playback (Guest -> Host) format |
-| `0x20` / `0x28` | 8B / 8B | `pb_ring_offset` / `pb_ring_size` | Playback ring bounds (`>= 4096`) |
+| `0x08` | 4B | `flags` | Bit `0`: `PLAYBACK_ACTIVE (1)`, Bit `1`: `CAPTURE_ACTIVE (2)`, Bit `2`: `SHUTDOWN (4)` |
+| `0x10` / `0x14` | 4B / 4B | `pb_sample_rate` / `pb_channels` | Playback (Guest -> Host) rate & channel count |
+| `0x18` / `0x1C` | 4B / 4B | `pb_format` / `pb_period_frames` | Playback format (`1 = PCM_S16LE`) & period frames (default `480`) |
+| `0x20` / `0x28` | 8B / 8B | `pb_ring_offset` / `pb_ring_size` | Playback ring bounds (default `0x1000` / `0x20000`, min `4096`) |
+| `0x30` / `0x34` | 4B / 4B | `pb_format_gen` / `pb_muted` | Playback format generation counter & mute flag (`0`/`1`) |
 | `0x40` / `0x80` | 8B / 8B | `pb_write_pos` / `pb_read_pos` | Monotonic byte cursors (64B cache-line separated) |
-| `0xC0` / `0xC4` | 4B / 4B | `cap_sample_rate` / `cap_channels` | Capture (Host -> Guest) format |
-| `0xD0` / `0xD8` | 8B / 8B | `cap_ring_offset` / `cap_ring_size` | Capture ring bounds (`>= 4096`) |
+| `0xC0` / `0xC4` | 4B / 4B | `cap_sample_rate` / `cap_channels` | Capture (Host -> Guest) rate & channel count |
+| `0xC8` / `0xCC` | 4B / 4B | `cap_format` / `cap_period_frames` | Capture format (`1 = PCM_S16LE`) & period frames (default `480`) |
+| `0xD0` / `0xD8` | 8B / 8B | `cap_ring_offset` / `cap_ring_size` | Capture ring bounds (default `0x21000` / `0x20000`, min `4096`) |
+| `0xE0` | 4B | `cap_format_gen` | Capture format generation counter |
 | `0x100` / `0x140` | 8B / 8B | `cap_write_pos` / `cap_read_pos` | Monotonic byte cursors (64B cache-line separated) |
 
-- Every SPSC read/write chunk **MUST** be aligned down to a 4-byte stereo 16-bit frame boundary (`len - (len % 4)`) and bounded by `32_768` bytes per step.
+- Every SPSC read/write chunk **MUST** be aligned down to a 4-byte stereo 16-bit frame boundary (`len - (len % 4)`). The Host **MUST** cap each SPSC drain/write step to `<= 32_768` bytes.
 
 ### 9.3 HyperionCtl AF_UNIX NDJSON Protocol (`/run/hyperion/<vm_id>.ctl`)
 
 - Framing: Newline-delimited UTF-8 JSON (`\n`-terminated lines) over `AF_UNIX SOCK_STREAM`.
+- **Greeting (`VMM -> Host` on connect)**:
+  - `{"protocol":"hyperionctl/1.0","event":"HELLO","data":{"version":"0.2.0","vm_id":"<vm_id>"},"ts":<ms>}\n`
+  - Clients awaiting a request reply **MUST** skip asynchronous event lines lacking an `"id"` field (such as `HELLO` or `frame_ready`).
+- **Response Envelope (`VMM -> Host`)**:
+  - Success: `{"protocol":"hyperionctl/1.0","id":"<id>","ok":true,"result":{...}}\n`
+  - Error: `{"protocol":"hyperionctl/1.0","id":"<id>","ok":false,"error":"<message>"}\n`
 - **Requests (`Host -> VMM`)**:
-  - `{"id":"fb-1","op":"vm.framebuffer_info"}\n` -> returns `shm_path`, `width`, `height`, `stride`, `dirty_seq`, `enabled`.
-  - `{"id":"au-2","op":"vm.audio_info"}\n` -> returns `enabled`, `shm_path`, `playback`, `capture`.
-  - `{"id":"rs-3","op":"vm.set_display_size","width":W,"height":H}\n` (`W in [640..=3840]`, `H in [480..=2160]`, even).
-  - `{"id":"in-4","op":"vm.inject_input","kind":"key"|"mouse_move"|"mouse_button"|"mouse_wheel", ...}\n` (absolute coordinates scaled linearly to `[0, 32767]`: `floor(clamp(coord, 0, dim - 1) * 32767 / (dim - 1))`).
+  - `{"id":"fb-1","op":"vm.framebuffer_info"}\n` -> `result`: `enabled`, `shm_path`, `width`, `height`, `stride`, `format`, `dirty_seq`.
+  - `{"id":"au-2","op":"vm.audio_info"}\n` -> `result`: `enabled`, `shm_path`, plus `playback` and `capture` objects (omitted when `enabled == false`).
+  - `{"id":"rs-3","op":"vm.set_display_size","width":W,"height":H}\n` (VMM accepts `W in [64..=7680]`, `H in [64..=4320]`, rounded down to even; Host viewer resize requests clamp to `W in [640..=3840]`, `H in [480..=2160]`, even).
+  - `{"id":"in-4","op":"vm.inject_input","kind":..., ...}\n`:
+    - `kind="key"`: `"scancode":u32, "pressed":bool`
+    - `kind="mouse_move"`: `"dx":i32, "dy":i32, "absolute":bool, "abs_x":u32, "abs_y":u32` (for absolute motion, `abs = 0` if `dim <= 1`, else `floor(clamp(coord, 0, dim - 1) * 32767 / (dim - 1))`)
+    - `kind="mouse_button"`: `"button":u8, "pressed":bool`
+    - `kind="mouse_wheel"`: `"dx":i16, "dy":i16`
 - **Events (`VMM -> Host`)**:
-  - `{"event":"frame_ready","data":{"seq":N}}\n` — marked droppable by the VMM if a slow peer's send buffer is full (`POLLOUT == 0`).
+  - `{"protocol":"hyperionctl/1.0","event":"frame_ready","data":{"seq":N},"ts":<ms>}\n` — marked droppable by the VMM if a slow peer's send buffer is full (`POLLOUT == 0`).
 - **Normative Non-Blocking Rules**:
   1. The Host **MUST** send `vm.inject_input` lines non-blockingly (`poll(POLLOUT, 0)` + `MSG_DONTWAIT`; if temporarily full before byte 0, drop cleanly without blocking RX/Ping or tearing the socket).
   2. Any drain of incoming `.ctl` bytes performed around input forwarding **MUST** scan for `"frame_ready"` and latch a pending wakeup flag so `frame_ready` notifications are **NEVER** silently discarded during mouse movement.
@@ -742,7 +769,7 @@ To prevent both **invisible cursors** (over UI chrome) and **double cursors** (h
 `HPRS` v1 transfers rendered 3D swapchain images directly from the GPU Execution Peer to the Streaming Host's hardware video encoder with zero CPU readback.
 
 - **Transport**: `AF_UNIX SOCK_SEQPACKET` at `/run/helios/present.sock`.
-- **Peer Authentication**: Server **MUST** verify peer credentials via `SO_PEERCRED` (UID authorization).
+- **Peer Authentication**: Server **MUST** verify peer credentials via `SO_PEERCRED` and accept only peers where `peer_uid == 0 || peer_uid == geteuid()`.
 - **FD Passing**: Exported Vulkan external memory FDs (`VK_KHR_external_memory_fd`, optionally `VK_EXT_external_memory_dma_buf` and `VkMemoryDedicatedAllocateInfo`) and optional sync FDs are attached via `SCM_RIGHTS` ancillary control messages (8-byte `cmsg` alignment, bounded to `<= 8` control headers).
 - **Magic**: Bytes `0..4` of every message **MUST** be ASCII `"HPRS"` (`0x48, 0x50, 0x52, 0x53`; `0x53525048` LE).
 - **Desktop Arbiter Lease**: Active `HPRS` presentation overrides desktop `HFB0` capture for the matching `vm_id`, guarded by a `10_000 ms` crash-only watchdog lease or immediate release via `PRESENT_FLAG_DEMOTE_DESKTOP (0x0010)`.
@@ -782,10 +809,10 @@ Offset  Size   Type        Field               Normative Rules
 136     8B     u64 LE      allocation_size     >= offset + width * height * 4
 144     4B     u32 LE      memory_type_index   Vulkan memory type index
 148     4B     u32 LE      gpu_index           Host GPU ordinal
-152     16B    [u8; 16]    device_uuid         Present iff (flags & 8) != 0 (else 152B)
+152     16B    [u8; 16]    device_uuid         Valid iff (flags & 8) != 0 (required >= 168B when set; 152B legacy accepted when clear; senders MAY always emit 168B zero-padded)
 ```
 
-*(When `REG_FLAG_MULTI_PLANE (4)` is set, `plane_count - 1` trailing 16-byte `ExtraPlaneLayout` records `{ offset: u64 LE, stride: u32 LE, pad: u32 LE }` follow immediately.)*
+*(When `REG_FLAG_MULTI_PLANE (4)` is set, `plane_count - 1` trailing 16-byte `ExtraPlaneLayout` records `{ offset: u64 LE, stride: u32 LE, _pad: u32 LE }` follow immediately.)*
 
 ### 11.3 `PresentSlot` (`64` Bytes, `msg_type = 2`)
 
@@ -813,10 +840,13 @@ Offset  Size   Type        Field               Normative Rules
 +-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
 ```
 
-### 11.4 `PresentAck` (`48` Bytes, `msg_type = 3`) & `UnregisterSurface` (`24` Bytes, `msg_type = 4`)
+### 11.4 `PresentAck` (`48` B, `msg_type = 3`), `UnregisterSurface` (`24` B, `msg_type = 4`), & `SetCursor` (`32` B + RGBA, `msg_type = 5`)
 
 - **`PresentAck` (`48 B`)**: `[0..4]` `"HPRS"`, `[4..6]` `msg_type = 3`, `[6..8]` `status` (`0/1/2`), `[8..16]` `surface_id`, `[16..20]` `image_index`, `[20..24]` `encoder_queue_depth`, `[24..32]` `present_id`, `[32..40]` `encode_complete_ns`, `[40..44]` `target_refresh_mhz`, `[44..48]` `reserved` (bit `0` = `CLIENT_VRR`).
 - **`UnregisterSurface` (`24 B`)**: `[0..4]` `"HPRS"`, `[4..6]` `msg_type = 4`, `[6..8]` `flags = 0`, `[8..16]` `vm_id_hash`, `[16..24]` `surface_id`.
+- **`SetCursor` (`32 B` header + `width * height * 4` RGBA8888, max `65_568 B`)**:
+  - `[0..4]` `"HPRS"`, `[4..6]` `msg_type = 5`, `[6..8]` `flags` (`bit 0 = CURSOR_VISIBLE`), `[8..16]` `vm_id_hash`, `[16..24]` `surface_id`, `[24..26]` `width (u16 LE, <= 128)`, `[26..28]` `height (u16 LE, <= 128)`, `[28..30]` `hotspot_x (u16 LE)`, `[30..32]` `hotspot_y (u16 LE)`, `[32..]` `width * height * 4` RGBA8888 bytes (`<= 65_536 B`).
+  - `SOCK_SEQPACKET` receivers **MUST** size their receive buffer to at least `65_568` bytes so maximum-sized `128x128` cursor packets are never silently truncated.
 
 ---
 
@@ -824,7 +854,7 @@ Offset  Size   Type        Field               Normative Rules
 
 Conforming hosts **MUST NOT** assume a single GPU vendor:
 
-1. **Dynamic Loading Only**: Hosts **MUST** dynamically load `libvulkan.so.1`, `libcuda.so.1`, `libnvidia-encode.so.1`, and `libva.so.2` at runtime (zero hard link-time `DT_NEEDED` dependency on vendor GPU libraries).
+1. **Dynamic Loading Only**: Hosts **MUST** dynamically load `libvulkan.so.1`, `libcuda.so.1`, `libnvidia-encode.so.1`, `libva.so.2`, and `libEGL.so.1` at runtime (zero hard link-time `DT_NEEDED` dependency on vendor GPU libraries).
 2. **Vulkan-First Hardware Enumeration**: Hosts **SHOULD** discover GPUs via Vulkan 1.1+ (`VK_EXT_pci_bus_info`) matched to Linux `/dev/dri/renderD*` nodes, filtering out software rasterizers (`VkPhysicalDeviceType == CPU (4)`), with DRM sysfs fallback classifying `< 2048 MiB` VRAM as Integrated (`1`) and `>= 2048 MiB` as Discrete (`2`).
 3. **Strict Vendor Encoder Routing**:
    - PCI Vendor `0x10DE` (NVIDIA): NVENC + CUDA DMA.
@@ -835,8 +865,8 @@ Conforming hosts **MUST NOT** assume a single GPU vendor:
    - **Tier 2 (`0x0A`)**: `HOST_VISIBLE | HOST_CACHED` (essential on Intel non-LLC iGPUs; 10–30x faster than WC)
    - **Tier 1 (`0x06`)**: `HOST_VISIBLE | HOST_COHERENT` (uncached write-combining fallback)
 5. **Elastic VRAM Budgeting & Scheduling**:
-   - Default host reserve: `1024 MiB`; default VM lease: `min = 2048 MiB`, `max = 8192 MiB`, floor `64 MiB`; default concurrency limit: `8` VMs per GPU (`128` global).
-   - Device ranking priority: `Discrete (0) < Integrated (1) < Virtual (2) < Other (3) < CPU (4)`.
+   - Default host reserve: `1024 MiB`; default VM lease: `min = 2048 MiB`, `max = 8192 MiB`, floor `64 MiB`; default concurrency limit: `8` VMs per GPU (configurable up to `128` per GPU; `128` global concurrent TCP/TLS connections).
+   - Device scheduling rank priority (`VkPhysicalDeviceType` enum -> scheduling rank): `Discrete [type=2, rank=0] < Integrated [type=1, rank=1] < Virtual [type=3, rank=2] < Other [type=0, rank=3] < CPU [type=4, rank=4]`.
 
 ---
 
@@ -845,14 +875,14 @@ Conforming hosts **MUST NOT** assume a single GPU vendor:
 The Host exposes an HTTP/1.1 control plane (default TCP `127.0.0.1:9444`).
 
 - **Strict Framing Caps**: Maximum `64` headers (`431` on overflow), maximum `8192` bytes per request/header line (`431`), maximum `65_536`-byte request body (`413`).
-- **Authorization**: `GET /health` is public. All other endpoints **MUST** require either a loopback peer address (`127.0.0.1` / `::1`) OR an exact match on header `X-InfiniGPU-Secret` (returning `403 Forbidden` otherwise).
+- **Authorization**: `GET /health` is public. All other endpoints **MUST** require either a loopback peer address (`127.0.0.0/8`, `::1`, or `::ffff:127.0.0.1`) OR a constant-time exact match on header `X-InfiniGPU-Secret` (returning `403 Forbidden` otherwise).
 
 | Method | Endpoint | Request / Response Contract |
 |---|---|---|
-| `GET` | `/health` | `200 OK` JSON: GPU inventory, usable VRAM, active sessions |
-| `GET` | `/telemetry` | `200 OK` JSON: encoder latency/bitstream stats, HPRS counters, VRAM leases, attached bridges |
-| `GET` / `POST` | `/vm/:id/thumbnail` | Optional JSON `{"width", "height", "privacy_mode": "none"\|"full"\|"windows", "shm_path"}` -> `200 OK` `image/png` with `X-Infinibay-Frame-Seq`, `X-Infinibay-Privacy-Applied`, `Cache-Control: no-store` (`404` if no frame) |
-| `POST` | `/vm/:id/attach` | JSON `{"rfb_addr": "hyperion:/run/hyperion/<vm>.ctl" \| "dbus:..." \| "<host:port>", "width", "height", "render_node"?, "gpu_index"?}` -> `200 OK` `{"status":"attached", ...}` |
+| `GET` | `/health` | `200 OK` JSON: `status`, `gpus` (count), `active_sessions` (count), `host_vram_reserve_mb`, `total_vram_usable_mb`, `total_vram_reserved_min_mb`, `total_vram_allocated_current_mb`, `total_vram_burst_free_mb` |
+| `GET` | `/telemetry` | `200 OK` JSON: `gpus` (array), `active_sessions` (array), `encoder_stats`, `attached_bridges` (array), `helios_present` |
+| `GET` / `POST` | `/vm/:id/thumbnail` | Optional JSON `{"width", "height", "privacy_mode": "none"\|"full"\|"windows", "shm_path"}` (default `640x360`, clamped `160..=1280`; default `privacy_mode = "full"`; `"windows"` responds with `X-Infinibay-Privacy-Applied: full_fallback`) -> `200 OK` `image/png` with `X-Infinibay-Frame-Seq`, `X-Infinibay-Privacy-Applied`, `Cache-Control: no-store` (`404` if no frame) |
+| `POST` | `/vm/:id/attach` | JSON `{"rfb_addr": "hyperion:<path>" \| "dbus:<path>" \| "<host:port>", "width", "height", "render_node"?, "gpu_index"?}` -> `200 OK` `{"status":"attached", ...}`. SSRF allowlist: `hyperion:` under `/run/hyperion/`, `/tmp/`, or `/var/lib/infinibay/`; `dbus:` under `/tmp/infinigpu-dbus/` or `/run/infinigpu-dbus/`; TCP strictly loopback or RFC1918 (`10/8`, `172.16/12`, `192.168/16`). |
 | `DELETE` | `/vm/:id/attach` | `200 OK` `{"status":"detached", "vm_id", "was_attached"}` |
 | `POST` | `/vm/:id/vram-policy` | JSON `{"vram_min_mb", "vram_max_mb"}` -> `200 OK` `{"status":"updated", "updated_leases", ...}` |
 
@@ -866,7 +896,7 @@ The Host exposes an HTTP/1.1 control plane (default TCP `127.0.0.1:9444`).
 2. **Constant-Time Authentication & Replay Prevention**: Constant-time HMAC-SHA256 verification, strict `vm_id` binding, scope isolation (Section 4.3), and single-use `jti` tracking prevent cross-VM hijacking and privilege escalation from viewer to guest ICD/agent channels.
 3. **Path Traversal Defense**: Both `HFB0`/`HAU0` shared-memory paths and `FileTransferStart.rel_path` **MUST** reject `..` traversal, symlink following (`O_NOFOLLOW`), NUL bytes, and disallowed prefixes.
 4. **Shared-Memory & Ancillary Bounds**: All `HFB0`, `HAU0`, and `HPRS` offsets/strides/lengths **MUST** be overflow-checked against actual mapped file / allocation sizes before dereference, and `HPRS` Unix peers **MUST** be authenticated via `SO_PEERCRED`.
-5. **Secret Hygiene**: Tickets and `session_token` values **MUST** be redacted from logs, crash traces, and diagnostic URIs.
+5. **Secret Hygiene**: Tickets, `token` / `auth_token` parameters, and `session_token` values **MUST** be redacted from logs, crash traces, and diagnostic URIs.
 
 ---
 
@@ -879,9 +909,9 @@ Any conforming host, client, or VMM implementation **MUST** pass the following p
 | **T1** | Wire Framing | All 28 `MsgType` opcodes round-trip identically; unknown tags, bad magic, wrong version, and `payload_len > 16 KiB` pre-auth or `> 64 MiB` post-auth are rejected without allocating oversized buffers. |
 | **T2** | Auth & Isolation | Valid 2-part/3-part/4-part HMAC tickets succeed; expired, replayed `jti`, wrong `vm_id`, and `viewer`-on-guest-listener attempts return `AuthAck { ok: false }` and close cleanly. |
 | **T3** | Cold-Connect RTT | A `Ping` (`0x40`) sent immediately upon receiving `AuthAck` (`t = 0 ms`, before the first video frame) receives a matching `Pong` (`0x41`) in **`< 25 ms`** (loopback target `p50 < 0.5 ms`, `p99 < 2 ms`). |
-| **T4** | Zero-Reorder VUI | Parsed H.264/HEVC SPS NAL from live encoder confirms `vui_parameters_present_flag == 1`, `bitstream_restriction_flag == 1`, `max_num_reorder_frames == 0`, `max_dec_frame_buffering == 1`, `has_b_frames == 0`. |
+| **T4** | Zero-Reorder VUI | Parsed live SPS NAL confirms `vui_parameters_present_flag == 1`, `bitstream_restriction_flag == 1`, zero B-frames (`has_b_frames == 0`), and for H.264 `max_num_reorder_frames == 0` / `max_dec_frame_buffering == 1`, or for HEVC `sps_max_num_reorder_pics[i] == 0` / `sps_max_dec_pic_buffering_minus1[i] == 0`. |
 | **T5** | 1-In / 1-Out Decode | Feeding 1 IDR + 11 P-frames (finite UI close animation with zero trailing frames) into a hardware Vulkan Video decoder emits **12/12 decoded frames immediately** with **0 trapped frames**. |
-| **T6** | Instant IDR Recovery | Sending `BitrateFeedback` (`0x22`, `dropped_frames = 1`) causes the host to transmit an IDR keyframe (`is_keyframe = 1`) within **`< 10 ms`** with zero disconnect, and periodic IDRs occur every `fps * 3` frames. |
+| **T6** | Instant IDR Recovery | Sending `BitrateFeedback` (`0x22`, `dropped_frames = 1`) causes the host to transmit an IDR keyframe (`is_keyframe = 1`) within **`< 10 ms`** with zero disconnect, and periodic IDRs occur at least once every `fps * 3` frames (`fps * 3` on NVENC; `fps * 2` on VA-API/SW). |
 | **T7** | Pacing & Zero P-Drop | Early-arriving guest frames within 25% of `frame_iv_us` encode immediately without phase drift; pending frames never sleep a flat `16 ms`; client never drops compressed P-frames on queue depth `< 64`. |
 | **T8** | SHM & Lock-Free VMM | `HFB0` double-buffer slots remain bit-exact under dirty-rect union; `frame_ready` wakes host in `< 1 ms`; guest disk `fdatasync`/`fsync` does not stall `HFB0` frame gaps (`> 100 ms` gaps = 0 during steady UI animation). |
 | **T9** | Pointer Visibility | Over a connected canvas without a native custom cursor bitmap (e.g., Windows framebuffer cursor), `hide_local_cursor == true` and `use_default_arrow == false`; over UI chrome or disconnected, `hide_local_cursor == false` and `use_default_arrow == true`. |

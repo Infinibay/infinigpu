@@ -57,11 +57,19 @@ def test_video_decoder_policy_and_pacer!
   test.eq!(p.frames_decoded, 1_u64)
   # Normal P-frame with queue_depth 0 -> DECODE
   test.eq!(p.decide_packet!(3_u64, 49_998_u64, 51_000_u64, 1920_u16, 1080_u16, vdec.CODEC_H264, false, 0_u32), vdec.PACKET_ACTION_DECODE)
-  # Stale P-frame with queue_depth >= 2 -> DROP_STALE + enters waiting_for_idr
-  test.eq!(p.decide_packet!(4_u64, 66_664_u64, 70_000_u64, 1920_u16, 1080_u16, vdec.CODEC_H264, false, 2_u32), vdec.PACKET_ACTION_DROP_STALE)
+  # Compressed H.264 P-frame under queue backlog (>= 2) MUST NEVER be dropped as stale (preserves reference chain)
+  test.eq!(p.decide_packet!(4_u64, 66_664_u64, 70_000_u64, 1920_u16, 1080_u16, vdec.CODEC_H264, false, 2_u32), vdec.PACKET_ACTION_DECODE)
+  test.eq!(p.waiting_for_idr, 0_u8)
+  # Uncompressed RawBgra non-keyframe under backlog (>= 2) IS safely dropped as stale
+  mut p_raw = vdec.VideoJitterPacer.create(60_u16, vdec.CODEC_RAW_BGRA)
+  test.eq!(p_raw.decide_packet!(1_u64, 16_666_u64, 16_666_u64, 1920_u16, 1080_u16, vdec.CODEC_RAW_BGRA, false, 0_u32), vdec.PACKET_ACTION_DECODE)
+  test.eq!(p_raw.decide_packet!(2_u64, 33_332_u64, 35_000_u64, 1920_u16, 1080_u16, vdec.CODEC_RAW_BGRA, false, 2_u32), vdec.PACKET_ACTION_DROP_STALE)
+  test.eq!(p_raw.waiting_for_idr, 0_u8)
+  # Dimension change on H.264 P-frame forces IDR recovery
+  test.eq!(p.decide_packet!(5_u64, 83_330_u64, 83_400_u64, 1280_u16, 720_u16, vdec.CODEC_H264, false, 0_u32), vdec.PACKET_ACTION_DROP_WAIT_IDR)
   test.eq!(p.waiting_for_idr, 1_u8)
   # Next IDR recovers cleanly
-  test.eq!(p.decide_packet!(5_u64, 83_330_u64, 83_500_u64, 1920_u16, 1080_u16, vdec.CODEC_H264, true, 0_u32), vdec.PACKET_ACTION_DECODE)
+  test.eq!(p.decide_packet!(6_u64, 99_996_u64, 100_000_u64, 1280_u16, 720_u16, vdec.CODEC_H264, true, 0_u32), vdec.PACKET_ACTION_DECODE)
   # 15 consecutive decode errors trigger IDR recovery reset
   mut e = 0
   mut tripped = false

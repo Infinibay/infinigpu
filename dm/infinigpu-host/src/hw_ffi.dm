@@ -551,23 +551,3 @@ pub def parse_hau0_header(buf: Bytes) -> Result[Hau0Header, String]
     cap_ring_size: endian.read_le_u64(buf, HAU0_HDR_OFF_CAP_SIZE)
   ))
 end
-
-pub def build_hyperion_fb_info_req(req_id: UInt64) -> String
-  mut jb = json.JsonBuilder.object
-  jb.kv_str!("protocol", "hyperionctl/1.0")
-  jb.kv_i64!("id", req_id.to_i64)
-  jb.kv_str!("method", "vm.framebuffer_info")
-  jb.finish_object!
-end
-
-pub def build_hyperion_resize_req(req_id: UInt64, width: UInt16, height: UInt16) -> String
-  mut params = json.JsonBuilder.object
-  params.kv_i64!("width", width.to_i64)
-  params.kv_i64!("height", height.to_i64)
-  mut jb = json.JsonBuilder.object
-  jb.kv_str!("protocol", "hyperionctl/1.0")
-  jb.kv_i64!("id", req_id.to_i64)
-  jb.kv_str!("method", "vm.set_display_size")
-  jb.kv_raw!("params", params.finish_object!)
-  jb.finish_object!
-end

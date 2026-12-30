@@ -293,7 +293,12 @@ pub def handle_client_frame!(
       end
     when Err(_) then ()
     end
-  when frame.MsgType::ClipboardUpdate, frame.MsgType::ClipboardData
+  when frame.MsgType::ClipboardUpdate
+    if frm.payload.size <= 1_048_576_u64 && sauth.bytes_to_utf8_string(frm.payload).ok?
+      sess.clipboard_mime = "text/plain;charset=utf-8"
+      sess.clipboard_data = frm.payload
+    end
+  when frame.MsgType::ClipboardData
     match messages.ClipboardPayload.decode(frm.payload.as_bytes)
     when Ok(cp) then sess.clipboard_mime = cp.mime; sess.clipboard_data = cp.data
     when Err(_) then ()

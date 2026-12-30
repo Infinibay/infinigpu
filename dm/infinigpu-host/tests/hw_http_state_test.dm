@@ -214,9 +214,6 @@ def test_hw_shm_rfb_and_discovery!
   end
   assert(hw.parse_hau0_header([0_u8].as_bytes).err?)
 
-  assert(hw.build_hyperion_fb_info_req(1_u64).contains?("framebuffer_info"))
-  assert(hw.build_hyperion_resize_req(2_u64, 1920_u16, 1080_u16).contains?("1920"))
-
   assert(!(rfbv.is_rfc1918_172_second_octet?(15)))
   assert(rfbv.is_rfc1918_172_second_octet?(16))
   assert(rfbv.is_rfc1918_172_second_octet?(31))

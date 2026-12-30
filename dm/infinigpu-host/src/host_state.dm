@@ -446,20 +446,16 @@ impl HostState
   ) -> UInt64
     @hprs_present_seq += 1_u64
     seq = @hprs_present_seq
+    exp_ms = time.now_ms.to_u64 + telem.HPRS_PRESENT_LEASE_MS
     for i in 0...@hprs_presents.size.to_i64
       if @hprs_presents[i].vm_id == vm_id
-        @hprs_presents[i].surface_id = surface_id
-        @hprs_presents[i].image_index = image_index
-        @hprs_presents[i].present_id = present_id
-        @hprs_presents[i].width = width
-        @hprs_presents[i].height = height
-        @hprs_presents[i].stride = stride
-        @hprs_presents[i].vk_format = vk_format
-        @hprs_presents[i].offset = offset
-        @hprs_presents[i].allocation_size = allocation_size
-        @hprs_presents[i].dmabuf_fd = dmabuf_fd
-        @hprs_presents[i].force_idr = force_idr
-        @hprs_presents[i].present_seq = seq
+        @hprs_presents[i].surface_id = surface_id; @hprs_presents[i].image_index = image_index
+        @hprs_presents[i].present_id = present_id; @hprs_presents[i].width = width
+        @hprs_presents[i].height = height; @hprs_presents[i].stride = stride
+        @hprs_presents[i].vk_format = vk_format; @hprs_presents[i].offset = offset
+        @hprs_presents[i].allocation_size = allocation_size; @hprs_presents[i].dmabuf_fd = dmabuf_fd
+        @hprs_presents[i].force_idr = force_idr; @hprs_presents[i].present_seq = seq
+        @hprs_presents[i].expires_ms = exp_ms
         return seq
       end
     end
@@ -467,7 +463,7 @@ impl HostState
       vm_id: vm_id.to_string, surface_id: surface_id, image_index: image_index,
       present_id: present_id, width: width, height: height, stride: stride,
       vk_format: vk_format, offset: offset, allocation_size: allocation_size,
-      dmabuf_fd: dmabuf_fd, force_idr: force_idr, present_seq: seq
+      dmabuf_fd: dmabuf_fd, force_idr: force_idr, present_seq: seq, expires_ms: exp_ms
     ))
     seq
   end
@@ -481,22 +477,33 @@ impl HostState
           vm_id: p.vm_id.clone, surface_id: p.surface_id, image_index: p.image_index,
           present_id: p.present_id, width: p.width, height: p.height, stride: p.stride,
           vk_format: p.vk_format, offset: p.offset, allocation_size: p.allocation_size,
-          dmabuf_fd: p.dmabuf_fd, force_idr: p.force_idr, present_seq: p.present_seq
+          dmabuf_fd: p.dmabuf_fd, force_idr: p.force_idr, present_seq: p.present_seq, expires_ms: p.expires_ms
         ))
       end
     end
     @hprs_presents = kept
   end
 
-  pub def latest_hprs_present(vm_id: StrView, after_seq: UInt64) -> Option[telem.HprsLatestPresent]
+  pub def hprs_present_lease_active?(vm_id: StrView, now_ms: UInt64) -> Bool
     for i in 0...@hprs_presents.size.to_i64
       p = @hprs_presents[i]
-      if p.vm_id == vm_id && p.present_seq > after_seq && p.dmabuf_fd >= 0_i32 && p.allocation_size > 0_u64
+      if p.vm_id == vm_id && p.dmabuf_fd >= 0_i32 && p.allocation_size > 0_u64 && now_ms < p.expires_ms
+        return true
+      end
+    end
+    false
+  end
+
+  pub def latest_hprs_present(vm_id: StrView, after_seq: UInt64) -> Option[telem.HprsLatestPresent]
+    now_ms = time.now_ms.to_u64
+    for i in 0...@hprs_presents.size.to_i64
+      p = @hprs_presents[i]
+      if p.vm_id == vm_id && p.present_seq > after_seq && p.dmabuf_fd >= 0_i32 && p.allocation_size > 0_u64 && now_ms < p.expires_ms
         return Some(telem.HprsLatestPresent.new(
           vm_id: p.vm_id.clone, surface_id: p.surface_id, image_index: p.image_index,
           present_id: p.present_id, width: p.width, height: p.height, stride: p.stride,
           vk_format: p.vk_format, offset: p.offset, allocation_size: p.allocation_size,
-          dmabuf_fd: p.dmabuf_fd, force_idr: p.force_idr, present_seq: p.present_seq
+          dmabuf_fd: p.dmabuf_fd, force_idr: p.force_idr, present_seq: p.present_seq, expires_ms: p.expires_ms
         ))
       end
     end
@@ -617,27 +624,18 @@ impl HostState
 
   pub def gpu_render_node(gpu_index: UInt32) -> String
     for i in 0...@gpus.size.to_i64
-      if @gpus[i].info.gpu_index == gpu_index
-        return @gpus[i].info.render_node.clone
-      end
+      return @gpus[i].info.render_node.clone if @gpus[i].info.gpu_index == gpu_index
     end
     "/dev/dri/renderD128"
   end
 
   pub def gpu_vendor_id(gpu_index: UInt32) -> UInt32
     for i in 0...@gpus.size.to_i64
-      if @gpus[i].info.gpu_index == gpu_index
-        return @gpus[i].info.vendor_id
-      end
+      return @gpus[i].info.vendor_id if @gpus[i].info.gpu_index == gpu_index
     end
     0_u32
   end
 
-  pub def health_json -> String
-    telem.format_health_json(@gpus, @sessions.size, @host_vram_reserve_mb)
-  end
-
-  pub def telemetry_json -> String
-    telem.format_telemetry_json(@gpus, @sessions, @bridges, @encoder_stats, @helios_present)
-  end
+  pub def health_json -> String = telem.format_health_json(@gpus, @sessions.size, @host_vram_reserve_mb)
+  pub def telemetry_json -> String = telem.format_telemetry_json(@gpus, @sessions, @bridges, @encoder_stats, @helios_present)
 end
