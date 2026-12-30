@@ -5,6 +5,7 @@ use gpu_video::parameters::{
 use gpu_video::{BytesDecoderH264, DecoderEvent, EncodedInputChunk, VideoInstance};
 use infinigpu_proto::{VideoCodec, VideoFramePacket};
 use openh264::formats::YUVSource;
+use std::borrow::Cow;
 use std::ffi::OsStr;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -30,7 +31,27 @@ const MAX_POOLED_BGRA_BUFFERS: usize = 4;
 
 fn bgra_pool() -> &'static Mutex<Vec<Vec<u8>>> {
     static POOL: OnceLock<Mutex<Vec<Vec<u8>>>> = OnceLock::new();
-    POOL.get_or_init(|| Mutex::new(Vec::with_capacity(MAX_POOLED_BGRA_BUFFERS)))
+    POOL.get_or_init(|| {
+        // On Linux glibc, GPUI's `RenderImage` owns each displayed frame's 8.3 MB BGRA buffer
+        // until `window.drop_image` frees it (gpui 0.3.0 has no `RenderImage::into_raw`).
+        // Raising `M_MMAP_THRESHOLD` (16 MiB) and `M_TRIM_THRESHOLD` (32 MiB) keeps 1080p/1440p
+        // frame allocations permanently in glibc's warm `brk` heap — eliminating per-frame
+        // `mmap`/`munmap` TLB shootdowns and 2,025 minor page faults even across idle pauses.
+        #[cfg(all(target_os = "linux", target_env = "gnu"))]
+        {
+            const M_TRIM_THRESHOLD: std::ffi::c_int = -1;
+            const M_MMAP_THRESHOLD: std::ffi::c_int = -3;
+            unsafe extern "C" {
+                fn mallopt(param: std::ffi::c_int, value: std::ffi::c_int) -> std::ffi::c_int;
+            }
+            // SAFETY: Standard glibc allocator tuning parameters; safe to call once at pool init.
+            unsafe {
+                mallopt(M_MMAP_THRESHOLD, 16 * 1024 * 1024);
+                mallopt(M_TRIM_THRESHOLD, 32 * 1024 * 1024);
+            }
+        }
+        Mutex::new(Vec::with_capacity(MAX_POOLED_BGRA_BUFFERS))
+    })
 }
 
 /// Acquires a recycled `Vec<u8>` of exact length `len` (zero `mmap`/`munmap` TLB shootdowns
@@ -61,6 +82,26 @@ pub(crate) fn take_bgra_buffer(len: usize) -> Vec<u8> {
     let mut buf = Vec::with_capacity(len);
     buf.resize(len, 0);
     buf
+}
+
+/// Acquires a recycled or warm-heap `Vec<u8>` with capacity >= `len` and `len == 0`
+/// for callers that will immediately `extend_from_slice` the full frame (avoids a
+/// redundant 8.3 MB zero-fill `memset`).
+fn take_bgra_buffer_for_copy(len: usize) -> Vec<u8> {
+    if len == 0 {
+        return Vec::new();
+    }
+    if let Ok(mut pool) = bgra_pool().lock() {
+        if let Some(pos) = pool
+            .iter()
+            .position(|v| v.capacity() >= len && v.capacity() <= len.saturating_add(65536))
+        {
+            let mut buf = pool.swap_remove(pos);
+            buf.clear();
+            return buf;
+        }
+    }
+    Vec::with_capacity(len)
 }
 
 /// Returns a displaced `DecodedFrame` BGRA buffer to the small recycle pool for reuse.
@@ -932,6 +973,450 @@ pub fn nv12_to_bgra(nv12: &[u8], width: u32, height: u32, full_range: bool) -> V
     bgra
 }
 
+/// Parsed H.264 SPS reorder metadata used to verify zero-reorder delivery.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct SpsReorderInfo {
+    profile_idc: u8,
+    level_idc: u8,
+    poc_type: u32,
+    max_num_ref_frames: u32,
+    vui_present: bool,
+    bitstream_restriction_present: bool,
+    max_num_reorder_frames: Option<u32>,
+}
+
+struct H264BitReader<'a> {
+    bytes: &'a [u8],
+    bit_pos: usize,
+}
+
+impl<'a> H264BitReader<'a> {
+    fn new(bytes: &'a [u8]) -> Self {
+        Self { bytes, bit_pos: 0 }
+    }
+
+    fn pos(&self) -> usize {
+        self.bit_pos
+    }
+
+    fn read_bit(&mut self) -> Option<u32> {
+        let byte_idx = self.bit_pos >> 3;
+        if byte_idx >= self.bytes.len() {
+            return None;
+        }
+        let bit = (self.bytes[byte_idx] >> (7 - (self.bit_pos & 7))) & 1;
+        self.bit_pos += 1;
+        Some(bit as u32)
+    }
+
+    fn read_bits(&mut self, n: usize) -> Option<u32> {
+        if n > 32 {
+            return None;
+        }
+        let mut val = 0u32;
+        for _ in 0..n {
+            val = (val << 1) | self.read_bit()?;
+        }
+        Some(val)
+    }
+
+    fn read_ue(&mut self) -> Option<u32> {
+        let mut zeros = 0usize;
+        while self.read_bit()? == 0 {
+            zeros += 1;
+            if zeros >= 31 {
+                return None;
+            }
+        }
+        if zeros == 0 {
+            return Some(0);
+        }
+        let suffix = self.read_bits(zeros)?;
+        ((1u32 << zeros) - 1).checked_add(suffix)
+    }
+
+    fn read_se(&mut self) -> Option<i32> {
+        let v = self.read_ue()?;
+        let mag = v.div_ceil(2) as i32;
+        Some(if (v & 1) != 0 { mag } else { -mag })
+    }
+
+    fn skip_hrd_parameters(&mut self) -> Option<()> {
+        let cpb_cnt_minus1 = self.read_ue()?;
+        if cpb_cnt_minus1 > 31 {
+            return None;
+        }
+        let _bit_rate_scale = self.read_bits(4)?;
+        let _cpb_size_scale = self.read_bits(4)?;
+        for _ in 0..=cpb_cnt_minus1 {
+            let _ = self.read_ue()?;
+            let _ = self.read_ue()?;
+            let _ = self.read_bit()?;
+        }
+        let _ = self.read_bits(20)?; // 4 x 5-bit delay lengths
+        Some(())
+    }
+}
+
+struct H264BitWriter {
+    bytes: Vec<u8>,
+    bit_len: usize,
+}
+
+impl H264BitWriter {
+    fn with_capacity(cap_bytes: usize) -> Self {
+        Self {
+            bytes: Vec::with_capacity(cap_bytes),
+            bit_len: 0,
+        }
+    }
+
+    fn push_bit(&mut self, bit: u32) {
+        let byte_idx = self.bit_len >> 3;
+        let bit_off = 7 - (self.bit_len & 7);
+        if byte_idx == self.bytes.len() {
+            self.bytes.push(0);
+        }
+        if (bit & 1) != 0 {
+            self.bytes[byte_idx] |= 1u8 << bit_off;
+        }
+        self.bit_len += 1;
+    }
+
+    fn push_bits(&mut self, val: u32, n: usize) {
+        for i in (0..n).rev() {
+            self.push_bit((val >> i) & 1);
+        }
+    }
+
+    fn push_ue(&mut self, val: u32) {
+        let code_num = (val as u64) + 1;
+        let bits = 64 - code_num.leading_zeros() as usize;
+        let leading_zeros = bits - 1;
+        for _ in 0..leading_zeros {
+            self.push_bit(0);
+        }
+        self.push_bits(code_num as u32, bits);
+    }
+
+    fn copy_bits_from(&mut self, src: &[u8], count: usize) {
+        let full_bytes = count >> 3;
+        if self.bit_len.is_multiple_of(8) {
+            self.bytes.extend_from_slice(&src[..full_bytes]);
+            self.bit_len += full_bytes * 8;
+        } else {
+            for &b in &src[..full_bytes] {
+                self.push_bits(b as u32, 8);
+            }
+        }
+        let rem = count & 7;
+        for i in 0..rem {
+            let bit = (src[full_bytes] >> (7 - i)) & 1;
+            self.push_bit(bit as u32);
+        }
+    }
+
+    fn finish_rbsp(mut self) -> Vec<u8> {
+        // RBSP trailing stop bit `1` followed by zero-padding to byte boundary.
+        self.push_bit(1);
+        self.bytes
+    }
+}
+
+fn h264_nal_to_rbsp(nal_body: &[u8]) -> Vec<u8> {
+    let mut rbsp = Vec::with_capacity(nal_body.len());
+    let mut i = 0;
+    while i < nal_body.len() {
+        if i + 2 < nal_body.len()
+            && nal_body[i] == 0x00
+            && nal_body[i + 1] == 0x00
+            && nal_body[i + 2] == 0x03
+        {
+            rbsp.push(0x00);
+            rbsp.push(0x00);
+            i += 3;
+        } else {
+            rbsp.push(nal_body[i]);
+            i += 1;
+        }
+    }
+    rbsp
+}
+
+fn h264_rbsp_to_nal(nal_header: u8, rbsp: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(rbsp.len() + 8);
+    out.push(nal_header);
+    let mut zeros = 0u32;
+    for &b in rbsp {
+        if zeros >= 2 && b <= 0x03 {
+            out.push(0x03);
+            zeros = 0;
+        }
+        out.push(b);
+        if b == 0x00 {
+            zeros += 1;
+        } else {
+            zeros = 0;
+        }
+    }
+    out
+}
+
+/// Inspects an H.264 SPS NAL unit (starting with NAL header byte `0x67` / type 7) and,
+/// when the stream has `pic_order_cnt_type == 2` (guaranteed zero B-frames, display order ==
+/// decode order per ITU-T H.264 §7.4.2.1.1) yet omits VUI `bitstream_restriction_flag = 1`
+/// / `max_num_reorder_frames = 0`, returns a spec-valid patched SPS NAL so `gpu-video`'s
+/// `FrameSorter` never traps the final 4–16 P-frames of idle animations.
+fn inspect_and_patch_h264_sps_zero_reorder(
+    sps_nal: &[u8],
+) -> Option<(Option<Vec<u8>>, SpsReorderInfo)> {
+    if sps_nal.len() < 4 || (sps_nal[0] & 0x1F) != 7 {
+        return None;
+    }
+    let rbsp = h264_nal_to_rbsp(&sps_nal[1..]);
+    let mut br = H264BitReader::new(&rbsp);
+    let profile_idc = br.read_bits(8)? as u8;
+    let _constraint_flags = br.read_bits(8)? as u8;
+    let level_idc = br.read_bits(8)? as u8;
+    let _sps_id = br.read_ue()?;
+
+    if matches!(
+        profile_idc,
+        100 | 110 | 122 | 244 | 44 | 83 | 86 | 118 | 128 | 138 | 139 | 134 | 135
+    ) {
+        let chroma_format_idc = br.read_ue()?;
+        if chroma_format_idc == 3 {
+            let _ = br.read_bit()?;
+        }
+        let _ = br.read_ue()?;
+        let _ = br.read_ue()?;
+        let _ = br.read_bit()?;
+        if br.read_bit()? == 1 {
+            let count = if chroma_format_idc != 3 { 8 } else { 12 };
+            for i in 0..count {
+                if br.read_bit()? == 1 {
+                    let sz = if i < 6 { 16 } else { 64 };
+                    let mut last_scale = 8i32;
+                    let mut next_scale = 8i32;
+                    for _ in 0..sz {
+                        if next_scale != 0 {
+                            let delta = br.read_se()?;
+                            next_scale = (last_scale + delta).rem_euclid(256);
+                        }
+                        if next_scale != 0 {
+                            last_scale = next_scale;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let _log2_max_frame_num_minus4 = br.read_ue()?;
+    let poc_type = br.read_ue()?;
+    match poc_type {
+        0 => {
+            let _ = br.read_ue()?;
+        }
+        1 => {
+            let _ = br.read_bit()?;
+            let _ = br.read_se()?;
+            let _ = br.read_se()?;
+            let n = br.read_ue()?;
+            if n > 255 {
+                return None;
+            }
+            for _ in 0..n {
+                let _ = br.read_se()?;
+            }
+        }
+        2 => {}
+        _ => return None,
+    }
+
+    let max_num_ref_frames = br.read_ue()?;
+    let _gaps = br.read_bit()?;
+    let _w_mbs = br.read_ue()?;
+    let _h_mbs = br.read_ue()?;
+    if br.read_bit()? == 0 {
+        let _ = br.read_bit()?;
+    }
+    let _direct_8x8 = br.read_bit()?;
+    if br.read_bit()? == 1 {
+        let _ = br.read_ue()?;
+        let _ = br.read_ue()?;
+        let _ = br.read_ue()?;
+        let _ = br.read_ue()?;
+    }
+
+    let vui_flag_bit = br.pos();
+    let vui_present = br.read_bit()? == 1;
+    let mut bs_restr_bit = None;
+    let mut bs_restr_present = false;
+    let mut mv_over_bounds = 1u32;
+    let mut max_bytes = 0u32;
+    let mut max_bits = 0u32;
+    let mut log2_mv_h = 16u32;
+    let mut log2_mv_v = 16u32;
+    let mut max_reorder = None;
+    let mut max_dpb = max_num_ref_frames.max(1);
+
+    if vui_present {
+        if br.read_bit()? == 1 && br.read_bits(8)? == 255 {
+            let _ = br.read_bits(32)?;
+        }
+        if br.read_bit()? == 1 {
+            let _ = br.read_bit()?;
+        }
+        if br.read_bit()? == 1 {
+            let _ = br.read_bits(4)?;
+            if br.read_bit()? == 1 {
+                let _ = br.read_bits(24)?;
+            }
+        }
+        if br.read_bit()? == 1 {
+            let _ = br.read_ue()?;
+            let _ = br.read_ue()?;
+        }
+        if br.read_bit()? == 1 {
+            let _ = br.read_bits(32)?;
+            let _ = br.read_bits(32)?;
+            let _ = br.read_bit()?;
+        }
+        let nal_hrd = br.read_bit()? == 1;
+        if nal_hrd {
+            br.skip_hrd_parameters()?;
+        }
+        let vcl_hrd = br.read_bit()? == 1;
+        if vcl_hrd {
+            br.skip_hrd_parameters()?;
+        }
+        if nal_hrd || vcl_hrd {
+            let _ = br.read_bit()?;
+        }
+        let _pic_struct = br.read_bit()?;
+        bs_restr_bit = Some(br.pos());
+        bs_restr_present = br.read_bit()? == 1;
+        if bs_restr_present {
+            mv_over_bounds = br.read_bit()?;
+            max_bytes = br.read_ue()?;
+            max_bits = br.read_ue()?;
+            log2_mv_h = br.read_ue()?;
+            log2_mv_v = br.read_ue()?;
+            let mr = br.read_ue()?;
+            let md = br.read_ue()?;
+            max_reorder = Some(mr);
+            max_dpb = md.max(max_num_ref_frames).max(1);
+        }
+    }
+
+    let info = SpsReorderInfo {
+        profile_idc,
+        level_idc,
+        poc_type,
+        max_num_ref_frames,
+        vui_present,
+        bitstream_restriction_present: bs_restr_present,
+        max_num_reorder_frames: max_reorder,
+    };
+
+    // Fast path: already explicitly zero-reorder, or stream may carry B-frames (poc_type != 2).
+    if max_reorder == Some(0) || poc_type != 2 {
+        return Some((None, info));
+    }
+
+    let mut bw = H264BitWriter::with_capacity(rbsp.len() + 8);
+    if let Some(bit_off) = bs_restr_bit {
+        bw.copy_bits_from(&rbsp, bit_off);
+    } else {
+        bw.copy_bits_from(&rbsp, vui_flag_bit);
+        bw.push_bit(1); // vui_parameters_present_flag = 1
+        bw.push_bits(0, 8); // aspect/overscan/signal/chroma/timing/nal_hrd/vcl_hrd/pic_struct = 0
+    }
+    bw.push_bit(1); // bitstream_restriction_flag = 1
+    bw.push_bit(mv_over_bounds);
+    bw.push_ue(max_bytes);
+    bw.push_ue(max_bits);
+    bw.push_ue(log2_mv_h);
+    bw.push_ue(log2_mv_v);
+    bw.push_ue(0); // max_num_reorder_frames = 0
+    bw.push_ue(max_dpb);
+    let patched_rbsp = bw.finish_rbsp();
+    let patched_nal = h264_rbsp_to_nal(sps_nal[0], &patched_rbsp);
+    Some((Some(patched_nal), info))
+}
+
+/// Ensures any H.264 `poc_type == 2` (zero-B-frame) SPS inside an Annex-B packet explicitly
+/// declares VUI `max_num_reorder_frames = 0` so hardware decoders (`gpu-video` `FrameSorter`)
+/// emit every decoded picture with 0-frame reorder delay (1-in -> 1-out).
+/// Returns `Cow::Borrowed` with zero allocations for P-frames and already-compliant SPS packets.
+fn ensure_zero_reorder_annex_b(data: &[u8]) -> (Cow<'_, [u8]>, Option<(SpsReorderInfo, bool)>) {
+    let mut nal_spans: Vec<(usize, usize, usize)> = Vec::new();
+    let mut i = 0;
+    let mut has_sps = false;
+    while i + 3 <= data.len() {
+        let sc_len = if i + 4 <= data.len()
+            && data[i] == 0
+            && data[i + 1] == 0
+            && data[i + 2] == 0
+            && data[i + 3] == 1
+        {
+            4
+        } else if data[i] == 0 && data[i + 1] == 0 && data[i + 2] == 1 {
+            3
+        } else {
+            i += 1;
+            continue;
+        };
+        if let Some(last) = nal_spans.last_mut() {
+            last.2 = i;
+        }
+        let nal_start = i + sc_len;
+        if nal_start < data.len() && (data[nal_start] & 0x1F) == 7 {
+            has_sps = true;
+        }
+        nal_spans.push((i, nal_start, data.len()));
+        i = nal_start;
+    }
+
+    if !has_sps {
+        return (Cow::Borrowed(data), None);
+    }
+
+    let mut out: Option<Vec<u8>> = None;
+    let mut observed: Option<(SpsReorderInfo, bool)> = None;
+    for (idx, &(sc_pos, nal_start, nal_end)) in nal_spans.iter().enumerate() {
+        let nal = &data[nal_start..nal_end];
+        if !nal.is_empty() && (nal[0] & 0x1F) == 7 {
+            if let Some((patched_opt, info)) = inspect_and_patch_h264_sps_zero_reorder(nal) {
+                if let Some(patched_nal) = patched_opt {
+                    let buf = out.get_or_insert_with(|| {
+                        let mut v = Vec::with_capacity(data.len() + 16);
+                        if idx > 0 || sc_pos > 0 {
+                            v.extend_from_slice(&data[..sc_pos]);
+                        }
+                        v
+                    });
+                    buf.extend_from_slice(&data[sc_pos..nal_start]);
+                    buf.extend_from_slice(&patched_nal);
+                    observed = Some((info, true));
+                    continue;
+                } else {
+                    observed = Some((info, false));
+                }
+            }
+        }
+        if let Some(buf) = out.as_mut() {
+            buf.extend_from_slice(&data[sc_pos..nal_end]);
+        }
+    }
+
+    match out {
+        Some(buf) => (Cow::Owned(buf), observed),
+        None => (Cow::Borrowed(data), observed),
+    }
+}
+
 /// Native multi-vendor hardware H.264 decoder powered by `gpu-video`
 /// (Vulkan Video on Linux/Windows for NVIDIA, AMD, Intel; VideoToolbox on macOS).
 /// Zero subprocesses, zero OS pipes, synchronous `max_in_flight_submissions = 0`.
@@ -941,6 +1426,7 @@ struct NativeHwDecoder {
     adapter_name: String,
     delivered_any: Arc<AtomicBool>,
     consecutive_errs: u32,
+    logged_sps_vui: bool,
 }
 
 impl NativeHwDecoder {
@@ -1076,13 +1562,44 @@ impl NativeHwDecoder {
             adapter_name,
             delivered_any,
             consecutive_errs: 0,
+            logged_sps_vui: false,
         })
     }
 
     fn decode(&mut self, data: &[u8], pts: u64) -> Result<Option<DecodedFrame>, String> {
+        let (feed_data, sps_obs) = ensure_zero_reorder_annex_b(data);
+        if !self.logged_sps_vui {
+            if let Some((info, patched)) = sps_obs {
+                self.logged_sps_vui = true;
+                if patched {
+                    log::warn!(
+                        "H.264 SPS (profile={} level={} poc_type={} refs={}) omitted VUI max_num_reorder_frames=0; patched client-side for zero-reorder Vulkan Video delivery",
+                        info.profile_idc,
+                        info.level_idc,
+                        info.poc_type,
+                        info.max_num_ref_frames,
+                    );
+                } else if info.max_num_reorder_frames == Some(0) {
+                    log::info!(
+                        "H.264 SPS verified zero-reorder (profile={} level={} poc_type={} max_num_reorder_frames=0)",
+                        info.profile_idc,
+                        info.level_idc,
+                        info.poc_type,
+                    );
+                } else {
+                    log::warn!(
+                        "H.264 SPS has non-zero reorder delay (profile={} level={} poc_type={} max_num_reorder_frames={:?})",
+                        info.profile_idc,
+                        info.level_idc,
+                        info.poc_type,
+                        info.max_num_reorder_frames,
+                    );
+                }
+            }
+        }
         self.decoder
             .process_event(DecoderEvent::DecodeChunk(EncodedInputChunk {
-                data,
+                data: feed_data.as_ref(),
                 pts: Some(pts),
             }))
             .map_err(|e| format!("{e}"))?;
@@ -1935,8 +2452,8 @@ impl FrameDecoder {
                 if pkt.data.len() != expected || expected == 0 {
                     return None;
                 }
-                let mut bgra = take_bgra_buffer(expected);
-                bgra.copy_from_slice(&pkt.data);
+                let mut bgra = take_bgra_buffer_for_copy(expected);
+                bgra.extend_from_slice(&pkt.data);
                 for px in bgra.as_chunks_mut::<4>().0.iter_mut() {
                     px[3] = 0xFF;
                 }
@@ -2500,6 +3017,166 @@ mod tests {
             "BENCH 1080p NV12->BGRA: scalar_1t={scalar_us:.1} us | avx2_1t={avx2_us:.1} us ({:.2}x) | avx2_pooled_mt={pooled_mt_us:.1} us ({:.2}x)",
             scalar_us / avx2_us,
             scalar_us / pooled_mt_us
+        );
+    }
+
+    #[test]
+    fn patches_poc2_sps_without_vui_bitstream_restriction_and_is_idempotent() {
+        // Exact 22-byte High Profile (100), Level 4.2, poc_type=2, refs=3, vui_present=1,
+        // bitstream_restriction_flag=0 SPS captured from NVENC on Hyperion-Win11-DM.
+        let nvenc_sps: [u8; 22] = [
+            0x67, 0x64, 0x00, 0x2a, 0xac, 0x2b, 0x20, 0x0f, 0x00, 0x44, 0xfc, 0xb8, 0x08, 0x80,
+            0x00, 0x01, 0xf4, 0x00, 0x00, 0xea, 0x60, 0x42,
+        ];
+        let pps: [u8; 4] = [0x68, 0xeb, 0x8f, 0x2c];
+        let fake_idr: [u8; 6] = [0x65, 0xb8, 0x04, 0x04, 0x9f, 0xfe];
+
+        let mut annex_b = Vec::new();
+        annex_b.extend_from_slice(&[0, 0, 0, 1]);
+        annex_b.extend_from_slice(&nvenc_sps);
+        annex_b.extend_from_slice(&[0, 0, 0, 1]);
+        annex_b.extend_from_slice(&pps);
+        annex_b.extend_from_slice(&[0, 0, 0, 1]);
+        annex_b.extend_from_slice(&fake_idr);
+
+        // 1. Patches uncompliant poc_type=2 SPS to bitstream_restriction_flag=1, max_num_reorder_frames=0.
+        let (patched, obs) = ensure_zero_reorder_annex_b(&annex_b);
+        assert!(matches!(patched, Cow::Owned(_)));
+        let (info, was_patched) = obs.expect("SPS observed");
+        assert!(was_patched);
+        assert_eq!(info.profile_idc, 100);
+        assert_eq!(info.level_idc, 42);
+        assert_eq!(info.poc_type, 2);
+        assert_eq!(info.max_num_ref_frames, 3);
+        assert!(info.vui_present);
+        assert!(!info.bitstream_restriction_present);
+        assert_eq!(info.max_num_reorder_frames, None);
+
+        // 2. Second pass on already-patched bitstream is a zero-copy idempotent Cow::Borrowed no-op!
+        let (second, obs2) = ensure_zero_reorder_annex_b(patched.as_ref());
+        assert!(matches!(second, Cow::Borrowed(_)));
+        let (info2, was_patched2) = obs2.expect("patched SPS parsed cleanly");
+        assert!(!was_patched2);
+        assert!(info2.bitstream_restriction_present);
+        assert_eq!(info2.max_num_reorder_frames, Some(0));
+
+        // 3. Non-SPS P-frame packet takes zero-copy Cow::Borrowed fast path.
+        let p_pkt = [0, 0, 0, 1, 0x61, 0xe0, 0x39, 0x04, 0xdf];
+        let (p_out, p_obs) = ensure_zero_reorder_annex_b(&p_pkt);
+        assert!(matches!(p_out, Cow::Borrowed(_)));
+        assert!(p_obs.is_none());
+    }
+
+    #[test]
+    fn native_hw_decoder_emits_every_frame_1_in_1_out_with_zero_reorder_delay() {
+        use std::sync::atomic::AtomicUsize;
+        use std::time::Instant;
+
+        // Build a real 12-frame (1 IDR + 11 P-frames) 1080p High-Profile H.264 Annex-B clip
+        // via ffmpeg if available; skip cleanly on environments without ffmpeg or Vulkan Video.
+        let Some(ffmpeg_bin) = resolve_ffmpeg_binary() else {
+            return;
+        };
+        let output = new_ffmpeg_command(ffmpeg_bin)
+            .args([
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc2=size=1920x1080:rate=60:duration=0.2",
+                "-frames:v",
+                "12",
+                "-pix_fmt",
+                "yuv420p",
+                "-c:v",
+                "libx264",
+                "-profile:v",
+                "high",
+                "-preset",
+                "ultrafast",
+                "-tune",
+                "zerolatency",
+                "-bf",
+                "0",
+                "-refs",
+                "1",
+                "-x264-params",
+                "bframes=0:repeat-headers=1:annexb=1:sliced-threads=0:slices=1",
+                "-f",
+                "h264",
+                "pipe:1",
+            ])
+            .output();
+        let Ok(out) = output else {
+            return;
+        };
+        if !out.status.success() || out.stdout.is_empty() {
+            return;
+        }
+
+        // Split Annex-B stream into per-frame access units (SPS+PPS+IDR for frame 0, then each P-frame).
+        let mut aus: Vec<Vec<u8>> = Vec::new();
+        let mut cur = Vec::new();
+        let mut has_vcl = false;
+        for nal in split_annex_b_nals(&out.stdout) {
+            let ntype = nal
+                .iter()
+                .skip_while(|&&b| b == 0)
+                .nth(1)
+                .map(|&h| h & 0x1F)
+                .unwrap_or(0);
+            let is_vcl = ntype == 1 || ntype == 5;
+            let is_boundary = (ntype == 7 || ntype == 9 || is_vcl) && has_vcl;
+            if is_boundary {
+                aus.push(std::mem::take(&mut cur));
+                has_vcl = false;
+            }
+            cur.extend_from_slice(nal);
+            if is_vcl {
+                has_vcl = true;
+            }
+        }
+        if !cur.is_empty() {
+            aus.push(cur);
+        }
+        assert_eq!(aus.len(), 12, "expected 12 H.264 access units (1 IDR + 11 P-frames)");
+
+        let emitted = Arc::new(AtomicUsize::new(0));
+        let emitted_cb = Arc::clone(&emitted);
+        let Ok(mut hw) = NativeHwDecoder::new(Some(Arc::new(move |frame| {
+            assert_eq!((frame.width, frame.height), (1920, 1080));
+            assert_eq!(frame.bgra.len(), 1920 * 1080 * 4);
+            emitted_cb.fetch_add(1, Ordering::SeqCst);
+            recycle_bgra_buffer(frame.bgra);
+        }))) else {
+            return;
+        };
+
+        let mut per_frame_us = Vec::with_capacity(aus.len());
+        for (idx, au) in aus.iter().enumerate() {
+            let before = emitted.load(Ordering::SeqCst);
+            let t0 = Instant::now();
+            hw.decode(au, (idx as u64) * 16_667)
+                .expect("NativeHwDecoder decode must succeed");
+            per_frame_us.push(t0.elapsed().as_micros());
+            let after = emitted.load(Ordering::SeqCst);
+            assert_eq!(
+                after,
+                before + 1,
+                "frame #{idx} MUST emit immediately (1-in -> 1-out, 0 trapped in FrameSorter!)"
+            );
+        }
+        assert_eq!(emitted.load(Ordering::SeqCst), 12);
+        let idr_ms = (per_frame_us[0] as f64) / 1000.0;
+        let p_avg_ms = (per_frame_us[1..].iter().sum::<u128>() as f64)
+            / ((per_frame_us.len() - 1) as f64)
+            / 1000.0;
+        let p_max_ms = (*per_frame_us[1..].iter().max().unwrap_or(&0) as f64) / 1000.0;
+        println!(
+            "LIVE NativeHwDecoder 1080p 1-in/1-out ({}): 12/12 emitted immediately, idr={idr_ms:.2}ms p_avg={p_avg_ms:.2}ms p_max={p_max_ms:.2}ms",
+            hw.adapter_name
         );
     }
 }
