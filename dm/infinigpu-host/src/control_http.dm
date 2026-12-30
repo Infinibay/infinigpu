@@ -138,7 +138,9 @@ def handle_vm_thumbnail_req(vm_id: StrView, req_body: StrView, hprs_active: Bool
   match hyp.MappedHfb0.open_readonly(shm_candidate)
   when Ok(mapped0)
     mut mapped = take mapped0
-    match mapped.poll_frame!(true, false)
+    frame_res = mapped.poll_frame!(true, false)
+    mapped.close!
+    match frame_res
     when Ok(Some(f))
       match thumb.render_thumbnail_png_with_privacy(f.bgra_or_rgba.as_bytes, f.width, f.height, f.is_rgba, req_w, req_h, mode, windows_opt, hprs_active)
       when Ok((png_bytes, applied))

@@ -243,20 +243,22 @@ impl MappedHfb0
     base = trusted(reason: "mmap HFB0 SHM read-only MAP_SHARED") do
       libc.c_mmap(Ffi.null, len_u64, POSIX_PROT_READ, POSIX_MAP_SHARED, fd, 0)
     end
+    # POSIX mmap retains the file description independently of fd; close immediately so
+    # long-lived or repeated HFB0 mappings never hold or exhaust process file descriptors.
+    trusted(reason: "close HFB0 fd immediately after mmap") do _ = libc.c_close(fd) end
     if ffi.null?(base) || ffi.ptr_to_u64(base) == 0xFFFF_FFFF_FFFF_FFFF_u64
-      trusted(reason: "close fd after mmap failure") do _ = libc.c_close(fd) end
       return Err("mmap failed for HFB0")
     end
     magic = trusted(reason: "read HFB0 magic from validated >= 4096B mapping") do ffi.read_u32(base, HFB0_OFF_MAGIC) end
     ver = trusted(reason: "read HFB0 version from validated >= 4096B mapping") do ffi.read_u32(base, HFB0_OFF_VERSION) end
-    if !hw.valid_hfb0_magic?(magic) || ver != hw.HFB0_VERSION
-      trusted(reason: "munmap and close fd on invalid HFB0 header") do
+    flags = Atomic.load_i32_acquire(ffi.ptr_to_u64(base) + HFB0_OFF_FLAGS).to_u32
+    if !hw.valid_hfb0_magic?(magic) || ver != hw.HFB0_VERSION || (flags & hw.HFB0_FLAG_SHUTDOWN) != 0_u32
+      trusted(reason: "munmap on invalid or shutdown HFB0 header") do
         _ = libc.c_munmap(base, len_u64)
-        _ = libc.c_close(fd)
       end
-      return Err("invalid HFB0 magic or version")
+      return Err("invalid or shutdown HFB0 header")
     end
-    Ok(MappedHfb0.new(base: base, map_len: len_u64, fd: fd, last_seq: 0_u64, last_cursor_seq: 0_u32))
+    Ok(MappedHfb0.new(base: base, map_len: len_u64, fd: -1_i32, last_seq: 0_u64, last_cursor_seq: 0_u32))
   end
 
   pub def shutdown? -> Bool
@@ -434,8 +436,8 @@ impl MappedHau0
     base = trusted(reason: "mmap HAU0 read-write MAP_SHARED") do
       libc.c_mmap(Ffi.null, len_u64, POSIX_PROT_RW, POSIX_MAP_SHARED, fd, 0)
     end
+    trusted(reason: "close HAU0 fd immediately after mmap") do _ = libc.c_close(fd) end
     if ffi.null?(base) || ffi.ptr_to_u64(base) == 0xFFFF_FFFF_FFFF_FFFF_u64
-      trusted(reason: "close HAU0 fd after mmap failure") do _ = libc.c_close(fd) end
       return Err("mmap failed for HAU0")
     end
     magic = trusted(reason: "read HAU0 magic") do ffi.read_u32(base, 0_u64) end
@@ -449,7 +451,6 @@ impl MappedHau0
     if !hw.valid_hau0_magic?(magic) || ver != hw.HAU0_VERSION || pb_sz < 4096_u64 || pb_sz > 16_777_216_u64 || pb_off < 4096_u64 || pb_off > len_u64 || pb_sz > len_u64 - pb_off
       trusted(reason: "cleanup invalid HAU0 mapping") do
         _ = libc.c_munmap(base, len_u64)
-        _ = libc.c_close(fd)
       end
       return Err("invalid HAU0 header or ring bounds")
     end
@@ -466,7 +467,7 @@ impl MappedHau0
       Atomic.store_u64_release(base_u64 + HAU0_OFF_PB_READ_POS, init_rpos)
     end
     Ok(MappedHau0.new(
-      base: base, map_len: len_u64, fd: fd, pb_ring_offset: pb_off, pb_ring_size: pb_sz,
+      base: base, map_len: len_u64, fd: -1_i32, pb_ring_offset: pb_off, pb_ring_size: pb_sz,
       pb_sample_rate: eff_sr, pb_channels: eff_ch, pb_format_gen: pb_fgen,
       pb_read_pos: init_rpos, cap_ring_offset: eff_cap_off, cap_ring_size: eff_cap_sz
     ))

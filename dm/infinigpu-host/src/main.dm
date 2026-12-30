@@ -511,7 +511,9 @@ def run_stream_accept_loop!(
               sauth.log_pre_auth_warn(p, "TLS handshake failed: #{e.message}")
             end
           end
-        when Err(_) then break
+        when Err(e)
+          sauth.log_pre_auth_warn("stream-tls-accept", "accept failed (retrying): #{e.message}")
+          time.sleep_ms(50)
         end
       end
     when None
@@ -523,7 +525,9 @@ def run_stream_accept_loop!(
             _ = sserv.serve_tcp_connection_locked_peer!(mut c, p, mut shared_state, false)
             c.close!
           end
-        when Err(_) then break
+        when Err(e)
+          sauth.log_pre_auth_warn("stream-tcp-accept", "accept failed (retrying): #{e.message}")
+          time.sleep_ms(50)
         end
       end
     end
@@ -564,7 +568,9 @@ def run_daemon_loops!(
               chttp.serve_http_connection_locked!(mut c, p, mut shared_state)
               c.close!
             end
-          when Err(_) then break
+          when Err(e)
+            sauth.log_pre_auth_warn("http-accept", "accept failed (retrying): #{e.message}")
+            time.sleep_ms(50)
           end
         end
       end
@@ -586,7 +592,9 @@ def run_daemon_loops!(
                 _ = sserv.serve_tcp_connection_locked_peer!(mut c, p, mut shared_state, true)
                 c.close!
               end
-            when Err(_) then break
+            when Err(e)
+              sauth.log_pre_auth_warn("internal-accept", "accept failed (retrying): #{e.message}")
+              time.sleep_ms(50)
             end
           end
         end

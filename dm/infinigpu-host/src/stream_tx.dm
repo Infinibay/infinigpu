@@ -265,6 +265,7 @@ def try_tx_hfb0_frame!(
   when Err(_)
     if fb_path.byte_len > 0
       encoder.unregister_host_region!
+      hfb0.close!
       match hyp.MappedHfb0.open_readonly(fb_path)
       when Ok(m)
         hfb0 = take m
