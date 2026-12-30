@@ -1,6 +1,9 @@
 /target
 /dist
 /runtime
+/prebuilt
+**/.dm-cache/
+dm/*/target/
 **/*.so
 **/*.so.*
 *.log
