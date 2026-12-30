@@ -1,4 +1,8 @@
 # InfiniGPU Wire Protocol — Owned Frame/Packet Codecs & JSON Control Messages
+# Owns:    Owned Frame/Packet structs and Serde-compatible JSON control message codecs
+# Flow:    Wire Bytes <-> Frame / VideoFramePacket / AudioPacket / CursorShapePacket / JSON control messages
+# Failure: Returns Result[T, frame.WireError] or Result[T, String] on malformed headers, UTF-8, or JSON
+# Debug:   Set INFINIGPU_DEBUG=auth,input,net; decode message tags via infinigpu_proto.debug_trace.msg_type_name
 #
 # Full wire-format parity with Rust `infinigpu-proto/src/lib.rs`:
 #   - Owned `Frame`, `VideoFramePacket`, `AudioPacket`, `CursorShapePacket`,

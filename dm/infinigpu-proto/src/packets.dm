@@ -1,4 +1,8 @@
 # InfiniGPU Wire Protocol — Hot-Path Zero-Alloc Binary Packet Framing (100% no_alloc)
+# Owns:    Zero-alloc binary meta/span codecs for Video, Audio, Cursor, Clipboard, FileChunk, UsbData & SIMD scanner
+# Flow:    Frame payload Bytes -> decode_*_span / decode_*_view -> zero-copy spans; encode_video_framed_header -> wire
+# Failure: Returns typed frame.WireError (Truncated, PayloadTooLarge, InvalidData) with zero heap allocations
+# Debug:   Set INFINIGPU_DEBUG=video,net; decode codec tags via infinigpu_proto.debug_trace.codec_name
 #
 # Exact wire parity with Rust `infinigpu-proto/src/lib.rs`:
 #   - VideoFramePacket (26-byte meta, 42-byte combined FrameHeader + meta stack buffer)
@@ -26,6 +30,29 @@ pub const CURSOR_META_LEN: UInt64 = 12_u64
 pub const CLIPBOARD_HDR_LEN: UInt64 = 2_u64
 pub const FILE_CHUNK_META_LEN: UInt64 = 4_u64
 pub const USB_DATA_META_LEN: UInt64 = 1_u64
+
+# Named wire byte offsets & bit flags for binary packet headers
+const VIDEO_OFF_FRAME_ID: UInt64 = 0_u64
+const VIDEO_OFF_TIMESTAMP_US: UInt64 = 8_u64
+const VIDEO_OFF_ENCODE_US: UInt64 = 16_u64
+const VIDEO_OFF_WIDTH: UInt64 = 20_u64
+const VIDEO_OFF_HEIGHT: UInt64 = 22_u64
+const VIDEO_OFF_CODEC: UInt64 = 24_u64
+const VIDEO_OFF_IS_KEYFRAME: UInt64 = 25_u64
+const VIDEO_FLAG_KEYFRAME: UInt8 = 1_u8
+
+const AUDIO_OFF_CODEC: UInt64 = 0_u64
+const AUDIO_OFF_CHANNELS: UInt64 = 1_u64
+const AUDIO_OFF_FLAGS: UInt64 = 2_u64
+const AUDIO_OFF_SAMPLE_RATE: UInt64 = 4_u64
+const AUDIO_OFF_TIMESTAMP_US: UInt64 = 8_u64
+
+const CURSOR_OFF_WIDTH: UInt64 = 0_u64
+const CURSOR_OFF_HEIGHT: UInt64 = 2_u64
+const CURSOR_OFF_HOTSPOT_X: UInt64 = 4_u64
+const CURSOR_OFF_HOTSPOT_Y: UInt64 = 6_u64
+const CURSOR_OFF_FLAGS: UInt64 = 8_u64
+const CURSOR_FLAG_VISIBLE: UInt32 = 1_u32
 
 # ============================================================================
 # Formally Verified Packet Length, Overflow & Bounds Theorems
@@ -142,7 +169,7 @@ impl VideoFrameMeta
     frame.video_codec_from_u8(@codec)
   end
 
-  pub def keyframe? -> Bool = (@is_keyframe & 1_u8) != 0_u8
+  pub def keyframe? -> Bool = (@is_keyframe & VIDEO_FLAG_KEYFRAME) != 0_u8
 
   pub def encode_meta -> FixedArray[UInt8, 26]
     out: FixedArray[UInt8, 26] = FixedArray.filled(0_u8)
@@ -152,19 +179,19 @@ impl VideoFrameMeta
     w_b = endian.write_le_u16(@width)
     h_b = endian.write_le_u16(@height)
     for i in 0...8
-      out[i] = f_b[i]
-      out[8 + i] = t_b[i]
+      out[VIDEO_OFF_FRAME_ID.to_i64 + i] = f_b[i]
+      out[VIDEO_OFF_TIMESTAMP_US.to_i64 + i] = t_b[i]
     end
-    out[16] = e_b[0]
-    out[17] = e_b[1]
-    out[18] = e_b[2]
-    out[19] = e_b[3]
-    out[20] = w_b[0]
-    out[21] = w_b[1]
-    out[22] = h_b[0]
-    out[23] = h_b[1]
-    out[24] = @codec
-    out[25] = if (@is_keyframe & 1_u8) != 0_u8 then 1_u8 else 0_u8 end
+    out[VIDEO_OFF_ENCODE_US.to_i64] = e_b[0]
+    out[VIDEO_OFF_ENCODE_US.to_i64 + 1] = e_b[1]
+    out[VIDEO_OFF_ENCODE_US.to_i64 + 2] = e_b[2]
+    out[VIDEO_OFF_ENCODE_US.to_i64 + 3] = e_b[3]
+    out[VIDEO_OFF_WIDTH.to_i64] = w_b[0]
+    out[VIDEO_OFF_WIDTH.to_i64 + 1] = w_b[1]
+    out[VIDEO_OFF_HEIGHT.to_i64] = h_b[0]
+    out[VIDEO_OFF_HEIGHT.to_i64 + 1] = h_b[1]
+    out[VIDEO_OFF_CODEC.to_i64] = @codec
+    out[VIDEO_OFF_IS_KEYFRAME.to_i64] = if (@is_keyframe & VIDEO_FLAG_KEYFRAME) != 0_u8 then 1_u8 else 0_u8 end
     out
   end
 end
@@ -218,14 +245,14 @@ pub def decode_video_meta(buf: Bytes) -> Result[VideoFrameMeta, frame.WireError]
   if buf.size < VIDEO_META_LEN
     return Err(frame.WireError::Truncated(VIDEO_META_LEN, buf.size))
   end
-  frame_id = endian.read_le_u64(buf, 0_u64)
-  timestamp_us = endian.read_le_u64(buf, 8_u64)
-  encode_us = endian.read_le_u32(buf, 16_u64)
-  width = endian.read_le_u16(buf, 20_u64)
-  height = endian.read_le_u16(buf, 22_u64)
-  codec_b = buf.byte_at(24_u64)
+  frame_id = endian.read_le_u64(buf, VIDEO_OFF_FRAME_ID)
+  timestamp_us = endian.read_le_u64(buf, VIDEO_OFF_TIMESTAMP_US)
+  encode_us = endian.read_le_u32(buf, VIDEO_OFF_ENCODE_US)
+  width = endian.read_le_u16(buf, VIDEO_OFF_WIDTH)
+  height = endian.read_le_u16(buf, VIDEO_OFF_HEIGHT)
+  codec_b = buf.byte_at(VIDEO_OFF_CODEC)
   _codec = try frame.video_codec_from_u8(codec_b)
-  is_kf = if (buf.byte_at(25_u64) & 1_u8) != 0_u8 then 1_u8 else 0_u8 end
+  is_kf = if (buf.byte_at(VIDEO_OFF_IS_KEYFRAME) & VIDEO_FLAG_KEYFRAME) != 0_u8 then 1_u8 else 0_u8 end
   Ok(VideoFrameMeta.new(
     frame_id: frame_id,
     timestamp_us: timestamp_us,
@@ -272,19 +299,19 @@ impl AudioPacketMeta
 
   pub def encode_meta -> FixedArray[UInt8, 16]
     out: FixedArray[UInt8, 16] = FixedArray.filled(0_u8)
-    out[0] = @codec
-    out[1] = @channels
+    out[AUDIO_OFF_CODEC.to_i64] = @codec
+    out[AUDIO_OFF_CHANNELS.to_i64] = @channels
     fl = endian.write_le_u16(@flags)
-    out[2] = fl[0]
-    out[3] = fl[1]
+    out[AUDIO_OFF_FLAGS.to_i64] = fl[0]
+    out[AUDIO_OFF_FLAGS.to_i64 + 1] = fl[1]
     sr = endian.write_le_u32(@sample_rate)
-    out[4] = sr[0]
-    out[5] = sr[1]
-    out[6] = sr[2]
-    out[7] = sr[3]
+    out[AUDIO_OFF_SAMPLE_RATE.to_i64] = sr[0]
+    out[AUDIO_OFF_SAMPLE_RATE.to_i64 + 1] = sr[1]
+    out[AUDIO_OFF_SAMPLE_RATE.to_i64 + 2] = sr[2]
+    out[AUDIO_OFF_SAMPLE_RATE.to_i64 + 3] = sr[3]
     ts = endian.write_le_u64(@timestamp_us)
     for i in 0...8
-      out[8 + i] = ts[i]
+      out[AUDIO_OFF_TIMESTAMP_US.to_i64 + i] = ts[i]
     end
     out
   end
@@ -307,12 +334,12 @@ pub def decode_audio_meta(buf: Bytes) -> Result[AudioPacketMeta, frame.WireError
   if buf.size < AUDIO_META_LEN
     return Err(frame.WireError::Truncated(AUDIO_META_LEN, buf.size))
   end
-  codec_b = buf.byte_at(0_u64)
+  codec_b = buf.byte_at(AUDIO_OFF_CODEC)
   _codec = try frame.audio_codec_from_u8(codec_b)
-  channels = buf.byte_at(1_u64)
-  flags = endian.read_le_u16(buf, 2_u64)
-  sample_rate = endian.read_le_u32(buf, 4_u64)
-  timestamp_us = endian.read_le_u64(buf, 8_u64)
+  channels = buf.byte_at(AUDIO_OFF_CHANNELS)
+  flags = endian.read_le_u16(buf, AUDIO_OFF_FLAGS)
+  sample_rate = endian.read_le_u32(buf, AUDIO_OFF_SAMPLE_RATE)
+  timestamp_us = endian.read_le_u64(buf, AUDIO_OFF_TIMESTAMP_US)
   Ok(AudioPacketMeta.new(
     codec: codec_b,
     channels: channels,
@@ -347,11 +374,11 @@ impl CursorShapeMeta
       height: height,
       hotspot_x: hotspot_x,
       hotspot_y: hotspot_y,
-      flags: if visible then 1_u32 else 0_u32 end
+      flags: if visible then CURSOR_FLAG_VISIBLE else 0_u32 end
     )
   end
 
-  pub def visible? -> Bool = (@flags & 1_u32) != 0_u32
+  pub def visible? -> Bool = (@flags & CURSOR_FLAG_VISIBLE) != 0_u32
 
   pub def encode_meta -> FixedArray[UInt8, 12]
     out: FixedArray[UInt8, 12] = FixedArray.filled(0_u8)
@@ -360,18 +387,18 @@ impl CursorShapeMeta
     xb = endian.write_le_u16(@hotspot_x)
     yb = endian.write_le_u16(@hotspot_y)
     fb = endian.write_le_u32(@flags)
-    out[0] = wb[0]
-    out[1] = wb[1]
-    out[2] = hb[0]
-    out[3] = hb[1]
-    out[4] = xb[0]
-    out[5] = xb[1]
-    out[6] = yb[0]
-    out[7] = yb[1]
-    out[8] = fb[0]
-    out[9] = fb[1]
-    out[10] = fb[2]
-    out[11] = fb[3]
+    out[CURSOR_OFF_WIDTH.to_i64] = wb[0]
+    out[CURSOR_OFF_WIDTH.to_i64 + 1] = wb[1]
+    out[CURSOR_OFF_HEIGHT.to_i64] = hb[0]
+    out[CURSOR_OFF_HEIGHT.to_i64 + 1] = hb[1]
+    out[CURSOR_OFF_HOTSPOT_X.to_i64] = xb[0]
+    out[CURSOR_OFF_HOTSPOT_X.to_i64 + 1] = xb[1]
+    out[CURSOR_OFF_HOTSPOT_Y.to_i64] = yb[0]
+    out[CURSOR_OFF_HOTSPOT_Y.to_i64 + 1] = yb[1]
+    out[CURSOR_OFF_FLAGS.to_i64] = fb[0]
+    out[CURSOR_OFF_FLAGS.to_i64 + 1] = fb[1]
+    out[CURSOR_OFF_FLAGS.to_i64 + 2] = fb[2]
+    out[CURSOR_OFF_FLAGS.to_i64 + 3] = fb[3]
     out
   end
 end
@@ -393,11 +420,11 @@ pub def decode_cursor_span(buf: Bytes) -> Result[CursorShapeSpan, frame.WireErro
   if buf.size < CURSOR_META_LEN
     return Err(frame.WireError::Truncated(CURSOR_META_LEN, buf.size))
   end
-  width = endian.read_le_u16(buf, 0_u64)
-  height = endian.read_le_u16(buf, 2_u64)
-  hotspot_x = endian.read_le_u16(buf, 4_u64)
-  hotspot_y = endian.read_le_u16(buf, 6_u64)
-  flags = endian.read_le_u32(buf, 8_u64)
+  width = endian.read_le_u16(buf, CURSOR_OFF_WIDTH)
+  height = endian.read_le_u16(buf, CURSOR_OFF_HEIGHT)
+  hotspot_x = endian.read_le_u16(buf, CURSOR_OFF_HOTSPOT_X)
+  hotspot_y = endian.read_le_u16(buf, CURSOR_OFF_HOTSPOT_Y)
+  flags = endian.read_le_u32(buf, CURSOR_OFF_FLAGS)
   if width > frame.MAX_CURSOR_DIM || height > frame.MAX_CURSOR_DIM
     return Err(frame.WireError::PayloadTooLarge(width.to_u64 * height.to_u64 * 4_u64))
   end

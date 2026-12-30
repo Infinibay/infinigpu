@@ -1,4 +1,8 @@
 # InfiniGPU Wire Protocol — HMAC-SHA256 Tickets, URI Validation, Redaction & ConnectionFile
+# Owns:    HMAC-SHA256 ticket signing/verification, host/VM-ID/URI validators, URI parser/redactor, ConnectionFile JSON
+# Flow:    Raw ticket / URI / .infinibay JSON -> constant-time HMAC & strict parsers -> VerifiedTicket / ConnectionUri
+# Failure: Returns Option::None on invalid/expired tickets and descriptive Result::Err on malformed URIs or JSON
+# Debug:   Set INFINIGPU_DEBUG=auth; ALWAYS log URIs through `redact_uri` / `ConnectionUri.debug_redacted`
 #
 # Exact parity with Rust `infinigpu-proto/src/lib.rs`:
 #   - HMAC-SHA256 ticket signing (`sign_ticket`, `sign_ticket_with_scope`) via `std.crypto`
@@ -23,6 +27,29 @@ pub const MAX_DISPLAY_NAME_CHARS: Int64 = 64
 pub const DEFAULT_CONNECTION_PORT: UInt16 = 9443_u16
 pub const CONNECTION_FILE_VERSION: UInt32 = 1_u32
 pub const CONNECTION_FILE_TYPE_CONNECT: StrView = "infinigpu-connect"
+
+# Named ASCII delimiter & character class bytes used across URI/ticket parsers
+const ASCII_SPACE: UInt8 = 32_u8
+const ASCII_PERCENT: UInt8 = 37_u8    # '%'
+const ASCII_AMP: UInt8 = 38_u8        # '&'
+const ASCII_PLUS: UInt8 = 43_u8       # '+'
+const ASCII_DASH: UInt8 = 45_u8       # '-'
+const ASCII_DOT: UInt8 = 46_u8        # '.'
+const ASCII_SLASH: UInt8 = 47_u8      # '/'
+const ASCII_DIGIT_0: UInt8 = 48_u8    # '0'
+const ASCII_DIGIT_9: UInt8 = 57_u8    # '9'
+const ASCII_COLON: UInt8 = 58_u8      # ':'
+const ASCII_EQ: UInt8 = 61_u8         # '='
+const ASCII_QUESTION: UInt8 = 63_u8   # '?'
+const ASCII_AT: UInt8 = 64_u8         # '@'
+const ASCII_UPPER_A: UInt8 = 65_u8    # 'A'
+const ASCII_UPPER_Z: UInt8 = 90_u8    # 'Z'
+const ASCII_LBRACKET: UInt8 = 91_u8   # '['
+const ASCII_RBRACKET: UInt8 = 93_u8   # ']'
+const ASCII_UNDERSCORE: UInt8 = 95_u8 # '_'
+const ASCII_LOWER_A: UInt8 = 97_u8    # 'a'
+const ASCII_LOWER_Z: UInt8 = 122_u8   # 'z'
+const SCHEME_PREFIX_LEN: Int64 = 12   # len("infinibay://") == len("infinigpu://")
 
 # ============================================================================
 # Formally Verified Ticket Expiry & Port Bounds Kernels
@@ -94,7 +121,7 @@ end
 # ============================================================================
 
 def ascii_lower_byte(b: UInt8) -> UInt8
-  if b >= 65_u8 && b <= 90_u8 then b + 32_u8 else b end
+  if b >= ASCII_UPPER_A && b <= ASCII_UPPER_Z then b + ASCII_SPACE else b end
 end
 
 def ascii_lower(s: StrView) -> String
@@ -122,11 +149,13 @@ def ascii_starts_with_ci?(s: StrView, prefix: StrView) -> Bool
 end
 
 def ascii_alnum?(b: UInt8) -> Bool
-  (b >= 48_u8 && b <= 57_u8) || (b >= 65_u8 && b <= 90_u8) || (b >= 97_u8 && b <= 122_u8)
+  (b >= ASCII_DIGIT_0 && b <= ASCII_DIGIT_9) ||
+    (b >= ASCII_UPPER_A && b <= ASCII_UPPER_Z) ||
+    (b >= ASCII_LOWER_A && b <= ASCII_LOWER_Z)
 end
 
 def ascii_whitespace?(b: UInt8) -> Bool
-  b == 32_u8 || b == 9_u8 || b == 10_u8 || b == 12_u8 || b == 13_u8
+  b == ASCII_SPACE || b == 9_u8 || b == 10_u8 || b == 12_u8 || b == 13_u8
 end
 
 def parse_u64_strict(s: StrView) -> Option[UInt64]
@@ -135,8 +164,8 @@ def parse_u64_strict(s: StrView) -> Option[UInt64]
   mut acc: UInt64 = 0_u64
   for i in 0...n
     b = s[i]
-    return None if b < 48_u8 || b > 57_u8
-    d = (b - 48_u8).to_u64
+    return None if b < ASCII_DIGIT_0 || b > ASCII_DIGIT_9
+    d = (b - ASCII_DIGIT_0).to_u64
     if acc > (UInt64::MAX - d) / 10_u64
       return None
     end
@@ -236,6 +265,44 @@ def array_to_fixed32(arr: Array[UInt8]) -> Option[FixedArray[UInt8, 32]]
   Some(out)
 end
 
+def resolve_backend_ticket_scope(payload_str: StrView) -> Option[frame.TicketScope]
+  scope_opt = json.get_str(payload_str, "scope")
+  kind_opt = json.get_str(payload_str, "kind")
+  has_scope = match scope_opt
+  when Some(sv) then trim_ascii(sv).byte_len > 0
+  when None     then false
+  end
+  has_kind = match kind_opt
+  when Some(kv) then trim_ascii(kv).byte_len > 0
+  when None     then false
+  end
+
+  if has_scope && has_kind
+    s1 = match scope_opt
+    when Some(sv) then try parse_ticket_scope(sv)
+    when None     then return None
+    end
+    s2 = match kind_opt
+    when Some(kv) then try parse_ticket_scope(kv)
+    when None     then return None
+    end
+    return None if frame.ticket_scope_to_u8(s1) != frame.ticket_scope_to_u8(s2)
+    Some(s1)
+  elsif has_scope
+    match scope_opt
+    when Some(sv) then parse_ticket_scope(sv)
+    when None     then None
+    end
+  elsif has_kind
+    match kind_opt
+    when Some(kv) then parse_ticket_scope(kv)
+    when None     then None
+    end
+  else
+    Some(frame.TicketScope::ScopeViewer)
+  end
+end
+
 def verify_backend_session_ticket_at(secret: StrView, payload_b64: StrView, sig_b64: StrView, now_s: UInt64) -> Option[VerifiedTicket]
   return None if payload_b64.byte_len == 0 || sig_b64.byte_len == 0
   sig_bytes = match enc.base64url_decode_strict(sig_b64)
@@ -254,8 +321,7 @@ def verify_backend_session_ticket_at(secret: StrView, payload_b64: StrView, sig_
   for i in 0...payload_bytes.size.to_i64
     payload_str.push_byte!(payload_bytes[i])
   end
-  return None if !unicode.valid?(payload_str)
-  return None if !json.valid?(payload_str)
+  return None if !unicode.valid?(payload_str) || !json.valid?(payload_str)
 
   mid = try json.get_str(payload_str, "mid")
   return None if mid.byte_len == 0
@@ -264,43 +330,7 @@ def verify_backend_session_ticket_at(secret: StrView, payload_b64: StrView, sig_
   exp_s = normalize_exp_secs(raw_exp_i64.to_u64)
   return None if ticket_expired?(exp_s, now_s)
 
-  scope_opt = json.get_str(payload_str, "scope")
-  kind_opt = json.get_str(payload_str, "kind")
-
-  has_scope = match scope_opt
-  when Some(sv) then trim_ascii(sv).byte_len > 0
-  when None     then false
-  end
-  has_kind = match kind_opt
-  when Some(kv) then trim_ascii(kv).byte_len > 0
-  when None     then false
-  end
-
-  scope = if has_scope && has_kind
-    s1 = match scope_opt
-    when Some(sv) then try parse_ticket_scope(sv)
-    when None     then return None
-    end
-    s2 = match kind_opt
-    when Some(kv) then try parse_ticket_scope(kv)
-    when None     then return None
-    end
-    return None if frame.ticket_scope_to_u8(s1) != frame.ticket_scope_to_u8(s2)
-    s1
-  elsif has_scope
-    match scope_opt
-    when Some(sv) then try parse_ticket_scope(sv)
-    when None     then return None
-    end
-  elsif has_kind
-    match kind_opt
-    when Some(kv) then try parse_ticket_scope(kv)
-    when None     then return None
-    end
-  else
-    frame.TicketScope::ScopeViewer
-  end
-
+  scope = try resolve_backend_ticket_scope(payload_str)
   jti = match json.get_str(payload_str, "jti")
   when Some(jv)
     if jv.byte_len == 0 then None else Some(jv) end
@@ -312,15 +342,15 @@ def verify_backend_session_ticket_at(secret: StrView, payload_b64: StrView, sig_
 end
 
 pub def verify_ticket_claims_at(secret: StrView, ticket: StrView, now_s: UInt64) -> Option[VerifiedTicket]
-  dots = count_byte(ticket, 46_u8) # '.'
+  dots = count_byte(ticket, ASCII_DOT)
   if dots == 1
-    dot_pos = try find_byte_sv(ticket, 46_u8)
+    dot_pos = try find_byte_sv(ticket, ASCII_DOT)
     payload_b64 = ticket.slice_bytes(0, dot_pos)
     sig_b64 = ticket.slice_bytes(dot_pos + 1, ticket.byte_len)
     return verify_backend_session_ticket_at(secret, payload_b64, sig_b64, now_s)
   end
 
-  last_dot = try rfind_byte(ticket, 46_u8)
+  last_dot = try rfind_byte(ticket, ASCII_DOT)
   body = ticket.slice_bytes(0, last_dot)
   sig_hex = ticket.slice_bytes(last_dot + 1, ticket.byte_len)
   sig_bytes = match enc.hex_decode(sig_hex)
@@ -331,7 +361,7 @@ pub def verify_ticket_claims_at(secret: StrView, ticket: StrView, now_s: UInt64)
   computed = crypto.hmac_sha256(secret.as_bytes, body.as_bytes)
   return None if !crypto.ct_eq_fixed32?(computed, expected_fixed)
 
-  sep = try rfind_byte(body, 46_u8)
+  sep = try rfind_byte(body, ASCII_DOT)
   prefix = body.slice_bytes(0, sep)
   last_seg = body.slice_bytes(sep + 1, body.byte_len)
 
@@ -346,7 +376,7 @@ pub def verify_ticket_claims_at(secret: StrView, ticket: StrView, now_s: UInt64)
     ))
   when None
     scope = try parse_ticket_scope(last_seg)
-    sep2 = try rfind_byte(prefix, 46_u8)
+    sep2 = try rfind_byte(prefix, ASCII_DOT)
     vm_id = prefix.slice_bytes(0, sep2)
     exp_str = prefix.slice_bytes(sep2 + 1, prefix.byte_len)
     exp = try parse_u64_strict(exp_str)
@@ -400,27 +430,27 @@ end
 pub def is_valid_host?(host: StrView) -> Bool
   n = host.byte_len
   return false if n == 0 || n > 255
-  bracketed = host[0] == 91_u8 && host[n - 1] == 93_u8 # '[' ... ']'
+  bracketed = host[0] == ASCII_LBRACKET && host[n - 1] == ASCII_RBRACKET
   inner = if bracketed then host.slice_bytes(1, n - 1) else host end
   return false if inner.byte_len == 0
   match net.parse_ip(inner)
   when Ok(_) then return true
   when Err(_) then ()
   end
-  return false if host[0] == 91_u8 || host[n - 1] == 93_u8
+  return false if host[0] == ASCII_LBRACKET || host[n - 1] == ASCII_RBRACKET
   # Valid DNS hostname: dot-separated labels of [a-zA-Z0-9-], len 1..=63, no leading/trailing '-'
   mut start = 0
   while start <= n
     mut end_idx = start
-    while end_idx < n && host[end_idx] != 46_u8
+    while end_idx < n && host[end_idx] != ASCII_DOT
       end_idx += 1
     end
     llen = end_idx - start
     return false if llen == 0 || llen > 63
-    return false if host[start] == 45_u8 || host[end_idx - 1] == 45_u8
+    return false if host[start] == ASCII_DASH || host[end_idx - 1] == ASCII_DASH
     for k in start...end_idx
       b = host[k]
-      return false if !ascii_alnum?(b) && b != 45_u8
+      return false if !ascii_alnum?(b) && b != ASCII_DASH
     end
     break if end_idx == n
     start = end_idx + 1
@@ -431,11 +461,11 @@ end
 pub def is_valid_vm_id?(vm_id: StrView) -> Bool
   n = vm_id.byte_len
   return false if n == 0 || n > 128
-  return false if vm_id[0] == 46_u8
+  return false if vm_id[0] == ASCII_DOT
   return false if vm_id.find("..").some?
   for i in 0...n
     b = vm_id[i]
-    return false if !ascii_alnum?(b) && b != 46_u8 && b != 95_u8 && b != 45_u8
+    return false if !ascii_alnum?(b) && b != ASCII_DOT && b != ASCII_UNDERSCORE && b != ASCII_DASH
   end
   true
 end
@@ -443,7 +473,7 @@ end
 pub def is_valid_ticket?(ticket: StrView) -> Bool
   for i in 0...ticket.byte_len
     b = ticket[i]
-    return false if !ascii_alnum?(b) && b != 46_u8 && b != 95_u8 && b != 45_u8
+    return false if !ascii_alnum?(b) && b != ASCII_DOT && b != ASCII_UNDERSCORE && b != ASCII_DASH
   end
   true
 end
@@ -452,7 +482,7 @@ pub def is_loopback_host?(host: StrView) -> Bool
   t = trim_ascii(host)
   n = t.byte_len
   return false if n == 0
-  inner = if n >= 2 && t[0] == 91_u8 && t[n - 1] == 93_u8
+  inner = if n >= 2 && t[0] == ASCII_LBRACKET && t[n - 1] == ASCII_RBRACKET
     t.slice_bytes(1, n - 1)
   else
     t
@@ -470,7 +500,7 @@ pub def percent_decode(input: StrView) -> Result[String, String]
   mut i = 0
   while i < n
     b = input[i]
-    if b == 37_u8 # '%'
+    if b == ASCII_PERCENT
       if i + 2 >= n
         return Err("truncated percent-encoding")
       end
@@ -481,8 +511,8 @@ pub def percent_decode(input: StrView) -> Result[String, String]
       end
       out.push_byte!(((hi << 4) | lo).to_u8)
       i += 3
-    elsif b == 43_u8 # '+'
-      out.push_byte!(32_u8)
+    elsif b == ASCII_PLUS
+      out.push_byte!(ASCII_SPACE)
       i += 1
     else
       out.push_byte!(b)
@@ -535,8 +565,8 @@ pub def parse_infinigpu_uri(raw: StrView) -> Result[InfiniGpuUri, String]
   if !raw.starts_with?("infinigpu://")
     return Err("must start with infinigpu://")
   end
-  rest = raw.slice_bytes(12, raw.byte_len)
-  slash_opt = find_byte_sv(rest, 47_u8) # '/'
+  rest = raw.slice_bytes(SCHEME_PREFIX_LEN, raw.byte_len)
+  slash_opt = find_byte_sv(rest, ASCII_SLASH)
   auth_host = match slash_opt
   when Some(idx) then rest.slice_bytes(0, idx)
   when None      then rest
@@ -546,7 +576,7 @@ pub def parse_infinigpu_uri(raw: StrView) -> Result[InfiniGpuUri, String]
   when None      then ""
   end
 
-  at_opt = rfind_byte(auth_host, 64_u8) # '@'
+  at_opt = rfind_byte(auth_host, ASCII_AT)
   ticket = match at_opt
   when Some(idx) then auth_host.slice_bytes(0, idx).to_string
   when None      then ""
@@ -558,8 +588,8 @@ pub def parse_infinigpu_uri(raw: StrView) -> Result[InfiniGpuUri, String]
 
   mut host = ""
   mut port: UInt16 = DEFAULT_CONNECTION_PORT
-  if host_port.byte_len > 0 && host_port[0] == 91_u8 # '['
-    end_b = match find_byte_sv(host_port, 93_u8) # ']'
+  if host_port.byte_len > 0 && host_port[0] == ASCII_LBRACKET
+    end_b = match find_byte_sv(host_port, ASCII_RBRACKET)
     when Some(idx) then idx
     when None      then return Err("unclosed IPv6 bracket")
     end
@@ -567,7 +597,7 @@ pub def parse_infinigpu_uri(raw: StrView) -> Result[InfiniGpuUri, String]
     rest_port = host_port.slice_bytes(end_b + 1, host_port.byte_len)
     if rest_port.byte_len == 0
       port = DEFAULT_CONNECTION_PORT
-    elsif rest_port[0] == 58_u8 # ':'
+    elsif rest_port[0] == ASCII_COLON
       p_str = rest_port.slice_bytes(1, rest_port.byte_len)
       port = match parse_u16_strict(p_str)
       when Some(p) then p
@@ -577,7 +607,7 @@ pub def parse_infinigpu_uri(raw: StrView) -> Result[InfiniGpuUri, String]
       return Err("invalid IPv6 host:port")
     end
   else
-    match rfind_byte(host_port, 58_u8) # ':'
+    match rfind_byte(host_port, ASCII_COLON)
     when Some(idx)
       p_str = host_port.slice_bytes(idx + 1, host_port.byte_len)
       port = match parse_u16_strict(p_str)
@@ -623,6 +653,174 @@ impl ConnectionUri
   end
 end
 
+struct ConnectQueryAcc
+  host_opt: Option[String]
+  port: UInt16
+  vm_opt: Option[String]
+  ticket: String
+  name_opt: Option[String]
+  tls_opt: Option[Bool]
+  api_opt: Option[String]
+  tok_opt: Option[String]
+end
+
+def apply_connect_query_param!(mut acc: ConnectQueryAcc, pair: StrView) -> Result[Unit, String]
+  eq_idx = match find_byte_sv(pair, ASCII_EQ)
+  when Some(idx) then idx
+  when None      then return Err("malformed query parameter")
+  end
+  k = pair.slice_bytes(0, eq_idx)
+  v = pair.slice_bytes(eq_idx + 1, pair.byte_len)
+  return Err("disallowed flag-like parameter") if k.byte_len > 0 && k[0] == ASCII_DASH
+
+  if k == "host"
+    dec = try percent_decode(v)
+    return Err("invalid host") if !is_valid_host?(dec)
+    acc.host_opt = Some(dec)
+  elsif k == "port"
+    p = match parse_u16_strict(v)
+    when Some(val) then val
+    when None      then return Err("invalid port")
+    end
+    return Err("port must be 1..=65535") if !valid_tcp_port?(p)
+    acc.port = p
+  elsif k == "vm"
+    dec = try percent_decode(v)
+    return Err("invalid vm id") if !is_valid_vm_id?(dec)
+    acc.vm_opt = Some(dec)
+  elsif k == "ticket"
+    dec = try percent_decode(v)
+    return Err("invalid ticket") if !is_valid_ticket?(dec)
+    acc.ticket = dec
+  elsif k == "name"
+    dec = try percent_decode(v)
+    clean = sanitize_display_name(dec)
+    acc.name_opt = Some(clean) if clean.byte_len > 0
+  elsif k == "tls"
+    low = ascii_lower(v)
+    if low == "0" || low == "false"
+      acc.tls_opt = Some(false)
+    elsif low == "1" || low == "true"
+      acc.tls_opt = Some(true)
+    else
+      return Err("invalid tls parameter (expected 0|1|true|false)")
+    end
+  elsif k == "api"
+    dec = try percent_decode(v)
+    if dec.byte_len > 512 || has_disallowed_control_chars?(dec) || has_ascii_whitespace?(dec) ||
+       (!dec.starts_with?("https://") && !dec.starts_with?("http://"))
+      return Err("invalid api parameter")
+    end
+    acc.api_opt = Some(dec)
+  elsif k == "token"
+    dec = try percent_decode(v)
+    if dec.byte_len == 0 || dec.byte_len > 1024 || has_disallowed_control_chars?(dec) || has_ascii_whitespace?(dec)
+      return Err("invalid token parameter")
+    end
+    acc.tok_opt = Some(dec)
+  else
+    return Err("unsupported URI parameter")
+  end
+  Ok(Unit)
+end
+
+def parse_infinibay_connect_uri(raw: StrView) -> Result[ConnectionUri, String]
+  rest = raw.slice_bytes(SCHEME_PREFIX_LEN, raw.byte_len)
+  query = if ascii_starts_with_ci?(rest, "connect?")
+    rest.slice_bytes(8, rest.byte_len)
+  elsif ascii_starts_with_ci?(rest, "connect/?")
+    rest.slice_bytes(9, rest.byte_len)
+  else
+    return Err("expected infinibay://connect?...")
+  end
+
+  mut acc = ConnectQueryAcc.new(
+    host_opt: None,
+    port: DEFAULT_CONNECTION_PORT,
+    vm_opt: None,
+    ticket: "",
+    name_opt: None,
+    tls_opt: None,
+    api_opt: None,
+    tok_opt: None
+  )
+
+  qlen = query.byte_len
+  mut pos = 0
+  while pos <= qlen
+    mut end_p = pos
+    while end_p < qlen && query[end_p] != ASCII_AMP
+      end_p += 1
+    end
+    pair = query.slice_bytes(pos, end_p)
+    try apply_connect_query_param!(mut acc, pair) if pair.byte_len > 0
+    break if end_p == qlen
+    pos = end_p + 1
+  end
+
+  host = match acc.host_opt
+  when Some(h) then h
+  when None    then return Err("missing host parameter")
+  end
+  vm_id = match acc.vm_opt
+  when Some(vid) then vid
+  when None      then return Err("missing vm parameter")
+  end
+  Ok(ConnectionUri.new(
+    host: host,
+    port: acc.port,
+    vm_id: Some(vm_id),
+    ticket: acc.ticket,
+    name: acc.name_opt,
+    tls: acc.tls_opt,
+    api_url: acc.api_opt,
+    auth_token: acc.tok_opt,
+    is_legacy: false
+  ))
+end
+
+def parse_legacy_infinigpu_connection_uri(raw: StrView) -> Result[ConnectionUri, String]
+  leg = try parse_infinigpu_uri(raw)
+  return Err("invalid host") if !is_valid_host?(leg.host)
+  return Err("port must be 1..=65535") if !valid_tcp_port?(leg.port)
+  if leg.ticket.byte_len > 0 && !is_valid_ticket?(leg.ticket)
+    return Err("invalid ticket")
+  end
+  # Extract last non-empty path segment after trimming '/'
+  p = leg.path
+  mut lo = 0
+  mut hi = p.byte_len
+  while lo < hi && p[lo] == ASCII_SLASH
+    lo += 1
+  end
+  while hi > lo && p[hi - 1] == ASCII_SLASH
+    hi -= 1
+  end
+  trimmed_path = p.slice_bytes(lo, hi)
+  mut vm_opt: Option[String] = None
+  if trimmed_path.byte_len > 0
+    seg = match rfind_byte(trimmed_path, ASCII_SLASH)
+    when Some(idx) then trimmed_path.slice_bytes(idx + 1, trimmed_path.byte_len)
+    when None      then trimmed_path
+    end
+    if seg.byte_len > 0
+      return Err("invalid vm id") if seg != leg.ticket && !is_valid_vm_id?(seg)
+      vm_opt = Some(seg.to_string)
+    end
+  end
+  Ok(ConnectionUri.new(
+    host: leg.host,
+    port: leg.port,
+    vm_id: vm_opt,
+    ticket: leg.ticket,
+    name: None,
+    tls: None,
+    api_url: None,
+    auth_token: None,
+    is_legacy: true
+  ))
+end
+
 pub def parse_connection_uri(raw: StrView) -> Result[ConnectionUri, String]
   if !uri_len_allowed?(raw.byte_len)
     return Err("URI exceeds maximum length of 2048 bytes")
@@ -630,190 +828,36 @@ pub def parse_connection_uri(raw: StrView) -> Result[ConnectionUri, String]
   if has_disallowed_control_chars?(raw) || has_ascii_whitespace?(raw)
     return Err("URI contains control characters or whitespace")
   end
-
   if ascii_starts_with_ci?(raw, "infinibay://")
-    rest = raw.slice_bytes(12, raw.byte_len)
-    query = if ascii_starts_with_ci?(rest, "connect?")
-      rest.slice_bytes(8, rest.byte_len)
-    elsif ascii_starts_with_ci?(rest, "connect/?")
-      rest.slice_bytes(9, rest.byte_len)
-    else
-      return Err("expected infinibay://connect?...")
-    end
-
-    mut host_opt: Option[String] = None
-    mut port: UInt16 = DEFAULT_CONNECTION_PORT
-    mut vm_opt: Option[String] = None
-    mut ticket = ""
-    mut name_opt: Option[String] = None
-    mut tls_opt: Option[Bool] = None
-    mut api_opt: Option[String] = None
-    mut tok_opt: Option[String] = None
-
-    qlen = query.byte_len
-    mut pos = 0
-    while pos <= qlen
-      mut end_p = pos
-      while end_p < qlen && query[end_p] != 38_u8 # '&'
-        end_p += 1
-      end
-      pair = query.slice_bytes(pos, end_p)
-      if pair.byte_len > 0
-        eq_idx = match find_byte_sv(pair, 61_u8) # '='
-        when Some(idx) then idx
-        when None      then return Err("malformed query parameter")
-        end
-        k = pair.slice_bytes(0, eq_idx)
-        v = pair.slice_bytes(eq_idx + 1, pair.byte_len)
-        if k.byte_len > 0 && k[0] == 45_u8 # '-'
-          return Err("disallowed flag-like parameter")
-        end
-        if k == "host"
-          dec = try percent_decode(v)
-          return Err("invalid host") if !is_valid_host?(dec)
-          host_opt = Some(dec)
-        elsif k == "port"
-          p = match parse_u16_strict(v)
-          when Some(val) then val
-          when None      then return Err("invalid port")
-          end
-          return Err("port must be 1..=65535") if !valid_tcp_port?(p)
-          port = p
-        elsif k == "vm"
-          dec = try percent_decode(v)
-          return Err("invalid vm id") if !is_valid_vm_id?(dec)
-          vm_opt = Some(dec)
-        elsif k == "ticket"
-          dec = try percent_decode(v)
-          return Err("invalid ticket") if !is_valid_ticket?(dec)
-          ticket = dec
-        elsif k == "name"
-          dec = try percent_decode(v)
-          clean = sanitize_display_name(dec)
-          if clean.byte_len > 0
-            name_opt = Some(clean)
-          end
-        elsif k == "tls"
-          low = ascii_lower(v)
-          if low == "0" || low == "false"
-            tls_opt = Some(false)
-          elsif low == "1" || low == "true"
-            tls_opt = Some(true)
-          else
-            return Err("invalid tls parameter (expected 0|1|true|false)")
-          end
-        elsif k == "api"
-          dec = try percent_decode(v)
-          if dec.byte_len > 512 || has_disallowed_control_chars?(dec) || has_ascii_whitespace?(dec) ||
-             (!dec.starts_with?("https://") && !dec.starts_with?("http://"))
-            return Err("invalid api parameter")
-          end
-          api_opt = Some(dec)
-        elsif k == "token"
-          dec = try percent_decode(v)
-          if dec.byte_len == 0 || dec.byte_len > 1024 || has_disallowed_control_chars?(dec) || has_ascii_whitespace?(dec)
-            return Err("invalid token parameter")
-          end
-          tok_opt = Some(dec)
-        else
-          return Err("unsupported URI parameter")
-        end
-      end
-      break if end_p == qlen
-      pos = end_p + 1
-    end
-
-    host = match host_opt
-    when Some(h) then h
-    when None    then return Err("missing host parameter")
-    end
-    vm_id = match vm_opt
-    when Some(vid) then vid
-    when None      then return Err("missing vm parameter")
-    end
-    return Ok(ConnectionUri.new(
-      host: host,
-      port: port,
-      vm_id: Some(vm_id),
-      ticket: ticket,
-      name: name_opt,
-      tls: tls_opt,
-      api_url: api_opt,
-      auth_token: tok_opt,
-      is_legacy: false
-    ))
+    return parse_infinibay_connect_uri(raw)
   end
-
   if raw.starts_with?("infinigpu://")
-    leg = try parse_infinigpu_uri(raw)
-    return Err("invalid host") if !is_valid_host?(leg.host)
-    return Err("port must be 1..=65535") if !valid_tcp_port?(leg.port)
-    if leg.ticket.byte_len > 0 && !is_valid_ticket?(leg.ticket)
-      return Err("invalid ticket")
-    end
-    # Extract last non-empty path segment after trimming '/'
-    p = leg.path
-    mut lo = 0
-    mut hi = p.byte_len
-    while lo < hi && p[lo] == 47_u8
-      lo += 1
-    end
-    while hi > lo && p[hi - 1] == 47_u8
-      hi -= 1
-    end
-    trimmed_path = p.slice_bytes(lo, hi)
-    mut vm_opt: Option[String] = None
-    if trimmed_path.byte_len > 0
-      seg = match rfind_byte(trimmed_path, 47_u8)
-      when Some(idx) then trimmed_path.slice_bytes(idx + 1, trimmed_path.byte_len)
-      when None      then trimmed_path
-      end
-      if seg.byte_len > 0
-        if seg != leg.ticket && !is_valid_vm_id?(seg)
-          return Err("invalid vm id")
-        end
-        vm_opt = Some(seg.to_string)
-      end
-    end
-    return Ok(ConnectionUri.new(
-      host: leg.host,
-      port: leg.port,
-      vm_id: vm_opt,
-      ticket: leg.ticket,
-      name: None,
-      tls: None,
-      api_url: None,
-      auth_token: None,
-      is_legacy: true
-    ))
+    return parse_legacy_infinigpu_connection_uri(raw)
   end
-
   Err("must start with infinibay:// or infinigpu://")
 end
 
 pub def redact_uri(raw: StrView) -> String
   if ascii_starts_with_ci?(raw, "infinibay://")
-    rest = raw.slice_bytes(12, raw.byte_len)
-    match find_byte_sv(rest, 63_u8) # '?'
+    rest = raw.slice_bytes(SCHEME_PREFIX_LEN, raw.byte_len)
+    match find_byte_sv(rest, ASCII_QUESTION)
     when Some(q_idx)
       prefix = rest.slice_bytes(0, q_idx)
       query = rest.slice_bytes(q_idx + 1, rest.byte_len)
       mut out = String.with_capacity(raw.byte_len + 32)
       out << "infinibay://"
       out << prefix
-      out.push_byte!(63_u8)
+      out.push_byte!(ASCII_QUESTION)
       qlen = query.byte_len
       mut pos = 0
       mut first = true
       while pos <= qlen
         mut end_p = pos
-        while end_p < qlen && query[end_p] != 38_u8
+        while end_p < qlen && query[end_p] != ASCII_AMP
           end_p += 1
         end
         pair = query.slice_bytes(pos, end_p)
-        if !first
-          out.push_byte!(38_u8)
-        end
+        out.push_byte!(ASCII_AMP) if !first
         first = false
         if pair.starts_with?("ticket=")
           out << "ticket=[REDACTED]"
@@ -832,8 +876,8 @@ pub def redact_uri(raw: StrView) -> String
   end
 
   if raw.starts_with?("infinigpu://")
-    rest = raw.slice_bytes(12, raw.byte_len)
-    slash_opt = find_byte_sv(rest, 47_u8)
+    rest = raw.slice_bytes(SCHEME_PREFIX_LEN, raw.byte_len)
+    slash_opt = find_byte_sv(rest, ASCII_SLASH)
     auth_host = match slash_opt
     when Some(idx) then rest.slice_bytes(0, idx)
     when None      then rest
@@ -842,7 +886,7 @@ pub def redact_uri(raw: StrView) -> String
     when Some(idx) then rest.slice_bytes(idx, rest.byte_len)
     when None      then ""
     end
-    match rfind_byte(auth_host, 64_u8) # '@'
+    match rfind_byte(auth_host, ASCII_AT)
     when Some(at_idx)
       after_at = auth_host.slice_bytes(at_idx + 1, auth_host.byte_len)
       return "infinigpu://[REDACTED]@#{after_at}#{path}"

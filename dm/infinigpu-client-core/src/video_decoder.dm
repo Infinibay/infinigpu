@@ -1,4 +1,8 @@
 # InfiniGPU Client Core — Video Decoder Policy, Jitter Pacer & IDR Recovery (100% no_alloc)
+# Owns:    Decoder backend selection, Annex-B SIMD scanner, VideoJitterPacer IDR recovery, NV12->BGRA CSC
+# Flow:    VideoFramePacket -> decide_packet! / has_valid_annex_b_bytes? -> DECODE or DROP_* action
+# Failure: Total/infallible; corrupt dims return PACKET_ACTION_DROP_INVALID, error streaks trip waiting_for_idr
+# Debug:   Set INFINIGPU_HWDEC=0|1|auto; inspect packet actions & jitter EWMA via ClientSessionController
 #
 # Exact parity with `infinigpu/crates/infinigpu-client/src/{decoder.rs, stats.rs}` & `infinigpu-ops`:
 #   - OpenH264 0-frame delay default when `INFINIGPU_HWDEC` is off/unset; opt-in HW decode when `INFINIGPU_HWDEC=1`

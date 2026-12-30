@@ -1,4 +1,8 @@
 # InfiniGPU Wire Protocol — Package Entry & End-to-End Formally Verified Protocol Theorems
+# Owns:    Root module wiring for all 7 protocol submodules + cross-module verified protocol invariants
+# Flow:    frame + packets + validation + rpc + auth_uri + messages + debug_trace -> locked specs.lock theorems
+# Failure: All top-level theorems are `verified total` (infallible, zero overflow, zero panic)
+# Debug:   Run `dm verify --check-lock specs.lock src/main.dm` and `DM_ALLOC_DEBUG=1 dm test`
 #
 # Imports all `infinigpu-proto` modules (ensuring `dm check`, `dm audit`, and
 # `dm build --verified -O3` cover the entire crate) and proves the top-level
@@ -12,6 +16,7 @@ import validation as validation
 import rpc as rpc
 import auth_uri as auth_uri
 import messages as messages
+import debug_trace as debug_trace
 
 # ============================================================================
 # End-to-End Verified Wire Protocol Theorems (Locked in specs.lock)

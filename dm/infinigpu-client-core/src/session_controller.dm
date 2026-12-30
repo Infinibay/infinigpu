@@ -1,4 +1,8 @@
 # InfiniGPU Client Core — 1-Click `infinibay://connect` Session Controller & Wire Framing
+# Owns:    ClientConnectionPlan (URI/.infinibay), fail-closed TLS policy, ClientSessionController & TCP frame I/O
+# Flow:    URI/ConnectionFile -> ClientConnectionPlan -> ClientSessionController -> TCP frames <-> host
+# Failure: Returns descriptive Result::Err on invalid URI/video/TCP; AuthFailed disables auto-reconnect
+# Debug:   Set INFINIGPU_DEBUG=auth,net,video; inspect `last_error` & `phase` transitions
 #
 # Integrates all `no_alloc` verified core engines (`video_decoder`, `telemetry_abr`,
 # `input_state`, `media_devices`) with `infinigpu_proto` (`frame`, `messages`, `auth_uri`):
@@ -16,11 +20,22 @@ import std.net as net
 import infinigpu_proto.frame as frame
 import infinigpu_proto.messages as messages
 import infinigpu_proto.auth_uri as auth_uri
+import infinigpu_proto.debug_trace as debug_trace
 
 import video_decoder as vdec
 import telemetry_abr as tabr
 import input_state as inp
 import media_devices as mdev
+
+const ASCII_DIGIT_0: UInt8 = 48_u8
+const ASCII_DIGIT_9: UInt8 = 57_u8
+const ASCII_UPPER_A: UInt8 = 65_u8
+const ASCII_UPPER_F: UInt8 = 70_u8
+const ASCII_LOWER_A: UInt8 = 97_u8
+const ASCII_LOWER_F: UInt8 = 102_u8
+const HEX_UPPER_OFFSET: UInt8 = 55_u8 # 'A' (65) - 10
+const HEX_LOWER_OFFSET: UInt8 = 87_u8 # 'a' (97) - 10
+const TCP_READ_CHUNK_MAX: Int64 = 65_536
 
 # ============================================================================
 # Formally Verified Transport Security & Reconnect Policy Kernels
@@ -60,12 +75,12 @@ def parse_hex_u16_strict(s: StrView) -> Option[UInt16]
   mut acc: UInt32 = 0_u32
   for i in 0...body.byte_len
     b = body[i]
-    d: UInt32 = if b >= 48_u8 && b <= 57_u8
-      (b - 48_u8).to_u32
-    elsif b >= 65_u8 && b <= 70_u8
-      (b - 55_u8).to_u32
-    elsif b >= 97_u8 && b <= 102_u8
-      (b - 87_u8).to_u32
+    d: UInt32 = if b >= ASCII_DIGIT_0 && b <= ASCII_DIGIT_9
+      (b - ASCII_DIGIT_0).to_u32
+    elsif b >= ASCII_UPPER_A && b <= ASCII_UPPER_F
+      (b - HEX_UPPER_OFFSET).to_u32
+    elsif b >= ASCII_LOWER_A && b <= ASCII_LOWER_F
+      (b - HEX_LOWER_OFFSET).to_u32
     else
       return None
     end
@@ -419,13 +434,13 @@ pub def client_read_frame_tcp!(mut stream: net.TcpStream) -> Result[messages.Fra
   end
   mt = match hdr.message_type
   when Ok(t)  then t
-  when Err(_) then return Err("unknown message type")
+  when Err(_) then return Err("unknown message type: #{debug_trace.msg_type_byte_name(hdr.msg_type)} (0x#{hdr.msg_type})")
   end
   plen = hdr.payload_len.to_u64
   mut pl = Array[UInt8].with_capacity(plen)
   while pl.size < plen
     rem = (plen - pl.size).to_i64
-    want = if rem > 65536 then 65536 else rem end
+    want = if rem > TCP_READ_CHUNK_MAX then TCP_READ_CHUNK_MAX else rem end
     chunk.clear!
     n = match stream.read!(mut chunk, want)
     when Ok(k)  then k

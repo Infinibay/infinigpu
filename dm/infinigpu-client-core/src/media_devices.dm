@@ -1,4 +1,8 @@
 # InfiniGPU Client Core — Audio Playout Ring, Cursor Validator, File Transfer & USB Redir (100% no_alloc)
+# Owns:    AudioPlayoutController SPSC math, cursor surface validator, file-transfer tracker, 4-slot USB redir state
+# Flow:    Incoming audio/cursor/file/USB events -> channel-aligned & budget-bounded controllers -> safe actions
+# Failure: Total/infallible; overflow auto-detaches USB slot (USB_STATUS_OVERFLOW_DETACHED), bad paths return false
+# Debug:   Verify all media invariants via `dm verify --audit-specs src/media_devices.dm`
 #
 # Exact parity with `infinigpu/crates/infinigpu-client/src/{audio.rs, files.rs, usb.rs}`:
 #   - Audio playout SPSC ring-buffer accounting (`PREBUFFER_MS=24`, `TARGET_BUFFER_MS=36`,

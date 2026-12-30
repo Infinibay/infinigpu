@@ -1,4 +1,8 @@
 # InfiniGPU Client Core — ABR BitrateFeedback, RTT/EWMA Telemetry & Backoff (100% no_alloc)
+# Owns:    7/8+1/8 integer EWMA smoothing, 500ms BitrateFeedback scheduler, HUD FPS/bitrate, reconnect backoff
+# Flow:    Frame/RTT samples -> ClientTelemetryState -> bounded HUD metrics & periodic ClientAbrFeedbackSample
+# Failure: Total/infallible; elapsed_ms == 0 returns 0 (zero div-by-zero), backoff caps cleanly at 5000 ms
+# Debug:   Inspect live HUD metrics (fps_x10, bitrate_kbps, rtt_us_ewma) and `dm verify src/telemetry_abr.dm`
 #
 # Exact parity with `infinigpu/crates/infinigpu-client/src/{stats.rs, session.rs}`:
 #   - Overflow-free 7/8 + 1/8 EWMA smoothing for RTT and encode latency

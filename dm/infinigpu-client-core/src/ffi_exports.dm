@@ -1,9 +1,13 @@
 # InfiniGPU Client Core — Zero-Runtime Freestanding C-ABI Exports (100% no_alloc)
+# Owns:    29 `#[export("igpu_client_*")]` freestanding C-ABI entrypoints for Rust infinigpu-client
+# Flow:    Rust GPUI viewer -> C-ABI extern "C" -> verified no_alloc kernels (video/ABR/input/media)
+# Failure: Total/infallible; invalid pointers/dims/bounds return 0 or clamped safe defaults (zero unwind)
+# Debug:   Inspect symbols with `nm -u igpu_client_core.o` (0 dm_rt_* undefs) and `nm -g` (29 T exports)
 #
-# Exports 28 `#[export("igpu_client_*")]` + `#[extern_c(no_unwind)]` C-ABI entrypoints with
+# Exports 29 `#[export("igpu_client_*")]` + `#[extern_c(no_unwind)]` C-ABI entrypoints with
 # ZERO libc, ZERO runtime allocator, and ZERO unwinding dependencies, so Rust `infinigpu-client`
 # (GPUI shell on Linux/Windows/macOS) can link this verified core directly as:
-#   - Linux ELF64 PIC `.o` / `.a` / `.so` (`--freestanding --no-runtime-contracts --features +sse,+sse2 -O3`)
+#   - Linux ELF64 PIC `.o` / `.a` / `.so` (`--freestanding --no-runtime-contracts --cpu x86-64-v3 -O3`)
 #   - Windows PE32+ `x86_64-pc-windows-gnu` `.o` / `.dll` (`--no-runtime-contracts --target x86_64-pc-windows-gnu -O3`)
 #
 # Matching C99/C11 header: `include/infinigpu_client_core.h`.
@@ -17,6 +21,15 @@ import input_state as inp
 import media_devices as mdev
 
 pub const IGPU_CLIENT_CORE_ABI_VERSION: UInt32 = 0x0001_0000_u32
+
+# Named ASCII bytes & bounds for freestanding C-ABI path validation
+const MAX_REL_PATH_LEN: UInt64 = 1024_u64
+const ASCII_SPACE: UInt8 = 32_u8
+const ASCII_DOT: UInt8 = 46_u8       # '.'
+const ASCII_SLASH: UInt8 = 47_u8     # '/'
+const ASCII_COLON: UInt8 = 58_u8     # ':'
+const ASCII_BACKSLASH: UInt8 = 92_u8 # '\'
+const ASCII_DEL: UInt8 = 127_u8
 
 # ============================================================================
 # 1. ABI Version & Video / Decoder Policy C-ABI Exports
@@ -367,15 +380,15 @@ end
 #[export("igpu_client_file_rel_path_safe")]
 #[extern_c(no_unwind)]
 pub def igpu_client_file_rel_path_safe(ptr: RawPtr, len: UInt64) -> UInt8
-  return 0_u8 if Ffi.null?(ptr) || len == 0_u64 || len > 1024_u64
-  return 0_u8 if Mem.volatile_read_u8(Ffi.ptr_add(ptr, 0)) == 47_u8
+  return 0_u8 if Ffi.null?(ptr) || len == 0_u64 || len > MAX_REL_PATH_LEN
+  return 0_u8 if Mem.volatile_read_u8(Ffi.ptr_add(ptr, 0)) == ASCII_SLASH
   for idx in 0...len.to_i64
     i = idx.to_u64
     b = Mem.volatile_read_u8(Ffi.ptr_add(ptr, idx))
-    return 0_u8 if b == 0_u8 || b == 92_u8 || b == 58_u8 || b < 32_u8 || b == 127_u8
-    if b == 46_u8 && i + 1_u64 < len && Mem.volatile_read_u8(Ffi.ptr_add(ptr, idx + 1)) == 46_u8
-      prev_sep = i == 0_u64 || Mem.volatile_read_u8(Ffi.ptr_add(ptr, idx - 1)) == 47_u8
-      next_sep = (i + 2_u64 == len) || Mem.volatile_read_u8(Ffi.ptr_add(ptr, idx + 2)) == 47_u8
+    return 0_u8 if b == 0_u8 || b == ASCII_BACKSLASH || b == ASCII_COLON || b < ASCII_SPACE || b == ASCII_DEL
+    if b == ASCII_DOT && i + 1_u64 < len && Mem.volatile_read_u8(Ffi.ptr_add(ptr, idx + 1)) == ASCII_DOT
+      prev_sep = i == 0_u64 || Mem.volatile_read_u8(Ffi.ptr_add(ptr, idx - 1)) == ASCII_SLASH
+      next_sep = (i + 2_u64 == len) || Mem.volatile_read_u8(Ffi.ptr_add(ptr, idx + 2)) == ASCII_SLASH
       return 0_u8 if prev_sep && next_sep
     end
   end

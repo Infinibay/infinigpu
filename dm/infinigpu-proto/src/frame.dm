@@ -1,4 +1,8 @@
 # InfiniGPU Wire Protocol — Core Frame Header, Opcodes & Constants (100% no_alloc)
+# Owns:    16-byte wire FrameHeader ABI, MsgType/Codec/Scope enums, WireError, verified framing bounds
+# Flow:    TCP/TLS byte stream -> decode_frame_header_limited / parse_frame_span -> FrameSpan -> packets/messages
+# Failure: Zero-alloc typed WireError (InvalidMagic, UnsupportedVersion, UnknownMsgType, PayloadTooLarge, Truncated)
+# Debug:   Set INFINIGPU_DEBUG=net; decode MsgType tags via infinigpu_proto.debug_trace.msg_type_byte_name
 #
 # Exact wire parity with `infinigpu/crates/infinigpu-proto/src/lib.rs`:
 #   [0..4]   magic       = "IGPU" (0x49, 0x47, 0x50, 0x55; LE u32 0x55504749)
@@ -26,6 +30,12 @@ pub const FRAME_MAGIC_LE: UInt32 = 0x5550_4749_u32
 
 pub const PROTOCOL_VERSION: UInt8 = 1_u8
 pub const HEADER_LEN: UInt64 = 16_u64
+pub const HDR_OFF_MAGIC: UInt64 = 0_u64
+pub const HDR_OFF_VERSION: UInt64 = 4_u64
+pub const HDR_OFF_MSG_TYPE: UInt64 = 5_u64
+pub const HDR_OFF_FLAGS: UInt64 = 6_u64
+pub const HDR_OFF_PAYLOAD_LEN: UInt64 = 8_u64
+pub const HDR_OFF_SEQ: UInt64 = 12_u64
 pub const MAX_PAYLOAD_LEN: UInt64 = 67_108_864_u64 # 64 MiB
 pub const PRE_AUTH_MAX_PAYLOAD_LEN: UInt64 = 16_384_u64 # 16 KiB
 pub const MAX_USB_SLOTS: UInt64 = 4_u64
@@ -533,21 +543,21 @@ impl FrameHeader
     out[1] = FRAME_MAGIC_1
     out[2] = FRAME_MAGIC_2
     out[3] = FRAME_MAGIC_3
-    out[4] = @version
-    out[5] = @msg_type
+    out[HDR_OFF_VERSION.to_i64] = @version
+    out[HDR_OFF_MSG_TYPE.to_i64] = @msg_type
     fl = endian.write_le_u16(@flags)
-    out[6] = fl[0]
-    out[7] = fl[1]
+    out[HDR_OFF_FLAGS.to_i64] = fl[0]
+    out[HDR_OFF_FLAGS.to_i64 + 1] = fl[1]
     pl = endian.write_le_u32(@payload_len)
-    out[8] = pl[0]
-    out[9] = pl[1]
-    out[10] = pl[2]
-    out[11] = pl[3]
+    out[HDR_OFF_PAYLOAD_LEN.to_i64] = pl[0]
+    out[HDR_OFF_PAYLOAD_LEN.to_i64 + 1] = pl[1]
+    out[HDR_OFF_PAYLOAD_LEN.to_i64 + 2] = pl[2]
+    out[HDR_OFF_PAYLOAD_LEN.to_i64 + 3] = pl[3]
     sq = endian.write_le_u32(@seq)
-    out[12] = sq[0]
-    out[13] = sq[1]
-    out[14] = sq[2]
-    out[15] = sq[3]
+    out[HDR_OFF_SEQ.to_i64] = sq[0]
+    out[HDR_OFF_SEQ.to_i64 + 1] = sq[1]
+    out[HDR_OFF_SEQ.to_i64 + 2] = sq[2]
+    out[HDR_OFF_SEQ.to_i64 + 3] = sq[3]
     Ok(out)
   end
 end
@@ -564,25 +574,25 @@ pub def decode_frame_header_limited(buf: Bytes, max_payload: UInt64) -> Result[F
   if buf.size < HEADER_LEN
     return Err(WireError::Truncated(HEADER_LEN, buf.size))
   end
-  if buf.byte_at(0_u64) != FRAME_MAGIC_0 ||
-     buf.byte_at(1_u64) != FRAME_MAGIC_1 ||
-     buf.byte_at(2_u64) != FRAME_MAGIC_2 ||
-     buf.byte_at(3_u64) != FRAME_MAGIC_3
+  if buf.byte_at(HDR_OFF_MAGIC) != FRAME_MAGIC_0 ||
+     buf.byte_at(HDR_OFF_MAGIC + 1_u64) != FRAME_MAGIC_1 ||
+     buf.byte_at(HDR_OFF_MAGIC + 2_u64) != FRAME_MAGIC_2 ||
+     buf.byte_at(HDR_OFF_MAGIC + 3_u64) != FRAME_MAGIC_3
     return Err(WireError::InvalidMagic)
   end
-  ver = buf.byte_at(4_u64)
+  ver = buf.byte_at(HDR_OFF_VERSION)
   if ver != PROTOCOL_VERSION
     return Err(WireError::UnsupportedVersion(ver))
   end
-  mt_byte = buf.byte_at(5_u64)
+  mt_byte = buf.byte_at(HDR_OFF_MSG_TYPE)
   _mt = try msg_type_from_u8(mt_byte)
-  flags = endian.read_le_u16(buf, 6_u64)
-  payload_len = endian.read_le_u32(buf, 8_u64)
+  flags = endian.read_le_u16(buf, HDR_OFF_FLAGS)
+  payload_len = endian.read_le_u32(buf, HDR_OFF_PAYLOAD_LEN)
   eff_max = effective_max_payload(max_payload)
   if payload_len.to_u64 > eff_max
     return Err(WireError::PayloadTooLarge(payload_len.to_u64))
   end
-  seq = endian.read_le_u32(buf, 12_u64)
+  seq = endian.read_le_u32(buf, HDR_OFF_SEQ)
   Ok(FrameHeader.new(
     magic: FRAME_MAGIC_LE,
     version: ver,

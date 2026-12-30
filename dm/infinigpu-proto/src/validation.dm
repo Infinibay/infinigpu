@@ -1,4 +1,8 @@
 # InfiniGPU Wire Protocol — Formally Verified Streaming, Display & Input Bounds (100% no_alloc)
+# Owns:    Verified display clamping, NV12/BGRA surface sizing, FPS/bitrate pacing, input bounds & VRAM balloon math
+# Flow:    Host / client-core callers -> verified total bounds kernels -> clamped dimensions/rates/deltas
+# Failure: Total & infallible; out-of-range inputs are clamped or rejected via verified Bool predicates
+# Debug:   Set INFINIGPU_DEBUG=video,input; inspect contract proofs via `dm verify --audit-specs src/validation.dm`
 #
 # All arithmetic, clamping, pacing, coalescing, and VRAM balloon invariants in this
 # module are proved by Demantoid's native pure-Rust formal contract verifier (`dm verify`).

@@ -1,4 +1,8 @@
 # InfiniGPU Client Core — Input Normalization, Multi-Monitor & High-Rate Mouse Coalescer (100% no_alloc)
+# Owns:    Viewport->stream coordinate mapping, resize clamping, 1000Hz/500Hz mouse coalescer & ClientInputState
+# Flow:    GPUI mouse/wheel/stylus/resize events -> normalize & merge_deferred_move! -> bounded wire InputEvents
+# Failure: Total/infallible; out-of-range coordinates, deltas, and monitor IDs clamp safely inside invariants
+# Debug:   Set INFINIGPU_DEBUG=input; verify struct invariants via `dm verify --audit-specs src/input_state.dm`
 #
 # Exact parity with `infinigpu/crates/infinigpu-client/src/session.rs`:
 #   - `clamp_even_width` / `clamp_even_height` (`[640..3840] x [480..2160]`, even-aligned)

@@ -1,4 +1,8 @@
 # InfiniGPU Wire Protocol — Binary Vulkan & CUDA RPC Codec (`vk_rpc.rs` + `cuda_rpc.rs`)
+# Owns:    Little-endian BinWriter/BinReader, VkRpcHeader + SPIR-V checks, CudaRpcReq/CudaRpcResp codecs
+# Flow:    RPC structs -> encode_cuda_{req,resp} / BinWriter -> Bytes; Bytes -> BinReader / decode_cuda_{req,resp}
+# Failure: Returns typed frame.WireError (UnsupportedVersion, PayloadTooLarge, Truncated, TrailingBytes, InvalidData)
+# Debug:   Set INFINIGPU_DEBUG=net; decode CUDA error codes via infinigpu_proto.debug_trace.cu_result_name
 #
 # Exact little-endian wire parity with Rust `infinigpu-proto`:
 #   - `BinWriter` & zero-copy `view struct BinReader` guarded by `MAX_PAYLOAD_LEN` (64 MiB),
@@ -23,6 +27,62 @@ pub const MAX_STR_LEN: UInt64 = 65_536_u64    # 64 KiB
 pub const MAX_PREALLOC_ELEMS: UInt64 = 4096_u64
 pub const MAX_KERNEL_PARAMS: UInt64 = 256_u64
 pub const SPIRV_MAGIC: UInt32 = 0x0723_0203_u32
+
+# Named Vulkan RPC header wire offsets
+const VK_RPC_HDR_LEN: UInt64 = 3_u64
+const VK_RPC_OFF_VERSION: UInt64 = 0_u64
+const VK_RPC_OFF_OPCODE: UInt64 = 1_u64
+
+# Named CUDA kernel parameter wire tags
+const CUDA_PARAM_TAG_NONE: UInt8 = 0_u8
+const CUDA_PARAM_TAG_EXTRA_BUFFER: UInt8 = 1_u8
+const CUDA_PARAM_TAG_DISCRETE: UInt8 = 2_u8
+
+# Named CUDA RPC request opcodes (27 wire opcodes)
+const CUDA_OP_INIT: UInt16 = 0x0001_u16
+const CUDA_OP_DRIVER_GET_VERSION: UInt16 = 0x0002_u16
+const CUDA_OP_DEVICE_GET_COUNT: UInt16 = 0x0003_u16
+const CUDA_OP_DEVICE_GET_NAME: UInt16 = 0x0004_u16
+const CUDA_OP_DEVICE_TOTAL_MEM: UInt16 = 0x0005_u16
+const CUDA_OP_DEVICE_GET_ATTRIBUTE: UInt16 = 0x0006_u16
+const CUDA_OP_CTX_CREATE: UInt16 = 0x0010_u16
+const CUDA_OP_CTX_DESTROY: UInt16 = 0x0011_u16
+const CUDA_OP_CTX_SYNCHRONIZE: UInt16 = 0x0012_u16
+const CUDA_OP_MEM_ALLOC: UInt16 = 0x0020_u16
+const CUDA_OP_MEM_FREE: UInt16 = 0x0021_u16
+const CUDA_OP_MEMCPY_HTOD: UInt16 = 0x0022_u16
+const CUDA_OP_MEMCPY_DTOH: UInt16 = 0x0023_u16
+const CUDA_OP_MEMCPY_DTOD: UInt16 = 0x0024_u16
+const CUDA_OP_MEMSET_D8: UInt16 = 0x0025_u16
+const CUDA_OP_MODULE_LOAD_DATA: UInt16 = 0x0030_u16
+const CUDA_OP_MODULE_UNLOAD: UInt16 = 0x0031_u16
+const CUDA_OP_MODULE_GET_FUNCTION: UInt16 = 0x0032_u16
+const CUDA_OP_LAUNCH_KERNEL: UInt16 = 0x0033_u16
+const CUDA_OP_STREAM_CREATE: UInt16 = 0x0040_u16
+const CUDA_OP_STREAM_DESTROY: UInt16 = 0x0041_u16
+const CUDA_OP_STREAM_SYNCHRONIZE: UInt16 = 0x0042_u16
+const CUDA_OP_EVENT_CREATE: UInt16 = 0x0050_u16
+const CUDA_OP_EVENT_DESTROY: UInt16 = 0x0051_u16
+const CUDA_OP_EVENT_RECORD: UInt16 = 0x0052_u16
+const CUDA_OP_EVENT_SYNCHRONIZE: UInt16 = 0x0053_u16
+const CUDA_OP_EVENT_ELAPSED_TIME: UInt16 = 0x0054_u16
+
+# Named CUDA RPC response opcodes (15 wire opcodes)
+const CUDA_RESP_OK: UInt16 = 0x0000_u16
+const CUDA_RESP_ERROR: UInt16 = 0xFFFF_u16
+const CUDA_RESP_DRIVER_VERSION: UInt16 = 0x0001_u16
+const CUDA_RESP_DEVICE_COUNT: UInt16 = 0x0002_u16
+const CUDA_RESP_DEVICE_NAME: UInt16 = 0x0003_u16
+const CUDA_RESP_DEVICE_TOTAL_MEM: UInt16 = 0x0004_u16
+const CUDA_RESP_DEVICE_ATTRIBUTE: UInt16 = 0x0005_u16
+const CUDA_RESP_CTX_CREATED: UInt16 = 0x0010_u16
+const CUDA_RESP_MEM_ALLOCATED: UInt16 = 0x0020_u16
+const CUDA_RESP_MEM_DATA: UInt16 = 0x0021_u16
+const CUDA_RESP_MODULE_LOADED: UInt16 = 0x0030_u16
+const CUDA_RESP_FUNCTION_LOADED: UInt16 = 0x0031_u16
+const CUDA_RESP_STREAM_CREATED: UInt16 = 0x0040_u16
+const CUDA_RESP_EVENT_CREATED: UInt16 = 0x0050_u16
+const CUDA_RESP_EVENT_ELAPSED_BITS: UInt16 = 0x0051_u16
 
 # ============================================================================
 # Formally Verified RPC Bounds & Opcode Contracts
@@ -360,21 +420,21 @@ end
 pub def encode_vk_rpc_header(opcode: UInt16) -> FixedArray[UInt8, 3]
   out: FixedArray[UInt8, 3] = FixedArray.filled(0_u8)
   op_b = endian.write_le_u16(opcode)
-  out[0] = VK_RPC_VERSION
-  out[1] = op_b[0]
-  out[2] = op_b[1]
+  out[VK_RPC_OFF_VERSION.to_i64] = VK_RPC_VERSION
+  out[VK_RPC_OFF_OPCODE.to_i64] = op_b[0]
+  out[VK_RPC_OFF_OPCODE.to_i64 + 1] = op_b[1]
   out
 end
 
 pub def decode_vk_rpc_header(buf: Bytes) -> Result[VkRpcHeader, frame.WireError]
-  if buf.size < 3_u64
-    return Err(frame.WireError::Truncated(3_u64, buf.size))
+  if buf.size < VK_RPC_HDR_LEN
+    return Err(frame.WireError::Truncated(VK_RPC_HDR_LEN, buf.size))
   end
-  ver = buf.byte_at(0_u64)
+  ver = buf.byte_at(VK_RPC_OFF_VERSION)
   if ver != VK_RPC_VERSION
     return Err(frame.WireError::UnsupportedVersion(ver))
   end
-  op = endian.read_le_u16(buf, 1_u64)
+  op = endian.read_le_u16(buf, VK_RPC_OFF_OPCODE)
   Ok(VkRpcHeader.new(version: ver, pad: 0_u8, opcode: op))
 end
 
@@ -401,15 +461,15 @@ pub enum CudaKernelParams =
 pub def encode_cuda_kernel_params!(params: CudaKernelParams, mut w: BinWriter) -> Result[Unit, frame.WireError]
   match params
   when CudaKernelParams::ParamsNone
-    w.write_u8!(0_u8)
+    w.write_u8!(CUDA_PARAM_TAG_NONE)
   when CudaKernelParams::ExtraBuffer(buf)
-    try w.write_u8!(1_u8)
+    try w.write_u8!(CUDA_PARAM_TAG_EXTRA_BUFFER)
     w.write_bytes!(buf.as_bytes)
   when CudaKernelParams::DiscreteParams(items)
     if items.size > MAX_KERNEL_PARAMS
       return Err(frame.WireError::InvalidData(frame.ERR_CODE_VEC_TOO_LONG))
     end
-    try w.write_u8!(2_u8)
+    try w.write_u8!(CUDA_PARAM_TAG_DISCRETE)
     try w.write_u32!(items.size.to_u32)
     for i in 0...items.size.to_i64
       try w.write_bytes!(items[i].as_bytes)
@@ -421,12 +481,12 @@ end
 pub def decode_cuda_kernel_params!(mut r: BinReader) -> Result[CudaKernelParams, frame.WireError]
   tag = try r.read_u8!
   case tag
-  when 0_u8
+  when CUDA_PARAM_TAG_NONE
     Ok(CudaKernelParams::ParamsNone)
-  when 1_u8
+  when CUDA_PARAM_TAG_EXTRA_BUFFER
     buf = try r.read_bytes!
     Ok(CudaKernelParams::ExtraBuffer(buf))
-  when 2_u8
+  when CUDA_PARAM_TAG_DISCRETE
     count = (try r.read_u32!).to_u64
     if count > MAX_KERNEL_PARAMS
       return Err(frame.WireError::InvalidData(frame.ERR_CODE_VEC_TOO_LONG))
@@ -476,206 +536,197 @@ pub enum CudaRpcReq =
   | EventSynchronize(UInt64, UInt64)
   | EventElapsedTime(UInt64, UInt64, UInt64)
 
+def write_op_u64_u64!(mut w: BinWriter, op: UInt16, a: UInt64, b: UInt64) -> Result[Unit, frame.WireError]
+  try w.write_u16!(op)
+  try w.write_u64!(a)
+  w.write_u64!(b)
+end
+
+def write_op_u64_u32!(mut w: BinWriter, op: UInt16, a: UInt64, b: UInt32) -> Result[Unit, frame.WireError]
+  try w.write_u16!(op)
+  try w.write_u64!(a)
+  w.write_u32!(b)
+end
+
+def write_op_u64_3!(mut w: BinWriter, op: UInt16, a: UInt64, b: UInt64, c: UInt64) -> Result[Unit, frame.WireError]
+  try w.write_u16!(op)
+  try w.write_u64!(a)
+  try w.write_u64!(b)
+  w.write_u64!(c)
+end
+
+def encode_cuda_launch_kernel!(
+  mut w: BinWriter,
+  ctx_id: UInt64,
+  func_id: UInt64,
+  grid: FixedArray[UInt32, 3],
+  block: FixedArray[UInt32, 3],
+  smem: UInt32,
+  stream_id: UInt64,
+  params: CudaKernelParams
+) -> Result[Unit, frame.WireError]
+  try w.write_u16!(CUDA_OP_LAUNCH_KERNEL)
+  try w.write_u64!(ctx_id)
+  try w.write_u64!(func_id)
+  try w.write_u32!(grid[0])
+  try w.write_u32!(grid[1])
+  try w.write_u32!(grid[2])
+  try w.write_u32!(block[0])
+  try w.write_u32!(block[1])
+  try w.write_u32!(block[2])
+  try w.write_u32!(smem)
+  try w.write_u64!(stream_id)
+  encode_cuda_kernel_params!(params, mut w)
+end
+
+def encode_cuda_req_body!(mut w: BinWriter, req: CudaRpcReq) -> Result[Unit, frame.WireError]
+  match req
+  when CudaRpcReq::CudaInit(flags)
+    try w.write_u16!(CUDA_OP_INIT)
+    w.write_u32!(flags)
+  when CudaRpcReq::DriverGetVersion
+    w.write_u16!(CUDA_OP_DRIVER_GET_VERSION)
+  when CudaRpcReq::DeviceGetCount
+    w.write_u16!(CUDA_OP_DEVICE_GET_COUNT)
+  when CudaRpcReq::DeviceGetName(ordinal)
+    try w.write_u16!(CUDA_OP_DEVICE_GET_NAME)
+    w.write_i32!(ordinal)
+  when CudaRpcReq::DeviceTotalMem(ordinal)
+    try w.write_u16!(CUDA_OP_DEVICE_TOTAL_MEM)
+    w.write_i32!(ordinal)
+  when CudaRpcReq::DeviceGetAttribute(ordinal, attrib)
+    try w.write_u16!(CUDA_OP_DEVICE_GET_ATTRIBUTE)
+    try w.write_i32!(ordinal)
+    w.write_i32!(attrib)
+  when CudaRpcReq::CtxCreate(flags, ordinal)
+    try w.write_u16!(CUDA_OP_CTX_CREATE)
+    try w.write_u32!(flags)
+    w.write_i32!(ordinal)
+  when CudaRpcReq::CtxDestroy(ctx_id)
+    try w.write_u16!(CUDA_OP_CTX_DESTROY)
+    w.write_u64!(ctx_id)
+  when CudaRpcReq::CtxSynchronize(ctx_id)
+    try w.write_u16!(CUDA_OP_CTX_SYNCHRONIZE)
+    w.write_u64!(ctx_id)
+  when CudaRpcReq::MemAlloc(ctx_id, byte_size)
+    write_op_u64_u64!(mut w, CUDA_OP_MEM_ALLOC, ctx_id, byte_size)
+  when CudaRpcReq::MemFree(ctx_id, device_ptr)
+    write_op_u64_u64!(mut w, CUDA_OP_MEM_FREE, ctx_id, device_ptr)
+  when CudaRpcReq::MemcpyHtoD(ctx_id, dst_device, data)
+    try write_op_u64_u64!(mut w, CUDA_OP_MEMCPY_HTOD, ctx_id, dst_device)
+    w.write_bytes!(data.as_bytes)
+  when CudaRpcReq::MemcpyDtoH(ctx_id, src_device, byte_count)
+    write_op_u64_3!(mut w, CUDA_OP_MEMCPY_DTOH, ctx_id, src_device, byte_count)
+  when CudaRpcReq::MemcpyDtoD(ctx_id, dst_device, src_device, byte_count)
+    try write_op_u64_3!(mut w, CUDA_OP_MEMCPY_DTOD, ctx_id, dst_device, src_device)
+    w.write_u64!(byte_count)
+  when CudaRpcReq::MemsetD8(ctx_id, dst_device, value, count)
+    try write_op_u64_u64!(mut w, CUDA_OP_MEMSET_D8, ctx_id, dst_device)
+    try w.write_u8!(value)
+    w.write_u64!(count)
+  when CudaRpcReq::ModuleLoadData(ctx_id, image)
+    try w.write_u16!(CUDA_OP_MODULE_LOAD_DATA)
+    try w.write_u64!(ctx_id)
+    w.write_bytes!(image.as_bytes)
+  when CudaRpcReq::ModuleUnload(ctx_id, module_id)
+    write_op_u64_u64!(mut w, CUDA_OP_MODULE_UNLOAD, ctx_id, module_id)
+  when CudaRpcReq::ModuleGetFunction(ctx_id, module_id, name)
+    try write_op_u64_u64!(mut w, CUDA_OP_MODULE_GET_FUNCTION, ctx_id, module_id)
+    w.write_str!(name)
+  when CudaRpcReq::LaunchKernel(ctx_id, func_id, grid, block, smem, stream_id, params)
+    encode_cuda_launch_kernel!(mut w, ctx_id, func_id, grid, block, smem, stream_id, params)
+  when CudaRpcReq::StreamCreate(ctx_id, flags)
+    write_op_u64_u32!(mut w, CUDA_OP_STREAM_CREATE, ctx_id, flags)
+  when CudaRpcReq::StreamDestroy(ctx_id, stream_id)
+    write_op_u64_u64!(mut w, CUDA_OP_STREAM_DESTROY, ctx_id, stream_id)
+  when CudaRpcReq::StreamSynchronize(ctx_id, stream_id)
+    write_op_u64_u64!(mut w, CUDA_OP_STREAM_SYNCHRONIZE, ctx_id, stream_id)
+  when CudaRpcReq::EventCreate(ctx_id, flags)
+    write_op_u64_u32!(mut w, CUDA_OP_EVENT_CREATE, ctx_id, flags)
+  when CudaRpcReq::EventDestroy(ctx_id, event_id)
+    write_op_u64_u64!(mut w, CUDA_OP_EVENT_DESTROY, ctx_id, event_id)
+  when CudaRpcReq::EventRecord(ctx_id, event_id, stream_id)
+    write_op_u64_3!(mut w, CUDA_OP_EVENT_RECORD, ctx_id, event_id, stream_id)
+  when CudaRpcReq::EventSynchronize(ctx_id, event_id)
+    write_op_u64_u64!(mut w, CUDA_OP_EVENT_SYNCHRONIZE, ctx_id, event_id)
+  when CudaRpcReq::EventElapsedTime(ctx_id, start_ev, end_ev)
+    write_op_u64_3!(mut w, CUDA_OP_EVENT_ELAPSED_TIME, ctx_id, start_ev, end_ev)
+  end
+end
+
 pub def encode_cuda_req(req: CudaRpcReq) -> Result[Array[UInt8], frame.WireError]
   mut w = BinWriter.with_capacity(64_u64)
   try w.write_u8!(CUDA_RPC_VERSION)
-  match req
-  when CudaRpcReq::CudaInit(flags)
-    try w.write_u16!(0x0001_u16)
-    try w.write_u32!(flags)
-  when CudaRpcReq::DriverGetVersion
-    try w.write_u16!(0x0002_u16)
-  when CudaRpcReq::DeviceGetCount
-    try w.write_u16!(0x0003_u16)
-  when CudaRpcReq::DeviceGetName(ordinal)
-    try w.write_u16!(0x0004_u16)
-    try w.write_i32!(ordinal)
-  when CudaRpcReq::DeviceTotalMem(ordinal)
-    try w.write_u16!(0x0005_u16)
-    try w.write_i32!(ordinal)
-  when CudaRpcReq::DeviceGetAttribute(ordinal, attrib)
-    try w.write_u16!(0x0006_u16)
-    try w.write_i32!(ordinal)
-    try w.write_i32!(attrib)
-  when CudaRpcReq::CtxCreate(flags, ordinal)
-    try w.write_u16!(0x0010_u16)
-    try w.write_u32!(flags)
-    try w.write_i32!(ordinal)
-  when CudaRpcReq::CtxDestroy(ctx_id)
-    try w.write_u16!(0x0011_u16)
-    try w.write_u64!(ctx_id)
-  when CudaRpcReq::CtxSynchronize(ctx_id)
-    try w.write_u16!(0x0012_u16)
-    try w.write_u64!(ctx_id)
-  when CudaRpcReq::MemAlloc(ctx_id, byte_size)
-    try w.write_u16!(0x0020_u16)
-    try w.write_u64!(ctx_id)
-    try w.write_u64!(byte_size)
-  when CudaRpcReq::MemFree(ctx_id, device_ptr)
-    try w.write_u16!(0x0021_u16)
-    try w.write_u64!(ctx_id)
-    try w.write_u64!(device_ptr)
-  when CudaRpcReq::MemcpyHtoD(ctx_id, dst_device, data)
-    try w.write_u16!(0x0022_u16)
-    try w.write_u64!(ctx_id)
-    try w.write_u64!(dst_device)
-    try w.write_bytes!(data.as_bytes)
-  when CudaRpcReq::MemcpyDtoH(ctx_id, src_device, byte_count)
-    try w.write_u16!(0x0023_u16)
-    try w.write_u64!(ctx_id)
-    try w.write_u64!(src_device)
-    try w.write_u64!(byte_count)
-  when CudaRpcReq::MemcpyDtoD(ctx_id, dst_device, src_device, byte_count)
-    try w.write_u16!(0x0024_u16)
-    try w.write_u64!(ctx_id)
-    try w.write_u64!(dst_device)
-    try w.write_u64!(src_device)
-    try w.write_u64!(byte_count)
-  when CudaRpcReq::MemsetD8(ctx_id, dst_device, value, count)
-    try w.write_u16!(0x0025_u16)
-    try w.write_u64!(ctx_id)
-    try w.write_u64!(dst_device)
-    try w.write_u8!(value)
-    try w.write_u64!(count)
-  when CudaRpcReq::ModuleLoadData(ctx_id, image)
-    try w.write_u16!(0x0030_u16)
-    try w.write_u64!(ctx_id)
-    try w.write_bytes!(image.as_bytes)
-  when CudaRpcReq::ModuleUnload(ctx_id, module_id)
-    try w.write_u16!(0x0031_u16)
-    try w.write_u64!(ctx_id)
-    try w.write_u64!(module_id)
-  when CudaRpcReq::ModuleGetFunction(ctx_id, module_id, name)
-    try w.write_u16!(0x0032_u16)
-    try w.write_u64!(ctx_id)
-    try w.write_u64!(module_id)
-    try w.write_str!(name)
-  when CudaRpcReq::LaunchKernel(ctx_id, func_id, grid, block, smem, stream_id, params)
-    try w.write_u16!(0x0033_u16)
-    try w.write_u64!(ctx_id)
-    try w.write_u64!(func_id)
-    try w.write_u32!(grid[0])
-    try w.write_u32!(grid[1])
-    try w.write_u32!(grid[2])
-    try w.write_u32!(block[0])
-    try w.write_u32!(block[1])
-    try w.write_u32!(block[2])
-    try w.write_u32!(smem)
-    try w.write_u64!(stream_id)
-    try encode_cuda_kernel_params!(params, mut w)
-  when CudaRpcReq::StreamCreate(ctx_id, flags)
-    try w.write_u16!(0x0040_u16)
-    try w.write_u64!(ctx_id)
-    try w.write_u32!(flags)
-  when CudaRpcReq::StreamDestroy(ctx_id, stream_id)
-    try w.write_u16!(0x0041_u16)
-    try w.write_u64!(ctx_id)
-    try w.write_u64!(stream_id)
-  when CudaRpcReq::StreamSynchronize(ctx_id, stream_id)
-    try w.write_u16!(0x0042_u16)
-    try w.write_u64!(ctx_id)
-    try w.write_u64!(stream_id)
-  when CudaRpcReq::EventCreate(ctx_id, flags)
-    try w.write_u16!(0x0050_u16)
-    try w.write_u64!(ctx_id)
-    try w.write_u32!(flags)
-  when CudaRpcReq::EventDestroy(ctx_id, event_id)
-    try w.write_u16!(0x0051_u16)
-    try w.write_u64!(ctx_id)
-    try w.write_u64!(event_id)
-  when CudaRpcReq::EventRecord(ctx_id, event_id, stream_id)
-    try w.write_u16!(0x0052_u16)
-    try w.write_u64!(ctx_id)
-    try w.write_u64!(event_id)
-    try w.write_u64!(stream_id)
-  when CudaRpcReq::EventSynchronize(ctx_id, event_id)
-    try w.write_u16!(0x0053_u16)
-    try w.write_u64!(ctx_id)
-    try w.write_u64!(event_id)
-  when CudaRpcReq::EventElapsedTime(ctx_id, start_ev, end_ev)
-    try w.write_u16!(0x0054_u16)
-    try w.write_u64!(ctx_id)
-    try w.write_u64!(start_ev)
-    try w.write_u64!(end_ev)
-  end
+  try encode_cuda_req_body!(mut w, req)
   Ok(w.to_array)
 end
 
-pub def decode_cuda_req(bytes: Bytes) -> Result[CudaRpcReq, frame.WireError]
-  mut r = try BinReader.from_bytes(bytes)
-  ver = try r.read_u8!
-  if ver != CUDA_RPC_VERSION
-    return Err(frame.WireError::UnsupportedVersion(ver))
-  end
-  op = try r.read_u16!
-  req = case op
-  when 0x0001_u16
-    CudaRpcReq::CudaInit(try r.read_u32!)
-  when 0x0002_u16
-    CudaRpcReq::DriverGetVersion
-  when 0x0003_u16
-    CudaRpcReq::DeviceGetCount
-  when 0x0004_u16
-    CudaRpcReq::DeviceGetName(try r.read_i32!)
-  when 0x0005_u16
-    CudaRpcReq::DeviceTotalMem(try r.read_i32!)
-  when 0x0006_u16
+def decode_cuda_device_ctx_op!(op: UInt16, mut r: BinReader) -> Result[CudaRpcReq, frame.WireError]
+  case op
+  when CUDA_OP_INIT
+    Ok(CudaRpcReq::CudaInit(try r.read_u32!))
+  when CUDA_OP_DRIVER_GET_VERSION
+    Ok(CudaRpcReq::DriverGetVersion)
+  when CUDA_OP_DEVICE_GET_COUNT
+    Ok(CudaRpcReq::DeviceGetCount)
+  when CUDA_OP_DEVICE_GET_NAME
+    Ok(CudaRpcReq::DeviceGetName(try r.read_i32!))
+  when CUDA_OP_DEVICE_TOTAL_MEM
+    Ok(CudaRpcReq::DeviceTotalMem(try r.read_i32!))
+  when CUDA_OP_DEVICE_GET_ATTRIBUTE
     ord = try r.read_i32!
     attr = try r.read_i32!
-    CudaRpcReq::DeviceGetAttribute(ord, attr)
-  when 0x0010_u16
+    Ok(CudaRpcReq::DeviceGetAttribute(ord, attr))
+  when CUDA_OP_CTX_CREATE
     fl = try r.read_u32!
     ord = try r.read_i32!
-    CudaRpcReq::CtxCreate(fl, ord)
-  when 0x0011_u16
-    CudaRpcReq::CtxDestroy(try r.read_u64!)
-  when 0x0012_u16
-    CudaRpcReq::CtxSynchronize(try r.read_u64!)
-  when 0x0020_u16
-    c = try r.read_u64!
-    sz = try r.read_u64!
-    CudaRpcReq::MemAlloc(c, sz)
-  when 0x0021_u16
-    c = try r.read_u64!
-    p = try r.read_u64!
-    CudaRpcReq::MemFree(c, p)
-  when 0x0022_u16
-    c = try r.read_u64!
+    Ok(CudaRpcReq::CtxCreate(fl, ord))
+  when CUDA_OP_CTX_DESTROY
+    Ok(CudaRpcReq::CtxDestroy(try r.read_u64!))
+  when CUDA_OP_CTX_SYNCHRONIZE
+    Ok(CudaRpcReq::CtxSynchronize(try r.read_u64!))
+  when _
+    Err(frame.WireError::InvalidData(frame.ERR_CODE_UNKNOWN_OPCODE))
+  end
+end
+
+def decode_cuda_mem_op!(op: UInt16, mut r: BinReader) -> Result[CudaRpcReq, frame.WireError]
+  c = try r.read_u64!
+  case op
+  when CUDA_OP_MEM_ALLOC
+    Ok(CudaRpcReq::MemAlloc(c, try r.read_u64!))
+  when CUDA_OP_MEM_FREE
+    Ok(CudaRpcReq::MemFree(c, try r.read_u64!))
+  when CUDA_OP_MEMCPY_HTOD
     dst = try r.read_u64!
-    d = try r.read_bytes!
-    CudaRpcReq::MemcpyHtoD(c, dst, d)
-  when 0x0023_u16
-    c = try r.read_u64!
+    Ok(CudaRpcReq::MemcpyHtoD(c, dst, try r.read_bytes!))
+  when CUDA_OP_MEMCPY_DTOH
     src = try r.read_u64!
-    cnt = try r.read_u64!
-    CudaRpcReq::MemcpyDtoH(c, src, cnt)
-  when 0x0024_u16
-    c = try r.read_u64!
+    Ok(CudaRpcReq::MemcpyDtoH(c, src, try r.read_u64!))
+  when CUDA_OP_MEMCPY_DTOD
     dst = try r.read_u64!
     src = try r.read_u64!
-    cnt = try r.read_u64!
-    CudaRpcReq::MemcpyDtoD(c, dst, src, cnt)
-  when 0x0025_u16
-    c = try r.read_u64!
+    Ok(CudaRpcReq::MemcpyDtoD(c, dst, src, try r.read_u64!))
+  when CUDA_OP_MEMSET_D8
     dst = try r.read_u64!
     val = try r.read_u8!
-    cnt = try r.read_u64!
-    CudaRpcReq::MemsetD8(c, dst, val, cnt)
-  when 0x0030_u16
-    c = try r.read_u64!
-    img = try r.read_bytes!
-    CudaRpcReq::ModuleLoadData(c, img)
-  when 0x0031_u16
-    c = try r.read_u64!
+    Ok(CudaRpcReq::MemsetD8(c, dst, val, try r.read_u64!))
+  when _
+    Err(frame.WireError::InvalidData(frame.ERR_CODE_UNKNOWN_OPCODE))
+  end
+end
+
+def decode_cuda_module_kernel_op!(op: UInt16, mut r: BinReader) -> Result[CudaRpcReq, frame.WireError]
+  c = try r.read_u64!
+  case op
+  when CUDA_OP_MODULE_LOAD_DATA
+    Ok(CudaRpcReq::ModuleLoadData(c, try r.read_bytes!))
+  when CUDA_OP_MODULE_UNLOAD
+    Ok(CudaRpcReq::ModuleUnload(c, try r.read_u64!))
+  when CUDA_OP_MODULE_GET_FUNCTION
     m = try r.read_u64!
-    CudaRpcReq::ModuleUnload(c, m)
-  when 0x0032_u16
-    c = try r.read_u64!
-    m = try r.read_u64!
-    nm = try r.read_str!
-    CudaRpcReq::ModuleGetFunction(c, m, nm)
-  when 0x0033_u16
-    c = try r.read_u64!
+    Ok(CudaRpcReq::ModuleGetFunction(c, m, try r.read_str!))
+  when CUDA_OP_LAUNCH_KERNEL
     f = try r.read_u64!
     grid: FixedArray[UInt32, 3] = FixedArray.filled(0_u32)
     grid[0] = try r.read_u32!
@@ -688,43 +739,53 @@ pub def decode_cuda_req(bytes: Bytes) -> Result[CudaRpcReq, frame.WireError]
     smem = try r.read_u32!
     sid = try r.read_u64!
     params = try decode_cuda_kernel_params!(mut r)
-    CudaRpcReq::LaunchKernel(c, f, grid, block, smem, sid, params)
-  when 0x0040_u16
-    c = try r.read_u64!
-    fl = try r.read_u32!
-    CudaRpcReq::StreamCreate(c, fl)
-  when 0x0041_u16
-    c = try r.read_u64!
-    sid = try r.read_u64!
-    CudaRpcReq::StreamDestroy(c, sid)
-  when 0x0042_u16
-    c = try r.read_u64!
-    sid = try r.read_u64!
-    CudaRpcReq::StreamSynchronize(c, sid)
-  when 0x0050_u16
-    c = try r.read_u64!
-    fl = try r.read_u32!
-    CudaRpcReq::EventCreate(c, fl)
-  when 0x0051_u16
-    c = try r.read_u64!
-    eid = try r.read_u64!
-    CudaRpcReq::EventDestroy(c, eid)
-  when 0x0052_u16
-    c = try r.read_u64!
-    eid = try r.read_u64!
-    sid = try r.read_u64!
-    CudaRpcReq::EventRecord(c, eid, sid)
-  when 0x0053_u16
-    c = try r.read_u64!
-    eid = try r.read_u64!
-    CudaRpcReq::EventSynchronize(c, eid)
-  when 0x0054_u16
-    c = try r.read_u64!
-    s_ev = try r.read_u64!
-    e_ev = try r.read_u64!
-    CudaRpcReq::EventElapsedTime(c, s_ev, e_ev)
+    Ok(CudaRpcReq::LaunchKernel(c, f, grid, block, smem, sid, params))
   when _
-    return Err(frame.WireError::InvalidData(frame.ERR_CODE_UNKNOWN_OPCODE))
+    Err(frame.WireError::InvalidData(frame.ERR_CODE_UNKNOWN_OPCODE))
+  end
+end
+
+def decode_cuda_stream_event_op!(op: UInt16, mut r: BinReader) -> Result[CudaRpcReq, frame.WireError]
+  c = try r.read_u64!
+  case op
+  when CUDA_OP_STREAM_CREATE
+    Ok(CudaRpcReq::StreamCreate(c, try r.read_u32!))
+  when CUDA_OP_STREAM_DESTROY
+    Ok(CudaRpcReq::StreamDestroy(c, try r.read_u64!))
+  when CUDA_OP_STREAM_SYNCHRONIZE
+    Ok(CudaRpcReq::StreamSynchronize(c, try r.read_u64!))
+  when CUDA_OP_EVENT_CREATE
+    Ok(CudaRpcReq::EventCreate(c, try r.read_u32!))
+  when CUDA_OP_EVENT_DESTROY
+    Ok(CudaRpcReq::EventDestroy(c, try r.read_u64!))
+  when CUDA_OP_EVENT_RECORD
+    eid = try r.read_u64!
+    Ok(CudaRpcReq::EventRecord(c, eid, try r.read_u64!))
+  when CUDA_OP_EVENT_SYNCHRONIZE
+    Ok(CudaRpcReq::EventSynchronize(c, try r.read_u64!))
+  when CUDA_OP_EVENT_ELAPSED_TIME
+    s_ev = try r.read_u64!
+    Ok(CudaRpcReq::EventElapsedTime(c, s_ev, try r.read_u64!))
+  when _
+    Err(frame.WireError::InvalidData(frame.ERR_CODE_UNKNOWN_OPCODE))
+  end
+end
+
+pub def decode_cuda_req(bytes: Bytes) -> Result[CudaRpcReq, frame.WireError]
+  mut r = try BinReader.from_bytes(bytes)
+  ver = try r.read_u8!
+  if ver != CUDA_RPC_VERSION
+    return Err(frame.WireError::UnsupportedVersion(ver))
+  end
+  op = try r.read_u16!
+  req = if op <= CUDA_OP_CTX_SYNCHRONIZE
+    try decode_cuda_device_ctx_op!(op, mut r)
+  elsif op <= CUDA_OP_MEMSET_D8
+    try decode_cuda_mem_op!(op, mut r)
+  elsif op <= CUDA_OP_LAUNCH_KERNEL
+    try decode_cuda_module_kernel_op!(op, mut r)
+  else
+    try decode_cuda_stream_event_op!(op, mut r)
   end
   try r.finish
   Ok(req)
@@ -752,49 +813,49 @@ pub def encode_cuda_resp(resp: CudaRpcResp) -> Result[Array[UInt8], frame.WireEr
   try w.write_u8!(CUDA_RPC_VERSION)
   match resp
   when CudaRpcResp::CudaOk
-    try w.write_u16!(0x0000_u16)
+    try w.write_u16!(CUDA_RESP_OK)
   when CudaRpcResp::CudaError(cu_result, msg)
-    try w.write_u16!(0xFFFF_u16)
+    try w.write_u16!(CUDA_RESP_ERROR)
     try w.write_i32!(cu_result)
     try w.write_str!(msg)
   when CudaRpcResp::DriverVersion(v)
-    try w.write_u16!(0x0001_u16)
+    try w.write_u16!(CUDA_RESP_DRIVER_VERSION)
     try w.write_i32!(v)
   when CudaRpcResp::DeviceCount(cnt)
-    try w.write_u16!(0x0002_u16)
+    try w.write_u16!(CUDA_RESP_DEVICE_COUNT)
     try w.write_i32!(cnt)
   when CudaRpcResp::DeviceName(nm)
-    try w.write_u16!(0x0003_u16)
+    try w.write_u16!(CUDA_RESP_DEVICE_NAME)
     try w.write_str!(nm)
   when CudaRpcResp::DeviceTotalMemResp(bytes)
-    try w.write_u16!(0x0004_u16)
+    try w.write_u16!(CUDA_RESP_DEVICE_TOTAL_MEM)
     try w.write_u64!(bytes)
   when CudaRpcResp::DeviceAttribute(val)
-    try w.write_u16!(0x0005_u16)
+    try w.write_u16!(CUDA_RESP_DEVICE_ATTRIBUTE)
     try w.write_i32!(val)
   when CudaRpcResp::CtxCreated(id)
-    try w.write_u16!(0x0010_u16)
+    try w.write_u16!(CUDA_RESP_CTX_CREATED)
     try w.write_u64!(id)
   when CudaRpcResp::MemAllocated(ptr)
-    try w.write_u16!(0x0020_u16)
+    try w.write_u16!(CUDA_RESP_MEM_ALLOCATED)
     try w.write_u64!(ptr)
   when CudaRpcResp::MemData(data)
-    try w.write_u16!(0x0021_u16)
+    try w.write_u16!(CUDA_RESP_MEM_DATA)
     try w.write_bytes!(data.as_bytes)
   when CudaRpcResp::ModuleLoaded(id)
-    try w.write_u16!(0x0030_u16)
+    try w.write_u16!(CUDA_RESP_MODULE_LOADED)
     try w.write_u64!(id)
   when CudaRpcResp::FunctionLoaded(id)
-    try w.write_u16!(0x0031_u16)
+    try w.write_u16!(CUDA_RESP_FUNCTION_LOADED)
     try w.write_u64!(id)
   when CudaRpcResp::StreamCreated(id)
-    try w.write_u16!(0x0040_u16)
+    try w.write_u16!(CUDA_RESP_STREAM_CREATED)
     try w.write_u64!(id)
   when CudaRpcResp::EventCreated(id)
-    try w.write_u16!(0x0050_u16)
+    try w.write_u16!(CUDA_RESP_EVENT_CREATED)
     try w.write_u64!(id)
   when CudaRpcResp::EventElapsedBits(bits)
-    try w.write_u16!(0x0051_u16)
+    try w.write_u16!(CUDA_RESP_EVENT_ELAPSED_BITS)
     try w.write_u32!(bits)
   end
   Ok(w.to_array)
@@ -808,24 +869,24 @@ pub def decode_cuda_resp(bytes: Bytes) -> Result[CudaRpcResp, frame.WireError]
   end
   op = try r.read_u16!
   resp = case op
-  when 0x0000_u16 then CudaRpcResp::CudaOk
-  when 0xFFFF_u16
+  when CUDA_RESP_OK then CudaRpcResp::CudaOk
+  when CUDA_RESP_ERROR
     code = try r.read_i32!
     msg = try r.read_str!
     CudaRpcResp::CudaError(code, msg)
-  when 0x0001_u16 then CudaRpcResp::DriverVersion(try r.read_i32!)
-  when 0x0002_u16 then CudaRpcResp::DeviceCount(try r.read_i32!)
-  when 0x0003_u16 then CudaRpcResp::DeviceName(try r.read_str!)
-  when 0x0004_u16 then CudaRpcResp::DeviceTotalMemResp(try r.read_u64!)
-  when 0x0005_u16 then CudaRpcResp::DeviceAttribute(try r.read_i32!)
-  when 0x0010_u16 then CudaRpcResp::CtxCreated(try r.read_u64!)
-  when 0x0020_u16 then CudaRpcResp::MemAllocated(try r.read_u64!)
-  when 0x0021_u16 then CudaRpcResp::MemData(try r.read_bytes!)
-  when 0x0030_u16 then CudaRpcResp::ModuleLoaded(try r.read_u64!)
-  when 0x0031_u16 then CudaRpcResp::FunctionLoaded(try r.read_u64!)
-  when 0x0040_u16 then CudaRpcResp::StreamCreated(try r.read_u64!)
-  when 0x0050_u16 then CudaRpcResp::EventCreated(try r.read_u64!)
-  when 0x0051_u16 then CudaRpcResp::EventElapsedBits(try r.read_u32!)
+  when CUDA_RESP_DRIVER_VERSION   then CudaRpcResp::DriverVersion(try r.read_i32!)
+  when CUDA_RESP_DEVICE_COUNT     then CudaRpcResp::DeviceCount(try r.read_i32!)
+  when CUDA_RESP_DEVICE_NAME      then CudaRpcResp::DeviceName(try r.read_str!)
+  when CUDA_RESP_DEVICE_TOTAL_MEM then CudaRpcResp::DeviceTotalMemResp(try r.read_u64!)
+  when CUDA_RESP_DEVICE_ATTRIBUTE then CudaRpcResp::DeviceAttribute(try r.read_i32!)
+  when CUDA_RESP_CTX_CREATED      then CudaRpcResp::CtxCreated(try r.read_u64!)
+  when CUDA_RESP_MEM_ALLOCATED    then CudaRpcResp::MemAllocated(try r.read_u64!)
+  when CUDA_RESP_MEM_DATA         then CudaRpcResp::MemData(try r.read_bytes!)
+  when CUDA_RESP_MODULE_LOADED    then CudaRpcResp::ModuleLoaded(try r.read_u64!)
+  when CUDA_RESP_FUNCTION_LOADED  then CudaRpcResp::FunctionLoaded(try r.read_u64!)
+  when CUDA_RESP_STREAM_CREATED   then CudaRpcResp::StreamCreated(try r.read_u64!)
+  when CUDA_RESP_EVENT_CREATED    then CudaRpcResp::EventCreated(try r.read_u64!)
+  when CUDA_RESP_EVENT_ELAPSED_BITS then CudaRpcResp::EventElapsedBits(try r.read_u32!)
   when _          then return Err(frame.WireError::InvalidData(frame.ERR_CODE_UNKNOWN_OPCODE))
   end
   try r.finish

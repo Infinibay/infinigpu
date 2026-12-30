@@ -1,4 +1,8 @@
 # InfiniGPU Client Core — Entry Point & Cross-Module Formally Verified Composition
+# Owns:    Root package wiring for all 6 client-core submodules + locked end-to-end verification theorems
+# Flow:    video_decoder + telemetry_abr + input_state + media_devices + session_controller + ffi_exports
+# Failure: All top-level composition theorems are `verified total` (zero overflow, zero div-by-zero)
+# Debug:   Run `dm verify --check-lock specs.lock src/main.dm` and `DM_ALLOC_DEBUG=1 dm test`
 #
 # Hybrid verified core for `infinigpu-client`:
 #   - `video_decoder.dm`      (`no_alloc`, `pure`, 0 TCB): OpenH264 0-delay default vs HWDEC policy,
@@ -11,7 +15,7 @@
 #                             cursor surface validator, 64KiB file-transfer chunking, 8MiB USB redir cap
 #   - `session_controller.dm` (`Net`): 1-click `infinibay://connect` & `.infinibay` planner,
 #                             fail-closed TLS policy, full session & wire-frame controller
-#   - `ffi_exports.dm`        (`no_alloc`, `pure`, 0 TCB): 28 zero-runtime `#[export("igpu_client_*")]`
+#   - `ffi_exports.dm`        (`no_alloc`, `pure`, 0 TCB): 29 zero-runtime `#[export("igpu_client_*")]`
 #                             C-ABI entrypoints (Linux ELF64 PIC + Windows `x86_64-pc-windows-gnu`)
 
 module InfiniGpuClientCoreMain
