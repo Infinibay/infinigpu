@@ -43,6 +43,7 @@ import src.nvenc_abi as abi
 import src.nvenc_cuda_interop as interop
 import src.nvenc_hprs as nvhprs
 import src.hprs_seqpacket as seqp
+import src.stream_tx as stx
 import src.thumbnail_png as thumb
 import src.hyperion_ctl as hctl
 import src.rfb_client as rfbc
@@ -1016,6 +1017,17 @@ def test_direct_bridge_and_pipeline_unit_coverage!
     messages.BitrateFeedback.new(target_kbps: 8_000_u32, dropped_frames: 0_u32, rtt_us: 5_000_u64).to_json
   )
   _ = pipe.handle_viewer_frame!(mut sess, mut locked_st, fb_f, now_s * 1_000_000_u64, -1_i32)
+  # dropped_frames > 0 MUST trigger immediate IDR recovery on the very next frame!
+  fb_drop = messages.Frame.from_json_str(
+    frame.MsgType::BitrateFeedback, 12_u32,
+    messages.BitrateFeedback.new(target_kbps: 6_000_u32, dropped_frames: 1_u32, rtt_us: 12_000_u64).to_json
+  )
+  _ = pipe.handle_viewer_frame!(mut sess, mut locked_st, fb_drop, (now_s + 1_u64) * 1_000_000_u64, -1_i32)
+  idr_after_drop = pipe.capture_and_encode_live!(mut sess, (now_s + 1_u64) * 1_000_000_u64, 0_u64)
+  match idr_after_drop
+  when Some(ef) then assert(ef.is_keyframe, "dropped_frames > 0 must force immediate IDR keyframe")
+  when None     then assert(false, "expected immediate IDR frame after BitrateFeedback(dropped_frames=1)")
+  end
   pipe.close!
 
   # Verified Phase 4 loop-invariant & forall kernels across all host modules
@@ -1920,9 +1932,27 @@ def test_nvenc_abi_writers_and_interop!
   test.eq!(endian.read_le_u32(preset_cfg.as_bytes, 8_u64), abi.VER_CONFIG)
 
   mut enc_cfg = abi.alloc_zero_buf(abi.SZ_ENC_CFG)
-  abi.configure_ull_vbr_enc_cfg!(mut enc_cfg, preset_cfg, 0_u8, abi.GUID_H264_HIGH_LO, abi.GUID_H264_HIGH_HI, 8_000_000_u32, 10_000_000_u32, 200_000_u32)
+  gop_60 = abi.nvenc_gop_length(60_u16)
+  test.eq!(gop_60, 180_u32)
+  test.eq!(abi.nvenc_vbv_bits(8_000_u64, 60_u16), ((8_000_000_u64 / 60_u64) * 5_u64))
+  abi.configure_ull_vbr_enc_cfg!(mut enc_cfg, preset_cfg, 0_u8, abi.GUID_H264_HIGH_LO, abi.GUID_H264_HIGH_HI, 8_000_000_u32, 10_000_000_u32, 666_665_u32, gop_60)
   test.eq!(endian.read_le_u32(enc_cfg.as_bytes, 0_u64), abi.VER_CONFIG)
+  test.eq!(endian.read_le_u32(enc_cfg.as_bytes, 20_u64), 180_u32)
   test.eq!(endian.read_le_u32(enc_cfg.as_bytes, 60_u64), 8_000_000_u32)
+  test.eq!(endian.read_le_u32(enc_cfg.as_bytes, 176_u64), 180_u32)
+
+  # Phase-locked TX pacing + early-wake sleep regression checks (60 Hz = 16_666 us)
+  assert(stx.tx_frame_due?(100_000_u64, 0_u64, 16_666_u64, false))
+  assert(stx.tx_frame_due?(114_000_u64, 116_666_u64, 16_666_u64, true))   # 2.666 ms early <= 4.166 ms lead -> encode now!
+  assert(!stx.tx_frame_due?(114_000_u64, 116_666_u64, 16_666_u64, false)) # no new frame -> wait
+  assert(!stx.tx_frame_due?(106_000_u64, 116_666_u64, 16_666_u64, true))  # 10.666 ms early > 4.166 ms lead -> pace
+  test.eq!(stx.advance_next_frame_us(116_666_u64, 114_000_u64, 16_666_u64), 133_332_u64) # phase-locked!
+  test.eq!(stx.advance_next_frame_us(116_666_u64, 120_000_u64, 16_666_u64), 133_332_u64) # recovers slight lateness
+  test.eq!(stx.advance_next_frame_us(116_666_u64, 500_000_u64, 16_666_u64), 516_666_u64) # clean resync after idle
+  # Early-wake pending frame must sleep ONLY rem_ms (3 ms), NEVER flat 16 ms!
+  test.eq!(stx.tx_pacing_wait_ms(114_000_u64, 116_666_u64, false, false, false, true, true), 3_u64)
+  test.eq!(stx.tx_pacing_wait_ms(116_666_u64, 116_666_u64, false, false, false, true, true), 0_u64)
+  test.eq!(stx.tx_pacing_wait_ms(114_000_u64, 116_666_u64, false, false, false, true, false), 16_u64)
 
   mut init_p = abi.alloc_zero_buf(abi.SZ_INIT_PARAMS)
   abi.write_init_params!(mut init_p, enc_cfg.as_ptr, abi.GUID_H264_LO, abi.GUID_H264_HI, 1920_u16, 1080_u16, 60_u16)
@@ -2042,6 +2072,7 @@ def test_multivendor_vaapi_fallback_and_hybrid_routing!
   assert(!nvenc.should_try_nvenc_for_vendor?(vram.PCI_VENDOR_INTEL))
   mut amd_enc = nvenc.LiveVideoEncoder.create_for_gpu(1_u32, vram.PCI_VENDOR_AMD, "/dev/dri/renderD_missing_999", 256_u16, 256_u16, 30_u16, frame.VideoCodec::H264, 2000_u64)
   assert(!amd_enc.using_nvenc?, "AMD GPU must never hijack NVIDIA NVENC on a hybrid host")
+  test.eq!(amd_enc.current_bitrate_kbps, 2000_u64)
   amd_enc.resize!(320_u16, 256_u16)
   assert(!amd_enc.using_nvenc?, "AMD GPU must stay off NVENC after resize!")
   mut bgra2 = hw.generate_test_frame_bgra(320_u16, 256_u16, 2_u64)

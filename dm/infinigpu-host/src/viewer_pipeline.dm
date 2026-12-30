@@ -447,7 +447,10 @@ impl ViewerLivePipeline
         when Ok(fb)
           unsent = hw.socket_unsent_bytes(sock_fd) ?? 0_u64
           new_kbps = sess.abr.on_feedback_at!(fb.dropped_frames, fb.rtt_us, unsent, now_us / 1000_u64)
-          _ = @encoder.set_bitrate!(new_kbps, false)
+          if abr_arb.abr_should_reconfigure?(@encoder.current_bitrate_kbps.to_u32, new_kbps.to_u32)
+            _ = @encoder.set_bitrate!(new_kbps, false)
+          end
+          if fb.dropped_frames > 0_u32 then @need_idr = true end
         when Err(_) then ()
         end
       when Err(_) then ()

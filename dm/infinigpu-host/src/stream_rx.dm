@@ -374,7 +374,13 @@ def dispatch_rx_non_input_frame!(
       when Ok(fb)
         unsent = hw.socket_unsent_bytes(rx.raw_fd) ?? 0_u64
         new_kbps = rx.sess.abr.on_feedback_at!(fb.dropped_frames, fb.rtt_us, unsent, now_us / 1000_u64)
-        ctrl.lock! do |mut c| c.desired_bitrate_kbps = new_kbps; c.bitrate_dirty = true end
+        need_idr_now = fb.dropped_frames > 0_u32
+        ctrl.lock! do |mut c|
+          c.desired_bitrate_kbps = new_kbps
+          c.bitrate_dirty = true
+          if need_idr_now then c.need_idr = true end
+        end
+        if need_idr_now then signal_wake_pipe(rx.wake_w) end
       when Err(_) then ()
       end
     when Err(_) then ()

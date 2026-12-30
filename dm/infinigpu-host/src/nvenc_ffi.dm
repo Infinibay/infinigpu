@@ -208,6 +208,7 @@ impl NvencSession
     if need_push then self.push_ctx_now! end
     ok = nvhprs.pin_cuda_host_region!(@cu, ptr, byte_len)
     if need_push then self.pop_ctx_now! end
+    if dtrace.trace_enabled?(@debug_flags, dtrace.TRACE_VIDEO) then dtrace.trace_log(@debug_flags, dtrace.TRACE_VIDEO, "nvenc_pin", "bytes=#{byte_len} ok=#{ok}") end
     if ok then @pinned_host_ptr = ptr; @pinned_host_len = byte_len; true else false end
   end
 
@@ -556,12 +557,12 @@ impl LiveVideoEncoder
 
   pub def using_nvenc? -> Bool = @using_nvenc
   pub def using_cuda_dma? -> Bool = @using_nvenc && @nvenc.cuda_dma_active?
+  pub def current_bitrate_kbps -> UInt64 = @bitrate_kbps
   pub def bind_thread_ctx! -> Bool = if @using_nvenc then @nvenc.bind_thread_ctx! else false end
   pub def unbind_thread_ctx! = if @using_nvenc then @nvenc.unbind_thread_ctx! end
   pub def register_host_region!(ptr: RawPtr, byte_len: UInt64) -> Bool = if @using_nvenc then @nvenc.register_host_region!(ptr, byte_len) else false end
   pub def unregister_host_region! = if @using_nvenc then @nvenc.unregister_host_region! end
   pub def unlock_bitstream!(slot: UInt8) = if @using_nvenc then @nvenc.unlock_bitstream!(slot) end
-
   pub def encode_raw_ptr_lock_bs!(
     src_ptr: RawPtr, stride: UInt32, src_byte_len: UInt64,
     is_rgba: Bool, force_idr: Bool, timestamp_us: UInt64
@@ -640,10 +641,7 @@ impl LiveVideoEncoder
     interop.EncodedVideoOutput.new(data: payload, is_keyframe: force_idr, encode_us: us, used_nvenc: false)
   end
 
-  pub def encode_frame!(pixels: Bytes, stride: UInt32, is_rgba: Bool, force_idr: Bool, timestamp_us: UInt64) -> interop.EncodedVideoOutput
-    self.encode_raw_ptr!(pixels.as_ptr, stride, pixels.size, is_rgba, force_idr, timestamp_us)
-  end
-
+  pub def encode_frame!(pixels: Bytes, stride: UInt32, is_rgba: Bool, force_idr: Bool, timestamp_us: UInt64) -> interop.EncodedVideoOutput = self.encode_raw_ptr!(pixels.as_ptr, stride, pixels.size, is_rgba, force_idr, timestamp_us)
   pub def close!
     @nvenc.close!; @ffmpeg.close!; @using_nvenc = false
   end

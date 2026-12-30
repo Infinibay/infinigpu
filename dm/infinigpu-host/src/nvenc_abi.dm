@@ -260,10 +260,17 @@ end
 pub verified total def nvenc_vbv_bits(bitrate_kbps: UInt64, fps: UInt16) -> res: UInt64
   requires bitrate_kbps >= 1_000_u64 && bitrate_kbps <= 50_000_u64
   requires fps >= 1_u16 && fps <= 240_u16
-  ensures  res >= 65_536_u64 && res <= 100_000_000_u64
+  ensures  res >= 65_536_u64 && res <= 250_000_000_u64
 
-  two_frames = ((bitrate_kbps * 1_000_u64) / fps.to_u64) * 2_u64
-  if two_frames < 65_536_u64 then 65_536_u64 else two_frames end
+  five_frames = ((bitrate_kbps * 1_000_u64) / fps.to_u64) * 5_u64
+  if five_frames < 65_536_u64 then 65_536_u64 else five_frames end
+end
+
+pub verified total def nvenc_gop_length(fps: UInt16) -> res: UInt32
+  requires fps >= 1_u16 && fps <= 240_u16
+  ensures  res >= 3_u32 && res <= 720_u32
+
+  fps.to_u32 * 3_u32
 end
 
 pub verified total def nvenc_row_stride_ok?(width: UInt16, stride: UInt32) -> res: Bool
@@ -375,15 +382,16 @@ pub def configure_ull_vbr_enc_cfg!(
   prof_hi: UInt64,
   avg_bps: UInt32,
   max_bps: UInt32,
-  vbv_bits: UInt32
+  vbv_bits: UInt32,
+  gop_len: UInt32
 )
-  trusted(reason: "copy presetCfg into 3584B enc_cfg and apply ultra-low-latency VBR + repeatSPSPPS") do
+  trusted(reason: "copy presetCfg into 3584B enc_cfg and apply ultra-low-latency VBR + periodic IDR + repeatSPSPPS") do
     ffi.memmove!(enc_cfg.as_mut_ptr, ffi.ptr_add(preset_cfg.as_ptr, OFF_PRESET_CFG_INNER), SZ_ENC_CFG)
     c = enc_cfg.as_mut_ptr
     ffi.write_u32!(c, OFF_CFG_VERSION, VER_CONFIG)
     ffi.write_u64!(c, OFF_CFG_PROFILE_LO, prof_lo)
     ffi.write_u64!(c, OFF_CFG_PROFILE_HI, prof_hi)
-    ffi.write_u32!(c, OFF_CFG_GOP_LEN, 0xFFFF_FFFF_u32)
+    ffi.write_u32!(c, OFF_CFG_GOP_LEN, gop_len)
     ffi.write_u32!(c, OFF_CFG_FRAME_INT_P, 1_u32)
     ffi.write_u32!(c, OFF_CFG_FIELD_MODE, 1_u32)
     ffi.write_u32!(c, OFF_CFG_RC_VERSION, VER_RC_PARAMS)
@@ -398,11 +406,11 @@ pub def configure_ull_vbr_enc_cfg!(
     if cid == 0_u8
       h264_bf = ffi.read_u32(c, OFF_CFG_H264_BITFLAGS)
       ffi.write_u32!(c, OFF_CFG_H264_BITFLAGS, h264_bf | (1_u32 << 12_u32)) # repeatSPSPPS = 1
-      ffi.write_u32!(c, OFF_CFG_H264_IDR_PERIOD, 0xFFFF_FFFF_u32)
+      ffi.write_u32!(c, OFF_CFG_H264_IDR_PERIOD, gop_len)
     else
       hevc_bf = ffi.read_u32(c, OFF_CFG_HEVC_BITFLAGS)
       ffi.write_u32!(c, OFF_CFG_HEVC_BITFLAGS, hevc_bf | (1_u32 << 7_u32))  # repeatSPSPPS = 1
-      ffi.write_u32!(c, OFF_CFG_HEVC_IDR_PERIOD, 0xFFFF_FFFF_u32)
+      ffi.write_u32!(c, OFF_CFG_HEVC_IDR_PERIOD, gop_len)
     end
   end
 end

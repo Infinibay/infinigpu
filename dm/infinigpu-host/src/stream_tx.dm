@@ -44,6 +44,88 @@ pub struct TxLoopState
   has_live_source: Bool
 end
 
+# ============================================================================
+# Formally Verified Phase-Locked TX Frame Pacing & Wake-Pipe Timeout Contracts
+# ============================================================================
+
+# Allows immediate encode when scheduled time is reached OR when a fresh guest
+# frame arrives within 25% lead of `next_frame_us` (eliminates 60 -> 30-45 FPS phase slip).
+pub verified total def tx_frame_due?(
+  now_mono_us: UInt64,
+  next_frame_us: UInt64,
+  frame_iv_us: UInt64,
+  has_new_frame: Bool
+) -> res: Bool
+  requires frame_iv_us >= 4_166_u64 && frame_iv_us <= 1_000_000_u64
+  ensures  (next_frame_us == 0_u64 || now_mono_us >= next_frame_us ==> res)
+  ensures  (!has_new_frame && next_frame_us > now_mono_us ==> !res)
+
+  if next_frame_us == 0_u64 || now_mono_us >= next_frame_us
+    true
+  elsif has_new_frame
+    (next_frame_us - now_mono_us) <= (frame_iv_us / 4_u64)
+  else
+    false
+  end
+end
+
+# Phase-locked next deadline: advances by `frame_iv_us` from `prev_next_us` when
+# within 1 frame (or <= 25% early lead) so average FPS stays locked to target FPS.
+pub verified total def advance_next_frame_us(
+  prev_next_us: UInt64,
+  now_mono_us: UInt64,
+  frame_iv_us: UInt64
+) -> res: UInt64
+  requires frame_iv_us >= 4_166_u64 && frame_iv_us <= 1_000_000_u64
+  requires now_mono_us <= 0x7FFF_FFFF_FFFF_FFFF_u64
+  requires prev_next_us <= 0x7FFF_FFFF_FFFF_FFFF_u64
+  ensures  res >= now_mono_us
+  ensures  res <= now_mono_us + frame_iv_us + frame_iv_us / 4_u64
+
+  if prev_next_us == 0_u64
+    now_mono_us + frame_iv_us
+  elsif now_mono_us >= prev_next_us
+    if now_mono_us - prev_next_us < frame_iv_us
+      prev_next_us + frame_iv_us
+    else
+      now_mono_us + frame_iv_us
+    end
+  else
+    if prev_next_us - now_mono_us <= frame_iv_us / 4_u64
+      prev_next_us + frame_iv_us
+    else
+      now_mono_us + frame_iv_us
+    end
+  end
+end
+
+# Caps wake-pipe poll timeout strictly to remaining time until `next_frame_us`
+# whenever a frame was encoded OR is already pending (never oversleeps 16 ms!).
+pub verified total def tx_pacing_wait_ms(
+  cur_us: UInt64,
+  next_frame_us: UInt64,
+  encoded_this_tick: Bool,
+  has_hau0: Bool,
+  want_usb: Bool,
+  has_ctl: Bool,
+  has_pending_frame: Bool
+) -> res: UInt64
+  ensures res <= 16_u64
+
+  max_w: UInt64 = if has_hau0 || want_usb then 4_u64 elsif has_ctl then 16_u64 else 2_u64 end
+  if encoded_this_tick || has_pending_frame
+    if cur_us < next_frame_us
+      diff_us = next_frame_us - cur_us
+      rem_ms = if diff_us >= 16_000_u64 then 16_u64 else (diff_us + 999_u64) / 1_000_u64 end
+      if rem_ms > max_w then max_w elsif rem_ms == 0_u64 then 1_u64 else rem_ms end
+    else
+      0_u64
+    end
+  else
+    max_w
+  end
+end
+
 def emit_layout_and_locked_bs!(
   mut ts: TxLoopState,
   mut ctrl: sync.Locked[srx.ViewerSharedCtrl],
@@ -63,7 +145,7 @@ def emit_layout_and_locked_bs!(
   ts.last_sent_ms = now_ms
   ts.tx_frame_id += 1_u64
   ts.encoded_this_tick = true
-  ts.next_frame_us = now_mono_us + ts.frame_iv_us
+  ts.next_frame_us = advance_next_frame_us(ts.next_frame_us, now_mono_us, ts.frame_iv_us)
   if fw != ts.last_layout_w || fh != ts.last_layout_h
     ts.last_layout_w = fw
     ts.last_layout_h = fh
@@ -258,7 +340,7 @@ def send_encoded_live_frame!(
   now_mono_us: UInt64
 ) -> Bool
   ts.encoded_this_tick = true
-  ts.next_frame_us = now_mono_us + ts.frame_iv_us
+  ts.next_frame_us = advance_next_frame_us(ts.next_frame_us, now_mono_us, ts.frame_iv_us)
   shared_state.lock! do |mut st|
     st.encoder_stats.record_frame!(ef.encode_us, ef.data.size)
     if ef.got_live then st.mark_bridge_frame!(vm_id, ef.width, ef.height) end
@@ -334,18 +416,17 @@ def tx_poll_audio_and_usb!(
   true
 end
 
-def tx_wait_pacing!(wake_r: Int32, encoded_this_tick: Bool, next_frame_us: UInt64, has_hau0: Bool, want_usb: Bool, has_ctl: Bool)
-  mut wait_ms: Int32 = 0_i32
-  if encoded_this_tick
-    cur_us = (time.monotonic_ns / 1000).to_u64
-    if cur_us < next_frame_us
-      rem_ms = (next_frame_us - cur_us) / 1000_u64
-      max_w: UInt64 = if has_hau0 || want_usb then 4_u64 else 16_u64 end
-      wait_ms = if rem_ms > max_w then max_w.to_i32 else rem_ms.to_i32 end
-    end
-  else
-    wait_ms = if has_hau0 || want_usb then 4_i32 elsif has_ctl then 16_i32 else 2_i32 end
-  end
+def tx_wait_pacing!(
+  wake_r: Int32,
+  encoded_this_tick: Bool,
+  next_frame_us: UInt64,
+  has_hau0: Bool,
+  want_usb: Bool,
+  has_ctl: Bool,
+  has_pending_frame: Bool
+)
+  cur_us = (time.monotonic_ns / 1000).to_u64
+  wait_ms = tx_pacing_wait_ms(cur_us, next_frame_us, encoded_this_tick, has_hau0, want_usb, has_ctl, has_pending_frame).to_i32
   return if wait_ms <= 0_i32
   if wake_r >= 0_i32
     match sys.poll_fd(wake_r, sys.POLLIN, wait_ms)
@@ -390,7 +471,9 @@ pub def run_viewer_tx_tick!(
     ts.tx_w = rw; ts.tx_h = rh; ts.last_layout_w = rw; ts.last_layout_h = rh
     encoder.resize!(rw, rh); ts.tx_need_idr = true
   end
-  if want_bitrate then _ = encoder.set_bitrate!(new_kbps, false) end
+  if want_bitrate && abr_arb.abr_should_reconfigure?(encoder.current_bitrate_kbps.to_u32, new_kbps.to_u32)
+    _ = encoder.set_bitrate!(new_kbps, false)
+  end
   if want_idr then ts.tx_need_idr = true end
 
   if hfb0.active?
@@ -410,14 +493,16 @@ pub def run_viewer_tx_tick!(
   now_us = now_ms * 1000_u64
   ts.encoded_this_tick = false
 
-  if now_mono_us >= ts.next_frame_us
-    force_idr = ts.tx_need_idr || ts.tx_frame_id == 0_u64
+  force_idr = ts.tx_need_idr || ts.tx_frame_id == 0_u64
+  hfb0_has_new = if hfb0.active? then hfb0.has_new_frame? else false end
+  frame_due = force_idr || tx_frame_due?(now_mono_us, ts.next_frame_us, ts.frame_iv_us, hfb0_has_new)
+  if frame_due
     unsent = hw.socket_unsent_bytes(raw_fd) ?? 0_u64
     if !sauth.should_skip_frame_backpressure?(unsent, force_idr)
       sent_hprs = try_tx_hprs_frame!(mut ts, mut ctrl, mut write_gate, mut encoder, mut shared_state, vm_id, force_idr, now_mono_us, now_ms, now_us)
       if !sent_hprs && ts.tx_alive
         keepalive_due = ts.has_live_source && sauth.idle_keepalive_due?(now_ms, ts.last_sent_ms)
-        hfb0_ready = if hfb0.active? then force_idr || keepalive_due || hfb0.has_new_frame? else true end
+        hfb0_ready = if hfb0.active? then force_idr || keepalive_due || hfb0_has_new else true end
         if hfb0_ready
           enc_opt = if hfb0.active?
             try_tx_hfb0_frame!(mut ts, mut ctrl, mut write_gate, mut encoder, mut hfb0, mut shared_state, vm_id, fb_path, force_idr, keepalive_due, now_mono_us, now_ms, now_us)
@@ -437,6 +522,7 @@ pub def run_viewer_tx_tick!(
     ts.tx_alive = false
   end
   if ts.tx_alive
-    tx_wait_pacing!(wake_r, ts.encoded_this_tick, ts.next_frame_us, has_hau0, want_usb, has_ctl)
+    has_pending = ts.tx_need_idr || (if hfb0.active? then hfb0.has_new_frame? else false end)
+    tx_wait_pacing!(wake_r, ts.encoded_this_tick, ts.next_frame_us, has_hau0, want_usb, has_ctl, has_pending)
   end
 end

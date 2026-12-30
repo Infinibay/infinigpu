@@ -138,18 +138,50 @@ def ctl_unix_connect_fd(ctl_sock_path: StrView) -> Result[Int32, String]
   Ok(fd)
 end
 
-def ctl_send_all_fd(fd: Int32, data: Bytes) -> Bool
+def ctl_send_all_fd_blocking(fd: Int32, data: Bytes) -> Bool
   return false if fd < 0_i32
   mut off: UInt64 = 0_u64
   while off < data.size
     rem = data.size - off
-    n = trusted(reason: "send validated slice to HyperionCtl AF_UNIX fd with MSG_NOSIGNAL") do
+    n = trusted(reason: "send validated query slice to HyperionCtl AF_UNIX fd with MSG_NOSIGNAL") do
       hctl_libc.c_send(fd, ffi.ptr_add(data.as_ptr, off), rem, POSIX_MSG_NOSIGNAL)
     end
     return false if n <= 0
     off += n.to_u64
   end
   true
+end
+
+# Non-blocking NDJSON send for input events: returns 1 on full write, 0 if send
+# buffer is temporarily full (never blocks RX/Ping!), and -1 on broken/closed fd.
+def ctl_send_nonblock_fd(fd: Int32, data: Bytes) -> Int32
+  return -1_i32 if fd < 0_i32
+  rev = match sys.poll_fd(fd, sys.POLLOUT | sys.POLLERR | sys.POLLHUP, 0_i32)
+  when Ok(r)  then r
+  when Err(_) then return -1_i32
+  end
+  return -1_i32 if (rev & (sys.POLLERR | sys.POLLHUP)) != 0_i32
+  return 0_i32 if (rev & sys.POLLOUT) == 0_i32
+  mut off: UInt64 = 0_u64
+  while off < data.size
+    rem = data.size - off
+    n = trusted(reason: "non-blocking send to HyperionCtl AF_UNIX fd with MSG_NOSIGNAL|MSG_DONTWAIT") do
+      hctl_libc.c_send(fd, ffi.ptr_add(data.as_ptr, off), rem, POSIX_MSG_NOSIGNAL | POSIX_MSG_DONTWAIT)
+    end
+    if n > 0
+      off += n.to_u64
+    elsif off == 0_u64
+      return 0_i32
+    else
+      # Already started writing this NDJSON line; wait at most 2ms to avoid tearing line framing.
+      wrev = match sys.poll_fd(fd, sys.POLLOUT | sys.POLLERR | sys.POLLHUP, 2_i32)
+      when Ok(r)  then r
+      when Err(_) then return -1_i32
+      end
+      return -1_i32 if (wrev & sys.POLLOUT) == 0_i32 || (wrev & (sys.POLLERR | sys.POLLHUP)) != 0_i32
+    end
+  end
+  1_i32
 end
 
 def extract_ctl_shm_path(line: StrView) -> Option[String]
@@ -190,6 +222,7 @@ pub struct HyperionCtlClient
   fd: Int32
   sock_path: String
   req_seq: UInt64
+  pending_frame_ready: Bool
 end
 
 impl Drop for HyperionCtlClient
@@ -200,7 +233,7 @@ end
 
 impl HyperionCtlClient
   pub def empty -> HyperionCtlClient
-    HyperionCtlClient.new(fd: -1_i32, sock_path: "", req_seq: 1_u64)
+    HyperionCtlClient.new(fd: -1_i32, sock_path: "", req_seq: 1_u64, pending_frame_ready: false)
   end
 
   pub def active? -> Bool = @fd >= 0_i32
@@ -210,12 +243,13 @@ impl HyperionCtlClient
     self.close!
     @sock_path = ctl_sock_path.trim.to_string
     @fd = try ctl_unix_connect_fd(@sock_path)
+    @pending_frame_ready = false
     Ok(Unit)
   end
 
   pub def connect(ctl_sock_path: StrView) -> Result[HyperionCtlClient, String]
     new_fd = try ctl_unix_connect_fd(ctl_sock_path)
-    Ok(HyperionCtlClient.new(fd: new_fd, sock_path: ctl_sock_path.trim.to_string, req_seq: 1_u64))
+    Ok(HyperionCtlClient.new(fd: new_fd, sock_path: ctl_sock_path.trim.to_string, req_seq: 1_u64, pending_frame_ready: false))
   end
 
   def read_ndjson_line_timeout!(timeout_ms: Int32) -> Result[String, String]
@@ -242,10 +276,11 @@ impl HyperionCtlClient
     Ok(out)
   end
 
-  # Non-blocking drain returning `true` if `"frame_ready"` appeared in any chunk (0 heap allocs).
+  # Non-blocking drain returning `true` if `"frame_ready"` appeared in any chunk (including during prior `forward_input!`).
   pub def drain_incoming_frame_ready! -> Bool
-    return false if @fd < 0_i32
-    mut saw_frame_ready = false
+    mut saw_frame_ready = @pending_frame_ready
+    @pending_frame_ready = false
+    return saw_frame_ready if @fd < 0_i32
     mut scratch = Array[UInt8].with_capacity(4096_u64)
     scratch.resize!(4096_u64)
     for _step in 0...32
@@ -301,6 +336,9 @@ impl HyperionCtlClient
         end
         if n > 0
           drained += n.to_u64
+          if !@pending_frame_ready && chunk_contains_frame_ready?(scratch, n)
+            @pending_frame_ready = true
+          end
         elsif n == 0
           self.close!
           break
@@ -324,7 +362,7 @@ impl HyperionCtlClient
     @req_seq += 1_u64
     req_id = "#{prefix}-#{id}"
     req = "{\"id\":\"#{req_id}\",\"op\":\"#{op}\"}\n"
-    if !ctl_send_all_fd(@fd, req.as_bytes)
+    if !ctl_send_all_fd_blocking(@fd, req.as_bytes)
       self.close!
       return Err("hyperion ctl write failed for #{op}")
     end
@@ -370,9 +408,13 @@ impl HyperionCtlClient
       _ = self.drain_incoming!
     end
     return false if @fd < 0_i32
-    if ctl_send_all_fd(@fd, line.as_bytes)
+    rc = ctl_send_nonblock_fd(@fd, line.as_bytes)
+    if rc > 0_i32
       _ = self.drain_incoming!
       return true
+    elsif rc == 0_i32
+      # Socket send buffer temporarily full (Hyperion busy): drop cleanly without blocking Ping/Pong or reconnecting.
+      return false
     end
     if @sock_path.byte_len > 0
       self.close!
@@ -380,7 +422,7 @@ impl HyperionCtlClient
       when Ok(nfd)
         @fd = nfd
         _ = self.drain_incoming!
-        if ctl_send_all_fd(@fd, line.as_bytes)
+        if ctl_send_nonblock_fd(@fd, line.as_bytes) > 0_i32
           _ = self.drain_incoming!
           return true
         end

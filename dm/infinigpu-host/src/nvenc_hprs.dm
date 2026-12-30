@@ -263,7 +263,8 @@ pub def init_nvenc_session_buffers!(
   avg_bps = (bitrate_kbps * 1_000_u64).to_u32
   max_bps = (bitrate_kbps * 1_500_u64).to_u32
   vbv_bits = abi.nvenc_vbv_bits(bitrate_kbps, fps).to_u32
-  abi.configure_ull_vbr_enc_cfg!(mut enc_cfg, preset_cfg, codec_id, prof_lo, prof_hi, avg_bps, max_bps, vbv_bits)
+  gop_len = abi.nvenc_gop_length(fps)
+  abi.configure_ull_vbr_enc_cfg!(mut enc_cfg, preset_cfg, codec_id, prof_lo, prof_hi, avg_bps, max_bps, vbv_bits, gop_len)
   abi.write_init_params!(mut init_params, enc_cfg.as_ptr, enc_lo, enc_hi, width, height, fps)
 
   st_i = trusted(reason: "nvEncInitializeEncoder") do Ffi.call[UInt32](nv.fn_init_enc, encoder, init_params.as_mut_ptr) end
