@@ -1,6 +1,6 @@
 [package]
 name = "infinigpu-host"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2026"
 description = "InfiniGPU streaming, GPU scheduling, and control-plane host daemon in pure verified Demantoid"
 authors = ["Infinibay Contributors"]

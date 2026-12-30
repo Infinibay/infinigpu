@@ -1,6 +1,6 @@
 [package]
 name = "infinigpu-client-core"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2026"
 description = "Formally verified InfiniGPU client streaming, ABR telemetry, input, audio, file/USB & C-ABI hybrid core in Demantoid"
 

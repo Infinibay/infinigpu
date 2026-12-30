@@ -3080,7 +3080,7 @@ dependencies = [
 
 [[package]]
 name = "infinigpu-client"
-version = "0.1.7"
+version = "0.2.0"
 dependencies = [
  "arboard",
  "clap",
@@ -3111,7 +3111,7 @@ dependencies = [
 
 [[package]]
 name = "infinigpu-proto"
-version = "0.1.7"
+version = "0.2.0"
 dependencies = [
  "hex",
  "hmac 0.12.1",
