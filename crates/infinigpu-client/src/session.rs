@@ -29,6 +29,101 @@ pub(crate) fn format_status_notice(msg: String) -> String {
     }
 }
 
+/// Formats a measured live bitrate in kbps for HUD readouts.
+///
+/// - `0` kbps -> `"0.00 Mbps"`
+/// - `1..100` kbps -> `"{kbps} kbps"` (e.g. `"48 kbps"`)
+/// - `100..10_000` kbps -> `"{:.2} Mbps"` (e.g. `"0.40 Mbps"`, `"3.25 Mbps"`)
+/// - `>= 10_000` kbps -> `"{:.1} Mbps"` (e.g. `"14.8 Mbps"`)
+#[must_use]
+pub(crate) fn format_live_bitrate(kbps: u32) -> String {
+    if kbps >= 10_000 {
+        format!("{:.1} Mbps", f64::from(kbps) / 1000.0)
+    } else if kbps >= 100 {
+        format!("{:.2} Mbps", f64::from(kbps) / 1000.0)
+    } else if kbps > 0 {
+        format!("{kbps} kbps")
+    } else {
+        "0.00 Mbps".to_string()
+    }
+}
+
+const BITRATE_WINDOW: Duration = Duration::from_secs(1);
+const BITRATE_BUCKET_MERGE: Duration = Duration::from_millis(25);
+const BITRATE_PUBLISH_INTERVAL: Duration = Duration::from_millis(200);
+const BITRATE_IDLE_TIMEOUT: Duration = Duration::from_millis(1500);
+const BITRATE_MIN_RAMP_MS: u64 = 100;
+
+/// Sliding-window wire-byte throughput meter computing live bitrate in kbps.
+pub(crate) struct SlidingBitrateWindow {
+    samples: VecDeque<(Instant, u64)>,
+    window_bytes: u64,
+    window: Duration,
+    idle_timeout: Duration,
+    started_at: Instant,
+    last_activity_at: Option<Instant>,
+}
+
+impl SlidingBitrateWindow {
+    pub(crate) fn new(now: Instant, window: Duration) -> Self {
+        Self {
+            samples: VecDeque::with_capacity(64),
+            window_bytes: 0,
+            window,
+            idle_timeout: BITRATE_IDLE_TIMEOUT.max(window),
+            started_at: now,
+            last_activity_at: None,
+        }
+    }
+
+    /// Records `delta_bytes` received at `now`, evicts samples outside `(now - window, now]`,
+    /// and returns the current measured bitrate in kbps.
+    pub(crate) fn record_and_compute(&mut self, now: Instant, delta_bytes: u64) -> u32 {
+        if delta_bytes > 0 {
+            let merged = self.samples.back_mut().is_some_and(|(ts, bytes)| {
+                if now.saturating_duration_since(*ts) < BITRATE_BUCKET_MERGE {
+                    *bytes = bytes.saturating_add(delta_bytes);
+                    true
+                } else {
+                    false
+                }
+            });
+            if !merged {
+                self.samples.push_back((now, delta_bytes));
+            }
+            self.window_bytes = self.window_bytes.saturating_add(delta_bytes);
+            self.last_activity_at = Some(now);
+        }
+
+        if let Some(cutoff) = now.checked_sub(self.window) {
+            while let Some(&(ts, bytes)) = self.samples.front() {
+                if ts <= cutoff {
+                    self.samples.pop_front();
+                    self.window_bytes = self.window_bytes.saturating_sub(bytes);
+                } else {
+                    break;
+                }
+            }
+        }
+
+        if self.window_bytes == 0 {
+            return 0;
+        }
+        if self
+            .last_activity_at
+            .is_some_and(|t| now.saturating_duration_since(t) >= self.idle_timeout)
+        {
+            return 0;
+        }
+
+        let window_ms = (self.window.as_millis() as u64).max(1);
+        let since_start_ms = now.saturating_duration_since(self.started_at).as_millis() as u64;
+        let elapsed_ms = since_start_ms.clamp(BITRATE_MIN_RAMP_MS.min(window_ms), window_ms);
+        let kbps = crate::dm_core::compute_bitrate_kbps(self.window_bytes, elapsed_ms);
+        u32::try_from(kbps).unwrap_or(u32::MAX)
+    }
+}
+
 #[derive(Debug, Clone)]
 pub enum ViewerSignal {
     FrameReady,
@@ -60,6 +155,7 @@ pub(crate) struct SharedGuiState {
     pub(crate) stream_size: Mutex<(u16, u16)>,
     pub(crate) gpu_name: Mutex<String>,
     pub(crate) live_fps_x10: AtomicU32,
+    pub(crate) live_bitrate_kbps: AtomicU32,
     pub(crate) latest_rtt_us: AtomicU64,
     pub(crate) encode_us: AtomicU32,
     pub(crate) dropped_frames: AtomicU64,
@@ -90,6 +186,7 @@ impl SharedGuiState {
             stream_size: Mutex::new((width, height)),
             gpu_name: Mutex::new(String::new()),
             live_fps_x10: AtomicU32::new(0),
+            live_bitrate_kbps: AtomicU32::new(0),
             latest_rtt_us: AtomicU64::new(0),
             encode_us: AtomicU32::new(0),
             dropped_frames: AtomicU64::new(0),
@@ -344,6 +441,7 @@ fn interruptible_sleep(total_ms: u64, stop_flag: &AtomicBool) {
 }
 
 fn clear_live_session_handles(shared: &SharedGuiState) {
+    shared.live_bitrate_kbps.store(0, Ordering::Relaxed);
     if let Ok(mut w) = shared.writer.lock() {
         *w = None;
     }
@@ -647,6 +745,11 @@ pub(crate) fn network_worker(
         let mut last_ping = Instant::now();
         let mut last_bitrate_feedback = Instant::now();
         let mut last_feedback_dropped: u64 = 0;
+        let mut last_rx_bytes = conn.rx_bytes_total.load(Ordering::Relaxed);
+        let mut bitrate_window = SlidingBitrateWindow::new(Instant::now(), BITRATE_WINDOW);
+        let mut last_bitrate_publish = Instant::now();
+        let mut published_bitrate_kbps: u32 = 0;
+        shared.live_bitrate_kbps.store(0, Ordering::Relaxed);
         let mut decoder_need_keyframe = false;
         let mut last_idr_request: Option<Instant> = None;
 
@@ -749,6 +852,19 @@ pub(crate) fn network_worker(
                 };
                 let _ = conn.writer.send_bitrate_feedback(&feedback);
                 last_bitrate_feedback = Instant::now();
+            }
+
+            let rx_now = conn.rx_bytes_total.load(Ordering::Relaxed);
+            let rx_delta = rx_now.saturating_sub(last_rx_bytes);
+            last_rx_bytes = rx_now;
+            let now = Instant::now();
+            let live_kbps = bitrate_window.record_and_compute(now, rx_delta);
+            if (live_kbps > 0 && published_bitrate_kbps == 0)
+                || now.saturating_duration_since(last_bitrate_publish) >= BITRATE_PUBLISH_INTERVAL
+            {
+                shared.live_bitrate_kbps.store(live_kbps, Ordering::Relaxed);
+                published_bitrate_kbps = live_kbps;
+                last_bitrate_publish = now;
             }
 
             match conn.recv_timeout(Duration::from_millis(50)) {
@@ -973,18 +1089,7 @@ pub(crate) fn network_worker(
     drop(decode_tx);
     let _ = decoder_handle.join();
 
-    if let Ok(mut w) = shared.writer.lock() {
-        *w = None;
-    }
-    if let Ok(mut a) = shared.audio.lock() {
-        *a = None;
-    }
-    if let Ok(mut m) = shared.mic.lock() {
-        *m = None;
-    }
-    if let Ok(mut u) = shared.active_usb.lock() {
-        u.clear();
-    }
+    clear_live_session_handles(&shared);
     signal_fn(ViewerSignal::SessionFinished);
 
     let mut metrics = shared
@@ -1069,11 +1174,66 @@ mod tests {
 
         let shared = SharedGuiState::new(1280, 720);
         assert_eq!(*shared.stream_size.lock().unwrap(), (1280, 720));
+        assert_eq!(shared.live_bitrate_kbps.load(Ordering::Relaxed), 0);
 
         // interruptible_sleep exits immediately when stop is already true
         let stop = AtomicBool::new(true);
         let t0 = Instant::now();
         interruptible_sleep(5000, &stop);
         assert!(t0.elapsed() < Duration::from_millis(200));
+    }
+
+    #[test]
+    fn format_live_bitrate_ranges() {
+        assert_eq!(format_live_bitrate(0), "0.00 Mbps");
+        assert_eq!(format_live_bitrate(1), "1 kbps");
+        assert_eq!(format_live_bitrate(48), "48 kbps");
+        assert_eq!(format_live_bitrate(99), "99 kbps");
+        assert_eq!(format_live_bitrate(100), "0.10 Mbps");
+        assert_eq!(format_live_bitrate(400), "0.40 Mbps");
+        assert_eq!(format_live_bitrate(1_250), "1.25 Mbps");
+        assert_eq!(format_live_bitrate(9_990), "9.99 Mbps");
+        assert_eq!(format_live_bitrate(10_000), "10.0 Mbps");
+        assert_eq!(format_live_bitrate(14_800), "14.8 Mbps");
+        assert_eq!(format_live_bitrate(125_400), "125.4 Mbps");
+    }
+
+    #[test]
+    fn sliding_bitrate_window_steady_stream_and_idle_decay() {
+        let t0 = Instant::now();
+        let mut meter = SlidingBitrateWindow::new(t0, Duration::from_secs(1));
+
+        // 125_000 bytes every 100 ms == 1_250_000 B/s == 10_000 kbps == 10.0 Mbps.
+        for step in 1..=15u64 {
+            let now = t0 + Duration::from_millis(step * 100);
+            let kbps = meter.record_and_compute(now, 125_000);
+            assert_eq!(kbps, 10_000, "steady 10 Mbps failed at step {step}");
+        }
+
+        // Idle for 500 ms -> half the 1 s window slides out (~5 Mbps).
+        let kbps_half = meter.record_and_compute(t0 + Duration::from_millis(2_000), 0);
+        assert_eq!(kbps_half, 5_000);
+
+        // Idle beyond 1.5 s -> decays cleanly to 0 kbps (never stuck at old peak).
+        let kbps_idle = meter.record_and_compute(t0 + Duration::from_millis(3_100), 0);
+        assert_eq!(kbps_idle, 0);
+
+        // Sparse idle screen update: 50_000 bytes once -> 400 kbps ("0.40 Mbps").
+        let kbps_sparse = meter.record_and_compute(t0 + Duration::from_millis(3_200), 50_000);
+        assert_eq!(kbps_sparse, 400);
+        assert_eq!(format_live_bitrate(kbps_sparse), "0.40 Mbps");
+    }
+
+    #[test]
+    fn sliding_bitrate_window_coalesces_bursts_and_clamps_startup_ramp() {
+        let t0 = Instant::now();
+        let mut meter = SlidingBitrateWindow::new(t0, Duration::from_secs(1));
+
+        // Two packets within BITRATE_BUCKET_MERGE (25 ms) coalesce into a single bucket
+        // and clamp startup elapsed_ms to >= 100 ms to avoid initial divide-by-tiny-dt spikes.
+        let _ = meter.record_and_compute(t0 + Duration::from_millis(5), 25_000);
+        let kbps = meter.record_and_compute(t0 + Duration::from_millis(10), 25_000);
+        assert_eq!(meter.samples.len(), 1);
+        assert_eq!(kbps, 4_000);
     }
 }

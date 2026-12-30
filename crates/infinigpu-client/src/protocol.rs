@@ -10,6 +10,7 @@ use infinigpu_proto::{
     FileTransferAck, FileTransferCancel, FileTransferEnd, FileTransferStart, Frame, GpuRpcRequest,
     GpuRpcResponse, InputEvent, MonitorLayoutMsg, MsgType, PingPong, ProtoError, UsbRedirControl,
     UsbRedirDataPacket, VideoCodec, VideoFramePacket, VramReclaimAck, VramReclaimRequest,
+    HEADER_LEN,
 };
 use rustls::pki_types::ServerName;
 use rustls::RootCertStore;
@@ -450,6 +451,7 @@ pub struct ClientConnection {
     pub tls_active: bool,
     pub dropped_frames: Arc<AtomicU64>,
     pub queued_video_frames: Arc<AtomicUsize>,
+    pub rx_bytes_total: Arc<AtomicU64>,
     stop_flag: Arc<AtomicBool>,
     reader_handle: Option<thread::JoinHandle<()>>,
     writer_handle: Option<thread::JoinHandle<()>>,
@@ -564,6 +566,8 @@ impl ClientConnection {
         let dropped_clone = Arc::clone(&dropped_frames);
         let queued_video_frames = Arc::new(AtomicUsize::new(0));
         let queued_clone = Arc::clone(&queued_video_frames);
+        let rx_bytes_total = Arc::new(AtomicU64::new(0));
+        let rx_bytes_clone = Arc::clone(&rx_bytes_total);
         let reader_writer = writer.clone();
         let audio = AudioPlayer::start(!cfg.headless);
         let reader_audio = Arc::clone(&audio);
@@ -579,7 +583,10 @@ impl ClientConnection {
                         break;
                     }
                     match Frame::read_from(&mut reader) {
-                        Ok(frame) => match frame.msg_type {
+                        Ok(frame) => {
+                            let wire_bytes = (HEADER_LEN + frame.payload.len()) as u64;
+                            rx_bytes_clone.fetch_add(wire_bytes, Ordering::Relaxed);
+                            match frame.msg_type {
                             MsgType::VideoFrame => match VideoFramePacket::decode_owned(frame.payload) {
                                 Ok(pkt) => {
                                     match dispatch_video_packet(
@@ -748,7 +755,8 @@ impl ClientConnection {
                             other => {
                                 log::debug!("ignoring unexpected server message: {other:?}");
                             }
-                        },
+                            }
+                        }
                         Err(e) => {
                             if !stop_clone.load(Ordering::Relaxed) {
                                 let _ = tx.send(ServerEvent::Disconnected(e.to_string()));
@@ -767,6 +775,7 @@ impl ClientConnection {
             tls_active,
             dropped_frames,
             queued_video_frames,
+            rx_bytes_total,
             stop_flag,
             reader_handle: Some(reader_handle),
             writer_handle: Some(writer_handle),

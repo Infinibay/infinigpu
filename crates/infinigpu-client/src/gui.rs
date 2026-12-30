@@ -4,8 +4,8 @@ use crate::dialogs::{pick_file, pick_usb_action, UsbPickerChoice};
 use crate::files::upload_path;
 use crate::grab::{KeyboardGrabber, GRAB_RELEASE_HINT};
 pub(crate) use crate::session::{
-    clamp_even_dimensions, format_status_notice, input_sender_worker, network_worker,
-    SharedGuiState, UsbCommand,
+    clamp_even_dimensions, format_live_bitrate, format_status_notice, input_sender_worker,
+    network_worker, SharedGuiState, UsbCommand,
 };
 pub use crate::session::ViewerSignal;
 use crate::stats::SessionReport;
@@ -1165,8 +1165,9 @@ impl ViewerController {
             draw_text(buffer, bw, bh, tx, ty, pill.label, fg, 1);
         }
 
-        // Right-side live FPS, RTT & stream resolution readout
+        // Right-side live FPS, bitrate, RTT & stream resolution readout
         let fps = self.shared.live_fps_x10.load(Ordering::Relaxed) as f64 / 10.0;
+        let bitrate = format_live_bitrate(self.shared.live_bitrate_kbps.load(Ordering::Relaxed));
         let rtt_us = self.shared.latest_rtt_us.load(Ordering::Relaxed);
         let (sw, sh) = self
             .shared
@@ -1181,9 +1182,9 @@ impl ViewerController {
             "--ms".to_string()
         };
         let stats_text = if self.grabber.is_active() {
-            format!("GRABBED | {sw}x{sh} | {fps:.0} FPS | {rtt_str}")
+            format!("GRABBED | {sw}x{sh} | {fps:.0} FPS | {bitrate} | {rtt_str}")
         } else {
-            format!("{sw}x{sh} | {fps:.0} FPS | {rtt_str}")
+            format!("{sw}x{sh} | {fps:.0} FPS | {bitrate} | {rtt_str}")
         };
         let (tw, th) = measure_text(&stats_text, 1);
         let sx = (bw as i32) - tw - 12;

@@ -7,8 +7,8 @@ use crate::files::{
 };
 use crate::grab::KeyboardGrabber;
 use crate::session::{
-    clamp_even_dimensions, format_status_notice, input_sender_worker, network_worker,
-    SharedGuiState, UsbCommand, ViewerSignal,
+    clamp_even_dimensions, format_live_bitrate, format_status_notice, input_sender_worker,
+    network_worker, SharedGuiState, UsbCommand, ViewerSignal,
 };
 use crate::stats::SessionReport;
 use crate::usb::{list_usb_devices, UsbDeviceInfo};
@@ -2831,13 +2831,13 @@ impl GpuiViewer {
         let dropped = self.shared.dropped_frames.load(Ordering::Relaxed);
         let tls = self.shared.tls_active.load(Ordering::Relaxed);
         let codec = self.shared.codec_label();
-        let bitrate_kbps = self.shared.target_bitrate_kbps.load(Ordering::Relaxed);
+        let live_bitrate_kbps = self.shared.live_bitrate_kbps.load(Ordering::Relaxed);
+        let live_bitrate = format_live_bitrate(live_bitrate_kbps);
+        let target_bitrate_kbps = self.shared.target_bitrate_kbps.load(Ordering::Relaxed);
         let monitor_count = self.shared.monitors.lock().map(|g| g.len()).unwrap_or(0);
         let selected_monitor = self.shared.selected_monitor.load(Ordering::Relaxed);
-        let bitrate_suffix = if bitrate_kbps >= 1000 {
-            format!(" · {:.1} Mbps", bitrate_kbps as f32 / 1000.0)
-        } else if bitrate_kbps > 0 {
-            format!(" · {bitrate_kbps} kbps")
+        let target_suffix = if target_bitrate_kbps > 0 {
+            format!(" (cap {})", format_live_bitrate(target_bitrate_kbps))
         } else {
             String::new()
         };
@@ -2879,12 +2879,14 @@ impl GpuiViewer {
             .text_xs()
             .text_color(rgb(TEXT_PRIMARY))
             .child(format!(
-                "{codec} · {sw}×{sh} @ {fps:.1} fps{bitrate_suffix}{monitor_suffix}"
+                "{codec} · {sw}×{sh} @ {fps:.1} fps{monitor_suffix}"
             ))
             .child(
                 div()
                     .text_color(rgb(TEXT_SECONDARY))
-                    .child(format!("RTT {rtt_ms:.1} ms · Encode {enc_ms:.1} ms")),
+                    .child(format!(
+                        "RTT {rtt_ms:.1} ms · Encode {enc_ms:.1} ms · {live_bitrate}{target_suffix}"
+                    )),
             )
             .child(div().text_color(rgb(TEXT_SECONDARY)).child(gpu_line))
             .child(
