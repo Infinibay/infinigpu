@@ -22,9 +22,12 @@ extern_spec("nvenc_dl")
   def c_dlclose(handle: RawPtr) -> Int32 as "dlclose"
   def c_write(fd: Int32, buf: RawPtr, len: Size) -> Int64 as "write"
   def c_read(fd: Int32, buf: RawPtr, len: Size) -> Int64 as "read"
+  def c_signal(sig: Int32, handler: UInt64) -> UInt64 as "signal"
 end
 
 const RTLD_LAZY_LOCAL: Int32 = 1_i32 # RTLD_LAZY (1) | RTLD_LOCAL (0)
+const POSIX_SIGPIPE: Int32 = 13_i32
+const POSIX_SIG_IGN: UInt64 = 1_u64
 
 pub struct EncodedVideoOutput
   data: Array[UInt8]
@@ -265,10 +268,21 @@ end
 
 def write_all_pipe_fd(fd: Int32, ptr: RawPtr, len: UInt64) -> Bool
   return false if fd < 0_i32 || ffi.null?(ptr)
+  _ = trusted(reason: "ignore SIGPIPE so a broken ffmpeg VA-API pipe returns EPIPE instead of killing host daemon") do
+    nvenc_dl.c_signal(POSIX_SIGPIPE, POSIX_SIG_IGN)
+  end
   mut sent: UInt64 = 0_u64
   while sent < len
-    n = trusted(reason: "write verified raw frame bytes into ffmpeg stdin pipe") do
-      nvenc_dl.c_write(fd, ffi.ptr_add(ptr, sent), len - sent)
+    match sys.poll_fd(fd, sys.POLLOUT | sys.POLLERR | sys.POLLHUP, 250_i32)
+    when Ok(rev)
+      return false if (rev & (sys.POLLERR | sys.POLLHUP)) != 0_i32 || (rev & sys.POLLOUT) == 0_i32
+    when Err(_)
+      return false
+    end
+    rem = len - sent
+    chunk = if rem > 32_768_u64 then 32_768_u64 else rem end
+    n = trusted(reason: "write verified raw frame chunk into ffmpeg stdin pipe with SIGPIPE ignored") do
+      nvenc_dl.c_write(fd, ffi.ptr_add(ptr, sent), chunk)
     end
     return false if n <= 0
     sent = sent + n.to_u64
@@ -280,7 +294,7 @@ def read_annexb_au_pipe(fd: Int32, max_cap: UInt64) -> Array[UInt8]
   mut out = Array[UInt8].new
   return out if fd < 0_i32
   mut chunk = abi.alloc_zero_buf(65_536_u64)
-  mut first_wait: Int32 = 250_i32
+  mut first_wait: Int32 = 500_i32
   for _iter in 0...128
     match sys.poll_fd(fd, sys.POLLIN | sys.POLLHUP | sys.POLLERR, first_wait)
     when Ok(revents)
@@ -308,20 +322,73 @@ def read_annexb_au_pipe(fd: Int32, max_cap: UInt64) -> Array[UInt8]
   out
 end
 
-def probe_vaapi_render_node(gpu_index: UInt32) -> Option[String]
+def probe_gpu_vendor_and_node(gpu_index: UInt32) -> (UInt32, String)
   gpus = gpudisc.discover_host_gpus
   for i in 0_u64...gpus.size
     g = gpus[i.to_i64]
-    if g.gpu_index == gpu_index && vram.vendor_supports_vaapi?(g.vendor_id)
-      return Some(g.render_node.clone)
+    if g.gpu_index == gpu_index
+      return (g.vendor_id, g.render_node.clone)
     end
   end
-  None
+  (0_u32, "")
+end
+
+pub def build_ffmpeg_encoder_args(
+  use_vaapi: Bool,
+  vendor_id: UInt32,
+  render_node: StrView,
+  w: UInt16,
+  h: UInt16,
+  fps: UInt16,
+  codec: frame.VideoCodec,
+  kbps: UInt64
+) -> Array[String]
+  is_hevc = match codec
+  when frame.VideoCodec::Hevc then true
+  when _                      then false
+  end
+  mut args = Array[String].new
+  args.push!("-hide_banner"); args.push!("-loglevel"); args.push!("error")
+  if use_vaapi && render_node.byte_len > 0
+    args.push!("-vaapi_device"); args.push!(render_node.to_string)
+  end
+  args.push!("-f"); args.push!("rawvideo"); args.push!("-pix_fmt"); args.push!("bgra")
+  args.push!("-s"); args.push!("#{w}x#{h}"); args.push!("-r"); args.push!("#{fps}")
+  args.push!("-i"); args.push!("pipe:0")
+  if use_vaapi && render_node.byte_len > 0
+    args.push!("-vf"); args.push!("format=nv12,hwupload")
+    args.push!("-c:v"); args.push!(if is_hevc then "hevc_vaapi" else "h264_vaapi" end)
+    args.push!("-rc_mode"); args.push!("CBR")
+    args.push!("-bf"); args.push!("0")
+    args.push!("-async_depth"); args.push!("1")
+    args.push!("-idr_interval"); args.push!("0")
+    if vendor_id == vram.PCI_VENDOR_INTEL
+      args.push!("-low_power"); args.push!("1")
+    end
+  else
+    args.push!("-vf"); args.push!("format=yuv420p")
+    args.push!("-c:v"); args.push!(if is_hevc then "libx265" else "libx264" end)
+    args.push!("-preset"); args.push!("ultrafast"); args.push!("-tune"); args.push!("zerolatency")
+    args.push!("-bf"); args.push!("0")
+    if is_hevc
+      args.push!("-x265-params"); args.push!("repeat-headers=1")
+    else
+      args.push!("-x264-params"); args.push!("repeat-headers=1:annexb=1")
+    end
+  end
+  args.push!("-g"); args.push!("#{fps * 2_u16}")
+  args.push!("-b:v"); args.push!("#{kbps}k")
+  args.push!("-maxrate"); args.push!("#{(kbps * 3_u64) / 2_u64}k")
+  args.push!("-bufsize"); args.push!("#{kbps}k")
+  args.push!("-flush_packets"); args.push!("1")
+  args.push!("-f"); args.push!(if is_hevc then "hevc" else "h264" end); args.push!("pipe:1")
+  args
 end
 
 pub struct FfmpegFallbackEncoder
   child: Option[process.Child]
   use_vaapi: Bool
+  vendor_id: UInt32
   render_node: String
   width: UInt16
   height: UInt16
@@ -335,7 +402,7 @@ end
 impl FfmpegFallbackEncoder
   pub def empty -> FfmpegFallbackEncoder
     FfmpegFallbackEncoder.new(
-      child: None, use_vaapi: false, render_node: "", width: 0_u16, height: 0_u16,
+      child: None, use_vaapi: false, vendor_id: 0_u32, render_node: "", width: 0_u16, height: 0_u16,
       fps: 60_u16, codec: frame.VideoCodec::H264, bitrate_kbps: 8_000_u64,
       frames_sent: 0_u64, pack_buf: Array[UInt8].new
     )
@@ -343,39 +410,13 @@ impl FfmpegFallbackEncoder
 
   pub def active? -> Bool = @child.some?
 
-  def spawn_proc(use_vaapi: Bool, render_node: StrView, w: UInt16, h: UInt16, fps: UInt16, codec: frame.VideoCodec, kbps: UInt64) -> Option[process.Child]
+  def spawn_proc(use_vaapi: Bool, vendor_id: UInt32, render_node: StrView, w: UInt16, h: UInt16, fps: UInt16, codec: frame.VideoCodec, kbps: UInt64) -> Option[process.Child]
     return None if process.which("ffmpeg").none?
-    is_hevc = match codec
-    when frame.VideoCodec::Hevc then true
-    when _                      then false
-    end
+    args = build_ffmpeg_encoder_args(use_vaapi, vendor_id, render_node, w, h, fps, codec, kbps)
     mut cmd = process.Command.new("ffmpeg")
-    cmd.arg!("-hide_banner"); cmd.arg!("-loglevel"); cmd.arg!("error")
-    if use_vaapi && render_node.byte_len > 0
-      cmd.arg!("-vaapi_device"); cmd.arg!(render_node)
+    for i in 0_u64...args.size
+      cmd.arg!(args[i.to_i64])
     end
-    cmd.arg!("-f"); cmd.arg!("rawvideo"); cmd.arg!("-pix_fmt"); cmd.arg!("bgra")
-    cmd.arg!("-s"); cmd.arg!("#{w}x#{h}"); cmd.arg!("-r"); cmd.arg!("#{fps}")
-    cmd.arg!("-i"); cmd.arg!("pipe:0")
-    if use_vaapi && render_node.byte_len > 0
-      cmd.arg!("-vf"); cmd.arg!("format=nv12,hwupload")
-      cmd.arg!("-c:v"); cmd.arg!(if is_hevc then "hevc_vaapi" else "h264_vaapi" end)
-      cmd.arg!("-bf"); cmd.arg!("0")
-    else
-      cmd.arg!("-vf"); cmd.arg!("format=yuv420p")
-      cmd.arg!("-c:v"); cmd.arg!(if is_hevc then "libx265" else "libx264" end)
-      cmd.arg!("-preset"); cmd.arg!("ultrafast"); cmd.arg!("-tune"); cmd.arg!("zerolatency")
-      cmd.arg!("-bf"); cmd.arg!("0")
-      if !is_hevc
-        cmd.arg!("-x264-params"); cmd.arg!("repeat-headers=1:annexb=1")
-      end
-    end
-    cmd.arg!("-g"); cmd.arg!("#{fps * 2_u16}")
-    cmd.arg!("-b:v"); cmd.arg!("#{kbps}k")
-    cmd.arg!("-maxrate"); cmd.arg!("#{(kbps * 3_u64) / 2_u64}k")
-    cmd.arg!("-bufsize"); cmd.arg!("#{kbps}k")
-    cmd.arg!("-flush_packets"); cmd.arg!("1")
-    cmd.arg!("-f"); cmd.arg!(if is_hevc then "hevc" else "h264" end); cmd.arg!("pipe:1")
     cmd.pipe_stdio!(true, true, false)
     match cmd.spawn!
     when Ok(ch) then Some(take ch)
@@ -383,33 +424,83 @@ impl FfmpegFallbackEncoder
     end
   end
 
-  pub def open(gpu_index: UInt32, w: UInt16, h: UInt16, fps: UInt16, codec: frame.VideoCodec, kbps: UInt64) -> FfmpegFallbackEncoder
+  pub def open_for_gpu(vendor_id: UInt32, render_node: StrView, w: UInt16, h: UInt16, fps: UInt16, codec: frame.VideoCodec, kbps: UInt64) -> FfmpegFallbackEncoder
     return FfmpegFallbackEncoder.empty if w < 256_u16 || h < 256_u16
     match codec
     when frame.VideoCodec::H264, frame.VideoCodec::Hevc then ()
     when _                                              then return FfmpegFallbackEncoder.empty
     end
-    match probe_vaapi_render_node(gpu_index)
-    when Some(rnode)
-      match FfmpegFallbackEncoder.spawn_proc(true, rnode, w, h, fps, codec, kbps)
+    if vram.vendor_supports_vaapi?(vendor_id) && render_node.byte_len > 0
+      match FfmpegFallbackEncoder.spawn_proc(true, vendor_id, render_node, w, h, fps, codec, kbps)
       when Some(ch)
         return FfmpegFallbackEncoder.new(
-          child: Some(take ch), use_vaapi: true, render_node: rnode, width: w, height: h,
-          fps: fps, codec: codec, bitrate_kbps: kbps, frames_sent: 0_u64, pack_buf: Array[UInt8].new
+          child: Some(take ch), use_vaapi: true, vendor_id: vendor_id, render_node: render_node.to_string,
+          width: w, height: h, fps: fps, codec: codec, bitrate_kbps: kbps,
+          frames_sent: 0_u64, pack_buf: Array[UInt8].new
         )
       when None then ()
       end
-    when None then ()
     end
-    match FfmpegFallbackEncoder.spawn_proc(false, "", w, h, fps, codec, kbps)
+    match FfmpegFallbackEncoder.spawn_proc(false, vendor_id, "", w, h, fps, codec, kbps)
     when Some(ch)
       FfmpegFallbackEncoder.new(
-        child: Some(take ch), use_vaapi: false, render_node: "", width: w, height: h,
-        fps: fps, codec: codec, bitrate_kbps: kbps, frames_sent: 0_u64, pack_buf: Array[UInt8].new
+        child: Some(take ch), use_vaapi: false, vendor_id: vendor_id, render_node: "",
+        width: w, height: h, fps: fps, codec: codec, bitrate_kbps: kbps,
+        frames_sent: 0_u64, pack_buf: Array[UInt8].new
       )
     when None
       FfmpegFallbackEncoder.empty
     end
+  end
+
+  pub def open(gpu_index: UInt32, w: UInt16, h: UInt16, fps: UInt16, codec: frame.VideoCodec, kbps: UInt64) -> FfmpegFallbackEncoder
+    (vid, rnode) = probe_gpu_vendor_and_node(gpu_index)
+    FfmpegFallbackEncoder.open_for_gpu(vid, rnode, w, h, fps, codec, kbps)
+  end
+
+  def prepare_bgra_ptr!(src_ptr: RawPtr, stride: UInt32, is_rgba: Bool) -> RawPtr
+    row_bytes = @width.to_u64 * 4_u64
+    h_u64 = @height.to_u64
+    s_stride = stride.to_u64
+    return src_ptr if !is_rgba && s_stride == row_bytes
+    total = row_bytes * h_u64
+    if @pack_buf.size < total then @pack_buf = abi.alloc_zero_buf(total) end
+    rb_mask = u8x16.from_array([2_u8, 1_u8, 0_u8, 3_u8, 6_u8, 5_u8, 4_u8, 7_u8, 10_u8, 9_u8, 8_u8, 11_u8, 14_u8, 13_u8, 12_u8, 15_u8])
+    for y in 0_u64...h_u64
+      trusted(reason: "pack/swizzle verified frame row for ffmpeg VAAPI/x264 pipe") do
+        sr = ffi.ptr_add(src_ptr, y * s_stride)
+        dr = ffi.ptr_add(@pack_buf.as_mut_ptr, y * row_bytes)
+        if !is_rgba
+          ffi.memmove!(dr, sr, row_bytes)
+        else
+          mut bx: UInt64 = 0_u64
+          while bx + 16_u64 <= row_bytes
+            u8x16.load(sr, bx.to_i64).shuffle(rb_mask).store!(dr, bx.to_i64)
+            bx += 16_u64
+          end
+          while bx + 4_u64 <= row_bytes
+            px = ffi.read_u32(sr, bx)
+            ffi.write_u32!(dr, bx, (px & 0xFF00_FF00_u32) | ((px & 0x00FF_0000_u32) >> 16_u32) | ((px & 0x0000_00FF_u32) << 16_u32))
+            bx += 4_u64
+          end
+        end
+      end
+    end
+    @pack_buf.as_ptr
+  end
+
+  def encode_via_active_pipe!(send_ptr: RawPtr, total: UInt64) -> Array[UInt8]
+    mut in_fd: Int32 = -1_i32
+    mut out_fd: Int32 = -1_i32
+    match @child
+    when Some(ch) then in_fd = ch.stdin_fd; out_fd = ch.stdout_fd
+    when None     then return Array[UInt8].new
+    end
+    if !write_all_pipe_fd(in_fd, send_ptr, total)
+      return Array[UInt8].new
+    end
+    @frames_sent += 1_u64
+    read_annexb_au_pipe(out_fd, abi.nvenc_bitstream_buf_cap(@width, @height))
   end
 
   pub def encode_raw_ptr!(src_ptr: RawPtr, stride: UInt32, src_byte_len: UInt64, is_rgba: Bool, force_idr: Bool) -> Option[EncodedVideoOutput]
@@ -417,53 +508,24 @@ impl FfmpegFallbackEncoder
     return None if !abi.nvenc_frame_buffer_ok?(@width, @height, stride, src_byte_len)
     if force_idr && @frames_sent > 0_u64
       self.close!
-      @child = FfmpegFallbackEncoder.spawn_proc(@use_vaapi, @render_node, @width, @height, @fps, @codec, @bitrate_kbps)
-      @frames_sent = 0_u64
+      @child = FfmpegFallbackEncoder.spawn_proc(@use_vaapi, @vendor_id, @render_node, @width, @height, @fps, @codec, @bitrate_kbps)
       return None if @child.none?
     end
     t0 = time.monotonic_ns
-    row_bytes = @width.to_u64 * 4_u64
-    h_u64 = @height.to_u64
-    total = row_bytes * h_u64
-    s_stride = stride.to_u64
-    mut send_ptr = src_ptr
-    if is_rgba || s_stride != row_bytes
-      if @pack_buf.size < total then @pack_buf = abi.alloc_zero_buf(total) end
-      rb_mask = u8x16.from_array([2_u8, 1_u8, 0_u8, 3_u8, 6_u8, 5_u8, 4_u8, 7_u8, 10_u8, 9_u8, 8_u8, 11_u8, 14_u8, 13_u8, 12_u8, 15_u8])
-      for y in 0_u64...h_u64
-        trusted(reason: "pack/swizzle verified frame row for ffmpeg VAAPI/x264 pipe") do
-          sr = ffi.ptr_add(src_ptr, y * s_stride)
-          dr = ffi.ptr_add(@pack_buf.as_mut_ptr, y * row_bytes)
-          if !is_rgba
-            ffi.memmove!(dr, sr, row_bytes)
-          else
-            mut bx: UInt64 = 0_u64
-            while bx + 16_u64 <= row_bytes
-              u8x16.load(sr, bx.to_i64).shuffle(rb_mask).store!(dr, bx.to_i64)
-              bx += 16_u64
-            end
-            while bx + 4_u64 <= row_bytes
-              px = ffi.read_u32(sr, bx)
-              ffi.write_u32!(dr, bx, (px & 0xFF00_FF00_u32) | ((px & 0x00FF_0000_u32) >> 16_u32) | ((px & 0x0000_00FF_u32) << 16_u32))
-              bx += 4_u64
-            end
-          end
-        end
-      end
-      send_ptr = @pack_buf.as_ptr
-    end
-    mut in_fd: Int32 = -1_i32
-    mut out_fd: Int32 = -1_i32
-    match @child
-    when Some(ch) then in_fd = ch.stdin_fd; out_fd = ch.stdout_fd
-    when None     then return None
-    end
-    if !write_all_pipe_fd(in_fd, send_ptr, total)
+    total = @width.to_u64 * @height.to_u64 * 4_u64
+    send_ptr = self.prepare_bgra_ptr!(src_ptr, stride, is_rgba)
+    mut au = self.encode_via_active_pipe!(send_ptr, total)
+    if au.size == 0_u64 && @use_vaapi
+      # Post-spawn VA-API init failure (missing driver/renderD perms): auto-downgrade to SW libx264/libx265!
+      dtrace.log_error_ctx("vaapi", "VA-API pipe failed on #{@render_node}; downgrading to software encoder")
       self.close!
-      return None
+      @use_vaapi = false
+      @render_node = ""
+      @child = FfmpegFallbackEncoder.spawn_proc(false, @vendor_id, "", @width, @height, @fps, @codec, @bitrate_kbps)
+      if @child.some?
+        au = self.encode_via_active_pipe!(send_ptr, total)
+      end
     end
-    @frames_sent += 1_u64
-    au = read_annexb_au_pipe(out_fd, abi.nvenc_bitstream_buf_cap(@width, @height))
     if au.size == 0_u64
       self.close!
       return None

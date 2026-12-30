@@ -11,6 +11,7 @@ import std.os.time as time
 import infinigpu_proto.frame as frame
 import infinigpu_proto.debug_trace as dtrace
 import hw_ffi as hw
+import gpu_discovery as gpudisc
 import nvenc_abi as abi
 import nvenc_cuda_interop as interop
 
@@ -714,10 +715,21 @@ end
 # Unified Multi-Vendor Live Video Encoder (Hardware NVENC -> VA-API/x264 -> Fallback)
 # ============================================================================
 
+# Verified hybrid multi-GPU vendor gate: never invoke CUDA/NVENC on AMD (0x1002) or Intel (0x8086) GPUs.
+pub verified total def should_try_nvenc_for_vendor?(vendor_id: UInt32) -> res: Bool
+  ensures res == (vendor_id == 0x10DE_u32 || vendor_id == 0_u32)
+  ensures (vendor_id == 0x1002_u32 ==> !res)
+  ensures (vendor_id == 0x8086_u32 ==> !res)
+
+  vendor_id == 0x10DE_u32 || vendor_id == 0_u32
+end
+
 pub struct LiveVideoEncoder
   nvenc: NvencSession
   ffmpeg: interop.FfmpegFallbackEncoder
   gpu_index: UInt32
+  vendor_id: UInt32
+  render_node: String
   codec: frame.VideoCodec
   width: UInt16
   height: UInt16
@@ -727,35 +739,63 @@ pub struct LiveVideoEncoder
 end
 
 impl LiveVideoEncoder
-  pub def create(gpu_index: UInt32, width: UInt16, height: UInt16, fps: UInt16, codec: frame.VideoCodec, bitrate_kbps: UInt64) -> LiveVideoEncoder
+  pub def create_for_gpu(
+    gpu_index: UInt32,
+    vendor_id: UInt32,
+    render_node: StrView,
+    width: UInt16,
+    height: UInt16,
+    fps: UInt16,
+    codec: frame.VideoCodec,
+    bitrate_kbps: UInt64
+  ) -> LiveVideoEncoder
     w = abi.nvenc_align_dim(width, abi.NVENC_MAX_WIDTH)
     h = abi.nvenc_align_dim(height, abi.NVENC_MAX_HEIGHT)
     eff_fps = if fps < 1_u16 then 60_u16 elsif fps > 240_u16 then 240_u16 else fps end
     eff_kbps = abi.nvenc_clamp_bitrate_kbps(bitrate_kbps)
     match codec
     when frame.VideoCodec::H264, frame.VideoCodec::Hevc
-      match NvencSession.open(gpu_index, w, h, eff_fps, codec, eff_kbps)
-      when Ok(sess)
-        LiveVideoEncoder.new(
-          nvenc: take sess, ffmpeg: interop.FfmpegFallbackEncoder.empty,
-          gpu_index: gpu_index, codec: codec, width: w, height: h, fps: eff_fps,
-          bitrate_kbps: eff_kbps, using_nvenc: true
-        )
-      when Err(_)
-        ff = interop.FfmpegFallbackEncoder.open(gpu_index, w, h, eff_fps, codec, eff_kbps)
-        LiveVideoEncoder.new(
-          nvenc: NvencSession.empty, ffmpeg: take ff,
-          gpu_index: gpu_index, codec: codec, width: w, height: h, fps: eff_fps,
-          bitrate_kbps: eff_kbps, using_nvenc: false
-        )
+      if should_try_nvenc_for_vendor?(vendor_id)
+        match NvencSession.open(gpu_index, w, h, eff_fps, codec, eff_kbps)
+        when Ok(sess)
+          return LiveVideoEncoder.new(
+            nvenc: take sess, ffmpeg: interop.FfmpegFallbackEncoder.empty,
+            gpu_index: gpu_index, vendor_id: vendor_id, render_node: render_node.to_string,
+            codec: codec, width: w, height: h, fps: eff_fps,
+            bitrate_kbps: eff_kbps, using_nvenc: true
+          )
+        when Err(_) then ()
+        end
       end
+      ff = interop.FfmpegFallbackEncoder.open_for_gpu(vendor_id, render_node, w, h, eff_fps, codec, eff_kbps)
+      LiveVideoEncoder.new(
+        nvenc: NvencSession.empty, ffmpeg: take ff,
+        gpu_index: gpu_index, vendor_id: vendor_id, render_node: render_node.to_string,
+        codec: codec, width: w, height: h, fps: eff_fps,
+        bitrate_kbps: eff_kbps, using_nvenc: false
+      )
     when _
       LiveVideoEncoder.new(
         nvenc: NvencSession.empty, ffmpeg: interop.FfmpegFallbackEncoder.empty,
-        gpu_index: gpu_index, codec: codec, width: w, height: h, fps: eff_fps,
+        gpu_index: gpu_index, vendor_id: vendor_id, render_node: render_node.to_string,
+        codec: codec, width: w, height: h, fps: eff_fps,
         bitrate_kbps: eff_kbps, using_nvenc: false
       )
     end
+  end
+
+  pub def create(gpu_index: UInt32, width: UInt16, height: UInt16, fps: UInt16, codec: frame.VideoCodec, bitrate_kbps: UInt64) -> LiveVideoEncoder
+    mut vid: UInt32 = 0_u32
+    mut rnode = String.new
+    gpus = gpudisc.discover_host_gpus
+    for i in 0_u64...gpus.size
+      if gpus[i.to_i64].gpu_index == gpu_index
+        vid = gpus[i.to_i64].vendor_id
+        rnode = gpus[i.to_i64].render_node.clone
+        break
+      end
+    end
+    LiveVideoEncoder.create_for_gpu(gpu_index, vid, rnode, width, height, fps, codec, bitrate_kbps)
   end
 
   pub def using_nvenc? -> Bool = @using_nvenc
@@ -800,14 +840,17 @@ impl LiveVideoEncoder
     @nvenc.close!; @ffmpeg.close!; @using_nvenc = false
     match @codec
     when frame.VideoCodec::H264, frame.VideoCodec::Hevc
-      match NvencSession.open(@gpu_index, w, h, @fps, @codec, @bitrate_kbps)
-      when Ok(sess)
-        @nvenc = take sess; @using_nvenc = true
-        if was_bound then _ = @nvenc.bind_thread_ctx! end
-        if !ffi.null?(prev_pin_ptr) && prev_pin_len >= 4096_u64 then _ = @nvenc.register_host_region!(prev_pin_ptr, prev_pin_len) end
-      when Err(_)
-        @ffmpeg = interop.FfmpegFallbackEncoder.open(@gpu_index, w, h, @fps, @codec, @bitrate_kbps)
+      if should_try_nvenc_for_vendor?(@vendor_id)
+        match NvencSession.open(@gpu_index, w, h, @fps, @codec, @bitrate_kbps)
+        when Ok(sess)
+          @nvenc = take sess; @using_nvenc = true
+          if was_bound then _ = @nvenc.bind_thread_ctx! end
+          if !ffi.null?(prev_pin_ptr) && prev_pin_len >= 4096_u64 then _ = @nvenc.register_host_region!(prev_pin_ptr, prev_pin_len) end
+          return
+        when Err(_) then ()
+        end
       end
+      @ffmpeg = interop.FfmpegFallbackEncoder.open_for_gpu(@vendor_id, @render_node, w, h, @fps, @codec, @bitrate_kbps)
     when _ then ()
     end
   end

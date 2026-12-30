@@ -127,8 +127,8 @@ pub verified total def host_negotiated_abr_step(
 end
 
 # 4. DMA-BUF staging memory preference & Y-orientation readback theorem:
-#    `HOST_VISIBLE | HOST_COHERENT | HOST_CACHED` (tier 3) strictly outranks uncached
-#    `HOST_VISIBLE | HOST_COHERENT` (tier 2), and row mapping stays inside `[0, height)`.
+#    `HOST_VISIBLE | HOST_COHERENT | HOST_CACHED` (tier 3) > Intel non-LLC `HOST_VISIBLE | HOST_CACHED` (tier 2)
+#    > uncached `HOST_VISIBLE | HOST_COHERENT` (tier 1), and row mapping stays inside `[0, height)`.
 pub verified total def host_dmabuf_readback_verified(
   row: UInt64,
   height: UInt64,
@@ -140,10 +140,11 @@ pub verified total def host_dmabuf_readback_verified(
   ensures  (!y0_top ==> res == row)
 
   cached_tier = hw.memory_type_tier(0x0E_u32, true)
+  intel_cached_tier = hw.memory_type_tier(0x0A_u32, true)
   uncached_tier = hw.memory_type_tier(0x06_u32, true)
   flip = hw.dmabuf_flip_y?(y0_top)
   mapped = hw.dmabuf_src_row(row, height, flip)
-  if cached_tier > uncached_tier
+  if cached_tier > intel_cached_tier && intel_cached_tier > uncached_tier
     mapped
   else
     0_u64

@@ -29,8 +29,9 @@ pub const VK_MEM_DEVICE_LOCAL: UInt32 = 0x01_u32
 pub const VK_MEM_HOST_VISIBLE: UInt32 = 0x02_u32
 pub const VK_MEM_HOST_COHERENT: UInt32 = 0x04_u32
 pub const VK_MEM_HOST_CACHED: UInt32 = 0x08_u32
-pub const VK_MEM_STAGING_IDEAL: UInt32 = 0x0E_u32   # HOST_VISIBLE | HOST_COHERENT | HOST_CACHED
-pub const VK_MEM_STAGING_FALLBACK: UInt32 = 0x06_u32 # HOST_VISIBLE | HOST_COHERENT
+pub const VK_MEM_STAGING_IDEAL: UInt32 = 0x0E_u32              # HOST_VISIBLE | HOST_COHERENT | HOST_CACHED
+pub const VK_MEM_STAGING_CACHED_NONCOHERENT: UInt32 = 0x0A_u32 # HOST_VISIBLE | HOST_CACHED (Intel non-LLC iGPUs)
+pub const VK_MEM_STAGING_FALLBACK: UInt32 = 0x06_u32           # HOST_VISIBLE | HOST_COHERENT (uncached WC)
 
 # Hyperion HFB0 & HAU0 SHM header constants
 pub const HFB0_MAGIC: UInt32 = 0x4846_4230_u32
@@ -88,14 +89,20 @@ pub verified total def dmabuf_src_row(row: UInt64, height: UInt64, flip_y: Bool)
   end
 end
 
-# Prefers HOST_VISIBLE|HOST_COHERENT|HOST_CACHED (0x0E) over uncached HOST_VISIBLE|HOST_COHERENT (0x06).
+# Prefers HOST_VISIBLE|HOST_COHERENT|HOST_CACHED (0x0E -> 3), then Intel non-LLC
+# HOST_VISIBLE|HOST_CACHED (0x0A -> 2, 10-30x faster than WC), then uncached WC (0x06 -> 1).
 pub verified total def memory_type_tier(flags: UInt32, type_bit_ok: Bool) -> res: Int64
-  ensures res >= 0 && res <= 2
+  ensures res >= 0 && res <= 3
   ensures (!type_bit_ok ==> res == 0)
+  ensures (type_bit_ok && (flags & 0x0E_u32) == 0x0E_u32 ==> res == 3)
+  ensures (type_bit_ok && (flags & 0x0E_u32) != 0x0E_u32 && (flags & 0x0A_u32) == 0x0A_u32 ==> res == 2)
+  ensures (type_bit_ok && (flags & 0x0E_u32) != 0x0E_u32 && (flags & 0x0A_u32) != 0x0A_u32 && (flags & 0x06_u32) == 0x06_u32 ==> res == 1)
 
   if !type_bit_ok
     0
   elsif (flags & 0x0E_u32) == 0x0E_u32
+    3
+  elsif (flags & 0x0A_u32) == 0x0A_u32
     2
   elsif (flags & 0x06_u32) == 0x06_u32
     1
@@ -130,21 +137,24 @@ pub verified total def select_staging_tier_best(tiers: FixedArray[Int64, 8], cou
   requires count >= 0 && count <= 8
   ensures  res >= -1 && res < count
 
-  mut fallback: Int64 = -1
+  mut best_idx: Int64 = -1
+  mut best_tier: Int64 = 0
   mut i: Int64 = 0
   while i < count
     invariant i >= 0 && i <= count
-    invariant fallback >= -1 && fallback < i
+    invariant best_idx >= -1 && best_idx < i
     decreases count - i
 
-    if tiers[i] == 2
+    t = tiers[i]
+    if t == 3
       return i
-    elsif tiers[i] == 1 && fallback < 0
-      fallback = i
+    elsif t > best_tier && t <= 3
+      best_tier = t
+      best_idx = i
     end
     i += 1
   end
-  fallback
+  best_idx
 end
 
 pub verified total def dmabuf_copy_bytes_verified(width: UInt16, height: UInt16) -> res: UInt64
@@ -210,19 +220,21 @@ pub struct StagingSelection
 end
 
 pub def select_staging_memory_type(mem_flags: Array[UInt32], type_bits: UInt32) -> Option[StagingSelection]
-  mut fallback_idx: Int64 = -1
+  mut best_idx: Int64 = -1
+  mut best_tier: Int64 = 0
   limit = if mem_flags.size.to_i64 < 32 then mem_flags.size.to_i64 else 32 end
   for i in 0...limit
     bit_ok = ((type_bits >> i.to_u32) & 1_u32) != 0_u32
     tier = memory_type_tier(mem_flags[i], bit_ok)
-    if tier == 2
+    if tier == 3
       return Some(StagingSelection.new(mem_type_index: i, is_cached: true))
-    elsif tier == 1 && fallback_idx < 0
-      fallback_idx = i
+    elsif tier > best_tier
+      best_tier = tier
+      best_idx = i
     end
   end
-  if fallback_idx >= 0
-    Some(StagingSelection.new(mem_type_index: fallback_idx, is_cached: false))
+  if best_idx >= 0
+    Some(StagingSelection.new(mem_type_index: best_idx, is_cached: best_tier >= 2))
   else
     None
   end

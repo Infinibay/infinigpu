@@ -906,11 +906,14 @@ def test_stream_modular_helpers_and_rx_wake_pipe!
   dc2 = sdisp.build_default_cursor_frame!(mut sess)
   assert(ml2.payload.size > 0_u64 && dc2.payload.size > 0_u64)
 
-  # 3. viewer_pipeline.capture_and_encode_live! direct unit check
+  # 3. viewer_pipeline.capture_and_encode_live! + create_for_gpu direct unit check
   mut pipe = vpipe.ViewerLivePipeline.create("vm-mod", 0_u32, 64_u16, 64_u16, 60_u16, frame.VideoCodec::RawBgra, 4000_u64, None)
   live_opt = pipe.capture_and_encode_live!(mut sess, now_s * 1_000_000_u64, 0_u64)
   assert(live_opt.some?)
   pipe.close!
+  mut pipe_amd = vpipe.ViewerLivePipeline.create_for_gpu("vm-mod", 1_u32, vram.PCI_VENDOR_AMD, "/dev/dri/renderD129", 64_u16, 64_u16, 60_u16, frame.VideoCodec::RawBgra, 4000_u64, None)
+  assert(!pipe_amd.using_nvenc?)
+  pipe_amd.close!
 
   # 4. stream_rx wake-pipe + send_gate_frame! + run_viewer_tcp_rx_loop! immediate clean exit
   (wr, ww) = srx.create_wake_pipe

@@ -1993,9 +1993,64 @@ def test_nvenc_abi_writers_and_interop!
   end
 end
 
+def args_contains?(args: Array[String], needle: StrView) -> Bool
+  for i in 0_u64...args.size
+    return true if args[i.to_i64] == needle
+  end
+  false
+end
+
+def test_multivendor_vaapi_fallback_and_hybrid_routing!
+  # 1. [P0-1] Verify exact VA-API low-latency args (Intel VDENC -low_power 1, AMD CBR/async_depth/idr_interval, libx265 repeat-headers)
+  intel_args = interop.build_ffmpeg_encoder_args(true, vram.PCI_VENDOR_INTEL, "/dev/dri/renderD129", 1280_u16, 720_u16, 60_u16, frame.VideoCodec::H264, 8000_u64)
+  assert(args_contains?(intel_args, "-vaapi_device") && args_contains?(intel_args, "/dev/dri/renderD129"))
+  assert(args_contains?(intel_args, "h264_vaapi") && args_contains?(intel_args, "-rc_mode") && args_contains?(intel_args, "CBR"))
+  assert(args_contains?(intel_args, "-async_depth") && args_contains?(intel_args, "-idr_interval") && args_contains?(intel_args, "-low_power"))
+
+  amd_args = interop.build_ffmpeg_encoder_args(true, vram.PCI_VENDOR_AMD, "/dev/dri/renderD128", 1920_u16, 1080_u16, 60_u16, frame.VideoCodec::Hevc, 12000_u64)
+  assert(args_contains?(amd_args, "hevc_vaapi") && args_contains?(amd_args, "-rc_mode") && args_contains?(amd_args, "-async_depth") && args_contains?(amd_args, "-idr_interval"))
+  assert(!args_contains?(amd_args, "-low_power"))
+
+  sw_hevc = interop.build_ffmpeg_encoder_args(false, 0_u32, "", 1280_u16, 720_u16, 60_u16, frame.VideoCodec::Hevc, 8000_u64)
+  assert(args_contains?(sw_hevc, "libx265") && args_contains?(sw_hevc, "-x265-params") && args_contains?(sw_hevc, "repeat-headers=1"))
+
+  sw_h264 = interop.build_ffmpeg_encoder_args(false, 0_u32, "", 1280_u16, 720_u16, 60_u16, frame.VideoCodec::H264, 8000_u64)
+  assert(args_contains?(sw_h264, "libx264") && args_contains?(sw_h264, "-x264-params") && args_contains?(sw_h264, "repeat-headers=1:annexb=1"))
+
+  # 2. [P0-1] Live VA-API post-spawn failure -> automatic downgrade to SW libx264 on frame 0!
+  mut bgra = hw.generate_test_frame_bgra(256_u16, 256_u16, 1_u64)
+  mut ff = interop.FfmpegFallbackEncoder.open_for_gpu(vram.PCI_VENDOR_INTEL, "/dev/dri/renderD_missing_999", 256_u16, 256_u16, 30_u16, frame.VideoCodec::H264, 2000_u64)
+  if ff.active?
+    assert(ff.use_vaapi)
+    match ff.encode_raw_ptr!(bgra.as_ptr, 256_u32 * 4_u32, bgra.size, false, true)
+    when Some(out)
+      assert(!ff.use_vaapi, "VA-API failure must auto-downgrade use_vaapi -> false")
+      assert(out.data.size > 64_u64, "downgraded SW encoder must emit real Annex-B H.264 bitstream, not 15B stub")
+      assert(out.data[0] == 0_u8 && out.data[1] == 0_u8)
+    when None
+      assert(false, "expected auto-downgraded SW ffmpeg H.264 frame")
+    end
+  end
+  ff.close!
+
+  # 3. [P2-1] Hybrid multi-GPU vendor routing: AMD/Intel GPUs NEVER invoke NVENC even on an NVIDIA host!
+  assert(nvenc.should_try_nvenc_for_vendor?(vram.PCI_VENDOR_NVIDIA))
+  assert(!nvenc.should_try_nvenc_for_vendor?(vram.PCI_VENDOR_AMD))
+  assert(!nvenc.should_try_nvenc_for_vendor?(vram.PCI_VENDOR_INTEL))
+  mut amd_enc = nvenc.LiveVideoEncoder.create_for_gpu(1_u32, vram.PCI_VENDOR_AMD, "/dev/dri/renderD_missing_999", 256_u16, 256_u16, 30_u16, frame.VideoCodec::H264, 2000_u64)
+  assert(!amd_enc.using_nvenc?, "AMD GPU must never hijack NVIDIA NVENC on a hybrid host")
+  amd_enc.resize!(320_u16, 256_u16)
+  assert(!amd_enc.using_nvenc?, "AMD GPU must stay off NVENC after resize!")
+  mut bgra2 = hw.generate_test_frame_bgra(320_u16, 256_u16, 2_u64)
+  enc_out = amd_enc.encode_raw_ptr!(bgra2.as_ptr, 320_u32 * 4_u32, bgra2.size, false, true, 1000_u64)
+  assert(enc_out.data.size > 16_u64 && !enc_out.used_nvenc)
+  amd_enc.close!
+end
+
 def main
   puts("=== InfiniGPU Host Phase 4: Pure-Demantoid Live NVENC & Capture Bridges Suite ===")
   test_nvenc_abi_writers_and_interop!
+  test_multivendor_vaapi_fallback_and_hybrid_routing!
   test_live_nvenc_h264_hevc_and_ffmpeg!
   test_live_hfb0_and_http_png_thumbnail!
   test_live_hau0_audio_spsc!

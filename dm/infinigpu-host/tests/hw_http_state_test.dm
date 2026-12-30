@@ -71,7 +71,8 @@ def test_hw_dmabuf_and_encoder!
   assert(!(hw.staging_buffer_reusable?(1920_u16, 1080_u16, 1280_u16, 720_u16)))
   test.eq!(hw.dmabuf_src_row(0_u64, 1080_u64, true), 1079_u64)
   test.eq!(hw.dmabuf_src_row(0_u64, 1080_u64, false), 0_u64)
-  test.eq!(hw.memory_type_tier(0x0E_u32, true), 2)
+  test.eq!(hw.memory_type_tier(0x0E_u32, true), 3)
+  test.eq!(hw.memory_type_tier(0x0A_u32, true), 2)
   test.eq!(hw.memory_type_tier(0x06_u32, true), 1)
   test.eq!(hw.memory_type_tier(0x02_u32, true), 0)
   test.eq!(hw.memory_type_tier(0x0E_u32, false), 0)
@@ -82,6 +83,18 @@ def test_hw_dmabuf_and_encoder!
   flags.push!(0x06_u32)
   flags.push!(0x0E_u32)
   match hw.select_staging_memory_type(flags, 0x03_u32)
+  when Some(sel)
+    test.eq!(sel.mem_type_index, 1)
+    assert(sel.is_cached)
+  when None
+    assert(false)
+  end
+
+  # Intel non-LLC iGPU: exposes 0x06 (WC) and 0x0A (cached non-coherent), no 0x0E -> must pick 0x0A!
+  mut intel_flags = Array[UInt32].new
+  intel_flags.push!(0x06_u32)
+  intel_flags.push!(0x0A_u32)
+  match hw.select_staging_memory_type(intel_flags, 0x03_u32)
   when Some(sel)
     test.eq!(sel.mem_type_index, 1)
     assert(sel.is_cached)
@@ -388,8 +401,19 @@ def test_control_http_and_live_tcp!
   assert(response_str.starts_with?("HTTP/1.1 200 OK\r\n"))
   assert(response_str.contains?(r#""status":"ok""#))
 
-  # Direct telemetry_json formatter verification
+  # Direct telemetry_json + multi-vendor GPU discovery & vendor_id lookup verification
   mut direct_st = hs.HostState.create(make_test_gpus, 512_u64, Some("http-sec".to_string), false)
+  test.eq!(direct_st.gpu_vendor_id(0_u32), vram.PCI_VENDOR_NVIDIA)
+  test.eq!(direct_st.gpu_vendor_id(1_u32), vram.PCI_VENDOR_AMD)
+  test.eq!(direct_st.gpu_vendor_id(99_u32), 0_u32)
+  assert(gpudisc.vk_device_is_hardware?(vram.VK_DEV_TYPE_DISCRETE))
+  assert(gpudisc.vk_device_is_hardware?(vram.VK_DEV_TYPE_INTEGRATED))
+  assert(!(gpudisc.vk_device_is_hardware?(vram.VK_DEV_TYPE_CPU)))
+  test.eq!(gpudisc.format_pci_bus_bdf(0_u32, 0x41_u32, 0_u32, 0_u32), "0000:41:00.0")
+  test.eq!(gpudisc.format_pci_bus_bdf(0_u32, 0x0A_u32, 0x1F_u32, 3_u32), "0000:0a:1f.3")
+  probed_gpus = gpudisc.discover_host_gpus
+  assert(probed_gpus.size >= 1_u64)
+  assert(probed_gpus[0].vram_total_mb >= 256_u64)
   h_json = telem.format_health_json(direct_st.gpus, 0_u64, 512_u64)
   assert(h_json.contains?(r#""status":"ok""#))
   t_json = telem.format_telemetry_json(direct_st.gpus, direct_st.sessions, direct_st.bridges, direct_st.encoder_stats, direct_st.helios_present)

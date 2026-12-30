@@ -746,7 +746,8 @@ pub def serve_tcp_connection_locked_peer!(
     _ = sauth.write_frame_tcp!(mut stream, sdisp.build_monitor_layout_frame!(mut sess))
     _ = sauth.write_frame_tcp!(mut stream, sdisp.build_default_cursor_frame!(mut sess))
     vm_id_tx = sess.vm_id.clone
-    gpu_idx = sess.gpu_index; init_w = sess.width; init_h = sess.height
+    gpu_idx = sess.gpu_index; gpu_vendor = sess.gpu_vendor_id; gpu_rnode = sess.render_node.clone
+    init_w = sess.width; init_h = sess.height
     tx_fps = sess.fps; tx_codec = sess.codec; init_kbps = sess.abr.current_kbps
     init_seq = sess.tx_seq; raw_fd = stream.fd
     dbus_dir = os.env_or("INFINIGPU_HOST_DBUS_DIR", "/tmp/infinigpu-dbus")
@@ -758,7 +759,7 @@ pub def serve_tcp_connection_locked_peer!(
     mut fb_path = "#{fb_dir}/#{vm_id_tx}.fb"; mut au_path = "#{fb_dir}/#{vm_id_tx}.audio"
     has_live_source = connect_viewer_media_sources!(vm_id_tx, rfb_addr_opt, run_dir, mut ctl, mut hfb0, mut hau0, mut rfb_opt, mut fb_path, mut au_path)
 
-    mut encoder = nvenc.LiveVideoEncoder.create(gpu_idx, init_w, init_h, tx_fps, tx_codec, init_kbps)
+    mut encoder = nvenc.LiveVideoEncoder.create_for_gpu(gpu_idx, gpu_vendor, gpu_rnode, init_w, init_h, tx_fps, tx_codec, init_kbps)
     used_nvenc = encoder.using_nvenc?; has_hfb0 = hfb0.active?; has_hau0 = hau0.active?; has_ctl = ctl.active?
     (wake_r, wake_w) = srx.create_wake_pipe
     shared_state.lock! do |mut st|
@@ -838,8 +839,8 @@ def run_tls_viewer_session!(
 )
   _ = sauth.write_frame_tls!(mut stream, sdisp.build_monitor_layout_frame!(mut sess))
   _ = sauth.write_frame_tls!(mut stream, sdisp.build_default_cursor_frame!(mut sess))
-  mut pipe = vpipe.ViewerLivePipeline.create(
-    sess.vm_id, sess.gpu_index, sess.width, sess.height, sess.fps, sess.codec, sess.abr.current_kbps, rfb_addr_opt
+  mut pipe = vpipe.ViewerLivePipeline.create_for_gpu(
+    sess.vm_id, sess.gpu_index, sess.gpu_vendor_id, sess.render_node, sess.width, sess.height, sess.fps, sess.codec, sess.abr.current_kbps, rfb_addr_opt
   )
   used_nvenc = pipe.using_nvenc?
   shared_state.lock! do |mut st| st.register_live_encoder!(used_nvenc) end

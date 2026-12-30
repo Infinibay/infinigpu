@@ -65,7 +65,26 @@ impl ViewerLivePipeline
     bitrate_kbps: UInt64,
     rfb_addr_opt: Option[String]
   ) -> ViewerLivePipeline
-    enc = nvenc.LiveVideoEncoder.create(gpu_index, width, height, fps, codec, bitrate_kbps)
+    ViewerLivePipeline.create_for_gpu(vm_id, gpu_index, 0_u32, "", width, height, fps, codec, bitrate_kbps, rfb_addr_opt)
+  end
+
+  pub def create_for_gpu(
+    vm_id: StrView,
+    gpu_index: UInt32,
+    gpu_vendor_id: UInt32,
+    render_node: StrView,
+    width: UInt16,
+    height: UInt16,
+    fps: UInt16,
+    codec: frame.VideoCodec,
+    bitrate_kbps: UInt64,
+    rfb_addr_opt: Option[String]
+  ) -> ViewerLivePipeline
+    enc = if gpu_vendor_id != 0_u32 || render_node.byte_len > 0
+      nvenc.LiveVideoEncoder.create_for_gpu(gpu_index, gpu_vendor_id, render_node, width, height, fps, codec, bitrate_kbps)
+    else
+      nvenc.LiveVideoEncoder.create(gpu_index, width, height, fps, codec, bitrate_kbps)
+    end
     dbus_dir = os.env_or("INFINIGPU_HOST_DBUS_DIR", "/tmp/infinigpu-dbus")
     fb_dir = os.env_or("INFINIBAY_HYPERION_FB_DIR", "/dev/shm/hyperion")
     run_dir = os.env_or("INFINIBAY_HYPERION_RUN_DIR", "/run/hyperion")

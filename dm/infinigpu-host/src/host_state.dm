@@ -624,6 +624,15 @@ impl HostState
     "/dev/dri/renderD128"
   end
 
+  pub def gpu_vendor_id(gpu_index: UInt32) -> UInt32
+    for i in 0...@gpus.size.to_i64
+      if @gpus[i].info.gpu_index == gpu_index
+        return @gpus[i].info.vendor_id
+      end
+    end
+    0_u32
+  end
+
   pub def health_json -> String
     telem.format_health_json(@gpus, @sessions.size, @host_vram_reserve_mb)
   end

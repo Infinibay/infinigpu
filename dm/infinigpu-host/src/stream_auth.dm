@@ -454,6 +454,7 @@ pub struct StreamSession
   vm_id: String
   client_kind: frame.ClientKind
   gpu_index: UInt32
+  gpu_vendor_id: UInt32
   gpu_name: String
   render_node: String
   codec: frame.VideoCodec
@@ -605,6 +606,7 @@ pub def authenticate_hello!(
   end
 
   gname = rec.gpu_name.clone
+  gvid = state.gpu_vendor_id(rec.gpu_index)
   rnode = state.gpu_render_node(rec.gpu_index)
   reconnect_tok: Option[String] = match hello.client_kind
   when frame.ClientKind::Viewer then Some(state.issue_session_token_at!(hello.vm_id, now_s))
@@ -613,7 +615,7 @@ pub def authenticate_hello!(
 
   sess = StreamSession.new(
     session_id: rec.session_id.clone, vm_id: rec.vm_id.clone, client_kind: hello.client_kind,
-    gpu_index: rec.gpu_index, gpu_name: gname.clone, render_node: rnode.clone,
+    gpu_index: rec.gpu_index, gpu_vendor_id: gvid, gpu_name: gname.clone, render_node: rnode.clone,
     codec: codec, width: w, height: h, fps: fps,
     vram_min_mb: rec.vram_min_mb, vram_max_mb: rec.vram_max_mb, vram_current_mb: rec.vram_current_mb,
     abr: abr_arb.AbrState.create(w, h, now_s * 1000_u64),
