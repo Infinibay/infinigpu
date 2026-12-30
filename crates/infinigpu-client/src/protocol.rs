@@ -100,7 +100,7 @@ pub enum ServerEvent {
 }
 
 const MAX_BULK_WRITE_QUEUE: usize = 8;
-const VIDEO_CHANNEL_CAPACITY: usize = 2;
+const VIDEO_CHANNEL_CAPACITY: usize = 64;
 const DROP_FEEDBACK_MIN_INTERVAL: Duration = Duration::from_millis(150);
 
 #[inline]
@@ -1189,9 +1189,9 @@ mod tests {
                 .write_to(&mut stream)
                 .unwrap();
 
-            // Blast 32 keyframes so the client reader thread blocks inside `tx.send(...)`
-            // on its capacity-8 sync_channel while nobody drains `rx`.
-            for i in 0..32u64 {
+            // Blast enough keyframes so the client reader thread blocks inside `tx.send(...)`
+            // on its bounded sync_channel while nobody drains `rx`.
+            for i in 0..(VIDEO_CHANNEL_CAPACITY as u64 + 16) {
                 let pkt = make_pkt(i + 1, true);
                 let frame = Frame::new(MsgType::VideoFrame, (i + 10) as u32, pkt.encode());
                 if frame.write_to(&mut stream).is_err() {

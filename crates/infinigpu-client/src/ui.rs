@@ -381,11 +381,11 @@ mod tests {
 
         buf.fill(0);
         draw_text(&mut buf, bw, bh, 0, 0, "Hi!", 0x00FF_FFFF, 1);
-        assert!(buf.iter().any(|&px| px == 0x00FF_FFFF));
+        assert!(buf.contains(&0x00FF_FFFF));
 
         buf.fill(0);
         draw_text_clipped(&mut buf, bw, bh, 0, 0, "VeryLongLabelText", 0x0000_FF00, 1, 24);
-        assert!(buf.iter().any(|&px| px == 0x0000_FF00));
+        assert!(buf.contains(&0x0000_FF00));
         // Tiny max_width (1 char) and zero max_width never panic
         draw_text_clipped(&mut buf, bw, bh, 0, 0, "Hello", 0x0000_FF00, 1, 6);
         draw_text_clipped(&mut buf, bw, bh, 0, 0, "Hello", 0x0000_FF00, 1, 0);

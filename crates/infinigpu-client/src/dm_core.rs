@@ -890,6 +890,32 @@ impl VideoJitterPacer {
     }
 
     /// Evaluates an incoming frame packet against verified dimension, jitter, and IDR invariants.
+    ///
+    /// For compressed inter-frame codecs (`H264`, `Hevc`, `Av1`), this NEVER returns
+    /// `PacerAction::DropStale` on `queue_depth >= 2` because skipping a compressed P-frame
+    /// corrupts the decoder's reference DPB for all subsequent frames until the next IDR.
+    /// Stale-frame dropping is only applied to intra-only `RawBgra` frames; compressed codecs
+    /// decode every packet in-order on the dedicated decoder thread and drop only at the
+    /// decoded BGRA presentation slot.
+    #[must_use]
+    pub fn on_packet_for_codec(
+        &mut self,
+        codec: VideoCodec,
+        width: u16,
+        height: u16,
+        timestamp_us: u64,
+        is_keyframe: bool,
+        queue_depth: u32,
+    ) -> PacerAction {
+        let effective_depth = if codec == VideoCodec::RawBgra {
+            queue_depth
+        } else {
+            0
+        };
+        self.on_packet(width, height, timestamp_us, is_keyframe, effective_depth)
+    }
+
+    /// Evaluates an incoming frame packet against verified dimension, jitter, and IDR invariants.
     #[must_use]
     pub fn on_packet(
         &mut self,
@@ -1170,8 +1196,21 @@ mod tests {
         assert_eq!(pacer.on_packet(0, 720, 0, true, 0), PacerAction::DropInvalid);
         assert_eq!(pacer.on_packet(1280, 720, 16_666, true, 0), PacerAction::Decode);
         assert_eq!(pacer.on_packet(1280, 720, 33_332, false, 0), PacerAction::Decode);
-        // Stale non-keyframe under backlog dropped; keyframe never dropped for backlog.
+        // Stale non-keyframe under backlog dropped for RawBgra; NEVER dropped for compressed codecs
+        // (dropping compressed P-frames breaks H.264/HEVC/AV1 reference DPB until next IDR).
         assert_eq!(pacer.on_packet(1280, 720, 50_000, false, 2), PacerAction::DropStale);
+        assert_eq!(
+            pacer.on_packet_for_codec(VideoCodec::H264, 1280, 720, 52_000, false, 10),
+            PacerAction::Decode
+        );
+        assert_eq!(
+            pacer.on_packet_for_codec(VideoCodec::Hevc, 1280, 720, 54_000, false, 10),
+            PacerAction::Decode
+        );
+        assert_eq!(
+            pacer.on_packet_for_codec(VideoCodec::RawBgra, 1280, 720, 56_000, false, 2),
+            PacerAction::DropStale
+        );
         assert_eq!(pacer.on_packet(1280, 720, 66_666, true, 5), PacerAction::Decode);
         // Dimension change on non-keyframe enters IDR recovery until keyframe arrives.
         assert_eq!(pacer.on_packet(1920, 1080, 83_332, false, 0), PacerAction::DropWaitIdr);

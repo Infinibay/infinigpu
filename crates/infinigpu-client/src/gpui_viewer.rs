@@ -466,6 +466,64 @@ struct GpuiViewer {
     session_finished: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct CanvasCursorPolicy {
+    hide_local_cursor: bool,
+    show_dom_cursor: bool,
+    use_default_arrow: bool,
+    enable_native_custom: bool,
+}
+
+/// Decides host-cursor visibility vs. guest cursor rendering over the VM video canvas.
+///
+/// - Over UI chrome (top bar, popovers) or while disconnected: always show the host OS arrow.
+/// - Connected over the VM canvas with a native Wayland custom cursor bitmap: show the native
+///   custom cursor (`hide_local_cursor = false`, `enable_native_custom = true`, `use_default_arrow = false`).
+/// - Connected over the VM canvas otherwise (Windows `viogpudo.sys` framebuffer cursor with no
+///   `CursorShapePacket`, hidden guest cursor, relative mouse grab, or DOM fallback cursor):
+///   HIDE the host OS cursor (`hide_local_cursor = true`, `use_default_arrow = false`) so the
+///   host arrow NEVER doubles up on top of the VM's own cursor.
+fn compute_canvas_cursor_policy(
+    connected: bool,
+    session_finished: bool,
+    over_ui: bool,
+    remote_cursor_visible: bool,
+    native_custom_cursor: bool,
+    has_dom_cursor_image: bool,
+    relative_mouse_grab: bool,
+) -> CanvasCursorPolicy {
+    if over_ui || !connected || session_finished {
+        return CanvasCursorPolicy {
+            hide_local_cursor: false,
+            show_dom_cursor: false,
+            use_default_arrow: true,
+            enable_native_custom: false,
+        };
+    }
+    if relative_mouse_grab {
+        return CanvasCursorPolicy {
+            hide_local_cursor: true,
+            show_dom_cursor: false,
+            use_default_arrow: false,
+            enable_native_custom: false,
+        };
+    }
+    if native_custom_cursor && remote_cursor_visible {
+        return CanvasCursorPolicy {
+            hide_local_cursor: false,
+            show_dom_cursor: false,
+            use_default_arrow: false,
+            enable_native_custom: true,
+        };
+    }
+    CanvasCursorPolicy {
+        hide_local_cursor: true,
+        show_dom_cursor: remote_cursor_visible && has_dom_cursor_image,
+        use_default_arrow: false,
+        enable_native_custom: false,
+    }
+}
+
 /// Replaces `slot` with `next` and queues any displaced `RenderImage` so the next `render()`
 /// calls `window.drop_image(...)` and frees its GPU texture atlas entry.
 fn replace_cursor_image(
@@ -2045,20 +2103,24 @@ impl GpuiViewer {
 
         let over_ui = self.cursor_over_bar || self.popover != ActivePopover::None;
         let native_cursor = self.grabber.has_native_custom_cursor();
-        self.grabber.set_custom_cursor_enabled(!over_ui && self.remote_cursor_visible);
-        let want_hidden = !over_ui
-            && (!self.remote_cursor_visible
-                || (self.grabber.is_mouse_active() && self.grabber.is_relative_mouse())
-                || (!native_cursor && self.remote_cursor_image.is_some()));
-        self.grabber.set_cursor_hidden(window, want_hidden);
+        let relative_grab = self.grabber.is_mouse_active() && self.grabber.is_relative_mouse();
+        let cursor_policy = compute_canvas_cursor_policy(
+            self.connected,
+            self.session_finished,
+            over_ui,
+            self.remote_cursor_visible,
+            native_cursor,
+            self.remote_cursor_image.is_some(),
+            relative_grab,
+        );
+        self.grabber
+            .set_custom_cursor_enabled(cursor_policy.enable_native_custom);
+        self.grabber
+            .set_cursor_hidden(window, cursor_policy.hide_local_cursor);
         // Zero-repaint hot path: only trigger a GPUI window redraw on mouse move when
-        // using the non-native DOM cursor fallback (NEVER when native OS cursor or default OS
-        // arrow is active!).
-        if !native_cursor
-            && self.remote_cursor_visible
-            && self.remote_cursor_image.is_some()
-            && want_hidden
-        {
+        // using the non-native DOM cursor fallback (NEVER when native OS cursor or
+        // guest framebuffer cursor is active!).
+        if cursor_policy.show_dom_cursor {
             cx.notify();
         }
 
@@ -4369,18 +4431,22 @@ impl Render for GpuiViewer {
             self.current_render_image.is_none() || !self.connected || self.session_finished;
         let over_ui = self.cursor_over_bar || self.popover != ActivePopover::None;
         let native_cursor = self.grabber.has_native_custom_cursor();
+        let relative_grab = self.grabber.is_mouse_active() && self.grabber.is_relative_mouse();
+        let cursor_policy = compute_canvas_cursor_policy(
+            self.connected,
+            self.session_finished,
+            over_ui,
+            self.remote_cursor_visible,
+            native_cursor,
+            self.remote_cursor_image.is_some(),
+            relative_grab,
+        );
         self.grabber
-            .set_custom_cursor_enabled(!over_ui && self.remote_cursor_visible);
-        let hide_local_cursor = !over_ui
-            && (!self.remote_cursor_visible
-                || (self.grabber.is_mouse_active() && self.grabber.is_relative_mouse())
-                || (!native_cursor && self.remote_cursor_image.is_some()));
-        let show_custom_cursor = !native_cursor
-            && self.remote_cursor_visible
-            && self.remote_cursor_image.is_some()
-            && hide_local_cursor
-            && !(self.grabber.is_mouse_active() && self.grabber.is_relative_mouse());
-        let use_default_arrow = over_ui || (!hide_local_cursor && !native_cursor);
+            .set_custom_cursor_enabled(cursor_policy.enable_native_custom);
+        self.grabber
+            .set_cursor_hidden(window, cursor_policy.hide_local_cursor);
+        let show_custom_cursor = cursor_policy.show_dom_cursor;
+        let use_default_arrow = cursor_policy.use_default_arrow;
         let cursor_top_offset = self.canvas_top_offset();
         let cursor_scale = {
             let vp = window.viewport_size();
@@ -4944,6 +5010,50 @@ mod tests {
 
         pending_drops.clear();
         assert!(pending_drops.is_empty());
+    }
+
+    #[test]
+    fn canvas_cursor_policy_prevents_double_cursor_on_windows_framebuffer_guests() {
+        // Windows 11 (`viogpudo.sys`): connected, over VM canvas, no CursorShapePacket received
+        // (`native_custom_cursor=false`, `has_dom_cursor_image=false`, `remote_cursor_visible=true`).
+        // Must HIDE host OS cursor so only the guest framebuffer cursor is visible!
+        let win11 = compute_canvas_cursor_policy(true, false, false, true, false, false, false);
+        assert!(win11.hide_local_cursor);
+        assert!(!win11.show_dom_cursor);
+        assert!(!win11.use_default_arrow);
+        assert!(!win11.enable_native_custom);
+
+        // Linux/Wayland guest with native custom cursor bitmap: show native custom cursor only.
+        let wl_custom = compute_canvas_cursor_policy(true, false, false, true, true, true, false);
+        assert!(!wl_custom.hide_local_cursor);
+        assert!(!wl_custom.show_dom_cursor);
+        assert!(!wl_custom.use_default_arrow);
+        assert!(wl_custom.enable_native_custom);
+
+        // Guest hides cursor (`remote_cursor_visible=false`): hide host cursor.
+        let hidden = compute_canvas_cursor_policy(true, false, false, false, true, true, false);
+        assert!(hidden.hide_local_cursor);
+        assert!(!hidden.show_dom_cursor);
+        assert!(!hidden.use_default_arrow);
+        assert!(!hidden.enable_native_custom);
+
+        // Hovering top bar / popover (`over_ui=true`): restore host OS arrow immediately.
+        let ui = compute_canvas_cursor_policy(true, false, true, true, true, true, false);
+        assert!(!ui.hide_local_cursor);
+        assert!(!ui.show_dom_cursor);
+        assert!(ui.use_default_arrow);
+        assert!(!ui.enable_native_custom);
+
+        // Disconnected or session finished: keep host OS arrow visible.
+        let disc = compute_canvas_cursor_policy(false, false, false, true, false, false, false);
+        assert!(!disc.hide_local_cursor);
+        assert!(disc.use_default_arrow);
+
+        // Non-native DOM cursor fallback: hide host cursor, draw DOM cursor.
+        let dom = compute_canvas_cursor_policy(true, false, false, true, false, true, false);
+        assert!(dom.hide_local_cursor);
+        assert!(dom.show_dom_cursor);
+        assert!(!dom.use_default_arrow);
     }
 
     #[test]

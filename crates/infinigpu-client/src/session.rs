@@ -385,6 +385,31 @@ fn report_preselected_usb_attach_error(
     )));
 }
 
+const DECODE_CHANNEL_CAPACITY: usize = 64;
+const IDR_REQUEST_MIN_INTERVAL: Duration = Duration::from_millis(150);
+
+enum DecodeJob {
+    Frame(infinigpu_proto::VideoFramePacket),
+    Reset,
+}
+
+fn send_immediate_idr_request(
+    writer: &ClientWriter,
+    last_sent: &mut Option<Instant>,
+    shared: &SharedGuiState,
+) {
+    if last_sent.is_some_and(|t| t.elapsed() < IDR_REQUEST_MIN_INTERVAL) {
+        return;
+    }
+    *last_sent = Some(Instant::now());
+    let fb = BitrateFeedback {
+        target_kbps: shared.target_bitrate_kbps.load(Ordering::Relaxed),
+        dropped_frames: 1,
+        rtt_us: shared.latest_rtt_us.load(Ordering::Relaxed),
+    };
+    let _ = writer.send_bitrate_feedback(&fb);
+}
+
 pub(crate) fn network_worker(
     mut cfg: ClientConfig,
     shared: Arc<SharedGuiState>,
@@ -425,6 +450,34 @@ pub(crate) fn network_worker(
         cb_sig(ViewerSignal::FrameReady);
     }));
 
+    // Dedicated video decoder thread so H.264/HEVC/AV1 decode + color conversion NEVER
+    // stalls network reads, Ping/Pong, CursorShape, Clipboard, or USB traffic.
+    let (decode_tx, decode_rx) = mpsc::sync_channel::<DecodeJob>(DECODE_CHANNEL_CAPACITY);
+    let dec_shared = Arc::clone(&shared);
+    let decoder_handle = thread::Builder::new()
+        .name("infinigpu-decoder".into())
+        .spawn(move || {
+            let mut last_err_idr_req: Option<Instant> = None;
+            while let Ok(job) = decode_rx.recv() {
+                match job {
+                    DecodeJob::Reset => {
+                        decoder.reset();
+                        last_err_idr_req = None;
+                    }
+                    DecodeJob::Frame(pkt) => {
+                        let (_, had_err) = decoder.decode_with_status(&pkt);
+                        if had_err {
+                            let writer = dec_shared.writer.lock().ok().and_then(|g| g.clone());
+                            if let Some(w) = writer {
+                                send_immediate_idr_request(&w, &mut last_err_idr_req, &dec_shared);
+                            }
+                        }
+                    }
+                }
+            }
+        })
+        .expect("failed to spawn infinigpu-decoder thread");
+
     let mut last_ack: Option<AuthAck> = None;
     let mut compute_report: Option<ComputeVerifyReport> = None;
     let mut final_error: Option<String> = None;
@@ -462,7 +515,7 @@ pub(crate) fn network_worker(
             Ok(c) => {
                 dm_telemetry.reset_backoff();
                 dm_pacer.reset();
-                decoder.reset();
+                let _ = decode_tx.send(DecodeJob::Reset);
                 if let Ok(mut err) = shared.last_error.lock() {
                     *err = None;
                 }
@@ -594,6 +647,8 @@ pub(crate) fn network_worker(
         let mut last_ping = Instant::now();
         let mut last_bitrate_feedback = Instant::now();
         let mut last_feedback_dropped: u64 = 0;
+        let mut decoder_need_keyframe = false;
+        let mut last_idr_request: Option<Instant> = None;
 
         loop {
             if stop_flag.load(Ordering::Relaxed) {
@@ -703,7 +758,8 @@ pub(crate) fn network_worker(
                     shared.encode_us.store(pkt.encode_us, Ordering::Relaxed);
                     shared.codec_id.store(pkt.codec as u8, Ordering::Relaxed);
                     let _ = dm_telemetry.record_encode_us(pkt.encode_us);
-                    let pacer_action = dm_pacer.on_packet(
+                    let pacer_action = dm_pacer.on_packet_for_codec(
+                        pkt.codec,
                         pkt.width,
                         pkt.height,
                         pkt.timestamp_us,
@@ -719,8 +775,32 @@ pub(crate) fn network_worker(
                     if let Ok(mut sz) = shared.stream_size.lock() {
                         *sz = (pkt.width, pkt.height);
                     }
-                    if pacer_action == crate::dm_core::PacerAction::Decode {
-                        let _ = decoder.decode(&pkt);
+                    match pacer_action {
+                        crate::dm_core::PacerAction::Decode => {
+                            if pkt.is_keyframe || pkt.codec == VideoCodec::RawBgra {
+                                decoder_need_keyframe = false;
+                                let _ = decode_tx.send(DecodeJob::Frame(pkt));
+                            } else if decoder_need_keyframe {
+                                conn.dropped_frames.fetch_add(1, Ordering::Relaxed);
+                            } else if let Err(mpsc::TrySendError::Full(_)) =
+                                decode_tx.try_send(DecodeJob::Frame(pkt))
+                            {
+                                // Catastrophic 64-frame decode backlog (> 1s behind): request immediate IDR.
+                                decoder_need_keyframe = true;
+                                conn.dropped_frames.fetch_add(1, Ordering::Relaxed);
+                                send_immediate_idr_request(
+                                    &conn.writer,
+                                    &mut last_idr_request,
+                                    &shared,
+                                );
+                            }
+                        }
+                        crate::dm_core::PacerAction::DropWaitIdr => {
+                            conn.dropped_frames.fetch_add(1, Ordering::Relaxed);
+                            send_immediate_idr_request(&conn.writer, &mut last_idr_request, &shared);
+                        }
+                        crate::dm_core::PacerAction::DropStale
+                        | crate::dm_core::PacerAction::DropInvalid => {}
                     }
                     if let Some(limit) = cfg.target_frames {
                         if frames_now >= limit {
@@ -889,6 +969,9 @@ pub(crate) fn network_worker(
             }
         }
     }
+
+    drop(decode_tx);
+    let _ = decoder_handle.join();
 
     if let Ok(mut w) = shared.writer.lock() {
         *w = None;
