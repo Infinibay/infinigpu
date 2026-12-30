@@ -15,6 +15,7 @@ import infinigpu_proto.auth_uri as auth_uri
 
 import video_decoder as vdec
 import headless_diag_io as dio
+import headless_diag_usb as diag_usb
 
 pub const DIAG_DEFAULT_PORT: UInt16 = 9443_u16
 pub const DIAG_DEFAULT_FRAMES: UInt32 = 10_u32
@@ -120,6 +121,8 @@ pub struct DiagOptions
   insecure_plaintext: Bool
   tls_skip_verify: Bool
   probe_input: Bool
+  usb_probe: Bool
+  usb_slot: UInt8
 end
 
 impl DiagOptions
@@ -127,7 +130,8 @@ impl DiagOptions
     DiagOptions.new(
       host: "127.0.0.1".to_string, port: DIAG_DEFAULT_PORT, vm_id: "".to_string, ticket: "".to_string,
       frames: DIAG_DEFAULT_FRAMES, timeout_ms: DIAG_DEFAULT_TIMEOUT_MS,
-      tls: false, insecure_plaintext: false, tls_skip_verify: false, probe_input: false
+      tls: false, insecure_plaintext: false, tls_skip_verify: false, probe_input: false,
+      usb_probe: false, usb_slot: diag_usb.DIAG_DEFAULT_USB_SLOT
     )
   end
 end
@@ -160,6 +164,15 @@ pub struct DiagReport
   audio_packets: UInt64
   cursor_updates: UInt64
   input_probe_sent: Bool
+  usb_probe_attempted: Bool
+  usb_slot: UInt8
+  usb_attach_ok: Bool
+  usb_attach_error: String
+  usb_hello_ok: Bool
+  usb_descriptor_ok: Bool
+  usb_rtt_ms: Option[Float64]
+  usb_detach_ok: Bool
+  usb_failure_stage: String
   elapsed_ms: Int64
 end
 
@@ -197,6 +210,11 @@ def apply_diag_kv!(mut opts: DiagOptions, key: StrView, val: StrView)
     when Some(ms) then opts.timeout_ms = diag_clamp_timeout_ms(ms)
     when None     then ()
     end
+  elsif key == "--usb-slot"
+    match parse_pos_i64(val)
+    when Some(sl) then opts.usb_slot = diag_usb.diag_clamp_usb_slot(sl)
+    when None     then ()
+    end
   end
 end
 
@@ -214,7 +232,9 @@ pub def parse_diag_args(argv: Array[String]) -> DiagOptions
       opts.tls_skip_verify = true
     elsif a == "--probe-input"
       opts.probe_input = true
-    elsif a == "--host" || a == "--port" || a == "--vm" || a == "--ticket" || a == "--frames" || a == "--timeout-ms"
+    elsif a == "--usb-probe"
+      opts.usb_probe = true
+    elsif a == "--host" || a == "--port" || a == "--vm" || a == "--ticket" || a == "--frames" || a == "--timeout-ms" || a == "--usb-slot"
       if i + 1 < n
         apply_diag_kv!(mut opts, a, argv[i + 1])
         i += 1
@@ -371,6 +391,18 @@ impl DiagReport
     jb.kv_i64!("audio_packets", @audio_packets.to_i64)
     jb.kv_i64!("cursor_updates", @cursor_updates.to_i64)
     jb.kv_bool!("input_probe_sent", @input_probe_sent)
+    jb.kv_bool!("usb_probe_attempted", @usb_probe_attempted)
+    jb.kv_i64!("usb_slot", @usb_slot.to_i64)
+    jb.kv_bool!("usb_attach_ok", @usb_attach_ok)
+    jb.kv_str!("usb_attach_error", @usb_attach_error)
+    jb.kv_bool!("usb_hello_ok", @usb_hello_ok)
+    jb.kv_bool!("usb_descriptor_ok", @usb_descriptor_ok)
+    match @usb_rtt_ms
+    when Some(urtt) then jb.kv_f64!("usb_rtt_ms", urtt)
+    when None       then jb.kv_null!("usb_rtt_ms")
+    end
+    jb.kv_bool!("usb_detach_ok", @usb_detach_ok)
+    jb.kv_str!("usb_failure_stage", @usb_failure_stage)
     jb.kv_i64!("elapsed_ms", @elapsed_ms)
     jb.finish_object!
   end
@@ -388,7 +420,7 @@ def bytes_to_str(data: Array[UInt8]) -> String
   s
 end
 
-def empty_report(client_ver: StrView, use_tls: Bool) -> DiagReport
+def empty_report(client_ver: StrView, use_tls: Bool, usb_slot: UInt8) -> DiagReport
   DiagReport.new(
     status: "fail".to_string, exit_code: EXIT_FAIL, client_version: client_ver.to_string,
     protocol_version_client: frame.PROTOCOL_VERSION, protocol_version_server: None,
@@ -397,7 +429,12 @@ def empty_report(client_ver: StrView, use_tls: Bool) -> DiagReport
     negotiated_fps: 0_u16, ping_rtt_ms: None, frames_received: 0_u64, idr_frames: 0_u64,
     has_sps_pps: false, first_frame_ms: None, min_encode_us: 0_u32, max_encode_us: 0_u32,
     avg_encode_us: 0_u32, measured_fps: 0.0, audio_packets: 0_u64, cursor_updates: 0_u64,
-    input_probe_sent: false, elapsed_ms: 0
+    input_probe_sent: false,
+    usb_probe_attempted: false, usb_slot: diag_usb.diag_clamp_usb_slot(usb_slot.to_i64),
+    usb_attach_ok: false, usb_attach_error: "none".to_string, usb_hello_ok: false,
+    usb_descriptor_ok: false, usb_rtt_ms: None, usb_detach_ok: false,
+    usb_failure_stage: "skipped".to_string,
+    elapsed_ms: 0
   )
 end
 
@@ -535,6 +572,138 @@ def build_input_probe_frame -> messages.Frame
   messages.Frame.from_json_str(frame.MsgType::InputEvent, 3_u32, messages.input_event_to_json(messages.InputEvent::MouseMove(0_i32, 0_i32, false)))
 end
 
+def apply_usb_session_to_report!(mut rep: DiagReport, us: diag_usb.UsbProbeSession)
+  rep.usb_probe_attempted = true
+  rep.usb_slot = us.slot
+  rep.usb_attach_ok = us.attach_ok
+  rep.usb_attach_error = us.attach_error.clone
+  rep.usb_hello_ok = us.hello_ok
+  rep.usb_descriptor_ok = us.descriptor_ok
+  rep.usb_rtt_ms = us.rtt_ms
+  rep.usb_detach_ok = us.detach_ok
+  rep.usb_failure_stage = if us.failure_stage == "skipped"
+    if !us.attach_ok
+      "attach_rejected".to_string
+    elsif !us.hello_ok
+      "hello_timeout".to_string
+    elsif !us.detach_ok
+      "detach_failed".to_string
+    else
+      "ok".to_string
+    end
+  else
+    us.failure_stage.clone
+  end
+end
+
+def run_usb_probe_tcp!(
+  mut s: net.TcpStream,
+  slot: UInt8,
+  mut rep: DiagReport,
+  auth_done_ns: Int64,
+  mut enc_sum: UInt64,
+  mut ff_ns: Int64,
+  mut lf_ns: Int64
+) -> Bool
+  mut us = diag_usb.UsbProbeSession.create(slot)
+  init_frames = us.start!(time.monotonic_ns)
+  for fi in 0...init_frames.size.to_i64
+    if dio.write_frame_tcp!(mut s, init_frames[fi]).err?
+      apply_usb_session_to_report!(mut rep, us)
+      return false
+    end
+  end
+  mut stream_alive = true
+  while !us.done?
+    now_ns = time.monotonic_ns
+    tick_frames = us.on_tick!(now_ns)
+    for fi in 0...tick_frames.size.to_i64
+      if dio.write_frame_tcp!(mut s, tick_frames[fi]).err?
+        stream_alive = false
+        break
+      end
+    end
+    break if !stream_alive || us.done?
+    wait_ms = us.remaining_wait_ms(time.monotonic_ns)
+    match dio.read_frame_tcp!(mut s, if wait_ms > 50 then wait_ms else 50 end)
+    when dio.DiagReadResult::FrameOk(frm)
+      (is_usb, replies) = us.on_frame!(frm, time.monotonic_ns)
+      if is_usb
+        for fi in 0...replies.size.to_i64
+          if dio.write_frame_tcp!(mut s, replies[fi]).err?
+            stream_alive = false
+            break
+          end
+        end
+        break if !stream_alive
+      else
+        process_media_frame!(mut rep, frm, auth_done_ns, mut enc_sum, mut ff_ns, mut lf_ns)
+      end
+    when dio.DiagReadResult::ReadTimeout
+      ()
+    when _
+      stream_alive = false
+      break
+    end
+  end
+  apply_usb_session_to_report!(mut rep, us)
+  stream_alive
+end
+
+def run_usb_probe_tls!(
+  mut ts: tls.TlsStream,
+  slot: UInt8,
+  mut rep: DiagReport,
+  auth_done_ns: Int64,
+  mut enc_sum: UInt64,
+  mut ff_ns: Int64,
+  mut lf_ns: Int64
+) -> Bool
+  mut us = diag_usb.UsbProbeSession.create(slot)
+  init_frames = us.start!(time.monotonic_ns)
+  for fi in 0...init_frames.size.to_i64
+    if dio.write_frame_tls!(mut ts, init_frames[fi]).err?
+      apply_usb_session_to_report!(mut rep, us)
+      return false
+    end
+  end
+  mut stream_alive = true
+  while !us.done?
+    now_ns = time.monotonic_ns
+    tick_frames = us.on_tick!(now_ns)
+    for fi in 0...tick_frames.size.to_i64
+      if dio.write_frame_tls!(mut ts, tick_frames[fi]).err?
+        stream_alive = false
+        break
+      end
+    end
+    break if !stream_alive || us.done?
+    wait_ms = us.remaining_wait_ms(time.monotonic_ns)
+    match dio.read_frame_tls!(mut ts, if wait_ms > 50 then wait_ms else 50 end)
+    when dio.DiagReadResult::FrameOk(frm)
+      (is_usb, replies) = us.on_frame!(frm, time.monotonic_ns)
+      if is_usb
+        for fi in 0...replies.size.to_i64
+          if dio.write_frame_tls!(mut ts, replies[fi]).err?
+            stream_alive = false
+            break
+          end
+        end
+        break if !stream_alive
+      else
+        process_media_frame!(mut rep, frm, auth_done_ns, mut enc_sum, mut ff_ns, mut lf_ns)
+      end
+    when dio.DiagReadResult::ReadTimeout
+      ()
+    when _
+      stream_alive = false
+      break
+    end
+  end
+  apply_usb_session_to_report!(mut rep, us)
+  stream_alive
+end
+
 def run_diag_over_tcp!(opts: DiagOptions, mut rep: DiagReport, target_frames: UInt64, timeout_ms: Int64, start_ns: Int64, deadline_ns: Int64)
   mut s = match dio.connect_diag_tcp(opts.host, opts.port, timeout_ms)
   when Ok(s0) then take s0
@@ -566,7 +735,11 @@ def run_diag_over_tcp!(opts: DiagOptions, mut rep: DiagReport, target_frames: UI
   _ = dio.write_frame_tcp!(mut s, build_ping_frame)
   if opts.probe_input && dio.write_frame_tcp!(mut s, build_input_probe_frame).ok? then rep.input_probe_sent = true end
   mut enc_sum: UInt64 = 0_u64; mut ff_ns: Int64 = 0; mut lf_ns: Int64 = 0
-  while rep.frames_received < target_frames
+  mut stream_alive = true
+  if opts.usb_probe
+    stream_alive = run_usb_probe_tcp!(mut s, opts.usb_slot, mut rep, auth_done_ns, mut enc_sum, mut ff_ns, mut lf_ns)
+  end
+  while stream_alive && rep.frames_received < target_frames
     rem_ms = (deadline_ns - time.monotonic_ns) / 1_000_000
     break if rem_ms <= 0
     match dio.read_frame_tcp!(mut s, if rem_ms > 500 then 500 else rem_ms end)
@@ -607,7 +780,11 @@ def run_diag_over_tls!(opts: DiagOptions, mut rep: DiagReport, target_frames: UI
   _ = dio.write_frame_tls!(mut ts, build_ping_frame)
   if opts.probe_input && dio.write_frame_tls!(mut ts, build_input_probe_frame).ok? then rep.input_probe_sent = true end
   mut enc_sum: UInt64 = 0_u64; mut ff_ns: Int64 = 0; mut lf_ns: Int64 = 0
-  while rep.frames_received < target_frames
+  mut stream_alive = true
+  if opts.usb_probe
+    stream_alive = run_usb_probe_tls!(mut ts, opts.usb_slot, mut rep, auth_done_ns, mut enc_sum, mut ff_ns, mut lf_ns)
+  end
+  while stream_alive && rep.frames_received < target_frames
     rem_ms = (deadline_ns - time.monotonic_ns) / 1_000_000
     break if rem_ms <= 0
     match dio.read_frame_tls!(mut ts, if rem_ms > 500 then 500 else rem_ms end)
@@ -638,7 +815,7 @@ pub def run_headless_diag(opts: DiagOptions, client_ver: StrView) -> DiagReport
   timeout_ms = diag_clamp_timeout_ms(opts.timeout_ms)
   target_frames = diag_clamp_frames(opts.frames.to_i64).to_u64
   deadline_ns = start_ns + timeout_ms * 1_000_000
-  mut rep = empty_report(client_ver, use_tls)
+  mut rep = empty_report(client_ver, use_tls, opts.usb_slot)
   if use_tls
     run_diag_over_tls!(opts, mut rep, target_frames, timeout_ms, start_ns, deadline_ns)
   else

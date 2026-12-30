@@ -2,6 +2,7 @@
 
 module HeadlessDiagTest
 
+import std.core.endian as endian
 import std.data.json as json
 import std.net as net
 import std.net.tls as tls
@@ -13,6 +14,7 @@ import infinigpu_proto.messages as messages
 
 import src.headless_diag as hdiag
 import src.headless_diag_io as dio
+import src.headless_diag_usb as diag_usb
 import src.session_controller as sctl
 
 # Test-only self-signed Ed25519 localhost certificate & private key (NEVER used in production)
@@ -95,6 +97,47 @@ def test_verified_contracts_args_and_sanitizers!
   test.eq!(json.get_i64(snap, "protocol_version") ?? 0, 1)
   assert((json.get_bool(snap, "pacer_wired") ?? false) && (json.get_bool(snap, "self_test_ok") ?? false))
   assert(!(json.get_bool(snap, "hwdec_active") ?? true))
+
+  # Verified usbredir 0.7 framing contracts & `--usb-probe` / `--usb-slot` CLI parsing
+  test.eq!(diag_usb.diag_clamp_usb_slot(0), 0_u8)
+  test.eq!(diag_usb.diag_clamp_usb_slot(2), 2_u8)
+  test.eq!(diag_usb.diag_clamp_usb_slot(3), 3_u8)
+  test.eq!(diag_usb.diag_clamp_usb_slot(-1), 3_u8)
+  test.eq!(diag_usb.diag_clamp_usb_slot(99), 3_u8)
+  test.eq!(diag_usb.usbredir_header_len(false), 12_u64)
+  test.eq!(diag_usb.usbredir_header_len(true), 16_u64)
+  test.eq!(diag_usb.usbredir_frame_total_len(12_u64, 68_u64), 80_u64)
+  test.eq!(diag_usb.usbredir_frame_total_len(16_u64, 132_u64), 148_u64)
+  assert(diag_usb.usbredir_packet_ready?(80_u64, 12_u64, 68_u64), "ready 80")
+  assert(!diag_usb.usbredir_packet_ready?(79_u64, 12_u64, 68_u64), "not ready 79")
+  assert(!diag_usb.usbredir_packet_ready?(200_000_u64, 16_u64, 100_000_u64), "oversize")
+  test.eq!(diag_usb.usbredir_clamp_control_reply_len(18_u16, 64_u16), 18_u16)
+  test.eq!(diag_usb.usbredir_clamp_control_reply_len(25_u16, 9_u16), 9_u16)
+
+  test.eq!(d.usb_slot, 3_u8)
+  assert(!d.usb_probe, "default usb_probe false")
+  uopts = hdiag.parse_diag_args([
+    "infinigpu-client-core".to_string, "--headless-diag".to_string,
+    "--usb-probe".to_string, "--usb-slot".to_string, "2".to_string
+  ])
+  assert(uopts.usb_probe, "uopts usb_probe true")
+  test.eq!(uopts.usb_slot, 2_u8)
+  uopts_oob = hdiag.parse_diag_args([
+    "infinigpu-client-core".to_string, "--headless-diag".to_string,
+    "--usb-probe".to_string, "--usb-slot=9".to_string
+  ])
+  assert(uopts_oob.usb_probe, "uopts_oob usb_probe true")
+  test.eq!(uopts_oob.usb_slot, 3_u8)
+
+  ec1 = diag_usb.classify_usb_attach_error("USB redir connect /run/infinigpu-dbus/vm-usb3.sock failed: ENOENT")
+  test.eq!(ec1, "socket_missing")
+  test.eq!(diag_usb.usb_failure_stage_for_attach_error(ec1), "socket_missing")
+  ec2 = diag_usb.classify_usb_attach_error("slot 3 busy / already in use")
+  test.eq!(ec2, "slot_busy")
+  test.eq!(diag_usb.usb_failure_stage_for_attach_error(ec2), "attach_rejected")
+  ec3 = diag_usb.classify_usb_attach_error("policy denied")
+  test.eq!(ec3, "attach_rejected")
+  test.eq!(diag_usb.usb_failure_stage_for_attach_error(ec3), "attach_rejected")
 end
 
 def test_loopback_ok_with_probe_and_zero_pii!
@@ -396,10 +439,315 @@ def test_loopback_version_mismatch_auth_rejected_warn_and_connect_fail!
   end
 end
 
+def build_test_control_req(pkt_id: UInt64, desc_type: UInt8, desc_idx: UInt8, req_len: UInt16) -> Array[UInt8]
+  mut out = Array[UInt8].with_capacity(26_u64)
+  t = endian.write_le_u32(diag_usb.USBREDIR_CONTROL_PACKET)
+  l = endian.write_le_u32(10_u32)
+  idb = endian.write_le_u64(pkt_id)
+  for i in 0...4
+    out.push!(t[i])
+  end
+  for i in 0...4
+    out.push!(l[i])
+  end
+  for i in 0...8
+    out.push!(idb[i])
+  end
+  out.push!(0x80_u8) # EP0 IN
+  out.push!(6_u8)    # GET_DESCRIPTOR
+  out.push!(0x80_u8) # Device-to-Host Standard Device
+  out.push!(0_u8)    # status
+  val = (desc_type.to_u16 << 8_u16) | desc_idx.to_u16
+  vb = endian.write_le_u16(val)
+  out.push!(vb[0]); out.push!(vb[1])
+  out.push!(0_u8); out.push!(0_u8) # index = 0
+  lb = endian.write_le_u16(req_len)
+  out.push!(lb[0]); out.push!(lb[1])
+  out
+end
+
+def test_loopback_mock_usb_probe_ok_and_socket_missing!
+  # Case A: Full mock USB 2.0 attach -> usbredir_hello -> interface/ep/connect -> GET_DESCRIPTOR (Device + Config) -> disconnect -> detach
+  l_ok = match net.TcpListener.bind("127.0.0.1", 0) when Ok(l) then l when Err(_) then assert(false); return end
+  p_ok = match l_ok.local_port when Ok(p) then p.to_u16 when Err(_) then assert(false); return end
+
+  mut opts_ok = hdiag.DiagOptions.defaults
+  opts_ok.port = p_ok
+  opts_ok.vm_id = "vm-usb-ok".to_string
+  opts_ok.ticket = "CANARY_USB_OK_SECRET".to_string
+  opts_ok.frames = 1_u32
+  opts_ok.timeout_ms = 4_000
+  opts_ok.usb_probe = true
+  opts_ok.usb_slot = 3_u8
+
+  mut rep_ok_opt: Option[hdiag.DiagReport] = None
+
+  task_scope do |sc|
+    sc.spawn(take l_ok) do |srv|
+      match srv.accept!
+      when Ok((c0, _))
+        mut s = take c0
+        _ = s.set_nodelay!(true)
+        _ = s.set_timeouts!(2500, 2500)
+        # 1. AuthHello -> AuthAck
+        _ = sctl.client_read_frame_tcp!(mut s)
+        ack = messages.AuthAck.new(
+          ok: true, session_id: "s-usb-ok".to_string, gpu_index: 0_u32, gpu_name: "USB Test GPU".to_string,
+          render_node: "".to_string, vram_quota_mb: 0_u64, vram_min_mb: 0_u64, vram_max_mb: 0_u64, vram_current_mb: 0_u64,
+          codec: frame.VideoCodec::H264, width: 1280_u16, height: 720_u16, fps: 60_u16, error: None, session_token: None
+        )
+        _ = sctl.client_write_frame_tcp!(mut s, messages.Frame.from_json_str(frame.MsgType::AuthAck, 1_u32, ack.to_json))
+
+        # 2. Read Ping -> Pong
+        match sctl.client_read_frame_tcp!(mut s)
+        when Ok(pf)
+          mut ps = String.with_capacity(pf.payload.size.to_i64)
+          for bi in 0...pf.payload.size.to_i64
+            ps.push_byte!(pf.payload[bi])
+          end
+          match messages.PingPong.from_json(ps)
+          when Ok(pp)
+            pong = messages.PingPong.new(client_ts_us: pp.client_ts_us, server_ts_us: (time.monotonic_ns / 1000).to_u64)
+            _ = sctl.client_write_frame_tcp!(mut s, messages.Frame.from_json_str(frame.MsgType::Pong, pf.seq, pong.to_json))
+          when Err(_) then ()
+          end
+        when Err(_) then ()
+        end
+
+        # 3. Read UsbRedirControl(Attach, slot=3) -> reply UsbAck
+        match sctl.client_read_frame_tcp!(mut s)
+        when Ok(af)
+          u_ack = messages.UsbRedirControl.new(
+            slot: 3_u8, action: frame.UsbRedirAction::UsbAck,
+            vendor_id: Some(diag_usb.MOCK_USB_VENDOR_ID), product_id: Some(diag_usb.MOCK_USB_PRODUCT_ID),
+            label: Some(diag_usb.MOCK_USB_DEVICE_NAME.to_string)
+          )
+          _ = sctl.client_write_frame_tcp!(mut s, messages.Frame.from_json_str(frame.MsgType::UsbRedirControl, af.seq, u_ack.to_json))
+        when Err(_) then ()
+        end
+
+        # 4. Read client usb_redir_hello -> reply host usb_redir_hello with 64-bit IDs
+        match sctl.client_read_frame_tcp!(mut s)
+        when Ok(hf)
+          match messages.UsbRedirDataPacket.decode(hf.payload.as_bytes)
+          when Ok(ud)
+            mut hb = ud.data
+            match diag_usb.try_pop_usbredir_packet!(mut hb, false)
+            when Some((ht, _hid, _hpl))
+              if ht == diag_usb.USBREDIR_HELLO
+                host_hello = diag_usb.encode_usbredir_hello("qemu-usbredir-host 0.7", diag_usb.USBREDIR_MOCK_CAPS)
+                h_pkt = messages.UsbRedirDataPacket.new(slot: 3_u8, data: host_hello).encode
+                _ = sctl.client_write_frame_tcp!(mut s, messages.Frame.create(frame.MsgType::UsbRedirData, 20_u32, h_pkt))
+              end
+            when None then ()
+            end
+          when Err(_) then ()
+          end
+        when Err(_) then ()
+        end
+
+        # 5. Read interface_info (4), ep_info (5), device_connect (1)
+        mut rx_usb = Array[UInt8].new
+        for _ in 0...3
+          match sctl.client_read_frame_tcp!(mut s)
+          when Ok(df)
+            match messages.UsbRedirDataPacket.decode(df.payload.as_bytes)
+            when Ok(ud)
+              for bi in 0...ud.data.size.to_i64
+                rx_usb.push!(ud.data[bi])
+              end
+            when Err(_) then ()
+            end
+          when Err(_) then ()
+          end
+        end
+        mut saw_conn = false
+        for _ in 0...4
+          match diag_usb.try_pop_usbredir_packet!(mut rx_usb, true)
+          when Some((pt, _pid, ppl))
+            if pt == diag_usb.USBREDIR_DEVICE_CONNECT && ppl.size >= 8_u64
+              vid = endian.read_le_u16(ppl.as_bytes, 4_u64)
+              pid = endian.read_le_u16(ppl.as_bytes, 6_u64)
+              if vid == diag_usb.MOCK_USB_VENDOR_ID && pid == diag_usb.MOCK_USB_PRODUCT_ID
+                saw_conn = true
+              end
+            end
+          when None then break
+          end
+        end
+
+        # 6. Send GET_DESCRIPTOR(Device, 18B) + GET_DESCRIPTOR(Config, 25B) and validate replies
+        if saw_conn
+          dreq = build_test_control_req(77_u64, 1_u8, 0_u8, 18_u16)
+          _ = sctl.client_write_frame_tcp!(mut s, messages.Frame.create(frame.MsgType::UsbRedirData, 21_u32, messages.UsbRedirDataPacket.new(slot: 3_u8, data: dreq).encode))
+          match sctl.client_read_frame_tcp!(mut s)
+          when Ok(rf)
+            match messages.UsbRedirDataPacket.decode(rf.payload.as_bytes)
+            when Ok(ud)
+              mut rb = ud.data
+              match diag_usb.try_pop_usbredir_packet!(mut rb, true)
+              when Some((pt, pid, ppl))
+                if pt == diag_usb.USBREDIR_CONTROL_PACKET && pid == 77_u64 && ppl.size == 28_u64 && ppl[3] == 0_u8 && ppl[10] == 18_u8 && ppl[11] == 1_u8
+                  # 18-byte USB 2.0 Device Descriptor verified
+                  creq = build_test_control_req(78_u64, 2_u8, 0_u8, 25_u16)
+                  _ = sctl.client_write_frame_tcp!(mut s, messages.Frame.create(frame.MsgType::UsbRedirData, 22_u32, messages.UsbRedirDataPacket.new(slot: 3_u8, data: creq).encode))
+                  match sctl.client_read_frame_tcp!(mut s)
+                  when Ok(rf2)
+                    match messages.UsbRedirDataPacket.decode(rf2.payload.as_bytes)
+                    when Ok(ud2)
+                      mut rb2 = ud2.data
+                      _ = diag_usb.try_pop_usbredir_packet!(mut rb2, true)
+                    when Err(_) then ()
+                    end
+                  when Err(_) then ()
+                  end
+                end
+              when None then ()
+              end
+            when Err(_) then ()
+            end
+          when Err(_) then ()
+          end
+        end
+
+        # 7. Read device_disconnect + UsbDetach -> reply UsbAck + send 1 IDR VideoFrame
+        mut detached = false
+        for _ in 0...4
+          break if detached
+          match sctl.client_read_frame_tcp!(mut s)
+          when Ok(f)
+            match f.msg_type
+            when frame.MsgType::UsbRedirControl
+              u_dack = messages.UsbRedirControl.new(
+                slot: 3_u8, action: frame.UsbRedirAction::UsbAck,
+                vendor_id: None, product_id: None, label: None
+              )
+              _ = sctl.client_write_frame_tcp!(mut s, messages.Frame.from_json_str(frame.MsgType::UsbRedirControl, f.seq, u_dack.to_json))
+              detached = true
+            when _ then ()
+            end
+          when Err(_) then break
+          end
+        end
+
+        idr = [0_u8, 0_u8, 0_u8, 1_u8, 0x67_u8, 0x64_u8, 0_u8, 0_u8, 0_u8, 1_u8, 0x68_u8, 0xEB_u8, 0_u8, 0_u8, 0_u8, 1_u8, 0x65_u8, 0x88_u8]
+        v1 = messages.VideoFramePacket.new(frame_id: 1_u64, timestamp_us: 1000_u64, encode_us: 200_u32, width: 1280_u16, height: 720_u16, codec: frame.VideoCodec::H264, is_keyframe: true, data: idr)
+        _ = sctl.client_write_frame_tcp!(mut s, messages.Frame.create(frame.MsgType::VideoFrame, 30_u32, v1.encode))
+        s.close!
+      when Err(_) then ()
+      end
+    end
+    rep_ok_opt = Some(hdiag.run_headless_diag(opts_ok, "0.1.0-dm"))
+  end
+
+  match rep_ok_opt
+  when Some(r)
+    test.eq!(r.exit_code, 0_u8)
+    assert(r.status == "ok" && r.auth_ok && r.frames_received == 1_u64)
+    assert(r.usb_probe_attempted)
+    test.eq!(r.usb_slot, 3_u8)
+    assert(r.usb_attach_ok)
+    assert(r.usb_attach_error == "none")
+    assert(r.usb_hello_ok)
+    assert(r.usb_descriptor_ok)
+    assert(r.usb_rtt_ms.some?)
+    assert(r.usb_detach_ok)
+    assert(r.usb_failure_stage == "ok")
+    js = r.to_zero_pii_json
+    assert(json.valid?(js))
+    assert(!js.contains?("CANARY_USB_OK_SECRET"))
+    assert(!js.contains?("vm-usb-ok"))
+    assert((json.get_bool(js, "usb_probe_attempted") ?? false))
+    assert((json.get_bool(js, "usb_attach_ok") ?? false))
+    assert((json.get_bool(js, "usb_hello_ok") ?? false))
+    assert((json.get_bool(js, "usb_descriptor_ok") ?? false))
+    assert((json.get_bool(js, "usb_detach_ok") ?? false))
+    assert((json.get_str(js, "usb_failure_stage") ?? "".to_string) == "ok")
+  when None then assert(false)
+  end
+
+  # Case B: Missing USB socket (UsbError mentioning connect/failed/ENOENT) -> usb_failure_stage == "socket_missing", video probe STILL succeeds!
+  l_miss = match net.TcpListener.bind("127.0.0.1", 0) when Ok(l) then l when Err(_) then assert(false); return end
+  p_miss = match l_miss.local_port when Ok(p) then p.to_u16 when Err(_) then assert(false); return end
+
+  mut opts_miss = hdiag.DiagOptions.defaults
+  opts_miss.port = p_miss
+  opts_miss.vm_id = "vm-usb-missing-canary".to_string
+  opts_miss.ticket = "CANARY_USB_MISS_SECRET".to_string
+  opts_miss.frames = 1_u32
+  opts_miss.timeout_ms = 3_000
+  opts_miss.usb_probe = true
+  opts_miss.usb_slot = 3_u8
+
+  mut rep_miss_opt: Option[hdiag.DiagReport] = None
+  task_scope do |sc|
+    sc.spawn(take l_miss) do |srv|
+      match srv.accept!
+      when Ok((c0, _))
+        mut s = take c0
+        _ = s.set_nodelay!(true)
+        _ = s.set_timeouts!(2000, 2000)
+        _ = sctl.client_read_frame_tcp!(mut s)
+        ack = messages.AuthAck.new(
+          ok: true, session_id: "s-usb-miss".to_string, gpu_index: 0_u32, gpu_name: "USB Test GPU".to_string,
+          render_node: "".to_string, vram_quota_mb: 0_u64, vram_min_mb: 0_u64, vram_max_mb: 0_u64, vram_current_mb: 0_u64,
+          codec: frame.VideoCodec::H264, width: 1280_u16, height: 720_u16, fps: 60_u16, error: None, session_token: None
+        )
+        _ = sctl.client_write_frame_tcp!(mut s, messages.Frame.from_json_str(frame.MsgType::AuthAck, 1_u32, ack.to_json))
+        # Read Ping -> Pong
+        _ = sctl.client_read_frame_tcp!(mut s)
+        # Read UsbRedirControl(Attach, slot=3) -> reply UsbError with ENOENT path
+        match sctl.client_read_frame_tcp!(mut s)
+        when Ok(af)
+          u_err = messages.UsbRedirControl.new(
+            slot: 3_u8, action: frame.UsbRedirAction::UsbError,
+            vendor_id: None, product_id: None,
+            label: Some("USB redir connect /run/infinigpu-dbus/vm-usb-missing-canary-usb3.sock failed: ENOENT".to_string)
+          )
+          _ = sctl.client_write_frame_tcp!(mut s, messages.Frame.from_json_str(frame.MsgType::UsbRedirControl, af.seq, u_err.to_json))
+        when Err(_) then ()
+        end
+        # Video probe continues cleanly!
+        idr = [0_u8, 0_u8, 0_u8, 1_u8, 0x67_u8, 0x64_u8, 0_u8, 0_u8, 0_u8, 1_u8, 0x68_u8, 0xEB_u8, 0_u8, 0_u8, 0_u8, 1_u8, 0x65_u8, 0x88_u8]
+        v1 = messages.VideoFramePacket.new(frame_id: 1_u64, timestamp_us: 1000_u64, encode_us: 200_u32, width: 1280_u16, height: 720_u16, codec: frame.VideoCodec::H264, is_keyframe: true, data: idr)
+        _ = sctl.client_write_frame_tcp!(mut s, messages.Frame.create(frame.MsgType::VideoFrame, 10_u32, v1.encode))
+        s.close!
+      when Err(_) then ()
+      end
+    end
+    rep_miss_opt = Some(hdiag.run_headless_diag(opts_miss, "0.1.0-dm"))
+  end
+
+  match rep_miss_opt
+  when Some(r)
+    test.eq!(r.exit_code, 0_u8)
+    assert(r.status == "ok" && r.auth_ok && r.frames_received == 1_u64)
+    assert(r.usb_probe_attempted)
+    test.eq!(r.usb_slot, 3_u8)
+    assert(!r.usb_attach_ok)
+    assert(r.usb_attach_error == "socket_missing")
+    assert(!r.usb_hello_ok)
+    assert(!r.usb_descriptor_ok)
+    assert(!r.usb_detach_ok)
+    assert(r.usb_failure_stage == "socket_missing")
+    js = r.to_zero_pii_json
+    assert(json.valid?(js))
+    # Strict Zero-PII: raw error path and VM ID must NEVER leak into JSON!
+    assert(!js.contains?("CANARY_USB_MISS_SECRET"))
+    assert(!js.contains?("vm-usb-missing-canary"))
+    assert(!js.contains?("/run/infinigpu-dbus"))
+    assert(!js.contains?("ENOENT"))
+    assert((json.get_str(js, "usb_attach_error") ?? "".to_string) == "socket_missing")
+    assert((json.get_str(js, "usb_failure_stage") ?? "".to_string) == "socket_missing")
+  when None then assert(false)
+  end
+end
+
 def main
   puts("=== InfiniGPU Client Core Headless Diagnostics (`--headless-diag`) Test Suite ===")
   test_verified_contracts_args_and_sanitizers!
   test_loopback_ok_with_probe_and_zero_pii!
   test_loopback_version_mismatch_auth_rejected_warn_and_connect_fail!
+  test_loopback_mock_usb_probe_ok_and_socket_missing!
   puts("PASS: headless_diag_test")
 end

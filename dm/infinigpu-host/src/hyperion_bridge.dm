@@ -397,6 +397,7 @@ pub struct MappedHau0
   pb_sample_rate: UInt32
   pb_channels: UInt8
   pb_format_gen: UInt32
+  pb_read_pos: UInt64
   cap_ring_offset: UInt64
   cap_ring_size: UInt64
 end
@@ -412,7 +413,7 @@ impl MappedHau0
     MappedHau0.new(
       base: Ffi.null, map_len: 0_u64, fd: -1_i32, pb_ring_offset: 0_u64,
       pb_ring_size: 0_u64, pb_sample_rate: 48_000_u32, pb_channels: 2_u8,
-      pb_format_gen: 0_u32, cap_ring_offset: 0_u64, cap_ring_size: 0_u64
+      pb_format_gen: 0_u32, pb_read_pos: 0_u64, cap_ring_offset: 0_u64, cap_ring_size: 0_u64
     )
   end
 
@@ -459,11 +460,15 @@ impl MappedHau0
     base_u64 = ffi.ptr_to_u64(base)
     pb_fgen = Atomic.load_i32_acquire(base_u64 + HAU0_OFF_PB_FORMAT_GEN).to_u32
     cur_wpos = Atomic.load_u64_acquire(base_u64 + HAU0_OFF_PB_WRITE_POS)
-    Atomic.store_u64_release(base_u64 + HAU0_OFF_PB_READ_POS, cur_wpos - (cur_wpos % 4_u64))
+    init_rpos = cur_wpos - (cur_wpos % 4_u64)
+    shm_rpos = Atomic.load_u64_acquire(base_u64 + HAU0_OFF_PB_READ_POS)
+    if init_rpos > shm_rpos || shm_rpos > cur_wpos
+      Atomic.store_u64_release(base_u64 + HAU0_OFF_PB_READ_POS, init_rpos)
+    end
     Ok(MappedHau0.new(
       base: base, map_len: len_u64, fd: fd, pb_ring_offset: pb_off, pb_ring_size: pb_sz,
       pb_sample_rate: eff_sr, pb_channels: eff_ch, pb_format_gen: pb_fgen,
-      cap_ring_offset: eff_cap_off, cap_ring_size: eff_cap_sz
+      pb_read_pos: init_rpos, cap_ring_offset: eff_cap_off, cap_ring_size: eff_cap_sz
     ))
   end
 
@@ -479,21 +484,31 @@ impl MappedHau0
       @pb_format_gen = fgen
     end
     wpos = Atomic.load_u64_acquire(base_u64 + HAU0_OFF_PB_WRITE_POS)
-    rpos = Atomic.load_u64_acquire(base_u64 + HAU0_OFF_PB_READ_POS)
-    eff_raw = hau0_effective_read_pos(wpos, rpos, @pb_ring_size)
+    # Use this session's local playback cursor (SPMC-safe) so multiple concurrent viewer
+    # sessions attached to the same VM never steal PCM slices from each other!
+    eff_raw = hau0_effective_read_pos(wpos, @pb_read_pos, @pb_ring_size)
     eff_rpos = eff_raw - (eff_raw % 4_u64)
-    if eff_rpos != rpos
-      Atomic.store_u64_release(base_u64 + HAU0_OFF_PB_READ_POS, eff_rpos)
-    end
+    @pb_read_pos = eff_rpos
     avail_raw = wpos - eff_rpos
     avail = if avail_raw > @pb_ring_size then @pb_ring_size else avail_raw end
     lim = if max_bytes < 4_u64 then 4_u64 elsif max_bytes > HAU0_MAX_CHUNK_BYTES then HAU0_MAX_CHUNK_BYTES else max_bytes end
     n = hau0_chunk_clamp(avail, lim)
-    return Array[UInt8].new if n == 0_u64
+    if n == 0_u64
+      shm_rpos0 = Atomic.load_u64_acquire(base_u64 + HAU0_OFF_PB_READ_POS)
+      if eff_rpos > shm_rpos0 || shm_rpos0 > wpos
+        Atomic.store_u64_release(base_u64 + HAU0_OFF_PB_READ_POS, eff_rpos)
+      end
+      return Array[UInt8].new
+    end
 
     muted = Atomic.load_i32_acquire(base_u64 + HAU0_OFF_PB_MUTED).to_u32
     if muted != 0_u32
-      Atomic.store_u64_release(base_u64 + HAU0_OFF_PB_READ_POS, eff_rpos + n)
+      next_m = eff_rpos + n
+      @pb_read_pos = next_m
+      shm_rm = Atomic.load_u64_acquire(base_u64 + HAU0_OFF_PB_READ_POS)
+      if next_m > shm_rm || shm_rm > wpos
+        Atomic.store_u64_release(base_u64 + HAU0_OFF_PB_READ_POS, next_m)
+      end
       return Array[UInt8].new
     end
 
@@ -508,7 +523,12 @@ impl MappedHau0
         ffi.memmove!(ffi.ptr_add(pcm.as_mut_ptr, first), ffi.ptr_add(@base, @pb_ring_offset), second)
       end
     end
-    Atomic.store_u64_release(base_u64 + HAU0_OFF_PB_READ_POS, eff_rpos + n)
+    next_rpos = eff_rpos + n
+    @pb_read_pos = next_rpos
+    shm_rpos = Atomic.load_u64_acquire(base_u64 + HAU0_OFF_PB_READ_POS)
+    if next_rpos > shm_rpos || shm_rpos > wpos
+      Atomic.store_u64_release(base_u64 + HAU0_OFF_PB_READ_POS, next_rpos)
+    end
     pcm
   end
 

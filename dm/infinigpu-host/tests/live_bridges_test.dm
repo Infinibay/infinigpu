@@ -582,10 +582,12 @@ def test_live_hau0_audio_spsc!
     ffi.write_u8!(au.base, pb_off + 2_u64, 0x77_u8)
     ffi.write_u8!(au.base, pb_off + 3_u64, 0x88_u8)
   end
+  au.pb_read_pos = wrap_rpos
   Atomic.store_u64_release(base_u64 + hyp.HAU0_OFF_PB_READ_POS, wrap_rpos)
   Atomic.store_u64_release(base_u64 + hyp.HAU0_OFF_PB_WRITE_POS, wrap_wpos)
   pcm = au.read_playback_pcm!(1024_u64)
   assert(pcm.size == 8_u64 && pcm[0] == 0x11_u8 && pcm[4] == 0x55_u8 && pcm[7] == 0x88_u8)
+  assert(au.pb_read_pos == wrap_wpos)
   assert(Atomic.load_u64_acquire(base_u64 + hyp.HAU0_OFF_PB_READ_POS) == wrap_wpos)
   assert(au.read_playback_pcm!(1024_u64).size == 0_u64)
 
@@ -602,22 +604,26 @@ def test_live_hau0_audio_spsc!
       ffi.write_u8!(au.base, pb_off + ((fresh_start + fi) % pb_sz), ((fi % 251_u64) + 1_u64).to_u8)
     end
   end
+  au.pb_read_pos = overrun_rpos
   Atomic.store_u64_release(base_u64 + hyp.HAU0_OFF_PB_READ_POS, overrun_rpos)
   Atomic.store_u64_release(base_u64 + hyp.HAU0_OFF_PB_WRITE_POS, overrun_wpos)
   overrun_pcm = au.read_playback_pcm!(16384_u64)
   assert(overrun_pcm.size == 7680_u64)
   assert(overrun_pcm[0] == 1_u8 && overrun_pcm[1] == 2_u8 && overrun_pcm[7679] == ((7679_u64 % 251_u64) + 1_u64).to_u8)
+  assert(au.pb_read_pos == overrun_wpos)
   assert(Atomic.load_u64_acquire(base_u64 + hyp.HAU0_OFF_PB_READ_POS) == overrun_wpos)
 
   # 4. Warm reboot ring reset (wpos < rpos) snaps cleanly to wpos with 0 bytes & no underflow
   Atomic.store_u64_release(base_u64 + hyp.HAU0_OFF_PB_WRITE_POS, 2048_u64)
   assert(au.read_playback_pcm!(16384_u64).size == 0_u64)
+  assert(au.pb_read_pos == 2048_u64)
   assert(Atomic.load_u64_acquire(base_u64 + hyp.HAU0_OFF_PB_READ_POS) == 2048_u64)
 
   # 5. Guest muted (HAU0_OFF_PB_MUTED != 0) drains PB_READ_POS silently (0 noise bytes)
   Atomic.store_i32_release(base_u64 + hyp.HAU0_OFF_PB_MUTED, 1_i32)
   Atomic.store_u64_release(base_u64 + hyp.HAU0_OFF_PB_WRITE_POS, 2112_u64)
   assert(au.read_playback_pcm!(16384_u64).size == 0_u64)
+  assert(au.pb_read_pos == 2112_u64)
   assert(Atomic.load_u64_acquire(base_u64 + hyp.HAU0_OFF_PB_READ_POS) == 2112_u64)
   Atomic.store_i32_release(base_u64 + hyp.HAU0_OFF_PB_MUTED, 0_i32)
 
@@ -629,6 +635,25 @@ def test_live_hau0_audio_spsc!
   Atomic.store_i32_release(base_u64 + hyp.HAU0_OFF_PB_FORMAT_GEN, 2_i32)
   _ = au.read_playback_pcm!(16384_u64)
   assert(au.pb_sample_rate == 44_100_u32 && au.pb_channels == 1_u8)
+
+  # 7. Multi-viewer SPMC parity: two concurrent MappedHau0 readers on the same VM
+  #    MUST BOTH receive 100% identical PCM bytes without stealing slices from each other!
+  mut au2 = match hyp.MappedHau0.open_rw(au_path)
+  when Ok(a2) then a2
+  when Err(e) then assert(false, "second MappedHau0.open_rw failed: #{e}"); return
+  end
+  assert(au2.pb_read_pos == 2112_u64 && au.pb_read_pos == 2112_u64)
+  trusted(reason: "write 16 bytes of PCM for 2-viewer SPMC parity test") do
+    for si in 0_u64...16_u64
+      ffi.write_u8!(au.base, pb_off + ((2112_u64 + si) % pb_sz), (0x40_u64 + si).to_u8)
+    end
+  end
+  Atomic.store_u64_release(base_u64 + hyp.HAU0_OFF_PB_WRITE_POS, 2128_u64)
+  p1 = au.read_playback_pcm!(16384_u64)
+  p2 = au2.read_playback_pcm!(16384_u64)
+  assert(p1.size == 16_u64 && p2.size == 16_u64)
+  assert(p1[0] == 0x40_u8 && p1[15] == 0x4F_u8 && p2[0] == 0x40_u8 && p2[15] == 0x4F_u8)
+  au2.close!
 
   mic = [0xA1_u8, 0xA2_u8, 0xA3_u8, 0xA4_u8, 0xB1_u8, 0xB2_u8, 0xB3_u8, 0xB4_u8]
   assert(au.write_capture_pcm!(mic.as_bytes) == 8_u64)
