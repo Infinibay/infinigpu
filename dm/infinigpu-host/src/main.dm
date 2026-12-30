@@ -28,6 +28,7 @@ import host_state as hstate
 import nvenc_abi as abi
 import nvenc_ffi as nvenc
 import hyperion_bridge as hyp
+import diag_probe as dprobe
 import png_icon_decode as pngdec
 import thumbnail_privacy as tpriv
 import thumbnail_png as thumb
@@ -531,14 +532,18 @@ end
 
 #[cfg(not(test))]
 def run_daemon_loops!(
-  hprs_srv_opt: Option[cap.HprsServer],
-  http_listener: net.TcpListener,
-  stream_listener: net.TcpListener,
-  internal_listener_opt: Option[net.TcpListener],
-  tls_acc: Option[tls.TlsAcceptor],
+  hprs_srv_opt: Option[cap.HprsServer], http_listener: net.TcpListener, stream_listener: net.TcpListener,
+  internal_listener_opt: Option[net.TcpListener], tls_acc: Option[tls.TlsAcceptor],
+  meta_path: String, gpu_cnt: UInt64, nvenc_on: Bool, vaapi_on: Bool, tls_on: Bool,
   mut shared_state: sync.Locked[hstate.HostState]
 )
   task_scope do |scope|
+    scope.spawn(take meta_path) do |mp|
+      while true
+        _ = dprobe.write_daemon_meta_json!(mp, HOST_VERSION, gpu_cnt, nvenc_on, vaapi_on, tls_on)
+        time.sleep_ms(10_000)
+      end
+    end
     match hprs_srv_opt
     when Some(hprs_srv)
       scope.spawn(take hprs_srv) do |mut srv|
@@ -637,7 +642,9 @@ def main
     when Err(_)  then ()
     end
   end
-
+  initial_state.set_diag_runtime_flags!(caps.nvenc_available, caps.vaapi_available, caps.vulkan_available, tls_acc.some?, hprs_srv_opt.some?)
+  meta_path = os.env_or("INFINIGPU_DAEMON_META_PATH", dprobe.DIAG_DEFAULT_META_PATH)
+  gpu_cnt = gpus.size
   mut shared_state = sync.Locked[hstate.HostState].new(take initial_state)
-  run_daemon_loops!(take hprs_srv_opt, http_listener, stream_listener, take internal_listener_opt, tls_acc, mut shared_state)
+  run_daemon_loops!(take hprs_srv_opt, http_listener, stream_listener, take internal_listener_opt, tls_acc, take meta_path, gpu_cnt, caps.nvenc_available, caps.vaapi_available, tls_acc.some?, mut shared_state)
 end

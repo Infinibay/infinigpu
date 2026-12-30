@@ -16,6 +16,7 @@ import vram_budget as vram
 import gpu_discovery as gpudisc
 import hw_ffi as hw
 import telemetry_json as telem
+import diag_probe as dprobe
 
 pub const MAX_CONCURRENT_CONNECTIONS: UInt64 = 128_u64
 pub const MAX_TRACKED_TOKENS: UInt64 = 10_000_u64
@@ -169,6 +170,8 @@ pub struct HostState
   hprs_present_seq: UInt64
   encoder_stats: hw.EncoderStatsSnapshot
   helios_present: telem.HeliosPresentTelemetry
+  debug_traces: dprobe.VmDebugTraceTable
+  diag_flags: UInt8
   host_vram_reserve_mb: UInt64
   secret: Option[String]
   dev_no_auth: Bool
@@ -205,24 +208,14 @@ impl HostState
       ))
     end
     HostState.new(
-      gpus: gpus,
-      sessions: Array[telem.SessionRecord].new,
-      bridges: Array[telem.BridgeStatus].new,
-      vram_policies: Array[VmVramPolicy].new,
-      session_tokens: Array[TrackedToken].new,
-      consumed_jtis: Array[ConsumedJti].new,
-      hprs_presents: Array[telem.HprsLatestPresent].new,
-      hprs_wake_targets: Array[VmWakeTarget].new,
-      hprs_present_seq: 0_u64,
-      encoder_stats: hw.EncoderStatsSnapshot.empty,
-      helios_present: telem.HeliosPresentTelemetry.empty,
-      host_vram_reserve_mb: host_vram_reserve_mb,
-      secret: secret,
-      dev_no_auth: eff_dev_no_auth,
-      dedicated_guest_listener: false,
-      next_session_id: 1_u64,
-      next_lease_id: 1_u64,
-      active_connections: 0_u64
+      gpus: gpus, sessions: Array[telem.SessionRecord].new, bridges: Array[telem.BridgeStatus].new,
+      vram_policies: Array[VmVramPolicy].new, session_tokens: Array[TrackedToken].new,
+      consumed_jtis: Array[ConsumedJti].new, hprs_presents: Array[telem.HprsLatestPresent].new,
+      hprs_wake_targets: Array[VmWakeTarget].new, hprs_present_seq: 0_u64,
+      encoder_stats: hw.EncoderStatsSnapshot.empty, helios_present: telem.HeliosPresentTelemetry.empty,
+      debug_traces: dprobe.VmDebugTraceTable.empty, diag_flags: 0_u8,
+      host_vram_reserve_mb: host_vram_reserve_mb, secret: secret, dev_no_auth: eff_dev_no_auth,
+      dedicated_guest_listener: false, next_session_id: 1_u64, next_lease_id: 1_u64, active_connections: 0_u64
     )
   end
 
@@ -634,6 +627,14 @@ impl HostState
       return @gpus[i].info.vendor_id if @gpus[i].info.gpu_index == gpu_index
     end
     0_u32
+  end
+
+  pub def set_diag_runtime_flags!(nvenc: Bool, vaapi: Bool, vulkan: Bool, tls_en: Bool, hprs_on: Bool)
+    mut f: UInt8 = 0_u8
+    if nvenc then f = f | dprobe.DIAG_FLAG_NVENC end; if vaapi then f = f | dprobe.DIAG_FLAG_VAAPI end
+    if vulkan then f = f | dprobe.DIAG_FLAG_VULKAN end; if tls_en then f = f | dprobe.DIAG_FLAG_TLS end
+    if hprs_on then f = f | dprobe.DIAG_FLAG_HPRS end
+    @diag_flags = f
   end
 
   pub def health_json -> String = telem.format_health_json(@gpus, @sessions.size, @host_vram_reserve_mb)

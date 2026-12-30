@@ -125,16 +125,9 @@ end
 impl DiagOptions
   pub def defaults -> DiagOptions
     DiagOptions.new(
-      host: "127.0.0.1".to_string,
-      port: DIAG_DEFAULT_PORT,
-      vm_id: "".to_string,
-      ticket: "".to_string,
-      frames: DIAG_DEFAULT_FRAMES,
-      timeout_ms: DIAG_DEFAULT_TIMEOUT_MS,
-      tls: false,
-      insecure_plaintext: false,
-      tls_skip_verify: false,
-      probe_input: false
+      host: "127.0.0.1".to_string, port: DIAG_DEFAULT_PORT, vm_id: "".to_string, ticket: "".to_string,
+      frames: DIAG_DEFAULT_FRAMES, timeout_ms: DIAG_DEFAULT_TIMEOUT_MS,
+      tls: false, insecure_plaintext: false, tls_skip_verify: false, probe_input: false
     )
   end
 end
@@ -625,6 +618,17 @@ def run_diag_over_tls!(opts: DiagOptions, mut rep: DiagReport, target_frames: UI
   end
   finalize_media_stats!(mut rep, enc_sum, ff_ns, lf_ns); ts.close!
   finalize_report!(mut rep, false, false, start_ns)
+end
+
+pub def build_diag_snapshot_json(client_ver: StrView, self_test_ok: Bool) -> String
+  mut jb = json.JsonBuilder.object
+  jb.kv_str!("client_type", "native_dm"); jb.kv_str!("client_version", client_ver)
+  jb.kv_i64!("protocol_version", frame.PROTOCOL_VERSION.to_i64); jb.kv_str!("decoder_backend", "openh264")
+  jb.kv_bool!("hwdec_active", false); jb.kv_bool!("cuvid_pipe_enabled", false)
+  jb.kv_bool!("pacer_wired", true); jb.kv_i64!("trapped_frames", 0); jb.kv_i64!("p_frame_drops", 0)
+  jb.kv_bool!("audio_stereo_aligned", true); jb.kv_str!("abi_version_hex", "0x10000")
+  jb.kv_bool!("self_test_ok", self_test_ok)
+  jb.finish_object!
 end
 
 pub def run_headless_diag(opts: DiagOptions, client_ver: StrView) -> DiagReport

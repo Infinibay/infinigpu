@@ -14,6 +14,7 @@ import std.sync.mutex as sync
 import rfb_validator as rfbv
 import host_state as hs
 import hyperion_bridge as hyp
+import diag_probe as dprobe
 import thumbnail_privacy as priv
 import thumbnail_png as thumb
 
@@ -207,6 +208,45 @@ def handle_vm_vram_policy_req(vm_id: StrView, req_body: StrView, mut state: hs.H
   end
 end
 
+def handle_diag_gpu_caps_req(state: hs.HostState) -> ControlHttpResponse
+  mut usable: UInt64 = 0_u64
+  mut alloc: UInt64 = 0_u64
+  for i in 0...state.gpus.size.to_i64
+    usable += state.gpus[i].ledger.usable_mb
+    alloc += state.gpus[i].ledger.allocated_current_mb
+  end
+  f = state.diag_flags
+  body = dprobe.format_diag_gpu_caps_json(
+    "0.1.0-dm", state.gpus.size,
+    (f & dprobe.DIAG_FLAG_NVENC) != 0_u8, (f & dprobe.DIAG_FLAG_VAAPI) != 0_u8,
+    (f & dprobe.DIAG_FLAG_VULKAN) != 0_u8, (f & dprobe.DIAG_FLAG_TLS) != 0_u8,
+    (f & dprobe.DIAG_FLAG_HPRS) != 0_u8,
+    state.sessions.size, state.bridges.size, usable, alloc
+  )
+  ControlHttpResponse.json_resp(200, "200 OK", body)
+end
+
+def handle_vm_debug_trace_post_req(vm_id: StrView, req_body: StrView, mut state: hs.HostState) -> ControlHttpResponse
+  if req_body.byte_len > 0 && !json.valid?(req_body)
+    return ControlHttpResponse.json_resp(400, "400 Bad Request", json_error_body("invalid JSON body"))
+  end
+  enabled = if req_body.byte_len > 0 then json.get_bool(req_body, "enabled") ?? true else true end
+  raw_ttl_i = if req_body.byte_len > 0 then json.get_i64(req_body, "ttl_sec") ?? 0 else 0 end
+  raw_ttl = if raw_ttl_i > 0 && raw_ttl_i <= 100_000 then raw_ttl_i.to_u32 else 0_u32 end
+  mut vm_reg = false
+  for bi in 0...state.bridges.size.to_i64
+    if state.bridges[bi].vm_id == vm_id then vm_reg = true; break end
+  end
+  if !vm_reg
+    for si in 0...state.sessions.size.to_i64
+      if state.sessions[si].vm_id == vm_id then vm_reg = true; break end
+    end
+  end
+  (en, eff_ttl, rem_s, cnt) = state.debug_traces.set_vm_trace!(vm_id, enabled, raw_ttl, time.now_ms.to_u64)
+  body = dprobe.format_set_trace_json(vm_reg, en, eff_ttl, rem_s, cnt)
+  ControlHttpResponse.json_resp(200, "200 OK", body)
+end
+
 pub def dispatch_http_request(
   method: StrView,
   path: StrView,
@@ -222,7 +262,31 @@ pub def dispatch_http_request(
     return forbidden_resp if !hs.is_control_plane_authorized?(peer_ip, provided_secret, state.secret)
     return ControlHttpResponse.json_resp(200, "200 OK", state.telemetry_json)
   end
+  if method == "GET" && path == "/diag/gpu-caps"
+    return forbidden_resp if !hs.is_control_plane_authorized?(peer_ip, provided_secret, state.secret)
+    return handle_diag_gpu_caps_req(state)
+  end
+  if method == "POST" && path == "/diag/active-probe"
+    return forbidden_resp if !hs.is_control_plane_authorized?(peer_ip, provided_secret, state.secret)
+    f = state.diag_flags
+    body = dprobe.run_active_probe_json(
+      (f & dprobe.DIAG_FLAG_NVENC) != 0_u8, (f & dprobe.DIAG_FLAG_VAAPI) != 0_u8,
+      (f & dprobe.DIAG_FLAG_HPRS) != 0_u8
+    )
+    return ControlHttpResponse.json_resp(200, "200 OK", body)
+  end
   if method == "GET" || method == "POST"
+    match dprobe.parse_vm_debug_trace_route(path)
+    when Some(vm_id)
+      return forbidden_resp if !hs.is_control_plane_authorized?(peer_ip, provided_secret, state.secret)
+      if method == "POST"
+        return handle_vm_debug_trace_post_req(vm_id, req_body, mut state)
+      else
+        return ControlHttpResponse.json_resp(200, "200 OK", state.debug_traces.get_vm_trace_json!(vm_id, time.now_ms.to_u64))
+      end
+    when None
+      ()
+    end
     match hs.parse_vm_thumbnail_route(path)
     when Some(vm_id)
       return forbidden_resp if !hs.is_control_plane_authorized?(peer_ip, provided_secret, state.secret)

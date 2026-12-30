@@ -247,6 +247,10 @@ def main
       rep = hdiag.run_headless_diag(opts, CLIENT_CORE_VERSION)
       puts rep.to_zero_pii_json
       os.exit!(rep.exit_code.to_i64)
+    elsif a == "--diag-snapshot"
+      ok = run_self_test.ok?
+      puts hdiag.build_diag_snapshot_json(CLIENT_CORE_VERSION, ok)
+      os.exit!(if ok then 0 else 1 end)
     elsif a == "--version" || a == "-V"
       puts "infinigpu-client-core #{CLIENT_CORE_VERSION}"
       return

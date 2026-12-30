@@ -85,6 +85,16 @@ def test_verified_contracts_args_and_sanitizers!
   assert(!hdiag.annex_b_has_sps_pps?(h264_idr_only.as_bytes, frame.VideoCodec::H264))
   assert(hdiag.annex_b_has_sps_pps?(hevc_sps_pps.as_bytes, frame.VideoCodec::Hevc))
   assert(!hdiag.annex_b_has_sps_pps?(h264_sps_pps_idr.as_bytes, frame.VideoCodec::RawBgra))
+
+  # Zero-PII `--diag-snapshot` JSON helper
+  snap = hdiag.build_diag_snapshot_json("0.1.0-dm", true)
+  assert(json.valid?(snap))
+  assert((json.get_str(snap, "client_type") ?? "".to_string) == "native_dm")
+  assert((json.get_str(snap, "decoder_backend") ?? "".to_string) == "openh264")
+  assert((json.get_str(snap, "abi_version_hex") ?? "".to_string) == "0x10000")
+  test.eq!(json.get_i64(snap, "protocol_version") ?? 0, 1)
+  assert((json.get_bool(snap, "pacer_wired") ?? false) && (json.get_bool(snap, "self_test_ok") ?? false))
+  assert(!(json.get_bool(snap, "hwdec_active") ?? true))
 end
 
 def test_loopback_ok_with_probe_and_zero_pii!
