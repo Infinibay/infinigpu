@@ -96,6 +96,151 @@ def make_single_gpu -> Array[gpudisc.DiscoveredGpu]
   g
 end
 
+struct SpsBitReader
+  rbsp: Array[UInt8]
+  bit_pos: UInt64
+end
+
+impl SpsBitReader
+  def read_bits!(n: UInt32) -> UInt32
+    mut v: UInt32 = 0_u32
+    for _ in 0_u32...n
+      byte_idx = @bit_pos / 8_u64
+      bit_idx = 7_u64 - (@bit_pos % 8_u64)
+      b: UInt32 = if byte_idx < @rbsp.size then ((@rbsp[byte_idx.to_i64].to_u32 >> bit_idx.to_u32) & 1_u32) else 0_u32 end
+      v = (v << 1_u32) | b
+      @bit_pos += 1_u64
+    end
+    v
+  end
+
+  def read_ue! -> UInt32
+    mut zeros: UInt32 = 0_u32
+    while zeros < 32_u32 && self.read_bits!(1_u32) == 0_u32
+      zeros += 1_u32
+    end
+    if zeros == 0_u32 then 0_u32 else ((1_u32 << zeros) - 1_u32) + self.read_bits!(zeros) end
+  end
+
+  def read_se! -> Int32
+    k = self.read_ue!
+    if (k & 1_u32) != 0_u32 then ((k + 1_u32) / 2_u32).to_i32 else -((k / 2_u32).to_i32) end
+  end
+end
+
+def skip_hrd_params!(mut br: SpsBitReader)
+  cpb_cnt = br.read_ue! + 1_u32
+  _ = br.read_bits!(4_u32)
+  _ = br.read_bits!(4_u32)
+  for _ in 0_u32...cpb_cnt
+    _ = br.read_ue!; _ = br.read_ue!; _ = br.read_bits!(1_u32)
+  end
+  _ = br.read_bits!(5_u32); _ = br.read_bits!(5_u32); _ = br.read_bits!(5_u32); _ = br.read_bits!(5_u32)
+end
+
+def extract_first_h264_sps_rbsp(annexb: Array[UInt8]) -> Array[UInt8]
+  mut nal_start: UInt64 = 0_u64
+  mut found = false
+  mut i: UInt64 = 0_u64
+  while i + 4_u64 < annexb.size
+    if annexb[i.to_i64] == 0_u8 && annexb[(i + 1_u64).to_i64] == 0_u8
+      mut sc_len: UInt64 = 0_u64
+      if annexb[(i + 2_u64).to_i64] == 1_u8 then sc_len = 3_u64
+      elsif annexb[(i + 2_u64).to_i64] == 0_u8 && annexb[(i + 3_u64).to_i64] == 1_u8 then sc_len = 4_u64
+      end
+      if sc_len > 0_u64 && i + sc_len < annexb.size && (annexb[(i + sc_len).to_i64] & 0x1F_u8) == 7_u8
+        nal_start = i + sc_len + 1_u64
+        found = true
+        break
+      end
+    end
+    i += 1_u64
+  end
+  mut rbsp = Array[UInt8].new
+  return rbsp if !found
+  mut p = nal_start
+  mut zeros: UInt32 = 0_u32
+  while p < annexb.size
+    b = annexb[p.to_i64]
+    if zeros >= 2_u32 && b == 1_u8
+      while rbsp.size > 0_u64 && rbsp[(rbsp.size - 1_u64).to_i64] == 0_u8
+        _ = rbsp.pop!
+      end
+      break
+    end
+    if zeros == 2_u32 && b == 3_u8 then zeros = 0_u32; p += 1_u64; next end
+    rbsp.push!(b)
+    zeros = if b == 0_u8 then zeros + 1_u32 else 0_u32 end
+    p += 1_u64
+  end
+  rbsp
+end
+
+# Parses H.264 SPS VUI bitstream_restriction fields -> (vui_present, bs_restr, max_reorder, max_dec_buf).
+def parse_h264_sps_vui_reorder(annexb: Array[UInt8]) -> (Bool, Bool, UInt32, UInt32)
+  rbsp = extract_first_h264_sps_rbsp(annexb)
+  return (false, false, 99_u32, 99_u32) if rbsp.size < 4_u64
+  mut br = SpsBitReader.new(rbsp: rbsp, bit_pos: 0_u64)
+  profile_idc = br.read_bits!(8_u32)
+  _ = br.read_bits!(16_u32) # constraint flags + level_idc
+  _ = br.read_ue!           # seq_parameter_set_id
+  if profile_idc == 100_u32 || profile_idc == 110_u32 || profile_idc == 122_u32 || profile_idc == 244_u32 || profile_idc == 44_u32
+    chroma = br.read_ue!
+    if chroma == 3_u32 then _ = br.read_bits!(1_u32) end
+    _ = br.read_ue!; _ = br.read_ue!; _ = br.read_bits!(1_u32)
+    if br.read_bits!(1_u32) != 0_u32
+      cnt = if chroma != 3_u32 then 8_u32 else 12_u32 end
+      for idx in 0_u32...cnt
+        if br.read_bits!(1_u32) != 0_u32
+          sz = if idx < 6_u32 then 16_u32 else 64_u32 end
+          mut last_s: Int32 = 8_i32; mut next_s: Int32 = 8_i32
+          for _ in 0_u32...sz
+            if next_s != 0_i32 then next_s = (last_s + br.read_se! + 256_i32) % 256_i32 end
+            if next_s != 0_i32 then last_s = next_s end
+          end
+        end
+      end
+    end
+  end
+  _ = br.read_ue! # log2_max_frame_num_minus4
+  poc_type = br.read_ue!
+  if poc_type == 0_u32
+    _ = br.read_ue!
+  elsif poc_type == 1_u32
+    _ = br.read_bits!(1_u32); _ = br.read_se!; _ = br.read_se!
+    nref = br.read_ue!
+    for _ in 0_u32...nref
+      _ = br.read_se!
+    end
+  end
+  _ = br.read_ue!; _ = br.read_bits!(1_u32); _ = br.read_ue!; _ = br.read_ue!
+  if br.read_bits!(1_u32) == 0_u32 then _ = br.read_bits!(1_u32) end
+  _ = br.read_bits!(1_u32) # direct_8x8_inference_flag
+  if br.read_bits!(1_u32) != 0_u32 then _ = br.read_ue!; _ = br.read_ue!; _ = br.read_ue!; _ = br.read_ue! end
+  return (false, false, 99_u32, 99_u32) if br.read_bits!(1_u32) == 0_u32 # vui_parameters_present_flag
+  if br.read_bits!(1_u32) != 0_u32
+    if br.read_bits!(8_u32) == 255_u32 then _ = br.read_bits!(32_u32) end
+  end
+  if br.read_bits!(1_u32) != 0_u32 then _ = br.read_bits!(1_u32) end
+  if br.read_bits!(1_u32) != 0_u32
+    _ = br.read_bits!(4_u32)
+    if br.read_bits!(1_u32) != 0_u32 then _ = br.read_bits!(24_u32) end
+  end
+  if br.read_bits!(1_u32) != 0_u32 then _ = br.read_ue!; _ = br.read_ue! end
+  if br.read_bits!(1_u32) != 0_u32 then _ = br.read_bits!(32_u32); _ = br.read_bits!(32_u32); _ = br.read_bits!(1_u32) end
+  nal_hrd = br.read_bits!(1_u32) != 0_u32
+  if nal_hrd then skip_hrd_params!(mut br) end
+  vcl_hrd = br.read_bits!(1_u32) != 0_u32
+  if vcl_hrd then skip_hrd_params!(mut br) end
+  if nal_hrd || vcl_hrd then _ = br.read_bits!(1_u32) end
+  _ = br.read_bits!(1_u32) # pic_struct_present_flag
+  return (true, false, 99_u32, 99_u32) if br.read_bits!(1_u32) == 0_u32 # bitstream_restriction_flag
+  _ = br.read_bits!(1_u32); _ = br.read_ue!; _ = br.read_ue!; _ = br.read_ue!; _ = br.read_ue!
+  max_reorder = br.read_ue!
+  max_dec_buf = br.read_ue!
+  (true, true, max_reorder, max_dec_buf)
+end
+
 # ----------------------------------------------------------------------------
 # 1. Live RTX A5000 Pure-Demantoid NVENC 12.1 H.264 + HEVC + ffmpeg Decode
 # ----------------------------------------------------------------------------
@@ -141,8 +286,12 @@ def test_live_nvenc_h264_hevc_and_ffmpeg!
     when Err(e) then assert(false, "H.264 IDR encode failed: #{e}"); h264_sess.close!; return
     end
     assert(idr.used_nvenc && idr.is_keyframe && idr.data.size > 200_u64)
-    # Verify real H.264 Annex-B start code 00 00 00 01 + SPS (0x67)
+    # Verify real H.264 Annex-B start code 00 00 00 01 + SPS (0x67) with VUI max_num_reorder_frames == 0!
     assert(idr.data[0] == 0_u8 && idr.data[1] == 0_u8 && idr.data[2] == 0_u8 && idr.data[3] == 1_u8)
+    (sps_vui, sps_bsr, sps_reorder, sps_dec_buf) = parse_h264_sps_vui_reorder(idr.data)
+    puts("  [LIVE RTX A5000] H.264 SPS VUI: vui=#{sps_vui} bs_restr=#{sps_bsr} max_reorder=#{sps_reorder} max_dec_buf=#{sps_dec_buf}")
+    assert(sps_vui && sps_bsr && sps_reorder == 0_u32 && sps_dec_buf <= 2_u32,
+      "NVENC H.264 SPS MUST emit VUI bitstream_restriction_flag=1 and max_num_reorder_frames=0 (got vui=#{sps_vui} bsr=#{sps_bsr} reorder=#{sps_reorder} dec_buf=#{sps_dec_buf})")
 
     # Live ABR bitrate reconfigure
     match h264_sess.reconfigure_bitrate!(6_500_u64, false)
@@ -1959,6 +2108,13 @@ def test_nvenc_abi_writers_and_interop!
   test.eq!(endian.read_le_u32(enc_cfg.as_bytes, 20_u64), 180_u32)
   test.eq!(endian.read_le_u32(enc_cfg.as_bytes, 60_u64), 8_000_000_u32)
   test.eq!(endian.read_le_u32(enc_cfg.as_bytes, 176_u64), 180_u32)
+  test.eq!(endian.read_le_u32(enc_cfg.as_bytes, 228_u64), 1_u32)
+  test.eq!(endian.read_le_u32(enc_cfg.as_bytes, 288_u64), 1_u32)
+  mut hevc_cfg = abi.alloc_zero_buf(abi.SZ_ENC_CFG)
+  abi.configure_ull_vbr_enc_cfg!(mut hevc_cfg, preset_cfg, 1_u8, abi.GUID_HEVC_MAIN_LO, abi.GUID_HEVC_MAIN_HI, 8_000_000_u32, 10_000_000_u32, 666_665_u32, gop_60)
+  test.eq!(endian.read_le_u32(hevc_cfg.as_bytes, 188_u64), 180_u32)
+  test.eq!(endian.read_le_u32(hevc_cfg.as_bytes, 200_u64), 1_u32)
+  test.eq!(endian.read_le_u32(hevc_cfg.as_bytes, 280_u64), 1_u32)
 
   # Phase-locked TX pacing + early-wake sleep regression checks (60 Hz = 16_666 us)
   assert(stx.tx_frame_due?(100_000_u64, 0_u64, 16_666_u64, false))

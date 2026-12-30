@@ -95,10 +95,14 @@ const OFF_CFG_RC_VBV_SZ: UInt64      = 68_u64
 const OFF_CFG_RC_VBV_INIT: UInt64    = 72_u64
 const OFF_CFG_RC_BITFLAGS: UInt64    = 76_u64
 const OFF_CFG_RC_LOW_DELAY_KF: UInt64 = 132_u64
-const OFF_CFG_H264_BITFLAGS: UInt64  = 168_u64
+const OFF_CFG_H264_BITFLAGS: UInt64   = 168_u64
 const OFF_CFG_H264_IDR_PERIOD: UInt64 = 176_u64
-const OFF_CFG_HEVC_BITFLAGS: UInt64  = 184_u64
+const OFF_CFG_H264_MAX_REF: UInt64    = 228_u64
+const OFF_CFG_H264_VUI_BS_RESTR: UInt64 = 288_u64
+const OFF_CFG_HEVC_BITFLAGS: UInt64   = 184_u64
 const OFF_CFG_HEVC_IDR_PERIOD: UInt64 = 188_u64
+const OFF_CFG_HEVC_MAX_REF: UInt64    = 200_u64
+const OFF_CFG_HEVC_VUI_BS_RESTR: UInt64 = 280_u64
 
 const OFF_INIT_VERSION: UInt64       = 0_u64
 const OFF_INIT_CODEC_LO: UInt64      = 4_u64
@@ -407,10 +411,14 @@ pub def configure_ull_vbr_enc_cfg!(
       h264_bf = ffi.read_u32(c, OFF_CFG_H264_BITFLAGS)
       ffi.write_u32!(c, OFF_CFG_H264_BITFLAGS, h264_bf | (1_u32 << 12_u32)) # repeatSPSPPS = 1
       ffi.write_u32!(c, OFF_CFG_H264_IDR_PERIOD, gop_len)
+      ffi.write_u32!(c, OFF_CFG_H264_MAX_REF, 1_u32)                        # maxNumRefFrames = 1
+      ffi.write_u32!(c, OFF_CFG_H264_VUI_BS_RESTR, 1_u32)                   # bitstreamRestrictionFlag = 1 -> max_num_reorder_frames = 0
     else
       hevc_bf = ffi.read_u32(c, OFF_CFG_HEVC_BITFLAGS)
       ffi.write_u32!(c, OFF_CFG_HEVC_BITFLAGS, hevc_bf | (1_u32 << 7_u32))  # repeatSPSPPS = 1
       ffi.write_u32!(c, OFF_CFG_HEVC_IDR_PERIOD, gop_len)
+      ffi.write_u32!(c, OFF_CFG_HEVC_MAX_REF, 1_u32)                        # maxNumRefFramesInDPB = 1
+      ffi.write_u32!(c, OFF_CFG_HEVC_VUI_BS_RESTR, 1_u32)                   # bitstreamRestrictionFlag = 1
     end
   end
 end

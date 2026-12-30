@@ -360,6 +360,7 @@ pub def build_ffmpeg_encoder_args(
     args.push!("-c:v"); args.push!(if is_hevc then "hevc_vaapi" else "h264_vaapi" end)
     args.push!("-rc_mode"); args.push!("CBR")
     args.push!("-bf"); args.push!("0")
+    args.push!("-refs"); args.push!("1")
     args.push!("-async_depth"); args.push!("1")
     args.push!("-idr_interval"); args.push!("0")
     if vendor_id == vram.PCI_VENDOR_INTEL
@@ -370,6 +371,7 @@ pub def build_ffmpeg_encoder_args(
     args.push!("-c:v"); args.push!(if is_hevc then "libx265" else "libx264" end)
     args.push!("-preset"); args.push!("ultrafast"); args.push!("-tune"); args.push!("zerolatency")
     args.push!("-bf"); args.push!("0")
+    args.push!("-refs"); args.push!("1")
     if is_hevc
       args.push!("-x265-params"); args.push!("repeat-headers=1")
     else
