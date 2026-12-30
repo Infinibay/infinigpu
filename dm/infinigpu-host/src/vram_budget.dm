@@ -1,11 +1,8 @@
-# InfiniGPU Host — Multi-Vendor GPU Inventory & Formally Verified VRAM Budget Accounting (100% no_alloc)
-#
-# Exact parity with `infinigpu/crates/infinigpu-host/src/vulkan_engine.rs` and `main.rs`:
-#   - Multi-vendor PCI IDs (NVIDIA, AMD, Intel) & deterministic device-type ranking
-#   - Proportional host VRAM reserve capping on small-VRAM GPUs (<= 4096 MiB)
-#   - Formally verified `GpuVramLedger` enforcing conservation (`reserve + allocated + burst_free == total`),
-#     guaranteed minimum headroom (`reserved_min <= allocated_current <= usable`), and zero underflow/overflow
-#   - Fail-closed `resolve_dev_no_auth` theorem (`INFINIGPU_SECRET` ALWAYS overrides `--dev-no-auth`)
+# InfiniGPU Host — Formally Verified Elastic VRAM Budget & Multi-GPU Scheduling (100% no_alloc)
+# Owns:    Per-GPU VRAM reserve/min/burst ledger (`GpuVramLedger`) and least-loaded GPU ranking.
+# Flow:    host_state -> vram_budget.{GpuVramLedger, gpu_candidate_better?} -> admission/reclaim
+# Failure: Pure verified arithmetic; rejects over-commitment via `Bool` (never panics or overflows).
+# Debug:   Inspect live VRAM headroom/burst pools via `GET /health` and `GET /telemetry`.
 
 module InfiniGpuHostVramBudget
 no_alloc

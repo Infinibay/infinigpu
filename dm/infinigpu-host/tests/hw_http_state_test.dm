@@ -12,10 +12,13 @@ import src.hw_ffi as hw
 import src.host_state as hs
 import src.control_http as chttp
 import std.data.json as json
+import src.gpu_discovery as gpudisc
+import src.rfb_validator as rfbv
+import src.telemetry_json as telem
 
-def make_test_gpus -> Array[hw.DiscoveredGpu]
-  mut g = Array[hw.DiscoveredGpu].new
-  g.push!(hw.DiscoveredGpu.new(
+def make_test_gpus -> Array[gpudisc.DiscoveredGpu]
+  mut g = Array[gpudisc.DiscoveredGpu].new
+  g.push!(gpudisc.DiscoveredGpu.new(
     gpu_index: 0_u32,
     name: "NVIDIA RTX A5000",
     vendor_id: vram.PCI_VENDOR_NVIDIA,
@@ -24,7 +27,7 @@ def make_test_gpus -> Array[hw.DiscoveredGpu]
     render_node: "/dev/dri/renderD128",
     vram_total_mb: 24_576_u64
   ))
-  g.push!(hw.DiscoveredGpu.new(
+  g.push!(gpudisc.DiscoveredGpu.new(
     gpu_index: 1_u32,
     name: "AMD Radeon PRO W7900",
     vendor_id: vram.PCI_VENDOR_AMD,
@@ -37,7 +40,7 @@ def make_test_gpus -> Array[hw.DiscoveredGpu]
 end
 
 def test_hw_dynlib_and_sockets!
-  match hw.DynLib.open("libc.so.6")
+  match gpudisc.DynLib.open("libc.so.6")
   when Some(l)
     mut lib = take l
     assert(lib.loaded?)
@@ -49,13 +52,13 @@ def test_hw_dynlib_and_sockets!
     assert(false)
   end
 
-  bad = hw.DynLib.open("lib_definitely_missing_99999.so")
+  bad = gpudisc.DynLib.open("lib_definitely_missing_99999.so")
   assert(bad.none?)
 
-  caps = hw.probe_hardware_capabilities
-  _ = hw.select_encoder_backend(vram.PCI_VENDOR_NVIDIA, caps)
-  _ = hw.select_encoder_backend(vram.PCI_VENDOR_AMD, caps)
-  _ = hw.select_encoder_backend(0_u32, caps)
+  caps = gpudisc.probe_hardware_capabilities
+  _ = gpudisc.select_encoder_backend(vram.PCI_VENDOR_NVIDIA, caps)
+  _ = gpudisc.select_encoder_backend(vram.PCI_VENDOR_AMD, caps)
+  _ = gpudisc.select_encoder_backend(0_u32, caps)
 
   assert(!(hw.tune_viewer_socket!(-1_i32)))
   assert(hw.socket_unsent_bytes(-1_i32).none?)
@@ -201,30 +204,30 @@ def test_hw_shm_rfb_and_discovery!
   assert(hw.build_hyperion_fb_info_req(1_u64).contains?("framebuffer_info"))
   assert(hw.build_hyperion_resize_req(2_u64, 1920_u16, 1080_u16).contains?("1920"))
 
-  assert(!(hw.is_rfc1918_172_second_octet?(15)))
-  assert(hw.is_rfc1918_172_second_octet?(16))
-  assert(hw.is_rfc1918_172_second_octet?(31))
-  assert(!(hw.is_rfc1918_172_second_octet?(32)))
+  assert(!(rfbv.is_rfc1918_172_second_octet?(15)))
+  assert(rfbv.is_rfc1918_172_second_octet?(16))
+  assert(rfbv.is_rfc1918_172_second_octet?(31))
+  assert(!(rfbv.is_rfc1918_172_second_octet?(32)))
 
-  assert(hw.validate_rfb_addr("127.0.0.1:5900").ok?)
-  assert(hw.validate_rfb_addr("10.0.0.12:5901").ok?)
-  assert(hw.validate_rfb_addr("172.16.0.1:5900").ok?)
-  assert(hw.validate_rfb_addr("172.31.255.254:5900").ok?)
-  assert(hw.validate_rfb_addr("172.15.0.1:5900").err?)
-  assert(hw.validate_rfb_addr("172.32.0.1:5900").err?)
-  assert(hw.validate_rfb_addr("172.1.2.3:5900").err?)
-  assert(hw.validate_rfb_addr("172.217.0.1:5900").err?)
-  assert(hw.validate_rfb_addr("dbus:/run/infinigpu-dbus/vm1.dbus.sock").ok?)
-  assert(hw.validate_rfb_addr("hyperion:/run/hyperion/vm1.ctl.sock").ok?)
-  assert(hw.validate_rfb_addr("dbus:/run/infinibay/vm1.dbus.sock").err?)
-  assert(hw.validate_rfb_addr("8.8.8.8:5900").err?)
-  assert(hw.validate_rfb_addr("dbus:/tmp/../etc/passwd").err?)
-  assert(hw.validate_rfb_addr("hyperion:relative.sock").err?)
+  assert(rfbv.validate_rfb_addr("127.0.0.1:5900").ok?)
+  assert(rfbv.validate_rfb_addr("10.0.0.12:5901").ok?)
+  assert(rfbv.validate_rfb_addr("172.16.0.1:5900").ok?)
+  assert(rfbv.validate_rfb_addr("172.31.255.254:5900").ok?)
+  assert(rfbv.validate_rfb_addr("172.15.0.1:5900").err?)
+  assert(rfbv.validate_rfb_addr("172.32.0.1:5900").err?)
+  assert(rfbv.validate_rfb_addr("172.1.2.3:5900").err?)
+  assert(rfbv.validate_rfb_addr("172.217.0.1:5900").err?)
+  assert(rfbv.validate_rfb_addr("dbus:/run/infinigpu-dbus/vm1.dbus.sock").ok?)
+  assert(rfbv.validate_rfb_addr("hyperion:/run/hyperion/vm1.ctl.sock").ok?)
+  assert(rfbv.validate_rfb_addr("dbus:/run/infinibay/vm1.dbus.sock").err?)
+  assert(rfbv.validate_rfb_addr("8.8.8.8:5900").err?)
+  assert(rfbv.validate_rfb_addr("dbus:/tmp/../etc/passwd").err?)
+  assert(rfbv.validate_rfb_addr("hyperion:relative.sock").err?)
 
   gpus = make_test_gpus
-  test.eq!(hw.resolve_gpu_index_by_render_node(gpus, Some("/dev/dri/renderD129".to_string), Some(0_u32)), 1_u32)
-  test.eq!(hw.resolve_gpu_index_by_render_node(gpus, Some("/dev/dri/renderD999".to_string), Some(1_u32)), 1_u32)
-  disc = hw.discover_host_gpus
+  test.eq!(gpudisc.resolve_gpu_index_by_render_node(gpus, Some("/dev/dri/renderD129".to_string), Some(0_u32)), 1_u32)
+  test.eq!(gpudisc.resolve_gpu_index_by_render_node(gpus, Some("/dev/dri/renderD999".to_string), Some(1_u32)), 1_u32)
+  disc = gpudisc.discover_host_gpus
   assert(disc.size >= 1_u64)
 end
 
@@ -294,7 +297,7 @@ def test_host_state_complete!
   test.eq!(st.gpu_render_node(1_u32), "/dev/dri/renderD129")
   assert(json.valid?(rec.to_json))
   assert(json.valid?(st.gpus[0].to_telemetry_entry.to_json))
-  hp = hs.HeliosPresentTelemetry.empty
+  hp = telem.HeliosPresentTelemetry.empty
   hp_json = hp.to_json
   assert(json.valid?(hp_json))
   assert(hp_json.contains?(r#""active_surfaces":0"#))
@@ -384,6 +387,13 @@ def test_control_http_and_live_tcp!
 
   assert(response_str.starts_with?("HTTP/1.1 200 OK\r\n"))
   assert(response_str.contains?(r#""status":"ok""#))
+
+  # Direct telemetry_json formatter verification
+  mut direct_st = hs.HostState.create(make_test_gpus, 512_u64, Some("http-sec".to_string), false)
+  h_json = telem.format_health_json(direct_st.gpus, 0_u64, 512_u64)
+  assert(h_json.contains?(r#""status":"ok""#))
+  t_json = telem.format_telemetry_json(direct_st.gpus, direct_st.sessions, direct_st.bridges, direct_st.encoder_stats, direct_st.helios_present)
+  assert(t_json.contains?(r#""helios_present""#))
 end
 
 def main

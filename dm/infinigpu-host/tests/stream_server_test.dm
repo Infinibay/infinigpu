@@ -20,15 +20,24 @@ import src.host_state as hs
 import src.control_http as chttp
 import src.stream_server as sserv
 import src.main as hmain
+import src.gpu_discovery as gpudisc
+import src.stream_auth as sauth
+import src.stream_dispatch as sdisp
+import src.stream_rx as srx
+import src.viewer_pipeline as vpipe
+import src.hyperion_bridge as hyp
+import src.hyperion_ctl as hctl
+import src.rfb_client as rfbc
+import src.peripheral_bridges as periph
 
 # Test-only self-signed Ed25519 localhost certificate & private key (NEVER used in production)
 const TEST_TLS_CERT_PEM: StrView = "-----BEGIN CERTIFICATE-----\nMIIBNzCB6qADAgECAhRG16CQOXjVxEf5JUaBGmECzYEQ6DAFBgMrZXAwFDESMBAG\nA1UEAwwJbG9jYWxob3N0MB4XDTI2MTIyOTE2MjIyM1oXDTM2MTIyNjE2MjIyM1ow\nFDESMBAGA1UEAwwJbG9jYWxob3N0MCowBQYDK2VwAyEA86yEYVAs11qUFoXqeKOC\n4iuhv3ax7QcpX5fbv3EpsYKjTjBMMB0GA1UdDgQWBBT9Mcglv35xISbnRFNBGjNK\nxP5QvTAPBgNVHRMBAf8EBTADAQH/MBoGA1UdEQQTMBGCCWxvY2FsaG9zdIcEfwAA\nATAFBgMrZXADQQBVDogXO6MdWo5/3wB6iQuzscvoSwp/cYwN+qaUH8BgYtsAE626\nwREkogddYVc4FTeQZwOY9y/XIgLJTnPjCuYG\n-----END CERTIFICATE-----\n"
 
 const TEST_TLS_KEY_PEM: StrView = "-----BEGIN PRIVATE KEY-----\nMC4CAQAwBQYDK2VwBCIEIILzsi+AC6XhG/UBHJQ6a9hIvwQfXuTc7h1NeyygbCKY\n-----END PRIVATE KEY-----\n"
 
-def make_single_gpu -> Array[hw.DiscoveredGpu]
-  mut g = Array[hw.DiscoveredGpu].new
-  g.push!(hw.DiscoveredGpu.new(
+def make_single_gpu -> Array[gpudisc.DiscoveredGpu]
+  mut g = Array[gpudisc.DiscoveredGpu].new
+  g.push!(gpudisc.DiscoveredGpu.new(
     gpu_index: 0_u32,
     name: "NVIDIA RTX A5000",
     vendor_id: vram.PCI_VENDOR_NVIDIA,
@@ -51,37 +60,37 @@ def bytes_to_str(arr: Array[UInt8]) -> String
 end
 
 def test_stream_kernels_and_tls_env!
-  assert(sserv.auth_scope_permitted?(0_u8, 0_u8, false))
-  assert(!(sserv.auth_scope_permitted?(0_u8, 0_u8, true)))
-  assert(!(sserv.auth_scope_permitted?(0_u8, 1_u8, false)))
-  assert(sserv.auth_scope_permitted?(1_u8, 1_u8, true))
-  assert(sserv.auth_scope_permitted?(2_u8, 1_u8, true))
-  assert(sserv.auth_scope_permitted?(3_u8, 2_u8, true))
+  assert(sauth.auth_scope_permitted?(0_u8, 0_u8, false))
+  assert(!(sauth.auth_scope_permitted?(0_u8, 0_u8, true)))
+  assert(!(sauth.auth_scope_permitted?(0_u8, 1_u8, false)))
+  assert(sauth.auth_scope_permitted?(1_u8, 1_u8, true))
+  assert(sauth.auth_scope_permitted?(2_u8, 1_u8, true))
+  assert(sauth.auth_scope_permitted?(3_u8, 2_u8, true))
 
-  test.eq!(sserv.negotiate_fps(0_u16), 60_u16)
-  test.eq!(sserv.negotiate_fps(144_u16), 144_u16)
-  test.eq!(sserv.negotiate_fps(999_u16), 240_u16)
-  assert(sserv.pre_auth_frame_allowed?(16_384_u64))
-  assert(!(sserv.pre_auth_frame_allowed?(16_385_u64)))
-  assert(sserv.post_auth_frame_allowed?(67_108_864_u64))
-  assert(!(sserv.post_auth_frame_allowed?(67_108_865_u64)))
+  test.eq!(sauth.negotiate_fps(0_u16), 60_u16)
+  test.eq!(sauth.negotiate_fps(144_u16), 144_u16)
+  test.eq!(sauth.negotiate_fps(999_u16), 240_u16)
+  assert(sauth.pre_auth_frame_allowed?(16_384_u64))
+  assert(!(sauth.pre_auth_frame_allowed?(16_385_u64)))
+  assert(sauth.post_auth_frame_allowed?(67_108_864_u64))
+  assert(!(sauth.post_auth_frame_allowed?(67_108_865_u64)))
 
-  assert(sserv.safe_rel_path_byte?(65_u8))
-  assert(!(sserv.safe_rel_path_byte?(0_u8)))
-  assert(!(sserv.safe_rel_path_byte?(92_u8)))
-  assert(sserv.safe_file_transfer_path?("docs/report.pdf"))
-  assert(!(sserv.safe_file_transfer_path?("../etc/passwd")))
-  assert(!(sserv.safe_file_transfer_path?("/etc/passwd")))
-  assert(!(sserv.safe_file_transfer_path?("C:\\Windows\\win.ini")))
-  assert(!(sserv.safe_file_transfer_path?("")))
+  assert(sauth.safe_rel_path_byte?(65_u8))
+  assert(!(sauth.safe_rel_path_byte?(0_u8)))
+  assert(!(sauth.safe_rel_path_byte?(92_u8)))
+  assert(sauth.safe_file_transfer_path?("docs/report.pdf"))
+  assert(!(sauth.safe_file_transfer_path?("../etc/passwd")))
+  assert(!(sauth.safe_file_transfer_path?("/etc/passwd")))
+  assert(!(sauth.safe_file_transfer_path?("C:\\Windows\\win.ini")))
+  assert(!(sauth.safe_file_transfer_path?("")))
 
-  assert(sserv.env_flag_truthy?("1"))
-  assert(sserv.env_flag_truthy?("true"))
-  assert(!(sserv.env_flag_truthy?("0")))
-  assert(sserv.resolve_tls_mode(None, None, false).ok?)
-  assert(sserv.resolve_tls_mode(None, None, true).err?)
-  assert(sserv.resolve_tls_mode(Some("/cert.pem".to_string), Some("/key.pem".to_string), true).ok?)
-  assert(sserv.load_tls_acceptor_from_env.ok?)
+  assert(sauth.env_flag_truthy?("1"))
+  assert(sauth.env_flag_truthy?("true"))
+  assert(!(sauth.env_flag_truthy?("0")))
+  assert(sauth.resolve_tls_mode(None, None, false).ok?)
+  assert(sauth.resolve_tls_mode(None, None, true).err?)
+  assert(sauth.resolve_tls_mode(Some("/cert.pem".to_string), Some("/key.pem".to_string), true).ok?)
+  assert(sauth.load_tls_acceptor_from_env.ok?)
 end
 
 def test_stream_opcode_dispatch!
@@ -97,7 +106,7 @@ def test_stream_opcode_dispatch!
     width: Some(1280_u16), height: Some(720_u16), fps: Some(60_u16),
     vram_min_mb: None, vram_max_mb: None, session_token: None
   )
-  out_bad = sserv.authenticate_hello!(mut st, bad_hello, true, now_s)
+  out_bad = sauth.authenticate_hello!(mut st, bad_hello, true, now_s)
   assert(!(out_bad.ack.ok))
 
   ok_hello = messages.AuthHello.new(
@@ -106,7 +115,7 @@ def test_stream_opcode_dispatch!
     width: Some(1281_u16), height: Some(721_u16), fps: Some(60_u16),
     vram_min_mb: Some(512_u64), vram_max_mb: Some(4096_u64), session_token: None
   )
-  out_ok = sserv.authenticate_hello!(mut st, ok_hello, false, now_s)
+  out_ok = sauth.authenticate_hello!(mut st, ok_hello, false, now_s)
   assert(out_ok.ack.ok)
   test.eq!(out_ok.ack.width, 1280_u16)
   test.eq!(out_ok.ack.height, 720_u16)
@@ -118,58 +127,58 @@ def test_stream_opcode_dispatch!
   seq0 = sess.next_seq!
   test.eq!(seq0, 1_u32)
 
-  init_f = sserv.build_initial_viewer_frames!(mut sess, mut st, now_us)
+  init_f = sdisp.build_initial_viewer_frames!(mut sess, mut st, now_us)
   test.eq!(init_f.size, 3_u64)
-  vf = sserv.build_video_frame!(mut sess, mut st, now_us + 16_000_u64, false)
+  vf = sdisp.build_video_frame!(mut sess, mut st, now_us + 16_000_u64, false)
   assert(messages.VideoFramePacket.decode(vf.payload.as_bytes).ok?)
 
-  r_ping = sserv.handle_client_frame!(mut sess, mut st, messages.Frame.from_json_str(
+  r_ping = sdisp.handle_client_frame!(mut sess, mut st, messages.Frame.from_json_str(
     frame.MsgType::Ping, 10_u32, messages.PingPong.new(client_ts_us: 999_u64, server_ts_us: 0_u64).to_json
   ), now_us)
   test.eq!(r_ping.size, 1_u64)
 
-  _ = sserv.handle_client_frame!(mut sess, mut st, messages.Frame.from_json_str(
+  _ = sdisp.handle_client_frame!(mut sess, mut st, messages.Frame.from_json_str(
     frame.MsgType::InputEvent, 11_u32, messages.input_event_to_json(messages.InputEvent::MouseMove(500_i32, 300_i32, true))
   ), now_us)
-  _ = sserv.handle_client_frame!(mut sess, mut st, messages.Frame.from_json_str(
+  _ = sdisp.handle_client_frame!(mut sess, mut st, messages.Frame.from_json_str(
     frame.MsgType::InputEvent, 12_u32, messages.input_event_to_json(messages.InputEvent::MouseMove(10_i32, -5_i32, false))
   ), now_us)
-  r_res = sserv.handle_client_frame!(mut sess, mut st, messages.Frame.from_json_str(
+  r_res = sdisp.handle_client_frame!(mut sess, mut st, messages.Frame.from_json_str(
     frame.MsgType::InputEvent, 13_u32, messages.input_event_to_json(messages.InputEvent::Resize(1920_u16, 1080_u16))
   ), now_us)
   test.eq!(r_res.size, 2_u64)
-  _ = sserv.handle_client_frame!(mut sess, mut st, messages.Frame.from_json_str(
+  _ = sdisp.handle_client_frame!(mut sess, mut st, messages.Frame.from_json_str(
     frame.MsgType::InputEvent, 14_u32, messages.input_event_to_json(messages.InputEvent::SelectDisplay(1_u8))
   ), now_us)
-  _ = sserv.handle_client_frame!(mut sess, mut st, messages.Frame.from_json_str(
+  _ = sdisp.handle_client_frame!(mut sess, mut st, messages.Frame.from_json_str(
     frame.MsgType::InputEvent, 15_u32, messages.input_event_to_json(messages.InputEvent::Clipboard("hello".to_string))
   ), now_us)
-  _ = sserv.handle_client_frame!(mut sess, mut st, messages.Frame.from_json_str(
+  _ = sdisp.handle_client_frame!(mut sess, mut st, messages.Frame.from_json_str(
     frame.MsgType::InputEvent, 16_u32, messages.input_event_to_json(messages.InputEvent::Key(30_u32, true))
   ), now_us)
-  _ = sserv.handle_client_frame!(mut sess, mut st, messages.Frame.from_json_str(
+  _ = sdisp.handle_client_frame!(mut sess, mut st, messages.Frame.from_json_str(
     frame.MsgType::BitrateFeedback, 17_u32, messages.BitrateFeedback.new(target_kbps: 8000_u32, dropped_frames: 2_u32, rtt_us: 15_000_u64).to_json
   ), now_us + 2_000_000_u64)
 
-  r_ft_ok = sserv.handle_client_frame!(mut sess, mut st, messages.Frame.from_json_str(
+  r_ft_ok = sdisp.handle_client_frame!(mut sess, mut st, messages.Frame.from_json_str(
     frame.MsgType::FileTransferStart, 18_u32,
     messages.FileTransferStart.new(transfer_id: 1_u32, rel_path: "hello.txt".to_string, total_bytes: 5_u64, delete: false).to_json
   ), now_us)
   assert(bytes_to_str(r_ft_ok[0].payload).contains?(r#""ok":true"#))
 
-  r_ft_bad = sserv.handle_client_frame!(mut sess, mut st, messages.Frame.from_json_str(
+  r_ft_bad = sdisp.handle_client_frame!(mut sess, mut st, messages.Frame.from_json_str(
     frame.MsgType::FileTransferStart, 19_u32,
     messages.FileTransferStart.new(transfer_id: 2_u32, rel_path: "../etc/shadow".to_string, total_bytes: 5_u64, delete: false).to_json
   ), now_us)
   assert(bytes_to_str(r_ft_bad[0].payload).contains?(r#""ok":false"#))
 
-  r_usb_ok = sserv.handle_client_frame!(mut sess, mut st, messages.Frame.from_json_str(
+  r_usb_ok = sdisp.handle_client_frame!(mut sess, mut st, messages.Frame.from_json_str(
     frame.MsgType::UsbRedirControl, 20_u32,
     messages.UsbRedirControl.new(slot: 0_u8, action: frame.UsbRedirAction::UsbAttach, vendor_id: Some(0x1234_u16), product_id: Some(0x5678_u16), label: None).to_json
   ), now_us)
   assert(bytes_to_str(r_usb_ok[0].payload).contains?(r#""action":"ack""#))
 
-  r_usb_err = sserv.handle_client_frame!(mut sess, mut st, messages.Frame.from_json_str(
+  r_usb_err = sdisp.handle_client_frame!(mut sess, mut st, messages.Frame.from_json_str(
     frame.MsgType::UsbRedirControl, 21_u32,
     messages.UsbRedirControl.new(slot: 9_u8, action: frame.UsbRedirAction::UsbAttach, vendor_id: None, product_id: None, label: None).to_json
   ), now_us)
@@ -179,7 +188,7 @@ def test_stream_opcode_dispatch!
   when Ok(b)  then b
   when Err(_) then assert(false); return
   end
-  r_cuda = sserv.handle_client_frame!(mut sess, mut st, messages.Frame.create(frame.MsgType::CudaRpcReq, 22_u32, creq), now_us)
+  r_cuda = sdisp.handle_client_frame!(mut sess, mut st, messages.Frame.create(frame.MsgType::CudaRpcReq, 22_u32, creq), now_us)
   match rpc.decode_cuda_resp(r_cuda[0].payload.as_bytes)
   when Ok(rpc.CudaRpcResp::DeviceName(nm)) then test.eq!(nm, "NVIDIA RTX A5000")
   when _                                   then assert(false)
@@ -190,7 +199,7 @@ def test_stream_opcode_dispatch!
   when Ok(b)  then b
   when Err(_) then assert(false); return
   end
-  r_mem = sserv.handle_client_frame!(mut sess, mut st, messages.Frame.create(frame.MsgType::CudaRpcReq, 24_u32, creq_mem), now_us)
+  r_mem = sdisp.handle_client_frame!(mut sess, mut st, messages.Frame.create(frame.MsgType::CudaRpcReq, 24_u32, creq_mem), now_us)
   match rpc.decode_cuda_resp(r_mem[0].payload.as_bytes)
   when Ok(rpc.CudaRpcResp::DeviceTotalMemResp(bytes)) then test.eq!(bytes, 24_576_u64 * 1_048_576_u64)
   when _                                              then assert(false)
@@ -198,7 +207,7 @@ def test_stream_opcode_dispatch!
 
   vhdr = rpc.encode_vk_rpc_header(0x0001_u16)
   vk_pl: Array[UInt8] = [vhdr[0], vhdr[1], vhdr[2]]
-  r_vk = sserv.handle_client_frame!(mut sess, mut st, messages.Frame.create(frame.MsgType::GpuVkBinReq, 23_u32, vk_pl), now_us)
+  r_vk = sdisp.handle_client_frame!(mut sess, mut st, messages.Frame.create(frame.MsgType::GpuVkBinReq, 23_u32, vk_pl), now_us)
   test.eq!(r_vk.size, 1_u64)
 
   _ = st.release_session!(sess.session_id)
@@ -245,10 +254,10 @@ def test_live_tcp_session!
       width: Some(640_u16), height: Some(480_u16), fps: Some(60_u16),
       vram_min_mb: Some(512_u64), vram_max_mb: Some(2048_u64), session_token: None
     )
-    _ = sserv.write_frame_tcp!(mut client, messages.Frame.from_json_str(frame.MsgType::AuthHello, 1_u32, hello.to_json))
+    _ = sauth.write_frame_tcp!(mut client, messages.Frame.from_json_str(frame.MsgType::AuthHello, 1_u32, hello.to_json))
 
     # Exercise direct `read_exact_tcp!` on the 16-byte AuthAck frame header
-    raw_hdr = match sserv.read_exact_tcp!(mut client, frame.HEADER_LEN)
+    raw_hdr = match sauth.read_exact_tcp!(mut client, frame.HEADER_LEN)
     when Ok(b)  then b
     when Err(_) then assert(false); return
     end
@@ -257,7 +266,7 @@ def test_live_tcp_session!
     when Err(_) then assert(false); return
     end
     exact_magic_ok = hdr.version == 1_u8
-    ack_pl = match sserv.read_exact_tcp!(mut client, hdr.payload_len.to_u64)
+    ack_pl = match sauth.read_exact_tcp!(mut client, hdr.payload_len.to_u64)
     when Ok(b)  then b
     when Err(_) then assert(false); return
     end
@@ -266,9 +275,9 @@ def test_live_tcp_session!
     when Err(_) then ()
     end
 
-    _ = sserv.read_frame_tcp_limited!(mut client, frame.MAX_PAYLOAD_LEN) # MonitorLayout
-    _ = sserv.read_frame_tcp_limited!(mut client, frame.MAX_PAYLOAD_LEN) # CursorShape
-    f_vid = match sserv.read_frame_tcp_limited!(mut client, frame.MAX_PAYLOAD_LEN)
+    _ = sauth.read_frame_tcp_limited!(mut client, frame.MAX_PAYLOAD_LEN) # MonitorLayout
+    _ = sauth.read_frame_tcp_limited!(mut client, frame.MAX_PAYLOAD_LEN) # CursorShape
+    f_vid = match sauth.read_frame_tcp_limited!(mut client, frame.MAX_PAYLOAD_LEN)
     when Ok(f)  then f
     when Err(_) then assert(false); return
     end
@@ -277,10 +286,10 @@ def test_live_tcp_session!
     when Err(_) then ()
     end
 
-    _ = sserv.write_frame_tcp!(mut client, messages.Frame.from_json_str(
+    _ = sauth.write_frame_tcp!(mut client, messages.Frame.from_json_str(
       frame.MsgType::Ping, 42_u32, messages.PingPong.new(client_ts_us: 77777_u64, server_ts_us: 0_u64).to_json
     ))
-    f_pong = match sserv.read_frame_tcp_limited!(mut client, frame.MAX_PAYLOAD_LEN)
+    f_pong = match sauth.read_frame_tcp_limited!(mut client, frame.MAX_PAYLOAD_LEN)
     when Ok(f)  then f
     when Err(_) then assert(false); return
     end
@@ -289,7 +298,7 @@ def test_live_tcp_session!
     when Err(_) then ()
     end
 
-    _ = sserv.write_video_frame_tcp!(mut client, 99_u32, 1_u64, 1000_u64, 100_u32, 64_u16, 64_u16, frame.VideoCodec::H264, true, [0_u8, 0_u8, 0_u8, 1_u8, 0x65_u8].as_bytes)
+    _ = sauth.write_video_frame_tcp!(mut client, 99_u32, 1_u64, 1000_u64, 100_u32, 64_u16, 64_u16, frame.VideoCodec::H264, true, [0_u8, 0_u8, 0_u8, 1_u8, 0x65_u8].as_bytes)
     client.close!
   end
 
@@ -366,10 +375,10 @@ def test_live_tls13_session!
       width: Some(640_u16), height: Some(480_u16), fps: Some(60_u16),
       vram_min_mb: Some(512_u64), vram_max_mb: Some(2048_u64), session_token: None
     )
-    _ = sserv.write_frame_tls!(mut client, messages.Frame.from_json_str(frame.MsgType::AuthHello, 1_u32, hello.to_json))
+    _ = sauth.write_frame_tls!(mut client, messages.Frame.from_json_str(frame.MsgType::AuthHello, 1_u32, hello.to_json))
 
     # Exercise direct `read_exact_tls!` on AuthAck frame
-    raw_hdr = match sserv.read_exact_tls!(mut client, frame.HEADER_LEN)
+    raw_hdr = match sauth.read_exact_tls!(mut client, frame.HEADER_LEN)
     when Ok(b)  then b
     when Err(_) then assert(false); return
     end
@@ -378,7 +387,7 @@ def test_live_tls13_session!
     when Err(_) then assert(false); return
     end
     tls_exact_ok = hdr.version == 1_u8
-    ack_pl = match sserv.read_exact_tls!(mut client, hdr.payload_len.to_u64)
+    ack_pl = match sauth.read_exact_tls!(mut client, hdr.payload_len.to_u64)
     when Ok(b)  then b
     when Err(_) then assert(false); return
     end
@@ -387,10 +396,10 @@ def test_live_tls13_session!
     when Err(_) then ()
     end
 
-    _ = sserv.write_frame_tls!(mut client, messages.Frame.from_json_str(
+    _ = sauth.write_frame_tls!(mut client, messages.Frame.from_json_str(
       frame.MsgType::Ping, 7_u32, messages.PingPong.new(client_ts_us: 88888_u64, server_ts_us: 0_u64).to_json
     ))
-    f_pong = match sserv.read_frame_tls_limited!(mut client, frame.MAX_PAYLOAD_LEN)
+    f_pong = match sauth.read_frame_tls_limited!(mut client, frame.MAX_PAYLOAD_LEN)
     when Ok(f)  then f
     when Err(_) then assert(false); return
     end
@@ -399,7 +408,7 @@ def test_live_tls13_session!
     when Err(_) then ()
     end
 
-    _ = sserv.write_video_frame_tls!(mut client, 8_u32, 1_u64, 1000_u64, 100_u32, 64_u16, 64_u16, frame.VideoCodec::H264, true, [0_u8, 0_u8, 0_u8, 1_u8, 0x65_u8].as_bytes)
+    _ = sauth.write_video_frame_tls!(mut client, 8_u32, 1_u64, 1000_u64, 100_u32, 64_u16, 64_u16, frame.VideoCodec::H264, true, [0_u8, 0_u8, 0_u8, 1_u8, 0x65_u8].as_bytes)
     client.close!
 
     # Second TLS connection exercises direct `serve_tls_connection!`
@@ -414,8 +423,8 @@ def test_live_tls13_session!
       width: Some(640_u16), height: Some(480_u16), fps: Some(60_u16),
       vram_min_mb: Some(512_u64), vram_max_mb: Some(2048_u64), session_token: None
     )
-    _ = sserv.write_frame_tls!(mut client2, messages.Frame.from_json_str(frame.MsgType::AuthHello, 1_u32, hello2.to_json))
-    _ = sserv.read_frame_tls_limited!(mut client2, frame.MAX_PAYLOAD_LEN)
+    _ = sauth.write_frame_tls!(mut client2, messages.Frame.from_json_str(frame.MsgType::AuthHello, 1_u32, hello2.to_json))
+    _ = sauth.read_frame_tls_limited!(mut client2, frame.MAX_PAYLOAD_LEN)
     client2.close!
   end
 
@@ -578,8 +587,8 @@ def test_concurrent_viewers_http_and_internal_listener!
       width: Some(640_u16), height: Some(480_u16), fps: Some(60_u16),
       vram_min_mb: Some(512_u64), vram_max_mb: Some(2048_u64), session_token: None
     )
-    _ = sserv.write_frame_tcp!(mut v1, messages.Frame.from_json_str(frame.MsgType::AuthHello, 1_u32, h1.to_json))
-    match sserv.read_frame_tcp_limited!(mut v1, frame.MAX_PAYLOAD_LEN)
+    _ = sauth.write_frame_tcp!(mut v1, messages.Frame.from_json_str(frame.MsgType::AuthHello, 1_u32, h1.to_json))
+    match sauth.read_frame_tcp_limited!(mut v1, frame.MAX_PAYLOAD_LEN)
     when Ok(f)
       match messages.AuthAck.from_json(bytes_to_str(f.payload))
       when Ok(a)  then v1_ok = a.ok
@@ -587,9 +596,9 @@ def test_concurrent_viewers_http_and_internal_listener!
       end
     when Err(_) then ()
     end
-    _ = sserv.read_frame_tcp_limited!(mut v1, frame.MAX_PAYLOAD_LEN)
-    _ = sserv.read_frame_tcp_limited!(mut v1, frame.MAX_PAYLOAD_LEN)
-    _ = sserv.read_frame_tcp_limited!(mut v1, frame.MAX_PAYLOAD_LEN)
+    _ = sauth.read_frame_tcp_limited!(mut v1, frame.MAX_PAYLOAD_LEN)
+    _ = sauth.read_frame_tcp_limited!(mut v1, frame.MAX_PAYLOAD_LEN)
+    _ = sauth.read_frame_tcp_limited!(mut v1, frame.MAX_PAYLOAD_LEN)
 
     # 2. HTTP /health MUST NOT DEADLOCK while Viewer 1 stays open!
     mut hc1 = match net.TcpStream.connect("127.0.0.1", http_port)
@@ -615,8 +624,8 @@ def test_concurrent_viewers_http_and_internal_listener!
       width: Some(640_u16), height: Some(480_u16), fps: Some(60_u16),
       vram_min_mb: Some(512_u64), vram_max_mb: Some(2048_u64), session_token: None
     )
-    _ = sserv.write_frame_tcp!(mut v2, messages.Frame.from_json_str(frame.MsgType::AuthHello, 1_u32, h2.to_json))
-    match sserv.read_frame_tcp_limited!(mut v2, frame.MAX_PAYLOAD_LEN)
+    _ = sauth.write_frame_tcp!(mut v2, messages.Frame.from_json_str(frame.MsgType::AuthHello, 1_u32, h2.to_json))
+    match sauth.read_frame_tcp_limited!(mut v2, frame.MAX_PAYLOAD_LEN)
     when Ok(f)
       match messages.AuthAck.from_json(bytes_to_str(f.payload))
       when Ok(a)  then v2_ok = a.ok
@@ -624,13 +633,13 @@ def test_concurrent_viewers_http_and_internal_listener!
       end
     when Err(_) then ()
     end
-    _ = sserv.read_frame_tcp_limited!(mut v2, frame.MAX_PAYLOAD_LEN)
-    _ = sserv.read_frame_tcp_limited!(mut v2, frame.MAX_PAYLOAD_LEN)
-    _ = sserv.read_frame_tcp_limited!(mut v2, frame.MAX_PAYLOAD_LEN)
-    _ = sserv.write_frame_tcp!(mut v2, messages.Frame.from_json_str(
+    _ = sauth.read_frame_tcp_limited!(mut v2, frame.MAX_PAYLOAD_LEN)
+    _ = sauth.read_frame_tcp_limited!(mut v2, frame.MAX_PAYLOAD_LEN)
+    _ = sauth.read_frame_tcp_limited!(mut v2, frame.MAX_PAYLOAD_LEN)
+    _ = sauth.write_frame_tcp!(mut v2, messages.Frame.from_json_str(
       frame.MsgType::Ping, 5_u32, messages.PingPong.new(client_ts_us: 55555_u64, server_ts_us: 0_u64).to_json
     ))
-    match sserv.read_frame_tcp_limited!(mut v2, frame.MAX_PAYLOAD_LEN)
+    match sauth.read_frame_tcp_limited!(mut v2, frame.MAX_PAYLOAD_LEN)
     when Ok(f)
       match messages.PingPong.from_json(bytes_to_str(f.payload))
       when Ok(pp) then v2_pong = pp.client_ts_us
@@ -676,8 +685,8 @@ def test_concurrent_viewers_http_and_internal_listener!
       preferred_gpu: None, preferred_codec: None, width: None, height: None, fps: None,
       vram_min_mb: None, vram_max_mb: None, session_token: None
     )
-    _ = sserv.write_frame_tcp!(mut iv, messages.Frame.from_json_str(frame.MsgType::AuthHello, 1_u32, hv.to_json))
-    match sserv.read_frame_tcp_limited!(mut iv, frame.MAX_PAYLOAD_LEN)
+    _ = sauth.write_frame_tcp!(mut iv, messages.Frame.from_json_str(frame.MsgType::AuthHello, 1_u32, hv.to_json))
+    match sauth.read_frame_tcp_limited!(mut iv, frame.MAX_PAYLOAD_LEN)
     when Ok(f)
       match messages.AuthAck.from_json(bytes_to_str(f.payload))
       when Ok(a)  then int_viewer_rejected = !a.ok
@@ -697,8 +706,8 @@ def test_concurrent_viewers_http_and_internal_listener!
       preferred_gpu: Some(0_u32), preferred_codec: None, width: None, height: None, fps: None,
       vram_min_mb: Some(512_u64), vram_max_mb: Some(2048_u64), session_token: None
     )
-    _ = sserv.write_frame_tcp!(mut ig, messages.Frame.from_json_str(frame.MsgType::AuthHello, 1_u32, hg.to_json))
-    match sserv.read_frame_tcp_limited!(mut ig, frame.MAX_PAYLOAD_LEN)
+    _ = sauth.write_frame_tcp!(mut ig, messages.Frame.from_json_str(frame.MsgType::AuthHello, 1_u32, hg.to_json))
+    match sauth.read_frame_tcp_limited!(mut ig, frame.MAX_PAYLOAD_LEN)
     when Ok(f)
       match messages.AuthAck.from_json(bytes_to_str(f.payload))
       when Ok(a)  then int_guest_ok = a.ok
@@ -727,7 +736,7 @@ end
 
 def test_pre_auth_graceful_auth_ack_and_warn_logging!
   secret = "pre-auth-hardening-secret"
-  sserv.log_pre_auth_warn("127.0.0.1:54321", "unit-test pre-auth warning check")
+  sauth.log_pre_auth_warn("127.0.0.1:54321", "unit-test pre-auth warning check")
 
   tcp_l = match net.TcpListener.bind("127.0.0.1", 0)
   when Ok(l)  then l
@@ -801,8 +810,8 @@ def test_pre_auth_graceful_auth_ack_and_warn_logging!
     when Ok(c)  then c
     when Err(_) then assert(false); return
     end
-    _ = sserv.write_frame_tcp!(mut cli1, messages.Frame.from_json_str(frame.MsgType::AuthHello, 7_u32, "{\"broken\":"))
-    match sserv.read_frame_tcp_limited!(mut cli1, frame.MAX_PAYLOAD_LEN)
+    _ = sauth.write_frame_tcp!(mut cli1, messages.Frame.from_json_str(frame.MsgType::AuthHello, 7_u32, "{\"broken\":"))
+    match sauth.read_frame_tcp_limited!(mut cli1, frame.MAX_PAYLOAD_LEN)
     when Ok(f)
       match messages.AuthAck.from_json(bytes_to_str(f.payload))
       when Ok(a)
@@ -822,10 +831,10 @@ def test_pre_auth_graceful_auth_ack_and_warn_logging!
     when Ok(c)  then c
     when Err(_) then assert(false); return
     end
-    _ = sserv.write_frame_tcp!(mut cli2, messages.Frame.from_json_str(
+    _ = sauth.write_frame_tcp!(mut cli2, messages.Frame.from_json_str(
       frame.MsgType::Ping, 9_u32, messages.PingPong.new(client_ts_us: 1_u64, server_ts_us: 0_u64).to_json
     ))
-    match sserv.read_frame_tcp_limited!(mut cli2, frame.MAX_PAYLOAD_LEN)
+    match sauth.read_frame_tcp_limited!(mut cli2, frame.MAX_PAYLOAD_LEN)
     when Ok(f)
       match messages.AuthAck.from_json(bytes_to_str(f.payload))
       when Ok(a)  then wrong_first_ack_ok = !a.ok && f.seq == 9_u32
@@ -840,8 +849,8 @@ def test_pre_auth_graceful_auth_ack_and_warn_logging!
     when Ok(c)  then c
     when Err(_) then assert(false); return
     end
-    _ = sserv.write_frame_tls!(mut cli3, messages.Frame.from_json_str(frame.MsgType::AuthHello, 11_u32, "{bad"))
-    match sserv.read_frame_tls_limited!(mut cli3, frame.MAX_PAYLOAD_LEN)
+    _ = sauth.write_frame_tls!(mut cli3, messages.Frame.from_json_str(frame.MsgType::AuthHello, 11_u32, "{bad"))
+    match sauth.read_frame_tls_limited!(mut cli3, frame.MAX_PAYLOAD_LEN)
     when Ok(f)
       match messages.AuthAck.from_json(bytes_to_str(f.payload))
       when Ok(a)  then tls_bad_json_ack_ok = !a.ok && f.seq == 11_u32
@@ -858,9 +867,166 @@ def test_pre_auth_graceful_auth_ack_and_warn_logging!
   assert(tls_bad_json_ack_ok)
 end
 
+def test_stream_modular_helpers_and_rx_wake_pipe!
+  # 1. bytes_to_utf8_string valid + invalid UTF-8
+  mut ok_b = Array[UInt8].new
+  ok_b.push!(104_u8); ok_b.push!(105_u8)
+  match sauth.bytes_to_utf8_string(ok_b)
+  when Ok(s)  then test.eq!(s, "hi")
+  when Err(_) then assert(false)
+  end
+  mut bad_b = Array[UInt8].new
+  bad_b.push!(0xFF_u8); bad_b.push!(0xFE_u8)
+  assert(sauth.bytes_to_utf8_string(bad_b).err?)
+
+  # 2. stream_dispatch layout & cursor builders
+  ml_f = sdisp.build_monitor_layout_for_size(3_u32, 1920_u16, 1080_u16)
+  test.eq!(ml_f.seq, 3_u32)
+  cur_snap = hyp.Hfb0CursorSnapshot.new(
+    cursor_seq: 1_u32, visible: true, width: 1_u16, height: 1_u16, hotspot_x: 0_u16, hotspot_y: 0_u16,
+    rgba: [255_u8, 255_u8, 255_u8, 255_u8]
+  )
+  cs_f = sdisp.build_cursor_snapshot_frame(4_u32, cur_snap)
+  test.eq!(cs_f.seq, 4_u32)
+
+  mut st = hs.HostState.create(make_single_gpu, 512_u64, Some("sec".to_string), false)
+  now_s: UInt64 = 1_750_000_000_u64
+  ticket = auth_uri.sign_ticket_with_scope("sec", "vm-mod", now_s + 300_u64, frame.TicketScope::ScopeViewer)
+  hello = messages.AuthHello.new(
+    ticket: ticket, client_kind: frame.ClientKind::Viewer, vm_id: "vm-mod",
+    preferred_gpu: Some(0_u32), preferred_codec: Some(frame.VideoCodec::RawBgra),
+    width: Some(64_u16), height: Some(64_u16), fps: Some(60_u16),
+    vram_min_mb: Some(512_u64), vram_max_mb: Some(4096_u64), session_token: None
+  )
+  mut sess = match sauth.authenticate_hello!(mut st, hello, false, now_s).session
+  when Some(s) then s
+  when None    then assert(false); return
+  end
+  ml2 = sdisp.build_monitor_layout_frame!(mut sess)
+  dc2 = sdisp.build_default_cursor_frame!(mut sess)
+  assert(ml2.payload.size > 0_u64 && dc2.payload.size > 0_u64)
+
+  # 3. viewer_pipeline.capture_and_encode_live! direct unit check
+  mut pipe = vpipe.ViewerLivePipeline.create("vm-mod", 0_u32, 64_u16, 64_u16, 60_u16, frame.VideoCodec::RawBgra, 4000_u64, None)
+  live_opt = pipe.capture_and_encode_live!(mut sess, now_s * 1_000_000_u64, 0_u64)
+  assert(live_opt.some?)
+  pipe.close!
+
+  # 4. stream_rx wake-pipe + send_gate_frame! + run_viewer_tcp_rx_loop! immediate clean exit
+  (wr, ww) = srx.create_wake_pipe
+  assert(wr >= 0_i32 && ww >= 0_i32)
+  srx.signal_wake_pipe(ww)
+  srx.drain_wake_pipe(wr)
+  mut wg = sync.Locked[srx.TcpWriteGate].new(srx.TcpWriteGate.new(fd: -1_i32, tx_seq: 1_u32))
+  assert(!srx.send_gate_frame!(mut wg, ml_f))
+  mut ctrl = sync.Locked[srx.ViewerSharedCtrl].new(srx.ViewerSharedCtrl.new(
+    alive: false, width: 64_u16, height: 64_u16, need_idr: false,
+    resize_dirty: false, req_width: 64_u16, req_height: 64_u16,
+    bitrate_dirty: false, desired_bitrate_kbps: 4000_u64, any_usb_active: false
+  ))
+  mut hau0_l = sync.Locked[hyp.MappedHau0].new(hyp.MappedHau0.empty)
+  mut usb_l = sync.Locked[periph.VmUsbRedirBridge].new(periph.VmUsbRedirBridge.create("vm-mod", "/tmp/infinigpu-dbus"))
+  mut rfb_l = sync.Locked[Option[rfbc.RfbTcpClient]].new(None)
+  mut rx_o = srx.ViewerRxOwned.new(
+    raw_fd: -1_i32, wake_w: ww, has_hfb0: false, has_hau0: false,
+    ctl: hctl.HyperionCtlClient.empty,
+    file_bridge: periph.VmFileShareBridge.create("vm-mod", "/tmp/infinigpu-dbus", periph.DEFAULT_VM_SHARE_QUOTA_BYTES),
+    sess: take sess
+  )
+  srx.run_viewer_tcp_rx_loop!(mut rx_o, mut ctrl, mut wg, mut hau0_l, mut usb_l, mut rfb_l)
+  srx.close_wake_pipe!(wr, ww)
+
+  # 5. Direct loopback send_auth_error_tcp!, send_auth_error_tls!, and drain_viewer_incoming_tls!
+  tcp_l = match net.TcpListener.bind("127.0.0.1", 0)
+  when Ok(l)  then l
+  when Err(_) then assert(false); return
+  end
+  tcp_p = match tcp_l.local_port
+  when Ok(p)  then p
+  when Err(_) then assert(false); return
+  end
+  task_scope do |sc|
+    sc.spawn do
+      match tcp_l.accept!
+      when Ok((srv0, _peer_tcp))
+        mut srv = take srv0
+        sauth.send_auth_error_tcp!(mut srv, 42_u32, "direct-tcp-err")
+        srv.close!
+      when Err(_) then ()
+      end
+    end
+    match net.TcpStream.connect("127.0.0.1", tcp_p)
+    when Ok(c0)
+      mut cli = take c0
+      match sauth.read_frame_tcp_limited!(mut cli, frame.MAX_PAYLOAD_LEN)
+      when Ok(frm) then test.eq!(frm.seq, 42_u32)
+      when Err(_)  then assert(false)
+      end
+      cli.close!
+    when Err(_) then assert(false)
+    end
+  end
+
+  tls_l = match net.TcpListener.bind("127.0.0.1", 0)
+  when Ok(l)  then l
+  when Err(_) then assert(false); return
+  end
+  tls_p = match tls_l.local_port
+  when Ok(p)  then p
+  when Err(_) then assert(false); return
+  end
+  acc = match tls.TlsAcceptor.from_pem_memory(TEST_TLS_CERT_PEM, TEST_TLS_KEY_PEM)
+  when Ok(a)  then a
+  when Err(_) then assert(false); return
+  end
+  mut shared_tls = sync.Locked[hs.HostState].new(hs.HostState.create(make_single_gpu, 512_u64, Some("sec".to_string), false))
+  task_scope do |sc|
+    sc.spawn do
+      match tls_l.accept!
+      when Ok((conn, _peer))
+        match acc.accept(take conn)
+        when Ok(ts0)
+          mut ts = take ts0
+          sauth.send_auth_error_tls!(mut ts, 43_u32, "direct-tls-err")
+          mut dummy_pipe = vpipe.ViewerLivePipeline.create("vm-mod", 0_u32, 64_u16, 64_u16, 60_u16, frame.VideoCodec::RawBgra, 4000_u64, None)
+          mut st2 = hs.HostState.create(make_single_gpu, 512_u64, Some("sec".to_string), false)
+          t2 = auth_uri.sign_ticket_with_scope("sec", "vm-mod", now_s + 300_u64, frame.TicketScope::ScopeViewer)
+          h2 = messages.AuthHello.new(
+            ticket: t2, client_kind: frame.ClientKind::Viewer, vm_id: "vm-mod",
+            preferred_gpu: Some(0_u32), preferred_codec: Some(frame.VideoCodec::RawBgra),
+            width: Some(64_u16), height: Some(64_u16), fps: Some(60_u16),
+            vram_min_mb: Some(512_u64), vram_max_mb: Some(4096_u64), session_token: None
+          )
+          match sauth.authenticate_hello!(mut st2, h2, false, now_s).session
+          when Some(s20)
+            mut s2 = take s20
+            _ = vpipe.drain_viewer_incoming_tls!(mut ts, mut dummy_pipe, mut s2, mut shared_tls, 10_i32)
+          when None then ()
+          end
+          dummy_pipe.close!
+          ts.close!
+        when Err(_) then ()
+        end
+      when Err(_) then ()
+      end
+    end
+    match tls.TlsStream.connect("127.0.0.1", tls_p, tls.TlsConfig.insecure("localhost"))
+    when Ok(c0)
+      mut cli = take c0
+      match sauth.read_frame_tls_limited!(mut cli, frame.MAX_PAYLOAD_LEN)
+      when Ok(frm) then test.eq!(frm.seq, 43_u32)
+      when Err(_)  then assert(false)
+      end
+      cli.close!
+    when Err(_) then assert(false)
+    end
+  end
+end
+
 def main
   puts("=== InfiniGPU Host Stream Server (TCP + TLS 1.3) & Main Test Suite ===")
   test_stream_kernels_and_tls_env!
+  test_stream_modular_helpers_and_rx_wake_pipe!
   test_stream_opcode_dispatch!
   test_live_tcp_session!
   test_live_tls13_session!

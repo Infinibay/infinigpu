@@ -1,9 +1,8 @@
-# InfiniGPU Host — AIMD Adaptive Bitrate, HPRS Frame Arbiter, Cursor & Input Coalescing (100% no_alloc)
-#
-# Exact parity with:
-#   - `infinigpu/crates/infinigpu-host/src/abr.rs`
-#   - `infinigpu/crates/infinigpu-host/src/frame_arbiter.rs`
-#   - `infinigpu-ops` pitfall #3 (mouse-move coalescing before D-Bus / HyperionCtl forwarding)
+# InfiniGPU Host — Formally Verified AIMD ABR, HPRS Frame Arbiter & Mouse Coalescer (100% no_alloc)
+# Owns:    `AbrState`, `FrameArbiterState` (HPRS vs desktop override), `InputMouseCoalescer`.
+# Flow:    stream_server/capture_bridge -> abr_arbiter -> bitrate/frame-source/coalesced-input decisions
+# Failure: Pure verified state machines; all outputs strictly clamped to safe protocol ranges.
+# Debug:   INFINIGPU_DEBUG=video|input; ABR changes surface via `GET /telemetry` & trace logs.
 
 module InfiniGpuHostAbrArbiter
 no_alloc

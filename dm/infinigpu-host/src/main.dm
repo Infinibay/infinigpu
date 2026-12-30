@@ -1,18 +1,8 @@
 # InfiniGPU Host Daemon — Demantoid v0.3.0 Entry Point & End-to-End Verified Composition
-#
-# Full parity with `infinigpu/crates/infinigpu-host`:
-#   - `vram_budget.dm`   : `[no_alloc]` verified multi-vendor GPU VRAM conservation & policy
-#   - `abr_arbiter.dm`   : `[no_alloc]` verified AIMD ABR, HPRS arbiter, mouse coalescer
-#   - `hw_ffi.dm`        : minimal audited C FFI (`dlopen`/`setsockopt`/`ioctl`), DMA-BUF
-#                          staging readback (`HOST_CACHED` preference, `flip_y = y0_top`),
-#                          HFB0/HAU0 SHM parsers, SSRF-safe capture address validator
-#   - `host_state.dm`    : GPU inventory, least-loaded session admission, single-use JTI/token
-#                          replay guard, loopback + `X-InfiniGPU-Secret` auth, JSON telemetry
-#   - `control_http.dm`  : bounded HTTP/1.1 control plane (`/health`, `/telemetry`,
-#                          `/vm/:id/attach`, `/vm/:id/vram-policy`, `/vm/:id/thumbnail`)
-#   - `stream_server.dm` : TCP + pure-Demantoid native TLS 1.3 `infinigpu-proto` streaming
-#                          & RPC server (`AuthHello`/`AuthAck`, `VideoFrame`, `InputEvent`,
-#                          `BitrateFeedback`, `FileTransfer`, `UsbRedir`, `CudaRpc`, `VkRpc`)
+# Owns:    CLI/env configuration (`HostConfig`), end-to-end verified host composition theorems, `--self-test`, and listener tasks.
+# Flow:    `main` -> probe/discover GPUs -> bind HPRS + HTTP + TCP/TLS + internal listeners -> `task_scope` per-connection handlers
+# Failure: Fail-closed startup on invalid bind addresses or TLS config; logs structured fatal errors and exits non-zero.
+# Debug:   `INFINIGPU_DEBUG=auth|video|input|hprs|net|all` (cached once at startup; 0 ns overhead when unset).
 
 module InfiniGpuHostMain
 
@@ -28,15 +18,22 @@ import infinigpu_proto.messages as messages
 import infinigpu_proto.auth_uri as auth_uri
 import infinigpu_proto.validation as val
 import infinigpu_proto.rpc as rpc
+import infinigpu_proto.debug_trace as dtrace
 
 import vram_budget as vram
 import abr_arbiter as abr_arb
 import hw_ffi as hw
+import gpu_discovery as gpudisc
 import host_state as hstate
+import nvenc_abi as abi
 import nvenc_ffi as nvenc
 import hyperion_bridge as hyp
+import thumbnail_png as thumb
 import capture_bridge as cap
+import peripheral_bridges as periph
 import control_http as chttp
+import stream_auth as sauth
+import stream_dispatch as sdisp
 import stream_server as sserv
 
 pub const HOST_VERSION: StrView = "0.1.0-dm"
@@ -92,7 +89,7 @@ pub verified total def host_fail_closed_auth_check(
   if dev_open
     !dedicated_guest_listener || client_code != 0_u8
   else
-    sserv.auth_scope_permitted?(scope_code, client_code, dedicated_guest_listener)
+    sauth.auth_scope_permitted?(scope_code, client_code, dedicated_guest_listener)
   end
 end
 
@@ -108,7 +105,7 @@ pub verified total def host_negotiated_initial_bitrate_kbps(
 
   w = abr_arb.clamp_negotiated_width(req_w)
   h = abr_arb.clamp_negotiated_height(req_h)
-  _fps = sserv.negotiate_fps(req_fps)
+  _fps = sauth.negotiate_fps(req_fps)
   init = abr_arb.abr_initial_bitrate_kbps(w, h)
   cap = abr_arb.abr_max_bitrate_kbps(w, h)
   abr_arb.abr_clamp_kbps(init, cap)
@@ -194,8 +191,8 @@ pub verified total def host_protocol_bounds_ok?(
 
   chttp.http_header_count_ok?(header_count) &&
     chttp.http_body_len_ok?(body_len) &&
-    sserv.pre_auth_frame_allowed?(pre_auth_len) &&
-    sserv.post_auth_frame_allowed?(post_auth_len) &&
+    sauth.pre_auth_frame_allowed?(pre_auth_len) &&
+    sauth.post_auth_frame_allowed?(post_auth_len) &&
     hstate.vram_policy_valid?(vram_min_mb, vram_max_mb)
 end
 
@@ -212,16 +209,16 @@ pub verified total def host_nvenc_hfb0_pacing_ok?(
   requires file_len <= 268_435_456_u64
   ensures  (res ==> slot_off >= 4096_u64 && slot_off <= file_len)
 
-  w = nvenc.nvenc_align_dim(width, 7680_u16)
-  h = nvenc.nvenc_align_dim(height, 4320_u16)
-  kbps = nvenc.nvenc_clamp_bitrate_kbps(bitrate_kbps)
-  vbv = nvenc.nvenc_vbv_bits(kbps, fps)
-  cap_b = nvenc.nvenc_bitstream_buf_cap(w, h)
-  iv = sserv.viewer_frame_interval_ms(fps)
+  w = abi.nvenc_align_dim(width, 7680_u16)
+  h = abi.nvenc_align_dim(height, 4320_u16)
+  kbps = abi.nvenc_clamp_bitrate_kbps(bitrate_kbps)
+  vbv = abi.nvenc_vbv_bits(kbps, fps)
+  cap_b = abi.nvenc_bitstream_buf_cap(w, h)
+  iv = sauth.viewer_frame_interval_ms(fps)
   w_u64 = w.to_u64
   if w_u64 >= 64_u64 && w_u64 <= 7680_u64 && h >= 1_u16 && h <= 4320_u16
     stride = w_u64 * 4_u64
-    vbv >= 65_536_u64 && cap_b >= 262_144_u64 && iv >= 4_u64 && !sserv.should_skip_frame_backpressure?(1_000_000_u64, true) && hyp.hfb0_slot_bounds_ok?(slot_off, stride, h, file_len)
+    vbv >= 65_536_u64 && cap_b >= 262_144_u64 && iv >= 4_u64 && !sauth.should_skip_frame_backpressure?(1_000_000_u64, true) && hyp.hfb0_slot_bounds_ok?(slot_off, stride, h, file_len)
   else
     false
   end
@@ -236,12 +233,12 @@ pub verified total def host_media_bridges_bounds_ok?(
   usb_slot: UInt8
 ) -> res: Bool
   requires ring_size >= 4096_u64 && ring_size <= 16_777_216_u64
-  ensures  (res ==> hyp.hau0_ring_available(write_pos, read_pos, ring_size) <= ring_size && cap.usb_slot_in_range?(usb_slot))
+  ensures  (res ==> hyp.hau0_ring_available(write_pos, read_pos, ring_size) <= ring_size && periph.usb_slot_in_range?(usb_slot))
 
   avail = hyp.hau0_ring_available(write_pos, read_pos, ring_size)
   free_b = hyp.hau0_ring_free(write_pos, read_pos, ring_size)
-  tw = hyp.thumb_dim_clamp(thumb_w, 640_u16)
-  avail + free_b == ring_size && tw >= 64_u16 && tw <= 1280_u16 && cap.usb_slot_in_range?(usb_slot)
+  tw = thumb.thumb_dim_clamp(thumb_w, 640_u16)
+  avail + free_b == ring_size && tw >= 64_u16 && tw <= 1280_u16 && periph.usb_slot_in_range?(usb_slot)
 end
 
 # 9. Phase 4 Formal Loop-Invariant Composition Theorem (VRAM, ABR, NVENC, HAU0, HPRS, Keepalive):
@@ -261,7 +258,7 @@ pub verified total def host_loop_invariants_verified?(
   free_mb = vram.vram_burst_reclaim_cycle_free_mb(total_mb, reserve_mb, 512_u64, 4_u32)
   ramped = abr_arb.abr_simulate_healthy_ramp(start_kbps, max_kbps, 4_u32)
   backed = abr_arb.abr_simulate_congestion_backoff(start_kbps, max_kbps, 2_u32)
-  copy_b = nvenc.nvenc_row_copy_total_bytes(1280_u16, 720_u16)
+  copy_b = abi.nvenc_row_copy_total_bytes(1280_u16, 720_u16)
   drained = hyp.hau0_drain_total_bytes(8192_u64, 4096_u64, 4_u32)
   cmsg_s = cap.hprs_cmsg_walk_steps(64_u64)
   free_mb <= total_mb &&
@@ -270,7 +267,7 @@ pub verified total def host_loop_invariants_verified?(
     copy_b >= 256_u64 &&
     (drained % 4_u64) == 0_u64 &&
     cmsg_s <= 8_u64 &&
-    sserv.idle_keepalive_due?(now_ms, last_sent_ms)
+    sauth.idle_keepalive_due?(now_ms, last_sent_ms)
 end
 
 # 10. Verified Multi-GPU VRAM Bounds & Multi-Step ABR Trajectory Theorems (`invariant` + `decreases` + `forall`):
@@ -309,7 +306,7 @@ pub verified total def host_abr_backoff_and_keepalive_ok?(
   ensures  (res ==> (last_sent_ms == 0_u64 || (now_ms >= last_sent_ms && now_ms - last_sent_ms >= 250_u64)))
 
   end_kbps = abr_arb.abr_simulate_congestion_backoff(start_kbps, max_kbps, events)
-  end_kbps >= 1_000_u64 && end_kbps <= start_kbps && sserv.idle_keepalive_due?(now_ms, last_sent_ms)
+  end_kbps >= 1_000_u64 && end_kbps <= start_kbps && sauth.idle_keepalive_due?(now_ms, last_sent_ms)
 end
 
 # ============================================================================
@@ -418,8 +415,8 @@ pub def run_self_test -> Result[String, String]
   return Err("protocol bounds check failed") if !host_protocol_bounds_ok?(12, 1024, 512_u64, 4096_u64, 512_u64, 4096_u64)
 
   # 2. Exercise HostState + Control HTTP + Wire Protocol AuthHello/Ping/VideoFrame/CudaRpc
-  mut gpus = Array[hw.DiscoveredGpu].new
-  gpus.push!(hw.DiscoveredGpu.new(
+  mut gpus = Array[gpudisc.DiscoveredGpu].new
+  gpus.push!(gpudisc.DiscoveredGpu.new(
     gpu_index: 0_u32,
     name: "NVIDIA RTX A5000",
     vendor_id: vram.PCI_VENDOR_NVIDIA,
@@ -451,13 +448,13 @@ pub def run_self_test -> Result[String, String]
     vram_max_mb: Some(4096_u64),
     session_token: None
   )
-  outcome = sserv.authenticate_hello!(mut state, hello, false, now_s)
+  outcome = sauth.authenticate_hello!(mut state, hello, false, now_s)
   return Err("AuthHello rejected") if !outcome.ack.ok
   mut sess = match outcome.session
   when Some(s) then s
   when None    then return Err("missing stream session")
   end
-  init_frames = sserv.build_initial_viewer_frames!(mut sess, mut state, now_s * 1_000_000_u64)
+  init_frames = sdisp.build_initial_viewer_frames!(mut sess, mut state, now_s * 1_000_000_u64)
   return Err("expected 3 initial frames") if init_frames.size != 3_u64
 
   ping_f = messages.Frame.from_json_str(
@@ -465,7 +462,7 @@ pub def run_self_test -> Result[String, String]
     7_u32,
     messages.PingPong.new(client_ts_us: 12345_u64, server_ts_us: 0_u64).to_json
   )
-  pong_replies = sserv.handle_client_frame!(mut sess, mut state, ping_f, now_s * 1_000_000_u64)
+  pong_replies = sdisp.handle_client_frame!(mut sess, mut state, ping_f, now_s * 1_000_000_u64)
   return Err("Ping/Pong failed") if pong_replies.size != 1_u64
 
   cuda_req = match rpc.encode_cuda_req(rpc.CudaRpcReq::DeviceGetCount)
@@ -473,7 +470,7 @@ pub def run_self_test -> Result[String, String]
   when Err(_) then return Err("CUDA req encode failed")
   end
   cuda_f = messages.Frame.create(frame.MsgType::CudaRpcReq, 8_u32, cuda_req)
-  cuda_replies = sserv.handle_client_frame!(mut sess, mut state, cuda_f, now_s * 1_000_000_u64)
+  cuda_replies = sdisp.handle_client_frame!(mut sess, mut state, cuda_f, now_s * 1_000_000_u64)
   return Err("CUDA RPC failed") if cuda_replies.size != 1_u64
 
   _ = state.release_session!(sess.session_id)
@@ -487,117 +484,84 @@ end
 # ============================================================================
 
 #[cfg(not(test))]
-def main
-  cfg = HostConfig.from_env_and_args(os.args)
-  if cfg.show_version
-    puts "infinigpu-host #{HOST_VERSION}"
-    return
-  end
-  if cfg.self_test
-    match run_self_test
-    when Ok(summary)
-      puts summary
-      return
-    when Err(e)
-      puts "SELF-TEST FAILED: #{e}"
-      os.exit!(1)
-    end
-  end
-
-  caps = hw.probe_hardware_capabilities
-  gpus = hw.discover_host_gpus
-  tls_acc = match sserv.load_tls_acceptor_from_env
-  when Ok(opt) then opt
-  when Err(e)
-    puts "FATAL: #{e}"
-    os.exit!(1)
-  end
-
-  (http_host, http_port) = match parse_bind_addr(cfg.http_bind_addr)
+def bind_required_listener(addr: StrView, label: StrView) -> net.TcpListener
+  (host, port) = match parse_bind_addr(addr)
   when Ok(hp) then hp
   when Err(e)
-    puts "FATAL invalid INFINIGPU_HTTP_BIND: #{e}"
+    dtrace.log_error_ctx("startup", "invalid #{label} bind address '#{addr}': #{e}")
     os.exit!(1)
   end
-
-  (stream_host, stream_port) = match parse_bind_addr(cfg.bind_addr)
-  when Ok(sp) then sp
+  match net.TcpListener.bind(host, port)
+  when Ok(l) then l
   when Err(e)
-    puts "FATAL invalid INFINIGPU_BIND: #{e}"
+    dtrace.log_error_ctx("startup", "failed to bind #{label} listener #{addr}: #{e.message}")
     os.exit!(1)
   end
+end
 
-  http_listener = match net.TcpListener.bind(http_host, http_port)
-  when Ok(l)  then l
-  when Err(e)
-    puts "FATAL failed to bind HTTP listener #{cfg.http_bind_addr}: #{e.message}"
-    os.exit!(1)
-  end
-
-  stream_listener = match net.TcpListener.bind(stream_host, stream_port)
-  when Ok(l)  then l
-  when Err(e)
-    puts "FATAL failed to bind stream listener #{cfg.bind_addr}: #{e.message}"
-    os.exit!(1)
-  end
-
-  mut internal_listener_opt: Option[net.TcpListener] = None
-  mut has_internal_listener = false
-  match cfg.internal_bind_addr
-  when Some(int_addr)
-    (int_host, int_port) = match parse_bind_addr(int_addr)
-    when Ok(ip) then ip
-    when Err(e)
-      puts "FATAL invalid INFINIGPU_INTERNAL_BIND: #{e}"
-      os.exit!(1)
-    end
-    int_l = match net.TcpListener.bind(int_host, int_port)
-    when Ok(l)  then l
-    when Err(e)
-      puts "FATAL failed to bind internal guest listener #{int_addr}: #{e.message}"
-      os.exit!(1)
-    end
-    internal_listener_opt = Some(take int_l)
-    has_internal_listener = true
-  when None
-    ()
-  end
-
-  puts "infinigpu-host #{HOST_VERSION} ready: gpus=#{gpus.size} vulkan=#{caps.vulkan_available} nvenc=#{caps.nvenc_available} vaapi=#{caps.vaapi_available} tls=#{tls_acc.some?} stream=#{cfg.bind_addr} http=#{cfg.http_bind_addr} internal_guest=#{has_internal_listener}"
-
-  mut initial_state = hstate.HostState.create(gpus, cfg.host_vram_reserve_mb, cfg.secret, cfg.dev_no_auth)
-  initial_state.dedicated_guest_listener = has_internal_listener
-
-  hprs_sock = os.env_or("HELIOS_PRESENT_SOCK", "/run/helios/present.sock")
-  mut hprs_srv_opt: Option[cap.HprsServer] = None
-  if hprs_sock.trim.byte_len > 0 && hprs_sock.trim != "none"
-    match cap.HprsServer.bind(hprs_sock.trim)
-    when Ok(srv)
-      hprs_srv_opt = Some(take srv)
-    when Err(_)
-      ()
+#[cfg(not(test))]
+def run_stream_accept_loop!(
+  stream_listener: net.TcpListener,
+  tls_acc: Option[tls.TlsAcceptor],
+  mut shared_state: sync.Locked[hstate.HostState]
+)
+  task_scope do |stream_scope|
+    match tls_acc
+    when Some(acc)
+      while true
+        match stream_listener.accept!
+        when Ok((conn, peer))
+          peer_s = peer.to_s
+          _ = stream_scope.spawn(take conn, take peer_s) do |take c, p|
+            match acc.accept(take c)
+            when Ok(ts)
+              mut tstream = take ts
+              _ = sserv.serve_tls_connection_locked_peer!(mut tstream, p, mut shared_state, false)
+              tstream.close!
+            when Err(e)
+              sauth.log_pre_auth_warn(p, "TLS handshake failed: #{e.message}")
+            end
+          end
+        when Err(_) then break
+        end
+      end
+    when None
+      while true
+        match stream_listener.accept!
+        when Ok((conn, peer))
+          peer_s = peer.to_s
+          _ = stream_scope.spawn(take conn, take peer_s) do |mut c, p|
+            _ = sserv.serve_tcp_connection_locked_peer!(mut c, p, mut shared_state, false)
+            c.close!
+          end
+        when Err(_) then break
+        end
+      end
     end
   end
+end
 
-  mut shared_state = sync.Locked[hstate.HostState].new(take initial_state)
-
+#[cfg(not(test))]
+def run_daemon_loops!(
+  hprs_srv_opt: Option[cap.HprsServer],
+  http_listener: net.TcpListener,
+  stream_listener: net.TcpListener,
+  internal_listener_opt: Option[net.TcpListener],
+  tls_acc: Option[tls.TlsAcceptor],
+  mut shared_state: sync.Locked[hstate.HostState]
+)
   task_scope do |scope|
-    # Live Helios Present (`HPRS`) SOCK_SEQPACKET + SCM_RIGHTS receiver task
     match hprs_srv_opt
     when Some(hprs_srv)
       scope.spawn(take hprs_srv) do |mut srv|
         while srv.active?
           _ = srv.wait_events!(20_i32)
-          shared_state.lock! do |mut st|
-            _ = srv.poll_once!(mut st)
-          end
+          shared_state.lock! do |mut st| _ = srv.poll_once!(mut st) end
         end
       end
-    when None
-      ()
+    when None then ()
     end
 
-    # HTTP control plane accept loop (spawns concurrent task per connection; lock never held across I/O)
     scope.spawn do
       task_scope do |http_scope|
         while true
@@ -607,54 +571,16 @@ def main
               chttp.serve_http_connection_locked!(mut c, p, mut shared_state)
               c.close!
             end
-          when Err(_)
-            break
+          when Err(_) then break
           end
         end
       end
     end
 
-    # External streaming TCP / native TLS 1.3 accept loop (spawns concurrent task per connection)
     scope.spawn do
-      task_scope do |stream_scope|
-        match tls_acc
-        when Some(acc)
-          while true
-            match stream_listener.accept!
-            when Ok((conn, peer))
-              peer_s = peer.to_s
-              _ = stream_scope.spawn(take conn, take peer_s) do |take c, p|
-                match acc.accept(take c)
-                when Ok(ts)
-                  mut tstream = take ts
-                  _ = sserv.serve_tls_connection_locked_peer!(mut tstream, p, mut shared_state, false)
-                  tstream.close!
-                when Err(e)
-                  sserv.log_pre_auth_warn(p, "TLS handshake failed: #{e.message}")
-                end
-              end
-            when Err(_)
-              break
-            end
-          end
-        when None
-          while true
-            match stream_listener.accept!
-            when Ok((conn, peer))
-              peer_s = peer.to_s
-              _ = stream_scope.spawn(take conn, take peer_s) do |mut c, p|
-                _ = sserv.serve_tcp_connection_locked_peer!(mut c, p, mut shared_state, false)
-                c.close!
-              end
-            when Err(_)
-              break
-            end
-          end
-        end
-      end
+      run_stream_accept_loop!(stream_listener, tls_acc, mut shared_state)
     end
 
-    # Dedicated internal guest listener (`INFINIGPU_INTERNAL_BIND`, Viewer connections rejected)
     match internal_listener_opt
     when Some(int_listener)
       scope.spawn do
@@ -667,14 +593,70 @@ def main
                 _ = sserv.serve_tcp_connection_locked_peer!(mut c, p, mut shared_state, true)
                 c.close!
               end
-            when Err(_)
-              break
+            when Err(_) then break
             end
           end
         end
       end
-    when None
-      ()
+    when None then ()
     end
   end
+end
+
+#[cfg(not(test))]
+def main
+  cfg = HostConfig.from_env_and_args(os.args)
+  if cfg.show_version
+    puts "infinigpu-host #{HOST_VERSION}"
+    return
+  end
+  if cfg.self_test
+    match run_self_test
+    when Ok(summary) then puts summary; return
+    when Err(e)      then puts "SELF-TEST FAILED: #{e}"; os.exit!(1)
+    end
+  end
+
+  caps = gpudisc.probe_hardware_capabilities
+  gpus = gpudisc.discover_host_gpus
+  debug_flags = dtrace.load_debug_flags_from_env
+  tls_acc = match sauth.load_tls_acceptor_from_env
+  when Ok(opt) then opt
+  when Err(e)  then dtrace.log_error_ctx("startup", e); os.exit!(1)
+  end
+
+  http_listener = bind_required_listener(cfg.http_bind_addr, "HTTP")
+  stream_listener = bind_required_listener(cfg.bind_addr, "stream")
+  mut internal_listener_opt: Option[net.TcpListener] = None
+  mut has_internal_listener = false
+  match cfg.internal_bind_addr
+  when Some(int_addr)
+    internal_listener_opt = Some(bind_required_listener(int_addr, "internal guest"))
+    has_internal_listener = true
+  when None then ()
+  end
+
+  puts "infinigpu-host #{HOST_VERSION} ready: gpus=#{gpus.size} vulkan=#{caps.vulkan_available} nvenc=#{caps.nvenc_available} vaapi=#{caps.vaapi_available} tls=#{tls_acc.some?} stream=#{cfg.bind_addr} http=#{cfg.http_bind_addr} internal_guest=#{has_internal_listener} debug_flags=#{debug_flags}"
+
+  mut initial_state = hstate.HostState.create(gpus, cfg.host_vram_reserve_mb, cfg.secret, cfg.dev_no_auth)
+  initial_state.dedicated_guest_listener = has_internal_listener
+
+  hprs_sock = os.env_or("HELIOS_PRESENT_SOCK", "/run/helios/present.sock")
+  mut hprs_srv_opt: Option[cap.HprsServer] = None
+  if hprs_sock.trim.byte_len > 0 && hprs_sock.trim != "none"
+    match cap.HprsServer.bind(hprs_sock.trim)
+    when Ok(srv) then hprs_srv_opt = Some(take srv)
+    when Err(_)  then ()
+    end
+  end
+
+  mut shared_state = sync.Locked[hstate.HostState].new(take initial_state)
+  run_daemon_loops!(
+    take hprs_srv_opt,
+    http_listener,
+    stream_listener,
+    take internal_listener_opt,
+    tls_acc,
+    mut shared_state
+  )
 end

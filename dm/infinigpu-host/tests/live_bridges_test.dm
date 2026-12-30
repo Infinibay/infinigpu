@@ -36,6 +36,16 @@ import src.capture_bridge as cap
 import src.control_http as chttp
 import src.stream_server as sserv
 import src.main as hmain
+import src.gpu_discovery as gpudisc
+import src.telemetry_json as telem
+import src.nvenc_abi as abi
+import src.nvenc_cuda_interop as interop
+import src.thumbnail_png as thumb
+import src.hyperion_ctl as hctl
+import src.rfb_client as rfbc
+import src.peripheral_bridges as periph
+import src.stream_auth as sauth
+import src.viewer_pipeline as vpipe
 
 def write_le16!(mut buf: Array[UInt8], off: UInt64, v: UInt16)
   b = endian.write_le_u16(v)
@@ -68,9 +78,9 @@ def write_be32!(mut buf: Array[UInt8], off: UInt64, v: UInt32)
   buf[o] = b[0]; buf[o + 1] = b[1]; buf[o + 2] = b[2]; buf[o + 3] = b[3]
 end
 
-def make_single_gpu -> Array[hw.DiscoveredGpu]
-  mut g = Array[hw.DiscoveredGpu].new
-  g.push!(hw.DiscoveredGpu.new(
+def make_single_gpu -> Array[gpudisc.DiscoveredGpu]
+  mut g = Array[gpudisc.DiscoveredGpu].new
+  g.push!(gpudisc.DiscoveredGpu.new(
     gpu_index: 0_u32,
     name: "NVIDIA RTX A5000",
     vendor_id: vram.PCI_VENDOR_NVIDIA,
@@ -87,17 +97,17 @@ end
 # ----------------------------------------------------------------------------
 def test_live_nvenc_h264_hevc_and_ffmpeg!
   # Verified NVENC contracts
-  assert(nvenc.nvenc_align_dim(1279_u16, 7680_u16) == 1278_u16)
-  assert(nvenc.nvenc_align_dim(10_u16, 7680_u16) == 64_u16)
-  assert(nvenc.nvenc_clamp_bitrate_kbps(500_u64) == 1_000_u64)
-  assert(nvenc.nvenc_clamp_bitrate_kbps(99_000_u64) == 50_000_u64)
-  assert(nvenc.nvenc_vbv_bits(8_000_u64, 60_u16) >= 65_536_u64)
-  assert(nvenc.nvenc_row_stride_ok?(1280_u16, 5120_u32))
-  assert(!nvenc.nvenc_row_stride_ok?(1280_u16, 1000_u32))
-  assert(nvenc.nvenc_frame_buffer_ok?(320_u16, 180_u16, 1280_u32, 1280_u64 * 180_u64))
-  assert(nvenc.nvenc_supports_codec?(0_u8) && nvenc.nvenc_supports_codec?(1_u8) && !nvenc.nvenc_supports_codec?(2_u8))
-  assert(nvenc.nvenc_bitstream_buf_cap(1920_u16, 1080_u16) >= 1_048_576_u64)
-  assert(nvenc.encode_frame_interval_us(60_u16) == 16_666_u64)
+  assert(abi.nvenc_align_dim(1279_u16, 7680_u16) == 1278_u16)
+  assert(abi.nvenc_align_dim(10_u16, 7680_u16) == 64_u16)
+  assert(abi.nvenc_clamp_bitrate_kbps(500_u64) == 1_000_u64)
+  assert(abi.nvenc_clamp_bitrate_kbps(99_000_u64) == 50_000_u64)
+  assert(abi.nvenc_vbv_bits(8_000_u64, 60_u16) >= 65_536_u64)
+  assert(abi.nvenc_row_stride_ok?(1280_u16, 5120_u32))
+  assert(!abi.nvenc_row_stride_ok?(1280_u16, 1000_u32))
+  assert(abi.nvenc_frame_buffer_ok?(320_u16, 180_u16, 1280_u32, 1280_u64 * 180_u64))
+  assert(abi.nvenc_supports_codec?(0_u8) && abi.nvenc_supports_codec?(1_u8) && !abi.nvenc_supports_codec?(2_u8))
+  assert(abi.nvenc_bitstream_buf_cap(1920_u16, 1080_u16) >= 1_048_576_u64)
+  assert(abi.encode_frame_interval_us(60_u16) == 16_666_u64)
 
   # Main composition theorems (Phase 4 #7 & #8)
   assert(hmain.host_nvenc_hfb0_pacing_ok?(1280_u16, 720_u16, 60_u16, 8_000_u64, 4096_u64, 16_777_216_u64))
@@ -114,7 +124,7 @@ def test_live_nvenc_h264_hevc_and_ffmpeg!
   bgra0 = hw.generate_test_frame_bgra(w, h, 1_u64)
   bgra1 = hw.generate_test_frame_bgra(w, h, 2_u64)
 
-  caps = hw.probe_hardware_capabilities
+  caps = gpudisc.probe_hardware_capabilities
   if caps.nvenc_available
     mut h264_sess = match nvenc.NvencSession.open(0_u32, w, h, 60_u16, frame.VideoCodec::H264, 4_000_u64)
     when Ok(s)  then s
@@ -220,11 +230,11 @@ end
 def test_live_hfb0_and_http_png_thumbnail!
   assert(hyp.hfb0_slot_bounds_ok?(4096_u64, 256_u64, 64_u16, 4096_u64 + 256_u64 * 64_u64))
   assert(!hyp.hfb0_slot_bounds_ok?(4096_u64, 256_u64, 64_u16, 8192_u64))
-  assert(hyp.thumb_dim_clamp(0_u16, 320_u16) == 320_u16)
-  assert(hyp.thumb_dim_clamp(40_u16, 320_u16) == 160_u16)
-  assert(hyp.thumb_dim_clamp(2000_u16, 320_u16) == 1280_u16)
-  assert(hyp.thumb_src_coord(0_u64, 160_u64, 320_u64) == 0_u64)
-  assert(hyp.hyperion_abs_coord(160_i32, 320_u16) > 16_000_u16)
+  assert(thumb.thumb_dim_clamp(0_u16, 320_u16) == 320_u16)
+  assert(thumb.thumb_dim_clamp(40_u16, 320_u16) == 160_u16)
+  assert(thumb.thumb_dim_clamp(2000_u16, 320_u16) == 1280_u16)
+  assert(thumb.thumb_src_coord(0_u64, 160_u64, 320_u64) == 0_u64)
+  assert(hctl.hyperion_abs_coord(160_i32, 320_u16) > 16_000_u16)
 
   fb_path = "/tmp/test-igpu-dm-hfb0.fb"
   w: UInt32 = 320_u32
@@ -290,7 +300,7 @@ def test_live_hfb0_and_http_png_thumbnail!
     when Some(f)
       assert(f.frame_seq == 7_u64 && f.width == 320_u16 && f.height == 180_u16 && !f.is_rgba)
       assert(f.bgra_or_rgba[0] == 255_u8 && f.bgra_or_rgba[2] == 20_u8)
-      match hyp.render_thumbnail_png(f.bgra_or_rgba.as_bytes, f.width, f.height, f.is_rgba, 160_u16, 160_u16, true)
+      match thumb.render_thumbnail_png(f.bgra_or_rgba.as_bytes, f.width, f.height, f.is_rgba, 160_u16, 160_u16, true)
       when Ok(png)
         assert(png.size > 100_u64 && png[0] == 137_u8 && png[1] == 80_u8 && png[2] == 78_u8 && png[3] == 71_u8)
         png_path = "/tmp/test-igpu-dm-thumb.png"
@@ -457,7 +467,7 @@ def test_live_hyperion_ctl_ndjson!
     end
 
     time.sleep_ms(20)
-    match hyp.HyperionCtlClient.connect(sock_p)
+    match hctl.HyperionCtlClient.connect(sock_p)
     when Ok(c0)
       mut cli = take c0
       match cli.query_framebuffer_shm_path!
@@ -573,8 +583,8 @@ end
 # 6. Live RFB 3.8 TCP Loopback Capture + Key/Pointer Forwarding
 # ----------------------------------------------------------------------------
 def test_live_rfb_tcp_loopback!
-  assert(cap.rfb_rect_in_bounds?(0_u16, 0_u16, 64_u16, 64_u16, 64_u16, 64_u16))
-  assert(!cap.rfb_rect_in_bounds?(60_u16, 0_u16, 8_u16, 64_u16, 64_u16, 64_u16))
+  assert(rfbc.rfb_rect_in_bounds?(0_u16, 0_u16, 64_u16, 64_u16, 64_u16, 64_u16))
+  assert(!rfbc.rfb_rect_in_bounds?(60_u16, 0_u16, 8_u16, 64_u16, 64_u16, 64_u16))
 
   listener = match net.TcpListener.bind("127.0.0.1", 0)
   when Ok(l)  then l
@@ -644,7 +654,7 @@ def test_live_rfb_tcp_loopback!
     end
 
     time.sleep_ms(20)
-    match cap.RfbTcpClient.connect("127.0.0.1:#{port}")
+    match rfbc.RfbTcpClient.connect("127.0.0.1:#{port}")
     when Ok(r0)
       mut rfb = take r0
       assert(rfb.width == 64_u16 && rfb.height == 64_u16)
@@ -667,14 +677,14 @@ end
 # 7. Live VmFileShareBridge & VmUsbRedirBridge
 # ----------------------------------------------------------------------------
 def test_live_file_share_and_usb_redir!
-  assert(cap.file_share_write_ok?(0_u64, 1024_u64, 4096_u64, 10_000_u64))
-  assert(!cap.file_share_write_ok?(0_u64, 5000_u64, 4096_u64, 10_000_u64))
-  assert(cap.usb_slot_in_range?(0_u8) && cap.usb_slot_in_range?(3_u8) && !cap.usb_slot_in_range?(4_u8))
+  assert(periph.file_share_write_ok?(0_u64, 1024_u64, 4096_u64, 10_000_u64))
+  assert(!periph.file_share_write_ok?(0_u64, 5000_u64, 4096_u64, 10_000_u64))
+  assert(periph.usb_slot_in_range?(0_u8) && periph.usb_slot_in_range?(3_u8) && !periph.usb_slot_in_range?(4_u8))
 
   base_dir = "/tmp/test-igpu-dm-dbus"
   _ = fs.mkdir_all(base_dir, 0o755_i32)
 
-  mut fbr = cap.VmFileShareBridge.create("vm-fs", base_dir, 1_048_576_u64)
+  mut fbr = periph.VmFileShareBridge.create("vm-fs", base_dir, 1_048_576_u64)
   assert(!fbr.start_upload!(1_u32, "../escape.txt", 5_u64, false).ok)
   assert(!fbr.start_upload!(2_u32, "big.bin", 2_000_000_u64, false).ok)
   assert(fbr.start_upload!(3_u32, "sub/hello.txt", 11_u64, false).ok)
@@ -728,7 +738,7 @@ def test_live_file_share_and_usb_redir!
     end
 
     time.sleep_ms(20)
-    mut ubr = cap.VmUsbRedirBridge.create("vm-usb", base_dir)
+    mut ubr = periph.VmUsbRedirBridge.create("vm-usb", base_dir)
     match ubr.attach_slot!(0_u8)
     when Ok(_)  then ()
     when Err(e) then assert(false, "usb attach_slot! failed: #{e}")
@@ -763,9 +773,9 @@ end
 # 8. Live Continuous 60 FPS TCP Streaming Session (Real NVENC H.264 Over Wire!)
 # ----------------------------------------------------------------------------
 def test_live_continuous_tcp_nvenc_stream!
-  assert(sserv.viewer_frame_interval_ms(60_u16) == 16_u64)
-  assert(!sserv.should_skip_frame_backpressure?(1_000_000_u64, true))
-  assert(sserv.should_skip_frame_backpressure?(600_000_u64, false))
+  assert(sauth.viewer_frame_interval_ms(60_u16) == 16_u64)
+  assert(!sauth.should_skip_frame_backpressure?(1_000_000_u64, true))
+  assert(sauth.should_skip_frame_backpressure?(600_000_u64, false))
 
   listener = match net.TcpListener.bind("127.0.0.1", 0)
   when Ok(l)  then l
@@ -815,7 +825,7 @@ def test_live_continuous_tcp_nvenc_stream!
       vram_max_mb: Some(4096_u64),
       session_token: None
     )
-    _ = sserv.write_frame_tcp!(mut cli, messages.Frame.from_json_str(frame.MsgType::AuthHello, 1_u32, hello.to_json))
+    _ = sauth.write_frame_tcp!(mut cli, messages.Frame.from_json_str(frame.MsgType::AuthHello, 1_u32, hello.to_json))
 
     # Receive AuthAck + MonitorLayout + CursorShape + at least 2 continuous VideoFrames!
     mut got_ack = false
@@ -823,7 +833,7 @@ def test_live_continuous_tcp_nvenc_stream!
     mut got_keyframe = false
     mut frames_read: UInt32 = 0_u32
     while frames_read < 10_u32 && video_frames < 2_u32
-      frm = match sserv.read_frame_tcp_limited!(mut cli, frame.MAX_PAYLOAD_LEN)
+      frm = match sauth.read_frame_tcp_limited!(mut cli, frame.MAX_PAYLOAD_LEN)
       when Ok(f)  then f
       when Err(e) then assert(false, "client read_frame failed: #{e}"); break
       end
@@ -916,7 +926,7 @@ def test_direct_bridge_and_pipeline_unit_coverage!
   end
   _ = cap.hprs_client_send_with_fd(cfd2, reg.as_bytes, None)
   mut arb_st = arb.FrameArbiterState.empty
-  mut telem = hstate.HeliosPresentTelemetry.empty
+  mut telem = telem.HeliosPresentTelemetry.empty
   match srv2.handle_peer_packet!(pfd2, mut arb_st, mut telem)
   when Ok(mt) then assert(mt == cap.HPRS_MSG_REGISTER_SWAPCHAIN_IMAGE && telem.active_surfaces == 1_u64)
   when Err(e) then assert(false, "direct handle_peer_packet! failed: #{e}")
@@ -927,7 +937,7 @@ def test_direct_bridge_and_pipeline_unit_coverage!
   _ = fs.remove_file(hprs_sock2)
 
   # UsbRedir socket_path
-  ubr2 = cap.VmUsbRedirBridge.create("vm-u", "/tmp/dbus")
+  ubr2 = periph.VmUsbRedirBridge.create("vm-u", "/tmp/dbus")
   match ubr2.socket_path(1_u8)
   when Ok(sp) then assert(sp == "/tmp/dbus/vm-u-usb1.sock")
   when Err(e) then assert(false, "socket_path failed: #{e}")
@@ -953,18 +963,18 @@ def test_direct_bridge_and_pipeline_unit_coverage!
   assert(st.encoder_stats.active_encoders == 0_u32 && st.encoder_stats.nvenc_encoders == 0_u32)
 
   # Hyperion NDJSON builder & scancode normalization
-  assert(hyp.normalize_hyperion_scancode(30_u32) == 30_u32)
-  assert(hyp.normalize_hyperion_scancode(0xC8_u32) == 0xC8_u32)
-  assert(hyp.normalize_hyperion_scancode(0xE048_u32) == 0xC8_u32)
-  assert(hyp.normalize_hyperion_scancode(0_u32) == 0_u32)
-  assert(hyp.build_hyperion_input_ndjson(1_u64, messages.InputEvent::Key(30_u32, true), 1280_u16, 720_u16).some?)
-  assert(hyp.build_hyperion_input_ndjson(2_u64, messages.InputEvent::MouseButton(1_u8, true), 1280_u16, 720_u16).some?)
-  assert(hyp.build_hyperion_input_ndjson(3_u64, messages.InputEvent::MouseWheel(0_i16, 120_i16), 1280_u16, 720_u16).some?)
-  assert(hyp.build_hyperion_input_ndjson(4_u64, messages.InputEvent::Resize(1920_u16, 1080_u16), 1280_u16, 720_u16).some?)
-  assert(hyp.build_hyperion_input_ndjson(5_u64, messages.InputEvent::Stylus(640_i32, 360_i32, 0.5, 0.0, 0.0, 1_u32, true), 1280_u16, 720_u16).some?)
+  assert(hctl.normalize_hyperion_scancode(30_u32) == 30_u32)
+  assert(hctl.normalize_hyperion_scancode(0xC8_u32) == 0xC8_u32)
+  assert(hctl.normalize_hyperion_scancode(0xE048_u32) == 0xC8_u32)
+  assert(hctl.normalize_hyperion_scancode(0_u32) == 0_u32)
+  assert(hctl.build_hyperion_input_ndjson(1_u64, messages.InputEvent::Key(30_u32, true), 1280_u16, 720_u16).some?)
+  assert(hctl.build_hyperion_input_ndjson(2_u64, messages.InputEvent::MouseButton(1_u8, true), 1280_u16, 720_u16).some?)
+  assert(hctl.build_hyperion_input_ndjson(3_u64, messages.InputEvent::MouseWheel(0_i16, 120_i16), 1280_u16, 720_u16).some?)
+  assert(hctl.build_hyperion_input_ndjson(4_u64, messages.InputEvent::Resize(1920_u16, 1080_u16), 1280_u16, 720_u16).some?)
+  assert(hctl.build_hyperion_input_ndjson(5_u64, messages.InputEvent::Stylus(640_i32, 360_i32, 0.5, 0.0, 0.0, 1_u32, true), 1280_u16, 720_u16).some?)
 
   # Direct HyperionCtlClient empty/active?/connect_in_place!/drain_incoming! checks
-  mut empty_ctl = hyp.HyperionCtlClient.empty
+  mut empty_ctl = hctl.HyperionCtlClient.empty
   assert(!empty_ctl.active?)
   assert(empty_ctl.drain_incoming! == 0_u64)
   assert(!empty_ctl.forward_input!(messages.InputEvent::Key(30_u32, true), 1280_u16, 720_u16))
@@ -979,12 +989,12 @@ def test_direct_bridge_and_pipeline_unit_coverage!
     width: Some(128_u16), height: Some(128_u16), fps: Some(60_u16),
     vram_min_mb: Some(512_u64), vram_max_mb: Some(4096_u64), session_token: None
   )
-  outc = sserv.authenticate_hello!(mut st, hello, false, now_s)
+  outc = sauth.authenticate_hello!(mut st, hello, false, now_s)
   mut sess = match outc.session
   when Some(s) then s
   when None    then assert(false, "auth failed"); return
   end
-  mut pipe = sserv.ViewerLivePipeline.create("vm-pipe", 0_u32, 128_u16, 128_u16, 60_u16, frame.VideoCodec::RawBgra, 4_000_u64, None)
+  mut pipe = vpipe.ViewerLivePipeline.create("vm-pipe", 0_u32, 128_u16, 128_u16, 60_u16, frame.VideoCodec::RawBgra, 4_000_u64, None)
   assert(!pipe.using_nvenc?)
   assert(!pipe.ctl_active?)
   assert(pipe.capture_and_encode!(mut sess, now_s * 1_000_000_u64, 0_u64).some?)
@@ -1020,24 +1030,24 @@ def test_direct_bridge_and_pipeline_unit_coverage!
   assert(hmain.host_multi_gpu_allocs_safe?(usables, usables, 4))
   assert(!hmain.host_multi_gpu_allocs_safe?(allocs, usables, 4))
   assert(hmain.host_abr_backoff_and_keepalive_ok?(8_000_u64, 20_000_u64, 2_u32, 1250_u64, 1000_u64))
-  assert(nvenc.nvenc_row_copy_total_bytes(320_u16, 180_u16) == 320_u64 * 180_u64 * 4_u64)
+  assert(abi.nvenc_row_copy_total_bytes(320_u16, 180_u16) == 320_u64 * 180_u64 * 4_u64)
   mut tiers: FixedArray[Int64, 8] = FixedArray.filled(0)
   tiers[1] = 1
   tiers[3] = 2
   assert(hw.select_staging_tier_best(tiers, 4) == 3)
   assert(hw.dmabuf_copy_bytes_verified(320_u16, 180_u16) == 320_u64 * 180_u64 * 4_u64)
   assert(hyp.hau0_drain_total_bytes(9000_u64, 4096_u64, 4_u32) == 9000_u64)
-  assert(hyp.png_zlib_stored_block_count(131_070_u64) == 2_u64)
+  assert(thumb.png_zlib_stored_block_count(131_070_u64) == 2_u64)
   assert(cap.hprs_cmsg_walk_steps(64_u64) == 4_u64)
   mut usb_slots: FixedArray[UInt8, 4] = FixedArray.filled(0_u8)
   usb_slots[1] = 1_u8; usb_slots[2] = 2_u8; usb_slots[3] = 3_u8
-  assert(cap.all_usb_slots_valid?(usb_slots, 4))
+  assert(periph.all_usb_slots_valid?(usb_slots, 4))
   usb_slots[2] = 7_u8
-  assert(!cap.all_usb_slots_valid?(usb_slots, 4))
-  assert(cap.file_share_accumulate_chunks(0_u64, 1024_u64, 4_u32, 4096_u64, 8192_u64) == 4096_u64)
-  assert(sserv.idle_keepalive_due?(1000_u64, 0_u64))
-  assert(!sserv.idle_keepalive_due?(1100_u64, 1000_u64))
-  assert(sserv.idle_keepalive_due?(1250_u64, 1000_u64))
+  assert(!periph.all_usb_slots_valid?(usb_slots, 4))
+  assert(periph.file_share_accumulate_chunks(0_u64, 1024_u64, 4_u32, 4096_u64, 8192_u64) == 4096_u64)
+  assert(sauth.idle_keepalive_due?(1000_u64, 0_u64))
+  assert(!sauth.idle_keepalive_due?(1100_u64, 1000_u64))
+  assert(sauth.idle_keepalive_due?(1250_u64, 1000_u64))
   assert(hmain.host_loop_invariants_verified?(24_576_u64, 512_u64, 8_000_u64, 20_000_u64, 1250_u64, 1000_u64))
   assert(!hmain.host_loop_invariants_verified?(24_576_u64, 512_u64, 8_000_u64, 20_000_u64, 1100_u64, 1000_u64))
 end
@@ -1165,12 +1175,12 @@ def test_live_viewer_sequential_input_to_hyperion_ctl!
       width: Some(1920_u16), height: Some(1080_u16), fps: Some(60_u16),
       vram_min_mb: Some(512_u64), vram_max_mb: Some(4096_u64), session_token: None
     )
-    outc = sserv.authenticate_hello!(mut st, hello, false, now_s)
+    outc = sauth.authenticate_hello!(mut st, hello, false, now_s)
     mut sess = match outc.session
     when Some(s) then s
     when None    then assert(false, "auth failed"); return
     end
-    mut pipe = sserv.ViewerLivePipeline.create(
+    mut pipe = vpipe.ViewerLivePipeline.create(
       "vm-input-e2e", 0_u32, 1920_u16, 1080_u16, 60_u16,
       frame.VideoCodec::RawBgra, 8_000_u64, Some("hyperion:#{sock_p}".to_string)
     )
@@ -1232,7 +1242,7 @@ def test_live_viewer_sequential_input_to_hyperion_ctl!
         ()
       end
     end
-    mut c2 = hyp.HyperionCtlClient.empty
+    mut c2 = hctl.HyperionCtlClient.empty
     match c2.connect_in_place!(sock_p)
     when Ok(_)  then assert(c2.active?)
     when Err(e) then assert(false, "connect_in_place! failed: #{e}")
@@ -1253,11 +1263,11 @@ end
 # ----------------------------------------------------------------------------
 def test_zero_copy_nvenc_amd_sysfs_and_full_duplex_rtt!
   # Verified AMD/multi-vendor sysfs VRAM + discrete vs integrated classification
-  assert(hw.parse_sysfs_vram_mb(0_u64) == 0_u64)
-  assert(hw.parse_sysfs_vram_mb(536_870_912_u64) == 512_u64)
-  assert(hw.parse_sysfs_vram_mb(17_179_869_184_u64) == 16_384_u64)
-  assert(hw.classify_drm_device_type(512_u64) == vram.VK_DEV_TYPE_INTEGRATED)
-  assert(hw.classify_drm_device_type(16_384_u64) == vram.VK_DEV_TYPE_DISCRETE)
+  assert(gpudisc.parse_sysfs_vram_mb(0_u64) == 0_u64)
+  assert(gpudisc.parse_sysfs_vram_mb(536_870_912_u64) == 512_u64)
+  assert(gpudisc.parse_sysfs_vram_mb(17_179_869_184_u64) == 16_384_u64)
+  assert(gpudisc.classify_drm_device_type(512_u64) == vram.VK_DEV_TYPE_INTEGRATED)
+  assert(gpudisc.classify_drm_device_type(16_384_u64) == vram.VK_DEV_TYPE_DISCRETE)
 
   # Direct HFB0 zero-copy peek_frame_view! + has_new_frame? + encode_raw_ptr!
   fb_p = "/tmp/infinigpu-dm-zc-#{time.monotonic_ns}.fb"
@@ -1318,7 +1328,7 @@ def test_zero_copy_nvenc_amd_sysfs_and_full_duplex_rtt!
   mut st_cur = hstate.HostState.create(make_single_gpu, 512_u64, Some("cur-sec".to_string), false)
   now_s = time.now_ms.to_u64 / 1000_u64
   tk_cur = auth_uri.sign_ticket_with_scope("cur-sec", "vm-cur", now_s + 300_u64, frame.TicketScope::ScopeViewer)
-  au_cur = sserv.authenticate_hello!(mut st_cur, messages.AuthHello.new(
+  au_cur = sauth.authenticate_hello!(mut st_cur, messages.AuthHello.new(
     ticket: tk_cur, client_kind: frame.ClientKind::Viewer, vm_id: "vm-cur",
     preferred_gpu: Some(0_u32), preferred_codec: Some(frame.VideoCodec::H264),
     width: Some(128_u16), height: Some(128_u16), fps: Some(60_u16),
@@ -1328,7 +1338,7 @@ def test_zero_copy_nvenc_amd_sysfs_and_full_duplex_rtt!
   when Some(s) then s
   when None    then assert(false, "cur auth failed"); return
   end
-  mut pipe_cur = sserv.ViewerLivePipeline.create("vm-cur", 0_u32, 128_u16, 128_u16, 60_u16, frame.VideoCodec::H264, 4_000_u64, None)
+  mut pipe_cur = vpipe.ViewerLivePipeline.create("vm-cur", 0_u32, 128_u16, 128_u16, 60_u16, frame.VideoCodec::H264, 4_000_u64, None)
   assert(pipe_cur.poll_cursor_frame!(mut sess_cur).none?)
   pipe_cur.close!
 
@@ -1349,15 +1359,15 @@ def test_zero_copy_nvenc_amd_sysfs_and_full_duplex_rtt!
         mut sc = take conn
         to_ok = sc.set_timeouts!(2000, 2000)
         assert(to_ok.ok?)
-        raw_rx = sserv.recv_exact_fd!(sc.fd, 4_u64)
+        raw_rx = sauth.recv_exact_fd!(sc.fd, 4_u64)
         assert(raw_rx.ok?)
-        match sserv.read_frame_fd_limited!(sc.fd, frame.MAX_PAYLOAD_LEN)
+        match sauth.read_frame_fd_limited!(sc.fd, frame.MAX_PAYLOAD_LEN)
         when Ok(f1)
           assert(f1.seq == 42_u32)
         when Err(e)
           assert(false, "read_frame_fd_limited 1 failed: #{e}")
         end
-        match sserv.read_frame_fd_limited!(sc.fd, frame.MAX_PAYLOAD_LEN)
+        match sauth.read_frame_fd_limited!(sc.fd, frame.MAX_PAYLOAD_LEN)
         when Ok(f2)
           assert(f2.seq == 43_u32)
           match messages.VideoFramePacket.decode(f2.payload.as_bytes)
@@ -1380,13 +1390,13 @@ def test_zero_copy_nvenc_amd_sysfs_and_full_duplex_rtt!
     end
     tuned_fc = hw.tune_viewer_socket!(fc.fd)
     assert(tuned_fc)
-    assert(sserv.send_all_fd!(fc.fd, [1_u8, 2_u8, 3_u8, 4_u8].as_bytes).ok?)
+    assert(sauth.send_all_fd!(fc.fd, [1_u8, 2_u8, 3_u8, 4_u8].as_bytes).ok?)
     ping_f = messages.Frame.from_json_str(
       frame.MsgType::Ping, 42_u32,
       messages.PingPong.new(client_ts_us: 123_u64, server_ts_us: 0_u64).to_json
     )
-    assert(sserv.send_frame_fd!(fc.fd, ping_f).ok?)
-    assert(sserv.send_video_frame_fd!(
+    assert(sauth.send_frame_fd!(fc.fd, ping_f).ok?)
+    assert(sauth.send_video_frame_fd!(
       fc.fd, 43_u32, 9_u64, 999_u64, 1500_u32, 1920_u16, 1080_u16,
       frame.VideoCodec::H264, true, [0_u8, 0_u8, 0_u8, 1_u8, 0x65_u8].as_bytes
     ).ok?)
@@ -1438,14 +1448,14 @@ def test_zero_copy_nvenc_amd_sysfs_and_full_duplex_rtt!
       width: Some(320_u16), height: Some(180_u16), fps: Some(60_u16),
       vram_min_mb: Some(512_u64), vram_max_mb: Some(4096_u64), session_token: None
     )
-    h_sent = sserv.send_frame_fd!(rc.fd, messages.Frame.from_json_str(frame.MsgType::AuthHello, 1_u32, hello_rtt.to_json))
+    h_sent = sauth.send_frame_fd!(rc.fd, messages.Frame.from_json_str(frame.MsgType::AuthHello, 1_u32, hello_rtt.to_json))
     assert(h_sent.ok?)
 
   # Wait for AuthAck + first VideoFrame so NVENC startup completes and full-duplex streaming is active
     mut got_ack = false
     mut got_first_video = false
     for _init in 0...16
-      fi = match sserv.read_frame_fd_limited!(rc.fd, frame.MAX_PAYLOAD_LEN)
+      fi = match sauth.read_frame_fd_limited!(rc.fd, frame.MAX_PAYLOAD_LEN)
       when Ok(fr) then fr
       when Err(e) then assert(false, "rtt init read failed: #{e}"); break
       end
@@ -1471,10 +1481,10 @@ def test_zero_copy_nvenc_amd_sysfs_and_full_duplex_rtt!
         frame.MsgType::Ping, (100 + pi).to_u32,
         messages.PingPong.new(client_ts_us: (t_send / 1000).to_u64, server_ts_us: 0_u64).to_json
       )
-      assert(sserv.send_frame_fd!(rc.fd, pf).ok?)
+      assert(sauth.send_frame_fd!(rc.fd, pf).ok?)
       mut got_this = false
       for _rd in 0...32
-        f = match sserv.read_frame_fd_limited!(rc.fd, frame.MAX_PAYLOAD_LEN)
+        f = match sauth.read_frame_fd_limited!(rc.fd, frame.MAX_PAYLOAD_LEN)
         when Ok(fr) then fr
         when Err(e) then assert(false, "rtt read failed: #{e}"); break
         end
@@ -1514,18 +1524,18 @@ end
 # ----------------------------------------------------------------------------
 def test_native_90pct_cuda_dma_abgr_writev_hprs_and_coalescing!
   # 1. Verified contract unit assertions
-  assert(nvenc.nvenc_vk_format_to_buffer_format(37_i32) == nvenc.NV_ENC_BUFFER_FORMAT_ABGR)
-  assert(nvenc.nvenc_vk_format_to_buffer_format(43_i32) == nvenc.NV_ENC_BUFFER_FORMAT_ABGR)
-  assert(nvenc.nvenc_vk_format_to_buffer_format(44_i32) == nvenc.NV_ENC_BUFFER_FORMAT_ARGB)
-  assert(nvenc.nvenc_ring_next_slot(0_u8) == 1_u8)
-  assert(nvenc.nvenc_ring_next_slot(1_u8) == 0_u8)
-  assert(sserv.viewer_frame_interval_us(60_u16) == 16_666_u64)
-  assert(sserv.viewer_frame_interval_us(120_u16) == 8_333_u64)
-  assert(sserv.viewer_frame_interval_us(144_u16) == 6_944_u64)
-  assert(sserv.viewer_frame_interval_us(240_u16) == 4_166_u64)
-  assert(sserv.clamp_rel_mouse_delta(20_000_i32, 20_000_i32) == 32_767_i32)
-  assert(sserv.clamp_rel_mouse_delta(-20_000_i32, -20_000_i32) == -32_767_i32)
-  assert(sserv.clamp_rel_mouse_delta(15_i32, -5_i32) == 10_i32)
+  assert(abi.nvenc_vk_format_to_buffer_format(37_i32) == abi.NV_ENC_BUFFER_FORMAT_ABGR)
+  assert(abi.nvenc_vk_format_to_buffer_format(43_i32) == abi.NV_ENC_BUFFER_FORMAT_ABGR)
+  assert(abi.nvenc_vk_format_to_buffer_format(44_i32) == abi.NV_ENC_BUFFER_FORMAT_ARGB)
+  assert(abi.nvenc_ring_next_slot(0_u8) == 1_u8)
+  assert(abi.nvenc_ring_next_slot(1_u8) == 0_u8)
+  assert(sauth.viewer_frame_interval_us(60_u16) == 16_666_u64)
+  assert(sauth.viewer_frame_interval_us(120_u16) == 8_333_u64)
+  assert(sauth.viewer_frame_interval_us(144_u16) == 6_944_u64)
+  assert(sauth.viewer_frame_interval_us(240_u16) == 4_166_u64)
+  assert(sauth.clamp_rel_mouse_delta(20_000_i32, 20_000_i32) == 32_767_i32)
+  assert(sauth.clamp_rel_mouse_delta(-20_000_i32, -20_000_i32) == -32_767_i32)
+  assert(sauth.clamp_rel_mouse_delta(15_i32, -5_i32) == 10_i32)
   assert(cap.hprs_ext_mem_bounds_ok?(0_u64, 8_294_400_u64, 1920_u32, 1080_u32))
   assert(!cap.hprs_ext_mem_bounds_ok?(4_096_u64, 8_294_400_u64, 1920_u32, 1080_u32))
 
@@ -1665,7 +1675,7 @@ def test_native_90pct_cuda_dma_abgr_writev_hprs_and_coalescing!
         mut sc = take conn
         to_res = sc.set_timeouts!(2000, 2000)
         assert(to_res.ok?)
-        match sserv.read_frame_fd_limited!(sc.fd, frame.MAX_PAYLOAD_LEN)
+        match sauth.read_frame_fd_limited!(sc.fd, frame.MAX_PAYLOAD_LEN)
         when Ok(f)
           assert(f.seq == 77_u32)
           match messages.VideoFramePacket.decode(f.payload.as_bytes)
@@ -1690,7 +1700,7 @@ def test_native_90pct_cuda_dma_abgr_writev_hprs_and_coalescing!
     when Err(e) then assert(false, "iov connect failed: #{e.message}"); return
     end
     bs = [0_u8, 0_u8, 0_u8, 1_u8, 0x67_u8, 0x42_u8]
-    assert(sserv.send_video_frame_iov_fd!(
+    assert(sauth.send_video_frame_iov_fd!(
       cli.fd, 77_u32, 42_u64, 123456_u64, 900_u32, 1920_u16, 1080_u16,
       frame.VideoCodec::H264, true, bs.as_ptr, bs.size
     ).ok?)
@@ -1720,7 +1730,7 @@ def test_native_90pct_cuda_dma_abgr_writev_hprs_and_coalescing!
       srv.close!
     end
     time.sleep_ms(15)
-    match hyp.HyperionCtlClient.connect(ctl_p)
+    match hctl.HyperionCtlClient.connect(ctl_p)
     when Ok(c0)
       mut hc = take c0
       assert(hc.fd >= 0_i32)
@@ -1852,9 +1862,9 @@ def test_native_90pct_cuda_dma_abgr_writev_hprs_and_coalescing!
       width: Some(320_u16), height: Some(180_u16), fps: Some(60_u16),
       vram_min_mb: Some(512_u64), vram_max_mb: Some(2048_u64), session_token: None
     )
-    assert(sserv.send_frame_fd!(cc.fd, messages.Frame.from_json_str(frame.MsgType::AuthHello, 1_u32, hl_c.to_json)).ok?)
+    assert(sauth.send_frame_fd!(cc.fd, messages.Frame.from_json_str(frame.MsgType::AuthHello, 1_u32, hl_c.to_json)).ok?)
     # Wait for AuthAck
-    _ = sserv.read_frame_fd_limited!(cc.fd, frame.MAX_PAYLOAD_LEN)
+    _ = sauth.read_frame_fd_limited!(cc.fd, frame.MAX_PAYLOAD_LEN)
 
     # Concatenate 8 rapid MouseMoves (x=10..80) + 1 MouseButton into ONE TCP send burst!
     mut burst_wire = Array[UInt8].new
@@ -1878,7 +1888,7 @@ def test_native_90pct_cuda_dma_abgr_writev_hprs_and_coalescing!
       end
     when Err(_) then assert(false)
     end
-    assert(sserv.send_all_fd!(cc.fd, burst_wire.as_bytes).ok?)
+    assert(sauth.send_all_fd!(cc.fd, burst_wire.as_bytes).ok?)
     time.sleep_ms(80)
     cc.close!
   end
@@ -1895,8 +1905,97 @@ def test_native_90pct_cuda_dma_abgr_writev_hprs_and_coalescing!
   _ = fs.remove_file(coal_ctl)
 end
 
+def test_nvenc_abi_writers_and_interop!
+  # Verify every NVENC 12.1 + CUDA Driver ABI struct writer produces exact version & field offsets
+  mut open_buf = abi.alloc_zero_buf(abi.SZ_OPEN_EX)
+  abi.write_open_session_ex!(mut open_buf, Ffi.null)
+  test.eq!(endian.read_le_u32(open_buf.as_bytes, 0_u64), abi.VER_OPEN_EX)
+
+  mut preset_cfg = abi.alloc_zero_buf(abi.SZ_PRESET_CFG)
+  abi.write_preset_config_versions!(mut preset_cfg)
+  test.eq!(endian.read_le_u32(preset_cfg.as_bytes, 0_u64), abi.VER_PRESET_CFG)
+  test.eq!(endian.read_le_u32(preset_cfg.as_bytes, 8_u64), abi.VER_CONFIG)
+
+  mut enc_cfg = abi.alloc_zero_buf(abi.SZ_ENC_CFG)
+  abi.configure_ull_vbr_enc_cfg!(mut enc_cfg, preset_cfg, 0_u8, abi.GUID_H264_HIGH_LO, abi.GUID_H264_HIGH_HI, 8_000_000_u32, 10_000_000_u32, 200_000_u32)
+  test.eq!(endian.read_le_u32(enc_cfg.as_bytes, 0_u64), abi.VER_CONFIG)
+  test.eq!(endian.read_le_u32(enc_cfg.as_bytes, 60_u64), 8_000_000_u32)
+
+  mut init_p = abi.alloc_zero_buf(abi.SZ_INIT_PARAMS)
+  abi.write_init_params!(mut init_p, enc_cfg.as_ptr, abi.GUID_H264_LO, abi.GUID_H264_HI, 1920_u16, 1080_u16, 60_u16)
+  test.eq!(endian.read_le_u32(init_p.as_bytes, 36_u64), 1920_u32)
+  test.eq!(endian.read_le_u32(init_p.as_bytes, 40_u64), 1080_u32)
+
+  mut reconfig = abi.alloc_zero_buf(abi.SZ_RECONFIG)
+  abi.write_reconfig_params!(mut reconfig, mut enc_cfg, mut init_p, 12_000_000_u32, 15_000_000_u32, 300_000_u32, true)
+  test.eq!(endian.read_le_u32(reconfig.as_bytes, 0_u64), abi.VER_RECONFIG)
+  test.eq!(endian.read_le_u32(enc_cfg.as_bytes, 60_u64), 12_000_000_u32)
+
+  mut create_in = abi.alloc_zero_buf(abi.SZ_CREATE_IN)
+  abi.write_create_input_buf!(mut create_in, 1280_u16, 720_u16)
+  test.eq!(endian.read_le_u32(create_in.as_bytes, 4_u64), 1280_u32)
+
+  mut reg_p = abi.alloc_zero_buf(abi.SZ_REGISTER_RES)
+  abi.write_register_resource!(mut reg_p, abi.NV_ENC_INPUT_RESOURCE_CUDADEVICEPTR, 1280_u32, 720_u32, 5120_u32, 0x1000_u64, abi.NV_ENC_BUFFER_FORMAT_ARGB)
+  test.eq!(endian.read_le_u32(reg_p.as_bytes, 16_u64), 5120_u32)
+
+  mut map_p = abi.alloc_zero_buf(abi.SZ_MAP_INPUT)
+  abi.write_map_input_resource!(mut map_p, Ffi.null)
+  test.eq!(endian.read_le_u32(map_p.as_bytes, 0_u64), abi.VER_MAP_INPUT)
+
+  mut lock_in = abi.alloc_zero_buf(abi.SZ_LOCK_IN)
+  abi.write_lock_input_buf!(mut lock_in, Ffi.null)
+  test.eq!(endian.read_le_u32(lock_in.as_bytes, 0_u64), abi.VER_LOCK_IN)
+
+  mut pic_p = abi.alloc_zero_buf(abi.SZ_PIC_PARAMS)
+  abi.write_pic_params!(mut pic_p, 1280_u16, 720_u16, 5120_u32, abi.NV_ENC_PIC_FLAG_FORCEIDR_SPSPPS, 7_u32, 12345_u64, Ffi.null, Ffi.null, abi.NV_ENC_BUFFER_FORMAT_ABGR)
+  test.eq!(endian.read_le_u32(pic_p.as_bytes, 20_u64), 7_u32)
+
+  mut lock_bs = abi.alloc_zero_buf(abi.SZ_LOCK_BS)
+  abi.write_lock_bitstream!(mut lock_bs, Ffi.null)
+  test.eq!(endian.read_le_u32(lock_bs.as_bytes, 0_u64), abi.VER_LOCK_BS)
+
+  mut cp2d = abi.alloc_zero_buf(abi.SZ_CU_COPY2D)
+  abi.write_cuda_memcpy2d!(mut cp2d, Ffi.null, 5120_u64, 0x2000_u64, 5120_u64, 5120_u64, 720_u64)
+  test.eq!(endian.read_le_u64(cp2d.as_bytes, 120_u64), 720_u64)
+
+  mut ext_h = abi.alloc_zero_buf(abi.SZ_CU_EXT_HANDLE)
+  abi.write_cuda_ext_mem_handle!(mut ext_h, 5_i32, 1_048_576_u64, abi.CUDA_EXT_MEM_DEDICATED)
+  test.eq!(endian.read_le_u64(ext_h.as_bytes, 24_u64), 1_048_576_u64)
+
+  mut ext_b = abi.alloc_zero_buf(abi.SZ_CU_EXT_BUF)
+  abi.write_cuda_ext_mem_buf!(mut ext_b, 4096_u64, 65_536_u64)
+  test.eq!(endian.read_le_u64(ext_b.as_bytes, 8_u64), 65_536_u64)
+
+  mut ext_m = abi.alloc_zero_buf(abi.SZ_CU_EXT_MIP)
+  abi.write_cuda_ext_mem_mip!(mut ext_m, 0_u64, 1920_u32, 1080_u32)
+  test.eq!(endian.read_le_u64(ext_m.as_bytes, 8_u64), 1920_u64)
+
+  # Exercise interop empty tables + live dlopen/resolve/retain/dlclose path safely
+  _ = interop.empty_cuda_api
+  _ = interop.empty_nvenc_api
+  match interop.dlopen_cuda_and_nvenc
+  when Ok((cu_lib, nv_lib))
+    match interop.resolve_cuda_api(cu_lib)
+    when Ok(cu)
+      match interop.retain_cuda_primary_ctx(cu, 0_u32)
+      when Ok((dev, _ctx))
+        _ = trusted(reason: "release test CUDA primary context") do Ffi.call[Int32](cu.fn_pri_rel, dev) end
+      when Err(_) then ()
+      end
+    when Err(_) then ()
+    end
+    _ = interop.resolve_nvenc_api(nv_lib)
+    interop.dlclose_handle!(nv_lib)
+    interop.dlclose_handle!(cu_lib)
+  when Err(_)
+    interop.dlclose_handle!(Ffi.null)
+  end
+end
+
 def main
   puts("=== InfiniGPU Host Phase 4: Pure-Demantoid Live NVENC & Capture Bridges Suite ===")
+  test_nvenc_abi_writers_and_interop!
   test_live_nvenc_h264_hevc_and_ffmpeg!
   test_live_hfb0_and_http_png_thumbnail!
   test_live_hau0_audio_spsc!
