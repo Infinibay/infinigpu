@@ -33,6 +33,7 @@ import media_devices as mdev
 import session_controller as sctl
 import ffi_exports as ffi_exp
 import headless_diag as hdiag
+import headless_diag_audio as diag_audio
 
 pub const CLIENT_CORE_VERSION: StrView = "0.1.0-dm"
 
@@ -234,7 +235,10 @@ pub def run_self_test -> Result[String, String]
   act = ctrl.on_video_frame!(idr_pkt, 17_000_u64, 0_u32)
   return Err("IDR frame not accepted") if act != vdec.PACKET_ACTION_DECODE
 
-  Ok("infinigpu-client-core #{CLIENT_CORE_VERSION} self-test PASS (abi=0x10000, tls=fail-closed, dec=openh264, idr=ok)")
+  # 3. Deterministic synthetic 440 Hz audio loopback & SPMC discontinuity fault-injection self-test
+  return Err("synthetic audio self-test failed") if !diag_audio.run_synthetic_audio_self_test
+
+  Ok("infinigpu-client-core #{CLIENT_CORE_VERSION} self-test PASS (abi=0x10000, tls=fail-closed, dec=openh264, idr=ok, audio=ok)")
 end
 
 #[cfg(not(test))]

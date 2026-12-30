@@ -16,6 +16,7 @@ import infinigpu_proto.auth_uri as auth_uri
 import video_decoder as vdec
 import headless_diag_io as dio
 import headless_diag_usb as diag_usb
+import headless_diag_audio as diag_audio
 
 pub const DIAG_DEFAULT_PORT: UInt16 = 9443_u16
 pub const DIAG_DEFAULT_FRAMES: UInt32 = 10_u32
@@ -123,6 +124,8 @@ pub struct DiagOptions
   probe_input: Bool
   usb_probe: Bool
   usb_slot: UInt8
+  audio_probe: Bool
+  audio_window_ms: Int64
 end
 
 impl DiagOptions
@@ -131,7 +134,8 @@ impl DiagOptions
       host: "127.0.0.1".to_string, port: DIAG_DEFAULT_PORT, vm_id: "".to_string, ticket: "".to_string,
       frames: DIAG_DEFAULT_FRAMES, timeout_ms: DIAG_DEFAULT_TIMEOUT_MS,
       tls: false, insecure_plaintext: false, tls_skip_verify: false, probe_input: false,
-      usb_probe: false, usb_slot: diag_usb.DIAG_DEFAULT_USB_SLOT
+      usb_probe: false, usb_slot: diag_usb.DIAG_DEFAULT_USB_SLOT,
+      audio_probe: false, audio_window_ms: diag_audio.DIAG_DEFAULT_AUDIO_WINDOW_MS
     )
   end
 end
@@ -161,7 +165,29 @@ pub struct DiagReport
   max_encode_us: UInt32
   avg_encode_us: UInt32
   measured_fps: Float64
+  audio_probe_enabled: Bool
   audio_packets: UInt64
+  audio_bytes_total: UInt64
+  audio_samples_total: UInt64
+  audio_codec: String
+  audio_sample_rate: UInt32
+  audio_channels: UInt8
+  audio_decode_errors: UInt64
+  audio_alignment_errors: UInt64
+  audio_format_changes: UInt64
+  audio_ts_regressions: UInt64
+  audio_gap_events: UInt64
+  audio_max_gap_ms: UInt64
+  audio_discontinuity_events: UInt64
+  audio_boundary_max_step: UInt32
+  audio_intra_max_step: UInt32
+  audio_clipped_samples: UInt64
+  audio_rms_dbfs: Float64
+  audio_silence_only: Bool
+  audio_est_freq_hz: Float64
+  audio_playout_underruns: UInt64
+  audio_playout_overruns: UInt64
+  audio_health_status: String
   cursor_updates: UInt64
   input_probe_sent: Bool
   usb_probe_attempted: Bool
@@ -215,6 +241,11 @@ def apply_diag_kv!(mut opts: DiagOptions, key: StrView, val: StrView)
     when Some(sl) then opts.usb_slot = diag_usb.diag_clamp_usb_slot(sl)
     when None     then ()
     end
+  elsif key == "--audio-window-ms"
+    match parse_pos_i64(val)
+    when Some(ms) then opts.audio_window_ms = diag_audio.diag_clamp_audio_window_ms(ms)
+    when None     then ()
+    end
   end
 end
 
@@ -234,7 +265,9 @@ pub def parse_diag_args(argv: Array[String]) -> DiagOptions
       opts.probe_input = true
     elsif a == "--usb-probe"
       opts.usb_probe = true
-    elsif a == "--host" || a == "--port" || a == "--vm" || a == "--ticket" || a == "--frames" || a == "--timeout-ms" || a == "--usb-slot"
+    elsif a == "--audio-probe"
+      opts.audio_probe = true
+    elsif a == "--host" || a == "--port" || a == "--vm" || a == "--ticket" || a == "--frames" || a == "--timeout-ms" || a == "--usb-slot" || a == "--audio-window-ms"
       if i + 1 < n
         apply_diag_kv!(mut opts, a, argv[i + 1])
         i += 1
@@ -388,7 +421,29 @@ impl DiagReport
     jb.kv_i64!("max_encode_us", @max_encode_us.to_i64)
     jb.kv_i64!("avg_encode_us", @avg_encode_us.to_i64)
     jb.kv_f64!("measured_fps", @measured_fps)
+    jb.kv_bool!("audio_probe_enabled", @audio_probe_enabled)
     jb.kv_i64!("audio_packets", @audio_packets.to_i64)
+    jb.kv_i64!("audio_bytes_total", @audio_bytes_total.to_i64)
+    jb.kv_i64!("audio_samples_total", @audio_samples_total.to_i64)
+    jb.kv_str!("audio_codec", @audio_codec)
+    jb.kv_i64!("audio_sample_rate", @audio_sample_rate.to_i64)
+    jb.kv_i64!("audio_channels", @audio_channels.to_i64)
+    jb.kv_i64!("audio_decode_errors", @audio_decode_errors.to_i64)
+    jb.kv_i64!("audio_alignment_errors", @audio_alignment_errors.to_i64)
+    jb.kv_i64!("audio_format_changes", @audio_format_changes.to_i64)
+    jb.kv_i64!("audio_ts_regressions", @audio_ts_regressions.to_i64)
+    jb.kv_i64!("audio_gap_events", @audio_gap_events.to_i64)
+    jb.kv_i64!("audio_max_gap_ms", @audio_max_gap_ms.to_i64)
+    jb.kv_i64!("audio_discontinuity_events", @audio_discontinuity_events.to_i64)
+    jb.kv_i64!("audio_boundary_max_step", @audio_boundary_max_step.to_i64)
+    jb.kv_i64!("audio_intra_max_step", @audio_intra_max_step.to_i64)
+    jb.kv_i64!("audio_clipped_samples", @audio_clipped_samples.to_i64)
+    jb.kv_f64!("audio_rms_dbfs", @audio_rms_dbfs)
+    jb.kv_bool!("audio_silence_only", @audio_silence_only)
+    jb.kv_f64!("audio_est_freq_hz", @audio_est_freq_hz)
+    jb.kv_i64!("audio_playout_underruns", @audio_playout_underruns.to_i64)
+    jb.kv_i64!("audio_playout_overruns", @audio_playout_overruns.to_i64)
+    jb.kv_str!("audio_health_status", @audio_health_status)
     jb.kv_i64!("cursor_updates", @cursor_updates.to_i64)
     jb.kv_bool!("input_probe_sent", @input_probe_sent)
     jb.kv_bool!("usb_probe_attempted", @usb_probe_attempted)
@@ -420,7 +475,7 @@ def bytes_to_str(data: Array[UInt8]) -> String
   s
 end
 
-def empty_report(client_ver: StrView, use_tls: Bool, usb_slot: UInt8) -> DiagReport
+def empty_report(client_ver: StrView, use_tls: Bool, usb_slot: UInt8, audio_probe: Bool) -> DiagReport
   DiagReport.new(
     status: "fail".to_string, exit_code: EXIT_FAIL, client_version: client_ver.to_string,
     protocol_version_client: frame.PROTOCOL_VERSION, protocol_version_server: None,
@@ -428,14 +483,86 @@ def empty_report(client_ver: StrView, use_tls: Bool, usb_slot: UInt8) -> DiagRep
     gpu_name: "".to_string, codec: "none".to_string, width: 0_u16, height: 0_u16,
     negotiated_fps: 0_u16, ping_rtt_ms: None, frames_received: 0_u64, idr_frames: 0_u64,
     has_sps_pps: false, first_frame_ms: None, min_encode_us: 0_u32, max_encode_us: 0_u32,
-    avg_encode_us: 0_u32, measured_fps: 0.0, audio_packets: 0_u64, cursor_updates: 0_u64,
-    input_probe_sent: false,
+    avg_encode_us: 0_u32, measured_fps: 0.0,
+    audio_probe_enabled: audio_probe, audio_packets: 0_u64, audio_bytes_total: 0_u64,
+    audio_samples_total: 0_u64, audio_codec: "none".to_string, audio_sample_rate: 0_u32,
+    audio_channels: 0_u8, audio_decode_errors: 0_u64, audio_alignment_errors: 0_u64,
+    audio_format_changes: 0_u64, audio_ts_regressions: 0_u64, audio_gap_events: 0_u64,
+    audio_max_gap_ms: 0_u64, audio_discontinuity_events: 0_u64, audio_boundary_max_step: 0_u32,
+    audio_intra_max_step: 0_u32, audio_clipped_samples: 0_u64, audio_rms_dbfs: -120.0,
+    audio_silence_only: true, audio_est_freq_hz: 0.0, audio_playout_underruns: 0_u64,
+    audio_playout_overruns: 0_u64, audio_health_status: "idle_silence".to_string,
+    cursor_updates: 0_u64, input_probe_sent: false,
     usb_probe_attempted: false, usb_slot: diag_usb.diag_clamp_usb_slot(usb_slot.to_i64),
     usb_attach_ok: false, usb_attach_error: "none".to_string, usb_hello_ok: false,
     usb_descriptor_ok: false, usb_rtt_ms: None, usb_detach_ok: false,
     usb_failure_stage: "skipped".to_string,
     elapsed_ms: 0
   )
+end
+
+def apply_audio_analyzer_to_report!(mut rep: DiagReport, az: diag_audio.AudioProbeAnalyzer, audio_probe: Bool)
+  rep.audio_probe_enabled = audio_probe
+  rep.audio_packets = az.packets
+  rep.audio_bytes_total = az.bytes_total
+  rep.audio_samples_total = az.samples_total
+  rep.audio_codec = az.codec.clone
+  rep.audio_sample_rate = az.sample_rate
+  rep.audio_channels = az.channels
+  rep.audio_decode_errors = az.decode_errors
+  rep.audio_alignment_errors = az.alignment_errors
+  rep.audio_format_changes = az.format_changes
+  rep.audio_ts_regressions = az.ts_regressions
+  rep.audio_gap_events = az.gap_events
+  rep.audio_max_gap_ms = az.max_gap_ms
+  rep.audio_discontinuity_events = az.discontinuity_events
+  rep.audio_boundary_max_step = az.boundary_max_step
+  rep.audio_intra_max_step = az.intra_max_step
+  rep.audio_clipped_samples = az.clipped_samples
+  rep.audio_rms_dbfs = az.rms_dbfs
+  rep.audio_silence_only = az.silence_only?
+  rep.audio_est_freq_hz = az.est_freq_hz
+  rep.audio_playout_underruns = az.playout.underrun_count
+  rep.audio_playout_overruns = az.playout.overrun_trim_count
+  rep.audio_health_status = az.health_status.to_string
+end
+
+def keep_reading_media?(
+  audio_probe: Bool,
+  frames_received: UInt64,
+  target_frames: UInt64,
+  audio_az: diag_audio.AudioProbeAnalyzer,
+  audio_window_ns: Int64,
+  now_ns: Int64
+) -> Bool
+  return true if frames_received < target_frames
+  return false if !audio_probe || audio_az.packets == 0_u64
+  match audio_az.first_recv_ns
+  when Some(t0) then (now_ns - t0) < audio_window_ns
+  when None     then false
+  end
+end
+
+def next_media_read_timeout_ms(
+  audio_probe: Bool,
+  frames_received: UInt64,
+  target_frames: UInt64,
+  audio_az: diag_audio.AudioProbeAnalyzer,
+  audio_window_ns: Int64,
+  now_ns: Int64,
+  rem_ms: Int64
+) -> Int64
+  mut wait_ms = if rem_ms > 500 then 500 else rem_ms end
+  if frames_received >= target_frames && audio_probe && audio_az.packets > 0_u64
+    match audio_az.first_recv_ns
+    when Some(t0)
+      a_rem = (audio_window_ns - (now_ns - t0)) / 1_000_000
+      bounded = if a_rem < 20 then 20 else a_rem end
+      if bounded < wait_ms then wait_ms = bounded end
+    when None then ()
+    end
+  end
+  wait_ms
 end
 
 def finalize_report!(mut rep: DiagReport, version_mismatch: Bool, failed: Bool, start_ns: Int64)
@@ -456,6 +583,7 @@ end
 
 def process_media_frame!(
   mut rep: DiagReport,
+  mut audio_az: diag_audio.AudioProbeAnalyzer,
   frm: messages.Frame,
   auth_done_ns: Int64,
   mut encode_sum_us: UInt64,
@@ -503,7 +631,8 @@ def process_media_frame!(
     when Err(_) then ()
     end
   when frame.MsgType::AudioPacket
-    rep.audio_packets += 1_u64
+    audio_az.ingest_payload!(frm.payload.as_bytes, time.monotonic_ns)
+    rep.audio_packets = audio_az.packets
   when frame.MsgType::CursorShape
     rep.cursor_updates += 1_u64
   when _ then ()
@@ -600,6 +729,7 @@ def run_usb_probe_tcp!(
   mut s: net.TcpStream,
   slot: UInt8,
   mut rep: DiagReport,
+  mut audio_az: diag_audio.AudioProbeAnalyzer,
   auth_done_ns: Int64,
   mut enc_sum: UInt64,
   mut ff_ns: Int64,
@@ -637,7 +767,7 @@ def run_usb_probe_tcp!(
         end
         break if !stream_alive
       else
-        process_media_frame!(mut rep, frm, auth_done_ns, mut enc_sum, mut ff_ns, mut lf_ns)
+        process_media_frame!(mut rep, mut audio_az, frm, auth_done_ns, mut enc_sum, mut ff_ns, mut lf_ns)
       end
     when dio.DiagReadResult::ReadTimeout
       ()
@@ -654,6 +784,7 @@ def run_usb_probe_tls!(
   mut ts: tls.TlsStream,
   slot: UInt8,
   mut rep: DiagReport,
+  mut audio_az: diag_audio.AudioProbeAnalyzer,
   auth_done_ns: Int64,
   mut enc_sum: UInt64,
   mut ff_ns: Int64,
@@ -691,7 +822,7 @@ def run_usb_probe_tls!(
         end
         break if !stream_alive
       else
-        process_media_frame!(mut rep, frm, auth_done_ns, mut enc_sum, mut ff_ns, mut lf_ns)
+        process_media_frame!(mut rep, mut audio_az, frm, auth_done_ns, mut enc_sum, mut ff_ns, mut lf_ns)
       end
     when dio.DiagReadResult::ReadTimeout
       ()
@@ -735,19 +866,24 @@ def run_diag_over_tcp!(opts: DiagOptions, mut rep: DiagReport, target_frames: UI
   _ = dio.write_frame_tcp!(mut s, build_ping_frame)
   if opts.probe_input && dio.write_frame_tcp!(mut s, build_input_probe_frame).ok? then rep.input_probe_sent = true end
   mut enc_sum: UInt64 = 0_u64; mut ff_ns: Int64 = 0; mut lf_ns: Int64 = 0
+  mut audio_az = diag_audio.AudioProbeAnalyzer.create
+  audio_window_ns = diag_audio.diag_clamp_audio_window_ms(opts.audio_window_ms) * 1_000_000
   mut stream_alive = true
   if opts.usb_probe
-    stream_alive = run_usb_probe_tcp!(mut s, opts.usb_slot, mut rep, auth_done_ns, mut enc_sum, mut ff_ns, mut lf_ns)
+    stream_alive = run_usb_probe_tcp!(mut s, opts.usb_slot, mut rep, mut audio_az, auth_done_ns, mut enc_sum, mut ff_ns, mut lf_ns)
   end
-  while stream_alive && rep.frames_received < target_frames
-    rem_ms = (deadline_ns - time.monotonic_ns) / 1_000_000
+  while stream_alive && keep_reading_media?(opts.audio_probe, rep.frames_received, target_frames, audio_az, audio_window_ns, time.monotonic_ns)
+    now_ns = time.monotonic_ns
+    rem_ms = (deadline_ns - now_ns) / 1_000_000
     break if rem_ms <= 0
-    match dio.read_frame_tcp!(mut s, if rem_ms > 500 then 500 else rem_ms end)
-    when dio.DiagReadResult::FrameOk(frm) then process_media_frame!(mut rep, frm, auth_done_ns, mut enc_sum, mut ff_ns, mut lf_ns)
+    wait_ms = next_media_read_timeout_ms(opts.audio_probe, rep.frames_received, target_frames, audio_az, audio_window_ns, now_ns, rem_ms)
+    match dio.read_frame_tcp!(mut s, wait_ms)
+    when dio.DiagReadResult::FrameOk(frm) then process_media_frame!(mut rep, mut audio_az, frm, auth_done_ns, mut enc_sum, mut ff_ns, mut lf_ns)
     when dio.DiagReadResult::ReadTimeout  then ()
     when _                                then break
     end
   end
+  apply_audio_analyzer_to_report!(mut rep, audio_az, opts.audio_probe)
   finalize_media_stats!(mut rep, enc_sum, ff_ns, lf_ns); s.close!
   finalize_report!(mut rep, false, false, start_ns)
 end
@@ -780,19 +916,24 @@ def run_diag_over_tls!(opts: DiagOptions, mut rep: DiagReport, target_frames: UI
   _ = dio.write_frame_tls!(mut ts, build_ping_frame)
   if opts.probe_input && dio.write_frame_tls!(mut ts, build_input_probe_frame).ok? then rep.input_probe_sent = true end
   mut enc_sum: UInt64 = 0_u64; mut ff_ns: Int64 = 0; mut lf_ns: Int64 = 0
+  mut audio_az = diag_audio.AudioProbeAnalyzer.create
+  audio_window_ns = diag_audio.diag_clamp_audio_window_ms(opts.audio_window_ms) * 1_000_000
   mut stream_alive = true
   if opts.usb_probe
-    stream_alive = run_usb_probe_tls!(mut ts, opts.usb_slot, mut rep, auth_done_ns, mut enc_sum, mut ff_ns, mut lf_ns)
+    stream_alive = run_usb_probe_tls!(mut ts, opts.usb_slot, mut rep, mut audio_az, auth_done_ns, mut enc_sum, mut ff_ns, mut lf_ns)
   end
-  while stream_alive && rep.frames_received < target_frames
-    rem_ms = (deadline_ns - time.monotonic_ns) / 1_000_000
+  while stream_alive && keep_reading_media?(opts.audio_probe, rep.frames_received, target_frames, audio_az, audio_window_ns, time.monotonic_ns)
+    now_ns = time.monotonic_ns
+    rem_ms = (deadline_ns - now_ns) / 1_000_000
     break if rem_ms <= 0
-    match dio.read_frame_tls!(mut ts, if rem_ms > 500 then 500 else rem_ms end)
-    when dio.DiagReadResult::FrameOk(frm) then process_media_frame!(mut rep, frm, auth_done_ns, mut enc_sum, mut ff_ns, mut lf_ns)
+    wait_ms = next_media_read_timeout_ms(opts.audio_probe, rep.frames_received, target_frames, audio_az, audio_window_ns, now_ns, rem_ms)
+    match dio.read_frame_tls!(mut ts, wait_ms)
+    when dio.DiagReadResult::FrameOk(frm) then process_media_frame!(mut rep, mut audio_az, frm, auth_done_ns, mut enc_sum, mut ff_ns, mut lf_ns)
     when dio.DiagReadResult::ReadTimeout  then ()
     when _                                then break
     end
   end
+  apply_audio_analyzer_to_report!(mut rep, audio_az, opts.audio_probe)
   finalize_media_stats!(mut rep, enc_sum, ff_ns, lf_ns); ts.close!
   finalize_report!(mut rep, false, false, start_ns)
 end
@@ -815,7 +956,7 @@ pub def run_headless_diag(opts: DiagOptions, client_ver: StrView) -> DiagReport
   timeout_ms = diag_clamp_timeout_ms(opts.timeout_ms)
   target_frames = diag_clamp_frames(opts.frames.to_i64).to_u64
   deadline_ns = start_ns + timeout_ms * 1_000_000
-  mut rep = empty_report(client_ver, use_tls, opts.usb_slot)
+  mut rep = empty_report(client_ver, use_tls, opts.usb_slot, opts.audio_probe)
   if use_tls
     run_diag_over_tls!(opts, mut rep, target_frames, timeout_ms, start_ns, deadline_ns)
   else

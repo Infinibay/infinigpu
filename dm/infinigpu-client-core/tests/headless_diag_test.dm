@@ -15,6 +15,7 @@ import infinigpu_proto.messages as messages
 import src.headless_diag as hdiag
 import src.headless_diag_io as dio
 import src.headless_diag_usb as diag_usb
+import src.headless_diag_audio as diag_audio
 import src.session_controller as sctl
 
 # Test-only self-signed Ed25519 localhost certificate & private key (NEVER used in production)
@@ -138,6 +139,58 @@ def test_verified_contracts_args_and_sanitizers!
   ec3 = diag_usb.classify_usb_attach_error("policy denied")
   test.eq!(ec3, "attach_rejected")
   test.eq!(diag_usb.usb_failure_stage_for_attach_error(ec3), "attach_rejected")
+
+  # Verified audio contracts & `--audio-probe` / `--audio-window-ms` CLI parsing
+  test.eq!(diag_audio.diag_clamp_audio_window_ms(0), 900)
+  test.eq!(diag_audio.diag_clamp_audio_window_ms(-10), 900)
+  test.eq!(diag_audio.diag_clamp_audio_window_ms(50), 200)
+  test.eq!(diag_audio.diag_clamp_audio_window_ms(800), 800)
+  test.eq!(diag_audio.diag_clamp_audio_window_ms(99_999), 5_000)
+
+  assert(!diag_audio.audio_pcm_frame_aligned?(4_u64, 0_u8), "0 ch")
+  assert(!diag_audio.audio_pcm_frame_aligned?(18_u64, 9_u8), "9 ch")
+  assert(diag_audio.audio_pcm_frame_aligned?(0_u64, 2_u8), "0 bytes 2 ch")
+  assert(diag_audio.audio_pcm_frame_aligned?(4_u64, 2_u8), "4 bytes 2 ch")
+  assert(!diag_audio.audio_pcm_frame_aligned?(6_u64, 2_u8), "6 bytes 2 ch")
+  assert(!diag_audio.audio_pcm_frame_aligned?(7_u64, 2_u8), "7 bytes 2 ch")
+  assert(diag_audio.audio_pcm_frame_aligned?(2_u64, 1_u8), "2 bytes 1 ch")
+  assert(diag_audio.audio_pcm_frame_aligned?(16_u64, 8_u8), "16 bytes 8 ch")
+
+  test.eq!(diag_audio.audio_sample_step_abs(0_i16, 0_i16), 0_u32)
+  test.eq!(diag_audio.audio_sample_step_abs(-32_768_i16, 32_767_i16), 65_535_u32)
+  test.eq!(diag_audio.audio_sample_step_abs(32_767_i16, -32_768_i16), 65_535_u32)
+  test.eq!(diag_audio.audio_sample_step_abs(-1_000_i16, 1_500_i16), 2_500_u32)
+
+  test.eq!(diag_audio.audio_packet_duration_us(0_u64, 48_000_u32, 2_u8), 0_u64)
+  test.eq!(diag_audio.audio_packet_duration_us(1_920_u64, 48_000_u32, 2_u8), 10_000_u64)
+  test.eq!(diag_audio.audio_packet_duration_us(768_u64, 48_000_u32, 2_u8), 4_000_u64)
+
+  test.eq!(diag_audio.audio_classify_health(10_u64, 0_u64, 0_u64, 0_u64, 0_u64, 0_u64, 0_u64, true), 0_u8)
+  test.eq!(diag_audio.audio_classify_health(0_u64, 0_u64, 0_u64, 0_u64, 0_u64, 0_u64, 0_u64, false), 1_u8)
+  test.eq!(diag_audio.audio_classify_health(10_u64, 0_u64, 0_u64, 0_u64, 1_u64, 0_u64, 0_u64, true), 2_u8)
+  test.eq!(diag_audio.audio_classify_health(10_u64, 0_u64, 0_u64, 0_u64, 0_u64, 2_u64, 0_u64, true), 2_u8)
+  test.eq!(diag_audio.audio_classify_health(10_u64, 0_u64, 0_u64, 0_u64, 0_u64, 0_u64, 1_u64, true), 2_u8)
+  test.eq!(diag_audio.audio_classify_health(10_u64, 1_u64, 0_u64, 0_u64, 0_u64, 0_u64, 0_u64, true), 3_u8)
+  test.eq!(diag_audio.audio_classify_health(10_u64, 0_u64, 1_u64, 0_u64, 0_u64, 0_u64, 0_u64, true), 3_u8)
+  test.eq!(diag_audio.audio_classify_health(10_u64, 0_u64, 0_u64, 1_u64, 0_u64, 0_u64, 0_u64, true), 3_u8)
+  test.eq!(diag_audio.audio_classify_health(10_u64, 0_u64, 0_u64, 0_u64, 0_u64, 3_u64, 0_u64, true), 3_u8)
+
+  assert(!d.audio_probe, "default audio_probe false")
+  test.eq!(d.audio_window_ms, 900)
+  aopts = hdiag.parse_diag_args([
+    "infinigpu-client-core".to_string, "--headless-diag".to_string,
+    "--audio-probe".to_string, "--audio-window-ms".to_string, "800".to_string
+  ])
+  assert(aopts.audio_probe, "aopts audio_probe true")
+  test.eq!(aopts.audio_window_ms, 800)
+  aopts_oob = hdiag.parse_diag_args([
+    "infinigpu-client-core".to_string, "--headless-diag".to_string,
+    "--audio-probe".to_string, "--audio-window-ms=99999".to_string
+  ])
+  assert(aopts_oob.audio_probe, "aopts_oob audio_probe true")
+  test.eq!(aopts_oob.audio_window_ms, 5_000)
+
+  assert(diag_audio.run_synthetic_audio_self_test, "synthetic 440 Hz + SPMC audio self-test")
 end
 
 def test_loopback_ok_with_probe_and_zero_pii!
@@ -743,11 +796,244 @@ def test_loopback_mock_usb_probe_ok_and_socket_missing!
   end
 end
 
+def test_loopback_audio_probe_clean_spmc_misaligned_and_idle!
+  idr = [0_u8, 0_u8, 0_u8, 1_u8, 0x67_u8, 0x64_u8, 0_u8, 0_u8, 0_u8, 1_u8, 0x68_u8, 0xEB_u8, 0_u8, 0_u8, 0_u8, 1_u8, 0x65_u8, 0x88_u8]
+
+  # Case A: Clean 440 Hz stereo PCM stream over loopback TCP -> health="ok", est_freq ~ 440 Hz, 0 underruns
+  l_clean = match net.TcpListener.bind("127.0.0.1", 0) when Ok(l) then l when Err(_) then assert(false); return end
+  p_clean = match l_clean.local_port when Ok(p) then p.to_u16 when Err(_) then assert(false); return end
+  mut o_clean = hdiag.DiagOptions.defaults
+  o_clean.port = p_clean
+  o_clean.vm_id = "vm-aud-clean".to_string
+  o_clean.ticket = "CANARY_AUD_CLEAN_SECRET".to_string
+  o_clean.frames = 1_u32
+  o_clean.timeout_ms = 3_000
+  o_clean.audio_probe = true
+  o_clean.audio_window_ms = 220
+
+  mut r_clean_opt: Option[hdiag.DiagReport] = None
+  task_scope do |sc|
+    sc.spawn(take l_clean) do |srv|
+      match srv.accept!
+      when Ok((c0, _))
+        mut s = take c0
+        _ = s.set_nodelay!(true)
+        _ = s.set_timeouts!(2500, 2500)
+        _ = sctl.client_read_frame_tcp!(mut s)
+        ack = messages.AuthAck.new(
+          ok: true, session_id: "s-aud-clean".to_string, gpu_index: 0_u32, gpu_name: "Audio Test GPU".to_string,
+          render_node: "".to_string, vram_quota_mb: 0_u64, vram_min_mb: 0_u64, vram_max_mb: 0_u64, vram_current_mb: 0_u64,
+          codec: frame.VideoCodec::H264, width: 1280_u16, height: 720_u16, fps: 60_u16, error: None, session_token: None
+        )
+        _ = sctl.client_write_frame_tcp!(mut s, messages.Frame.from_json_str(frame.MsgType::AuthAck, 1_u32, ack.to_json))
+        _ = sctl.client_read_frame_tcp!(mut s) # Ping
+        v1 = messages.VideoFramePacket.new(frame_id: 1_u64, timestamp_us: 1_000_u64, encode_us: 250_u32, width: 1280_u16, height: 720_u16, codec: frame.VideoCodec::H264, is_keyframe: true, data: idr)
+        # Send first audio packet BEFORE video frame so audio_packets > 0 triggers extended audio window
+        a0 = diag_audio.generate_sine_pcm_packet(440.0, 16000.0, 48_000_u32, 2_u8, 0_u64, 480_u64, 0_u64)
+        _ = sctl.client_write_frame_tcp!(mut s, messages.Frame.create(frame.MsgType::AudioPacket, 10_u32, a0.encode))
+        _ = sctl.client_write_frame_tcp!(mut s, messages.Frame.create(frame.MsgType::VideoFrame, 11_u32, v1.encode))
+        for pi in 1...20
+          time.sleep_ms(10)
+          ap = diag_audio.generate_sine_pcm_packet(440.0, 16000.0, 48_000_u32, 2_u8, pi.to_u64 * 480_u64, 480_u64, pi.to_u64 * 10_000_u64)
+          break if sctl.client_write_frame_tcp!(mut s, messages.Frame.create(frame.MsgType::AudioPacket, (11 + pi).to_u32, ap.encode)).err?
+        end
+        s.close!
+      when Err(_) then ()
+      end
+    end
+    r_clean_opt = Some(hdiag.run_headless_diag(o_clean, "0.1.0-dm"))
+  end
+
+  match r_clean_opt
+  when Some(r)
+    test.eq!(r.exit_code, 0_u8)
+    assert(r.audio_probe_enabled)
+    assert(r.audio_packets >= 10_u64, "expected >=10 audio packets")
+    assert(r.audio_codec == "pcm_s16le")
+    test.eq!(r.audio_sample_rate, 48_000_u32)
+    test.eq!(r.audio_channels, 2_u8)
+    test.eq!(r.audio_decode_errors, 0_u64)
+    test.eq!(r.audio_alignment_errors, 0_u64)
+    test.eq!(r.audio_ts_regressions, 0_u64)
+    test.eq!(r.audio_discontinuity_events, 0_u64)
+    test.eq!(r.audio_playout_underruns, 0_u64)
+    assert(!r.audio_silence_only)
+    assert(r.audio_est_freq_hz >= 420.0 && r.audio_est_freq_hz <= 460.0, "est_freq near 440 Hz")
+    assert(r.audio_rms_dbfs >= -12.0 && r.audio_rms_dbfs <= -7.0, "rms_dbfs near -9.2 dBFS")
+    assert(r.audio_health_status == "ok")
+    js = r.to_zero_pii_json
+    assert(json.valid?(js))
+    assert(!js.contains?("CANARY_AUD_CLEAN_SECRET"))
+    assert(!js.contains?("vm-aud-clean"))
+    assert(!js.contains?("\"samples\""))
+    assert(!js.contains?("\"pcm\""))
+    assert((json.get_bool(js, "audio_probe_enabled") ?? false))
+    assert((json.get_str(js, "audio_health_status") ?? "".to_string) == "ok")
+    assert((json.get_str(js, "audio_codec") ?? "".to_string) == "pcm_s16le")
+  when None then assert(false)
+  end
+
+  # Case B: SPMC alternating 4ms slice-drop fault injection over loopback TCP -> discontinuity_events >= 3 & corrupt
+  l_spmc = match net.TcpListener.bind("127.0.0.1", 0) when Ok(l) then l when Err(_) then assert(false); return end
+  p_spmc = match l_spmc.local_port when Ok(p) then p.to_u16 when Err(_) then assert(false); return end
+  mut o_spmc = hdiag.DiagOptions.defaults
+  o_spmc.port = p_spmc
+  o_spmc.vm_id = "vm-aud-spmc".to_string
+  o_spmc.ticket = "CANARY_AUD_SPMC_SECRET".to_string
+  o_spmc.frames = 1_u32
+  o_spmc.timeout_ms = 3_000
+  o_spmc.audio_probe = true
+  o_spmc.audio_window_ms = 200
+
+  mut r_spmc_opt: Option[hdiag.DiagReport] = None
+  task_scope do |sc|
+    sc.spawn(take l_spmc) do |srv|
+      match srv.accept!
+      when Ok((c0, _))
+        mut s = take c0
+        _ = s.set_nodelay!(true)
+        _ = s.set_timeouts!(2000, 2000)
+        _ = sctl.client_read_frame_tcp!(mut s)
+        ack = messages.AuthAck.new(
+          ok: true, session_id: "s-aud-spmc".to_string, gpu_index: 0_u32, gpu_name: "Audio Test GPU".to_string,
+          render_node: "".to_string, vram_quota_mb: 0_u64, vram_min_mb: 0_u64, vram_max_mb: 0_u64, vram_current_mb: 0_u64,
+          codec: frame.VideoCodec::H264, width: 1280_u16, height: 720_u16, fps: 60_u16, error: None, session_token: None
+        )
+        _ = sctl.client_write_frame_tcp!(mut s, messages.Frame.from_json_str(frame.MsgType::AuthAck, 1_u32, ack.to_json))
+        _ = sctl.client_read_frame_tcp!(mut s) # Ping
+        # Send even 4ms slices only (dropping odd 4ms slices = exact SPMC 2-viewer race!)
+        for si in 0...40
+          if (si % 2) == 0
+            ap = diag_audio.generate_sine_pcm_packet(440.0, 16000.0, 48_000_u32, 2_u8, si.to_u64 * 192_u64, 192_u64, si.to_u64 * 4_000_u64)
+            _ = sctl.client_write_frame_tcp!(mut s, messages.Frame.create(frame.MsgType::AudioPacket, (10 + si).to_u32, ap.encode))
+          end
+        end
+        v1 = messages.VideoFramePacket.new(frame_id: 1_u64, timestamp_us: 1_000_u64, encode_us: 250_u32, width: 1280_u16, height: 720_u16, codec: frame.VideoCodec::H264, is_keyframe: true, data: idr)
+        _ = sctl.client_write_frame_tcp!(mut s, messages.Frame.create(frame.MsgType::VideoFrame, 100_u32, v1.encode))
+        s.close!
+      when Err(_) then ()
+      end
+    end
+    r_spmc_opt = Some(hdiag.run_headless_diag(o_spmc, "0.1.0-dm"))
+  end
+
+  match r_spmc_opt
+  when Some(r)
+    test.eq!(r.exit_code, 0_u8) # Video probe exit_code stays 0
+    assert(r.audio_discontinuity_events >= 3_u64, "SPMC slice-drop must trigger >=3 discontinuities")
+    assert(r.audio_boundary_max_step > r.audio_intra_max_step * 2_u32, "boundary jump > 2x intra step")
+    assert(r.audio_health_status == "corrupt" || r.audio_health_status == "degraded")
+    assert(r.audio_health_status == "corrupt")
+  when None then assert(false)
+  end
+
+  # Case C: Misaligned PCM payload (odd 7 bytes) -> audio_alignment_errors >= 1, audio_health_status == "corrupt"
+  l_align = match net.TcpListener.bind("127.0.0.1", 0) when Ok(l) then l when Err(_) then assert(false); return end
+  p_align = match l_align.local_port when Ok(p) then p.to_u16 when Err(_) then assert(false); return end
+  mut o_align = hdiag.DiagOptions.defaults
+  o_align.port = p_align
+  o_align.vm_id = "vm-aud-align".to_string
+  o_align.ticket = "CANARY_AUD_ALIGN_SECRET".to_string
+  o_align.frames = 1_u32
+  o_align.timeout_ms = 2_000
+  o_align.audio_probe = true
+
+  mut r_align_opt: Option[hdiag.DiagReport] = None
+  task_scope do |sc|
+    sc.spawn(take l_align) do |srv|
+      match srv.accept!
+      when Ok((c0, _))
+        mut s = take c0
+        _ = s.set_nodelay!(true)
+        _ = s.set_timeouts!(2000, 2000)
+        _ = sctl.client_read_frame_tcp!(mut s)
+        ack = messages.AuthAck.new(
+          ok: true, session_id: "s-aud-align".to_string, gpu_index: 0_u32, gpu_name: "Audio Test GPU".to_string,
+          render_node: "".to_string, vram_quota_mb: 0_u64, vram_min_mb: 0_u64, vram_max_mb: 0_u64, vram_current_mb: 0_u64,
+          codec: frame.VideoCodec::H264, width: 1280_u16, height: 720_u16, fps: 60_u16, error: None, session_token: None
+        )
+        _ = sctl.client_write_frame_tcp!(mut s, messages.Frame.from_json_str(frame.MsgType::AuthAck, 1_u32, ack.to_json))
+        _ = sctl.client_read_frame_tcp!(mut s) # Ping
+        bad_aud = messages.AudioPacket.new(
+          codec: frame.AudioCodec::PcmS16Le, channels: 2_u8, sample_rate: 48_000_u32,
+          timestamp_us: 1_000_u64, data: [1_u8, 2_u8, 3_u8, 4_u8, 5_u8, 6_u8, 7_u8]
+        )
+        _ = sctl.client_write_frame_tcp!(mut s, messages.Frame.create(frame.MsgType::AudioPacket, 10_u32, bad_aud.encode))
+        v1 = messages.VideoFramePacket.new(frame_id: 1_u64, timestamp_us: 1_000_u64, encode_us: 250_u32, width: 1280_u16, height: 720_u16, codec: frame.VideoCodec::H264, is_keyframe: true, data: idr)
+        _ = sctl.client_write_frame_tcp!(mut s, messages.Frame.create(frame.MsgType::VideoFrame, 11_u32, v1.encode))
+        s.close!
+      when Err(_) then ()
+      end
+    end
+    r_align_opt = Some(hdiag.run_headless_diag(o_align, "0.1.0-dm"))
+  end
+
+  match r_align_opt
+  when Some(r)
+    test.eq!(r.exit_code, 0_u8)
+    assert(r.audio_alignment_errors >= 1_u64)
+    assert(r.audio_health_status == "corrupt")
+  when None then assert(false)
+  end
+
+  # Case D: Idle desktop (0 audio packets) -> audio_health_status == "idle_silence", exit_code == 0
+  l_idle = match net.TcpListener.bind("127.0.0.1", 0) when Ok(l) then l when Err(_) then assert(false); return end
+  p_idle = match l_idle.local_port when Ok(p) then p.to_u16 when Err(_) then assert(false); return end
+  mut o_idle = hdiag.DiagOptions.defaults
+  o_idle.port = p_idle
+  o_idle.vm_id = "vm-aud-idle".to_string
+  o_idle.ticket = "CANARY_AUD_IDLE_SECRET".to_string
+  o_idle.frames = 1_u32
+  o_idle.timeout_ms = 2_000
+  o_idle.audio_probe = true
+
+  mut r_idle_opt: Option[hdiag.DiagReport] = None
+  task_scope do |sc|
+    sc.spawn(take l_idle) do |srv|
+      match srv.accept!
+      when Ok((c0, _))
+        mut s = take c0
+        _ = s.set_nodelay!(true)
+        _ = s.set_timeouts!(2000, 2000)
+        _ = sctl.client_read_frame_tcp!(mut s)
+        ack = messages.AuthAck.new(
+          ok: true, session_id: "s-aud-idle".to_string, gpu_index: 0_u32, gpu_name: "Audio Test GPU".to_string,
+          render_node: "".to_string, vram_quota_mb: 0_u64, vram_min_mb: 0_u64, vram_max_mb: 0_u64, vram_current_mb: 0_u64,
+          codec: frame.VideoCodec::H264, width: 1280_u16, height: 720_u16, fps: 60_u16, error: None, session_token: None
+        )
+        _ = sctl.client_write_frame_tcp!(mut s, messages.Frame.from_json_str(frame.MsgType::AuthAck, 1_u32, ack.to_json))
+        _ = sctl.client_read_frame_tcp!(mut s) # Ping
+        v1 = messages.VideoFramePacket.new(frame_id: 1_u64, timestamp_us: 1_000_u64, encode_us: 250_u32, width: 1280_u16, height: 720_u16, codec: frame.VideoCodec::H264, is_keyframe: true, data: idr)
+        _ = sctl.client_write_frame_tcp!(mut s, messages.Frame.create(frame.MsgType::VideoFrame, 11_u32, v1.encode))
+        s.close!
+      when Err(_) then ()
+      end
+    end
+    r_idle_opt = Some(hdiag.run_headless_diag(o_idle, "0.1.0-dm"))
+  end
+
+  match r_idle_opt
+  when Some(r)
+    test.eq!(r.exit_code, 0_u8)
+    test.eq!(r.audio_packets, 0_u64)
+    assert(r.audio_codec == "none")
+    assert(r.audio_silence_only)
+    assert(r.audio_health_status == "idle_silence")
+    js = r.to_zero_pii_json
+    assert(json.valid?(js))
+    assert(!js.contains?("CANARY_AUD_IDLE_SECRET"))
+    assert(!js.contains?("vm-aud-idle"))
+    assert((json.get_str(js, "audio_health_status") ?? "".to_string) == "idle_silence")
+  when None then assert(false)
+  end
+end
+
 def main
   puts("=== InfiniGPU Client Core Headless Diagnostics (`--headless-diag`) Test Suite ===")
   test_verified_contracts_args_and_sanitizers!
   test_loopback_ok_with_probe_and_zero_pii!
   test_loopback_version_mismatch_auth_rejected_warn_and_connect_fail!
   test_loopback_mock_usb_probe_ok_and_socket_missing!
+  test_loopback_audio_probe_clean_spmc_misaligned_and_idle!
   puts("PASS: headless_diag_test")
 end
