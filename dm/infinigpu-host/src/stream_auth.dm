@@ -49,6 +49,7 @@ extern_spec("stream_io_libc")
 end
 
 const STREAM_MSG_NOSIGNAL: Int32 = 16_384_i32
+const VIDEO_WIRE_HDR_LEN: UInt64 = 42_u64
 
 pub const IDLE_KEEPALIVE_INTERVAL_MS: UInt64 = 250_u64
 
@@ -321,13 +322,13 @@ def assemble_video_wire_packet(
   when Ok(h)  then h
   when Err(_) then return Err("video frame header encode failed")
   end
-  total = 42_u64 + encoded_data.size
+  total = VIDEO_WIRE_HDR_LEN + encoded_data.size
   mut out = Array[UInt8].with_capacity(total)
   out.resize!(total)
   trusted(reason: "bulk copy 42B video frame header + Annex-B bitstream into contiguous wire buffer") do
-    ffi.memmove!(out.as_mut_ptr, hdr42.as_ptr, 42_u64)
+    ffi.memmove!(out.as_mut_ptr, hdr42.as_ptr, VIDEO_WIRE_HDR_LEN)
     if encoded_data.size > 0_u64
-      ffi.memmove!(ffi.ptr_add(out.as_mut_ptr, 42_u64), encoded_data.as_ptr, encoded_data.size)
+      ffi.memmove!(ffi.ptr_add(out.as_mut_ptr, VIDEO_WIRE_HDR_LEN), encoded_data.as_ptr, encoded_data.size)
     end
   end
   Ok(out)
@@ -345,10 +346,10 @@ pub def send_video_frame_iov_fd!(
   when Err(_) then return Err("video frame header encode failed")
   end
   if bs_len == 0_u64 || ffi.null?(bs_ptr)
-    return send_raw_ptr_fd!(fd, hdr42.as_ptr, 42_u64)
+    return send_raw_ptr_fd!(fd, hdr42.as_ptr, VIDEO_WIRE_HDR_LEN)
   end
   mut iovs: FixedArray[StreamIovec, 2] = FixedArray.filled(StreamIovec.new(iov_base: Ffi.null, iov_len: 0_u64))
-  iovs[0] = StreamIovec.new(iov_base: hdr42.as_ptr, iov_len: 42_u64)
+  iovs[0] = StreamIovec.new(iov_base: hdr42.as_ptr, iov_len: VIDEO_WIRE_HDR_LEN)
   iovs[1] = StreamIovec.new(iov_base: bs_ptr, iov_len: bs_len)
   mut mhdr = StreamMsghdr.new(
     msg_name: Ffi.null, msg_namelen: 0_u32, _pad_namelen: 0_u32,
@@ -360,12 +361,12 @@ pub def send_video_frame_iov_fd!(
   end
   return Err("tcp sendmsg failed or peer closed") if n <= 0
   written = n.to_u64
-  return Ok(Unit) if written >= 42_u64 + bs_len
-  if written < 42_u64
-    try send_raw_ptr_fd!(fd, trusted(reason: "offset within 42B hdr42") do ffi.ptr_add(hdr42.as_ptr, written) end, 42_u64 - written)
+  return Ok(Unit) if written >= VIDEO_WIRE_HDR_LEN + bs_len
+  if written < VIDEO_WIRE_HDR_LEN
+    try send_raw_ptr_fd!(fd, trusted(reason: "offset within 42B hdr42") do ffi.ptr_add(hdr42.as_ptr, written) end, VIDEO_WIRE_HDR_LEN - written)
     send_raw_ptr_fd!(fd, bs_ptr, bs_len)
   else
-    bs_off = written - 42_u64
+    bs_off = written - VIDEO_WIRE_HDR_LEN
     send_raw_ptr_fd!(fd, trusted(reason: "offset within locked bs_len") do ffi.ptr_add(bs_ptr, bs_off) end, bs_len - bs_off)
   end
 end

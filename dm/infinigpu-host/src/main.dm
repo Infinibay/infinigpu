@@ -384,14 +384,10 @@ impl HostConfig
     end
 
     HostConfig.new(
-      bind_addr: bind_addr,
-      http_bind_addr: http_bind_addr,
-      internal_bind_addr: internal_bind_addr,
-      secret: secret,
-      dev_no_auth: dev_no_auth,
-      host_vram_reserve_mb: reserve_mb,
-      self_test: self_test,
-      show_version: show_version
+      bind_addr: bind_addr, http_bind_addr: http_bind_addr,
+      internal_bind_addr: internal_bind_addr, secret: secret,
+      dev_no_auth: dev_no_auth, host_vram_reserve_mb: reserve_mb,
+      self_test: self_test, show_version: show_version
     )
   end
 end
@@ -418,13 +414,9 @@ pub def run_self_test -> Result[String, String]
   # 2. Exercise HostState + Control HTTP + Wire Protocol AuthHello/Ping/VideoFrame/CudaRpc
   mut gpus = Array[gpudisc.DiscoveredGpu].new
   gpus.push!(gpudisc.DiscoveredGpu.new(
-    gpu_index: 0_u32,
-    name: "NVIDIA RTX A5000",
-    vendor_id: vram.PCI_VENDOR_NVIDIA,
-    device_type: vram.VK_DEV_TYPE_DISCRETE,
-    pci_bus: "0000:41:00.0",
-    render_node: "/dev/dri/renderD128",
-    vram_total_mb: 24_576_u64
+    gpu_index: 0_u32, name: "NVIDIA RTX A5000", vendor_id: vram.PCI_VENDOR_NVIDIA,
+    device_type: vram.VK_DEV_TYPE_DISCRETE, pci_bus: "0000:41:00.0",
+    render_node: "/dev/dri/renderD128", vram_total_mb: 24_576_u64
   ))
   mut state = hstate.HostState.create(gpus, 512_u64, Some("selftest-secret".to_string), false)
   h_resp = chttp.dispatch_http_request("GET", "/health", Some("127.0.0.1".to_string), None, "", mut state)
@@ -437,17 +429,10 @@ pub def run_self_test -> Result[String, String]
   now_s: UInt64 = 1_750_000_000_u64
   ticket = auth_uri.sign_ticket_with_scope("selftest-secret", "vm-selftest", now_s + 300_u64, frame.TicketScope::ScopeViewer)
   hello = messages.AuthHello.new(
-    ticket: ticket,
-    client_kind: frame.ClientKind::Viewer,
-    vm_id: "vm-selftest",
-    preferred_gpu: Some(0_u32),
-    preferred_codec: Some(frame.VideoCodec::H264),
-    width: Some(1280_u16),
-    height: Some(720_u16),
-    fps: Some(60_u16),
-    vram_min_mb: Some(512_u64),
-    vram_max_mb: Some(4096_u64),
-    session_token: None
+    ticket: ticket, client_kind: frame.ClientKind::Viewer, vm_id: "vm-selftest",
+    preferred_gpu: Some(0_u32), preferred_codec: Some(frame.VideoCodec::H264),
+    width: Some(1280_u16), height: Some(720_u16), fps: Some(60_u16),
+    vram_min_mb: Some(512_u64), vram_max_mb: Some(4096_u64), session_token: None
   )
   outcome = sauth.authenticate_hello!(mut state, hello, false, now_s)
   return Err("AuthHello rejected") if !outcome.ack.ok
@@ -652,12 +637,5 @@ def main
   end
 
   mut shared_state = sync.Locked[hstate.HostState].new(take initial_state)
-  run_daemon_loops!(
-    take hprs_srv_opt,
-    http_listener,
-    stream_listener,
-    take internal_listener_opt,
-    tls_acc,
-    mut shared_state
-  )
+  run_daemon_loops!(take hprs_srv_opt, http_listener, stream_listener, take internal_listener_opt, tls_acc, mut shared_state)
 end

@@ -24,6 +24,8 @@ import src.gpu_discovery as gpudisc
 import src.stream_auth as sauth
 import src.stream_dispatch as sdisp
 import src.stream_rx as srx
+import src.stream_tx as stx
+import src.nvenc_ffi as nvenc
 import src.viewer_pipeline as vpipe
 import src.hyperion_bridge as hyp
 import src.hyperion_ctl as hctl
@@ -937,6 +939,18 @@ def test_stream_modular_helpers_and_rx_wake_pipe!
     sess: take sess
   )
   srx.run_viewer_tcp_rx_loop!(mut rx_o, mut ctrl, mut wg, mut hau0_l, mut usb_l, mut rfb_l)
+  mut tx_enc = nvenc.LiveVideoEncoder.create_for_gpu(1_u32, vram.PCI_VENDOR_AMD, "", 64_u16, 64_u16, 60_u16, frame.VideoCodec::RawBgra, 4000_u64)
+  mut tx_hfb0 = hyp.MappedHfb0.empty
+  mut tx_shared = sync.Locked[hs.HostState].new(hs.HostState.create(make_single_gpu, 512_u64, Some("sec".to_string), false))
+  mut tx_state = stx.TxLoopState.new(
+    tx_w: 64_u16, tx_h: 64_u16, last_layout_w: 64_u16, last_layout_h: 64_u16,
+    frame_iv_us: 16_666_u64, next_frame_us: 0_u64, last_sent_ms: 0_u64,
+    tx_frame_id: 0_u64, last_hprs_seq: 0_u64, tx_need_idr: false, tx_alive: true,
+    encoded_this_tick: false, tx_codec: frame.VideoCodec::RawBgra, has_live_source: false
+  )
+  stx.run_viewer_tx_tick!(mut tx_state, mut ctrl, mut wg, mut tx_enc, mut tx_hfb0, mut hau0_l, mut usb_l, mut rfb_l, mut tx_shared, "vm-mod", "", -1_i32, wr, false, false)
+  assert(!tx_state.tx_alive)
+  tx_enc.close!
   srx.close_wake_pipe!(wr, ww)
 
   # 5. Direct loopback send_auth_error_tcp!, send_auth_error_tls!, and drain_viewer_incoming_tls!

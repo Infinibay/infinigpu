@@ -20,6 +20,7 @@ import std.test as test
 import std.core.endian as endian
 import std.io.fs as fs
 import std.net as net
+import std.os.ffi as ffi
 import std.os.process as process
 import std.os.time as time
 import std.sync.mutex as mutex
@@ -40,6 +41,8 @@ import src.gpu_discovery as gpudisc
 import src.telemetry_json as telem
 import src.nvenc_abi as abi
 import src.nvenc_cuda_interop as interop
+import src.nvenc_hprs as nvhprs
+import src.hprs_seqpacket as seqp
 import src.thumbnail_png as thumb
 import src.hyperion_ctl as hctl
 import src.rfb_client as rfbc
@@ -2045,6 +2048,33 @@ def test_multivendor_vaapi_fallback_and_hybrid_routing!
   enc_out = amd_enc.encode_raw_ptr!(bgra2.as_ptr, 320_u32 * 4_u32, bgra2.size, false, true, 1000_u64)
   assert(enc_out.data.size > 16_u64 && !enc_out.used_nvenc)
   amd_enc.close!
+  # Direct coverage for extracted `hprs_seqpacket` & `nvenc_hprs` helpers
+  assert(seqp.seqpacket_bind_unix("").err?)
+  assert(seqp.seqpacket_accept_verified(-1_i32).none?)
+  assert(seqp.seqpacket_recv_with_fds(-1_i32, 64_u64).err?)
+  assert(seqp.seqpacket_connect_unix("").err?)
+  assert(seqp.seqpacket_send_with_fd(-1_i32, [1_u8].as_bytes, None).err?)
+
+  mut dummy_reg = abi.alloc_zero_buf(abi.SZ_REGISTER_RES)
+  mut dummy_slots = Array[interop.HprsImportedSlot].new
+  empty_cu = interop.empty_cuda_api
+  empty_nv = interop.empty_nvenc_api
+  r_init = nvhprs.init_cuda_dma_ring_buffers!(empty_cu, empty_nv, Ffi.null, mut dummy_reg, 64_u16, 64_u16)
+  assert(!r_init.ready)
+  assert(nvhprs.import_hprs_ext_mem_slot!(empty_cu, empty_nv, Ffi.null, mut dummy_reg, 1_u64, 0_u32, -1_i32, 64_u32, 64_u32, 256_u32, 44_i32, 0_u64, 16_384_u64).err?)
+  nvhprs.release_hprs_slots!(empty_cu, empty_nv, Ffi.null, mut dummy_slots)
+  nvhprs.destroy_nvenc_session_handles!(empty_cu, empty_nv, Ffi.null, Ffi.null, Ffi.null, Ffi.null, Ffi.null, Ffi.null, 0_u64, 0_u64, Ffi.null)
+  mut swiz_dst = abi.alloc_zero_buf(64_u64)
+  mut swiz_src = hw.generate_test_frame_bgra(4_u16, 4_u16, 1_u64)
+  nvhprs.copy_bgra_or_swizzle_rgba_to_surface!(swiz_dst.as_mut_ptr, 16_u64, swiz_src.as_ptr, 16_u64, 4_u16, 4_u16, true)
+  test.eq!(swiz_dst[0], swiz_src[2])
+  # Verify register_cuda_device_ptr! and init_nvenc_session_buffers! fail-closed null guards directly
+  assert(ffi.null?(nvhprs.register_cuda_device_ptr!(empty_nv, Ffi.null, mut dummy_reg, 64_u16, 64_u16, 0_u64, 256_u32, abi.NV_ENC_BUFFER_FORMAT_ARGB)))
+  mut d_cfg = abi.alloc_zero_buf(abi.SZ_ENC_CFG)
+  mut d_init = abi.alloc_zero_buf(abi.SZ_INIT_PARAMS)
+  assert(nvhprs.init_nvenc_session_buffers!(empty_nv, Ffi.null, 0_u8, 64_u16, 64_u16, 60_u16, 4000_u64, mut d_cfg, mut d_init).err?)
+  assert(nvhprs.open_nvenc_encode_session_ex(empty_nv, Ffi.null).err?)
+  assert(!nvhprs.pin_cuda_host_region!(empty_cu, Ffi.null, 4096_u64))
 end
 
 def main

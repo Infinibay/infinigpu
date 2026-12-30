@@ -37,6 +37,27 @@ const VK_SZ_PHYS_PROPS2: UInt64 = 840_u64
 const VK_SZ_PCI_BUS_PROPS: UInt64 = 32_u64
 const VK_SZ_MEM_PROPS: UInt64 = 520_u64
 const VK_SZ_EXT_PROP: UInt64 = 260_u64
+const VK_SZ_PTR: UInt64 = 8_u64
+const VK_SZ_MEM_HEAP: UInt64 = 16_u64
+
+const VK_APP_OFF_STYPE: Int64 = 0
+const VK_APP_OFF_API_VER: Int64 = 44
+const VK_INST_OFF_STYPE: Int64 = 0
+const VK_INST_OFF_APP_INFO: Int64 = 24
+const VK_PROPS2_OFF_STYPE: Int64 = 0
+const VK_PROPS2_OFF_PNEXT: Int64 = 8
+const VK_PROPS2_OFF_PROPS: UInt64 = 16_u64
+const VK_PROPS_OFF_VENDOR_ID: UInt64 = 8_u64
+const VK_PROPS_OFF_DEV_TYPE: UInt64 = 16_u64
+const VK_PROPS_OFF_DEV_NAME: UInt64 = 20_u64
+const VK_PCI_BUS_OFF_STYPE: Int64 = 0
+const VK_PCI_BUS_OFF_DOMAIN: UInt64 = 16_u64
+const VK_PCI_BUS_OFF_BUS: UInt64 = 20_u64
+const VK_PCI_BUS_OFF_DEVICE: UInt64 = 24_u64
+const VK_PCI_BUS_OFF_FUNC: UInt64 = 28_u64
+const VK_MEM_OFF_HEAP_COUNT: UInt64 = 260_u64
+const VK_MEM_OFF_HEAPS: UInt64 = 264_u64
+const VK_MEM_HEAP_OFF_FLAGS: UInt64 = 8_u64
 
 # Verified sysfs/Vulkan VRAM byte-to-MiB parser (`0` when unreadable; otherwise clamped to `[256, 1_048_576]` MiB).
 pub verified total def parse_sysfs_vram_mb(vram_bytes: UInt64) -> res: UInt64
@@ -396,17 +417,17 @@ def probe_single_vk_gpu(
 
   if !ffi.null?(fns.fn_get_props2) && vk_pdev_has_pci_bus_ext(fns, pdev)
     mut pci_buf = Array[UInt8].filled(VK_SZ_PCI_BUS_PROPS, 0_u8)
-    write_le32_arr!(mut pci_buf, 0, VK_STYPE_PCI_BUS_INFO_EXT)
-    write_le32_arr!(mut props_buf, 0, VK_STYPE_PHYS_DEV_PROPS2)
-    write_le64_arr!(mut props_buf, 8, ffi.ptr_to_u64(pci_buf.as_mut_ptr))
+    write_le32_arr!(mut pci_buf, VK_PCI_BUS_OFF_STYPE, VK_STYPE_PCI_BUS_INFO_EXT)
+    write_le32_arr!(mut props_buf, VK_PROPS2_OFF_STYPE, VK_STYPE_PHYS_DEV_PROPS2)
+    write_le64_arr!(mut props_buf, VK_PROPS2_OFF_PNEXT, ffi.ptr_to_u64(pci_buf.as_mut_ptr))
     trusted(reason: "vkGetPhysicalDeviceProperties2 with chained VkPhysicalDevicePCIBusInfoPropertiesEXT") do
       _ = Ffi.call[Int32](fns.fn_get_props2, pdev, props_buf.as_mut_ptr)
     end
-    props_off = 16_u64
+    props_off = VK_PROPS2_OFF_PROPS
     pb_pci = pci_buf.as_bytes
     pci_bus = format_pci_bus_bdf(
-      endian.read_le_u32(pb_pci, 16_u64), endian.read_le_u32(pb_pci, 20_u64),
-      endian.read_le_u32(pb_pci, 24_u64), endian.read_le_u32(pb_pci, 28_u64)
+      endian.read_le_u32(pb_pci, VK_PCI_BUS_OFF_DOMAIN), endian.read_le_u32(pb_pci, VK_PCI_BUS_OFF_BUS),
+      endian.read_le_u32(pb_pci, VK_PCI_BUS_OFF_DEVICE), endian.read_le_u32(pb_pci, VK_PCI_BUS_OFF_FUNC)
     )
   else
     trusted(reason: "vkGetPhysicalDeviceProperties into 824B buffer") do
@@ -415,10 +436,10 @@ def probe_single_vk_gpu(
   end
 
   pb = props_buf.as_bytes
-  vid = endian.read_le_u32(pb, props_off + 8_u64)
-  dev_ty = endian.read_le_u32(pb, props_off + 16_u64)
+  vid = endian.read_le_u32(pb, props_off + VK_PROPS_OFF_VENDOR_ID)
+  dev_ty = endian.read_le_u32(pb, props_off + VK_PROPS_OFF_DEV_TYPE)
   return None if !vk_device_is_hardware?(dev_ty)
-  raw_name = read_cstr_slice(pb, props_off + 20_u64, 256_u64)
+  raw_name = read_cstr_slice(pb, props_off + VK_PROPS_OFF_DEV_NAME, 256_u64)
   name = if raw_name.byte_len > 0 then raw_name else vendor_display_name(vid) end
 
   mut mem_buf = Array[UInt8].filled(VK_SZ_MEM_PROPS, 0_u8)
@@ -426,12 +447,12 @@ def probe_single_vk_gpu(
     _ = Ffi.call[Int32](fns.fn_get_mem, pdev, mem_buf.as_mut_ptr)
   end
   mb = mem_buf.as_bytes
-  raw_hcnt = endian.read_le_u32(mb, 260_u64)
+  raw_hcnt = endian.read_le_u32(mb, VK_MEM_OFF_HEAP_COUNT)
   hcnt = if raw_hcnt > 16_u32 then 16_u32 else raw_hcnt end
   mut vram_bytes: UInt64 = 0_u64
   for hi in 0_u32...hcnt
-    hoff = 264_u64 + hi.to_u64 * 16_u64
-    if (endian.read_le_u32(mb, hoff + 8_u64) & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) != 0_u32
+    hoff = VK_MEM_OFF_HEAPS + hi.to_u64 * VK_SZ_MEM_HEAP
+    if (endian.read_le_u32(mb, hoff + VK_MEM_HEAP_OFF_FLAGS) & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) != 0_u32
       vram_bytes += endian.read_le_u64(mb, hoff)
     end
   end
@@ -466,11 +487,11 @@ def discover_gpus_via_vulkan(drm_nodes: Array[DiscoveredGpu]) -> Array[Discovere
   end
 
   mut app_info = Array[UInt8].filled(VK_SZ_APP_INFO, 0_u8)
-  write_le32_arr!(mut app_info, 0, VK_STYPE_APP_INFO)
-  write_le32_arr!(mut app_info, 44, VK_API_VERSION_1_1)
+  write_le32_arr!(mut app_info, VK_APP_OFF_STYPE, VK_STYPE_APP_INFO)
+  write_le32_arr!(mut app_info, VK_APP_OFF_API_VER, VK_API_VERSION_1_1)
   mut inst_info = Array[UInt8].filled(VK_SZ_INST_CREATE, 0_u8)
-  write_le32_arr!(mut inst_info, 0, VK_STYPE_INST_CREATE)
-  write_le64_arr!(mut inst_info, 24, ffi.ptr_to_u64(app_info.as_ptr))
+  write_le32_arr!(mut inst_info, VK_INST_OFF_STYPE, VK_STYPE_INST_CREATE)
+  write_le64_arr!(mut inst_info, VK_INST_OFF_APP_INFO, ffi.ptr_to_u64(app_info.as_ptr))
   mut inst_out = Array[UInt8].filled(8_u64, 0_u8)
   rc = trusted(reason: "vkCreateInstance for multi-vendor GPU discovery") do
     Ffi.call[Int32](fns.fn_create_inst, inst_info.as_ptr, Ffi.null, inst_out.as_mut_ptr)
@@ -499,7 +520,7 @@ def discover_gpus_via_vulkan(drm_nodes: Array[DiscoveredGpu]) -> Array[Discovere
       lim = if got < dev_cnt then got else dev_cnt end
       mut used_drm = Array[Bool].filled(drm_nodes.size, false)
       for i in 0_u32...lim
-        p_u64 = endian.read_le_u64(pdevs_buf.as_bytes, i.to_u64 * 8_u64)
+        p_u64 = endian.read_le_u64(pdevs_buf.as_bytes, i.to_u64 * VK_SZ_PTR)
         match probe_single_vk_gpu(fns, p_u64, drm_nodes, mut used_drm)
         when Some(g) then out.push!(g)
         when None    then ()

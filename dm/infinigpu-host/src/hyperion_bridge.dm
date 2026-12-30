@@ -49,6 +49,7 @@ pub const HFB0_OFF_CURSOR_OFFSET: UInt64 = 0x68_u64
 pub const HFB0_MAX_FILE_BYTES: UInt64 = 268_435_456_u64 # 256 MiB
 
 # Named HAU0 header byte offsets
+pub const HAU0_OFF_VER: UInt64 = 0x04_u64
 pub const HAU0_OFF_FLAGS: UInt64 = 0x08_u64
 pub const HAU0_OFF_PB_SAMPLE_RATE: UInt64 = 0x10_u64
 pub const HAU0_OFF_PB_CHANNELS: UInt64 = 0x14_u64
@@ -412,7 +413,7 @@ impl MappedHau0
       return Err("mmap failed for HAU0")
     end
     magic = trusted(reason: "read HAU0 magic") do ffi.read_u32(base, 0_u64) end
-    ver = trusted(reason: "read HAU0 version") do ffi.read_u32(base, 4_u64) end
+    ver = trusted(reason: "read HAU0 version") do ffi.read_u32(base, HAU0_OFF_VER) end
     pb_off = trusted(reason: "read HAU0 pb_ring_offset") do ffi.read_u64(base, HAU0_OFF_PB_RING_OFFSET) end
     pb_sz = trusted(reason: "read HAU0 pb_ring_size") do ffi.read_u64(base, HAU0_OFF_PB_RING_SIZE) end
     pb_sr = trusted(reason: "read HAU0 pb_sample_rate") do ffi.read_u32(base, HAU0_OFF_PB_SAMPLE_RATE) end

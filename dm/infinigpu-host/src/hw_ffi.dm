@@ -55,6 +55,37 @@ pub const HAU0_MIN_RING_BYTES: UInt64 = 4096_u64
 const HDR_HFB0_MIN_BYTES: UInt64 = 0x70_u64
 const HDR_HAU0_MIN_BYTES: UInt64 = 0xE8_u64
 
+const HFB0_HDR_OFF_MAGIC: UInt64      = 0x00_u64
+const HFB0_HDR_OFF_VERSION: UInt64    = 0x04_u64
+const HFB0_HDR_OFF_WIDTH: UInt64      = 0x08_u64
+const HFB0_HDR_OFF_HEIGHT: UInt64     = 0x0C_u64
+const HFB0_HDR_OFF_STRIDE: UInt64     = 0x10_u64
+const HFB0_HDR_OFF_PIX_FMT: UInt64    = 0x14_u64
+const HFB0_HDR_OFF_BUF_COUNT: UInt64  = 0x18_u64
+const HFB0_HDR_OFF_ACTIVE_IDX: UInt64 = 0x1C_u64
+const HFB0_HDR_OFF_FRAME_SEQ: UInt64  = 0x20_u64
+const HFB0_HDR_OFF_BUF0_OFF: UInt64   = 0x28_u64
+const HFB0_HDR_OFF_BUF1_OFF: UInt64   = 0x30_u64
+const HFB0_HDR_OFF_SLOT_SIZE: UInt64  = 0x38_u64
+const HFB0_HDR_OFF_FLAGS: UInt64      = 0x50_u64
+const HFB0_HDR_OFF_CUR_SEQ: UInt64    = 0x54_u64
+const HFB0_HDR_OFF_CUR_W: UInt64      = 0x58_u64
+const HFB0_HDR_OFF_CUR_H: UInt64      = 0x5C_u64
+const HFB0_HDR_OFF_CUR_HOT_X: UInt64  = 0x60_u64
+const HFB0_HDR_OFF_CUR_HOT_Y: UInt64  = 0x64_u64
+
+const HAU0_HDR_OFF_MAGIC: UInt64      = 0x00_u64
+const HAU0_HDR_OFF_VERSION: UInt64    = 0x04_u64
+const HAU0_HDR_OFF_FLAGS: UInt64      = 0x08_u64
+const HAU0_HDR_OFF_PB_RATE: UInt64    = 0x10_u64
+const HAU0_HDR_OFF_PB_CH: UInt64      = 0x14_u64
+const HAU0_HDR_OFF_PB_OFF: UInt64     = 0x20_u64
+const HAU0_HDR_OFF_PB_SIZE: UInt64    = 0x28_u64
+const HAU0_HDR_OFF_CAP_RATE: UInt64   = 0xC0_u64
+const HAU0_HDR_OFF_CAP_CH: UInt64     = 0xC4_u64
+const HAU0_HDR_OFF_CAP_OFF: UInt64    = 0xD0_u64
+const HAU0_HDR_OFF_CAP_SIZE: UInt64   = 0xD8_u64
+
 # ============================================================================
 # Formally Verified DMA-BUF Readback, Orientation & SHM Bounds Kernels
 # ============================================================================
@@ -457,30 +488,30 @@ end
 
 pub def parse_hfb0_header(buf: Bytes) -> Result[Hfb0Header, String]
   return Err("truncated HFB0 header") if buf.size < HDR_HFB0_MIN_BYTES
-  magic = endian.read_le_u32(buf, 0x00_u64)
+  magic = endian.read_le_u32(buf, HFB0_HDR_OFF_MAGIC)
   return Err("invalid HFB0 magic") if !valid_hfb0_magic?(magic)
-  ver = endian.read_le_u32(buf, 0x04_u64)
+  ver = endian.read_le_u32(buf, HFB0_HDR_OFF_VERSION)
   return Err("unsupported HFB0 version") if ver != HFB0_VERSION
-  w = endian.read_le_u32(buf, 0x08_u64)
-  h = endian.read_le_u32(buf, 0x0C_u64)
+  w = endian.read_le_u32(buf, HFB0_HDR_OFF_WIDTH)
+  h = endian.read_le_u32(buf, HFB0_HDR_OFF_HEIGHT)
   return Err("HFB0 dimensions out of range") if w == 0_u32 || h == 0_u32 || w > 7680_u32 || h > 4320_u32
-  stride = endian.read_le_u32(buf, 0x10_u64)
+  stride = endian.read_le_u32(buf, HFB0_HDR_OFF_STRIDE)
   return Err("HFB0 stride smaller than width*4") if stride < w * 4_u32
   Ok(Hfb0Header.new(
     magic: magic, version: ver, width: w, height: h, stride: stride,
-    pixel_format: endian.read_le_u32(buf, 0x14_u64),
-    buffer_count: endian.read_le_u32(buf, 0x18_u64),
-    active_index: endian.read_le_u32(buf, 0x1C_u64),
-    frame_seq: endian.read_le_u64(buf, 0x20_u64),
-    buf0_offset: endian.read_le_u64(buf, 0x28_u64),
-    buf1_offset: endian.read_le_u64(buf, 0x30_u64),
-    slot_size: endian.read_le_u64(buf, 0x38_u64),
-    flags: endian.read_le_u32(buf, 0x50_u64),
-    cursor_seq: endian.read_le_u32(buf, 0x54_u64),
-    cursor_w: endian.read_le_u32(buf, 0x58_u64),
-    cursor_h: endian.read_le_u32(buf, 0x5C_u64),
-    cursor_hot_x: endian.read_le_u32(buf, 0x60_u64),
-    cursor_hot_y: endian.read_le_u32(buf, 0x64_u64)
+    pixel_format: endian.read_le_u32(buf, HFB0_HDR_OFF_PIX_FMT),
+    buffer_count: endian.read_le_u32(buf, HFB0_HDR_OFF_BUF_COUNT),
+    active_index: endian.read_le_u32(buf, HFB0_HDR_OFF_ACTIVE_IDX),
+    frame_seq: endian.read_le_u64(buf, HFB0_HDR_OFF_FRAME_SEQ),
+    buf0_offset: endian.read_le_u64(buf, HFB0_HDR_OFF_BUF0_OFF),
+    buf1_offset: endian.read_le_u64(buf, HFB0_HDR_OFF_BUF1_OFF),
+    slot_size: endian.read_le_u64(buf, HFB0_HDR_OFF_SLOT_SIZE),
+    flags: endian.read_le_u32(buf, HFB0_HDR_OFF_FLAGS),
+    cursor_seq: endian.read_le_u32(buf, HFB0_HDR_OFF_CUR_SEQ),
+    cursor_w: endian.read_le_u32(buf, HFB0_HDR_OFF_CUR_W),
+    cursor_h: endian.read_le_u32(buf, HFB0_HDR_OFF_CUR_H),
+    cursor_hot_x: endian.read_le_u32(buf, HFB0_HDR_OFF_CUR_HOT_X),
+    cursor_hot_y: endian.read_le_u32(buf, HFB0_HDR_OFF_CUR_HOT_Y)
   ))
 end
 
@@ -501,23 +532,23 @@ end
 
 pub def parse_hau0_header(buf: Bytes) -> Result[Hau0Header, String]
   return Err("truncated HAU0 header") if buf.size < HDR_HAU0_MIN_BYTES
-  magic = endian.read_le_u32(buf, 0x00_u64)
+  magic = endian.read_le_u32(buf, HAU0_HDR_OFF_MAGIC)
   return Err("invalid HAU0 magic") if !valid_hau0_magic?(magic)
-  ver = endian.read_le_u32(buf, 0x04_u64)
+  ver = endian.read_le_u32(buf, HAU0_HDR_OFF_VERSION)
   return Err("unsupported HAU0 version") if ver != HAU0_VERSION
-  pb_size = endian.read_le_u64(buf, 0x28_u64)
+  pb_size = endian.read_le_u64(buf, HAU0_HDR_OFF_PB_SIZE)
   return Err("HAU0 playback ring too small") if pb_size < HAU0_MIN_RING_BYTES
   Ok(Hau0Header.new(
     magic: magic, version: ver,
-    flags: endian.read_le_u32(buf, 0x08_u64),
-    pb_sample_rate: endian.read_le_u32(buf, 0x10_u64),
-    pb_channels: endian.read_le_u32(buf, 0x14_u64),
-    pb_ring_offset: endian.read_le_u64(buf, 0x20_u64),
+    flags: endian.read_le_u32(buf, HAU0_HDR_OFF_FLAGS),
+    pb_sample_rate: endian.read_le_u32(buf, HAU0_HDR_OFF_PB_RATE),
+    pb_channels: endian.read_le_u32(buf, HAU0_HDR_OFF_PB_CH),
+    pb_ring_offset: endian.read_le_u64(buf, HAU0_HDR_OFF_PB_OFF),
     pb_ring_size: pb_size,
-    cap_sample_rate: endian.read_le_u32(buf, 0xC0_u64),
-    cap_channels: endian.read_le_u32(buf, 0xC4_u64),
-    cap_ring_offset: endian.read_le_u64(buf, 0xD0_u64),
-    cap_ring_size: endian.read_le_u64(buf, 0xD8_u64)
+    cap_sample_rate: endian.read_le_u32(buf, HAU0_HDR_OFF_CAP_RATE),
+    cap_channels: endian.read_le_u32(buf, HAU0_HDR_OFF_CAP_CH),
+    cap_ring_offset: endian.read_le_u64(buf, HAU0_HDR_OFF_CAP_OFF),
+    cap_ring_size: endian.read_le_u64(buf, HAU0_HDR_OFF_CAP_SIZE)
   ))
 end
 

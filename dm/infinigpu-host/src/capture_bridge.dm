@@ -7,42 +7,13 @@
 module InfiniGpuHostCaptureBridge
 
 import std.core.endian as endian
-import std.os.ffi as ffi
 import std.os.sys as sys
 import std.os.time as time
 import infinigpu_proto.debug_trace as dtrace
 import abr_arbiter as arb
 import telemetry_json as telem
 import host_state as hstate
-
-const POSIX_AF_UNIX: Int32 = 1_i32
-const POSIX_SOCK_SEQPACKET: Int32 = 5_i32
-const POSIX_SOCK_NONBLOCK: Int32 = 2048_i32
-const POSIX_SOCK_CLOEXEC: Int32 = 524_288_i32
-const POSIX_SOL_SOCKET: Int32 = 1_i32
-const POSIX_SO_PEERCRED: Int32 = 17_i32
-const POSIX_SCM_RIGHTS: Int32 = 1_i32
-const POSIX_MSG_NOSIGNAL: Int32 = 16_384_i32
-const POSIX_MSG_CMSG_CLOEXEC: Int32 = 1_073_741_824_i32
-
-#[repr(C)]
-struct PosixIovec
-  iov_base: RawPtr
-  iov_len: Size
-end
-
-#[repr(C)]
-struct PosixMsghdr
-  msg_name: RawPtr
-  msg_namelen: UInt32
-  _pad_namelen: UInt32
-  msg_iov: RawPtr
-  msg_iovlen: Size
-  msg_control: RawPtr
-  msg_controllen: Size
-  msg_flags: Int32
-  _pad_flags: Int32
-end
+import hprs_seqpacket as seqp
 
 #[repr(C)]
 struct CapPollFd
@@ -52,21 +23,10 @@ struct CapPollFd
 end
 
 extern_spec("cap_libc")
-  def c_socket(domain: Int32, stype: Int32, protocol: Int32) -> Int32 as "socket"
-  def c_bind(fd: Int32, addr: RawPtr, addrlen: UInt32) -> Int32 as "bind"
-  def c_chmod(path: ffi.CStr, mode: UInt32) -> Int32 as "chmod"
-  def c_listen(fd: Int32, backlog: Int32) -> Int32 as "listen"
-  def c_accept4(fd: Int32, addr: RawPtr, addrlen: RawPtr, flags: Int32) -> Int32 as "accept4"
-  def c_connect(fd: Int32, addr: RawPtr, addrlen: UInt32) -> Int32 as "connect"
-  def c_getsockopt(fd: Int32, level: Int32, optname: Int32, optval: RawPtr, optlen: RawPtr) -> Int32 as "getsockopt"
-  def c_geteuid -> UInt32 as "geteuid"
   def c_send(fd: Int32, buf: RawPtr, len: Size, flags: Int32) -> Int64 as "send"
-  def c_sendmsg(fd: Int32, msg: RawPtr, flags: Int32) -> Int64 as "sendmsg"
-  def c_recvmsg(fd: Int32, msg: RawPtr, flags: Int32) -> Int64 as "recvmsg"
   def c_poll(fds: RawPtr, nfds: UInt64, timeout_ms: Int32) -> Int32 as "poll"
   def c_write(fd: Int32, buf: RawPtr, len: Size) -> Int64 as "write"
   def c_close(fd: Int32) -> Int32 as "close"
-  def c_unlink(path: ffi.CStr) -> Int32 as "unlink"
 end
 
 # Exact HPRS wire constants & named field offsets (matched byte-for-byte with `helios-host/present_ipc.dm`)
@@ -102,6 +62,15 @@ const HPRS_PS_OFF_SURFACE_ID: UInt64 = 16_u64
 const HPRS_PS_OFF_IMAGE_IDX: UInt64 = 24_u64
 const HPRS_PS_OFF_PRESENT_ID: UInt64 = 48_u64
 const HPRS_PS_OFF_SUBMIT_NS: UInt64 = 56_u64
+const HPRS_UNREG_OFF_SURFACE_ID: UInt64 = 16_u64
+
+const HPRS_ACK_OFF_STATUS: UInt64 = 6_u64
+const HPRS_ACK_OFF_SURFACE_ID: UInt64 = 8_u64
+const HPRS_ACK_OFF_IMAGE_IDX: UInt64 = 16_u64
+const HPRS_ACK_OFF_QUEUE_DEPTH: UInt64 = 20_u64
+const HPRS_ACK_OFF_PRESENT_ID: UInt64 = 24_u64
+const HPRS_ACK_OFF_COMPLETE_NS: UInt64 = 32_u64
+const HPRS_ACK_OFF_REFRESH_MHZ: UInt64 = 40_u64
 
 # ============================================================================
 # Formally Verified HPRS & CMSG Bounds Contracts
@@ -180,108 +149,6 @@ def put_le_u64!(mut dst: Array[UInt8], off: UInt64, v: UInt64)
   o = off.to_i64
   dst[o] = b[0]; dst[o + 1] = b[1]; dst[o + 2] = b[2]; dst[o + 3] = b[3]
   dst[o + 4] = b[4]; dst[o + 5] = b[5]; dst[o + 6] = b[6]; dst[o + 7] = b[7]
-end
-
-def build_sockaddr_un(path: StrView) -> Result[Array[UInt8], String]
-  n = path.byte_len
-  return Err("AF_UNIX path empty or >= 108 bytes") if n == 0 || n >= 108
-  mut addr = Array[UInt8].with_capacity(110_u64)
-  addr.resize!(110_u64)
-  put_le_u16!(mut addr, 0_u64, POSIX_AF_UNIX.to_u16)
-  for i in 0...n
-    addr[2 + i] = path[i]
-  end
-  Ok(addr)
-end
-
-def seqpacket_bind_pure(path: StrView) -> Result[Int32, String]
-  addr = try build_sockaddr_un(path)
-  owned = path.to_string
-  trusted(reason: "unlink stale Unix socket path before bind") do _ = cap_libc.c_unlink(owned.as_cstr) end
-  fd = trusted(reason: "socket(AF_UNIX, SOCK_SEQPACKET|SOCK_CLOEXEC|SOCK_NONBLOCK, 0)") do
-    cap_libc.c_socket(POSIX_AF_UNIX, POSIX_SOCK_SEQPACKET | POSIX_SOCK_CLOEXEC | POSIX_SOCK_NONBLOCK, 0_i32)
-  end
-  return Err("socket(SOCK_SEQPACKET) failed") if fd < 0_i32
-  rc_b = trusted(reason: "bind SOCK_SEQPACKET to validated 110B sockaddr_un") do
-    cap_libc.c_bind(fd, addr.as_ptr, 110_u32)
-  end
-  if rc_b != 0_i32
-    trusted(reason: "close fd after bind error") do _ = cap_libc.c_close(fd) end
-    return Err("bind(#{owned}) failed")
-  end
-  trusted(reason: "chmod 0660 on HPRS socket") do _ = cap_libc.c_chmod(owned.as_cstr, 432_u32) end
-  rc_l = trusted(reason: "listen on bound SOCK_SEQPACKET fd") do cap_libc.c_listen(fd, 16_i32) end
-  if rc_l != 0_i32
-    trusted(reason: "close fd after listen error") do _ = cap_libc.c_close(fd) end
-    return Err("listen(#{owned}) failed")
-  end
-  Ok(fd)
-end
-
-def seqpacket_accept_verified(listen_fd: Int32) -> Option[Int32]
-  return None if listen_fd < 0_i32
-  cfd = trusted(reason: "non-blocking accept4 on HPRS listener") do
-    cap_libc.c_accept4(listen_fd, Ffi.null, Ffi.null, POSIX_SOCK_CLOEXEC | POSIX_SOCK_NONBLOCK)
-  end
-  return None if cfd < 0_i32
-  mut cred: FixedArray[UInt32, 3] = FixedArray.filled(0xFFFF_FFFF_u32)
-  mut clen: FixedArray[UInt32, 1] = FixedArray.filled(12_u32)
-  rc = trusted(reason: "getsockopt(SO_PEERCRED) writes 12B ucred into stack array") do
-    cap_libc.c_getsockopt(cfd, POSIX_SOL_SOCKET, POSIX_SO_PEERCRED, cred.as_mut_ptr, clen.as_mut_ptr)
-  end
-  my_uid = trusted(reason: "geteuid returns current effective uid") do cap_libc.c_geteuid end
-  if rc != 0_i32 || (cred[1] != 0_u32 && cred[1] != my_uid)
-    trusted(reason: "close unauthorized SO_PEERCRED peer") do _ = cap_libc.c_close(cfd) end
-    return None
-  end
-  Some(cfd)
-end
-
-def seqpacket_recv_with_fds(sock_fd: Int32, max_bytes: UInt64) -> Result[(Array[UInt8], Array[Int32]), String]
-  return Err("invalid fd") if sock_fd < 0_i32
-  mut buf = Array[UInt8].with_capacity(max_bytes)
-  buf.resize!(max_bytes)
-  mut cmsg: FixedArray[UInt64, 16] = FixedArray.filled(0_u64)
-  mut iov = PosixIovec.new(iov_base: buf.as_mut_ptr, iov_len: max_bytes)
-  mut hdr = PosixMsghdr.new(
-    msg_name: Ffi.null, msg_namelen: 0_u32, _pad_namelen: 0_u32,
-    msg_iov: Mem.addr_of(mut iov), msg_iovlen: 1_u64,
-    msg_control: cmsg.as_mut_ptr, msg_controllen: 128_u64,
-    msg_flags: 0_i32, _pad_flags: 0_i32
-  )
-  n = trusted(reason: "recvmsg(MSG_CMSG_CLOEXEC) into sized buf and 128B aligned cmsg buffer") do
-    cap_libc.c_recvmsg(sock_fd, Mem.addr_of(mut hdr), POSIX_MSG_CMSG_CLOEXEC)
-  end
-  return Err("recvmsg failed or closed: n=#{n}") if n <= 0
-
-  mut out = Array[UInt8].with_capacity(n.to_u64)
-  for i in 0...n
-    out.push!(buf[i])
-  end
-  mut fds = Array[Int32].new
-  ctl_len = hdr.msg_controllen
-  if ctl_len >= 16_u64 && ctl_len <= 128_u64
-    mut c_off: UInt64 = 0_u64
-    while c_off + 16_u64 <= ctl_len
-      clen = trusted(reason: "read cmsghdr.cmsg_len within ctl_len") do ffi.read_u64(cmsg.as_ptr, c_off) end
-      clevel = trusted(reason: "read cmsghdr.cmsg_level") do ffi.read_u32(cmsg.as_ptr, c_off + 8_u64).to_i32 end
-      ctype = trusted(reason: "read cmsghdr.cmsg_type") do ffi.read_u32(cmsg.as_ptr, c_off + 12_u64).to_i32 end
-      break if clen < 16_u64 || c_off + clen > ctl_len
-      if clevel == POSIX_SOL_SOCKET && ctype == POSIX_SCM_RIGHTS
-        nfds = (clen - 16_u64) / 4_u64
-        for fi in 0...nfds.to_i64
-          rfd = trusted(reason: "read SCM_RIGHTS fd within cmsg payload") do
-            ffi.read_u32(cmsg.as_ptr, c_off + 16_u64 + fi.to_u64 * 4_u64).to_i32
-          end
-          fds.push!(rfd)
-        end
-      end
-      step = cmsg_align_8(clen)
-      break if step == 0_u64
-      c_off += step
-    end
-  end
-  Ok((out, fds))
 end
 
 # ============================================================================
@@ -424,7 +291,7 @@ end
 
 impl HprsServer
   pub def bind(sock_path: StrView) -> Result[HprsServer, String]
-    fd = try seqpacket_bind_pure(sock_path)
+    fd = try seqp.seqpacket_bind_unix(sock_path)
     Ok(HprsServer.new(
       listen_fd: fd, sock_path: sock_path.to_string,
       debug_flags: dtrace.load_debug_flags_from_env,
@@ -436,7 +303,7 @@ impl HprsServer
   end
 
   pub def active? -> Bool = @listen_fd >= 0_i32
-  pub def try_accept_peer -> Option[Int32] = seqpacket_accept_verified(@listen_fd)
+  pub def try_accept_peer -> Option[Int32] = seqp.seqpacket_accept_verified(@listen_fd)
 
   pub def wait_events!(timeout_ms: Int32) -> Int32
     return -1_i32 if @listen_fd < 0_i32
@@ -550,13 +417,13 @@ impl HprsServer
       encode_complete_ns: now_ns, target_refresh_mhz: 60_000_u32
     ))
     _ = trusted(reason: "send 48B HPRS PresentAck reply") do
-      cap_libc.c_send(peer_fd, wire.as_ptr, wire.size, POSIX_MSG_NOSIGNAL)
+      cap_libc.c_send(peer_fd, wire.as_ptr, wire.size, seqp.POSIX_MSG_NOSIGNAL)
     end
     Ok(HPRS_MSG_PRESENT_SLOT)
   end
 
   def handle_unregister_msg!(payload: Bytes, mut tl: telem.HeliosPresentTelemetry) -> Result[UInt16, String]
-    surf_id = endian.read_le_u64(payload, 16_u64)
+    surf_id = endian.read_le_u64(payload, HPRS_UNREG_OFF_SURFACE_ID)
     @pending_clear_surface = surf_id
     mut kept = Array[HprsSurfaceEntry].new
     for si in 0...@surfaces.size.to_i64
@@ -586,7 +453,7 @@ impl HprsServer
   ) -> Result[UInt16, String]
     @pending_present_idx = -1
     @pending_clear_surface = 0_u64
-    (payload, fds) = try seqpacket_recv_with_fds(peer_fd, 512_u64)
+    (payload, fds) = try seqp.seqpacket_recv_with_fds(peer_fd, 512_u64)
     return Err("HPRS packet too short") if payload.size < 8_u64
     mtype = endian.read_le_u16(payload.as_bytes, HPRS_OFF_MSG_TYPE)
     if mtype == HPRS_MSG_REGISTER_SWAPCHAIN_IMAGE
@@ -688,62 +555,26 @@ impl HprsServer
 end
 
 pub def hprs_client_connect(sock_path: StrView) -> Result[Int32, String]
-  addr = try build_sockaddr_un(sock_path)
-  fd = trusted(reason: "socket(AF_UNIX, SOCK_SEQPACKET|SOCK_CLOEXEC, 0)") do
-    cap_libc.c_socket(POSIX_AF_UNIX, POSIX_SOCK_SEQPACKET | POSIX_SOCK_CLOEXEC, 0_i32)
-  end
-  return Err("socket failed") if fd < 0_i32
-  rc = trusted(reason: "connect SOCK_SEQPACKET to validated sockaddr_un") do
-    cap_libc.c_connect(fd, addr.as_ptr, 110_u32)
-  end
-  if rc != 0_i32
-    trusted(reason: "close fd after connect failure") do _ = cap_libc.c_close(fd) end
-    return Err("HPRS connect failed")
-  end
-  Ok(fd)
+  seqp.seqpacket_connect_unix(sock_path)
 end
 
 pub def hprs_client_send_with_fd(sock_fd: Int32, payload: Bytes, opt_fd: Option[Int32]) -> Result[Int64, String]
-  n = match opt_fd
-  when Some(pass_fd)
-    mut cmsg: FixedArray[UInt64, 4] = FixedArray.filled(0_u64)
-    trusted(reason: "populate 24B SCM_RIGHTS cmsghdr for 1 fd") do
-      ffi.write_u64!(cmsg.as_mut_ptr, 0_u64, 20_u64)
-      ffi.write_u32!(cmsg.as_mut_ptr, 8_u64, POSIX_SOL_SOCKET.to_u32)
-      ffi.write_u32!(cmsg.as_mut_ptr, 12_u64, POSIX_SCM_RIGHTS.to_u32)
-      ffi.write_u32!(cmsg.as_mut_ptr, 16_u64, pass_fd.to_u32)
-    end
-    mut iov = PosixIovec.new(iov_base: payload.as_ptr, iov_len: payload.size)
-    mut hdr = PosixMsghdr.new(
-      msg_name: Ffi.null, msg_namelen: 0_u32, _pad_namelen: 0_u32,
-      msg_iov: Mem.addr_of(mut iov), msg_iovlen: 1_u64,
-      msg_control: cmsg.as_mut_ptr, msg_controllen: 24_u64,
-      msg_flags: 0_i32, _pad_flags: 0_i32
-    )
-    trusted(reason: "sendmsg HPRS packet with 1 SCM_RIGHTS fd") do
-      cap_libc.c_sendmsg(sock_fd, Mem.addr_of(mut hdr), POSIX_MSG_NOSIGNAL)
-    end
-  when None
-    trusted(reason: "send HPRS packet without fds") do
-      cap_libc.c_send(sock_fd, payload.as_ptr, payload.size, POSIX_MSG_NOSIGNAL)
-    end
-  end
-  if n >= 0 then Ok(n) else Err("HPRS send failed: rc=#{n}") end
+  seqp.seqpacket_send_with_fd(sock_fd, payload, opt_fd)
 end
 
 pub def hprs_client_recv_ack(sock_fd: Int32) -> Result[HprsPresentAckMsg, String]
-  (bytes, _fds) = try seqpacket_recv_with_fds(sock_fd, 64_u64)
+  (bytes, _fds) = try seqp.seqpacket_recv_with_fds(sock_fd, 64_u64)
   return Err("truncated HPRS PresentAck") if bytes.size < 48_u64
   b = bytes.as_bytes
-  return Err("bad PresentAck magic") if !hprs_magic_ok?(endian.read_le_u32(b, 0_u64))
+  return Err("bad PresentAck magic") if !hprs_magic_ok?(endian.read_le_u32(b, HPRS_OFF_MAGIC))
   Ok(HprsPresentAckMsg.new(
-    status: endian.read_le_u16(b, 6_u64),
-    surface_id: endian.read_le_u64(b, 8_u64),
-    image_index: endian.read_le_u32(b, 16_u64),
-    encoder_queue_depth: endian.read_le_u32(b, 20_u64),
-    present_id: endian.read_le_u64(b, 24_u64),
-    encode_complete_ns: endian.read_le_u64(b, 32_u64),
-    target_refresh_mhz: endian.read_le_u32(b, 40_u64)
+    status: endian.read_le_u16(b, HPRS_ACK_OFF_STATUS),
+    surface_id: endian.read_le_u64(b, HPRS_ACK_OFF_SURFACE_ID),
+    image_index: endian.read_le_u32(b, HPRS_ACK_OFF_IMAGE_IDX),
+    encoder_queue_depth: endian.read_le_u32(b, HPRS_ACK_OFF_QUEUE_DEPTH),
+    present_id: endian.read_le_u64(b, HPRS_ACK_OFF_PRESENT_ID),
+    encode_complete_ns: endian.read_le_u64(b, HPRS_ACK_OFF_COMPLETE_NS),
+    target_refresh_mhz: endian.read_le_u32(b, HPRS_ACK_OFF_REFRESH_MHZ)
   ))
 end
 
