@@ -5,11 +5,11 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/Infinibay/infinigpu/releases/tag/v0.1.7"><img src="https://img.shields.io/badge/Release-v0.1.7-0284c7?style=flat-square" alt="Release v0.1.7" /></a>
-  <img src="https://img.shields.io/badge/Language-Rust-ea580c?style=flat-square" alt="Rust" />
+  <a href="https://github.com/Infinibay/infinigpu/releases/tag/v0.2.1"><img src="https://img.shields.io/badge/Release-v0.2.1-0284c7?style=flat-square" alt="Release v0.2.1" /></a>
+  <img src="https://img.shields.io/badge/Language-Demantoid-06b6d4?style=flat-square" alt="Demantoid" />
   <img src="https://img.shields.io/badge/Platforms-Windows%20%C2%B7%20macOS%20%C2%B7%20Linux-06b6d4?style=flat-square" alt="Windows macOS Linux" />
-  <img src="https://img.shields.io/badge/Tests-259%2F259%20PASS-10b981?style=flat-square" alt="259 Tests Passing" />
-  <a href="https://github.com/Infinibay/Infinibay"><img src="https://img.shields.io/badge/Part%20of-Infinibay%20v0.1.8-6366f1?style=flat-square" alt="Part of Infinibay" /></a>
+  <img src="https://img.shields.io/badge/dm%20verify-201%2F201%20Theorems-10b981?style=flat-square" alt="201 Verified Theorems" />
+  <a href="https://github.com/Infinibay/Infinibay"><img src="https://img.shields.io/badge/Part%20of-Infinibay%20v0.2.1-6366f1?style=flat-square" alt="Part of Infinibay" /></a>
   <img src="https://img.shields.io/badge/License-AGPL--3.0--or--later-334155?style=flat-square" alt="License AGPL-3.0" />
 </p>
 
@@ -19,7 +19,7 @@ Hardware GPU streaming engine (`infinigpu-host`) and native multiplatform 60 FPS
 
 Supports hardware-accelerated encoding across **NVIDIA NVENC**, **AMD & Intel VA-API**, and automatic low-latency **`libx264`** software fallback, with bidirectional audio/mic, USB 3.0 redirection (`usbredir`), clipboard sync, drag-and-drop uploads, 9p shared folders, and 1-click `infinibay://connect` links.
 
-## Download Infinibay Client (`v0.1.7`)
+## Download Infinibay Client (`v0.2.1`)
 
 | Platform | Package | Direct Download |
 | :--- | :--- | :--- |
@@ -31,18 +31,18 @@ Supports hardware-accelerated encoding across **NVIDIA NVENC**, **AMD & Intel VA
 <p align="center">
   <img src="./docs/assets/employee-workspace.jpg" alt="1-Click InfiniGPU Launch from Infinibay /workspace" width="92%" />
   <br />
-  <sub><em>1-click desktop launch via <code>infinibay://connect</code> links from the Infinibay <code>/workspace</code> portal directly into the native Rust viewer.</em></sub>
+  <sub><em>1-click desktop launch via <code>infinibay://connect</code> links from the Infinibay <code>/workspace</code> portal directly into the native Demantoid viewer.</em></sub>
 </p>
 
-## Components
+## Components (Pure Demantoid `dm/`)
 
-| Crate | Binary / Artifact | Role |
+| Package | Binary / Artifact | Role |
 | :--- | :--- | :--- |
-| `crates/infinigpu-host` | `infinigpu-host` | Host-side DMA-BUF / HFB0 / Helios capture, NVENC / VA-API / `libx264` encoding, audio/mic, USB redirection, and Vulkan/CUDA RPC server |
-| `crates/infinigpu-client` | `infinigpu-client` (`infinibay-client` on Linux) | **Infinibay Client** — native low-latency desktop viewer & launcher (GPUI + winit fallback) |
-| `crates/infinigpu-proto` | Library | Wire protocol, TLS (`rustls`), HMAC ticket auth, and URI parser (`infinibay://connect?...` + legacy `infinigpu://...`) |
-| `crates/infinigpu-vk-icd` | Vulkan ICD | Guest Vulkan pass-through ICD |
-| `crates/infinigpu-cuda-proxy` | CUDA proxy | Guest CUDA forwarding library |
+| `dm/infinigpu-host` | `infinigpu-host` | Host-side DMA-BUF / HFB0 / Helios persistent-desktop (`0xFFFF_0001`) capture, NVENC / VA-API / `libx264` encoding, Opus audio/mic, USB 3.0 redirection, and privacy thumbnails |
+| `dm/infinigpu-client` | `infinigpu-client` (`infinibay-client` on Linux) | **Infinibay Client** — native low-latency 60 FPS desktop viewer, HUD bitrate/FPS telemetry, and headless diagnostic CLI (`infinigpu-diag`) |
+| `dm/infinigpu-proto` | Library | Formally verified wire protocol (`RFC-0001`), TLS 1.3, HMAC ticket auth, and URI parser (`infinibay://connect?...` + legacy `infinigpu://...`) |
+
+See [`docs/RFC-0001-STREAMING-PROTOCOL.md`](./docs/RFC-0001-STREAMING-PROTOCOL.md) for the canonical wire protocol specification.
 
 ## URI Schemes & Connection Files
 
