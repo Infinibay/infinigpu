@@ -17,6 +17,8 @@ import hyperion_bridge as hyp
 import diag_probe as dprobe
 import thumbnail_privacy as priv
 import thumbnail_png as thumb
+import telemetry_json as telem
+import nvenc_hprs as nv_hprs
 
 pub const MAX_HTTP_HEADERS: Int64 = 64
 pub const MAX_HEADER_LINE_LEN: Int64 = 8192
@@ -105,7 +107,11 @@ def forbidden_resp -> ControlHttpResponse
   ControlHttpResponse.json_resp(403, "403 Forbidden", r#"{"error":"control plane access denied"}"#)
 end
 
-def handle_vm_thumbnail_req(vm_id: StrView, req_body: StrView, hprs_active: Bool) -> ControlHttpResponse
+def hprs_vk_format_is_rgba?(vk_fmt: Int32) -> Bool
+  vk_fmt == 37_i32 || vk_fmt == 43_i32
+end
+
+def handle_vm_thumbnail_req(vm_id: StrView, req_body: StrView, hprs_active: Bool, hprs_opt: Option[telem.HprsLatestPresent]) -> ControlHttpResponse
   if req_body.byte_len > 0 && !json.valid?(req_body)
     return ControlHttpResponse.json_resp(400, "400 Bad Request", json_error_body("invalid JSON body"))
   end
@@ -132,6 +138,29 @@ def handle_vm_thumbnail_req(vm_id: StrView, req_body: StrView, hprs_active: Bool
     when None        then ()
     end
     explicit_shm = json.get_str(req_body, "shm_path")
+  end
+  # When Helios HPRS scanout (0xFFFF_0001) is active and caller did not pin an explicit HFB0 shm_path,
+  # read back the live HPRS surface first (UEFI GOP HFB0 stops updating once WDDM/Helios owns scanout!).
+  if explicit_shm.none?
+    match hprs_opt
+    when Some(hp)
+      if hp.dmabuf_fd >= 0_i32 && hp.width > 0_u32 && hp.height > 0_u32 && hp.width <= 7680_u32 && hp.height <= 4320_u32
+        match nv_hprs.readback_hprs_linear_pixels(hp.dmabuf_fd, hp.width, hp.height, hp.stride, hp.offset, hp.allocation_size)
+        when Ok(pixels)
+          is_rgba = hprs_vk_format_is_rgba?(hp.vk_format)
+          match thumb.render_thumbnail_png_with_privacy(pixels.as_bytes, hp.width.to_u16, hp.height.to_u16, is_rgba, req_w, req_h, mode, windows_opt, true)
+          when Ok((png_bytes, applied))
+            return ControlHttpResponse.png_resp(png_bytes, hp.present_seq, priv.privacy_applied_header(applied))
+          when Err(_)
+            ()
+          end
+        when Err(_)
+          ()
+        end
+      end
+    when None
+      ()
+    end
   end
   fb_dir = os.env_or("INFINIBAY_HYPERION_FB_DIR", "/dev/shm/hyperion")
   shm_candidate = explicit_shm ?? "#{fb_dir}/#{vm_id}.fb"
@@ -293,7 +322,8 @@ pub def dispatch_http_request(
     when Some(vm_id)
       return forbidden_resp if !hs.is_control_plane_authorized?(peer_ip, provided_secret, state.secret)
       hprs_act = state.hprs_present_lease_active?(vm_id, time.now_ms.to_u64)
-      return handle_vm_thumbnail_req(vm_id, req_body, hprs_act)
+      hprs_opt = state.latest_hprs_present(vm_id, 0_u64)
+      return handle_vm_thumbnail_req(vm_id, req_body, hprs_act, hprs_opt)
     when None
       ()
     end

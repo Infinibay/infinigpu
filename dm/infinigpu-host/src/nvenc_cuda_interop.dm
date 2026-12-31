@@ -74,6 +74,7 @@ pub struct CudaApiTable
   fn_host_register: RawPtr
   fn_host_unregister: RawPtr
   fn_memcpy_2d_async: RawPtr
+  fn_memcpy_dtoh: RawPtr
   fn_stream_create: RawPtr
   fn_stream_sync: RawPtr
   fn_stream_destroy: RawPtr
@@ -112,7 +113,7 @@ pub def empty_cuda_api -> CudaApiTable
     fn_init: Ffi.null, fn_dev_cnt: Ffi.null, fn_dev_get: Ffi.null,
     fn_pri_ret: Ffi.null, fn_pri_rel: Ffi.null, fn_ctx_push: Ffi.null, fn_ctx_pop: Ffi.null,
     fn_mem_alloc_pitch: Ffi.null, fn_mem_free: Ffi.null, fn_host_register: Ffi.null, fn_host_unregister: Ffi.null,
-    fn_memcpy_2d_async: Ffi.null, fn_stream_create: Ffi.null, fn_stream_sync: Ffi.null, fn_stream_destroy: Ffi.null,
+    fn_memcpy_2d_async: Ffi.null, fn_memcpy_dtoh: Ffi.null, fn_stream_create: Ffi.null, fn_stream_sync: Ffi.null, fn_stream_destroy: Ffi.null,
     fn_import_ext_mem: Ffi.null, fn_destroy_ext_mem: Ffi.null, fn_ext_mem_get_buf: Ffi.null,
     fn_ext_mem_get_mip: Ffi.null, fn_mip_get_level: Ffi.null, fn_mip_destroy: Ffi.null
   )
@@ -140,6 +141,15 @@ def read_vtable_ptr(fn_list: Array[UInt8], off: UInt64) -> RawPtr
   trusted(reason: "read function pointer from 2552B NV_ENCODE_API_FUNCTION_LIST") do
     ffi.u64_to_ptr(ffi.read_u64(fn_list.as_ptr, off))
   end
+end
+
+pub def dlopen_cuda_only -> Result[RawPtr, String]
+  cuda_so = "libcuda.so.1"
+  cuda_lib = trusted(reason: "dlopen libcuda.so.1 lazily for HPRS surface readback") do
+    nvenc_dl.c_dlopen(cuda_so.as_cstr, RTLD_LAZY_LOCAL)
+  end
+  return Err("libcuda.so.1 unavailable") if ffi.null?(cuda_lib)
+  Ok(cuda_lib)
 end
 
 pub def dlopen_cuda_and_nvenc -> Result[(RawPtr, RawPtr), String]
@@ -179,6 +189,7 @@ pub def resolve_cuda_api(cuda_lib: RawPtr) -> Result[CudaApiTable, String]
     fn_host_register: dlsym_any(cuda_lib, "cuMemHostRegister_v2", "cuMemHostRegister"),
     fn_host_unregister: dlsym_any(cuda_lib, "cuMemHostUnregister", ""),
     fn_memcpy_2d_async: dlsym_any(cuda_lib, "cuMemcpy2DAsync_v2", "cuMemcpy2DAsync"),
+    fn_memcpy_dtoh: dlsym_any(cuda_lib, "cuMemcpyDtoH_v2", "cuMemcpyDtoH"),
     fn_stream_create: dlsym_any(cuda_lib, "cuStreamCreate", ""),
     fn_stream_sync: dlsym_any(cuda_lib, "cuStreamSynchronize", ""),
     fn_stream_destroy: dlsym_any(cuda_lib, "cuStreamDestroy_v2", "cuStreamDestroy"),

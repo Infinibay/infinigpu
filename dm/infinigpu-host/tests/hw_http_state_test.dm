@@ -15,6 +15,7 @@ import std.data.json as json
 import src.gpu_discovery as gpudisc
 import src.rfb_validator as rfbv
 import src.telemetry_json as telem
+import src.nvenc_hprs as nhprs
 
 def make_test_gpus -> Array[gpudisc.DiscoveredGpu]
   mut g = Array[gpudisc.DiscoveredGpu].new
@@ -416,6 +417,16 @@ def test_control_http_and_live_tcp!
   assert(h_json.contains?(r#""status":"ok""#))
   t_json = telem.format_telemetry_json(direct_st.gpus, direct_st.sessions, direct_st.bridges, direct_st.encoder_stats, direct_st.helios_present)
   assert(t_json.contains?(r#""helios_present""#))
+
+  # HPRS linear surface readback bounds & invalid-fd validation (prevents stale UEFI HFB0 thumbnails!)
+  assert(nhprs.readback_hprs_linear_pixels(-1_i32, 1920_u32, 1080_u32, 7680_u32, 0_u64, 8_294_400_u64).err?)
+  assert(nhprs.readback_hprs_linear_pixels(3_i32, 0_u32, 1080_u32, 0_u32, 0_u64, 4096_u64).err?)
+  assert(nhprs.readback_hprs_linear_pixels(3_i32, 9000_u32, 1080_u32, 36000_u32, 0_u64, 64_000_000_u64).err?)
+  assert(nhprs.readback_hprs_linear_pixels(3_i32, 1920_u32, 1080_u32, 7680_u32, 4096_u64, 8_294_400_u64).err?)
+  assert(nhprs.readback_hprs_linear_pixels(3_i32, 1920_u32, 1080_u32, 7680_u32, 16_000_000_u64, 8_294_400_u64).err?)
+  # POST /vm/:id/thumbnail without active HPRS or HFB0 returns clean HTTP 404/503 (never crashes!)
+  d_thumb = chttp.dispatch_http_request("POST", "/vm/vm-missing/thumbnail", Some("127.0.0.1".to_string), None, r#"{"width":320,"height":180,"privacy_mode":"none"}"#, mut direct_st)
+  assert(d_thumb.status_code == 404 || d_thumb.status_code == 503)
 end
 
 def main

@@ -236,6 +236,127 @@ pub def release_hprs_slots!(cu: interop.CudaApiTable, nv: interop.NvencApiTable,
   slots.clear!
 end
 
+# Reads back an active HPRS linear Vulkan OPAQUE_FD surface into tightly-packed 4-bpp pixels
+# via CUDA External Memory + cuMemcpyDtoH_v2 so `/vm/:id/thumbnail` captures live WDDM/Helios frames
+# instead of stale UEFI GOP HFB0 boot pixels. Cleans up every CUDA handle and dup'd FD on all paths.
+pub def readback_hprs_linear_pixels(
+  dmabuf_fd: Int32,
+  width: UInt32,
+  height: UInt32,
+  stride: UInt32,
+  offset: UInt64,
+  allocation_size: UInt64
+) -> Result[Array[UInt8], String]
+  return Err("invalid HPRS fd or dimensions") if dmabuf_fd < 0_i32 || width == 0_u32 || height == 0_u32 || width > 7680_u32 || height > 4320_u32
+  row_bytes = width.to_u64 * 4_u64
+  eff_stride = if stride.to_u64 >= row_bytes then stride.to_u64 else row_bytes end
+  need_bytes = eff_stride * height.to_u64
+  return Err("HPRS surface bounds invalid") if offset >= allocation_size || allocation_size - offset < need_bytes
+
+  cuda_lib = try interop.dlopen_cuda_only
+  cu = match interop.resolve_cuda_api(cuda_lib)
+  when Ok(t)  then t
+  when Err(e) then interop.dlclose_handle!(cuda_lib); return Err(e)
+  end
+  if ffi.null?(cu.fn_import_ext_mem) || ffi.null?(cu.fn_destroy_ext_mem) ||
+     ffi.null?(cu.fn_ext_mem_get_buf) || ffi.null?(cu.fn_memcpy_dtoh) || ffi.null?(cu.fn_mem_free)
+    interop.dlclose_handle!(cuda_lib)
+    return Err("CUDA external memory DtoH symbols unavailable")
+  end
+
+  rc_init = trusted(reason: "cuInit(0) for HPRS thumbnail readback") do Ffi.call[Int32](cu.fn_init, 0_u32) end
+  if rc_init != 0_i32
+    interop.dlclose_handle!(cuda_lib)
+    return Err("cuInit failed")
+  end
+  mut dev_cnt: FixedArray[Int32, 1] = FixedArray.filled(0_i32)
+  rc_cnt = trusted(reason: "cuDeviceGetCount for multi-GPU HPRS readback") do Ffi.call[Int32](cu.fn_dev_cnt, dev_cnt.as_mut_ptr) end
+  if rc_cnt != 0_i32 || dev_cnt[0] <= 0_i32
+    interop.dlclose_handle!(cuda_lib)
+    return Err("no CUDA devices available")
+  end
+
+  # Probe each CUDA device (handles multi-GPU hosts where Vulkan ordinal != CUDA ordinal)
+  max_devs = if dev_cnt[0] > 8_i32 then 8_i32 else dev_cnt[0] end
+  for ord in 0...max_devs.to_i64
+    mut cu_dev_arr: FixedArray[Int32, 1] = FixedArray.filled(0_i32)
+    if trusted(reason: "cuDeviceGet") do Ffi.call[Int32](cu.fn_dev_get, cu_dev_arr.as_mut_ptr, ord.to_i32) end != 0_i32
+      next
+    end
+    cu_dev = cu_dev_arr[0]
+    mut cu_ctx_arr: FixedArray[UInt64, 1] = FixedArray.filled(0_u64)
+    if trusted(reason: "cuDevicePrimaryCtxRetain") do Ffi.call[Int32](cu.fn_pri_ret, cu_ctx_arr.as_mut_ptr, cu_dev) end != 0_i32 || cu_ctx_arr[0] == 0_u64
+      next
+    end
+    cu_ctx = trusted(reason: "cast CUcontext") do ffi.u64_to_ptr(cu_ctx_arr[0]) end
+    if trusted(reason: "cuCtxPushCurrent_v2") do Ffi.call[Int32](cu.fn_ctx_push, cu_ctx) end != 0_i32
+      _ = trusted(reason: "release primary ctx on push failure") do Ffi.call[Int32](cu.fn_pri_rel, cu_dev) end
+      next
+    end
+
+    dup_fd = trusted(reason: "dup HPRS dmabuf fd for thumbnail cuImportExternalMemory") do nvenc_hprs_libc.c_dup(dmabuf_fd) end
+    mut ext_out: FixedArray[UInt64, 1] = FixedArray.filled(0_u64)
+    mut rc_imp: Int32 = -1_i32
+    if dup_fd >= 0_i32
+      mut hdesc = abi.alloc_zero_buf(abi.SZ_CU_EXT_HANDLE)
+      abi.write_cuda_ext_mem_handle!(mut hdesc, dup_fd, allocation_size, 0_u32)
+      rc_imp = trusted(reason: "cuImportExternalMemory(OPAQUE_FD)") do Ffi.call[Int32](cu.fn_import_ext_mem, ext_out.as_mut_ptr, hdesc.as_ptr) end
+      if rc_imp != 0_i32
+        abi.write_cuda_ext_mem_handle!(mut hdesc, dup_fd, allocation_size, abi.CUDA_EXT_MEM_DEDICATED)
+        rc_imp = trusted(reason: "cuImportExternalMemory(DEDICATED)") do Ffi.call[Int32](cu.fn_import_ext_mem, ext_out.as_mut_ptr, hdesc.as_ptr) end
+      end
+      if rc_imp != 0_i32 || ext_out[0] == 0_u64
+        _ = trusted(reason: "close unused dup_fd after failed cuImportExternalMemory") do nvenc_hprs_libc.c_close(dup_fd) end
+      end
+    end
+
+    mut ok_read = false
+    mut pixels = Array[UInt8].new
+    if rc_imp == 0_i32 && ext_out[0] != 0_u64
+      ext_mem = trusted(reason: "cast CUexternalMemory") do ffi.u64_to_ptr(ext_out[0]) end
+      mut bdesc = abi.alloc_zero_buf(abi.SZ_CU_EXT_BUF)
+      abi.write_cuda_ext_mem_buf!(mut bdesc, offset, allocation_size - offset)
+      mut dp_out: FixedArray[UInt64, 1] = FixedArray.filled(0_u64)
+      rc_map = trusted(reason: "cuExternalMemoryGetMappedBuffer for thumbnail") do
+        Ffi.call[Int32](cu.fn_ext_mem_get_buf, dp_out.as_mut_ptr, ext_mem, bdesc.as_ptr)
+      end
+      if rc_map == 0_i32 && dp_out[0] != 0_u64
+        out_len = row_bytes * height.to_u64
+        pixels = Array[UInt8].filled(out_len, 0_u8)
+        if eff_stride == row_bytes
+          rc_cp = trusted(reason: "cuMemcpyDtoH_v2 full linear HPRS frame for thumbnail") do
+            Ffi.call[Int32](cu.fn_memcpy_dtoh, pixels.as_mut_ptr, dp_out[0], out_len)
+          end
+          ok_read = rc_cp == 0_i32
+        else
+          ok_read = true
+          for ry in 0...height.to_i64
+            dst_p = trusted(reason: "row dst pointer") do ffi.ptr_add(pixels.as_mut_ptr, ry.to_u64 * row_bytes) end
+            src_dp = dp_out[0] + ry.to_u64 * eff_stride
+            rc_r = trusted(reason: "cuMemcpyDtoH_v2 strided HPRS row for thumbnail") do
+              Ffi.call[Int32](cu.fn_memcpy_dtoh, dst_p, src_dp, row_bytes)
+            end
+            if rc_r != 0_i32 then ok_read = false; break end
+          end
+        end
+        _ = trusted(reason: "cuMemFree_v2 mapped HPRS thumbnail buffer") do Ffi.call[Int32](cu.fn_mem_free, dp_out[0]) end
+      end
+      _ = trusted(reason: "cuDestroyExternalMemory thumbnail handle") do Ffi.call[Int32](cu.fn_destroy_ext_mem, ext_mem) end
+    end
+
+    mut popped: FixedArray[UInt64, 1] = FixedArray.filled(0_u64)
+    _ = trusted(reason: "cuCtxPopCurrent_v2") do Ffi.call[Int32](cu.fn_ctx_pop, popped.as_mut_ptr) end
+    _ = trusted(reason: "cuDevicePrimaryCtxRelease_v2") do Ffi.call[Int32](cu.fn_pri_rel, cu_dev) end
+    if ok_read
+      interop.dlclose_handle!(cuda_lib)
+      return Ok(pixels)
+    end
+  end
+
+  interop.dlclose_handle!(cuda_lib)
+  Err("failed to read back HPRS surface on any CUDA device")
+end
+
 pub def init_nvenc_session_buffers!(
   nv: interop.NvencApiTable,
   encoder: RawPtr,
