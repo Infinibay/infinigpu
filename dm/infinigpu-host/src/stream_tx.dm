@@ -178,6 +178,10 @@ def emit_layout_and_locked_bs!(
   send_ok
 end
 
+pub def hprs_query_after_seq(last_hprs_seq: UInt64, force_idr: Bool) -> UInt64
+  if force_idr then 0_u64 else last_hprs_seq end
+end
+
 def try_tx_hprs_frame!(
   mut ts: TxLoopState,
   mut ctrl: sync.Locked[srx.ViewerSharedCtrl],
@@ -191,8 +195,10 @@ def try_tx_hprs_frame!(
   now_us: UInt64
 ) -> Bool
   return false if !encoder.using_nvenc?
+  want_idr = ts.tx_need_idr || force_idr
+  after_seq = hprs_query_after_seq(ts.last_hprs_seq, want_idr)
   mut hprs_opt: Option[telem.HprsLatestPresent] = None
-  shared_state.lock! do |st| hprs_opt = st.latest_hprs_present(vm_id, ts.last_hprs_seq) end
+  shared_state.lock! do |st| hprs_opt = st.latest_hprs_present(vm_id, after_seq) end
   hp = match hprs_opt
   when Some(v) then v
   when None    then return false
@@ -205,7 +211,7 @@ def try_tx_hprs_frame!(
     ts.tx_need_idr = true
   end
   match encoder.encode_hprs_lock_bs!(
-    hp.surface_id, hp.image_index, hp.dmabuf_fd, hp.width, hp.height, hp.stride,
+    hp.surface_id, hp.image_index, hp.dmabuf_fd, hp.reg_generation, hp.width, hp.height, hp.stride,
     hp.vk_format, hp.offset, hp.allocation_size, ts.tx_need_idr || force_idr || hp.force_idr, now_us
   )
   when Ok(locked)

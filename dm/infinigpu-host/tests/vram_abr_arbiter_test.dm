@@ -105,8 +105,13 @@ def test_abr_aimd_and_state!
   test.eq!(abr.abr_clamp_kbps(60_000_u64, 25_000_u64), 25_000_u64)
   test.eq!(abr.abr_clamp_kbps(12_000_u64, 25_000_u64), 12_000_u64)
 
+  test.eq!(abr.ABR_BASE_1080P_KBPS, 12_000_u32)
   init_1080 = abr.abr_initial_bitrate_kbps(1920_u16, 1080_u16)
   max_1080 = abr.abr_max_bitrate_kbps(1920_u16, 1080_u16)
+  test.eq!(init_1080, 12_000_u64)
+  test.eq!(max_1080, 24_000_u64)
+  test.eq!(abr.abr_initial_bitrate_kbps(0_u16, 0_u16), 12_000_u64)
+  test.eq!(abr.abr_initial_bitrate_kbps(1280_u16, 720_u16), 5_333_u64)
   assert(init_1080 >= 1_000_u64 && init_1080 <= max_1080)
   assert(max_1080 >= 10_000_u64 && max_1080 <= 50_000_u64)
 

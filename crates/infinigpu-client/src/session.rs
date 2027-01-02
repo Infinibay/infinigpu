@@ -508,6 +508,18 @@ fn send_immediate_idr_request(
     let _ = writer.send_bitrate_feedback(&fb);
 }
 
+/// Prunes frame timestamps older than 1 second from `times` and returns the live FPS × 10.
+/// Called both on every decoded frame AND on the periodic telemetry tick so a static screen
+/// decays cleanly to `0.0 fps` instead of staying stuck at `1.0 fps`.
+pub(crate) fn prune_and_compute_fps_x10(times: &mut VecDeque<Instant>, now: Instant) -> u32 {
+    if let Some(cutoff) = now.checked_sub(Duration::from_secs(1)) {
+        while times.front().is_some_and(|&t| t < cutoff) {
+            times.pop_front();
+        }
+    }
+    (times.len() as u32).saturating_mul(10)
+}
+
 pub(crate) fn network_worker(
     mut cfg: ClientConfig,
     shared: Arc<SharedGuiState>,
@@ -536,14 +548,8 @@ pub(crate) fn network_worker(
         if let Ok(mut times) = cb_times.lock() {
             let now = Instant::now();
             times.push_back(now);
-            if let Some(cutoff) = now.checked_sub(Duration::from_secs(1)) {
-                while times.front().is_some_and(|&t| t < cutoff) {
-                    times.pop_front();
-                }
-            }
-            cb_shared
-                .live_fps_x10
-                .store((times.len() as u32) * 10, Ordering::Relaxed);
+            let fps_x10 = prune_and_compute_fps_x10(&mut times, now);
+            cb_shared.live_fps_x10.store(fps_x10, Ordering::Relaxed);
         }
         cb_sig(ViewerSignal::FrameReady);
     }));
@@ -863,6 +869,10 @@ pub(crate) fn network_worker(
                 || now.saturating_duration_since(last_bitrate_publish) >= BITRATE_PUBLISH_INTERVAL
             {
                 shared.live_bitrate_kbps.store(live_kbps, Ordering::Relaxed);
+                if let Ok(mut times) = frame_times.lock() {
+                    let fps_x10 = prune_and_compute_fps_x10(&mut times, now);
+                    shared.live_fps_x10.store(fps_x10, Ordering::Relaxed);
+                }
                 published_bitrate_kbps = live_kbps;
                 last_bitrate_publish = now;
             }
@@ -1235,5 +1245,26 @@ mod tests {
         let kbps = meter.record_and_compute(t0 + Duration::from_millis(10), 25_000);
         assert_eq!(meter.samples.len(), 1);
         assert_eq!(kbps, 4_000);
+    }
+
+    #[test]
+    fn live_fps_window_decays_to_zero_when_stream_is_idle() {
+        let t0 = Instant::now();
+        let mut times = VecDeque::new();
+        // 60 frames over 1 second -> 60.0 fps (600)
+        for i in 0..60u64 {
+            let ts = t0 + Duration::from_millis(i * 16);
+            times.push_back(ts);
+        }
+        assert_eq!(
+            prune_and_compute_fps_x10(&mut times, t0 + Duration::from_millis(950)),
+            600
+        );
+        // After 1.1 seconds with no new frames, FPS must decay cleanly to 0 (never stuck at 1.0 fps)
+        assert_eq!(
+            prune_and_compute_fps_x10(&mut times, t0 + Duration::from_millis(2_100)),
+            0
+        );
+        assert!(times.is_empty());
     }
 }

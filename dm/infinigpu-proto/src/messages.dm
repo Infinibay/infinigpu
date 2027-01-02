@@ -314,6 +314,62 @@ def parse_usb_action_json(s: StrView) -> Option[frame.UsbRedirAction]
   end
 end
 
+def json_req_u8(raw: StrView, key: StrView) -> Result[UInt8, String]
+  v = match json.get_i64(raw, key) when Some(x) then x when None then return Err("missing #{key}") end
+  return Err("out-of-range #{key}") if v < 0 || v > 255
+  Ok(v.to_u8)
+end
+
+def json_req_u16(raw: StrView, key: StrView) -> Result[UInt16, String]
+  v = match json.get_i64(raw, key) when Some(x) then x when None then return Err("missing #{key}") end
+  return Err("out-of-range #{key}") if v < 0 || v > 65_535
+  Ok(v.to_u16)
+end
+
+def json_req_u32(raw: StrView, key: StrView) -> Result[UInt32, String]
+  v = match json.get_i64(raw, key) when Some(x) then x when None then return Err("missing #{key}") end
+  return Err("out-of-range #{key}") if v < 0 || v > 4_294_967_295
+  Ok(v.to_u32)
+end
+
+def json_req_u64(raw: StrView, key: StrView) -> Result[UInt64, String]
+  v = match json.get_i64(raw, key) when Some(x) then x when None then return Err("missing #{key}") end
+  return Err("negative #{key}") if v < 0
+  Ok(v.to_u64)
+end
+
+def json_opt_u64_or_zero(raw: StrView, key: StrView) -> Result[UInt64, String]
+  match json.get_i64(raw, key)
+  when Some(v)
+    return Err("negative #{key}") if v < 0
+    Ok(v.to_u64)
+  when None
+    Ok(0_u64)
+  end
+end
+
+def json_opt_u16(raw: StrView, key: StrView) -> Result[Option[UInt16], String]
+  match json.get_i64(raw, key)
+  when Some(v)
+    return Err("out-of-range #{key}") if v < 0 || v > 65_535
+    Ok(Some(v.to_u16))
+  when None
+    Ok(None)
+  end
+end
+
+def json_req_i16(raw: StrView, key: StrView) -> Result[Int16, String]
+  v = match json.get_i64(raw, key) when Some(x) then x when None then return Err("missing #{key}") end
+  return Err("out-of-range #{key}") if v < -32_768 || v > 32_767
+  Ok(v.to_i16)
+end
+
+def json_req_i32(raw: StrView, key: StrView) -> Result[Int32, String]
+  v = match json.get_i64(raw, key) when Some(x) then x when None then return Err("missing #{key}") end
+  return Err("out-of-range #{key}") if v < -2_147_483_648 || v > 2_147_483_647
+  Ok(v.to_i32)
+end
+
 pub struct AuthHello
   ticket: String
   client_kind: frame.ClientKind
@@ -388,7 +444,7 @@ impl AuthHello
     when None    then return Err("missing vm_id")
     end
     pgpu = match json.get_i64(raw, "preferred_gpu")
-    when Some(v) then if v >= 0 then Some(v.to_u32) else None end
+    when Some(v) then if v >= 0 && v <= 4_294_967_295 then Some(v.to_u32) else None end
     when None    then None
     end
     pcodec = match json.get_str(raw, "preferred_codec")
@@ -481,18 +537,18 @@ impl AuthAck
     return Err("invalid JSON") if !json.valid?(raw)
     ok = match json.get_bool(raw, "ok") when Some(v) then v when None then return Err("missing ok") end
     sid = match json.get_str(raw, "session_id") when Some(v) then v when None then return Err("missing session_id") end
-    gidx = match json.get_i64(raw, "gpu_index") when Some(v) then v.to_u32 when None then return Err("missing gpu_index") end
+    gidx = try json_req_u32(raw, "gpu_index")
     gname = match json.get_str(raw, "gpu_name") when Some(v) then v when None then return Err("missing gpu_name") end
     rnode = match json.get_str(raw, "render_node") when Some(v) then v when None then return Err("missing render_node") end
-    vq = match json.get_i64(raw, "vram_quota_mb") when Some(v) then v.to_u64 when None then return Err("missing vram_quota_mb") end
-    vmin = (json.get_i64(raw, "vram_min_mb") ?? 0).to_u64
-    vmax = (json.get_i64(raw, "vram_max_mb") ?? 0).to_u64
-    vcur = (json.get_i64(raw, "vram_current_mb") ?? 0).to_u64
+    vq = try json_req_u64(raw, "vram_quota_mb")
+    vmin = try json_opt_u64_or_zero(raw, "vram_min_mb")
+    vmax = try json_opt_u64_or_zero(raw, "vram_max_mb")
+    vcur = try json_opt_u64_or_zero(raw, "vram_current_mb")
     cs = match json.get_str(raw, "codec") when Some(v) then v when None then return Err("missing codec") end
     codec = match parse_video_codec_json(cs) when Some(v) then v when None then return Err("invalid codec") end
-    w = match json.get_i64(raw, "width") when Some(v) then v.to_u16 when None then return Err("missing width") end
-    h = match json.get_i64(raw, "height") when Some(v) then v.to_u16 when None then return Err("missing height") end
-    fps = match json.get_i64(raw, "fps") when Some(v) then v.to_u16 when None then return Err("missing fps") end
+    w = try json_req_u16(raw, "width")
+    h = try json_req_u16(raw, "height")
+    fps = try json_req_u16(raw, "fps")
     err_opt = json.get_str(raw, "error")
     tok_opt = json.get_str(raw, "session_token")
     Ok(AuthAck.new(
@@ -524,11 +580,11 @@ impl VramReclaimRequest
 
   pub def from_json(raw: StrView) -> Result[VramReclaimRequest, String]
     return Err("invalid JSON") if !json.valid?(raw)
-    cid = match json.get_i64(raw, "context_id") when Some(v) then v.to_u64 when None then return Err("missing context_id") end
-    cur = match json.get_i64(raw, "current_mb") when Some(v) then v.to_u64 when None then return Err("missing current_mb") end
-    tgt = match json.get_i64(raw, "target_mb") when Some(v) then v.to_u64 when None then return Err("missing target_mb") end
-    rec = match json.get_i64(raw, "reclaim_mb") when Some(v) then v.to_u64 when None then return Err("missing reclaim_mb") end
-    urg = match json.get_i64(raw, "urgency") when Some(v) then v.to_u8 when None then return Err("missing urgency") end
+    cid = try json_req_u64(raw, "context_id")
+    cur = try json_req_u64(raw, "current_mb")
+    tgt = try json_req_u64(raw, "target_mb")
+    rec = try json_req_u64(raw, "reclaim_mb")
+    urg = try json_req_u8(raw, "urgency")
     Ok(VramReclaimRequest.new(context_id: cid, current_mb: cur, target_mb: tgt, reclaim_mb: rec, urgency: urg))
   end
 end
@@ -550,9 +606,9 @@ impl VramReclaimAck
 
   pub def from_json(raw: StrView) -> Result[VramReclaimAck, String]
     return Err("invalid JSON") if !json.valid?(raw)
-    cid = match json.get_i64(raw, "context_id") when Some(v) then v.to_u64 when None then return Err("missing context_id") end
-    rel = match json.get_i64(raw, "released_mb") when Some(v) then v.to_u64 when None then return Err("missing released_mb") end
-    nc = match json.get_i64(raw, "new_current_mb") when Some(v) then v.to_u64 when None then return Err("missing new_current_mb") end
+    cid = try json_req_u64(raw, "context_id")
+    rel = try json_req_u64(raw, "released_mb")
+    nc = try json_req_u64(raw, "new_current_mb")
     Ok(VramReclaimAck.new(context_id: cid, released_mb: rel, new_current_mb: nc))
   end
 end
@@ -574,9 +630,9 @@ impl BitrateFeedback
 
   pub def from_json(raw: StrView) -> Result[BitrateFeedback, String]
     return Err("invalid JSON") if !json.valid?(raw)
-    tk = match json.get_i64(raw, "target_kbps") when Some(v) then v.to_u32 when None then return Err("missing target_kbps") end
-    df = match json.get_i64(raw, "dropped_frames") when Some(v) then v.to_u32 when None then return Err("missing dropped_frames") end
-    rt = match json.get_i64(raw, "rtt_us") when Some(v) then v.to_u64 when None then return Err("missing rtt_us") end
+    tk = try json_req_u32(raw, "target_kbps")
+    df = try json_req_u32(raw, "dropped_frames")
+    rt = try json_req_u64(raw, "rtt_us")
     Ok(BitrateFeedback.new(target_kbps: tk, dropped_frames: df, rtt_us: rt))
   end
 end
@@ -606,12 +662,12 @@ impl MonitorInfo
 
   pub def from_json(raw: StrView) -> Result[MonitorInfo, String]
     return Err("invalid JSON") if !json.valid?(raw)
-    id = match json.get_i64(raw, "id") when Some(v) then v.to_u8 when None then return Err("missing id") end
+    id = try json_req_u8(raw, "id")
     nm = match json.get_str(raw, "name") when Some(v) then v when None then return Err("missing name") end
-    w = match json.get_i64(raw, "width") when Some(v) then v.to_u16 when None then return Err("missing width") end
-    h = match json.get_i64(raw, "height") when Some(v) then v.to_u16 when None then return Err("missing height") end
-    x = match json.get_i64(raw, "x") when Some(v) then v.to_i32 when None then return Err("missing x") end
-    y = match json.get_i64(raw, "y") when Some(v) then v.to_i32 when None then return Err("missing y") end
+    w = try json_req_u16(raw, "width")
+    h = try json_req_u16(raw, "height")
+    x = try json_req_i32(raw, "x")
+    y = try json_req_i32(raw, "y")
     pri = match json.get_bool(raw, "primary") when Some(v) then v when None then return Err("missing primary") end
     Ok(MonitorInfo.new(id: id, name: nm, width: w, height: h, x: x, y: y, primary: pri))
   end
@@ -671,8 +727,8 @@ impl PingPong
 
   pub def from_json(raw: StrView) -> Result[PingPong, String]
     return Err("invalid JSON") if !json.valid?(raw)
-    c = match json.get_i64(raw, "client_ts_us") when Some(v) then v.to_u64 when None then return Err("missing client_ts_us") end
-    s = match json.get_i64(raw, "server_ts_us") when Some(v) then v.to_u64 when None then return Err("missing server_ts_us") end
+    c = try json_req_u64(raw, "client_ts_us")
+    s = try json_req_u64(raw, "server_ts_us")
     Ok(PingPong.new(client_ts_us: c, server_ts_us: s))
   end
 end
@@ -696,9 +752,9 @@ impl FileTransferStart
 
   pub def from_json(raw: StrView) -> Result[FileTransferStart, String]
     return Err("invalid JSON") if !json.valid?(raw)
-    tid = match json.get_i64(raw, "transfer_id") when Some(v) then v.to_u32 when None then return Err("missing transfer_id") end
+    tid = try json_req_u32(raw, "transfer_id")
     rp = match json.get_str(raw, "rel_path") when Some(v) then v when None then return Err("missing rel_path") end
-    tb = match json.get_i64(raw, "total_bytes") when Some(v) then v.to_u64 when None then return Err("missing total_bytes") end
+    tb = try json_req_u64(raw, "total_bytes")
     del = json.get_bool(raw, "delete") ?? false
     Ok(FileTransferStart.new(transfer_id: tid, rel_path: rp, total_bytes: tb, delete: del))
   end
@@ -717,7 +773,7 @@ impl FileTransferEnd
 
   pub def from_json(raw: StrView) -> Result[FileTransferEnd, String]
     return Err("invalid JSON") if !json.valid?(raw)
-    tid = match json.get_i64(raw, "transfer_id") when Some(v) then v.to_u32 when None then return Err("missing transfer_id") end
+    tid = try json_req_u32(raw, "transfer_id")
     Ok(FileTransferEnd.new(transfer_id: tid))
   end
 end
@@ -735,7 +791,7 @@ impl FileTransferCancel
 
   pub def from_json(raw: StrView) -> Result[FileTransferCancel, String]
     return Err("invalid JSON") if !json.valid?(raw)
-    tid = match json.get_i64(raw, "transfer_id") when Some(v) then v.to_u32 when None then return Err("missing transfer_id") end
+    tid = try json_req_u32(raw, "transfer_id")
     Ok(FileTransferCancel.new(transfer_id: tid))
   end
 end
@@ -762,7 +818,7 @@ impl FileTransferAck
 
   pub def from_json(raw: StrView) -> Result[FileTransferAck, String]
     return Err("invalid JSON") if !json.valid?(raw)
-    tid = match json.get_i64(raw, "transfer_id") when Some(v) then v.to_u32 when None then return Err("missing transfer_id") end
+    tid = try json_req_u32(raw, "transfer_id")
     ok = match json.get_bool(raw, "ok") when Some(v) then v when None then return Err("missing ok") end
     msg = match json.get_str(raw, "message") when Some(v) then v when None then return Err("missing message") end
     gp = json.get_str(raw, "guest_path")
@@ -800,11 +856,11 @@ impl UsbRedirControl
 
   pub def from_json(raw: StrView) -> Result[UsbRedirControl, String]
     return Err("invalid JSON") if !json.valid?(raw)
-    slot = match json.get_i64(raw, "slot") when Some(v) then v.to_u8 when None then return Err("missing slot") end
+    slot = try json_req_u8(raw, "slot")
     act_s = match json.get_str(raw, "action") when Some(v) then v when None then return Err("missing action") end
     act = match parse_usb_action_json(act_s) when Some(v) then v when None then return Err("invalid action") end
-    vid = match json.get_i64(raw, "vendor_id") when Some(v) then Some(v.to_u16) when None then None end
-    pid = match json.get_i64(raw, "product_id") when Some(v) then Some(v.to_u16) when None then None end
+    vid = try json_opt_u16(raw, "vendor_id")
+    pid = try json_opt_u16(raw, "product_id")
     lbl = json.get_str(raw, "label")
     Ok(UsbRedirControl.new(slot: slot, action: act, vendor_id: vid, product_id: pid, label: lbl))
   end
@@ -870,39 +926,39 @@ pub def input_event_from_json(raw: StrView) -> Result[InputEvent, String]
   when None    then return Err("missing type")
   end
   if ty == "mouse_move"
-    x = match json.get_i64(raw, "x") when Some(v) then v.to_i32 when None then return Err("missing x") end
-    y = match json.get_i64(raw, "y") when Some(v) then v.to_i32 when None then return Err("missing y") end
+    x = try json_req_i32(raw, "x")
+    y = try json_req_i32(raw, "y")
     abs = match json.get_bool(raw, "absolute") when Some(v) then v when None then return Err("missing absolute") end
     Ok(InputEvent::MouseMove(x, y, abs))
   elsif ty == "mouse_button"
-    btn = match json.get_i64(raw, "button") when Some(v) then v.to_u8 when None then return Err("missing button") end
+    btn = try json_req_u8(raw, "button")
     pr = match json.get_bool(raw, "pressed") when Some(v) then v when None then return Err("missing pressed") end
     Ok(InputEvent::MouseButton(btn, pr))
   elsif ty == "mouse_wheel"
-    dx = match json.get_i64(raw, "dx") when Some(v) then v.to_i16 when None then return Err("missing dx") end
-    dy = match json.get_i64(raw, "dy") when Some(v) then v.to_i16 when None then return Err("missing dy") end
+    dx = try json_req_i16(raw, "dx")
+    dy = try json_req_i16(raw, "dy")
     Ok(InputEvent::MouseWheel(dx, dy))
   elsif ty == "key"
-    sc = match json.get_i64(raw, "scancode") when Some(v) then v.to_u32 when None then return Err("missing scancode") end
+    sc = try json_req_u32(raw, "scancode")
     pr = match json.get_bool(raw, "pressed") when Some(v) then v when None then return Err("missing pressed") end
     Ok(InputEvent::Key(sc, pr))
   elsif ty == "clipboard"
     txt = match json.get_str(raw, "text") when Some(v) then v when None then return Err("missing text") end
     Ok(InputEvent::Clipboard(txt))
   elsif ty == "resize"
-    w = match json.get_i64(raw, "width") when Some(v) then v.to_u16 when None then return Err("missing width") end
-    h = match json.get_i64(raw, "height") when Some(v) then v.to_u16 when None then return Err("missing height") end
+    w = try json_req_u16(raw, "width")
+    h = try json_req_u16(raw, "height")
     Ok(InputEvent::Resize(w, h))
   elsif ty == "select_display"
-    did = match json.get_i64(raw, "display_id") when Some(v) then v.to_u8 when None then return Err("missing display_id") end
+    did = try json_req_u8(raw, "display_id")
     Ok(InputEvent::SelectDisplay(did))
   elsif ty == "stylus"
-    x = match json.get_i64(raw, "x") when Some(v) then v.to_i32 when None then return Err("missing x") end
-    y = match json.get_i64(raw, "y") when Some(v) then v.to_i32 when None then return Err("missing y") end
+    x = try json_req_i32(raw, "x")
+    y = try json_req_i32(raw, "y")
     p = match json.get_f64(raw, "pressure") when Some(v) then v when None then return Err("missing pressure") end
     tx = match json.get_f64(raw, "tilt_x") when Some(v) then v when None then return Err("missing tilt_x") end
     ty_v = match json.get_f64(raw, "tilt_y") when Some(v) then v when None then return Err("missing tilt_y") end
-    btns = match json.get_i64(raw, "buttons") when Some(v) then v.to_u32 when None then return Err("missing buttons") end
+    btns = try json_req_u32(raw, "buttons")
     ir = match json.get_bool(raw, "in_range") when Some(v) then v when None then return Err("missing in_range") end
     Ok(InputEvent::Stylus(x, y, p, tx, ty_v, btns, ir))
   else
@@ -949,20 +1005,20 @@ impl GpuTelemetryEntry
 
   pub def from_json(raw: StrView) -> Result[GpuTelemetryEntry, String]
     return Err("invalid JSON") if !json.valid?(raw)
-    idx = match json.get_i64(raw, "gpu_index") when Some(v) then v.to_u32 when None then return Err("missing gpu_index") end
+    idx = try json_req_u32(raw, "gpu_index")
     nm = match json.get_str(raw, "name") when Some(v) then v when None then return Err("missing name") end
     pci = match json.get_str(raw, "pci_bus") when Some(v) then v when None then return Err("missing pci_bus") end
     rn = match json.get_str(raw, "render_node") when Some(v) then v when None then return Err("missing render_node") end
-    vt = match json.get_i64(raw, "vram_total_mb") when Some(v) then v.to_u64 when None then return Err("missing vram_total_mb") end
-    vu = match json.get_i64(raw, "vram_used_mb") when Some(v) then v.to_u64 when None then return Err("missing vram_used_mb") end
-    v_usable = (json.get_i64(raw, "vram_usable_mb") ?? 0).to_u64
-    v_res = (json.get_i64(raw, "vram_reserved_min_mb") ?? 0).to_u64
-    v_alloc = (json.get_i64(raw, "vram_allocated_current_mb") ?? 0).to_u64
-    v_burst = (json.get_i64(raw, "vram_burst_free_mb") ?? 0).to_u64
-    util = match json.get_i64(raw, "utilization_pct") when Some(v) then v.to_u32 when None then return Err("missing utilization_pct") end
-    temp = match json.get_i64(raw, "temperature_c") when Some(v) then v.to_u32 when None then return Err("missing temperature_c") end
-    avms = match json.get_i64(raw, "active_vms") when Some(v) then v.to_u32 when None then return Err("missing active_vms") end
-    mvms = match json.get_i64(raw, "max_vms") when Some(v) then v.to_u32 when None then return Err("missing max_vms") end
+    vt = try json_req_u64(raw, "vram_total_mb")
+    vu = try json_req_u64(raw, "vram_used_mb")
+    v_usable = try json_opt_u64_or_zero(raw, "vram_usable_mb")
+    v_res = try json_opt_u64_or_zero(raw, "vram_reserved_min_mb")
+    v_alloc = try json_opt_u64_or_zero(raw, "vram_allocated_current_mb")
+    v_burst = try json_opt_u64_or_zero(raw, "vram_burst_free_mb")
+    util = try json_req_u32(raw, "utilization_pct")
+    temp = try json_req_u32(raw, "temperature_c")
+    avms = try json_req_u32(raw, "active_vms")
+    mvms = try json_req_u32(raw, "max_vms")
     Ok(GpuTelemetryEntry.new(
       gpu_index: idx, name: nm, pci_bus: pci, render_node: rn,
       vram_total_mb: vt, vram_used_mb: vu, vram_usable_mb: v_usable,

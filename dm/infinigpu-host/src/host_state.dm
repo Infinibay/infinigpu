@@ -437,6 +437,14 @@ impl HostState
     width: UInt32, height: UInt32, stride: UInt32, vk_format: Int32,
     offset: UInt64, allocation_size: UInt64, dmabuf_fd: Int32, force_idr: Bool
   ) -> UInt64
+    self.publish_hprs_present_gen!(vm_id, surface_id, image_index, present_id, width, height, stride, vk_format, offset, allocation_size, dmabuf_fd, 0_u64, force_idr)
+  end
+
+  pub def publish_hprs_present_gen!(
+    vm_id: StrView, surface_id: UInt64, image_index: UInt32, present_id: UInt64,
+    width: UInt32, height: UInt32, stride: UInt32, vk_format: Int32,
+    offset: UInt64, allocation_size: UInt64, dmabuf_fd: Int32, reg_generation: UInt64, force_idr: Bool
+  ) -> UInt64
     @hprs_present_seq += 1_u64
     seq = @hprs_present_seq
     exp_ms = time.now_ms.to_u64 + telem.HPRS_PRESENT_LEASE_MS
@@ -447,6 +455,7 @@ impl HostState
         @hprs_presents[i].height = height; @hprs_presents[i].stride = stride
         @hprs_presents[i].vk_format = vk_format; @hprs_presents[i].offset = offset
         @hprs_presents[i].allocation_size = allocation_size; @hprs_presents[i].dmabuf_fd = dmabuf_fd
+        @hprs_presents[i].reg_generation = reg_generation
         @hprs_presents[i].force_idr = force_idr; @hprs_presents[i].present_seq = seq
         @hprs_presents[i].expires_ms = exp_ms
         return seq
@@ -456,7 +465,7 @@ impl HostState
       vm_id: vm_id.to_string, surface_id: surface_id, image_index: image_index,
       present_id: present_id, width: width, height: height, stride: stride,
       vk_format: vk_format, offset: offset, allocation_size: allocation_size,
-      dmabuf_fd: dmabuf_fd, force_idr: force_idr, present_seq: seq, expires_ms: exp_ms
+      dmabuf_fd: dmabuf_fd, reg_generation: reg_generation, force_idr: force_idr, present_seq: seq, expires_ms: exp_ms
     ))
     seq
   end
@@ -478,7 +487,7 @@ impl HostState
           vm_id: p.vm_id.clone, surface_id: p.surface_id, image_index: p.image_index,
           present_id: p.present_id, width: p.width, height: p.height, stride: p.stride,
           vk_format: p.vk_format, offset: p.offset, allocation_size: p.allocation_size,
-          dmabuf_fd: p.dmabuf_fd, force_idr: p.force_idr, present_seq: p.present_seq, expires_ms: p.expires_ms
+          dmabuf_fd: p.dmabuf_fd, reg_generation: p.reg_generation, force_idr: p.force_idr, present_seq: p.present_seq, expires_ms: p.expires_ms
         ))
       end
     end
@@ -504,7 +513,7 @@ impl HostState
           vm_id: p.vm_id.clone, surface_id: p.surface_id, image_index: p.image_index,
           present_id: p.present_id, width: p.width, height: p.height, stride: p.stride,
           vk_format: p.vk_format, offset: p.offset, allocation_size: p.allocation_size,
-          dmabuf_fd: p.dmabuf_fd, force_idr: p.force_idr, present_seq: p.present_seq, expires_ms: p.expires_ms
+          dmabuf_fd: p.dmabuf_fd, reg_generation: p.reg_generation, force_idr: p.force_idr, present_seq: p.present_seq, expires_ms: p.expires_ms
         ))
       end
     end

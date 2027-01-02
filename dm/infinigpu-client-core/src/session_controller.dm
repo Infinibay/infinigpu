@@ -193,6 +193,8 @@ impl ClientConnectionPlan
     insecure_allow_plaintext: Bool
   ) -> Result[ClientConnectionPlan, String]
     cf = try auth_uri.ConnectionFile.from_json(raw_json)
+    try cf.validate
+    return Err("connection file missing host or vm_id") if cf.host.byte_len == 0 || cf.vm_id.byte_len == 0
     is_lb = auth_uri.is_loopback_host?(cf.host)
     use_tls = client_requires_tls?(is_lb, insecure_allow_plaintext)
     Ok(ClientConnectionPlan.new(

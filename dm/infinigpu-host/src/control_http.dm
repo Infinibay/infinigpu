@@ -196,8 +196,13 @@ def handle_vm_attach_req(vm_id: StrView, req_body: StrView, mut state: hs.HostSt
   when Ok(v)    then v
   when Err(msg) then return ControlHttpResponse.json_resp(400, "400 Bad Request", json_error_body(msg))
   end
-  w = (json.get_i64(req_body, "width") ?? 0).to_u16
-  h = (json.get_i64(req_body, "height") ?? 0).to_u16
+  w_i = json.get_i64(req_body, "width") ?? 0
+  h_i = json.get_i64(req_body, "height") ?? 0
+  if w_i < 0 || w_i > 7680 || h_i < 0 || h_i > 4320
+    return ControlHttpResponse.json_resp(400, "400 Bad Request", json_error_body("invalid width or height"))
+  end
+  w = w_i.to_u16
+  h = h_i.to_u16
   rn_opt = json.get_str(req_body, "render_node")
   gidx_opt = match json.get_i64(req_body, "gpu_index")
   when Some(v) then if v >= 0 then Some(v.to_u32) else None end
@@ -450,6 +455,9 @@ pub def handle_raw_http_request(
     pos = if rel_end < tail.byte_len then pos + rel_end + 2 else head.byte_len end
   end
 
+  if !http_body_len_ok?(body_raw.byte_len)
+    return ControlHttpResponse.json_resp(413, "413 Payload Too Large", r#"{"error":"request body exceeds 256 KiB limit"}"#)
+  end
   eff_body = if content_len > 0 && content_len <= body_raw.byte_len then body_raw.slice_bytes(0, content_len) else body_raw end
   dispatch_http_request(method, path, peer_ip, provided_secret, eff_body, mut state)
 end

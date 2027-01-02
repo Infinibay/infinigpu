@@ -288,6 +288,13 @@ def test_live_tcp_session!
     when Err(_) then ()
     end
 
+    # Regression: out-of-range relative MouseMove deltas MUST clamp cleanly (never abort contracts)
+    _ = sauth.write_frame_tcp!(mut client, messages.Frame.from_json_str(
+      frame.MsgType::InputEvent, 40_u32, messages.input_event_to_json(messages.InputEvent::MouseMove(50_000_i32, -50_000_i32, false))
+    ))
+    _ = sauth.write_frame_tcp!(mut client, messages.Frame.from_json_str(
+      frame.MsgType::InputEvent, 41_u32, messages.input_event_to_json(messages.InputEvent::MouseMove(50_000_i32, -50_000_i32, false))
+    ))
     _ = sauth.write_frame_tcp!(mut client, messages.Frame.from_json_str(
       frame.MsgType::Ping, 42_u32, messages.PingPong.new(client_ts_us: 77777_u64, server_ts_us: 0_u64).to_json
     ))
@@ -1081,6 +1088,59 @@ def test_rfc0001_clipboard_and_pipeline_conformance!
   mut mm_rep = Array[messages.Frame].new
   vp_chk.forward_viewer_input_event!(mut cb_sess, messages.InputEvent::MouseMove(10_i32, 20_i32, true), mut mm_rep)
   vp_chk.close!
+
+  # Regression: viewer session_token MUST NOT authenticate guest_icd, guest_agent, or dedicated_guest_listener
+  mut st_tok = hs.HostState.create(make_single_gpu, 512_u64, Some("tok-sec".to_string), false)
+  t_viewer = auth_uri.sign_ticket_with_scope("tok-sec", "vm-tok", now_s + 300_u64, frame.TicketScope::ScopeViewer)
+  h_init = messages.AuthHello.new(
+    ticket: t_viewer, client_kind: frame.ClientKind::Viewer, vm_id: "vm-tok",
+    preferred_gpu: Some(0_u32), preferred_codec: Some(frame.VideoCodec::H264),
+    width: Some(640_u16), height: Some(480_u16), fps: Some(60_u16),
+    vram_min_mb: Some(512_u64), vram_max_mb: Some(2048_u64), session_token: None
+  )
+  out_v = sauth.authenticate_hello!(mut st_tok, h_init, false, now_s)
+  assert(out_v.ack.ok)
+  v_tok = match out_v.ack.session_token
+  when Some(t) then t
+  when None    then assert(false, "expected viewer session_token"); return
+  end
+  # GuestIcd attempting to steal viewer session_token MUST fail AND must not consume the token
+  h_guest_steal = messages.AuthHello.new(
+    ticket: "", client_kind: frame.ClientKind::GuestIcd, vm_id: "vm-tok",
+    preferred_gpu: None, preferred_codec: None, width: None, height: None, fps: None,
+    vram_min_mb: None, vram_max_mb: None, session_token: Some(v_tok.clone)
+  )
+  assert(!sauth.authenticate_hello!(mut st_tok, h_guest_steal, false, now_s).ack.ok)
+  # Viewer attempting to use session_token on dedicated internal guest listener MUST fail
+  h_viewer_int = messages.AuthHello.new(
+    ticket: "", client_kind: frame.ClientKind::Viewer, vm_id: "vm-tok",
+    preferred_gpu: None, preferred_codec: None, width: None, height: None, fps: None,
+    vram_min_mb: None, vram_max_mb: None, session_token: Some(v_tok.clone)
+  )
+  assert(!sauth.authenticate_hello!(mut st_tok, h_viewer_int, true, now_s).ack.ok)
+  # Legitimate Viewer reconnect on external listener succeeds with the still-unconsumed token
+  h_viewer_ok = messages.AuthHello.new(
+    ticket: "", client_kind: frame.ClientKind::Viewer, vm_id: "vm-tok",
+    preferred_gpu: None, preferred_codec: None, width: None, height: None, fps: None,
+    vram_min_mb: None, vram_max_mb: None, session_token: Some(v_tok.clone)
+  )
+  assert(sauth.authenticate_hello!(mut st_tok, h_viewer_ok, false, now_s).ack.ok)
+
+  # Regression: HTTP attach rejects negative width/height and raw HTTP enforces 256 KiB body cap even without Content-Length
+  r_neg = chttp.dispatch_http_request("POST", "/vm/vm-tok/attach", Some("127.0.0.1".to_string), Some("tok-sec".to_string), r#"{"rfb_addr":"127.0.0.1:5900","width":-10,"height":720}"#, mut st_tok)
+  test.eq!(r_neg.status_code, 400)
+  mut big_body = String.with_capacity(262_200)
+  big_body << "POST /vm/vm-tok/attach HTTP/1.1\r\nHost: localhost\r\n\r\n"
+  for _bi in 0...262_145
+    big_body.push_byte!(65_u8)
+  end
+  r_big = chttp.handle_raw_http_request(big_body, Some("127.0.0.1".to_string), mut st_tok)
+  test.eq!(r_big.status_code, 413)
+
+  # Regression: force_idr must re-query latest HPRS surface (after_seq = 0) even on static desktop
+  test.eq!(stx.hprs_query_after_seq(42_u64, true), 0_u64)
+  test.eq!(stx.hprs_query_after_seq(42_u64, false), 42_u64)
+  test.eq!(stx.hprs_query_after_seq(0_u64, false), 0_u64)
 end
 
 def main

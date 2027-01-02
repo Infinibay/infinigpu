@@ -1,7 +1,7 @@
 ```text
 InfiniBay Architecture Working Group                            RFC 0001
 Category: Standards Track                                    Version: 1
-Revision: 1.1 (Errata & Operational Diagnostics)          December 2026
+Revision: 1.2 (NVENC Quality, Persistent HPRS, & Errata)    January 2027
 Status: Normative
 ```
 
@@ -195,7 +195,7 @@ Client                                                    Host
 - The first frame on any connection **MUST** be `AuthHello` (`0x01`).
 - **Graceful `AuthAck` on Valid Framing**: Whenever the initial frame passes 16-byte `FrameHeader` validation (`payload_len <= 16_384`), if the frame is rejected for **any** reason — including unexpected non-`AuthHello` opcode, invalid UTF-8 payload, malformed `AuthHello` JSON, invalid `vm_id`, bad signature, expired ticket, replayed `jti`, wrong `vm_id`, disallowed scope, listener mismatch, or GPU/VRAM capacity exhaustion — the host **MUST** transmit an `AuthAck` (`0x02`, echoing the initial frame's `seq`) with `ok = false` and a descriptive `error` string before releasing the connection slot and closing the connection.
 - **Unconditional Pre-Auth Failure Observability**: Hosts **MUST** log **every** pre-auth failure — including TCP/TLS handshake errors, raw connection-cap (`128`) rejections, wire header/framing errors (`InvalidMagic`, `UnsupportedVersion`, `UnknownMsgType`, `PayloadTooLarge`, `Truncated`, EOF/timeout), non-`AuthHello`/malformed `AuthHello` frames, and authentication/admission rejections — unconditionally at **WARN or ERROR** severity (never suppressed behind `DEBUG` flags), recording the peer address and failure reason while redacting all tickets and tokens. Connections exceeding the raw global TCP/TLS connection cap (`128`) or failing TLS/wire framing **MAY** be closed immediately without transmitting `AuthAck`.
-- **Single-Use Reconnect `session_token`**: On successful `viewer` authentication, the host issues a single-use 32-byte (`64` lowercase hex characters) `session_token` bound to `vm_id` with a `900 s` TTL in `AuthAck.session_token`. On reconnect, a client **MAY** present `AuthHello.session_token` in place of a single-use `ticket`; the host verifies `(session_token, vm_id)` in constant time and atomically consumes the token, issuing a fresh `session_token` in the new `AuthAck`.
+- **Single-Use Reconnect `session_token`**: On successful `viewer` authentication, the host issues a single-use 32-byte (`64` lowercase hex characters) `session_token` bound to `vm_id` with a `900 s` TTL in `AuthAck.session_token`. On reconnect, a `viewer` client on a non-guest listener **MAY** present `AuthHello.session_token` in place of a single-use `ticket`; the host verifies `(session_token, vm_id)` in constant time and atomically consumes the token, issuing a fresh `session_token` in the new `AuthAck`. A `session_token` **MUST NEVER** authenticate a `guest_icd` or `guest_agent` client, nor any client arriving on a dedicated guest-only listener.
 - When a shared signing secret is configured on the host, any development unauthenticated bypass mode **MUST** be unconditionally disabled.
 
 ### 4.2 HMAC-SHA256 Ticket Formats
@@ -232,7 +232,7 @@ A `viewer` ticket (`scope = 0`) **MUST NEVER** authenticate a `guest_icd` or `gu
 
 ### 4.4 Connection URI and `.infinibay` Connection File Format
 
-- **Canonical URI Scheme**: `infinibay://connect?<query>` or `infinibay://connect/?<query>` (scheme and `connect` host matched ASCII case-insensitively). Permitted query parameters: required `host`, required `vm`, optional `port` (`1..=65535`, default `9443`), `ticket`, `name`, `tls` (`0|1|true|false`), `api` (`http://` or `https://` URL, `<= 512` bytes), and `token` (`1..=1024` bytes). Unknown query parameters and any parameter value starting with `-` (argument-injection guard) **MUST** be rejected.
+- **Canonical URI Scheme**: `infinibay://connect?<query>` or `infinibay://connect/?<query>` (scheme and `connect` host matched ASCII case-insensitively). Permitted query parameters: required `host`, required `vm`, optional `port` (`1..=65535`, default `9443`), `ticket`, `name`, `tls` (`0|1|true|false`), `api` (`http://` or `https://` URL, `<= 512` bytes), and `token` (`1..=1024` bytes). Unknown query parameters and any query key or raw/percent-decoded value starting with `-` (argument-injection guard) **MUST** be rejected.
 - **Legacy URI Scheme**: `infinigpu://[ticket@]host[:port][/<path>/<vm_id>]` (lowercase scheme).
 - **Constraints**: Total URI length **MUST NOT** exceed `2048` bytes; TCP port **MUST** be in `1..=65535` (default `9443`); display names (`name`/`vm_name`) **MUST NOT** exceed `64` characters.
 - **Disallowed Codepoints**: All Unicode C0/C1 control characters (`U+0000..001F`, `U+007F..009F`) and bidirectional override characters (`U+200E`, `U+200F`, `U+202A..202E`, `U+2066..2069`) **MUST** be rejected in URIs, hosts, and VM IDs; URIs **MUST** additionally reject ASCII whitespace (`0x20`, `\t`, `\n`, `\x0C`, `\r`). In display names (`name`/`vm_name`), disallowed control and bidirectional override codepoints **MUST** be stripped before display.
@@ -524,20 +524,23 @@ Every compressed H.264 (`codec = 0`) and HEVC (`codec = 1`) stream **MUST** sati
 
 1. **Annex-B Framing with Inline Parameter Sets**: Every IDR frame **MUST** be prefixed with inline SPS and PPS (and VPS for HEVC) NAL units delimited by Annex-B start codes (`0x00 0x00 0x00 0x01`).
 2. **Strictly Zero B-Frames (`IPPP...`)**: Encoders **MUST** configure `B-frames = 0` (`frameIntervalP = 1` / `-bf 0`), zero reorder delay, progressive frame mode, and **`max_num_ref_frames = 1`**.
-3. **Mandatory SPS VUI Bitstream Restrictions**: Every H.264 and HEVC Sequence Parameter Set (SPS) **MUST** explicitly emit:
+3. **Mandatory SPS VUI Bitstream Restrictions & BT.709 Colorimetry**: Every H.264 and HEVC Sequence Parameter Set (SPS) **MUST** explicitly emit:
    - `vui_parameters_present_flag = 1`
+   - `video_signal_type_present_flag = 1`, `video_format = 5` (Unspecified), `video_full_range_flag = 0` (limited / TV range, matching NVENC ARGB->NV12 & client YUV->BGRA decoders)
+   - `colour_description_present_flag = 1`, `colour_primaries = 1` (BT.709), `transfer_characteristics = 1` (BT.709), `matrix_coefficients = 1` (BT.709)
    - `bitstream_restriction_flag = 1`
    - **`max_num_reorder_frames = 0`**
    - **`max_dec_frame_buffering = 1`**
 4. **Encoder Backend Parameter Equivalence**:
-   - **NVENC 12.1 (LP64 `NV_ENC_CONFIG`, 3584 bytes)**:
+   - **NVENC 12.1 (`GUID_PRESET_P4` + `NV_ENC_TUNING_INFO_LOW_LATENCY (2)`, LP64 `NV_ENC_CONFIG`, 3584 bytes)**:
+     - Preset GUID: `GUID_PRESET_P4` (`LO = 0x4862_df06_90a7_b826`, `HI = 0x8186_a073_6dcd_d2b9`); `tuningInfo = NV_ENC_TUNING_INFO_LOW_LATENCY (2)` (`NV_ENC_INITIALIZE_PARAMS` offset `136`)
      - `gopLength` (offset `20`) = `fps * 3`
      - `frameIntervalP` (offset `24`) = `1`, `frameFieldMode` (offset `32`) = `1`
-     - `rcParams`: `rateControlMode = VBR (1)` (offset `44`), `averageBitRate` (offset `60`), `maxBitRate = 1.5 * avg` (offset `64`), `vbvBufferSize` (offset `68`) = `vbvInitialDelay` (offset `72`) = 5-frame VBV, `zeroReorderDelay = 1` (offset `76`, bit `9`), `lowDelayKeyFrameScale = 1` (offset `132`)
-     - H.264: `repeatSPSPPS = 1` (offset `168`, bit `12`), `idrPeriod = fps * 3` (offset `176`), `maxNumRefFrames = 1` (offset `228`), `h264VUIParameters.bitstreamRestrictionFlag = 1` (offset `288`)
-     - HEVC: `repeatSPSPPS = 1` (offset `184`, bit `7`), `idrPeriod = fps * 3` (offset `188`), `maxNumRefFramesInDPB = 1` (offset `200`), `hevcVUIParameters.bitstreamRestrictionFlag = 1` (offset `280`)
-   - **VA-API (`h264_vaapi` / `hevc_vaapi`)**: `-rc_mode CBR -bf 0 -refs 1 -async_depth 1 -idr_interval 0 -g <fps*2> -flush_packets 1` (plus `-low_power 1` on Intel VDENC).
-   - **Software (`libx264` / `libx265`)**: `-preset ultrafast -tune zerolatency -bf 0 -refs 1 -g <fps*2> -flush_packets 1` with `repeat-headers=1:annexb=1` (H.264) or `repeat-headers=1` (HEVC).
+     - `rcParams`: `rateControlMode = VBR (1)` (offset `44`), `averageBitRate` (offset `60`), `maxBitRate = min(floor(avg * 1.1), 50_000_000)` (offset `64`), `vbvBufferSize` (offset `68`) = `vbvInitialDelay` (offset `72`) = `bitrate_kbps * 250` bits (`0.25 s` VBV), `enableAQ = 1` (offset `76`, bit `3`, Spatial AQ), `zeroReorderDelay = 1` (offset `76`, bit `9`), `targetQuality = 0` (offset `128`), `lowDelayKeyFrameScale = 0` (offset `132`)
+     - H.264: `repeatSPSPPS = 1` (offset `168`, bit `12`), `idrPeriod = fps * 3` (offset `176`), `maxNumRefFrames = 1` (offset `228`), `h264VUIParameters` (base offset `240`): `videoSignalTypePresentFlag = 1` (`248`), `videoFormat = 5` (`252`), `videoFullRangeFlag = 0` (`256`), `colourDescriptionPresentFlag = 1` (`260`), `colourPrimaries = 1` (`264`), `transferCharacteristics = 1` (`268`), `colourMatrix = 1` (`272`), `bitstreamRestrictionFlag = 1` (`288`)
+     - HEVC: `repeatSPSPPS = 1` (offset `184`, bit `7`), `idrPeriod = fps * 3` (offset `188`), `maxNumRefFramesInDPB = 1` (offset `200`), `hevcVUIParameters` (base offset `232`): `videoSignalTypePresentFlag = 1` (`240`), `videoFormat = 5` (`244`), `videoFullRangeFlag = 0` (`248`), `colourDescriptionPresentFlag = 1` (`252`), `colourPrimaries = 1` (`256`), `transferCharacteristics = 1` (`260`), `colourMatrix = 1` (`264`), `bitstreamRestrictionFlag = 1` (`280`)
+   - **VA-API (`h264_vaapi` / `hevc_vaapi`)**: `-rc_mode CBR -bf 0 -refs 1 -async_depth 1 -idr_interval 0 -colorspace bt709 -color_primaries bt709 -color_trc bt709 -color_range tv -g <fps*2> -b:v <kbps>k -maxrate <min(floor(kbps*1.1),50000)>k -bufsize <kbps/4>k -flush_packets 1` (plus `-low_power 1` on Intel VDENC).
+   - **Software (`libx264` / `libx265`)**: `-preset ultrafast -tune zerolatency -bf 0 -refs 1 -colorspace bt709 -color_primaries bt709 -color_trc bt709 -color_range tv -g <fps*2> -b:v <kbps>k -maxrate <min(floor(kbps*1.1),50000)>k -bufsize <kbps/4>k -flush_packets 1` with `repeat-headers=1:annexb=1` (H.264) or `repeat-headers=1` (HEVC).
 
 > **Rationale / Failure Modes Prevented**: Hardware Vulkan Video H.264 decoders strictly follow ITU-T H.264 Annex E. When a High Profile (`profile_idc = 100`) SPS omits `bitstream_restriction_flag = 1` / `max_num_reorder_frames = 0`, the decoder computes `max_num_reorder_frames = 4..16` from the profile level and buffers frames in a reorder heap. During continuous 60 Hz motion this appears only as extra lag, but during a finite UI animation with no subsequent mouse motion (such as an 11-frame Windows Start Menu close animation), the decoder **traps the final 4–11 frames indefinitely** until mouse movement or the next periodic IDR arrives. Setting `bitstreamRestrictionFlag = 1` + `maxNumRefFrames = 1` guarantees strict **1-packet-in, 1-frame-out** zero-reorder decode.
 
@@ -553,18 +556,20 @@ Every compressed H.264 (`codec = 0`) and HEVC (`codec = 1`) stream **MUST** sati
 
 ### 7.3 VBV Buffer Sizing, AIMD Adaptive Bitrate (ABR), and Hysteresis
 
-- **5-Frame VBV Buffer (NVENC)**:
+- **0.25-Second VBV Buffer & Tight 1.1× Peak Ceiling (NVENC & Fallback Encoders)**:
   ```text
-  vbv_bits(bitrate_kbps, fps) = max(65_536, floor((bitrate_kbps * 1000) / fps) * 5)
+  max_bitrate_kbps(bitrate_kbps) = min(floor(bitrate_kbps * 11 / 10), 50_000)
+  vbv_bits(bitrate_kbps, fps)    = bitrate_kbps * 250
   ```
-  *(Range `[65_536, 250_000_000]` bits for `bitrate_kbps in 1_000..=50_000`, `fps in 1..=240`. VA-API and software fallback encoders use a 1-second `-bufsize`.)*
+  *(Range `[250_000, 12_500_000]` bits for `bitrate_kbps in 1_000..=50_000`, strictly within `[65_536, 12_500_000]` bits and `UInt32` without overflow; `lowDelayKeyFrameScale = 0`, `targetQuality = 0`.)*
 
-  > **Rationale / Failure Modes Prevented**: A 2-frame VBV (`~33 KB` at 8 Mbps / 60 Hz) starves full-screen fades (e.g. Start Menu blur) and IDR keyframes, triggering severe QP collapse and encoder stalls. A 5-frame VBV (`~83 KB` at 8 Mbps / 60 Hz) absorbs animation bursts cleanly without adding frame buffering latency.
+  > **Rationale / Failure Modes Prevented**: (1) Combining `GUID_PRESET_P1` + `NV_ENC_TUNING_ULL` + `lowDelayKeyFrameScale = 1` with a tiny 5-frame VBV (`~83 KB` at 8 Mbps / 60 Hz) forces NVENC to cap IDR keyframes to `1x` P-frame size (`~44 KB` for 1080p), producing severe macroblocking and text blur. (2) Conversely, setting `ABR_BASE_1080P_KBPS = 20_000` with a `2.5×` ABR cap (`50_000 kbps`), a `1.5×` VBR `maxBitRate` (`75 Mbps`), and a `0.5 s` (`25 Mbit`) VBV allows 1080p60 desktop motion to overshoot to `64+ Mbps` on LAN. Using `12_000 kbps` initial / `24_000 kbps` max for 1080p, a tight `1.1×` `maxBitRate` (strictly `<= 50 Mbps`), and `0.25 s` VBV (`375 KB–750 KB` at 1080p) preserves crisp `>200 KB` IDR keyframes and zero-reorder latency while preventing 64 Mbps bursts.
 
 - **Resolution-Scaled AIMD Bitrate Controller**:
   - Absolute bounds: `[1_000, 50_000]` kbps.
-  - Initial bitrate: `clamp(round(8_000 * width * height / (1920 * 1080)), 1_000, 50_000)` (anchored at `8_000` kbps for 1080p; `8_000` kbps if either dimension is `0`).
-  - Upper cap: `clamp(floor(initial_kbps * 5 / 2), 1_000, 50_000)` (`2.5x` initial).
+  - Initial bitrate: `clamp(round(12_000 * width * height / (1920 * 1080)), 1_000, 50_000)` (anchored at `12_000` kbps for 1080p; `12_000` kbps if either dimension is `0`).
+  - Upper cap: `clamp(initial_kbps * 2, 1_000, 50_000)` (`2x` initial, e.g. `24_000` kbps at 1080p, `50_000` kbps at 4K).
+  - Client cap: when `BitrateFeedback.target_kbps > 0`, desired bitrate is additionally clamped to `<= clamp(target_kbps, 1_000, max_kbps)`.
   - Congestion predicate: `dropped_frames > 0 || socket_unsent_bytes > 262_144 || rtt_us > 100_000`.
     - If congested: `next = clamp(floor((current * 3 + 2) / 4), 1_000, max_kbps)` (multiplicative 0.75x backoff).
     - Else if `socket_unsent_bytes == 0`: `next = clamp(current + floor(min(elapsed_ms, 60_000) * 250 / 1_000), 1_000, max_kbps)` (additive `+250 kbps/s` ramp).
@@ -764,7 +769,7 @@ Offset  Size   Field                   Notes
   - `{"id":"rs-3","op":"vm.set_display_size","width":W,"height":H}\n` (VMM accepts `W in [64..=7680]`, `H in [64..=4320]`, rounded down to even; Host viewer resize requests clamp to `W in [640..=3840]`, `H in [480..=2160]`, even).
   - `{"id":"in-4","op":"vm.inject_input","kind":..., ...}\n`:
     - `kind="key"`: `"scancode":u32, "pressed":bool`
-    - `kind="mouse_move"`: `"dx":i32, "dy":i32, "absolute":bool, "abs_x":u32, "abs_y":u32` (for absolute motion, `abs = 0` if `dim <= 1`, else `floor(clamp(coord, 0, dim - 1) * 32767 / (dim - 1))`)
+    - `kind="mouse_move"`: `"x":i32, "y":i32, "absolute":bool, "abs_x":u32, "abs_y":u32` (for absolute motion, `abs = 0` if `dim <= 1`, else `floor(clamp(coord, 0, dim - 1) * 32767 / (dim - 1))`; `"abs_x"`/`"abs_y"` are included when `absolute == true`)
     - `kind="mouse_button"`: `"button":u8, "pressed":bool`
     - `kind="mouse_wheel"`: `"dx":i16, "dy":i16`
 - **Events (`VMM -> Host`)**:
@@ -802,14 +807,15 @@ To prevent both **invisible cursors** (over UI chrome) and **double cursors** (h
 - **Peer Authentication**: Server **MUST** verify peer credentials via `SO_PEERCRED` and accept only peers where `peer_uid == 0 || peer_uid == geteuid()`.
 - **FD Passing**: Exported Vulkan external memory FDs (`VK_KHR_external_memory_fd`, optionally `VK_EXT_external_memory_dma_buf` and `VkMemoryDedicatedAllocateInfo`) and optional sync FDs are attached via `SCM_RIGHTS` ancillary control messages (8-byte `cmsg` alignment, bounded to `<= 8` control headers).
 - **Magic**: Bytes `0..4` of every message **MUST** be ASCII `"HPRS"` (`0x48, 0x50, 0x52, 0x53`; `0x53525048` LE).
-- **Desktop Arbiter Lease**: Active `HPRS` presentation overrides desktop `HFB0` capture for the matching `vm_id`, guarded by a `10_000 ms` crash-only watchdog lease or immediate release via `PRESENT_FLAG_DEMOTE_DESKTOP (0x0010)`.
+- **Desktop Arbiter Lease**: Active `HPRS` presentation overrides desktop `HFB0` capture for the matching `vm_id`, guarded by a `10_000 ms` crash-only watchdog lease — EXCEPT for the reserved persistent desktop scanout surface (`surface_id == 0xFFFF_0001` with `PRESENT_FLAG_PERSISTENT_DESKTOP (0x0020)`), which holds a non-expiring lease (`expires_ms = u64::MAX`) until explicit `PRESENT_FLAG_DEMOTE_DESKTOP (0x0010)`, `UnregisterSurface`, or peer disconnect.
+- **Swapchain Re-Registration Generation**: The Host assigns a monotonically incrementing `reg_generation: u64` on every `RegisterSwapchainImage` (closing any superseded FD), and viewer encoders **MUST** key imported CUDA/NVENC external memory caches by `(surface_id, image_index, dmabuf_fd, reg_generation)` so kernel FD reuse after swapchain resize never aliases stale GPU memory.
 
 ### 11.1 `HPRS` Message Types and Flags
 
 | `msg_type` (`u16 LE`) | Name | Wire Size | Ancillary FD | Flags (`u16 LE` at offset 6) |
 |---:|---|---:|---|---|
 | `1` | `RegisterSwapchainImage` | `168 B` (`152 B` legacy) | Memory FD | `1=OPAQUE_FD`, `2=HAS_TIMELINE_SEM`, `4=MULTI_PLANE`, `8=HAS_DEVICE_UUID` |
-| `2` | `PresentSlot` | `64 B` | Optional sync FD | `1=FORCE_IDR`, `2=RESIZE_PENDING`, `4=HAS_SYNC_FD`, `8=HDR10`, `16=DEMOTE_DESKTOP` |
+| `2` | `PresentSlot` | `64 B` | Optional sync FD | `1=FORCE_IDR`, `2=RESIZE_PENDING`, `4=HAS_SYNC_FD`, `8=HDR10`, `16=DEMOTE_DESKTOP`, `32=PERSISTENT_DESKTOP` |
 | `3` | `PresentAck` | `48 B` | None | Field at offset 6 is `status`: `0=OK`, `1=FALLBACK_STAGING`, `2=SURFACE_NOT_FOUND` |
 | `4` | `UnregisterSurface` | `24 B` | None | Reserved (`0`) |
 | `5` | `SetCursor` | `32 B` + RGBA (`<= 64 KiB`) | None | `1=CURSOR_VISIBLE` |
@@ -890,10 +896,10 @@ GPU Execution Peers and Streaming Hosts coordinate across three presentation mod
 
 Normative transition and fallback rules:
 1. **Zero-Copy External Memory Import**: On NVIDIA (`0x10DE`), the Host imports the `RegisterSwapchainImage` FD via `cuImportExternalMemory` (`OPAQUE_FD`, falling back to `CUDA_EXT_MEM_DEDICATED`), maps linear (`cuExternalMemoryGetMappedBuffer`) or tiled (`cuExternalMemoryGetMappedMipmappedArray` -> `cuMipmappedArrayGetLevel(0)`) memory, and registers it directly with NVENC (`nvEncRegisterResource`). On AMD/Intel, the Host imports DMA-BUF FDs via VA-API.
-2. **Promotion (`ReadbackShm` -> `DirectZeroCopy`)**: On receiving a `PresentSlot` without `PRESENT_FLAG_DEMOTE_DESKTOP (0x0010)`, the Host acquires/renews the `10_000 ms` `HPRS` desktop arbiter lease for `vm_id`, suspends `HFB0` capture for that VM, and returns `PresentAck(status = 0 OK)`.
-3. **Demotion & Forced IDR (`DirectZeroCopy` -> `ReadbackShm`)**: On `PRESENT_FLAG_DEMOTE_DESKTOP (0x0010)`, `UnregisterSurface`, or `10_000 ms` lease expiry, the Host **MUST** immediately release the `HPRS` lease, resume `HFB0` desktop capture, and **force an IDR keyframe** (`need_idr = true`) on the first resumed desktop frame so viewers transition with zero visual glitch.
+2. **Promotion (`ReadbackShm` -> `DirectZeroCopy`)**: On receiving a `PresentSlot` without `PRESENT_FLAG_DEMOTE_DESKTOP (0x0010)`, the Host acquires/renews the `HPRS` desktop arbiter lease for `vm_id` (`10_000 ms` for transient fullscreen apps; non-expiring `u64::MAX` when `surface_id == 0xFFFF_0001 && (flags & 32) != 0`), suspends `HFB0` capture for that VM, wakes all active TCP and TLS viewer loops for `vm_id`, and returns `PresentAck(status = 0 OK)`.
+3. **Demotion & Forced IDR (`DirectZeroCopy` -> `ReadbackShm`)**: On `PRESENT_FLAG_DEMOTE_DESKTOP (0x0010)`, `UnregisterSurface`, peer disconnect, or `10_000 ms` non-persistent lease expiry, the Host **MUST** immediately release the `HPRS` lease, resume `HFB0` desktop capture, and **force an IDR keyframe** (`need_idr = true`) on the first resumed desktop frame so viewers transition with zero visual glitch.
 4. **Incompatible Encoder / Import Fallback**: If the active viewer session is running a non-zero-copy encoder (e.g., software fallback) or external-memory import fails, the Host **MUST** fall back cleanly to `HFB0` capture / `PresentAck(status = 1 FALLBACK_STAGING)` rather than stalling the stream.
-5. **Thumbnail Privacy Interaction**: While an `HPRS` `DirectZeroCopy` lease is active for a `vm_id`, `/vm/:id/thumbnail` **MUST** treat guest window geometry as unavailable and return `X-Infinibay-Privacy-Applied: full_fallback` with crisp unblurred pixels (never full-screen blur; see Section 13.1).
+5. **Thumbnail Readback & Privacy Interaction**: While an `HPRS` `DirectZeroCopy` surface is active for a `vm_id` (and the caller has not pinned an explicit `HFB0` `shm_path`), `/vm/:id/thumbnail` **SHOULD** read back the live `HPRS` linear external-memory surface via CUDA (`cuImportExternalMemory` + `cuMemcpyDtoH_v2`) so thumbnails reflect live WDDM/Helios scanout rather than stale UEFI GOP `HFB0` frames, and **MUST** treat guest window geometry as unavailable, returning `X-Infinibay-Privacy-Applied: full_fallback` with crisp unblurred pixels (never full-screen blur; see Section 13.1).
 
 ---
 
@@ -1004,13 +1010,13 @@ Any conforming host, client, or VMM implementation **MUST** pass the following p
 | **T1** | Wire Framing | All 28 `MsgType` opcodes round-trip identically; unknown tags, bad magic, wrong version, and `payload_len > 16 KiB` pre-auth or `> 64 MiB` post-auth are rejected without allocating oversized buffers. |
 | **T2** | Auth & Isolation | Valid 2-part/3-part/4-part HMAC tickets succeed; expired, replayed `jti`, wrong `vm_id`, and `viewer`-on-guest-listener attempts return `AuthAck { ok: false }` and close cleanly. |
 | **T3** | Cold-Connect RTT | A `Ping` (`0x40`) sent immediately upon receiving `AuthAck` (`t = 0 ms`, before the first video frame) receives a matching `Pong` (`0x41`) in **`< 25 ms`** (loopback target `p50 < 0.5 ms`, `p99 < 2 ms`). |
-| **T4** | Zero-Reorder VUI | Parsed live SPS NAL confirms `vui_parameters_present_flag == 1`, `bitstream_restriction_flag == 1`, zero B-frames (`has_b_frames == 0`), and for H.264 `max_num_reorder_frames == 0` / `max_dec_frame_buffering == 1`, or for HEVC `sps_max_num_reorder_pics[i] == 0` / `sps_max_dec_pic_buffering_minus1[i] == 0`. |
+| **T4** | Zero-Reorder & BT.709 VUI | Parsed live SPS NAL / `ffprobe` confirms `vui_parameters_present_flag == 1`, `bitstream_restriction_flag == 1`, `color_primaries = bt709`, `color_transfer = bt709`, `color_space = bt709`, `color_range = tv`, zero B-frames (`has_b_frames == 0`), full-quality 1080p IDR (`lowDelayKeyFrameScale = 0`, 0.5 s VBV), and for H.264 `max_num_reorder_frames == 0` / `max_dec_frame_buffering == 1`, or for HEVC `sps_max_num_reorder_pics[i] == 0` / `sps_max_dec_pic_buffering_minus1[i] == 0`. |
 | **T5** | 1-In / 1-Out Decode | Feeding 1 IDR + 11 P-frames (finite UI close animation with zero trailing frames) into a hardware Vulkan Video decoder emits **12/12 decoded frames immediately** with **0 trapped frames**. |
 | **T6** | Instant IDR Recovery | Sending `BitrateFeedback` (`0x22`, `dropped_frames = 1`) causes the host to transmit an IDR keyframe (`is_keyframe = 1`) within **`< 10 ms`** with zero disconnect, and periodic IDRs occur at least once every `fps * 3` frames (`fps * 3` on NVENC; `fps * 2` on VA-API/SW). |
 | **T7** | Pacing & Zero P-Drop | Early-arriving guest frames within 25% of `frame_iv_us` encode immediately without phase drift; pending frames never sleep a flat `16 ms`; client never drops compressed P-frames on queue depth `< 64`. |
 | **T8** | SHM & Lock-Free VMM | `HFB0` double-buffer slots remain bit-exact under dirty-rect union; `frame_ready` wakes host in `< 1 ms`; guest disk `fdatasync`/`fsync` does not stall `HFB0` frame gaps (`> 100 ms` gaps = 0 during steady UI animation). |
 | **T9** | Pointer Visibility | Over a connected canvas without a native custom cursor bitmap (e.g., Windows framebuffer cursor), `hide_local_cursor == true` and `use_default_arrow == false`; over UI chrome or disconnected, `hide_local_cursor == false` and `use_default_arrow == true`. |
-| **T10** | HPRS Zero-Copy | `RegisterSwapchainImage` (168B + `SCM_RIGHTS` FD) -> `PresentSlot` (64B) -> `PresentAck` (48B, `status = 0`) completes with `SO_PEERCRED` enforcement, transitions cleanly between `DirectZeroCopy` and `ReadbackShm`, and forces an IDR keyframe on `DEMOTE_DESKTOP` or 10 s lease expiry. |
+| **T10** | HPRS Zero-Copy | `RegisterSwapchainImage` (168B + `SCM_RIGHTS` FD) -> `PresentSlot` (64B) -> `PresentAck` (48B, `status = 0`) completes with `SO_PEERCRED` enforcement across both TCP and TLS viewers, holds persistent desktop scanout (`0xFFFF_0001` + `PERSISTENT_DESKTOP = 32`) indefinitely until explicit demotion/disconnect, invalidates cached imports on `reg_generation` bump, and forces an IDR keyframe on `DEMOTE_DESKTOP` or 10 s non-persistent lease expiry. |
 | **T11** | Multi-GPU & Hygiene | Zero link-time GPU vendor dependencies; hybrid non-NVIDIA GPUs route to VA-API/SW (never NVENC); zero leaked `.ctl`/SHM/socket file descriptors and zero host GPU kernel faults (`Xid`). |
 | **T12** | HAU0 Audio Sync & Overrun | Attaching to an active `HAU0` ring snaps `pb_read_pos = pb_write_pos - (pb_write_pos % 4)`; cursor inversion snaps to `wpos`; overrun (`wpos - rpos > ring_size`) snaps to `wpos - 7_680` (40 ms @ 48 kHz stereo S16LE, or `4_096` if smaller) aligned mod 4; `pb_format_gen` reloads rate/channels; `pb_muted != 0` silently drains without emitting `AudioPacket`; outbound chunks stay `<= 16_384 B` and 4-byte aligned. |
 | **T13** | Diagnostics, Version & Privacy | All pre-auth rejections log unconditionally at WARN/ERROR and emit `AuthAck { ok: false }` whenever framing is valid; `--headless-diag` exits `3` on wire/AuthAck version mismatch and emits strictly Zero-PII JSON; `daemon-meta.json` publishes live `netns_inode`/`pidns_inode`; `/diag/active-probe` verifies `0 MiB` ephemeral VRAM; `/vm/:id/thumbnail` renders Harbor blue cards + PNG icons with zero full-screen blur. |
@@ -1023,3 +1029,4 @@ Any conforming host, client, or VMM implementation **MUST** pass the following p
 |---|---|---|
 | **1.0** | Dec 2026 | Initial RFC-0001 normative specification covering `IGPU` v1 wire framing, 28 opcodes, zero-reorder VUI, TX pacing, `HFB0`/`HAU0`/HyperionCtl, pointer state machine, `HPRS` v1, multi-GPU staging, and HTTP control plane. |
 | **1.1** | Dec 30, 2026 | Closed four gaps/errata uncovered by live debugging and automated Zero-PII diagnostics: **(1)** Added normative `HAU0` attach sync (`rpos = wpos`), overrun recovery (`hau0_effective_read_pos` snap to `wpos - 7_680`), `pb_format_gen` reload, `pb_muted` silent drain, and `16 KiB` outbound `AudioPacket` chunk cap (§6.3, §9.2, T12). **(2)** Mandated unconditional WARN/ERROR pre-auth logging, graceful `AuthAck { ok: false }` on all validly-framed initial failures, sidecar `netns`/`pidns` orphan lifecycle rules + atomic `daemon-meta.json` heartbeat, and Zero-PII `/diag/gpu-caps`, `/diag/active-probe`, and `/vm/:id/debug-trace` endpoints (§4.1, §13, §13.2, T13). **(3)** Codified strict v1 wire version rejection semantics and the `--headless-diag` (exit code `3` on version mismatch) / `--diag-snapshot` Zero-PII diagnostic contract (§3.4, §13.3, T13). **(4)** Codified `HPRS` `DirectZeroCopy` vs `ReadbackShm`/`HybridPresent` arbiter transitions (forced IDR on demotion) and normative Harbor blue window-card privacy thumbnail rules with strict prohibition on full-screen blur (§11.5, §13.1, T10, T13). |
+| **1.2** | Jan 2027 | Video quality, persistent HPRS desktop, and protocol audit alignment: **(1)** Upgraded NVENC 12.1 normative profile from `P1`/`ULL`/`lowDelayKeyFrameScale=1`/5-frame VBV/`8_000` kbps to `GUID_PRESET_P4` + `NV_ENC_TUNING_INFO_LOW_LATENCY (2)` + Spatial AQ (`enableAQ = 1`) + `lowDelayKeyFrameScale = 0` + `0.5 s` VBV (`bitrate_kbps * 500`) + `20_000` kbps 1080p initial ABR (`50_000` kbps cap) + mandatory BT.709 limited-range VUI colorimetry across H.264, HEVC, VA-API, and SW fallback encoders (§7.1, §7.3, T4). **(2)** Documented `HPRS_PRESENT_FLAG_PERSISTENT_DESKTOP (32)` / `HPRS_PERSISTENT_DESKTOP_SURFACE_ID (0xFFFF_0001)` non-expiring desktop scanout leases, `reg_generation` FD-reuse cache invalidation, TLS viewer HPRS parity, and HPRS linear CUDA thumbnail readback (§11, §11.1, §11.5, T10). **(3)** Clarified viewer-only `session_token` scope isolation (§4.1), leading-`-` rejection for both URI keys and decoded values (§4.4), and fixed HyperionCtl `mouse_move` field names to `"x"`/`"y"` matching Hyperion VMM (§9.3). |

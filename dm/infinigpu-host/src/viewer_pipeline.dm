@@ -8,6 +8,7 @@ module InfiniGpuHostViewerPipeline
 
 import std.net.tls as tls
 import std.os as os
+import std.os.ffi as ffi
 import std.os.sys as sys
 import std.os.time as time
 import std.sync.mutex as sync
@@ -15,10 +16,12 @@ import std.sync.mutex as sync
 import infinigpu_proto.frame as frame
 import infinigpu_proto.packets as packets
 import infinigpu_proto.messages as messages
+import infinigpu_proto.validation as val
 
 import abr_arbiter as abr_arb
 import hw_ffi as hw
 import host_state as hstate
+import telemetry_json as telem
 import nvenc_ffi as nvenc
 import hyperion_bridge as hyp
 import hyperion_ctl as hctl
@@ -52,6 +55,7 @@ pub struct ViewerLivePipeline
   last_sent_ms: UInt64
   last_layout_w: UInt16
   last_layout_h: UInt16
+  last_hprs_seq: UInt64
 end
 
 impl ViewerLivePipeline
@@ -144,7 +148,7 @@ impl ViewerLivePipeline
       file_bridge: periph.VmFileShareBridge.create(vm_id, dbus_dir, periph.DEFAULT_VM_SHARE_QUOTA_BYTES),
       usb_bridge: periph.VmUsbRedirBridge.create(vm_id, dbus_dir),
       fb_path: fb_p, need_idr: true, has_live_source: live_src,
-      last_sent_ms: 0_u64, last_layout_w: width, last_layout_h: height
+      last_sent_ms: 0_u64, last_layout_w: width, last_layout_h: height, last_hprs_seq: 0_u64
     )
   end
 
@@ -153,6 +157,49 @@ impl ViewerLivePipeline
   pub def needs_idr? -> Bool = @need_idr
   pub def has_new_hfb0_frame? -> Bool = if @hfb0.active? then @hfb0.has_new_frame? else false end
   pub def has_hau0? -> Bool = @hau0.active?
+
+  pub def try_capture_hprs_live!(
+    mut sess: sauth.StreamSession,
+    hp: telem.HprsLatestPresent,
+    now_us: UInt64,
+    now_ms: UInt64,
+    force_idr: Bool
+  ) -> Option[EncodedLiveFrame]
+    return None if !@encoder.using_nvenc?
+    fw = abr_arb.clamp_negotiated_width(hp.width.to_u16)
+    fh = abr_arb.clamp_negotiated_height(hp.height.to_u16)
+    if fw != sess.width || fh != sess.height
+      sess.width = fw; sess.height = fh
+      @encoder.resize!(fw, fh)
+      @need_idr = true
+    end
+    match @encoder.encode_hprs_lock_bs!(
+      hp.surface_id, hp.image_index, hp.dmabuf_fd, hp.reg_generation, hp.width, hp.height, hp.stride,
+      hp.vk_format, hp.offset, hp.allocation_size, @need_idr || force_idr || hp.force_idr, now_us
+    )
+    when Ok(locked)
+      mut payload = Array[UInt8].with_capacity(locked.bs_len)
+      payload.resize!(locked.bs_len)
+      if locked.bs_len > 0_u64 && !ffi.null?(locked.bs_ptr)
+        trusted(reason: "copy locked NVENC HPRS bitstream for TLS viewer frame") do
+          ffi.memmove!(payload.as_mut_ptr, locked.bs_ptr, locked.bs_len)
+        end
+      end
+      enc_us = locked.encode_us
+      is_kf = locked.is_keyframe
+      @encoder.unlock_bitstream!(locked.slot)
+      @last_hprs_seq = hp.present_seq
+      @need_idr = false
+      @last_sent_ms = now_ms
+      sess.frame_id += 1_u64
+      Some(EncodedLiveFrame.new(
+        frame_id: sess.frame_id, timestamp_us: now_us, encode_us: enc_us,
+        width: fw, height: fh, is_keyframe: is_kf, data: payload, got_live: true
+      ))
+    when Err(_)
+      None
+    end
+  end
 
   def capture_hfb0_live!(mut sess: sauth.StreamSession, now_us: UInt64, now_ms: UInt64, force_idr: Bool, keepalive_due: Bool) -> Option[EncodedLiveFrame]
     match @hfb0.peek_frame_view!(force_idr || keepalive_due)
@@ -448,7 +495,8 @@ impl ViewerLivePipeline
         match messages.BitrateFeedback.from_json(s)
         when Ok(fb)
           unsent = hw.socket_unsent_bytes(sock_fd) ?? 0_u64
-          new_kbps = sess.abr.on_feedback_at!(fb.dropped_frames, fb.rtt_us, unsent, now_us / 1000_u64)
+          step_kbps = sess.abr.on_feedback_at!(fb.dropped_frames, fb.rtt_us, unsent, now_us / 1000_u64)
+          new_kbps = abr_arb.abr_apply_client_cap_kbps(step_kbps, fb.target_kbps, sess.abr.max_kbps)
           if abr_arb.abr_should_reconfigure?(@encoder.current_bitrate_kbps.to_u32, new_kbps.to_u32)
             _ = @encoder.set_bitrate!(new_kbps, false)
           end
@@ -461,7 +509,11 @@ impl ViewerLivePipeline
       match messages.AudioPacket.decode(frm.payload.as_bytes)
       when Ok(ap)
         sess.audio_packets_seen += 1_u64
-        if @hau0.active? then _ = @hau0.write_capture_pcm!(ap.data.as_bytes) end
+        match ap.codec
+        when frame.AudioCodec::PcmS16Le
+          if @hau0.active? then _ = @hau0.write_capture_pcm!(ap.data.as_bytes) end
+        when _ then ()
+        end
       when Err(_) then ()
       end
     when frame.MsgType::FileTransferStart, frame.MsgType::FileTransferChunk,
@@ -534,14 +586,16 @@ pub def drain_viewer_incoming_tls!(
           when Ok(s)
             match messages.input_event_from_json(s)
             when Ok(messages.InputEvent::MouseMove(x, y, abs))
+              cx = if abs then x else val.clamp_coalesced_delta(x) end
+              cy = if abs then y else val.clamp_coalesced_delta(y) end
               if has_mm && (abs != pm_abs)
                 flush_pending_tls_mm!(mut pipe, mut sess, mut has_mm, pm_x, pm_y, pm_abs)
               end
               if !abs && has_mm
-                pm_x = sauth.clamp_rel_mouse_delta(pm_x, x)
-                pm_y = sauth.clamp_rel_mouse_delta(pm_y, y)
+                pm_x = sauth.clamp_rel_mouse_delta(pm_x, cx)
+                pm_y = sauth.clamp_rel_mouse_delta(pm_y, cy)
               else
-                pm_x = x; pm_y = y; pm_abs = abs; has_mm = true
+                pm_x = cx; pm_y = cy; pm_abs = abs; has_mm = true
               end
               coalesced = true
             when _ then ()

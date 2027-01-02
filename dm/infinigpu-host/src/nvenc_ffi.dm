@@ -78,7 +78,7 @@ impl NvencSession
       init_params: Array[UInt8].new, lock_in_buf: Array[UInt8].new, pic_buf: Array[UInt8].new,
       lock_bs_buf: Array[UInt8].new, reg_res_buf: Array[UInt8].new, map_res_buf: Array[UInt8].new,
       copy2d_buf: Array[UInt8].new, gpu_index: 0_u32, width: 0_u16, height: 0_u16, fps: 60_u16,
-      codec_id: 0_u8, bitrate_kbps: 8_000_u64, frame_idx: 0_u32
+      codec_id: 0_u8, bitrate_kbps: 12_000_u64, frame_idx: 0_u32
     )
   end
 
@@ -230,7 +230,7 @@ impl NvencSession
     mut reconfig = abi.alloc_zero_buf(abi.SZ_RECONFIG)
     abi.write_reconfig_params!(
       mut reconfig, mut @enc_cfg, mut @init_params,
-      (eff * 1_000_u64).to_u32, (eff * 1_500_u64).to_u32,
+      abi.nvenc_avg_bitrate_bps(eff).to_u32, abi.nvenc_max_bitrate_bps(eff).to_u32,
       abi.nvenc_vbv_bits(eff, @fps).to_u32, force_idr
     )
     need_push = !@ctx_bound
@@ -398,22 +398,30 @@ impl NvencSession
   end
 
   pub def import_hprs_surface!(
-    surface_id: UInt64, image_index: UInt32, dmabuf_fd: Int32, width: UInt32, height: UInt32,
+    surface_id: UInt64, image_index: UInt32, dmabuf_fd: Int32, reg_generation: UInt64, width: UInt32, height: UInt32,
     stride: UInt32, vk_format: Int32, offset: UInt64, allocation_size: UInt64
   ) -> Result[UInt32, String]
     return Err("NVENC session closed") if ffi.null?(@encoder) || ffi.null?(@cu_ctx)
     return Err("CUDA external memory APIs unavailable") if ffi.null?(@cu.fn_import_ext_mem) || ffi.null?(@cu.fn_destroy_ext_mem) || ffi.null?(@nv.fn_reg_res) || ffi.null?(@nv.fn_map_res)
     return Err("invalid HPRS external memory fd or size") if dmabuf_fd < 0_i32 || allocation_size == 0_u64 || width < 64_u32 || height < 64_u32
+    mut stale_same_key = false
     for i in 0...@hprs_slots.size.to_i64
       s = @hprs_slots[i]
-      return Ok(i.to_u32) if s.surface_id == surface_id && s.image_index == image_index && s.width == width && s.height == height && !ffi.null?(s.reg_res)
+      if !ffi.null?(s.reg_res) && interop.hprs_slot_cache_hit?(
+        s.surface_id, s.image_index, s.dmabuf_fd, s.reg_generation, s.width, s.height,
+        surface_id, image_index, dmabuf_fd, reg_generation, width, height
+      )
+        return Ok(i.to_u32)
+      elsif s.surface_id == surface_id && s.image_index == image_index
+        stale_same_key = true
+      end
     end
-    if @hprs_slots.size >= 4_u64 then self.release_hprs_surfaces! end
+    if stale_same_key || @hprs_slots.size >= 4_u64 then self.release_hprs_surfaces! end
     need_push = !@ctx_bound
     if need_push then self.push_ctx_now! end
     slot = match nvhprs.import_hprs_ext_mem_slot!(
       @cu, @nv, @encoder, mut @reg_res_buf,
-      surface_id, image_index, dmabuf_fd, width, height, stride, vk_format, offset, allocation_size
+      surface_id, image_index, dmabuf_fd, reg_generation, width, height, stride, vk_format, offset, allocation_size
     )
     when Ok(s)  then s
     when Err(e) then if need_push then self.pop_ctx_now! end; return Err(e)
@@ -425,14 +433,14 @@ impl NvencSession
   end
 
   pub def encode_hprs_surface_lock_bs!(
-    surface_id: UInt64, image_index: UInt32, dmabuf_fd: Int32, width: UInt32, height: UInt32,
+    surface_id: UInt64, image_index: UInt32, dmabuf_fd: Int32, reg_generation: UInt64, width: UInt32, height: UInt32,
     stride: UInt32, vk_format: Int32, offset: UInt64, allocation_size: UInt64,
     force_idr: Bool, timestamp_us: UInt64
   ) -> Result[interop.LockedNvencBitstream, String]
     return Err("NVENC session closed") if ffi.null?(@encoder) || ffi.null?(@bs_buf)
     if @locked_bs_slot >= 0_i8 then self.unlock_bitstream!(@locked_bs_slot.to_u8) end
     t0 = time.monotonic_ns
-    slot_idx = try self.import_hprs_surface!(surface_id, image_index, dmabuf_fd, width, height, stride, vk_format, offset, allocation_size)
+    slot_idx = try self.import_hprs_surface!(surface_id, image_index, dmabuf_fd, reg_generation, width, height, stride, vk_format, offset, allocation_size)
     entry = @hprs_slots[slot_idx.to_i64]
     need_push = !@ctx_bound
     if need_push then self.push_ctx_now! end
@@ -572,12 +580,12 @@ impl LiveVideoEncoder
   end
 
   pub def encode_hprs_lock_bs!(
-    surface_id: UInt64, image_index: UInt32, dmabuf_fd: Int32, width: UInt32, height: UInt32,
+    surface_id: UInt64, image_index: UInt32, dmabuf_fd: Int32, reg_generation: UInt64, width: UInt32, height: UInt32,
     stride: UInt32, vk_format: Int32, offset: UInt64, allocation_size: UInt64,
     force_idr: Bool, timestamp_us: UInt64
   ) -> Result[interop.LockedNvencBitstream, String]
     return Err("NVENC not active") if !@using_nvenc
-    @nvenc.encode_hprs_surface_lock_bs!(surface_id, image_index, dmabuf_fd, width, height, stride, vk_format, offset, allocation_size, force_idr, timestamp_us)
+    @nvenc.encode_hprs_surface_lock_bs!(surface_id, image_index, dmabuf_fd, reg_generation, width, height, stride, vk_format, offset, allocation_size, force_idr, timestamp_us)
   end
 
   pub def set_bitrate!(bitrate_kbps: UInt64, force_idr: Bool) -> Bool

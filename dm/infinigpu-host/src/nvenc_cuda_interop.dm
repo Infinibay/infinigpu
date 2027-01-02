@@ -48,6 +48,8 @@ end
 pub struct HprsImportedSlot
   surface_id: UInt64
   image_index: UInt32
+  dmabuf_fd: Int32
+  reg_generation: UInt64
   width: UInt32
   height: UInt32
   stride: UInt32
@@ -59,6 +61,27 @@ pub struct HprsImportedSlot
   reg_res: RawPtr
   buf_fmt: UInt32
   is_array: Bool
+end
+
+pub verified total def hprs_slot_cache_hit?(
+  cached_surf: UInt64,
+  cached_img: UInt32,
+  cached_fd: Int32,
+  cached_gen: UInt64,
+  cached_w: UInt32,
+  cached_h: UInt32,
+  req_surf: UInt64,
+  req_img: UInt32,
+  req_fd: Int32,
+  req_gen: UInt64,
+  req_w: UInt32,
+  req_h: UInt32
+) -> res: Bool
+  ensures (cached_gen != req_gen ==> res == false)
+  ensures (cached_fd != req_fd ==> res == false)
+  ensures (cached_surf != req_surf ==> res == false)
+
+  cached_surf == req_surf && cached_img == req_img && cached_fd == req_fd && cached_gen == req_gen && cached_w == req_w && cached_h == req_h
 end
 
 pub struct CudaApiTable
@@ -389,10 +412,18 @@ pub def build_ffmpeg_encoder_args(
       args.push!("-x264-params"); args.push!("repeat-headers=1:annexb=1")
     end
   end
+  args.push!("-colorspace"); args.push!("bt709")
+  args.push!("-color_primaries"); args.push!("bt709")
+  args.push!("-color_trc"); args.push!("bt709")
+  args.push!("-color_range"); args.push!("tv")
   args.push!("-g"); args.push!("#{fps * 2_u16}")
-  args.push!("-b:v"); args.push!("#{kbps}k")
-  args.push!("-maxrate"); args.push!("#{(kbps * 3_u64) / 2_u64}k")
-  args.push!("-bufsize"); args.push!("#{kbps}k")
+  clamped_kbps = abi.nvenc_clamp_bitrate_kbps(kbps)
+  max_kbps = abi.nvenc_max_bitrate_kbps(clamped_kbps)
+  eff_fps = if fps < 1_u16 then 60_u16 elsif fps > 240_u16 then 240_u16 else fps end
+  buf_kbps = abi.nvenc_vbv_bits(clamped_kbps, eff_fps) / 1_000_u64
+  args.push!("-b:v"); args.push!("#{clamped_kbps}k")
+  args.push!("-maxrate"); args.push!("#{max_kbps}k")
+  args.push!("-bufsize"); args.push!("#{buf_kbps}k")
   args.push!("-flush_packets"); args.push!("1")
   args.push!("-f"); args.push!(if is_hevc then "hevc" else "h264" end); args.push!("pipe:1")
   args
@@ -416,7 +447,7 @@ impl FfmpegFallbackEncoder
   pub def empty -> FfmpegFallbackEncoder
     FfmpegFallbackEncoder.new(
       child: None, use_vaapi: false, vendor_id: 0_u32, render_node: "", width: 0_u16, height: 0_u16,
-      fps: 60_u16, codec: frame.VideoCodec::H264, bitrate_kbps: 8_000_u64,
+      fps: 60_u16, codec: frame.VideoCodec::H264, bitrate_kbps: 12_000_u64,
       frames_sent: 0_u64, pack_buf: Array[UInt8].new
     )
   end

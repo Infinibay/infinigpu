@@ -671,10 +671,11 @@ def apply_connect_query_param!(mut acc: ConnectQueryAcc, pair: StrView) -> Resul
   end
   k = pair.slice_bytes(0, eq_idx)
   v = pair.slice_bytes(eq_idx + 1, pair.byte_len)
-  return Err("disallowed flag-like parameter") if k.byte_len > 0 && k[0] == ASCII_DASH
+  return Err("disallowed flag-like parameter") if (k.byte_len > 0 && k[0] == ASCII_DASH) || (v.byte_len > 0 && v[0] == ASCII_DASH)
 
   if k == "host"
     dec = try percent_decode(v)
+    return Err("disallowed flag-like parameter") if dec.byte_len > 0 && dec[0] == ASCII_DASH
     return Err("invalid host") if !is_valid_host?(dec)
     acc.host_opt = Some(dec)
   elsif k == "port"
@@ -686,15 +687,19 @@ def apply_connect_query_param!(mut acc: ConnectQueryAcc, pair: StrView) -> Resul
     acc.port = p
   elsif k == "vm"
     dec = try percent_decode(v)
+    return Err("disallowed flag-like parameter") if dec.byte_len > 0 && dec[0] == ASCII_DASH
     return Err("invalid vm id") if !is_valid_vm_id?(dec)
     acc.vm_opt = Some(dec)
   elsif k == "ticket"
     dec = try percent_decode(v)
+    return Err("disallowed flag-like parameter") if dec.byte_len > 0 && dec[0] == ASCII_DASH
     return Err("invalid ticket") if !is_valid_ticket?(dec)
     acc.ticket = dec
   elsif k == "name"
     dec = try percent_decode(v)
+    return Err("disallowed flag-like parameter") if dec.byte_len > 0 && dec[0] == ASCII_DASH
     clean = sanitize_display_name(dec)
+    return Err("disallowed flag-like parameter") if clean.byte_len > 0 && clean[0] == ASCII_DASH
     acc.name_opt = Some(clean) if clean.byte_len > 0
   elsif k == "tls"
     low = ascii_lower(v)
@@ -707,6 +712,7 @@ def apply_connect_query_param!(mut acc: ConnectQueryAcc, pair: StrView) -> Resul
     end
   elsif k == "api"
     dec = try percent_decode(v)
+    return Err("disallowed flag-like parameter") if dec.byte_len > 0 && dec[0] == ASCII_DASH
     if dec.byte_len > 512 || has_disallowed_control_chars?(dec) || has_ascii_whitespace?(dec) ||
        (!dec.starts_with?("https://") && !dec.starts_with?("http://"))
       return Err("invalid api parameter")
@@ -714,6 +720,7 @@ def apply_connect_query_param!(mut acc: ConnectQueryAcc, pair: StrView) -> Resul
     acc.api_opt = Some(dec)
   elsif k == "token"
     dec = try percent_decode(v)
+    return Err("disallowed flag-like parameter") if dec.byte_len > 0 && dec[0] == ASCII_DASH
     if dec.byte_len == 0 || dec.byte_len > 1024 || has_disallowed_control_chars?(dec) || has_ascii_whitespace?(dec)
       return Err("invalid token parameter")
     end

@@ -18,6 +18,7 @@ import infinigpu_proto.debug_trace as dtrace
 
 import hw_ffi as hw
 import host_state as hstate
+import telemetry_json as telem
 import nvenc_ffi as nvenc
 import hyperion_bridge as hyp
 import hyperion_ctl as hctl
@@ -175,7 +176,10 @@ pub def serve_tcp_connection!(
   mut state: hstate.HostState,
   dedicated_guest_listener: Bool
 ) -> Result[String, String]
-  return Err("connection limit reached") if !state.try_acquire_connection!
+  if !state.try_acquire_connection!
+    sauth.log_pre_auth_warn("tcp", "connection limit reached")
+    return Err("connection limit reached")
+  end
   _ = hw.tune_viewer_socket!(stream.fd)
   _ = stream.set_timeouts!(10000, 10000)
 
@@ -449,15 +453,36 @@ def run_tls_viewer_session!(
     now_us = now_ms * 1000_u64
     mut encoded_this_tick = false
     force_idr = pipe.needs_idr? || sess.frame_id == 0_u64
-    hfb0_new = pipe.has_new_hfb0_frame?
-    if force_idr || stx.tx_frame_due?(now_mono_us, next_frame_us, frame_iv_us, hfb0_new)
+    mut hprs_lease_active = false
+    mut hprs_opt: Option[telem.HprsLatestPresent] = None
+    shared_state.lock! do |st|
+      hprs_lease_active = st.hprs_present_lease_active?(sess.vm_id, now_ms)
+      hprs_opt = st.latest_hprs_present(sess.vm_id, pipe.last_hprs_seq)
+    end
+    has_new_hprs = hprs_opt.some?
+    hfb0_new = !hprs_lease_active && pipe.has_new_hfb0_frame?
+    if force_idr || stx.tx_frame_due?(now_mono_us, next_frame_us, frame_iv_us, has_new_hprs || hfb0_new)
       unsent = hw.socket_unsent_bytes(stream.fd) ?? 0_u64
-      match pipe.capture_and_encode_live!(mut sess, now_us, unsent)
+      mut encoded_opt: Option[vpipe.EncodedLiveFrame] = None
+      mut encoded_from_hprs = false
+      if !sauth.should_skip_frame_backpressure?(unsent, force_idr)
+        match hprs_opt
+        when Some(hp)
+          encoded_opt = pipe.try_capture_hprs_live!(mut sess, hp, now_us, now_ms, force_idr)
+          encoded_from_hprs = encoded_opt.some?
+        when None then ()
+        end
+      end
+      if encoded_opt.none? && !hprs_lease_active
+        encoded_opt = pipe.capture_and_encode_live!(mut sess, now_us, unsent)
+      end
+      match encoded_opt
       when Some(ef)
         encoded_this_tick = true
         next_frame_us = stx.advance_next_frame_us(next_frame_us, now_mono_us, frame_iv_us)
         shared_state.lock! do |mut st|
           st.encoder_stats.record_frame!(ef.encode_us, ef.data.size)
+          if encoded_from_hprs then st.helios_present.last_encode_us = ef.encode_us end
           if ef.got_live then st.mark_bridge_frame!(sess.vm_id, ef.width, ef.height) end
         end
         if ef.width != pipe.last_layout_w || ef.height != pipe.last_layout_h
@@ -494,7 +519,7 @@ def run_tls_viewer_session!(
     break if !alive
     cur_us = (time.monotonic_ns / 1000).to_u64
     want_usb = sess.active_usb_slots[0] || sess.active_usb_slots[1] || sess.active_usb_slots[2] || sess.active_usb_slots[3]
-    has_pending = pipe.needs_idr? || pipe.has_new_hfb0_frame?
+    has_pending = pipe.needs_idr? || (!hprs_lease_active && pipe.has_new_hfb0_frame?)
     raw_w = stx.tx_pacing_wait_ms(cur_us, next_frame_us, encoded_this_tick, pipe.has_hau0?, want_usb, pipe.ctl_active?, has_pending)
     wait_ms = if raw_w > 4_u64 then 4_i32 else raw_w.to_i32 end
     alive = vpipe.drain_viewer_incoming_tls!(mut stream, mut pipe, mut sess, mut shared_state, wait_ms)
@@ -550,7 +575,10 @@ pub def serve_tls_connection!(
   mut state: hstate.HostState,
   dedicated_guest_listener: Bool
 ) -> Result[String, String]
-  return Err("connection limit reached") if !state.try_acquire_connection!
+  if !state.try_acquire_connection!
+    sauth.log_pre_auth_warn("tls", "connection limit reached")
+    return Err("connection limit reached")
+  end
   _ = hw.tune_viewer_socket!(stream.fd)
   _ = stream.set_timeouts!(10000, 10000)
 

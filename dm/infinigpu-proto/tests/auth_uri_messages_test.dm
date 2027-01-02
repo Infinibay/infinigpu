@@ -216,6 +216,10 @@ def test_uri_host_vm_and_connection_file!
 
   # Malformed URI rejections
   assert(auth_uri.parse_connection_uri("infinibay://connect?host=1.2.3.4&vm=x&ticket=t&--share-dir=/etc").err?)
+  assert(auth_uri.parse_connection_uri("infinibay://connect?host=1.2.3.4&vm=-evil&ticket=t").err?)
+  assert(auth_uri.parse_connection_uri("infinibay://connect?host=1.2.3.4&vm=x&ticket=-evil").err?)
+  assert(auth_uri.parse_connection_uri("infinibay://connect?host=1.2.3.4&vm=x&ticket=t&token=--evil").err?)
+  assert(auth_uri.parse_connection_uri("infinibay://connect?host=1.2.3.4&vm=x&ticket=t&name=%2Dflag").err?)
   assert(auth_uri.parse_connection_uri("infinibay://connect?host=1.2.3.4\r\n&vm=x").err?)
   assert(auth_uri.parse_connection_uri("infinibay://connect?host=1.2.3.4&port=0&vm=x").err?)
   assert(auth_uri.parse_connection_uri("infinibay://connect?host=1.2.3.4&vm=x&tls=maybe").err?)
@@ -453,6 +457,15 @@ def test_owned_messages_and_json_codecs!
   assert(messages.UsbRedirControl.from_json("{bad").err?)
   assert(messages.UsbRedirControl.from_json(r#"{"slot":0}"#).err?)
   assert(messages.UsbRedirControl.from_json(r#"{"slot":0,"action":"bogus"}"#).err?)
+  # Negative & out-of-range unsigned JSON integers MUST be rejected (no silent wrap)
+  assert(messages.BitrateFeedback.from_json(r#"{"target_kbps":-1,"dropped_frames":0,"rtt_us":1000}"#).err?)
+  assert(messages.PingPong.from_json(r#"{"client_ts_us":-5,"server_ts_us":100}"#).err?)
+  assert(messages.FileTransferStart.from_json(r#"{"transfer_id":-1,"rel_path":"a.txt","total_bytes":10,"delete":false}"#).err?)
+  assert(messages.UsbRedirControl.from_json(r#"{"slot":-1,"action":"attach"}"#).err?)
+  assert(messages.UsbRedirControl.from_json(r#"{"slot":0,"action":"attach","vendor_id":70000}"#).err?)
+  assert(messages.input_event_from_json(r#"{"type":"mouse_button","button":300,"pressed":true}"#).err?)
+  assert(messages.input_event_from_json(r#"{"type":"resize","width":-1,"height":1080}"#).err?)
+  assert(messages.input_event_from_json(r#"{"type":"mouse_wheel","dx":40000,"dy":0}"#).err?)
 
   # All 8 InputEvent variants JSON round-trip + unknown type rejection
   events = [

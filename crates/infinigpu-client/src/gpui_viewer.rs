@@ -1283,13 +1283,25 @@ impl GpuiViewer {
             }
         }
 
+        if !should_auto_snap_window_aspect(
+            std::env::var("WAYLAND_DISPLAY").ok().as_deref(),
+            std::env::var("XDG_SESSION_TYPE").ok().as_deref(),
+        ) {
+            // Wayland compositors (especially tiling WMs like Niri/Hyprland/Sway) own the
+            // surface bounds; calling window.resize() here creates an oversized swapchain
+            // that the compositor clips on the right/bottom. ObjectFit::Contain + fit_aspect_rect
+            // renders 100% of the guest desktop cleanly inside any tile geometry.
+            self.last_viewport_size = Some((cur_w, cur_h));
+            return;
+        }
+
         let expected_h = (cur_w as f64 / aspect) as f32;
         if (cur_h - expected_h).abs() <= 2.0 {
             self.last_viewport_size = Some((cur_w, cur_h));
             return;
         }
 
-        // Guard against fighting a tiling compositor (e.g. Niri) that rejects our aspect snap.
+        // Guard against fighting a tiling compositor that rejects our aspect snap.
         if let Some((sw, sh, at)) = self.last_aspect_snap {
             if (sw - cur_w).abs() <= 2.0
                 && (sh - cur_h).abs() <= 2.0
@@ -1300,42 +1312,15 @@ impl GpuiViewer {
             }
         }
 
-        let (prev_w, prev_h) = self.last_viewport_size.unwrap_or((cur_w, cur_h));
-        let dw = (cur_w - prev_w).abs();
-        let dh = (cur_h - prev_h).abs();
-
-        let (max_w, max_h) = disp_bounds
-            .map(|(w, h)| ((w - 16.0).max(640.0), (h - 48.0).max(360.0)))
-            .unwrap_or((3840.0, 2160.0));
+        let _ = disp_bounds;
         let min_w = 640.0_f32;
         let min_h = (min_w as f64 / aspect).round().max(360.0) as f32;
-
-        let (mut new_w, mut new_h) = if dw >= dh {
-            let w = cur_w.clamp(min_w, max_w);
-            let h = (w as f64 / aspect).round() as f32;
-            (w, h)
-        } else {
-            let h = cur_h.clamp(min_h, max_h);
-            let w = (h as f64 * aspect).round() as f32;
-            (w, h)
+        let Some((new_w, new_h)) =
+            compute_aspect_snap_within_bounds(cur_w, cur_h, aspect, min_w, min_h)
+        else {
+            self.last_viewport_size = Some((cur_w, cur_h));
+            return;
         };
-
-        if new_h > max_h {
-            new_h = max_h;
-            new_w = (new_h as f64 * aspect).round() as f32;
-        }
-        if new_w > max_w {
-            new_w = max_w;
-            new_h = (new_w as f64 / aspect).round() as f32;
-        }
-        if new_w < min_w {
-            new_w = min_w;
-            new_h = (new_w as f64 / aspect).round() as f32;
-        }
-        if new_h < min_h {
-            new_h = min_h;
-            new_w = (new_h as f64 * aspect).round() as f32;
-        }
 
         self.last_aspect_snap = Some((cur_w, cur_h, Instant::now()));
         self.last_viewport_size = Some((new_w, new_h));
@@ -5073,4 +5058,85 @@ mod tests {
             Some("failed to open GPUI viewer window: vulkan unavailable")
         );
     }
+
+    #[test]
+    fn wayland_tiling_never_auto_resizes_window_and_aspect_snap_never_exceeds_tile() {
+        // Regression test for Niri 1.5x HiDPI tiling crop:
+        // On Wayland (WAYLAND_DISPLAY or XDG_SESSION_TYPE=wayland), auto-snap MUST be disabled
+        // so the Vulkan swapchain never grows wider than the compositor tile (1265x1044 -> 1856x1044).
+        assert!(!should_auto_snap_window_aspect(Some("wayland-1"), None));
+        assert!(!should_auto_snap_window_aspect(None, Some("wayland")));
+        assert!(!should_auto_snap_window_aspect(
+            Some("wayland-0"),
+            Some("Wayland")
+        ));
+        assert!(should_auto_snap_window_aspect(None, Some("x11")));
+        assert!(should_auto_snap_window_aspect(Some(""), None));
+
+        // Even when aspect snapping is active (non-Wayland), it must NEVER grow wider or taller
+        // than the current window bounds (shrink-to-fit inside 1265x1044 -> 1265x712, never 1856x1044).
+        let aspect = 16.0 / 9.0;
+        let snapped = compute_aspect_snap_within_bounds(1265.0, 1044.0, aspect, 640.0, 360.0)
+            .expect("should shrink-to-fit inside taller tile");
+        assert!(
+            snapped.0 <= 1265.0 && snapped.1 <= 1044.0,
+            "aspect snap must never exceed compositor bounds, got {snapped:?}"
+        );
+        assert!((snapped.0 - 1265.0).abs() <= 1.0);
+        assert!((snapped.1 - 712.0).abs() <= 1.0);
+
+        // Exact 16:9 viewport needs no resize.
+        assert_eq!(
+            compute_aspect_snap_within_bounds(1280.0, 720.0, aspect, 640.0, 360.0),
+            None
+        );
+
+        // fit_aspect_rect maps the full 16:9 guest frame inside Niri's 1265x1044 tile with 0 right-edge clipping.
+        let (ox, oy, fw, fh) = fit_aspect_rect(1265.0, 1044.0, aspect);
+        assert!(ox >= 0.0 && oy >= 0.0);
+        assert!(ox + fw <= 1265.01 && oy + fh <= 1044.01);
+    }
+}
+
+/// Returns `false` on Wayland sessions so the client never calls `window.resize()` against
+/// compositor-managed tiles (e.g. Niri, Sway, Hyprland), where expanding the Vulkan swapchain
+/// beyond the tile clips the right edge of the guest desktop and shifts pointer hitboxes.
+/// The canvas always renders with `ObjectFit::Contain` + `fit_aspect_rect` inside any tile size.
+fn should_auto_snap_window_aspect(
+    wayland_display: Option<&str>,
+    xdg_session_type: Option<&str>,
+) -> bool {
+    let has_wayland = wayland_display.is_some_and(|v| !v.trim().is_empty());
+    let is_wayland_session = xdg_session_type
+        .is_some_and(|v| v.trim().eq_ignore_ascii_case("wayland"));
+    !(has_wayland || is_wayland_session)
+}
+
+/// Computes an aspect-locked window size that NEVER exceeds the compositor's current
+/// `(cur_w, cur_h)` tile bounds (shrink-to-fit only), returning `None` if already matched
+/// or if shrinking would fall below `(min_w, min_h)`.
+fn compute_aspect_snap_within_bounds(
+    cur_w: f32,
+    cur_h: f32,
+    aspect: f64,
+    min_w: f32,
+    min_h: f32,
+) -> Option<(f32, f32)> {
+    if cur_w < 1.0 || cur_h < 1.0 || aspect <= 0.0 {
+        return None;
+    }
+    let expected_h = (cur_w as f64 / aspect) as f32;
+    if (cur_h - expected_h).abs() <= 2.0 {
+        return None;
+    }
+    let (_, _, fit_w, fit_h) = fit_aspect_rect(cur_w as f64, cur_h as f64, aspect);
+    let new_w = (fit_w.round() as f32).min(cur_w);
+    let new_h = (fit_h.round() as f32).min(cur_h);
+    if new_w < min_w || new_h < min_h {
+        return None;
+    }
+    if (new_w - cur_w).abs() <= 2.0 && (new_h - cur_h).abs() <= 2.0 {
+        return None;
+    }
+    Some((new_w, new_h))
 }

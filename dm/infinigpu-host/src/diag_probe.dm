@@ -362,7 +362,7 @@ pub def run_active_probe_json(
   t0_ns = time.monotonic_ns
   backend = if nvenc_avail then "nvenc" elsif vaapi_avail then "vaapi" else "software" end
   gop_ok = abi.nvenc_gop_length(60_u16) == 180_u32
-  vbv_ok = abi.nvenc_vbv_bits(8_000_u64, 60_u16) >= 65_536_u64
+  vbv_ok = abi.nvenc_vbv_bits(12_000_u64, 60_u16) == 3_000_000_u64 && abi.nvenc_max_bitrate_bps(12_000_u64) == 13_200_000_u64
   zero_reorder_ok = gop_ok && vbv_ok
   audio_align_ok = hyp.hau0_chunk_clamp(1_027_u64, 4_096_u64) == 1_024_u64
   input_clamp_ok = abr.clamp_negotiated_width(1_921_u16) == 1_920_u16 && abr.clamp_negotiated_height(1_081_u16) == 1_080_u16

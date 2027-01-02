@@ -13,6 +13,7 @@ import std.sync.mutex as sync
 import infinigpu_proto.frame as frame
 import infinigpu_proto.packets as packets
 import infinigpu_proto.messages as messages
+import infinigpu_proto.validation as val
 
 import abr_arbiter as abr_arb
 import hw_ffi as hw
@@ -188,21 +189,23 @@ def handle_rx_input_frame!(
   end
   match ev
   when messages.InputEvent::MouseMove(mx, my, mabs)
+    cx = if mabs then mx else val.clamp_coalesced_delta(mx) end
+    cy = if mabs then my else val.clamp_coalesced_delta(my) end
     if has_pending_mm && pm_abs == mabs
       if mabs
-        pm_x = mx
-        pm_y = my
+        pm_x = cx
+        pm_y = cy
       else
-        pm_x = sauth.clamp_rel_mouse_delta(pm_x, mx)
-        pm_y = sauth.clamp_rel_mouse_delta(pm_y, my)
+        pm_x = sauth.clamp_rel_mouse_delta(pm_x, cx)
+        pm_y = sauth.clamp_rel_mouse_delta(pm_y, cy)
       end
     else
       if has_pending_mm
         forward_input_event_now!(mut rx, mut ctrl, mut rfb_lock, messages.InputEvent::MouseMove(pm_x, pm_y, pm_abs))
       end
       has_pending_mm = true
-      pm_x = mx
-      pm_y = my
+      pm_x = cx
+      pm_y = cy
       pm_abs = mabs
     end
     true
@@ -373,7 +376,8 @@ def dispatch_rx_non_input_frame!(
       match messages.BitrateFeedback.from_json(s)
       when Ok(fb)
         unsent = hw.socket_unsent_bytes(rx.raw_fd) ?? 0_u64
-        new_kbps = rx.sess.abr.on_feedback_at!(fb.dropped_frames, fb.rtt_us, unsent, now_us / 1000_u64)
+        step_kbps = rx.sess.abr.on_feedback_at!(fb.dropped_frames, fb.rtt_us, unsent, now_us / 1000_u64)
+        new_kbps = abr_arb.abr_apply_client_cap_kbps(step_kbps, fb.target_kbps, rx.sess.abr.max_kbps)
         need_idr_now = fb.dropped_frames > 0_u32
         ctrl.lock! do |mut c|
           c.desired_bitrate_kbps = new_kbps
@@ -390,10 +394,14 @@ def dispatch_rx_non_input_frame!(
     match messages.AudioPacket.decode(frm.payload.as_bytes)
     when Ok(ap)
       rx.sess.audio_packets_seen += 1_u64
-      if rx.has_hau0
-        hau0_lock.lock! do |mut au|
-          if au.active? then _ = au.write_capture_pcm!(ap.data.as_bytes) end
+      match ap.codec
+      when frame.AudioCodec::PcmS16Le
+        if rx.has_hau0
+          hau0_lock.lock! do |mut au|
+            if au.active? then _ = au.write_capture_pcm!(ap.data.as_bytes) end
+          end
         end
+      when _ then ()
       end
     when Err(_) then ()
     end

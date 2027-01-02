@@ -327,10 +327,54 @@ def test_live_nvenc_h264_hevc_and_ffmpeg!
     when Err(_)
       ()
     end
+    match process.run("ffprobe", ["-v", "error", "-f", "h264", "-select_streams", "v:0", "-show_entries", "stream=color_primaries,color_transfer,color_space,color_range,has_b_frames", "-of", "default=nw=1", h264_path])
+    when Ok(pr)
+      if pr.exit_code == 0_i32
+        puts("  [LIVE RTX A5000] H.264 ffprobe VUI: #{pr.stdout.trim}")
+        assert(pr.stdout.contains?("color_primaries=bt709"), "expected H.264 BT.709 color_primaries, got: #{pr.stdout}")
+        assert(pr.stdout.contains?("color_transfer=bt709"), "expected H.264 BT.709 color_transfer, got: #{pr.stdout}")
+        assert(pr.stdout.contains?("color_space=bt709"), "expected H.264 BT.709 color_space, got: #{pr.stdout}")
+        assert(pr.stdout.contains?("has_b_frames=0"), "expected H.264 has_b_frames=0, got: #{pr.stdout}")
+      end
+    when Err(_)
+      ()
+    end
     _ = fs.remove_file(h264_path)
     puts("  [LIVE RTX A5000] Pure-DM NVENC H.264 PASS: IDR=#{idr.data.size}B, P=#{pframe.data.size}B, ffmpeg=0 errors")
 
-    # Live hardware NVENC HEVC encode + ffmpeg decode verification
+    # Live 1080p high-detail IDR regression check (P4 + LowLatency + Spatial AQ + lowDelayKeyFrameScale=0 + 0.5s VBV @ 20 Mbps):
+    # Previously crushed to ~44 KB with severe macroblocking; must now emit crisp >100 KB 1080p IDR!
+    mut bgra_1080 = Array[UInt8].with_capacity(1920_u64 * 1080_u64 * 4_u64)
+    bgra_1080.resize!(1920_u64 * 1080_u64 * 4_u64)
+    mut rng_s: UInt32 = 0x1357_9BDF_u32
+    for py in 0...1080
+      row_o = py * 1920 * 4
+      for px in 0...1920
+        # High-frequency deterministic desktop-like texture + sharp 1px UI lines/checkerboard
+        rng_s = rng_s * 1_664_525_u32 + 1_013_904_223_u32
+        hi = ((rng_s >> 24_u32) & 0xFF_u32).to_u8
+        grid = if (px % 16) == 0 || (py % 16) == 0 then 255_u8 else hi end
+        o = row_o + px * 4
+        bgra_1080[o]     = grid
+        bgra_1080[o + 1] = ((px ^ py) & 0xFF).to_u8
+        bgra_1080[o + 2] = (((px * 3 + py * 5) ^ (rng_s >> 16_u32).to_i64) & 0xFF).to_u8
+        bgra_1080[o + 3] = 255_u8
+      end
+    end
+    mut hd_sess = match nvenc.NvencSession.open(0_u32, 1920_u16, 1080_u16, 60_u16, frame.VideoCodec::H264, 20_000_u64)
+    when Ok(s)  then s
+    when Err(e) then assert(false, "Live 1080p H.264 NvencSession.open failed: #{e}"); return
+    end
+    hd_idr = match hd_sess.encode_frame!(bgra_1080.as_bytes, 1920_u32 * 4_u32, false, true, 16_666_u64)
+    when Ok(o)  then o
+    when Err(e) then assert(false, "Live 1080p H.264 IDR encode failed: #{e}"); hd_sess.close!; return
+    end
+    hd_sess.close!
+    puts("  [LIVE RTX A5000] 1080p P4/LL/AQ @20Mbps IDR size=#{hd_idr.data.size}B (was ~44KB bug)")
+    assert(hd_idr.used_nvenc && hd_idr.is_keyframe && hd_idr.data.size > 100_000_u64,
+      "1080p P4/LL/AQ IDR must exceed 100 KB (got #{hd_idr.data.size}B)")
+
+    # Live hardware NVENC HEVC encode + ffmpeg decode & ffprobe BT.709 verification
     mut hevc_sess = match nvenc.NvencSession.open(0_u32, w, h, 60_u16, frame.VideoCodec::Hevc, 5_000_u64)
     when Ok(s)  then s
     when Err(e) then assert(false, "Live RTX A5000 HEVC NvencSession.open failed: #{e}"); return
@@ -348,6 +392,18 @@ def test_live_nvenc_h264_hevc_and_ffmpeg!
     match process.run("ffmpeg", ["-v", "error", "-f", "hevc", "-i", hevc_path, "-f", "null", "-"])
     when Ok(out)
       assert(out.exit_code == 0_i32 && out.stderr.byte_len == 0, "ffmpeg HEVC decode failed: #{out.stderr}")
+    when Err(_)
+      ()
+    end
+    match process.run("ffprobe", ["-v", "error", "-f", "hevc", "-select_streams", "v:0", "-show_entries", "stream=color_primaries,color_transfer,color_space,color_range,has_b_frames", "-of", "default=nw=1", hevc_path])
+    when Ok(pr)
+      if pr.exit_code == 0_i32
+        puts("  [LIVE RTX A5000] HEVC ffprobe VUI: #{pr.stdout.trim}")
+        assert(pr.stdout.contains?("color_primaries=bt709"), "expected HEVC BT.709 color_primaries, got: #{pr.stdout}")
+        assert(pr.stdout.contains?("color_transfer=bt709"), "expected HEVC BT.709 color_transfer, got: #{pr.stdout}")
+        assert(pr.stdout.contains?("color_space=bt709"), "expected HEVC BT.709 color_space, got: #{pr.stdout}")
+        assert(pr.stdout.contains?("has_b_frames=0"), "expected HEVC has_b_frames=0, got: #{pr.stdout}")
+      end
     when Err(_)
       ()
     end
@@ -1983,7 +2039,7 @@ def test_native_90pct_cuda_dma_abgr_writev_hprs_and_coalescing!
       end
 
       # Verify direct NvencSession HPRS invalid-FD error path + release_hprs_surfaces!
-      assert(enc.encode_hprs_lock_bs!(1_u64, 0_u32, -1_i32, 1920_u32, 1080_u32, stride1080, 37_i32, 0_u64, slot1080, true, 1000_u64).err?)
+      assert(enc.encode_hprs_lock_bs!(1_u64, 0_u32, -1_i32, 1_u64, 1920_u32, 1080_u32, stride1080, 37_i32, 0_u64, slot1080, true, 1000_u64).err?)
     when _
       assert(false, "expected 1080p Hfb0FrameView")
     end
@@ -2000,8 +2056,12 @@ def test_native_90pct_cuda_dma_abgr_writev_hprs_and_coalescing!
   s_emp.unbind_thread_ctx!
   assert(!s_emp.register_host_region!(Ffi.null, 0_u64))
   s_emp.unregister_host_region!
-  assert(s_emp.import_hprs_surface!(1_u64, 0_u32, -1_i32, 1920_u32, 1080_u32, stride1080, 37_i32, 0_u64, slot1080).err?)
-  assert(s_emp.encode_hprs_surface_lock_bs!(1_u64, 0_u32, -1_i32, 1920_u32, 1080_u32, stride1080, 37_i32, 0_u64, slot1080, true, 1_u64).err?)
+  assert(s_emp.import_hprs_surface!(1_u64, 0_u32, -1_i32, 1_u64, 1920_u32, 1080_u32, stride1080, 37_i32, 0_u64, slot1080).err?)
+  assert(s_emp.encode_hprs_surface_lock_bs!(1_u64, 0_u32, -1_i32, 1_u64, 1920_u32, 1080_u32, stride1080, 37_i32, 0_u64, slot1080, true, 1_u64).err?)
+  # Verify HPRS cache invalidates stale external memory when surface reg_generation or dmabuf_fd changes at identical dimensions
+  assert(interop.hprs_slot_cache_hit?(0xFFFF_0001_u64, 0_u32, 12_i32, 1_u64, 1920_u32, 1080_u32, 0xFFFF_0001_u64, 0_u32, 12_i32, 1_u64, 1920_u32, 1080_u32))
+  assert(!interop.hprs_slot_cache_hit?(0xFFFF_0001_u64, 0_u32, 12_i32, 1_u64, 1920_u32, 1080_u32, 0xFFFF_0001_u64, 0_u32, 12_i32, 2_u64, 1920_u32, 1080_u32))
+  assert(!interop.hprs_slot_cache_hit?(0xFFFF_0001_u64, 0_u32, 12_i32, 1_u64, 1920_u32, 1080_u32, 0xFFFF_0001_u64, 0_u32, 15_i32, 1_u64, 1920_u32, 1080_u32))
   s_emp.release_hprs_surfaces!
   s_emp.close!
 
@@ -2268,18 +2328,45 @@ def test_nvenc_abi_writers_and_interop!
   mut enc_cfg = abi.alloc_zero_buf(abi.SZ_ENC_CFG)
   gop_60 = abi.nvenc_gop_length(60_u16)
   test.eq!(gop_60, 180_u32)
-  test.eq!(abi.nvenc_vbv_bits(8_000_u64, 60_u16), ((8_000_000_u64 / 60_u64) * 5_u64))
-  abi.configure_ull_vbr_enc_cfg!(mut enc_cfg, preset_cfg, 0_u8, abi.GUID_H264_HIGH_LO, abi.GUID_H264_HIGH_HI, 8_000_000_u32, 10_000_000_u32, 666_665_u32, gop_60)
+  test.eq!(abi.nvenc_vbv_bits(8_000_u64, 60_u16), 2_000_000_u64)
+  test.eq!(abi.nvenc_vbv_bits(12_000_u64, 60_u16), 3_000_000_u64)
+  test.eq!(abi.nvenc_max_bitrate_bps(12_000_u64), 13_200_000_u64)
+  test.eq!(abi.nvenc_max_bitrate_bps(50_000_u64), 50_000_000_u64)
+  abi.configure_ull_vbr_enc_cfg!(mut enc_cfg, preset_cfg, 0_u8, abi.GUID_H264_HIGH_LO, abi.GUID_H264_HIGH_HI, 12_000_000_u32, 13_200_000_u32, 3_000_000_u32, gop_60)
   test.eq!(endian.read_le_u32(enc_cfg.as_bytes, 0_u64), abi.VER_CONFIG)
   test.eq!(endian.read_le_u32(enc_cfg.as_bytes, 20_u64), 180_u32)
-  test.eq!(endian.read_le_u32(enc_cfg.as_bytes, 60_u64), 8_000_000_u32)
+  test.eq!(endian.read_le_u32(enc_cfg.as_bytes, 60_u64), 12_000_000_u32)
+  test.eq!(endian.read_le_u32(enc_cfg.as_bytes, 64_u64), 13_200_000_u32)
+  test.eq!(endian.read_le_u32(enc_cfg.as_bytes, 68_u64), 3_000_000_u32)
+  test.eq!(endian.read_le_u32(enc_cfg.as_bytes, 72_u64), 3_000_000_u32)
+  rc_bf = endian.read_le_u32(enc_cfg.as_bytes, 76_u64)
+  assert((rc_bf & abi.RC_BITFLAG_ZERO_REORDER_DELAY) != 0_u32, "zeroReorderDelay must be enabled")
+  assert((rc_bf & abi.RC_BITFLAG_ENABLE_AQ) != 0_u32, "Spatial AQ (enableAQ) must be enabled")
+  test.eq!(enc_cfg[132], 0_u8) # lowDelayKeyFrameScale = 0
   test.eq!(endian.read_le_u32(enc_cfg.as_bytes, 176_u64), 180_u32)
   test.eq!(endian.read_le_u32(enc_cfg.as_bytes, 228_u64), 1_u32)
-  test.eq!(endian.read_le_u32(enc_cfg.as_bytes, 288_u64), 1_u32)
+  # H.264 BT.709 VUI colorimetry + bitstreamRestrictionFlag
+  test.eq!(endian.read_le_u32(enc_cfg.as_bytes, 248_u64), 1_u32) # videoSignalTypePresentFlag
+  test.eq!(endian.read_le_u32(enc_cfg.as_bytes, 252_u64), 5_u32) # videoFormat = UNSPECIFIED
+  test.eq!(endian.read_le_u32(enc_cfg.as_bytes, 256_u64), 0_u32) # videoFullRangeFlag = TV/limited
+  test.eq!(endian.read_le_u32(enc_cfg.as_bytes, 260_u64), 1_u32) # colourDescriptionPresentFlag
+  test.eq!(endian.read_le_u32(enc_cfg.as_bytes, 264_u64), 1_u32) # colourPrimaries = BT.709
+  test.eq!(endian.read_le_u32(enc_cfg.as_bytes, 268_u64), 1_u32) # transferCharacteristics = BT.709
+  test.eq!(endian.read_le_u32(enc_cfg.as_bytes, 272_u64), 1_u32) # colourMatrix = BT.709
+  test.eq!(endian.read_le_u32(enc_cfg.as_bytes, 288_u64), 1_u32) # bitstreamRestrictionFlag
   mut hevc_cfg = abi.alloc_zero_buf(abi.SZ_ENC_CFG)
-  abi.configure_ull_vbr_enc_cfg!(mut hevc_cfg, preset_cfg, 1_u8, abi.GUID_HEVC_MAIN_LO, abi.GUID_HEVC_MAIN_HI, 8_000_000_u32, 10_000_000_u32, 666_665_u32, gop_60)
+  abi.configure_ull_vbr_enc_cfg!(mut hevc_cfg, preset_cfg, 1_u8, abi.GUID_HEVC_MAIN_LO, abi.GUID_HEVC_MAIN_HI, 20_000_000_u32, 30_000_000_u32, 10_000_000_u32, gop_60)
+  test.eq!(hevc_cfg[132], 0_u8) # lowDelayKeyFrameScale = 0
   test.eq!(endian.read_le_u32(hevc_cfg.as_bytes, 188_u64), 180_u32)
   test.eq!(endian.read_le_u32(hevc_cfg.as_bytes, 200_u64), 1_u32)
+  # HEVC BT.709 VUI colorimetry + bitstreamRestrictionFlag
+  test.eq!(endian.read_le_u32(hevc_cfg.as_bytes, 240_u64), 1_u32)
+  test.eq!(endian.read_le_u32(hevc_cfg.as_bytes, 244_u64), 5_u32)
+  test.eq!(endian.read_le_u32(hevc_cfg.as_bytes, 248_u64), 0_u32)
+  test.eq!(endian.read_le_u32(hevc_cfg.as_bytes, 252_u64), 1_u32)
+  test.eq!(endian.read_le_u32(hevc_cfg.as_bytes, 256_u64), 1_u32)
+  test.eq!(endian.read_le_u32(hevc_cfg.as_bytes, 260_u64), 1_u32)
+  test.eq!(endian.read_le_u32(hevc_cfg.as_bytes, 264_u64), 1_u32)
   test.eq!(endian.read_le_u32(hevc_cfg.as_bytes, 280_u64), 1_u32)
 
   # Phase-locked TX pacing + early-wake sleep regression checks (60 Hz = 16_666 us)
@@ -2297,8 +2384,11 @@ def test_nvenc_abi_writers_and_interop!
 
   mut init_p = abi.alloc_zero_buf(abi.SZ_INIT_PARAMS)
   abi.write_init_params!(mut init_p, enc_cfg.as_ptr, abi.GUID_H264_LO, abi.GUID_H264_HI, 1920_u16, 1080_u16, 60_u16)
+  test.eq!(endian.read_le_u64(init_p.as_bytes, 20_u64), abi.GUID_PRESET_P4_LO)
+  test.eq!(endian.read_le_u64(init_p.as_bytes, 28_u64), abi.GUID_PRESET_P4_HI)
   test.eq!(endian.read_le_u32(init_p.as_bytes, 36_u64), 1920_u32)
   test.eq!(endian.read_le_u32(init_p.as_bytes, 40_u64), 1080_u32)
+  test.eq!(endian.read_le_u32(init_p.as_bytes, 136_u64), abi.NV_ENC_TUNING_LOW_LATENCY)
 
   mut reconfig = abi.alloc_zero_buf(abi.SZ_RECONFIG)
   abi.write_reconfig_params!(mut reconfig, mut enc_cfg, mut init_p, 12_000_000_u32, 15_000_000_u32, 300_000_u32, true)
@@ -2390,6 +2480,7 @@ def test_multivendor_vaapi_fallback_and_hybrid_routing!
 
   sw_h264 = interop.build_ffmpeg_encoder_args(false, 0_u32, "", 1280_u16, 720_u16, 60_u16, frame.VideoCodec::H264, 8000_u64)
   assert(args_contains?(sw_h264, "libx264") && args_contains?(sw_h264, "-x264-params") && args_contains?(sw_h264, "repeat-headers=1:annexb=1"))
+  assert(args_contains?(sw_h264, "-colorspace") && args_contains?(sw_h264, "bt709") && args_contains?(sw_h264, "-color_range") && args_contains?(sw_h264, "tv"))
 
   # 2. [P0-1] Live VA-API post-spawn failure -> automatic downgrade to SW libx264 on frame 0!
   mut bgra = hw.generate_test_frame_bgra(256_u16, 256_u16, 1_u64)
@@ -2433,7 +2524,7 @@ def test_multivendor_vaapi_fallback_and_hybrid_routing!
   empty_nv = interop.empty_nvenc_api
   r_init = nvhprs.init_cuda_dma_ring_buffers!(empty_cu, empty_nv, Ffi.null, mut dummy_reg, 64_u16, 64_u16)
   assert(!r_init.ready)
-  assert(nvhprs.import_hprs_ext_mem_slot!(empty_cu, empty_nv, Ffi.null, mut dummy_reg, 1_u64, 0_u32, -1_i32, 64_u32, 64_u32, 256_u32, 44_i32, 0_u64, 16_384_u64).err?)
+  assert(nvhprs.import_hprs_ext_mem_slot!(empty_cu, empty_nv, Ffi.null, mut dummy_reg, 1_u64, 0_u32, -1_i32, 1_u64, 64_u32, 64_u32, 256_u32, 44_i32, 0_u64, 16_384_u64).err?)
   nvhprs.release_hprs_slots!(empty_cu, empty_nv, Ffi.null, mut dummy_slots)
   nvhprs.destroy_nvenc_session_handles!(empty_cu, empty_nv, Ffi.null, Ffi.null, Ffi.null, Ffi.null, Ffi.null, Ffi.null, 0_u64, 0_u64, Ffi.null)
   mut swiz_dst = abi.alloc_zero_buf(64_u64)

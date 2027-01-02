@@ -131,7 +131,7 @@ def test_session_controller_and_live_tcp_wire!
   end
   assert(sctl.parse_vid_pid("bad").err?)
 
-  # ConnectionFile JSON & 1-click URI planner
+  # ConnectionFile JSON & 1-click URI planner (including fail-closed validation)
   cf_json = r#"{"version":1,"type":"infinigpu-connect","host":"127.0.0.1","port":9443,"vm_id":"vm-cf","ticket":"tk-123"}"#
   match sctl.ClientConnectionPlan.from_connection_file_json(cf_json, true)
   when Ok(p)
@@ -140,6 +140,10 @@ def test_session_controller_and_live_tcp_wire!
   when Err(_)
     assert(false)
   end
+  assert(sctl.ClientConnectionPlan.from_connection_file_json(r#"{"version":2,"type":"infinigpu-connect","host":"127.0.0.1","port":9443,"vm_id":"vm-cf","ticket":"tk-123"}"#, true).err?)
+  assert(sctl.ClientConnectionPlan.from_connection_file_json(r#"{"version":1,"type":"infinigpu-connect","host":"-bad","port":9443,"vm_id":"vm-cf","ticket":"tk-123"}"#, true).err?)
+  assert(sctl.ClientConnectionPlan.from_connection_file_json(r#"{"version":1,"type":"infinigpu-connect","host":"127.0.0.1","port":9443,"vm_id":"../escape","ticket":"tk-123"}"#, true).err?)
+  assert(sctl.ClientConnectionPlan.from_connection_file_json(r#"{"version":1,"type":"infinigpu-connect","server_url":"https://app.example.com"}"#, true).err?)
 
   # Validate video packet helper
   good_pkt = messages.VideoFramePacket.new(

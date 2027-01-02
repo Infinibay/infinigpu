@@ -303,6 +303,7 @@ pub struct HprsSurfaceEntry
   offset: UInt64
   allocation_size: UInt64
   dmabuf_fd: Int32
+  reg_generation: UInt64
   owner_fd: Int32
 end
 
@@ -312,6 +313,7 @@ pub struct HprsServer
   debug_flags: UInt32
   peer_fds: Array[Int32]
   surfaces: Array[HprsSurfaceEntry]
+  next_reg_generation: UInt64
   arbiter: arb.FrameArbiterState
   presents_received: UInt64
   fallback_acks: UInt64
@@ -334,6 +336,7 @@ impl HprsServer
     Ok(HprsServer.new(
       listen_fd: fd, sock_path: sock_path.to_string, debug_flags: dtrace.load_debug_flags_from_env,
       peer_fds: Array[Int32].new, surfaces: Array[HprsSurfaceEntry].new,
+      next_reg_generation: 1_u64,
       arbiter: arb.FrameArbiterState.empty, presents_received: 0_u64, fallback_acks: 0_u64,
       pending_present_idx: -1, pending_present_id: 0_u64, pending_force_idr: false,
       pending_persistent: false, pending_clear_surface: 0_u64
@@ -365,6 +368,8 @@ impl HprsServer
     end
     primary_fd = if fds.size > 0_u64 then fds[0] else -1_i32 end
     self.close_extra_fds!(fds, 1)
+    reg_gen = @next_reg_generation
+    @next_reg_generation += 1_u64
     mut replaced = false
     for si in 0...@surfaces.size.to_i64
       if @surfaces[si].surface_id == reg.surface_id && @surfaces[si].image_index == reg.image_index
@@ -376,7 +381,7 @@ impl HprsServer
         @surfaces[si].width = reg.width; @surfaces[si].height = reg.height
         @surfaces[si].stride = reg.stride; @surfaces[si].vk_format = reg.vk_format
         @surfaces[si].offset = reg.offset; @surfaces[si].allocation_size = reg.allocation_size
-        @surfaces[si].dmabuf_fd = primary_fd; @surfaces[si].owner_fd = peer_fd
+        @surfaces[si].dmabuf_fd = primary_fd; @surfaces[si].reg_generation = reg_gen; @surfaces[si].owner_fd = peer_fd
         replaced = true
         break
       end
@@ -386,11 +391,11 @@ impl HprsServer
         vm_id: reg.vm_id, vm_id_hash: reg.vm_id_hash, surface_id: reg.surface_id,
         image_index: reg.image_index, width: reg.width, height: reg.height,
         stride: reg.stride, vk_format: reg.vk_format, offset: reg.offset,
-        allocation_size: reg.allocation_size, dmabuf_fd: primary_fd, owner_fd: peer_fd
+        allocation_size: reg.allocation_size, dmabuf_fd: primary_fd, reg_generation: reg_gen, owner_fd: peer_fd
       ))
     end
     tl.active_surfaces = @surfaces.size
-    if primary_fd >= 0_i32 then tl.zero_copy_surfaces = tl.zero_copy_surfaces + 1_u64 end
+    tl.zero_copy_surfaces = self.count_zero_copy_surfaces
     if dtrace.trace_enabled?(@debug_flags, dtrace.TRACE_HPRS)
       dtrace.trace_log(@debug_flags, dtrace.TRACE_HPRS, "hprs_register", "surf=#{reg.surface_id} img=#{reg.image_index} #{reg.width}x#{reg.height} fd=#{primary_fd}")
     end
@@ -460,13 +465,22 @@ impl HprsServer
         kept.push!(HprsSurfaceEntry.new(
           vm_id: e.vm_id.clone, vm_id_hash: e.vm_id_hash, surface_id: e.surface_id, image_index: e.image_index,
           width: e.width, height: e.height, stride: e.stride, vk_format: e.vk_format,
-          offset: e.offset, allocation_size: e.allocation_size, dmabuf_fd: e.dmabuf_fd, owner_fd: e.owner_fd
+          offset: e.offset, allocation_size: e.allocation_size, dmabuf_fd: e.dmabuf_fd, reg_generation: e.reg_generation, owner_fd: e.owner_fd
         ))
       end
     end
     @surfaces = kept
     tl.active_surfaces = @surfaces.size
+    tl.zero_copy_surfaces = self.count_zero_copy_surfaces
     Ok(HPRS_MSG_UNREGISTER_SURFACE)
+  end
+
+  def count_zero_copy_surfaces -> UInt64
+    mut cnt: UInt64 = 0_u64
+    for si in 0...@surfaces.size.to_i64
+      if @surfaces[si].dmabuf_fd >= 0_i32 then cnt += 1_u64 end
+    end
+    cnt
   end
 
   def close_extra_fds!(fds: Array[Int32], start_idx: Int64)
@@ -530,9 +544,9 @@ impl HprsServer
     if @pending_present_idx >= 0 && @pending_present_idx < @surfaces.size.to_i64
       e = @surfaces[@pending_present_idx]
       if e.dmabuf_fd >= 0_i32 && e.allocation_size > 0_u64
-        _ = state.publish_hprs_present!(
+        _ = state.publish_hprs_present_gen!(
           e.vm_id, e.surface_id, e.image_index, @pending_present_id, e.width, e.height,
-          e.stride, e.vk_format, e.offset, e.allocation_size, e.dmabuf_fd, @pending_force_idr
+          e.stride, e.vk_format, e.offset, e.allocation_size, e.dmabuf_fd, e.reg_generation, @pending_force_idr
         )
         if @pending_persistent then state.set_hprs_persistent!(e.vm_id, e.surface_id, true) end
         self.wake_vm_viewers!(state, e.vm_id)
@@ -556,13 +570,14 @@ impl HprsServer
         kept.push!(HprsSurfaceEntry.new(
           vm_id: e.vm_id.clone, vm_id_hash: e.vm_id_hash, surface_id: e.surface_id, image_index: e.image_index,
           width: e.width, height: e.height, stride: e.stride, vk_format: e.vk_format,
-          offset: e.offset, allocation_size: e.allocation_size, dmabuf_fd: e.dmabuf_fd, owner_fd: e.owner_fd
+          offset: e.offset, allocation_size: e.allocation_size, dmabuf_fd: e.dmabuf_fd, reg_generation: e.reg_generation, owner_fd: e.owner_fd
         ))
       end
     end
     @surfaces = kept
     if @surfaces.size == 0_u64 then _ = @arbiter.release_hprs!(false, 0_u64, 0_u64) end
     state.helios_present.active_surfaces = @surfaces.size
+    state.helios_present.zero_copy_surfaces = self.count_zero_copy_surfaces
     trusted(reason: "close disconnected HPRS peer fd") do _ = cap_libc.c_close(pfd) end
   end
 
@@ -623,7 +638,12 @@ pub def hprs_client_send_with_fd(sock_fd: Int32, payload: Bytes, opt_fd: Option[
 end
 
 pub def hprs_client_recv_ack(sock_fd: Int32) -> Result[HprsPresentAckMsg, String]
-  (bytes, _fds) = try seqp.seqpacket_recv_with_fds(sock_fd, 64_u64)
+  (bytes, extra_fds) = try seqp.seqpacket_recv_with_fds(sock_fd, 64_u64)
+  for fi in 0...extra_fds.size.to_i64
+    if extra_fds[fi] >= 0_i32
+      trusted(reason: "close unexpected HPRS PresentAck SCM_RIGHTS fd") do _ = cap_libc.c_close(extra_fds[fi]) end
+    end
+  end
   return Err("truncated HPRS PresentAck") if bytes.size < 48_u64
   b = bytes.as_bytes
   return Err("bad PresentAck magic") if !hprs_magic_ok?(endian.read_le_u32(b, HPRS_OFF_MAGIC))

@@ -94,15 +94,31 @@ const OFF_CFG_RC_MAX_BPS: UInt64     = 64_u64
 const OFF_CFG_RC_VBV_SZ: UInt64      = 68_u64
 const OFF_CFG_RC_VBV_INIT: UInt64    = 72_u64
 const OFF_CFG_RC_BITFLAGS: UInt64    = 76_u64
+const OFF_CFG_RC_TARGET_QUAL: UInt64 = 128_u64
+const OFF_CFG_RC_TARGET_QLSB: UInt64 = 129_u64
 const OFF_CFG_RC_LOW_DELAY_KF: UInt64 = 132_u64
-const OFF_CFG_H264_BITFLAGS: UInt64   = 168_u64
-const OFF_CFG_H264_IDR_PERIOD: UInt64 = 176_u64
-const OFF_CFG_H264_MAX_REF: UInt64    = 228_u64
-const OFF_CFG_H264_VUI_BS_RESTR: UInt64 = 288_u64
-const OFF_CFG_HEVC_BITFLAGS: UInt64   = 184_u64
-const OFF_CFG_HEVC_IDR_PERIOD: UInt64 = 188_u64
-const OFF_CFG_HEVC_MAX_REF: UInt64    = 200_u64
-const OFF_CFG_HEVC_VUI_BS_RESTR: UInt64 = 280_u64
+const OFF_CFG_H264_BITFLAGS: UInt64      = 168_u64
+const OFF_CFG_H264_IDR_PERIOD: UInt64    = 176_u64
+const OFF_CFG_H264_MAX_REF: UInt64       = 228_u64
+const OFF_CFG_H264_VUI_SIGNAL_TYPE: UInt64 = 248_u64
+const OFF_CFG_H264_VUI_VIDEO_FMT: UInt64   = 252_u64
+const OFF_CFG_H264_VUI_FULL_RANGE: UInt64  = 256_u64
+const OFF_CFG_H264_VUI_COLOUR_DESC: UInt64 = 260_u64
+const OFF_CFG_H264_VUI_PRIMARIES: UInt64   = 264_u64
+const OFF_CFG_H264_VUI_TRANSFER: UInt64    = 268_u64
+const OFF_CFG_H264_VUI_MATRIX: UInt64      = 272_u64
+const OFF_CFG_H264_VUI_BS_RESTR: UInt64    = 288_u64
+const OFF_CFG_HEVC_BITFLAGS: UInt64      = 184_u64
+const OFF_CFG_HEVC_IDR_PERIOD: UInt64    = 188_u64
+const OFF_CFG_HEVC_MAX_REF: UInt64       = 200_u64
+const OFF_CFG_HEVC_VUI_SIGNAL_TYPE: UInt64 = 240_u64
+const OFF_CFG_HEVC_VUI_VIDEO_FMT: UInt64   = 244_u64
+const OFF_CFG_HEVC_VUI_FULL_RANGE: UInt64  = 248_u64
+const OFF_CFG_HEVC_VUI_COLOUR_DESC: UInt64 = 252_u64
+const OFF_CFG_HEVC_VUI_PRIMARIES: UInt64   = 256_u64
+const OFF_CFG_HEVC_VUI_TRANSFER: UInt64    = 260_u64
+const OFF_CFG_HEVC_VUI_MATRIX: UInt64      = 264_u64
+const OFF_CFG_HEVC_VUI_BS_RESTR: UInt64    = 280_u64
 
 const OFF_INIT_VERSION: UInt64       = 0_u64
 const OFF_INIT_CODEC_LO: UInt64      = 4_u64
@@ -209,8 +225,13 @@ pub const NV_ENC_BUFFER_FORMAT_ABGR: UInt32          = 0x1000_0000_u32 # LE RGBA
 pub const NV_ENC_INPUT_RESOURCE_CUDADEVICEPTR: UInt32 = 1_u32
 pub const NV_ENC_INPUT_RESOURCE_CUDAARRAY: UInt32     = 2_u32
 pub const NV_ENC_INPUT_IMAGE: UInt32                 = 0_u32
+pub const NV_ENC_TUNING_LOW_LATENCY: UInt32          = 2_u32
 pub const NV_ENC_TUNING_ULL: UInt32                  = 3_u32
 pub const NV_ENC_PARAMS_RC_VBR: UInt32               = 1_u32
+pub const RC_BITFLAG_ENABLE_AQ: UInt32               = 1_u32 << 3_u32
+pub const RC_BITFLAG_ZERO_REORDER_DELAY: UInt32      = 1_u32 << 9_u32
+pub const NV_ENC_VUI_VIDEO_FORMAT_UNSPECIFIED: UInt32 = 5_u32
+pub const NV_ENC_VUI_BT709: UInt32                   = 1_u32
 pub const NV_ENC_PIC_FLAG_FORCEIDR_SPSPPS: UInt32    = 0x06_u32
 pub const NV_ENC_PIC_TYPE_I: UInt32                  = 2_u32
 pub const NV_ENC_PIC_TYPE_IDR: UInt32                = 3_u32
@@ -235,6 +256,8 @@ pub const GUID_HEVC_MAIN_LO: UInt64 = 0x40fa_b55b_b514_c39a_u64
 pub const GUID_HEVC_MAIN_HI: UInt64 = 0xecfd_4d3b_25f1_8f87_u64
 pub const GUID_PRESET_P1_LO: UInt64 = 0x4cf8_45f8_fc0a_8d3e_u64
 pub const GUID_PRESET_P1_HI: UInt64 = 0xbf0e_5971_8829_c780_u64
+pub const GUID_PRESET_P4_LO: UInt64 = 0x4862_df06_90a7_b826_u64
+pub const GUID_PRESET_P4_HI: UInt64 = 0x8186_a073_6dcd_d2b9_u64
 
 pub const NVENC_MIN_DIM: UInt16 = 64_u16
 pub const NVENC_MAX_WIDTH: UInt16 = 7680_u16
@@ -261,13 +284,42 @@ pub verified total def nvenc_clamp_bitrate_kbps(kbps: UInt64) -> res: UInt64
   if kbps < 1_000_u64 then 1_000_u64 elsif kbps > 50_000_u64 then 50_000_u64 else kbps end
 end
 
+pub verified total def nvenc_avg_bitrate_bps(bitrate_kbps: UInt64) -> res: UInt64
+  requires bitrate_kbps >= 1_000_u64 && bitrate_kbps <= 50_000_u64
+  ensures  res >= 1_000_000_u64 && res <= 50_000_000_u64
+  ensures  res == bitrate_kbps * 1_000_u64
+
+  bitrate_kbps * 1_000_u64
+end
+
+# Tight 1.1x VBR peak ceiling strictly capped at 50_000 kbps (eliminates 1.5x -> 75 Mbps overshoot).
+pub verified total def nvenc_max_bitrate_kbps(bitrate_kbps: UInt64) -> res: UInt64
+  requires bitrate_kbps >= 1_000_u64 && bitrate_kbps <= 50_000_u64
+  ensures  res >= bitrate_kbps && res <= 50_000_u64
+
+  cand = (bitrate_kbps * 11_u64) / 10_u64
+  if cand > 50_000_u64
+    50_000_u64
+  else
+    cand
+  end
+end
+
+pub verified total def nvenc_max_bitrate_bps(bitrate_kbps: UInt64) -> res: UInt64
+  requires bitrate_kbps >= 1_000_u64 && bitrate_kbps <= 50_000_u64
+  ensures  res >= bitrate_kbps * 1_000_u64 && res <= 50_000_000_u64
+
+  nvenc_max_bitrate_kbps(bitrate_kbps) * 1_000_u64
+end
+
 pub verified total def nvenc_vbv_bits(bitrate_kbps: UInt64, fps: UInt16) -> res: UInt64
   requires bitrate_kbps >= 1_000_u64 && bitrate_kbps <= 50_000_u64
   requires fps >= 1_u16 && fps <= 240_u16
-  ensures  res >= 65_536_u64 && res <= 250_000_000_u64
+  ensures  res >= 65_536_u64 && res <= 12_500_000_u64
+  ensures  res == bitrate_kbps * 250_u64
 
-  five_frames = ((bitrate_kbps * 1_000_u64) / fps.to_u64) * 5_u64
-  if five_frames < 65_536_u64 then 65_536_u64 else five_frames end
+  # 0.25-second VBV buffer gives 1080p IDR keyframes >375 KB headroom while capping short-term burstiness.
+  bitrate_kbps * 250_u64
 end
 
 pub verified total def nvenc_gop_length(fps: UInt16) -> res: UInt32
@@ -405,19 +457,35 @@ pub def configure_ull_vbr_enc_cfg!(
     ffi.write_u32!(c, OFF_CFG_RC_VBV_SZ, vbv_bits)
     ffi.write_u32!(c, OFF_CFG_RC_VBV_INIT, vbv_bits)
     rc_bf = ffi.read_u32(c, OFF_CFG_RC_BITFLAGS)
-    ffi.write_u32!(c, OFF_CFG_RC_BITFLAGS, rc_bf | (1_u32 << 9_u32)) # zeroReorderDelay = 1
-    ffi.write_u8!(c, OFF_CFG_RC_LOW_DELAY_KF, 1_u8)                  # lowDelayKeyFrameScale = 1
+    ffi.write_u32!(c, OFF_CFG_RC_BITFLAGS, rc_bf | RC_BITFLAG_ZERO_REORDER_DELAY | RC_BITFLAG_ENABLE_AQ) # zeroReorderDelay = 1, enableAQ = 1 (Spatial AQ)
+    ffi.write_u8!(c, OFF_CFG_RC_TARGET_QUAL, 0_u8)                                                       # targetQuality = 0 (strict VBR bitrate control)
+    ffi.write_u8!(c, OFF_CFG_RC_TARGET_QLSB, 0_u8)                                                       # targetQualityLSB = 0
+    ffi.write_u8!(c, OFF_CFG_RC_LOW_DELAY_KF, 0_u8)                                                      # lowDelayKeyFrameScale = 0 (allow full-quality IDR)
     if cid == 0_u8
       h264_bf = ffi.read_u32(c, OFF_CFG_H264_BITFLAGS)
       ffi.write_u32!(c, OFF_CFG_H264_BITFLAGS, h264_bf | (1_u32 << 12_u32)) # repeatSPSPPS = 1
       ffi.write_u32!(c, OFF_CFG_H264_IDR_PERIOD, gop_len)
       ffi.write_u32!(c, OFF_CFG_H264_MAX_REF, 1_u32)                        # maxNumRefFrames = 1
+      ffi.write_u32!(c, OFF_CFG_H264_VUI_SIGNAL_TYPE, 1_u32)                # videoSignalTypePresentFlag = 1
+      ffi.write_u32!(c, OFF_CFG_H264_VUI_VIDEO_FMT, NV_ENC_VUI_VIDEO_FORMAT_UNSPECIFIED)
+      ffi.write_u32!(c, OFF_CFG_H264_VUI_FULL_RANGE, 0_u32)                 # limited/TV range (matches ARGB->NV12 & decoder)
+      ffi.write_u32!(c, OFF_CFG_H264_VUI_COLOUR_DESC, 1_u32)                # colourDescriptionPresentFlag = 1
+      ffi.write_u32!(c, OFF_CFG_H264_VUI_PRIMARIES, NV_ENC_VUI_BT709)       # BT.709 primaries
+      ffi.write_u32!(c, OFF_CFG_H264_VUI_TRANSFER, NV_ENC_VUI_BT709)        # BT.709 transfer
+      ffi.write_u32!(c, OFF_CFG_H264_VUI_MATRIX, NV_ENC_VUI_BT709)          # BT.709 matrix
       ffi.write_u32!(c, OFF_CFG_H264_VUI_BS_RESTR, 1_u32)                   # bitstreamRestrictionFlag = 1 -> max_num_reorder_frames = 0
     else
       hevc_bf = ffi.read_u32(c, OFF_CFG_HEVC_BITFLAGS)
       ffi.write_u32!(c, OFF_CFG_HEVC_BITFLAGS, hevc_bf | (1_u32 << 7_u32))  # repeatSPSPPS = 1
       ffi.write_u32!(c, OFF_CFG_HEVC_IDR_PERIOD, gop_len)
       ffi.write_u32!(c, OFF_CFG_HEVC_MAX_REF, 1_u32)                        # maxNumRefFramesInDPB = 1
+      ffi.write_u32!(c, OFF_CFG_HEVC_VUI_SIGNAL_TYPE, 1_u32)                # videoSignalTypePresentFlag = 1
+      ffi.write_u32!(c, OFF_CFG_HEVC_VUI_VIDEO_FMT, NV_ENC_VUI_VIDEO_FORMAT_UNSPECIFIED)
+      ffi.write_u32!(c, OFF_CFG_HEVC_VUI_FULL_RANGE, 0_u32)                 # limited/TV range
+      ffi.write_u32!(c, OFF_CFG_HEVC_VUI_COLOUR_DESC, 1_u32)                # colourDescriptionPresentFlag = 1
+      ffi.write_u32!(c, OFF_CFG_HEVC_VUI_PRIMARIES, NV_ENC_VUI_BT709)       # BT.709 primaries
+      ffi.write_u32!(c, OFF_CFG_HEVC_VUI_TRANSFER, NV_ENC_VUI_BT709)        # BT.709 transfer
+      ffi.write_u32!(c, OFF_CFG_HEVC_VUI_MATRIX, NV_ENC_VUI_BT709)          # BT.709 matrix
       ffi.write_u32!(c, OFF_CFG_HEVC_VUI_BS_RESTR, 1_u32)                   # bitstreamRestrictionFlag = 1
     end
   end
@@ -437,8 +505,8 @@ pub def write_init_params!(
     ffi.write_u32!(ip, OFF_INIT_VERSION, VER_INIT_PARAMS)
     ffi.write_u64!(ip, OFF_INIT_CODEC_LO, enc_guid_lo)
     ffi.write_u64!(ip, OFF_INIT_CODEC_HI, enc_guid_hi)
-    ffi.write_u64!(ip, OFF_INIT_PRESET_LO, GUID_PRESET_P1_LO)
-    ffi.write_u64!(ip, OFF_INIT_PRESET_HI, GUID_PRESET_P1_HI)
+    ffi.write_u64!(ip, OFF_INIT_PRESET_LO, GUID_PRESET_P4_LO)
+    ffi.write_u64!(ip, OFF_INIT_PRESET_HI, GUID_PRESET_P4_HI)
     ffi.write_u32!(ip, OFF_INIT_WIDTH, w.to_u32)
     ffi.write_u32!(ip, OFF_INIT_HEIGHT, h.to_u32)
     ffi.write_u32!(ip, OFF_INIT_DAR_W, w.to_u32)
@@ -450,7 +518,7 @@ pub def write_init_params!(
     ffi.write_u64!(ip, OFF_INIT_ENC_CFG_PTR, ffi.ptr_to_u64(enc_cfg_ptr))
     ffi.write_u32!(ip, OFF_INIT_MAX_W, w.to_u32)
     ffi.write_u32!(ip, OFF_INIT_MAX_H, h.to_u32)
-    ffi.write_u32!(ip, OFF_INIT_TUNING, NV_ENC_TUNING_ULL)
+    ffi.write_u32!(ip, OFF_INIT_TUNING, NV_ENC_TUNING_LOW_LATENCY)
     ffi.write_u32!(ip, OFF_INIT_BUF_FMT, NV_ENC_BUFFER_FORMAT_ARGB)
   end
 end

@@ -175,6 +175,7 @@ pub def import_hprs_ext_mem_slot!(
   surface_id: UInt64,
   image_index: UInt32,
   dmabuf_fd: Int32,
+  reg_generation: UInt64,
   width: UInt32,
   height: UInt32,
   stride: UInt32,
@@ -215,8 +216,8 @@ pub def import_hprs_ext_mem_slot!(
     return Err("failed to map or register HPRS external memory surface")
   end
   Ok(interop.HprsImportedSlot.new(
-    surface_id: surface_id, image_index: image_index, width: width, height: height,
-    stride: stride, vk_format: vk_format, ext_mem: ext_mem, dev_ptr: dev_ptr,
+    surface_id: surface_id, image_index: image_index, dmabuf_fd: dmabuf_fd, reg_generation: reg_generation,
+    width: width, height: height, stride: stride, vk_format: vk_format, ext_mem: ext_mem, dev_ptr: dev_ptr,
     mip_arr: mip_arr, cu_arr: cu_arr, reg_res: reg_res, buf_fmt: buf_fmt, is_array: is_array
   ))
 end
@@ -376,13 +377,13 @@ pub def init_nvenc_session_buffers!(
 
   mut preset_cfg = abi.alloc_zero_buf(abi.SZ_PRESET_CFG)
   abi.write_preset_config_versions!(mut preset_cfg)
-  st_p = trusted(reason: "nvEncGetEncodePresetConfigEx(P1, ULL)") do
-    Ffi.call[UInt32](nv.fn_get_preset, encoder, enc_lo, enc_hi, abi.GUID_PRESET_P1_LO, abi.GUID_PRESET_P1_HI, abi.NV_ENC_TUNING_ULL, preset_cfg.as_mut_ptr)
+  st_p = trusted(reason: "nvEncGetEncodePresetConfigEx(P4, LOW_LATENCY)") do
+    Ffi.call[UInt32](nv.fn_get_preset, encoder, enc_lo, enc_hi, abi.GUID_PRESET_P4_LO, abi.GUID_PRESET_P4_HI, abi.NV_ENC_TUNING_LOW_LATENCY, preset_cfg.as_mut_ptr)
   end
   return Err("nvEncGetEncodePresetConfigEx failed: st=#{st_p} (#{dtrace.nvenc_status_name(st_p)})") if st_p != 0_u32
 
-  avg_bps = (bitrate_kbps * 1_000_u64).to_u32
-  max_bps = (bitrate_kbps * 1_500_u64).to_u32
+  avg_bps = abi.nvenc_avg_bitrate_bps(bitrate_kbps).to_u32
+  max_bps = abi.nvenc_max_bitrate_bps(bitrate_kbps).to_u32
   vbv_bits = abi.nvenc_vbv_bits(bitrate_kbps, fps).to_u32
   gop_len = abi.nvenc_gop_length(fps)
   abi.configure_ull_vbr_enc_cfg!(mut enc_cfg, preset_cfg, codec_id, prof_lo, prof_hi, avg_bps, max_bps, vbv_bits, gop_len)

@@ -13,7 +13,7 @@ no_alloc
 
 pub const ABR_MIN_BITRATE_KBPS: UInt32 = 1_000_u32
 pub const ABR_MAX_BITRATE_KBPS: UInt32 = 50_000_u32
-pub const ABR_BASE_1080P_KBPS: UInt32 = 8_000_u32
+pub const ABR_BASE_1080P_KBPS: UInt32 = 12_000_u32
 pub const ABR_REF_PIXELS_1080P: UInt64 = 2_073_600_u64 # 1920 * 1080
 pub const ABR_INCREASE_KBPS_PER_SEC: UInt32 = 250_u32
 pub const ABR_CONGESTION_UNSENT_BYTES: UInt64 = 262_144_u64 # 256 KiB
@@ -41,17 +41,17 @@ pub verified total def abr_clamp_kbps(kbps: UInt64, max_kbps: UInt64) -> res: UI
   end
 end
 
-# Resolution-scaled initial bitrate anchored at 8000 kbps for 1920x1080 (exact integer rounding).
+# Resolution-scaled initial bitrate anchored at 12000 kbps for 1920x1080 (exact integer rounding).
 pub verified total def abr_initial_bitrate_kbps(width: UInt16, height: UInt16) -> res: UInt64
   requires width <= 7680_u16 && height <= 4320_u16
   ensures  res >= 1_000_u64 && res <= 50_000_u64
-  ensures  (width == 0_u16 || height == 0_u16 ==> res == 8_000_u64)
+  ensures  (width == 0_u16 || height == 0_u16 ==> res == 12_000_u64)
 
   if width == 0_u16 || height == 0_u16
-    return 8_000_u64
+    return 12_000_u64
   end
   pixels = width.to_u64 * height.to_u64
-  scaled = (8_000_u64 * pixels + 1_036_800_u64) / 2_073_600_u64
+  scaled = (12_000_u64 * pixels + 1_036_800_u64) / 2_073_600_u64
   if scaled < 1_000_u64
     1_000_u64
   elsif scaled > 50_000_u64
@@ -61,19 +61,42 @@ pub verified total def abr_initial_bitrate_kbps(width: UInt16, height: UInt16) -
   end
 end
 
-# Resolution-aware upper cap: 2.5x initial bitrate clamped to [1000, 50000].
+# Resolution-aware upper cap: 2x initial bitrate clamped to [1000, 50000] (24 Mbps for 1080p, 50 Mbps for 4K).
 pub verified total def abr_max_bitrate_kbps(width: UInt16, height: UInt16) -> res: UInt64
   requires width <= 7680_u16 && height <= 4320_u16
   ensures  res >= 1_000_u64 && res <= 50_000_u64
 
   init = abr_initial_bitrate_kbps(width, height)
-  cap = (init * 5_u64) / 2_u64
+  cap = init * 2_u64
   if cap < 1_000_u64
     1_000_u64
   elsif cap > 50_000_u64
     50_000_u64
   else
     cap
+  end
+end
+
+# Applies an optional client-requested bitrate cap (`client_target_kbps > 0`) without violating [1000, max_kbps].
+pub verified total def abr_apply_client_cap_kbps(
+  desired_kbps: UInt64,
+  client_target_kbps: UInt32,
+  max_kbps: UInt64
+) -> res: UInt64
+  requires max_kbps >= 1_000_u64 && max_kbps <= 50_000_u64
+  requires desired_kbps >= 1_000_u64 && desired_kbps <= max_kbps
+  ensures  res >= 1_000_u64 && res <= max_kbps
+  ensures  res <= desired_kbps
+  ensures  (client_target_kbps == 0_u32 ==> res == desired_kbps)
+
+  if client_target_kbps == 0_u32
+    return desired_kbps
+  end
+  cap = abr_clamp_kbps(client_target_kbps.to_u64, max_kbps)
+  if desired_kbps > cap
+    cap
+  else
+    desired_kbps
   end
 end
 

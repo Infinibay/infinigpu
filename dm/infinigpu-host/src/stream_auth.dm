@@ -541,13 +541,15 @@ def verify_auth_credentials!(
   dedicated_guest_listener: Bool,
   now_s: UInt64
 ) -> Result[Unit, String]
-  match hello.session_token
-  when Some(tok)
-    if tok.byte_len > 0 && state.consume_session_token_at!(tok, hello.vm_id, now_s)
-      return Ok(Unit)
+  if client_code == frame.CLIENT_KIND_VIEWER && !dedicated_guest_listener
+    match hello.session_token
+    when Some(tok)
+      if tok.byte_len > 0 && state.consume_session_token_at!(tok, hello.vm_id, now_s)
+        return Ok(Unit)
+      end
+    when None
+      ()
     end
-  when None
-    ()
   end
   return Ok(Unit) if state.dev_no_auth
 

@@ -180,6 +180,7 @@ pub struct HprsLatestPresent
   offset: UInt64
   allocation_size: UInt64
   dmabuf_fd: Int32
+  reg_generation: UInt64
   force_idr: Bool
   present_seq: UInt64
   expires_ms: UInt64
